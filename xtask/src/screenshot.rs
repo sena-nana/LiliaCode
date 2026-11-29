@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::{repo_root, Result, XtaskError};
+use crate::{Result, XtaskError, repo_root};
 
 pub fn run(arguments: &[String]) -> Result {
     let matrix = arguments.first().is_some_and(|flag| flag == "--matrix");

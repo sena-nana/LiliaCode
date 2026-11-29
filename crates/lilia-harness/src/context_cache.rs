@@ -1,0 +1,107 @@
+use mutsuki_agent_contracts::{AgentMessage, AgentRole};
+use serde::{Deserialize, Serialize};
+
+/// Monotonic cache stability tiers: static prefixes precede dynamic suffixes
+/// so LLM prompt-prefix caching achieves maximal hit rates across turns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextSegmentTier {
+    SystemPersona = 0,
+    ToolSchemas = 1,
+    StaticWorkspaceRules = 2,
+    SessionTranscript = 3,
+    DynamicTurnContext = 4,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextSegment {
+    pub segment_id: String,
+    pub tier: ContextSegmentTier,
+    pub content: String,
+}
+
+impl ContextSegment {
+    pub fn new(
+        segment_id: impl Into<String>,
+        tier: ContextSegmentTier,
+        content: impl Into<String>,
+    ) -> Self {
+        Self {
+            segment_id: segment_id.into(),
+            tier,
+            content: content.into(),
+        }
+    }
+}
+
+/// Deterministic prefix organizer for Context-Caching-friendly prompt construction.
+#[derive(Clone, Debug, Default)]
+pub struct LiliaContextPrefixOrder {
+    segments: Vec<ContextSegment>,
+    tool_ids: Vec<String>,
+}
+
+impl LiliaContextPrefixOrder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_segment(&mut self, segment: ContextSegment) {
+        if !segment.content.trim().is_empty() {
+            self.segments.push(segment);
+        }
+    }
+
+    pub fn register_tool_id(&mut self, tool_id: impl Into<String>) {
+        self.tool_ids.push(tool_id.into());
+    }
+
+    /// Returns tool IDs in stable lexicographical order so tool schemas never invalidate prefix caches.
+    pub fn stable_tool_ids(&self) -> Vec<String> {
+        let mut sorted = self.tool_ids.clone();
+        sorted.sort();
+        sorted.dedup();
+        sorted
+    }
+
+    /// Orders segments monotonically by [`ContextSegmentTier`], preserving insertion order within
+    /// `SessionTranscript` while sorting static metadata segments deterministically by ID.
+    pub fn ordered_segments(&self) -> Vec<ContextSegment> {
+        let mut indexed = self
+            .segments
+            .iter()
+            .cloned()
+            .enumerate()
+            .collect::<Vec<_>>();
+        indexed.sort_by(|(idx_a, seg_a), (idx_b, seg_b)| {
+            seg_a.tier.cmp(&seg_b.tier).then_with(|| match seg_a.tier {
+                ContextSegmentTier::SessionTranscript | ContextSegmentTier::DynamicTurnContext => {
+                    idx_a.cmp(idx_b)
+                }
+                _ => seg_a.segment_id.cmp(&seg_b.segment_id),
+            })
+        });
+        indexed.into_iter().map(|(_, seg)| seg).collect()
+    }
+
+    /// Compiles ordered segments into Mutsuki [`AgentMessage`] prefix entries.
+    pub fn to_agent_messages(&self) -> Vec<AgentMessage> {
+        self.ordered_segments()
+            .into_iter()
+            .map(|seg| match seg.tier {
+                ContextSegmentTier::SystemPersona
+                | ContextSegmentTier::ToolSchemas
+                | ContextSegmentTier::StaticWorkspaceRules => AgentMessage::system(seg.content),
+                ContextSegmentTier::SessionTranscript | ContextSegmentTier::DynamicTurnContext => {
+                    AgentMessage {
+                        role: AgentRole::User,
+                        content: seg.content,
+                        name: Some(seg.segment_id),
+                        metadata: None,
+                        parts: Vec::new(),
+                    }
+                }
+            })
+            .collect()
+    }
+}

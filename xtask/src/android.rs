@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use url::Url;
 
-use crate::{command, executable, output, repo_root, run as run_command, Result, XtaskError};
+use crate::{Result, XtaskError, command, executable, output, repo_root, run as run_command};
 
 pub fn run(action: &str) -> Result {
     match action {
@@ -72,10 +72,10 @@ fn smoke() -> Result {
     doctor()?;
     gradle(&[":app:assembleDebug"])?;
     let adb = adb_path()?;
-    let _emulator = start_avd_if_requested(&adb)?;
+    let (_emulator, booted_serial) = start_avd_if_requested(&adb)?;
     let devices = output(command(&adb).args(["devices"]), "list Android devices")?;
     let authorized = authorized_devices(&devices);
-    let selected = env::var("ANDROID_SERIAL").ok();
+    let selected = env::var("ANDROID_SERIAL").ok().or(booted_serial);
     if authorized.is_empty() {
         return Err(XtaskError::blocker(
             "android_device_missing",
@@ -138,28 +138,39 @@ fn smoke() -> Result {
             )
         })?;
         run_command(
-            command(&adb).args(["reverse", &format!("tcp:{port}"), &format!("tcp:{port}")]),
+            adb_command(&adb, selected.as_deref()).args([
+                "reverse",
+                &format!("tcp:{port}"),
+                &format!("tcp:{port}"),
+            ]),
             "configure Android pairing bridge",
         )?;
     }
     run_command(
-        command(&adb).args(["install", "-r"]).arg(&apk),
+        adb_command(&adb, selected.as_deref())
+            .args(["install", "-r"])
+            .arg(&apk),
         "install Android APK",
     )?;
     let component = env::var("LILIA_ANDROID_COMPONENT")
         .unwrap_or_else(|_| "com.lilia.remote/.MainActivity".to_owned());
     if let Ok(port) = env::var("LILIA_ANDROID_REVERSE_PORT") {
         run_command(
-            command(&adb).args(["reverse", &format!("tcp:{port}"), &format!("tcp:{port}")]),
+            adb_command(&adb, selected.as_deref()).args([
+                "reverse",
+                &format!("tcp:{port}"),
+                &format!("tcp:{port}"),
+            ]),
             "configure Android reverse bridge",
         )?;
     }
     run_command(
-        command(adb).args(["shell", "am", "start", "-W", "-n", &component]),
+        adb_command(&adb, selected.as_deref())
+            .args(["shell", "am", "start", "-W", "-n", &component]),
         "launch Android companion",
     )?;
     run_command(
-        command(adb_path()?).args([
+        adb_command(&adb_path()?, selected.as_deref()).args([
             "shell",
             "am",
             "start",
@@ -176,7 +187,7 @@ fn smoke() -> Result {
     let endpoint = probe.wait_for_pairing(&before)?;
     probe.resume(&endpoint)?;
     let pid = output(
-        command(adb_path()?).args(["shell", "pidof", "com.lilia.remote"]),
+        adb_command(&adb_path()?, selected.as_deref()).args(["shell", "pidof", "com.lilia.remote"]),
         "verify Android companion process",
     )?;
     if pid.trim().is_empty() {
@@ -192,9 +203,17 @@ fn smoke() -> Result {
     Ok(())
 }
 
-fn start_avd_if_requested(adb: &Path) -> Result<Option<std::process::Child>> {
+fn adb_command(adb: &Path, serial: Option<&str>) -> std::process::Command {
+    let mut cmd = command(adb);
+    if let Some(serial) = serial {
+        cmd.env("ANDROID_SERIAL", serial);
+    }
+    cmd
+}
+
+fn start_avd_if_requested(adb: &Path) -> Result<(Option<std::process::Child>, Option<String>)> {
     let Ok(avd) = env::var("LILIA_ANDROID_AVD") else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let emulator = android_sdk()?.join("emulator").join(executable("emulator"));
     if !emulator.is_file() {
@@ -239,10 +258,7 @@ fn start_avd_if_requested(adb: &Path) -> Result<Option<std::process::Child>> {
                 "check Android emulator boot",
             )?;
             if booted.trim() == "1" {
-                if env::var_os("ANDROID_SERIAL").is_none() {
-                    env::set_var("ANDROID_SERIAL", serial);
-                }
-                return Ok(Some(child));
+                return Ok((Some(child), Some(serial)));
             }
         }
         thread::sleep(Duration::from_secs(2));
@@ -334,14 +350,13 @@ impl PairingProbe {
             let active = status
                 .pointer("/status/activeTicket/id")
                 .and_then(Value::as_str);
-            if active != Some(self.ticket_id.as_str()) {
-                if let Some(endpoint) = trusted_endpoints(&status)
+            if active != Some(self.ticket_id.as_str())
+                && let Some(endpoint) = trusted_endpoints(&status)
                     .into_iter()
                     .find(|endpoint| !previous.contains(endpoint))
                     .or_else(|| trusted_endpoints(&status).into_iter().next())
-                {
-                    return Ok(endpoint);
-                }
+            {
+                return Ok(endpoint);
             }
             thread::sleep(Duration::from_secs(1));
         }
@@ -495,15 +510,14 @@ fn android_sdk() -> Result<PathBuf> {
         }
     }
     let properties = repo_root()?.join("apps/android/local.properties");
-    if let Ok(source) = fs::read_to_string(&properties) {
-        if let Some(value) = source
+    if let Ok(source) = fs::read_to_string(&properties)
+        && let Some(value) = source
             .lines()
             .find_map(|line| line.strip_prefix("sdk.dir="))
-        {
-            let path = PathBuf::from(value.replace("\\\\", "\\"));
-            if path.is_dir() {
-                return Ok(path);
-            }
+    {
+        let path = PathBuf::from(value.replace("\\\\", "\\"));
+        if path.is_dir() {
+            return Ok(path);
         }
     }
     Err(XtaskError::blocker(

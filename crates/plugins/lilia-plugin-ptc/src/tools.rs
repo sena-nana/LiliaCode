@@ -1,0 +1,240 @@
+use std::collections::BTreeSet;
+
+use mutsuki_agent_contracts::{
+    AgentError, AgentResult, AgentToolDescriptor, AgentToolExecuteRequest, AgentToolExecution,
+    ToolSideEffect, ToolTargetPayloadMode,
+};
+use mutsuki_agent_sdk::{
+    ToolBuilder, orchestration_runner, result_event, runtime_failure, task_payload,
+    unsupported_protocol,
+};
+use mutsuki_agent_services::ToolRegistry;
+use mutsuki_runtime_contracts::{RunnerResult, ScalarValue, Task, TaskOutcome};
+use mutsuki_runtime_sdk::{
+    AsyncRunnerContext, PluginBuilder, ProtocolSpec, RuntimeClientRef, RuntimeFailure,
+    RuntimeResult, SdkProtocol, TaskAwaitRunnerAdapter,
+};
+use serde_json::{Value, json};
+
+use crate::evaluator::{
+    PtcDispatchFuture, PtcEvalOptions, PtcPluginConfig, PtcToolDispatcher, evaluate_program,
+    is_forbidden_ptc_tool,
+};
+use crate::program::PtcProgram;
+
+/// Mutsuki plugin ID for LiliaCode Programmatic Tool Calling (PTC).
+pub const PLUGIN_ID: &str = "lilia.plugin.ptc";
+/// Mutsuki runner ID for LiliaCode PTC execution.
+pub const TOOLS_RUNNER_ID: &str = "lilia.plugin.ptc.tools.runner";
+/// Mutsuki task protocol handled by the PTC tools runner.
+pub const PTC_TOOL_PROTOCOL: &str = "lilia.ptc.tool/execute@1";
+/// Tool name exposed by `lilia-plugin-ptc`.
+pub const PTC_TOOL_NAME: &str = "run_tool_program";
+
+/// Protocol marker for executing typed PTC tool programs.
+#[derive(Clone, Debug)]
+pub struct PtcToolProtocol;
+
+impl SdkProtocol for PtcToolProtocol {
+    const PROTOCOL_ID: &'static str = PTC_TOOL_PROTOCOL;
+}
+
+impl ProtocolSpec for PtcToolProtocol {}
+
+/// Returns the Mutsuki tool descriptors exposed by `lilia-plugin-ptc`.
+pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
+    let mut descriptor = ToolBuilder::for_protocol::<PtcToolProtocol>(
+        PTC_TOOL_NAME,
+        "Execute a bounded typed Programmatic Tool Calling (PTC) workflow over registered tools in-process",
+    )
+    .input_schema(json!({
+        "type": "object",
+        "required": ["steps"],
+        "properties": {
+            "steps": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "required": ["kind", "id"],
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": ["call", "parallel", "map", "filter", "project"]
+                        },
+                        "id": { "type": "string" }
+                    }
+                }
+            },
+            "max_steps": { "type": "integer", "minimum": 1 },
+            "max_parallel_calls": { "type": "integer", "minimum": 1 },
+            "max_output_bytes": { "type": "integer", "minimum": 1 }
+        },
+        "additionalProperties": false
+    }))
+    .side_effect(ToolSideEffect::WorkspaceRead)
+    .requires_approval(false)
+    .build();
+    descriptor.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
+    vec![descriptor]
+}
+
+/// Builds the Mutsuki `PluginBuilder` hosting the PTC runner.
+pub fn tools_plugin(
+    client: RuntimeClientRef,
+    config: PtcPluginConfig,
+    tools: ToolRegistry,
+) -> PluginBuilder {
+    PluginBuilder::new(PLUGIN_ID)
+        .protocol::<PtcToolProtocol>()
+        .runner(Box::new(tools_runner(client, config, tools)))
+}
+
+/// Builds the [`TaskAwaitRunnerAdapter`] executing `run_tool_program` directly against
+/// child tool `target_protocol_id`s via [`AsyncRunnerContext`].
+pub fn tools_runner(
+    client: RuntimeClientRef,
+    config: PtcPluginConfig,
+    tools: ToolRegistry,
+) -> TaskAwaitRunnerAdapter {
+    let mut descriptor =
+        orchestration_runner(TOOLS_RUNNER_ID, PLUGIN_ID).accepts::<PtcToolProtocol>();
+    let mut required_protocols = BTreeSet::new();
+    for tool in tools
+        .list(mutsuki_agent_contracts::AgentToolListRequest::default())
+        .tools
+    {
+        if matches!(tool.execution, AgentToolExecution::Routed)
+            && !is_forbidden_ptc_tool(&tool.name, &tool.target_protocol_id)
+            && required_protocols.insert(tool.target_protocol_id.clone())
+        {
+            descriptor = descriptor.requires_protocol(tool.target_protocol_id);
+        }
+    }
+    let descriptor = descriptor.build();
+    TaskAwaitRunnerAdapter::new(
+        descriptor,
+        client,
+        Box::new(move |ctx, task| {
+            let config = config.clone();
+            let tools = tools.clone();
+            Box::pin(async move { run_task(tools, config, ctx, task).await })
+        }),
+    )
+    .with_self_call_policy(false)
+}
+
+async fn run_task(
+    tools: ToolRegistry,
+    config: PtcPluginConfig,
+    ctx: AsyncRunnerContext,
+    task: Task,
+) -> RuntimeResult<RunnerResult> {
+    if task.protocol_id != PTC_TOOL_PROTOCOL {
+        return Err(unsupported_protocol(PLUGIN_ID, &task));
+    }
+    let request: AgentToolExecuteRequest = task_payload(PLUGIN_ID, &task)?;
+    if request.name != PTC_TOOL_NAME {
+        return Err(runtime_failure(
+            PLUGIN_ID,
+            &task.task_id,
+            AgentError::not_found(format!("unknown PTC tool `{}`", request.name)),
+        ));
+    }
+
+    let program: PtcProgram = serde_json::from_value(request.input).map_err(|err| {
+        runtime_failure(
+            PLUGIN_ID,
+            &task.task_id,
+            AgentError::invalid_input(format!("invalid PTC program payload: {err}")),
+        )
+    })?;
+
+    let options = PtcEvalOptions {
+        session_id: request.session_id,
+        permission_mode: request.permission_mode,
+        approvals: request.approval.into_iter().collect(),
+        context: request.context,
+    };
+
+    let dispatcher = MutsukiRunnerDispatcher { ctx };
+    let result = evaluate_program(&program, &tools, &dispatcher, &config, &options)
+        .await
+        .map_err(|err| runtime_failure(PLUGIN_ID, &task.task_id, err.into_agent_error()))?;
+
+    result_event(task.task_id, "lilia.ptc.tool.executed", result)
+}
+
+/// Dispatches child tool calls directly to each tool descriptor's `target_protocol_id`
+/// using [`AsyncRunnerContext`], bypassing `ToolRouter` to avoid re-entrancy deadlocks.
+struct MutsukiRunnerDispatcher {
+    ctx: AsyncRunnerContext,
+}
+
+impl PtcToolDispatcher for MutsukiRunnerDispatcher {
+    fn call_tool<'a>(
+        &'a self,
+        descriptor: &'a AgentToolDescriptor,
+        request: AgentToolExecuteRequest,
+    ) -> PtcDispatchFuture<'a> {
+        Box::pin(async move {
+            let payload = target_payload(descriptor, &request)?;
+            let outcome = self
+                .ctx
+                .call_raw(descriptor.target_protocol_id.clone(), payload)
+                .await
+                .map_err(runtime_failure_to_agent_error)?;
+            decode_child_outcome(outcome.into_outcome())
+        })
+    }
+}
+
+fn target_payload(
+    descriptor: &AgentToolDescriptor,
+    request: &AgentToolExecuteRequest,
+) -> AgentResult<Value> {
+    match descriptor.target_payload_mode {
+        ToolTargetPayloadMode::RawInput => Ok(request.input.clone()),
+        ToolTargetPayloadMode::ExecutionRequest => {
+            serde_json::to_value(request).map_err(|err| AgentError::invalid_input(err.to_string()))
+        }
+    }
+}
+
+fn runtime_failure_to_agent_error(failure: RuntimeFailure) -> AgentError {
+    let error = failure.error();
+    let message = match error.evidence.get("message") {
+        Some(ScalarValue::String(msg)) => msg.clone(),
+        _ => error.route.clone(),
+    };
+    AgentError::new(error.code.clone(), message)
+}
+
+fn decode_child_outcome(outcome: TaskOutcome) -> AgentResult<Value> {
+    match outcome {
+        TaskOutcome::Completed {
+            output: Some(output),
+            ..
+        } => Ok(output),
+        TaskOutcome::Completed {
+            output: None,
+            output_ref: Some(output_ref),
+            ..
+        } => Ok(json!({ "output_ref": output_ref.to_string() })),
+        TaskOutcome::Completed { .. } => Err(AgentError::new(
+            "agent.result_missing",
+            "tool target completed without a business result",
+        )),
+        TaskOutcome::Failed { error, .. } => {
+            let message = match error.evidence.get("message") {
+                Some(ScalarValue::String(msg)) => msg.clone(),
+                _ => error.route.clone(),
+            };
+            Err(AgentError::new(error.code, message))
+        }
+        other => Err(AgentError::new(
+            "agent.tool.target_failed",
+            format!("tool target did not complete: {other:?}"),
+        )),
+    }
+}

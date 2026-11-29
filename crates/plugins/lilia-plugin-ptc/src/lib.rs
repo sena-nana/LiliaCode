@@ -1,0 +1,874 @@
+pub mod evaluator;
+pub mod program;
+pub mod tools;
+
+pub use evaluator::{
+    DEFAULT_ARTIFACT_SPILL_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_PARALLEL_CALLS,
+    DEFAULT_MAX_STEPS, PtcDispatchFuture, PtcError, PtcEvalOptions, PtcExecutionResult,
+    PtcPluginConfig, PtcToolDispatcher, evaluate_program, is_forbidden_ptc_tool,
+};
+pub use program::{PtcCallSpec, PtcProgram, PtcStep};
+pub use tools::{
+    PLUGIN_ID, PTC_TOOL_NAME, PTC_TOOL_PROTOCOL, PtcToolProtocol, TOOLS_RUNNER_ID,
+    tool_descriptors, tools_plugin, tools_runner,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::fs;
+    use std::future::Future;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    use lilia_plugin_workspace::{WorkspacePluginConfig, WorkspaceToolRunner};
+    use mutsuki_agent_contracts::{
+        AgentError, AgentPermissionMode, AgentResult, AgentToolApproval, AgentToolDescriptor,
+        AgentToolExecuteRequest, PermissionDecision, PermissionDecisionKind, PermissionRequest,
+        ToolSideEffect, ToolTargetPayloadMode,
+    };
+    use mutsuki_agent_services::ToolRegistry;
+    use mutsuki_runtime_contracts::{
+        BatchEntry, BatchPayload, CancelPolicy, DispatchLane, OrderingRequirement, RunnerContext,
+        RunnerResult, RunnerStatus, Task, TaskBatch, TaskHandle, TaskId, TaskLeaseId, TaskOutcome,
+        WorkBatch, WorkResourcePlan,
+    };
+    use mutsuki_runtime_sdk::{RuntimeClient, RuntimeClientRef, RuntimeResult, TaskSubmitter};
+    use serde_json::{Value, json};
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn block_on_ready<F: Future>(future: F) -> F::Output {
+        let mut pinned = Box::pin(future);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("in-memory test future unexpectedly yielded Pending"),
+        }
+    }
+
+    type MockHandler = Box<
+        dyn Fn(&AgentToolDescriptor, &AgentToolExecuteRequest) -> AgentResult<Value> + Send + Sync,
+    >;
+
+    struct MockDispatcher {
+        calls: Mutex<Vec<AgentToolExecuteRequest>>,
+        handler: MockHandler,
+    }
+
+    impl MockDispatcher {
+        fn new(
+            handler: impl Fn(&AgentToolDescriptor, &AgentToolExecuteRequest) -> AgentResult<Value>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                handler: Box::new(handler),
+            }
+        }
+
+        fn recorded_calls(&self) -> Vec<AgentToolExecuteRequest> {
+            self.calls.lock().expect("calls mutex poisoned").clone()
+        }
+    }
+
+    impl PtcToolDispatcher for MockDispatcher {
+        fn call_tool<'a>(
+            &'a self,
+            descriptor: &'a AgentToolDescriptor,
+            request: AgentToolExecuteRequest,
+        ) -> PtcDispatchFuture<'a> {
+            Box::pin(async move {
+                self.calls
+                    .lock()
+                    .expect("calls mutex poisoned")
+                    .push(request.clone());
+                (self.handler)(descriptor, &request)
+            })
+        }
+    }
+
+    fn base_registry() -> ToolRegistry {
+        let registry = ToolRegistry::default();
+        for desc in lilia_plugin_workspace::tool_descriptors() {
+            registry.register(desc).expect("register workspace tool");
+        }
+        registry
+            .register(AgentToolDescriptor {
+                side_effect: ToolSideEffect::ExternalRead,
+                requires_approval: false,
+                ..AgentToolDescriptor::new(
+                    "web.fetch",
+                    "test.web/fetch@1",
+                    "External read without requires_approval flag",
+                )
+            })
+            .expect("register web.fetch");
+        registry
+            .register(AgentToolDescriptor {
+                side_effect: ToolSideEffect::ExternalWrite,
+                requires_approval: true,
+                ..AgentToolDescriptor::new("terminal.exec", "test.term/exec@1", "Execute command")
+            })
+            .expect("register terminal.exec");
+        registry
+    }
+
+    fn approved_for(
+        tool: &str,
+        side_effect: ToolSideEffect,
+        session_id: &str,
+        action_id: &str,
+        decision: PermissionDecisionKind,
+    ) -> AgentToolApproval {
+        AgentToolApproval {
+            request: PermissionRequest {
+                session_id: session_id.to_owned(),
+                turn_id: "turn-1".to_owned(),
+                action_id: action_id.to_owned(),
+                tool: tool.to_owned(),
+                side_effect,
+                summary: format!("Approve {tool}"),
+                version: 1,
+            },
+            decision: PermissionDecision {
+                session_id: session_id.to_owned(),
+                turn_id: "turn-1".to_owned(),
+                action_id: action_id.to_owned(),
+                version: 1,
+                decision,
+            },
+        }
+    }
+
+    #[test]
+    fn sequential_parallel_map_filter_project_and_templates_work() {
+        let registry = base_registry();
+        let dispatcher = MockDispatcher::new(|descriptor, req| match descriptor.name.as_str() {
+            "workspace.list_dir" => Ok(json!({
+                "path": ".",
+                "entries": [
+                    { "name": "lib.rs", "path": "src/lib.rs", "kind": "file", "size": 120 },
+                    { "name": "README.md", "path": "README.md", "kind": "file", "size": 45 },
+                    { "name": "main.rs", "path": "src/main.rs", "kind": "file", "size": 240 }
+                ]
+            })),
+            "workspace.read_file" => {
+                let path = req.input["path"].as_str().expect("path string");
+                Ok(json!({
+                    "path": path,
+                    "content": format!("contents of {path}"),
+                    "bytes_read": 20
+                }))
+            }
+            "workspace.search_text" => Ok(json!({
+                "query": req.input["query"],
+                "matches": [req.input["first_path"]]
+            })),
+            other => Err(AgentError::not_found(other)),
+        });
+
+        let program = PtcProgram {
+            steps: vec![
+                PtcStep::Call {
+                    id: "list".into(),
+                    tool: "workspace.list_dir".into(),
+                    input: json!({ "path": "." }),
+                },
+                PtcStep::Filter {
+                    id: "rust_files".into(),
+                    from_step: "list".into(),
+                    pointer: Some("/entries".into()),
+                    field: Some("name".into()),
+                    contains: Some(".rs".into()),
+                    equals: None,
+                },
+                PtcStep::Map {
+                    id: "mapped_reads".into(),
+                    from_step: "rust_files".into(),
+                    pointer: None,
+                    tool: "workspace.read_file".into(),
+                    input_template: json!({ "path": "{{item.path}}" }),
+                    max_items: Some(1),
+                },
+                PtcStep::Parallel {
+                    id: "pair_reads".into(),
+                    calls: vec![
+                        PtcCallSpec {
+                            id: "read_first".into(),
+                            tool: "workspace.read_file".into(),
+                            input: json!({ "path": "{{steps.rust_files./0/path}}" }),
+                        },
+                        PtcCallSpec {
+                            id: "read_second".into(),
+                            tool: "workspace.read_file".into(),
+                            input: json!({ "path": "{{steps.rust_files./1/path}}" }),
+                        },
+                    ],
+                },
+                PtcStep::Call {
+                    id: "follow_up".into(),
+                    tool: "workspace.search_text".into(),
+                    input: json!({
+                        "query": "fn main",
+                        "first_path": "{{steps.read_first./path}}",
+                        "note": "mapped={{steps.mapped_reads./0/path}}"
+                    }),
+                },
+                PtcStep::Project {
+                    id: "summary".into(),
+                    from_step: "pair_reads".into(),
+                    fields: vec!["path".into(), "bytes_read".into()],
+                    limit: Some(1),
+                },
+            ],
+            max_steps: None,
+            max_parallel_calls: None,
+            max_output_bytes: None,
+        };
+
+        let result = block_on_ready(evaluate_program(
+            &program,
+            &registry,
+            &dispatcher,
+            &PtcPluginConfig::new(),
+            &PtcEvalOptions::default(),
+        ))
+        .expect("program succeeds");
+
+        assert_eq!(result.steps_executed, 6);
+        assert_eq!(result.tool_calls_executed, 5);
+        assert_eq!(result.parallel_batches, 2);
+        assert!(!result.truncated);
+        assert!(result.artifact_path.is_none());
+        assert_eq!(
+            result.final_output,
+            json!([{ "path": "src/lib.rs", "bytes_read": 20 }])
+        );
+
+        let recorded = dispatcher.recorded_calls();
+        assert_eq!(recorded.len(), 5);
+        assert_eq!(recorded[4].input["first_path"], json!("src/lib.rs"));
+        assert_eq!(recorded[4].input["note"], json!("mapped=src/lib.rs"));
+    }
+
+    #[test]
+    fn filter_supports_equals_and_map_respects_batch_chunks_and_max_items() {
+        let registry = base_registry();
+        let dispatcher = MockDispatcher::new(|_, req| Ok(json!({ "seen": req.input["val"] })));
+
+        let program = PtcProgram {
+            steps: vec![
+                PtcStep::Call {
+                    id: "seed".into(),
+                    tool: "workspace.list_dir".into(),
+                    input: json!({}),
+                },
+                PtcStep::Filter {
+                    id: "exact".into(),
+                    from_step: "seed".into(),
+                    pointer: Some("/items".into()),
+                    field: Some("tag".into()),
+                    contains: None,
+                    equals: Some(json!("keep")),
+                },
+                PtcStep::Map {
+                    id: "mapped".into(),
+                    from_step: "exact".into(),
+                    pointer: None,
+                    tool: "workspace.read_file".into(),
+                    input_template: json!({ "val": "{{item}}" }),
+                    max_items: Some(3),
+                },
+            ],
+            max_steps: None,
+            max_parallel_calls: Some(2),
+            max_output_bytes: None,
+        };
+
+        let seed_dispatcher = MockDispatcher::new(|desc, req| {
+            if desc.name == "workspace.list_dir" {
+                Ok(json!({
+                    "items": [
+                        { "tag": "keep", "n": 1 },
+                        { "tag": "drop", "n": 2 },
+                        { "tag": "keep", "n": 3 },
+                        { "tag": "keep", "n": 4 },
+                        { "tag": "keep", "n": 5 }
+                    ]
+                }))
+            } else {
+                Ok(json!({ "echo": req.input["val"] }))
+            }
+        });
+        drop(dispatcher);
+
+        let result = block_on_ready(evaluate_program(
+            &program,
+            &registry,
+            &seed_dispatcher,
+            &PtcPluginConfig::new(),
+            &PtcEvalOptions::default(),
+        ))
+        .expect("map with max_items and chunking succeeds");
+
+        assert_eq!(result.tool_calls_executed, 4);
+        assert_eq!(result.parallel_batches, 2);
+        assert_eq!(
+            result.final_output,
+            json!([
+                { "echo": { "tag": "keep", "n": 1 } },
+                { "echo": { "tag": "keep", "n": 3 } },
+                { "echo": { "tag": "keep", "n": 4 } }
+            ])
+        );
+    }
+
+    #[test]
+    fn recursion_is_rejected_for_run_tool_program_and_ptc_prefix() {
+        let registry = base_registry();
+        for desc in tool_descriptors() {
+            registry.register(desc).expect("register run_tool_program");
+        }
+        registry
+            .register(AgentToolDescriptor::new(
+                "alias.ptc",
+                PTC_TOOL_PROTOCOL,
+                "Aliased PTC protocol",
+            ))
+            .expect("register alias.ptc");
+
+        let dispatcher = MockDispatcher::new(|_, _| Ok(json!({})));
+        for forbidden in ["run_tool_program", "ptc.execute", "alias.ptc"] {
+            let program = PtcProgram {
+                steps: vec![PtcStep::Call {
+                    id: "recurse".into(),
+                    tool: forbidden.into(),
+                    input: json!({}),
+                }],
+                max_steps: None,
+                max_parallel_calls: None,
+                max_output_bytes: None,
+            };
+            let err = block_on_ready(evaluate_program(
+                &program,
+                &registry,
+                &dispatcher,
+                &PtcPluginConfig::new(),
+                &PtcEvalOptions::default(),
+            ))
+            .expect_err("recursion must be blocked");
+            assert!(matches!(err, PtcError::RecursionForbidden { .. }));
+            assert_eq!(err.code(), "ptc.recursion_forbidden");
+        }
+        assert!(dispatcher.recorded_calls().is_empty());
+    }
+
+    #[test]
+    fn rejects_unknown_write_external_and_unapproved_tools_and_allows_explicit_approval() {
+        let registry = base_registry();
+        let dispatcher = MockDispatcher::new(|desc, _| Ok(json!({ "ok": desc.name })));
+
+        // Unknown tool
+        let unknown_prog = PtcProgram {
+            steps: vec![PtcStep::Call {
+                id: "s1".into(),
+                tool: "nonexistent.tool".into(),
+                input: json!({}),
+            }],
+            max_steps: None,
+            max_parallel_calls: None,
+            max_output_bytes: None,
+        };
+        let err = block_on_ready(evaluate_program(
+            &unknown_prog,
+            &registry,
+            &dispatcher,
+            &PtcPluginConfig::new(),
+            &PtcEvalOptions::default(),
+        ))
+        .expect_err("unknown tool rejected");
+        assert!(matches!(err, PtcError::UnknownTool { .. }));
+
+        // WorkspaceWrite, ExternalWrite, ExternalRead without approval
+        for tool in ["workspace.write_file", "terminal.exec", "web.fetch"] {
+            let prog = PtcProgram {
+                steps: vec![PtcStep::Call {
+                    id: "s1".into(),
+                    tool: tool.into(),
+                    input: json!({}),
+                }],
+                max_steps: None,
+                max_parallel_calls: None,
+                max_output_bytes: None,
+            };
+            let err = block_on_ready(evaluate_program(
+                &prog,
+                &registry,
+                &dispatcher,
+                &PtcPluginConfig::new(),
+                &PtcEvalOptions::default(),
+            ))
+            .expect_err("approval required");
+            assert!(matches!(err, PtcError::ApprovalRequired { .. }));
+            assert_eq!(err.code(), "agent.approval_required");
+        }
+
+        // Rejected decision is blocked
+        let write_prog = PtcProgram {
+            steps: vec![PtcStep::Call {
+                id: "w1".into(),
+                tool: "workspace.write_file".into(),
+                input: json!({ "path": "a.txt", "content": "hi" }),
+            }],
+            max_steps: None,
+            max_parallel_calls: None,
+            max_output_bytes: None,
+        };
+        let denied_opts = PtcEvalOptions {
+            session_id: Some("sess-1".into()),
+            permission_mode: AgentPermissionMode::Ask,
+            approvals: vec![approved_for(
+                "workspace.write_file",
+                ToolSideEffect::WorkspaceWrite,
+                "sess-1",
+                "call-1",
+                PermissionDecisionKind::Rejected,
+            )],
+            context: None,
+        };
+        let err = block_on_ready(evaluate_program(
+            &write_prog,
+            &registry,
+            &dispatcher,
+            &PtcPluginConfig::new(),
+            &denied_opts,
+        ))
+        .expect_err("rejected approval blocked");
+        assert!(matches!(err, PtcError::ApprovalDenied { .. }));
+
+        // ReadOnly blocks write even with approval
+        let readonly_opts = PtcEvalOptions {
+            session_id: Some("sess-1".into()),
+            permission_mode: AgentPermissionMode::ReadOnly,
+            approvals: vec![approved_for(
+                "workspace.write_file",
+                ToolSideEffect::WorkspaceWrite,
+                "sess-1",
+                "call-1",
+                PermissionDecisionKind::Approved,
+            )],
+            context: None,
+        };
+        let err = block_on_ready(evaluate_program(
+            &write_prog,
+            &registry,
+            &dispatcher,
+            &PtcPluginConfig::new(),
+            &readonly_opts,
+        ))
+        .expect_err("read-only blocks write");
+        assert!(matches!(err, PtcError::ReadOnlyBlocked { .. }));
+
+        // Explicit matching Approved succeeds
+        let approved_opts = PtcEvalOptions {
+            session_id: Some("sess-1".into()),
+            permission_mode: AgentPermissionMode::Ask,
+            approvals: vec![approved_for(
+                "workspace.write_file",
+                ToolSideEffect::WorkspaceWrite,
+                "sess-1",
+                "call-1",
+                PermissionDecisionKind::Approved,
+            )],
+            context: None,
+        };
+        let ok = block_on_ready(evaluate_program(
+            &write_prog,
+            &registry,
+            &dispatcher,
+            &PtcPluginConfig::new(),
+            &approved_opts,
+        ))
+        .expect("approved write succeeds");
+        assert_eq!(ok.final_output, json!({ "ok": "workspace.write_file" }));
+    }
+
+    #[test]
+    fn enforces_step_and_parallel_limits() {
+        let registry = base_registry();
+        let dispatcher = MockDispatcher::new(|_, _| Ok(json!({ "ok": true })));
+
+        let too_many_steps = PtcProgram {
+            steps: vec![
+                PtcStep::Call {
+                    id: "s1".into(),
+                    tool: "workspace.list_dir".into(),
+                    input: json!({}),
+                },
+                PtcStep::Call {
+                    id: "s2".into(),
+                    tool: "workspace.list_dir".into(),
+                    input: json!({}),
+                },
+                PtcStep::Call {
+                    id: "s3".into(),
+                    tool: "workspace.list_dir".into(),
+                    input: json!({}),
+                },
+            ],
+            max_steps: Some(10),
+            max_parallel_calls: None,
+            max_output_bytes: None,
+        };
+        let err = block_on_ready(evaluate_program(
+            &too_many_steps,
+            &registry,
+            &dispatcher,
+            &PtcPluginConfig::new().with_max_steps(2),
+            &PtcEvalOptions::default(),
+        ))
+        .expect_err("step limit enforced against config ceiling");
+        assert!(matches!(
+            err,
+            PtcError::StepLimitExceeded {
+                steps: 3,
+                max_steps: 2
+            }
+        ));
+
+        let too_many_parallel = PtcProgram {
+            steps: vec![PtcStep::Parallel {
+                id: "p1".into(),
+                calls: (0..4)
+                    .map(|idx| PtcCallSpec {
+                        id: format!("c{idx}"),
+                        tool: "workspace.list_dir".into(),
+                        input: json!({}),
+                    })
+                    .collect(),
+            }],
+            max_steps: None,
+            max_parallel_calls: Some(3),
+            max_output_bytes: None,
+        };
+        let err = block_on_ready(evaluate_program(
+            &too_many_parallel,
+            &registry,
+            &dispatcher,
+            &PtcPluginConfig::new(),
+            &PtcEvalOptions::default(),
+        ))
+        .expect_err("parallel limit enforced");
+        assert!(matches!(
+            err,
+            PtcError::ParallelLimitExceeded {
+                calls: 4,
+                max_parallel_calls: 3
+            }
+        ));
+    }
+
+    #[test]
+    fn spills_large_output_atomically_to_artifacts_dir_and_truncates_without_dir() {
+        let registry = base_registry();
+        let big_payload = "x".repeat(2048);
+        let dispatcher = MockDispatcher::new(move |_, _| Ok(json!({ "blob": big_payload })));
+        let prog = PtcProgram {
+            steps: vec![PtcStep::Call {
+                id: "read".into(),
+                tool: "workspace.read_file".into(),
+                input: json!({ "path": "big.txt" }),
+            }],
+            max_steps: None,
+            max_parallel_calls: None,
+            max_output_bytes: None,
+        };
+
+        let artifacts = tempdir().expect("artifacts tempdir");
+        let spill_cfg = PtcPluginConfig::new()
+            .with_artifact_spill_bytes(256)
+            .with_max_output_bytes(512)
+            .with_artifacts_dir(artifacts.path());
+        let spilled = block_on_ready(evaluate_program(
+            &prog,
+            &registry,
+            &dispatcher,
+            &spill_cfg,
+            &PtcEvalOptions::default(),
+        ))
+        .expect("spill succeeds");
+
+        assert!(spilled.truncated);
+        let artifact_path = spilled.artifact_path.expect("artifact path present");
+        assert!(artifact_path.exists());
+        let file_name = artifact_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("utf8 filename");
+        assert!(file_name.starts_with("ptc-"));
+        assert!(file_name.ends_with(".json"));
+        let on_disk: Value =
+            serde_json::from_str(&fs::read_to_string(&artifact_path).expect("read artifact"))
+                .expect("valid json artifact");
+        assert_eq!(on_disk["blob"].as_str().map(str::len), Some(2048));
+        assert_eq!(spilled.final_output["spilled"], json!(true));
+
+        let no_dir_cfg = PtcPluginConfig::new()
+            .with_artifact_spill_bytes(256)
+            .with_max_output_bytes(512);
+        let truncated = block_on_ready(evaluate_program(
+            &prog,
+            &registry,
+            &dispatcher,
+            &no_dir_cfg,
+            &PtcEvalOptions::default(),
+        ))
+        .expect("truncate without artifacts_dir succeeds");
+        assert!(truncated.truncated);
+        assert!(truncated.artifact_path.is_none());
+        assert_eq!(truncated.final_output["truncated"], json!(true));
+    }
+
+    struct InMemoryTaskClient {
+        outcomes: Mutex<HashMap<TaskId, TaskOutcome>>,
+    }
+
+    impl TaskSubmitter for InMemoryTaskClient {
+        fn submit_batch(&self, batch: TaskBatch) -> RuntimeResult<Vec<TaskHandle>> {
+            Ok(batch
+                .tasks
+                .into_iter()
+                .map(|task| TaskHandle {
+                    task_id: task.task_id,
+                    protocol_id: task.protocol_id,
+                    target_binding_id: task.target_binding_id,
+                    cancel_policy: CancelPolicy::Cascade,
+                    trace_id: task.trace_id,
+                    correlation_id: task.correlation_id,
+                })
+                .collect())
+        }
+
+        fn cancel_task(&self, _handle: &TaskHandle) -> RuntimeResult<()> {
+            Ok(())
+        }
+
+        fn task_outcome(&self, handle: &TaskHandle) -> RuntimeResult<Option<TaskOutcome>> {
+            Ok(self
+                .outcomes
+                .lock()
+                .expect("outcomes mutex poisoned")
+                .get(&handle.task_id)
+                .cloned())
+        }
+
+        fn wait_outcome(
+            &self,
+            handle: &TaskHandle,
+            _timeout: Option<Duration>,
+        ) -> RuntimeResult<Option<TaskOutcome>> {
+            self.task_outcome(handle)
+        }
+    }
+
+    impl RuntimeClient for InMemoryTaskClient {}
+
+    fn make_batch(runner_id: &str, step: u64, task: Task) -> (RunnerContext, WorkBatch) {
+        let lease_id = TaskLeaseId::from(format!("lease:{}:{step}", task.task_id));
+        let ctx = RunnerContext::new(
+            1,
+            step,
+            "executor-ptc-test",
+            Some(lease_id),
+            format!("invoke:{step}"),
+        );
+        let batch = WorkBatch {
+            batch_id: format!("batch:{}:{step}", task.task_id).into(),
+            tick_id: format!("tick:{step}").into(),
+            batch_key: runner_id.into(),
+            entries: vec![BatchEntry {
+                entry_id: task.task_id.as_str().into(),
+                task_id: task.task_id.clone(),
+                trace_id: task.trace_id.clone(),
+                parent_id: None,
+                payload_index: 0,
+                resource_requirement_indices: Vec::new(),
+                cancel_index: Some(0),
+                deadline_tick: None,
+                priority: 0,
+                lane: DispatchLane::Normal,
+                ordering: OrderingRequirement::None,
+            }],
+            payload: BatchPayload::from_local_tasks(vec![task]),
+            resource_plan: WorkResourcePlan::empty(),
+            task_leases: Vec::new(),
+        };
+        (ctx, batch)
+    }
+
+    #[test]
+    fn tools_plugin_dispatches_directly_to_workspace_target_protocol_via_async_runner_context() {
+        let workspace = tempdir().expect("workspace tempdir");
+        fs::write(workspace.path().join("alpha.txt"), "hello alpha").expect("write alpha");
+        fs::write(workspace.path().join("beta.txt"), "hello beta").expect("write beta");
+
+        let registry = ToolRegistry::default();
+        for desc in lilia_plugin_workspace::tool_descriptors() {
+            registry.register(desc).expect("register workspace tool");
+        }
+        for desc in tool_descriptors() {
+            assert_eq!(desc.name, PTC_TOOL_NAME);
+            assert_eq!(desc.side_effect, ToolSideEffect::WorkspaceRead);
+            assert!(!desc.requires_approval);
+            assert_eq!(
+                desc.target_payload_mode,
+                ToolTargetPayloadMode::ExecutionRequest
+            );
+            registry.register(desc).expect("register ptc tool");
+        }
+
+        let client_impl = Arc::new(InMemoryTaskClient {
+            outcomes: Mutex::new(HashMap::new()),
+        });
+        let client: RuntimeClientRef = client_impl.clone();
+
+        let loaded_ptc = tools_plugin(client, PtcPluginConfig::new(), registry).build();
+        assert_eq!(loaded_ptc.manifest.plugin_id.as_str(), PLUGIN_ID);
+        assert!(loaded_ptc.manifest.requires.iter().any(|req| {
+            req.surface_id.as_str() == lilia_plugin_workspace::WORKSPACE_TOOL_PROTOCOL
+        }));
+        assert!(
+            !loaded_ptc
+                .manifest
+                .requires
+                .iter()
+                .any(|req| req.surface_id.as_str() == PTC_TOOL_PROTOCOL)
+        );
+
+        let mut ptc_runner = loaded_ptc.runners.into_iter().next().expect("ptc runner");
+        let mut ws_runner = WorkspaceToolRunner::new(WorkspacePluginConfig::new(workspace.path()));
+
+        let ptc_req = AgentToolExecuteRequest {
+            call_id: Some("call-ptc-1".into()),
+            name: PTC_TOOL_NAME.into(),
+            input: serde_json::to_value(PtcProgram {
+                steps: vec![
+                    PtcStep::Parallel {
+                        id: "reads".into(),
+                        calls: vec![
+                            PtcCallSpec {
+                                id: "a".into(),
+                                tool: "workspace.read_file".into(),
+                                input: json!({ "path": "alpha.txt" }),
+                            },
+                            PtcCallSpec {
+                                id: "b".into(),
+                                tool: "workspace.read_file".into(),
+                                input: json!({ "path": "beta.txt" }),
+                            },
+                        ],
+                    },
+                    PtcStep::Project {
+                        id: "summary".into(),
+                        from_step: "reads".into(),
+                        fields: vec!["path".into(), "content".into()],
+                        limit: None,
+                    },
+                ],
+                max_steps: None,
+                max_parallel_calls: None,
+                max_output_bytes: None,
+            })
+            .expect("serialize program"),
+            session_id: Some("sess-1".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+
+        let parent_task = Task::new(
+            "ptc-task-1",
+            PTC_TOOL_PROTOCOL,
+            serde_json::to_value(ptc_req).expect("serialize request"),
+        );
+
+        let mut step = 1u64;
+        let final_result: RunnerResult = loop {
+            let (ctx, batch) = make_batch(TOOLS_RUNNER_ID, step, parent_task.clone());
+            let completion = ptc_runner
+                .run_batch(ctx, batch)
+                .expect("ptc run_batch succeeds");
+            let entry = completion.results.into_iter().next().expect("one entry");
+            if let Some(error) = entry.error {
+                panic!("ptc runner failed unexpectedly: {error:?}");
+            }
+            let result = entry.result.expect("runner result");
+            match result.status {
+                RunnerStatus::Completed => break result,
+                RunnerStatus::Waiting => {
+                    assert!(
+                        !result.tasks.is_empty(),
+                        "waiting runner must emit child tasks"
+                    );
+                    for child_task in result.tasks {
+                        assert_eq!(
+                            child_task.protocol_id.as_str(),
+                            lilia_plugin_workspace::WORKSPACE_TOOL_PROTOCOL
+                        );
+                        let (ws_ctx, ws_batch) = make_batch(
+                            lilia_plugin_workspace::TOOLS_RUNNER_ID,
+                            step,
+                            child_task.clone(),
+                        );
+                        let ws_completion = mutsuki_runtime_sdk::Runner::run_batch(
+                            &mut ws_runner,
+                            ws_ctx,
+                            ws_batch,
+                        )
+                        .expect("workspace run_batch succeeds");
+                        let ws_entry = ws_completion.results.into_iter().next().expect("ws entry");
+                        let outcome = match (ws_entry.result, ws_entry.error) {
+                            (Some(res), None) => TaskOutcome::Completed {
+                                task_id: child_task.task_id.clone(),
+                                output: res.output,
+                                output_ref: None,
+                            },
+                            (None, Some(err)) => TaskOutcome::Failed {
+                                task_id: child_task.task_id.clone(),
+                                error: err,
+                            },
+                            other => panic!("unexpected ws completion: {other:?}"),
+                        };
+                        client_impl
+                            .outcomes
+                            .lock()
+                            .expect("outcomes mutex poisoned")
+                            .insert(child_task.task_id, outcome);
+                    }
+                    step += 1;
+                }
+                other => panic!("unexpected runner status: {other:?}"),
+            }
+        };
+
+        let ptc_output: PtcExecutionResult =
+            serde_json::from_value(final_result.output.expect("ptc output"))
+                .expect("deserialize PtcExecutionResult");
+        assert_eq!(ptc_output.steps_executed, 2);
+        assert_eq!(ptc_output.tool_calls_executed, 2);
+        assert_eq!(ptc_output.parallel_batches, 1);
+        assert_eq!(
+            ptc_output.final_output,
+            json!([
+                { "path": "alpha.txt", "content": "hello alpha" },
+                { "path": "beta.txt", "content": "hello beta" }
+            ])
+        );
+    }
+}

@@ -227,7 +227,7 @@ pub(super) fn fingerprint(package_path: &Path) -> Result<SourceFingerprint> {
     }
     Ok(SourceFingerprint {
         workspace_path: workspace,
-        source_sha256: format!("{:x}", digest.finalize()),
+        source_sha256: hex::encode(digest.finalize()),
         source_file_count: paths.len(),
     })
 }
@@ -259,7 +259,7 @@ pub(super) fn file_sha256(path: &Path) -> Result<String> {
         }
         digest.update(&buffer[..size]);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(hex::encode(digest.finalize()))
 }
 
 fn loaded_host_path(binary: &Path) -> Result<PathBuf> {
@@ -280,7 +280,19 @@ fn loaded_host_path(binary: &Path) -> Result<PathBuf> {
     )))
 }
 
+fn is_static_example_artifact(artifact: &serde_json::Value) -> bool {
+    artifact["target"]["name"].as_str() == Some("agent_debug_offscreen")
+        || artifact["target"]["kind"]
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "example"))
+}
+
 pub(super) fn record_host_artifact(launcher: &mut serde_json::Value, cargo_output: &str) -> Result {
+    if is_static_example_artifact(launcher) {
+        // Offscreen host examples statically link `liliacode_host` (`rlib`) rather than loading a cdylib.
+        launcher["hostLibrary"] = serde_json::Value::Null;
+        return Ok(());
+    }
     let binary = launcher["executable"].as_str().ok_or_else(|| {
         XtaskError::failure(
             "desktop_artifact_missing",
@@ -337,6 +349,16 @@ pub(super) fn verify_runtime_artifact(artifact: &serde_json::Value) -> Result<Pa
         return Err(XtaskError::failure(
             "desktop_artifact_changed",
             "launcher changed since build evidence was recorded",
+        ));
+    }
+    let host_library = artifact.get("hostLibrary");
+    if host_library.is_none_or(serde_json::Value::is_null) {
+        if is_static_example_artifact(artifact) {
+            return Ok(binary);
+        }
+        return Err(XtaskError::failure(
+            "desktop_host_artifact_missing",
+            "recorded host does not match the launcher's adjacent library",
         ));
     }
     let expected = loaded_host_path(&binary)?;
@@ -662,6 +684,32 @@ mod tests {
         let (mut artifact, output, _) = runtime_fixture(temp.path());
         record_host_artifact(&mut artifact, &output).unwrap();
         fs::write(artifact["executable"].as_str().unwrap(), b"launcher-v2").unwrap();
+        assert_eq!(
+            verify_runtime_artifact(&artifact).unwrap_err().code,
+            "desktop_artifact_changed"
+        );
+    }
+
+    #[test]
+    fn static_offscreen_example_artifact_allows_null_host_library_and_detects_binary_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = temp.path().join(format!(
+            "agent_debug_offscreen{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        fs::write(&binary, b"offscreen-v1").unwrap();
+        let mut artifact = serde_json::json!({
+            "reason": "compiler-artifact",
+            "package_id": "desktop-fixture",
+            "target": { "name": "agent_debug_offscreen", "kind": ["example"] },
+            "executable": binary,
+            "executableSha256": file_sha256(&binary).unwrap(),
+        });
+        record_host_artifact(&mut artifact, "").unwrap();
+        assert!(artifact["hostLibrary"].is_null());
+        verify_runtime_artifact(&artifact).unwrap();
+
+        fs::write(artifact["executable"].as_str().unwrap(), b"offscreen-v2").unwrap();
         assert_eq!(
             verify_runtime_artifact(&artifact).unwrap_err().code,
             "desktop_artifact_changed"

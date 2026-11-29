@@ -4,7 +4,7 @@ use std::path::Path;
 
 use walkdir::WalkDir;
 
-use crate::{repo_root, Result, XtaskError};
+use crate::{Result, XtaskError, repo_root};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GitPin {
@@ -82,13 +82,13 @@ fn validate_pins(pins: &[GitPin]) -> Result {
                 ),
             ));
         }
-        if let Some(previous) = revisions.insert(&pin.source, &pin.revision) {
-            if previous != pin.revision {
-                return Err(XtaskError::failure(
-                    "git_dependency_revision_mismatch",
-                    format!("{} uses both {previous} and {}", pin.source, pin.revision),
-                ));
-            }
+        if let Some(previous) = revisions.insert(&pin.source, &pin.revision)
+            && previous != pin.revision
+        {
+            return Err(XtaskError::failure(
+                "git_dependency_revision_mismatch",
+                format!("{} uses both {previous} and {}", pin.source, pin.revision),
+            ));
         }
     }
     Ok(())

@@ -2,117 +2,77 @@
 resolver = "2"
 members = [
     "crates/lilia-contracts",
-    "crates/lilia-kernel",
-    "crates/lilia-platform",
-    "crates/lilia-core",
-    "crates/lilia-client",
     "crates/lilia-storage",
-    "crates/lilia-agent",
-    "crates/lilia-service",
-    "crates/features/lilia-feature-agent-session",
-    "crates/features/lilia-feature-architecture",
-    "crates/features/lilia-feature-automation",
-    "crates/features/lilia-feature-coding",
-    "crates/features/lilia-feature-composer",
-    "crates/features/lilia-feature-document",
-    "crates/features/lilia-feature-extensions",
-    "crates/features/lilia-feature-github",
-    "crates/features/lilia-feature-import",
-    "crates/features/lilia-feature-hooks",
-    "crates/features/lilia-feature-memory",
-    "crates/features/lilia-feature-project",
-    "crates/features/lilia-feature-provider",
-    "crates/features/lilia-feature-roadmap",
-    "crates/features/lilia-feature-suggestions",
-    "crates/features/lilia-feature-task",
-    "crates/features/lilia-feature-terminal",
-    "crates/features/lilia-feature-timeline",
-    "crates/features/lilia-feature-remote",
-    "crates/features/lilia-feature-update",
-    "crates/features/lilia-feature-usage",
-    "crates/features/lilia-feature-worktree",
-    "crates/features/lilia-feature-workspace",
-    "apps/service",
+    "crates/lilia-platform",
+    "crates/lilia-harness",
+    "crates/plugins/lilia-plugin-workspace",
+    "crates/plugins/lilia-plugin-coding",
+    "crates/plugins/lilia-plugin-terminal",
+    "crates/plugins/lilia-plugin-ptc",
+    "crates/plugins/lilia-plugin-creator",
+    "crates/plugins/lilia-plugin-browser",
+    "crates/plugins/lilia-plugin-remote",
     "apps/desktop",
+    "apps/service",
     "xtask",
 ]
 default-members = ["apps/desktop"]
 
 [workspace.package]
-edition = "2021"
+edition = "2024"
+rust-version = "1.98"
 license = "MIT"
 version = "0.1.0"
 
 [workspace.dependencies]
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.150"
-sha2 = "0.10.9"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.11.0"
 tempfile = "3.27.0"
 thiserror = "2.0"
-uuid = { version = "1.23.4", features = ["v4"] }
+uuid = { version = "1.26", features = ["v4", "serde"] }
 url = "2.5.8"
+tokio = { version = "1.53", features = ["rt", "rt-multi-thread", "macros", "net", "time", "io-util", "sync", "fs"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+
+# LiliaCode v2 crates
 lilia-contracts = { path = "crates/lilia-contracts" }
-lilia-kernel = { path = "crates/lilia-kernel" }
-lilia-platform = { path = "crates/lilia-platform" }
-lilia-core = { path = "crates/lilia-core" }
-lilia-client = { path = "crates/lilia-client" }
 lilia-storage = { path = "crates/lilia-storage" }
-lilia-agent = { path = "crates/lilia-agent" }
-lilia-service = { path = "crates/lilia-service" }
-lilia-feature-agent-session = { path = "crates/features/lilia-feature-agent-session" }
-lilia-feature-architecture = { path = "crates/features/lilia-feature-architecture" }
-lilia-feature-automation = { path = "crates/features/lilia-feature-automation" }
-lilia-feature-coding = { path = "crates/features/lilia-feature-coding" }
-lilia-feature-composer = { path = "crates/features/lilia-feature-composer" }
-lilia-feature-document = { path = "crates/features/lilia-feature-document" }
-lilia-feature-extensions = { path = "crates/features/lilia-feature-extensions" }
-lilia-feature-github = { path = "crates/features/lilia-feature-github" }
-lilia-feature-import = { path = "crates/features/lilia-feature-import" }
-lilia-feature-hooks = { path = "crates/features/lilia-feature-hooks" }
-lilia-feature-memory = { path = "crates/features/lilia-feature-memory" }
-lilia-feature-project = { path = "crates/features/lilia-feature-project" }
-lilia-feature-provider = { path = "crates/features/lilia-feature-provider" }
-lilia-feature-roadmap = { path = "crates/features/lilia-feature-roadmap" }
-lilia-feature-suggestions = { path = "crates/features/lilia-feature-suggestions" }
-lilia-feature-task = { path = "crates/features/lilia-feature-task" }
-lilia-feature-terminal = { path = "crates/features/lilia-feature-terminal" }
-lilia-feature-timeline = { path = "crates/features/lilia-feature-timeline" }
-lilia-feature-remote = { path = "crates/features/lilia-feature-remote" }
-lilia-feature-update = { path = "crates/features/lilia-feature-update" }
-lilia-feature-usage = { path = "crates/features/lilia-feature-usage" }
-lilia-feature-worktree = { path = "crates/features/lilia-feature-worktree" }
-lilia-feature-workspace = { path = "crates/features/lilia-feature-workspace" }
-# Mutsuki pin mode: PATH (sibling checkout) vs GIT (release rev).
-# See docs/design/mutsuki-dependency-pin.md — switch all entries together.
-# GIT mode (default): pin https://github.com/sena-nana/Mutsuki.git @ bb728d20e89ef65dffda882c70e5c9f70ee48b11
-mutsuki-runtime-contracts = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-runtime-contracts" }
-mutsuki-runtime-core = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-runtime-core" }
-mutsuki-runtime-host = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-runtime-host" }
-mutsuki-runtime-sdk = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-runtime-sdk" }
-mutsuki-agent-adapter-api = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-agent-adapter-api" }
-mutsuki-agent-adapter-anthropic = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-agent-adapter-anthropic" }
-mutsuki-agent-adapter-openai = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-agent-adapter-openai" }
-mutsuki-agent-bundle = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-agent-bundle" }
-mutsuki-agent-client = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-agent-client" }
-mutsuki-agent-contracts = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-agent-contracts" }
-mutsuki-agent-plugin-code-index = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-agent-plugin-code-index" }
-mutsuki-agent-plugin-computer-use = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-agent-plugin-computer-use" }
-mutsuki-agent-plugin-git = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-agent-plugin-git" }
-mutsuki-agent-plugin-lsp = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-agent-plugin-lsp" }
-mutsuki-agent-plugin-mcp = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-agent-plugin-mcp" }
-mutsuki-agent-runtime = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-agent-runtime" }
-mutsuki-agent-sdk = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-agent-sdk" }
-mutsuki-agent-testkit = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-agent-testkit" }
-mutsuki-plugin-agent-memory-router = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11", package = "mutsuki-plugin-agent-memory-router" }
-# PATH mode (local sibling; comment GIT block above, uncomment all together):
-# mutsuki-runtime-contracts = { path = "../MutsukiCore/crates/mutsuki-runtime-contracts" }
-# mutsuki-agent-adapter-anthropic = { path = "../MutsukiCore/kits/agent/crates/mutsuki-agent-adapter-anthropic" }
-# …mirror every mutsuki-* entry to the same sibling path…
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time", "io-util"] }
-reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "rustls"] }
-rusqlite = { version = "0.39", features = ["bundled"] }
-portable-pty = "0.9.0"
-vt100 = "0.16.2"
+lilia-platform = { path = "crates/lilia-platform" }
+lilia-harness = { path = "crates/lilia-harness" }
+lilia-plugin-browser = { path = "crates/plugins/lilia-plugin-browser" }
+lilia-plugin-coding = { path = "crates/plugins/lilia-plugin-coding" }
+lilia-plugin-creator = { path = "crates/plugins/lilia-plugin-creator" }
+lilia-plugin-ptc = { path = "crates/plugins/lilia-plugin-ptc" }
+lilia-plugin-remote = { path = "crates/plugins/lilia-plugin-remote" }
+lilia-plugin-terminal = { path = "crates/plugins/lilia-plugin-terminal" }
+lilia-plugin-workspace = { path = "crates/plugins/lilia-plugin-workspace" }
+
+# Mutsuki (pinned immutable Git revision)
+mutsuki-runtime-contracts = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-runtime-contracts" }
+mutsuki-runtime-core = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-runtime-core" }
+mutsuki-runtime-host = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-runtime-host" }
+mutsuki-runtime-sdk = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-runtime-sdk" }
+mutsuki-plugin-api = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-plugin-api" }
+mutsuki-plugin-host = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-plugin-host" }
+mutsuki-service-runtime = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-service-runtime" }
+mutsuki-agent-contracts = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-agent-contracts" }
+mutsuki-agent-services = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-agent-services" }
+mutsuki-agent-local-engine = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-agent-local-engine" }
+mutsuki-agent-sdk = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-agent-sdk" }
+mutsuki-agent-ext-api = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-agent-ext-api" }
+mutsuki-agent-bundle = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-agent-bundle" }
+mutsuki-agent-adapter-api = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-agent-adapter-api" }
+mutsuki-agent-adapter-openai = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-agent-adapter-openai" }
+mutsuki-agent-adapter-anthropic = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-agent-adapter-anthropic" }
+mutsuki-agent-client = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-agent-client" }
+mutsuki-agent-testkit = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "949793af367a900a5b69459e5cc52d5b71ee690e", package = "mutsuki-agent-testkit" }
+
+# NanaUI (pinned immutable Git revision)
+nana-ui = { git = "https://github.com/sena-nana/NanaUI.git", rev = "036d62460763aa0d9c10099da7f65b693a632125", features = ["full", "icons-tabler", "view-macro"] }
+nana-ui-platform = { git = "https://github.com/sena-nana/NanaUI.git", rev = "036d62460763aa0d9c10099da7f65b693a632125", package = "nana-ui-platform" }
+nana-ui-devtools = { git = "https://github.com/sena-nana/NanaUI.git", rev = "036d62460763aa0d9c10099da7f65b693a632125", features = ["offscreen", "headless-host"] }
 
 [profile.dev]
 debug = "line-tables-only"

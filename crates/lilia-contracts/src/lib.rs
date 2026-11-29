@@ -35,8 +35,9 @@ pub use artifact::{
     ProjectAssetKind, ProjectAssetProposalStatus,
 };
 pub use assistant::{
-    auto_context_thresholds_for_scale, auto_model_for_provider_family_tier,
-    auto_preset_for_context_scale, auto_preset_for_workflow_type, auto_reasoning_effort_for_preset,
+    AutoTurnDecisionTierPolicy, ModelSelectionContextThresholds, auto_context_thresholds_for_scale,
+    auto_model_for_provider_family_tier, auto_preset_for_context_scale,
+    auto_preset_for_workflow_type, auto_reasoning_effort_for_preset,
     auto_reasoning_effort_for_tier, auto_turn_decision_request_instruction,
     auto_turn_decision_system_instruction, auto_turn_decision_tier_policy, builtin_preset_label,
     context_compaction_request_instruction, context_compaction_success_message,
@@ -44,7 +45,7 @@ pub use assistant::{
     prompt_optimize_request_instruction, prompt_optimize_requirements,
     prompt_optimize_system_instruction, prompt_router_request_instruction,
     prompt_router_requirements, prompt_router_scenarios, prompt_router_system_instruction,
-    tier_for_preset, AutoTurnDecisionTierPolicy, ModelSelectionContextThresholds,
+    tier_for_preset,
 };
 pub use attachment::{
     ChatAttachment, ChatAttachmentDirectoryMeta, ChatAttachmentKind, ChatContextSearchMatch,
@@ -56,8 +57,8 @@ pub use automation::{
 };
 pub use binding::{AgentSessionBinding, AgentSessionRef};
 pub use browser::{
-    is_opaque_browser_resource_ref, BrowserControl, BrowserOperation, BrowserPage, BrowserRequest,
-    BrowserScope, BrowserState, BrowserTarget, BROWSER_CONTRACT_JSON,
+    BROWSER_CONTRACT_JSON, BrowserControl, BrowserOperation, BrowserPage, BrowserRequest,
+    BrowserScope, BrowserState, BrowserTarget, is_opaque_browser_resource_ref,
 };
 pub use browser::{
     BrowserHostDecision, BrowserHostRequest, BrowserHostRequestKind, BrowserTabRestoration,
@@ -71,18 +72,18 @@ pub use conversation::{ChatConversationReference, ProductConversation, ProductCo
 pub use entity::{ProductEntity, ProductEntityKind};
 pub use error::{ConflictKind, ProductError, ProductResult};
 pub use execution::ExecutionPermission;
-pub use frontend_contract::{product_event_name, PRODUCT_CORE_FRONTEND_CONTRACT_JSON};
+pub use frontend_contract::{PRODUCT_CORE_FRONTEND_CONTRACT_JSON, product_event_name};
 pub use handoff::{
-    LiliaCodeTaskHandoff, LiliaCodeTaskHandoffKind, ProductTaskHandoffImport,
-    ProductTaskHandoffRecord, PullRequestHandoffContext, TaskHandoffRepository, TaskHandoffSource,
-    WorkflowHandoffContext, LILIA_CODE_TASK_HANDOFF_PROTOCOL, LILIA_CODE_TASK_HANDOFF_VERSION,
+    LILIA_CODE_TASK_HANDOFF_PROTOCOL, LILIA_CODE_TASK_HANDOFF_VERSION, LiliaCodeTaskHandoff,
+    LiliaCodeTaskHandoffKind, ProductTaskHandoffImport, ProductTaskHandoffRecord,
+    PullRequestHandoffContext, TaskHandoffRepository, TaskHandoffSource, WorkflowHandoffContext,
 };
 pub use ids::{
     ArtifactId, AssignmentId, BindingId, ConversationId, MilestoneId, ProjectAssetId, ProjectId,
     TaskId, WorkflowId, WorkflowRunId,
 };
 pub use memory::{
-    memory_scope_display, MemoryScopeDisplay, MemoryTurnInjection, MEMORY_TURN_INJECTION_CONTRACT,
+    MEMORY_TURN_INJECTION_CONTRACT, MemoryScopeDisplay, MemoryTurnInjection, memory_scope_display,
 };
 pub use milestone::{ProductMilestone, ProductMilestoneStatus};
 pub use project::{
@@ -92,25 +93,24 @@ pub use project::{
     ProjectSettings,
 };
 pub use projection::{
-    ArtifactProjection, PendingProjection, PendingProjectionStatus, ProductApprovalDecision,
-    ProjectionEventId, TimelineProjectionCommand, TimelineProjectionCursor,
-    TimelineProjectionEvent, TimelineProjectionPage, TodoProjection, PRODUCT_TIMELINE_STORE_ID,
-    TIMELINE_UI_CACHE_KIND,
+    ArtifactProjection, PRODUCT_TIMELINE_STORE_ID, PendingProjection, PendingProjectionStatus,
+    ProductApprovalDecision, ProjectionEventId, TIMELINE_UI_CACHE_KIND, TimelineProjectionCommand,
+    TimelineProjectionCursor, TimelineProjectionEvent, TimelineProjectionPage, TodoProjection,
 };
 pub use revision::{ExpectedRevision, ProductRevision};
 pub use secret::Secret;
 pub use sidebar::{
+    SIDEBAR_NAVIGATION_EXTENSION_ID, SIDEBAR_NAVIGATION_SCHEMA_VERSION,
     SidebarNavigationContribution, SidebarNavigationContributionError,
     SidebarNavigationContributionSet, SidebarNavigationIcon, SidebarNavigationTarget,
-    SIDEBAR_NAVIGATION_EXTENSION_ID, SIDEBAR_NAVIGATION_SCHEMA_VERSION,
 };
 pub use task::{
-    ProductTask, ProductTaskArchiveConversationEntry, ProductTaskArchiveInput,
-    ProductTaskArchiveOutcome, ProductTaskMoveInput, ProductTaskMoveOutcome, ProductTaskPriority,
-    ProductTaskReorderEntry, ProductTaskReorderOutcome, ProductTaskStatus, TaskDependencyGraph,
-    TaskDependencyRule, AGENT_TODO_PROMOTION_REQUIRED,
+    AGENT_TODO_PROMOTION_REQUIRED, ProductTask, ProductTaskArchiveConversationEntry,
+    ProductTaskArchiveInput, ProductTaskArchiveOutcome, ProductTaskMoveInput,
+    ProductTaskMoveOutcome, ProductTaskPriority, ProductTaskReorderEntry,
+    ProductTaskReorderOutcome, ProductTaskStatus, TaskDependencyGraph, TaskDependencyRule,
 };
-pub use terminal::{TerminalCellColor, TerminalGridCell, TERMINAL_GRID_CONTRACT_JSON};
+pub use terminal::{TERMINAL_GRID_CONTRACT_JSON, TerminalCellColor, TerminalGridCell};
 pub use workflow::{
     AssignmentStatus, LiliaAgentWorkflow, LiliaReviewTarget, ProductAssignment, ProductWorkflow,
     ProductWorkflowRun, ProductWorkflowRunStatus, ProductWorkflowStatus,

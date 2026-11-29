@@ -1,0 +1,21 @@
+[package]
+name = "lilia-plugin-creator"
+description = "LiliaCode user plugin scaffolding, validation, runtime introspection, and Mutsuki scope reload plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lilia-plugin-workspace = { path = "../lilia-plugin-workspace" }
+mutsuki-agent-contracts = { workspace = true }
+mutsuki-agent-sdk = { workspace = true }
+mutsuki-agent-services = { workspace = true }
+mutsuki-runtime-contracts = { workspace = true }
+mutsuki-runtime-host = { workspace = true }
+mutsuki-runtime-sdk = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

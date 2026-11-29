@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use lilia_contracts::{ProductError, ProductResult};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 const MIGRATION: &str = r#"

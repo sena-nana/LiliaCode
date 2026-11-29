@@ -1,0 +1,221 @@
+use std::sync::Arc;
+
+use nana_ui::ButtonKind;
+use nana_ui::runtime::view::{
+    IntoView, Store, StoreList, StorePath, divider, empty_state, labeled_value, status_badge, text,
+    when, widget,
+};
+use nana_ui::runtime::{
+    Activate, AlignSpec, Button, ControlSize, LengthSpec, SemanticColorRole, Stack, StatusTone,
+    Text,
+};
+use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
+
+use crate::panels::vertical_fill_scroll;
+use crate::store::{
+    DomainItemRowStoreFields, SubagentRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkbenchTab,
+};
+use crate::view::DesktopMessage;
+
+pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
+    let focus_banner = when(
+        move || !store.activity_focus_id().get().is_empty(),
+        move || {
+            widget(
+                Stack::bar(space::XS)
+                    .align(AlignSpec::Center)
+                    .padding_xy(space::XXXL, space::SM)
+                    .surface(SemanticColorRole::Subtle)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                widget(Text::new("").color(SemanticColorRole::Text).truncating())
+                    .value(move || format!("聚焦子代理: {}", store.activity_focus_id().get())),
+                widget(Stack::spacer()),
+                widget(
+                    Button::new("显示全部")
+                        .kind(ButtonKind::Text)
+                        .size(ControlSize::Small),
+                )
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::OpenActivityDetail {
+                        tab: WorkbenchTab::Subagents,
+                        focus_id: None,
+                    });
+                }),
+            ))
+        },
+    );
+
+    let domain_summary = widget(
+        Stack::column(space::SM)
+            .padding_xy(space::XXL, space::XL)
+            .surface(SemanticColorRole::Surface)
+            .border(SemanticColorRole::BorderSoft, 1.0)
+            .radius(RadiusTier::Md)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            Text::new("任务产出统计")
+                .role(TypeRole::Hint)
+                .weight(TextWeight::Semibold)
+                .color(SemanticColorRole::Text),
+        ),
+        labeled_value("记忆")
+            .value(move || Arc::<str>::from(store.domain_memory_count().get().to_string()))
+            .compact(true),
+        labeled_value("里程碑")
+            .value(move || Arc::<str>::from(store.domain_milestone_count().get().to_string()))
+            .compact(true),
+        labeled_value("工作流")
+            .value(move || Arc::<str>::from(store.domain_workflow_count().get().to_string()))
+            .compact(true),
+        labeled_value("产物")
+            .value(move || Arc::<str>::from(store.domain_asset_count().get().to_string()))
+            .compact(true),
+    ));
+
+    let body = widget(
+        Stack::column(space::XL)
+            .padding_xy(space::XXXL, space::XL)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            Stack::bar(space::SM)
+                .align(AlignSpec::Center)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((
+            widget(
+                Text::new("子代理")
+                    .role(TypeRole::Hint)
+                    .weight(TextWeight::Semibold)
+                    .color(SemanticColorRole::Text),
+            ),
+            widget(Stack::spacer()),
+            status_badge(move || {
+                let count = store.subagents().len();
+                Arc::from(format!("{count} 个子代理"))
+            })
+            .tone(StatusTone::Neutral)
+            .compact(true),
+        )),
+        when(
+            move || store.subagents().is_empty(),
+            || {
+                empty_state("暂无子代理记录")
+                    .message(Some(Arc::from(
+                        "当前会话中委派的子代理运行记录将显示在此处。",
+                    )))
+                    .compact(true)
+            },
+        ),
+        store
+            .subagents()
+            .keyed(|node| node.subagent_id.clone())
+            .each(move |node| {
+                let subagent_id = node.subagent_id().get_untracked();
+                widget(
+                    Stack::column(space::SM)
+                        .padding_xy(space::XXL, space::XL)
+                        .surface(SemanticColorRole::Surface)
+                        .border(SemanticColorRole::BorderSoft, 1.0)
+                        .radius(RadiusTier::Md)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .visible(move || {
+                    let focus = store.activity_focus_id().get();
+                    focus.is_empty() || focus == subagent_id
+                })
+                .children((
+                    widget(
+                        Stack::bar(space::XS)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        widget(
+                            Text::new("")
+                                .weight(TextWeight::Medium)
+                                .color(SemanticColorRole::Text)
+                                .truncating(),
+                        )
+                        .value(node.subagent_id()),
+                        widget(Stack::spacer()),
+                        text(move || format!("{} 个事件", node.event_count().get()))
+                            .foreground(Some(SemanticColorRole::Muted)),
+                        status_badge(move || {
+                            let status = node.status().get();
+                            match status.as_str() {
+                                "completed" => Arc::from("已完成"),
+                                "failed" => Arc::from("失败"),
+                                "running" => Arc::from("运行中"),
+                                "cancelled" => Arc::from("已取消"),
+                                _ => Arc::from(status),
+                            }
+                        })
+                        .tone(move || match node.status().get().as_str() {
+                            "completed" => StatusTone::Success,
+                            "failed" => StatusTone::Danger,
+                            "running" => StatusTone::Info,
+                            "cancelled" => StatusTone::Warning,
+                            _ => StatusTone::Neutral,
+                        })
+                        .compact(true),
+                    )),
+                    widget(Text::new("").color(SemanticColorRole::Muted).truncating())
+                        .value(move || format!("父级事件: {}", node.parent_event_id().get()))
+                        .visible(move || !node.parent_event_id().get().is_empty()),
+                    text(node.summary()).foreground(Some(SemanticColorRole::Muted)),
+                ))
+            })
+            .gap(space::MD),
+        divider(),
+        domain_summary,
+        when(
+            move || store.domain_items().is_empty(),
+            || {
+                empty_state("暂无已记录的记忆、里程碑或工作流")
+                    .message(Some(Arc::from(
+                        "任务执行过程中沉淀的结构化记录将显示在此处。",
+                    )))
+                    .compact(true)
+            },
+        ),
+        store
+            .domain_items()
+            .keyed(|item| item.id.clone())
+            .each(|item| {
+                widget(
+                    Stack::bar(space::XS)
+                        .align(AlignSpec::Center)
+                        .padding_xy(space::XS, 2.0)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    status_badge(move || match item.kind().get().as_str() {
+                        "Memory" => Arc::from("记忆"),
+                        "Milestone" => Arc::from("里程碑"),
+                        "Workflow" => Arc::from("工作流"),
+                        other => Arc::from(other.to_string()),
+                    })
+                    .tone(StatusTone::Info)
+                    .compact(true),
+                    widget(Text::new("").color(SemanticColorRole::Text).truncating())
+                        .value(item.title()),
+                    widget(Stack::spacer()),
+                    status_badge(move || Arc::<str>::from(item.status().get()))
+                        .tone(StatusTone::Neutral)
+                        .compact(true),
+                ))
+            }),
+    ));
+
+    widget(Stack::fill_column(0.0).min_width(LengthSpec::Px(0.0))).children((
+        focus_banner,
+        widget(vertical_fill_scroll("子代理与产出")).children(body),
+    ))
+}

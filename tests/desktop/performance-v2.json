@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 2,
+  "fixtureId": "v2-perf",
+  "projectId": "v2-perf-project",
+  "taskId": "v2-perf-task",
+  "bindingId": "v2-perf-binding",
+  "sessionId": "v2-perf-session",
+  "events": 1000
+}

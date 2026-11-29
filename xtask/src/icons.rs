@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use image::imageops::FilterType;
 
-use crate::{repo_root, Result, XtaskError};
+use crate::{Result, XtaskError, repo_root};
 
 pub fn run(source: Option<&str>) -> Result {
     let root = repo_root()?;

@@ -1,0 +1,1258 @@
+use std::collections::HashSet;
+
+use lilia_harness::{
+    AgentMessage, AgentRole, BrowserControl, BrowserHostRequest, BrowserHostRequestKind,
+    BrowserState, DiffLine, DomainSummary, GitDiffResult, GitStatusSnapshot, LiliaMode,
+    LiliaProviderProfile, LiliaTrajectoryView, PairedDeviceSummary, PermissionRequest, ProductTask,
+    ProductTaskStatus, Project, RemoteControlStatus, RuntimeIntrospection, RuntimeScopeSummary,
+    SubagentNode, UserPluginSummary, redact_url,
+};
+use nana_ui::runtime::view::{Store, StorePath};
+
+use crate::timeline::{TimelineEntryRow, timeline_entries_from_harness};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WorkbenchTab {
+    #[default]
+    Conversation,
+    Diff,
+    Files,
+    Terminal,
+    Subagents,
+    Browser,
+    Plugins,
+    Settings,
+}
+
+impl WorkbenchTab {
+    pub const ALL: [Self; 8] = [
+        Self::Conversation,
+        Self::Diff,
+        Self::Files,
+        Self::Terminal,
+        Self::Subagents,
+        Self::Browser,
+        Self::Plugins,
+        Self::Settings,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Conversation => "Conversation",
+            Self::Diff => "Diff",
+            Self::Files => "Files",
+            Self::Terminal => "Terminal",
+            Self::Subagents => "Subagents",
+            Self::Browser => "Browser",
+            Self::Plugins => "Plugins",
+            Self::Settings => "Settings",
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Conversation => "conversation",
+            Self::Diff => "diff",
+            Self::Files => "files",
+            Self::Terminal => "terminal",
+            Self::Subagents => "subagents",
+            Self::Browser => "browser",
+            Self::Plugins => "plugins",
+            Self::Settings => "settings",
+        }
+    }
+
+    pub const fn is_full_page(self) -> bool {
+        matches!(self, Self::Settings | Self::Plugins)
+    }
+
+    pub const fn is_inspector_detail(self) -> bool {
+        matches!(
+            self,
+            Self::Diff | Self::Files | Self::Terminal | Self::Subagents | Self::Browser
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+    Providers,
+    Remote,
+    Telemetry,
+}
+
+impl SettingsSection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Appearance => "appearance",
+            Self::Providers => "providers",
+            Self::Remote => "remote",
+            Self::Telemetry => "telemetry",
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Appearance => "外观",
+            Self::Providers => "模型服务",
+            Self::Remote => "远程控制",
+            Self::Telemetry => "运行概览",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct WorkspaceFileEntryRow {
+    pub path: String,
+    pub name: String,
+    pub parent_path: String,
+    pub is_dir: bool,
+    pub depth: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct ProjectRow {
+    pub id: String,
+    pub name: String,
+    pub workspace_path: String,
+}
+
+impl ProjectRow {
+    pub fn from_project(project: &Project) -> Self {
+        Self {
+            id: project.id.as_str().to_owned(),
+            name: project.name.clone(),
+            workspace_path: project
+                .workspace_path
+                .clone()
+                .unwrap_or_else(|| String::from("Unbound workspace")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct TaskRow {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    pub status: String,
+}
+
+impl TaskRow {
+    pub fn from_task(task: &ProductTask) -> Self {
+        Self {
+            id: task.id.as_str().to_owned(),
+            project_id: task
+                .project_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned())
+                .unwrap_or_default(),
+            title: task.title.clone(),
+            status: task_status_label(task.status).to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct MessageRow {
+    pub id: String,
+    pub role_label: String,
+    pub content: String,
+    pub tool_summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct ApprovalRow {
+    pub session_id: String,
+    pub turn_id: String,
+    pub action_id: String,
+    pub tool: String,
+    pub summary: String,
+    pub version: u64,
+}
+
+impl ApprovalRow {
+    pub fn from_request(request: &PermissionRequest) -> Self {
+        Self {
+            session_id: request.session_id.clone(),
+            turn_id: request.turn_id.clone(),
+            action_id: request.action_id.clone(),
+            tool: request.tool.clone(),
+            summary: request.summary.clone(),
+            version: request.version,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct TrajectoryRow {
+    pub sequence: u64,
+    pub source_kind: String,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct GitStatusEntryRow {
+    pub id: String,
+    pub bucket: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct DiffLineRow {
+    pub id: String,
+    pub kind: String,
+    pub prefix: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct DiffHunkRow {
+    pub id: String,
+    pub header: String,
+    pub lines: Vec<DiffLineRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct DiffFileRow {
+    pub path: String,
+    pub is_binary: bool,
+    pub hunk_count: usize,
+    pub hunks: Vec<DiffHunkRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct TerminalRecordRow {
+    pub id: String,
+    pub call_summary: String,
+    pub exit_label: String,
+    pub is_error: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct SubagentRow {
+    pub subagent_id: String,
+    pub parent_event_id: String,
+    pub status: String,
+    pub summary: String,
+    pub event_count: usize,
+}
+
+impl SubagentRow {
+    pub fn from_node(node: &SubagentNode) -> Self {
+        Self {
+            subagent_id: node.subagent_id.clone(),
+            parent_event_id: node.parent_event_id.clone().unwrap_or_default(),
+            status: node.status_label().to_owned(),
+            summary: node.summary.clone(),
+            event_count: node.event_count,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct DomainItemRow {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct ProviderProfileRow {
+    pub id: String,
+    pub label: String,
+    pub protocol_family: String,
+    pub endpoint: String,
+    pub model: String,
+    pub credential_key: String,
+    pub is_default: bool,
+}
+
+impl ProviderProfileRow {
+    pub fn from_profile(profile: &LiliaProviderProfile) -> Self {
+        Self {
+            id: profile.id.clone(),
+            label: profile.label.clone(),
+            protocol_family: profile.protocol_family.clone(),
+            endpoint: profile.endpoint.clone(),
+            model: profile.model.clone(),
+            credential_key: profile.credential_key.clone(),
+            is_default: profile.is_default,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct RuntimeScopeRow {
+    pub scope_id: String,
+    pub plugin_id: String,
+    pub generation: u64,
+    pub state: String,
+}
+
+impl RuntimeScopeRow {
+    pub fn from_summary(summary: &RuntimeScopeSummary) -> Self {
+        Self {
+            scope_id: summary.scope_id.clone(),
+            plugin_id: summary.plugin_id.clone(),
+            generation: summary.generation,
+            state: summary.state.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct RuntimeToolRow {
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct ContextProviderRow {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct UserPluginRow {
+    pub plugin_id: String,
+    pub name: String,
+    pub version: String,
+    pub path: String,
+    pub valid: bool,
+    pub errors_summary: String,
+}
+
+impl UserPluginRow {
+    pub fn from_summary(summary: &UserPluginSummary) -> Self {
+        Self {
+            plugin_id: summary.plugin_id.clone(),
+            name: summary.name.clone(),
+            version: summary.version.clone(),
+            path: summary.path.clone(),
+            valid: summary.valid,
+            errors_summary: summary.errors.join("\n"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct BrowserTabRow {
+    pub key: String,
+    pub project_id: String,
+    pub task_id: String,
+    pub tab_id: String,
+    pub control_label: String,
+    pub is_human_control: bool,
+    pub title: String,
+    pub safe_url: String,
+    pub lifecycle: u64,
+    pub page_version: u64,
+    pub target_count: usize,
+    pub screenshot_artifact: String,
+}
+
+impl BrowserTabRow {
+    pub fn from_state(state: &BrowserState) -> Self {
+        let project_id = state.scope.project_id.as_str().to_owned();
+        let task_id = state.scope.task_id.as_str().to_owned();
+        let tab_id = state.scope.tab_id.clone();
+        let (control_label, is_human_control) = match state.control {
+            BrowserControl::Agent => (String::from("Agent"), false),
+            BrowserControl::Human => (String::from("Human"), true),
+        };
+        let title = if state.page.title.trim().is_empty() {
+            tab_id.clone()
+        } else {
+            state.page.title.clone()
+        };
+        let safe_url = redact_url(&state.page.url);
+        Self {
+            key: format!("{project_id}:{task_id}:{tab_id}"),
+            project_id,
+            task_id,
+            tab_id,
+            control_label,
+            is_human_control,
+            title,
+            safe_url,
+            lifecycle: state.lifecycle,
+            page_version: state.page_version,
+            target_count: state.page.targets.len(),
+            screenshot_artifact: state.page.screenshot_artifact.clone().unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct BrowserHostRequestRow {
+    pub id: u64,
+    pub scope_label: String,
+    pub kind_label: String,
+    pub detail: String,
+    pub lifecycle: u64,
+    pub page_version: u64,
+}
+
+impl BrowserHostRequestRow {
+    pub fn from_request(request: &BrowserHostRequest) -> Self {
+        let scope_label = format!(
+            "{}:{}:{}",
+            request.scope.project_id.as_str(),
+            request.scope.task_id.as_str(),
+            request.scope.tab_id
+        );
+        let (kind_label, detail) = match &request.kind {
+            BrowserHostRequestKind::Download { suggested_filename } => (
+                String::from("Download"),
+                format!("File: {suggested_filename}"),
+            ),
+            BrowserHostRequestKind::Upload { multiple } => (
+                String::from("Upload"),
+                if *multiple {
+                    String::from("Multiple files requested")
+                } else {
+                    String::from("Single file requested")
+                },
+            ),
+            BrowserHostRequestKind::NewWindow { url } => (
+                String::from("New Window"),
+                format!("Target: {}", redact_url(url)),
+            ),
+        };
+        Self {
+            id: request.id,
+            scope_label,
+            kind_label,
+            detail,
+            lifecycle: request.lifecycle,
+            page_version: request.page_version,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct RemoteDeviceRow {
+    pub device_id: String,
+    pub device_name: String,
+    pub paired_at_unix_ms: u64,
+    pub last_seen_unix_ms: u64,
+}
+
+impl RemoteDeviceRow {
+    pub fn from_summary(summary: &PairedDeviceSummary) -> Self {
+        Self {
+            device_id: summary.device_id.clone(),
+            device_name: summary.device_name.clone(),
+            paired_at_unix_ms: summary.paired_at_unix_ms,
+            last_seen_unix_ms: summary.last_seen_unix_ms,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TelemetrySnapshot {
+    pub total_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub cache_hit_label: String,
+}
+
+impl TelemetrySnapshot {
+    pub fn from_view(view: Option<&LiliaTrajectoryView>) -> Self {
+        let Some(view) = view else {
+            return Self {
+                total_tokens: 0,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cache_hit_label: String::from("--"),
+            };
+        };
+        let total_tokens = view.total_tokens();
+        let cache_read_tokens = view.cache_read_tokens();
+        let cache_creation_tokens = view.cache_creation_tokens();
+        let cache_hit_label = format_cache_hit_ratio(view.cache_hit_ratio(), total_tokens);
+        Self {
+            total_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            cache_hit_label,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct WorkbenchStore {
+    pub active_mode: String,
+    pub active_tab: WorkbenchTab,
+    pub theme_name: String,
+    pub sidebar_visible: bool,
+    pub sidebar_search: String,
+    pub collapsed_project_ids: Vec<String>,
+    pub active_settings_section: SettingsSection,
+    pub diff_split_layout: bool,
+    pub inspector_visible: bool,
+    pub open_right_cards: Vec<WorkbenchTab>,
+    pub inspector_width_px: u32,
+    pub inspector_user_resized: bool,
+    pub activity_focus_id: String,
+    pub overview_changes_expanded: bool,
+    pub overview_live_expanded: bool,
+    pub overview_outputs_expanded: bool,
+    pub overview_context_expanded: bool,
+    pub active_project_id: String,
+    pub active_task_id: String,
+    pub pending_approval_count: usize,
+    pub timeline_event_count: usize,
+    pub status_text: String,
+    pub toast_message: String,
+    pub toast_tone: String,
+    pub toast_visible: bool,
+    pub draft_prompt: String,
+    pub provider_ready: bool,
+    pub total_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub cache_hit_label: String,
+    pub projects: Vec<ProjectRow>,
+    pub tasks: Vec<TaskRow>,
+    pub workspace_files: Vec<WorkspaceFileEntryRow>,
+    pub selected_file_path: String,
+    pub selected_file_content: String,
+    pub selected_file_truncated: bool,
+    pub messages: Vec<MessageRow>,
+    pub timeline_entries: Vec<TimelineEntryRow>,
+    pub approvals: Vec<ApprovalRow>,
+    pub trajectory: Vec<TrajectoryRow>,
+    pub git_is_repo: bool,
+    pub git_branch: String,
+    pub git_status_summary: String,
+    pub git_diff_truncated: bool,
+    pub git_entries: Vec<GitStatusEntryRow>,
+    pub diff_files: Vec<DiffFileRow>,
+    pub terminal_records: Vec<TerminalRecordRow>,
+    pub subagents: Vec<SubagentRow>,
+    pub domain_memory_count: usize,
+    pub domain_milestone_count: usize,
+    pub domain_workflow_count: usize,
+    pub domain_asset_count: usize,
+    pub domain_items: Vec<DomainItemRow>,
+    pub providers: Vec<ProviderProfileRow>,
+    pub draft_provider_id: String,
+    pub draft_protocol_family: String,
+    pub draft_endpoint: String,
+    pub draft_model: String,
+    pub draft_credential_key: String,
+    pub draft_provider_is_default: bool,
+    pub runtime_active_mode: String,
+    pub runtime_scopes: Vec<RuntimeScopeRow>,
+    pub runtime_tools: Vec<RuntimeToolRow>,
+    pub runtime_context_providers: Vec<ContextProviderRow>,
+    pub user_plugins: Vec<UserPluginRow>,
+    pub draft_plugin_id: String,
+    pub draft_plugin_name: String,
+    pub draft_plugin_description: String,
+    pub browser_available: bool,
+    pub browser_backend_label: String,
+    pub browser_tabs: Vec<BrowserTabRow>,
+    pub browser_host_requests: Vec<BrowserHostRequestRow>,
+    pub remote_host_enabled: bool,
+    pub remote_state_label: String,
+    pub remote_pc_name: String,
+    pub remote_pairing_uri: String,
+    pub remote_devices: Vec<RemoteDeviceRow>,
+}
+
+impl WorkbenchStore {
+    pub fn initial(mode: LiliaMode) -> Self {
+        Self {
+            active_mode: mode.as_str().to_owned(),
+            active_tab: WorkbenchTab::Conversation,
+            theme_name: String::from("dark"),
+            sidebar_visible: true,
+            sidebar_search: String::new(),
+            collapsed_project_ids: Vec::new(),
+            active_settings_section: SettingsSection::Appearance,
+            diff_split_layout: false,
+            inspector_visible: false,
+            open_right_cards: Vec::new(),
+            inspector_width_px: 320,
+            inspector_user_resized: false,
+            activity_focus_id: String::new(),
+            overview_changes_expanded: false,
+            overview_live_expanded: false,
+            overview_outputs_expanded: false,
+            overview_context_expanded: true,
+            active_project_id: String::new(),
+            active_task_id: String::new(),
+            pending_approval_count: 0,
+            timeline_event_count: 0,
+            status_text: format!("Harness ready · Mode: {}", mode.label()),
+            toast_message: String::new(),
+            toast_tone: String::from("info"),
+            toast_visible: false,
+            draft_prompt: String::new(),
+            provider_ready: false,
+            total_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_hit_label: String::from("--"),
+            projects: Vec::new(),
+            tasks: Vec::new(),
+            workspace_files: Vec::new(),
+            selected_file_path: String::new(),
+            selected_file_content: String::new(),
+            selected_file_truncated: false,
+            messages: Vec::new(),
+            timeline_entries: Vec::new(),
+            approvals: Vec::new(),
+            trajectory: Vec::new(),
+            git_is_repo: false,
+            git_branch: String::new(),
+            git_status_summary: String::from("No git repository inspected"),
+            git_diff_truncated: false,
+            git_entries: Vec::new(),
+            diff_files: Vec::new(),
+            terminal_records: Vec::new(),
+            subagents: Vec::new(),
+            domain_memory_count: 0,
+            domain_milestone_count: 0,
+            domain_workflow_count: 0,
+            domain_asset_count: 0,
+            domain_items: Vec::new(),
+            providers: Vec::new(),
+            draft_provider_id: String::new(),
+            draft_protocol_family: String::new(),
+            draft_endpoint: String::new(),
+            draft_model: String::new(),
+            draft_credential_key: String::new(),
+            draft_provider_is_default: true,
+            runtime_active_mode: mode.as_str().to_owned(),
+            runtime_scopes: Vec::new(),
+            runtime_tools: Vec::new(),
+            runtime_context_providers: Vec::new(),
+            user_plugins: Vec::new(),
+            draft_plugin_id: String::new(),
+            draft_plugin_name: String::new(),
+            draft_plugin_description: String::new(),
+            browser_available: false,
+            browser_backend_label: format_browser_backend_label(false, "unavailable"),
+            browser_tabs: Vec::new(),
+            browser_host_requests: Vec::new(),
+            remote_host_enabled: false,
+            remote_state_label: String::from("disabled"),
+            remote_pc_name: String::from("Lilia PC"),
+            remote_pairing_uri: String::new(),
+            remote_devices: Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_persisted(
+        mode: LiliaMode,
+        projects: &[Project],
+        tasks: &[ProductTask],
+        active_project_id: String,
+        active_task_id: String,
+        messages: &[AgentMessage],
+        trajectory_view: Option<&LiliaTrajectoryView>,
+        provider_ready: bool,
+    ) -> Self {
+        let project_rows: Vec<ProjectRow> = projects.iter().map(ProjectRow::from_project).collect();
+        let task_rows: Vec<TaskRow> = tasks.iter().map(TaskRow::from_task).collect();
+        let message_rows = message_rows_from_agent(messages);
+        let timeline_entries =
+            timeline_entries_from_harness(messages, trajectory_view, &HashSet::new());
+        let approval_rows = trajectory_view
+            .map(approval_rows_from_view)
+            .unwrap_or_default();
+        let trajectory = trajectory_view
+            .map(trajectory_rows_from_view)
+            .unwrap_or_default();
+        let terminal_records = terminal_rows_from_task(messages, trajectory_view);
+        let telemetry = TelemetrySnapshot::from_view(trajectory_view);
+        let pending_approval_count = trajectory_view
+            .map(LiliaTrajectoryView::pending_approval_count)
+            .unwrap_or(0);
+        let timeline_event_count = trajectory_view.map(|view| view.total_events).unwrap_or(0);
+        let status_text =
+            build_ready_status(mode, project_rows.len(), task_rows.len(), provider_ready);
+
+        Self {
+            active_mode: mode.as_str().to_owned(),
+            active_tab: WorkbenchTab::Conversation,
+            theme_name: String::from("dark"),
+            sidebar_visible: true,
+            sidebar_search: String::new(),
+            collapsed_project_ids: Vec::new(),
+            active_settings_section: SettingsSection::Appearance,
+            diff_split_layout: false,
+            inspector_visible: false,
+            open_right_cards: Vec::new(),
+            inspector_width_px: 320,
+            inspector_user_resized: false,
+            activity_focus_id: String::new(),
+            overview_changes_expanded: false,
+            overview_live_expanded: !terminal_records.is_empty(),
+            overview_outputs_expanded: false,
+            overview_context_expanded: true,
+            active_project_id,
+            active_task_id,
+            pending_approval_count,
+            timeline_event_count,
+            status_text,
+            toast_message: String::new(),
+            toast_tone: String::from("info"),
+            toast_visible: false,
+            draft_prompt: String::new(),
+            provider_ready,
+            total_tokens: telemetry.total_tokens,
+            cache_read_tokens: telemetry.cache_read_tokens,
+            cache_creation_tokens: telemetry.cache_creation_tokens,
+            cache_hit_label: telemetry.cache_hit_label,
+            projects: project_rows,
+            tasks: task_rows,
+            workspace_files: Vec::new(),
+            selected_file_path: String::new(),
+            selected_file_content: String::new(),
+            selected_file_truncated: false,
+            messages: message_rows,
+            timeline_entries,
+            approvals: approval_rows,
+            trajectory,
+            git_is_repo: false,
+            git_branch: String::new(),
+            git_status_summary: String::from(
+                "Select a project with a workspace to inspect git status",
+            ),
+            git_diff_truncated: false,
+            git_entries: Vec::new(),
+            diff_files: Vec::new(),
+            terminal_records,
+            subagents: Vec::new(),
+            domain_memory_count: 0,
+            domain_milestone_count: 0,
+            domain_workflow_count: 0,
+            domain_asset_count: 0,
+            domain_items: Vec::new(),
+            providers: Vec::new(),
+            draft_provider_id: String::new(),
+            draft_protocol_family: String::new(),
+            draft_endpoint: String::new(),
+            draft_model: String::new(),
+            draft_credential_key: String::new(),
+            draft_provider_is_default: true,
+            runtime_active_mode: mode.as_str().to_owned(),
+            runtime_scopes: Vec::new(),
+            runtime_tools: Vec::new(),
+            runtime_context_providers: Vec::new(),
+            user_plugins: Vec::new(),
+            draft_plugin_id: String::new(),
+            draft_plugin_name: String::new(),
+            draft_plugin_description: String::new(),
+            browser_available: false,
+            browser_backend_label: format_browser_backend_label(false, "unavailable"),
+            browser_tabs: Vec::new(),
+            browser_host_requests: Vec::new(),
+            remote_host_enabled: false,
+            remote_state_label: String::from("disabled"),
+            remote_pc_name: String::from("Lilia PC"),
+            remote_pairing_uri: String::new(),
+            remote_devices: Vec::new(),
+        }
+    }
+}
+
+pub fn build_ready_status(
+    mode: LiliaMode,
+    project_count: usize,
+    task_count: usize,
+    provider_ready: bool,
+) -> String {
+    let provider_label = if provider_ready {
+        "Provider ready"
+    } else {
+        "No model provider configured"
+    };
+    if task_count == 0 {
+        format!(
+            "{provider_label} · Mode: {} · {project_count} project(s), no tasks yet",
+            mode.label()
+        )
+    } else {
+        format!(
+            "{provider_label} · Mode: {} · {project_count} project(s), {task_count} task(s)",
+            mode.label()
+        )
+    }
+}
+
+pub fn format_cache_hit_ratio(ratio: Option<f64>, total_tokens: u64) -> String {
+    match ratio {
+        Some(value) if value.is_finite() => {
+            format!("{:.1}%", (value * 100.0).clamp(0.0, 100.0))
+        }
+        _ if total_tokens > 0 => String::from("0.0%"),
+        _ => String::from("--"),
+    }
+}
+
+pub fn message_rows_from_agent(messages: &[AgentMessage]) -> Vec<MessageRow> {
+    messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            let role_label = match message.role {
+                AgentRole::System => "System",
+                AgentRole::User => "User",
+                AgentRole::Assistant => "Assistant",
+                AgentRole::Tool => "Tool",
+            }
+            .to_owned();
+            let tool_summary = match (&message.role, &message.name) {
+                (AgentRole::Tool, Some(name)) => format!("Tool: {name}"),
+                (AgentRole::Tool, None) => String::from("Tool output"),
+                (_, Some(name)) => name.clone(),
+                (_, None) if !message.parts.is_empty() => {
+                    format!("{} part(s)", message.parts.len())
+                }
+                (_, None) => String::new(),
+            };
+            let content = if message.content.trim().is_empty() && !tool_summary.is_empty() {
+                tool_summary.clone()
+            } else {
+                message.content.clone()
+            };
+            MessageRow {
+                id: format!("msg-{index}"),
+                role_label,
+                content,
+                tool_summary,
+            }
+        })
+        .collect()
+}
+
+pub fn approval_rows_from_view(view: &LiliaTrajectoryView) -> Vec<ApprovalRow> {
+    view.pending_approvals
+        .iter()
+        .map(ApprovalRow::from_request)
+        .collect()
+}
+
+pub fn trajectory_rows_from_view(view: &LiliaTrajectoryView) -> Vec<TrajectoryRow> {
+    let mut rows = Vec::new();
+    let mut used_sequences = HashSet::new();
+    let mut next_fallback = 1_u64;
+
+    for group in &view.groups {
+        for item in &group.items {
+            let mut sequence = item.sequence.unwrap_or(next_fallback);
+            while !used_sequences.insert(sequence) {
+                sequence = sequence.saturating_add(1);
+            }
+            next_fallback = next_fallback.max(sequence.saturating_add(1));
+            rows.push(TrajectoryRow {
+                sequence,
+                source_kind: group.source_kind.clone(),
+                summary: item.summary.clone(),
+            });
+        }
+    }
+
+    rows.sort_by_key(|row| row.sequence);
+    rows
+}
+
+const MAX_GIT_STATUS_ENTRIES: usize = 120;
+const MAX_DIFF_FILES: usize = 60;
+const MAX_DIFF_LINES_PER_FILE: usize = 200;
+
+pub fn git_status_entries_from_snapshot(snapshot: &GitStatusSnapshot) -> Vec<GitStatusEntryRow> {
+    let mut entries = Vec::new();
+    for (bucket, paths) in [
+        ("Staged", &snapshot.staged),
+        ("Unstaged", &snapshot.unstaged),
+        ("Untracked", &snapshot.untracked),
+    ] {
+        let prefix = match bucket {
+            "Staged" => "staged",
+            "Unstaged" => "unstaged",
+            _ => "untracked",
+        };
+        for path in paths {
+            if entries.len() >= MAX_GIT_STATUS_ENTRIES {
+                return entries;
+            }
+            entries.push(GitStatusEntryRow {
+                id: format!("{prefix}:{path}"),
+                bucket: String::from(bucket),
+                path: path.clone(),
+            });
+        }
+    }
+    entries
+}
+
+pub fn git_status_summary_text(snapshot: &GitStatusSnapshot) -> String {
+    if !snapshot.is_git_repo {
+        return String::from("非 Git 仓库");
+    }
+    let branch = snapshot.branch.as_deref().unwrap_or("游离指针");
+    format!(
+        "分支 {branch} · {} 已暂存 · {} 未暂存 · {} 未跟踪",
+        snapshot.staged.len(),
+        snapshot.unstaged.len(),
+        snapshot.untracked.len()
+    )
+}
+
+pub fn diff_file_rows_from_result(diff: &GitDiffResult) -> Vec<DiffFileRow> {
+    diff.files
+        .iter()
+        .take(MAX_DIFF_FILES)
+        .map(|file| {
+            let mut remaining_lines = MAX_DIFF_LINES_PER_FILE;
+            let mut hunks = Vec::new();
+            for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+                if remaining_lines == 0 {
+                    break;
+                }
+                let take_count = hunk.lines.len().min(remaining_lines);
+                remaining_lines -= take_count;
+                let lines = hunk
+                    .lines
+                    .iter()
+                    .take(take_count)
+                    .enumerate()
+                    .map(|(line_idx, line)| {
+                        let (kind, prefix, text) = match line {
+                            DiffLine::Context(text) => ("context", " ", text.as_str()),
+                            DiffLine::Added(text) => ("added", "+", text.as_str()),
+                            DiffLine::Removed(text) => ("removed", "-", text.as_str()),
+                        };
+                        DiffLineRow {
+                            id: format!("{}:{hunk_idx}:{line_idx}", file.path),
+                            kind: kind.to_owned(),
+                            prefix: prefix.to_owned(),
+                            text: text.to_owned(),
+                        }
+                    })
+                    .collect();
+                hunks.push(DiffHunkRow {
+                    id: format!("{}:{hunk_idx}", file.path),
+                    header: hunk.header.clone(),
+                    lines,
+                });
+            }
+            DiffFileRow {
+                path: file.path.clone(),
+                is_binary: file.is_binary,
+                hunk_count: hunks.len(),
+                hunks,
+            }
+        })
+        .collect()
+}
+
+pub fn terminal_rows_from_task(
+    messages: &[AgentMessage],
+    trajectory_view: Option<&LiliaTrajectoryView>,
+) -> Vec<TerminalRecordRow> {
+    let mut rows = Vec::new();
+    let mut seen_calls = 0usize;
+
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != AgentRole::Tool {
+            continue;
+        }
+        let is_named_terminal = message.name.as_deref() == Some("terminal.exec")
+            || message
+                .metadata
+                .as_ref()
+                .and_then(|meta| meta.get("tool"))
+                .and_then(serde_json::Value::as_str)
+                == Some("terminal.exec");
+
+        let parsed_json = serde_json::from_str::<serde_json::Value>(&message.content).ok();
+        let looks_like_terminal_json = parsed_json.as_ref().is_some_and(|val| {
+            val.get("exit_code").is_some()
+                && val.get("stdout").is_some()
+                && val.get("stderr").is_some()
+                && val.get("timed_out").is_some()
+        });
+
+        if !is_named_terminal && !looks_like_terminal_json {
+            continue;
+        }
+
+        seen_calls += 1;
+        let call_summary = message
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.get("call_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(|call_id| format!("terminal.exec ({call_id})"))
+            .unwrap_or_else(|| format!("terminal.exec #{seen_calls}"));
+
+        if let Some(json_out) = parsed_json.filter(|_| looks_like_terminal_json) {
+            let exit_code = json_out
+                .get("exit_code")
+                .and_then(serde_json::Value::as_i64);
+            let timed_out = json_out
+                .get("timed_out")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let truncated = json_out
+                .get("truncated")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let stdout = json_out
+                .get("stdout")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let stderr = json_out
+                .get("stderr")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let duration_ms = json_out
+                .get("duration_ms")
+                .and_then(serde_json::Value::as_u64);
+
+            let exit_label = if timed_out {
+                String::from("Timed out")
+            } else if let Some(code) = exit_code {
+                format!("exit {code}")
+            } else {
+                String::from("exit --")
+            };
+            let is_error =
+                timed_out || exit_code.is_some_and(|code| code != 0) || !stderr.trim().is_empty();
+            let duration_label = match (duration_ms, truncated) {
+                (Some(ms), true) => format!("{ms} ms · truncated"),
+                (Some(ms), false) => format!("{ms} ms"),
+                (None, true) => String::from("truncated"),
+                (None, false) => String::new(),
+            };
+
+            rows.push(TerminalRecordRow {
+                id: format!("term-msg-{index}"),
+                call_summary,
+                exit_label,
+                is_error,
+                stdout,
+                stderr,
+                duration_label,
+            });
+        } else {
+            rows.push(TerminalRecordRow {
+                id: format!("term-msg-{index}"),
+                call_summary,
+                exit_label: String::from("recorded"),
+                is_error: false,
+                stdout: message.content.clone(),
+                stderr: String::new(),
+                duration_label: String::new(),
+            });
+        }
+    }
+
+    if rows.is_empty()
+        && let Some(view) = trajectory_view
+    {
+        for group in &view.groups {
+            if group.source_kind != "tool" {
+                continue;
+            }
+            for (idx, item) in group.items.iter().enumerate() {
+                if item.summary.contains("terminal.exec") {
+                    rows.push(TerminalRecordRow {
+                        id: format!("term-traj-{}-{idx}", item.sequence.unwrap_or(idx as u64)),
+                        call_summary: item.summary.clone(),
+                        exit_label: String::from("trajectory"),
+                        is_error: false,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        duration_label: item.call_id.clone().unwrap_or_default(),
+                    });
+                }
+            }
+        }
+    }
+
+    rows
+}
+
+pub fn subagent_rows_from_nodes(nodes: &[SubagentNode]) -> Vec<SubagentRow> {
+    nodes.iter().map(SubagentRow::from_node).collect()
+}
+
+pub fn domain_item_rows_from_summary(summary: &DomainSummary) -> Vec<DomainItemRow> {
+    let mut items = Vec::new();
+    for item in &summary.memories {
+        items.push(DomainItemRow {
+            id: format!("memory:{}", item.id),
+            kind: String::from("Memory"),
+            title: item.title.clone(),
+            status: item.status.clone(),
+        });
+    }
+    for item in &summary.milestones {
+        items.push(DomainItemRow {
+            id: format!("milestone:{}", item.id),
+            kind: String::from("Milestone"),
+            title: item.title.clone(),
+            status: item.status.clone(),
+        });
+    }
+    for item in &summary.workflows {
+        items.push(DomainItemRow {
+            id: format!("workflow:{}", item.id),
+            kind: String::from("Workflow"),
+            title: item.title.clone(),
+            status: item.status.clone(),
+        });
+    }
+    items
+}
+
+pub fn provider_rows_from_profiles(profiles: &[LiliaProviderProfile]) -> Vec<ProviderProfileRow> {
+    profiles
+        .iter()
+        .map(ProviderProfileRow::from_profile)
+        .collect()
+}
+
+pub fn runtime_scope_rows_from_introspection(
+    introspection: &RuntimeIntrospection,
+) -> Vec<RuntimeScopeRow> {
+    introspection
+        .scopes
+        .iter()
+        .map(RuntimeScopeRow::from_summary)
+        .collect()
+}
+
+pub fn runtime_tool_rows_from_introspection(
+    introspection: &RuntimeIntrospection,
+) -> Vec<RuntimeToolRow> {
+    introspection
+        .registered_tools
+        .iter()
+        .map(|name| RuntimeToolRow { name: name.clone() })
+        .collect()
+}
+
+pub fn context_provider_rows_from_introspection(
+    introspection: &RuntimeIntrospection,
+) -> Vec<ContextProviderRow> {
+    introspection
+        .mounted_context_providers
+        .iter()
+        .map(|id| ContextProviderRow { id: id.clone() })
+        .collect()
+}
+
+pub fn user_plugin_rows_from_summaries(plugins: &[UserPluginSummary]) -> Vec<UserPluginRow> {
+    plugins.iter().map(UserPluginRow::from_summary).collect()
+}
+
+pub fn format_browser_backend_label(available: bool, backend_name: &str) -> String {
+    if !available || backend_name.trim().is_empty() || backend_name == "unavailable" {
+        String::from("Unavailable (no native WebSurface attached)")
+    } else {
+        backend_name.to_owned()
+    }
+}
+
+pub fn browser_tab_rows_from_states(states: &[BrowserState]) -> Vec<BrowserTabRow> {
+    states.iter().map(BrowserTabRow::from_state).collect()
+}
+
+pub fn browser_host_request_rows_from_requests(
+    requests: &[BrowserHostRequest],
+) -> Vec<BrowserHostRequestRow> {
+    requests
+        .iter()
+        .map(BrowserHostRequestRow::from_request)
+        .collect()
+}
+
+pub fn remote_device_rows_from_status(status: &RemoteControlStatus) -> Vec<RemoteDeviceRow> {
+    status
+        .paired_devices
+        .iter()
+        .map(RemoteDeviceRow::from_summary)
+        .collect()
+}
+
+pub fn task_status_label(status: ProductTaskStatus) -> &'static str {
+    match status {
+        ProductTaskStatus::Draft => "Draft",
+        ProductTaskStatus::Waiting => "Waiting",
+        ProductTaskStatus::Running => "Running",
+        ProductTaskStatus::Blocked => "Blocked",
+        ProductTaskStatus::Done => "Done",
+        ProductTaskStatus::Cancelled => "Cancelled",
+    }
+}
+
+pub fn mode_label_zh(mode_id: &str) -> &'static str {
+    match mode_id {
+        "standard" => "标准",
+        "code" => "代码",
+        "minimal" => "精简",
+        "creator" => "创造者",
+        _ => "标准",
+    }
+}
+
+pub fn message_role_label_zh(role: &str) -> &str {
+    match role {
+        "User" => "我",
+        "Assistant" => "LiliaCode",
+        "System" => "系统",
+        "Tool" => "工具",
+        other => other,
+    }
+}
+
+pub const fn fallback_right_card_for_tab(tab: WorkbenchTab) -> WorkbenchTab {
+    if tab.is_inspector_detail() {
+        tab
+    } else {
+        WorkbenchTab::Conversation
+    }
+}
+
+pub fn effective_open_right_cards(store: Store<WorkbenchStore>) -> Vec<WorkbenchTab> {
+    if !store.inspector_visible().get() {
+        return Vec::new();
+    }
+    let open = store.open_right_cards().get();
+    if open.is_empty() {
+        vec![fallback_right_card_for_tab(store.active_tab().get())]
+    } else {
+        open
+    }
+}
+
+pub fn effective_open_right_cards_untracked(store: Store<WorkbenchStore>) -> Vec<WorkbenchTab> {
+    if !store.inspector_visible().get_untracked() {
+        return Vec::new();
+    }
+    let open = store.open_right_cards().get_untracked();
+    if open.is_empty() {
+        vec![fallback_right_card_for_tab(
+            store.active_tab().get_untracked(),
+        )]
+    } else {
+        open
+    }
+}

@@ -7,7 +7,7 @@ use crate::PlatformResult;
 #[cfg(all(windows, not(test)))]
 pub fn set_system_awake(active: bool) -> PlatformResult<()> {
     use windows::Win32::System::Power::{
-        SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
     };
 
     let flags = if active {

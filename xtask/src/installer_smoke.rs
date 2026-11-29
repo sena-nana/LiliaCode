@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{command, run as run_command, Result, XtaskError};
+use crate::{Result, XtaskError, command, run as run_command};
 
 pub fn run(arguments: &[String]) -> Result {
     if !cfg!(target_os = "windows") {

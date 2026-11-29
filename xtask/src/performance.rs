@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::agent_debug::{require_ok, Session};
-use crate::{output, Result, XtaskError};
+use crate::agent_debug::{Session, require_ok, wait_observation};
+use crate::{Result, XtaskError, output};
 
 const SAMPLES: usize = 30;
 const PROCESS_STARTUP_SAMPLES: usize = 5;
@@ -31,6 +31,8 @@ struct Report {
     idle_rss_bytes: u64,
     idle_process_sampling: IdleProcessSampling,
     timeline_event_count: u64,
+    render_mode: &'static str,
+    visual_evidence: &'static str,
     measurement_contract: Value,
     gates: Gates,
     passed: bool,
@@ -82,15 +84,17 @@ impl IdleProcessSampling {
 }
 
 pub fn run() -> Result {
+    run_with_capture(true)
+}
+
+pub fn run_with_capture(capture_enabled: bool) -> Result {
     if !cfg!(any(target_os = "windows", target_os = "macos")) {
         return Err(XtaskError::blocker(
             "desktop_required",
-            "native performance requires macOS or Windows with a real WGPU desktop",
+            "native performance requires macOS or Windows for process CPU/RSS sampling",
         ));
     }
-    crate::agent_debug::require_interactive_desktop_session()?;
     let gates = Gates {
-        // Preserve the existing override name and absolute threshold for compatibility.
         process_startup_ready_p95_ms: env_f64("LILIA_PERFORMANCE_COLD_START_P95_MS", 15_000.0),
         frame_p95_ms: env_f64("LILIA_PERFORMANCE_FRAME_P95_MS", 100.0),
         thousand_timeline_ms: env_f64("LILIA_PERFORMANCE_TIMELINE_MS", 30_000.0),
@@ -98,36 +102,29 @@ pub fn run() -> Result {
         idle_rss_bytes: env_u64("LILIA_PERFORMANCE_IDLE_RSS_BYTES", 1_073_741_824),
     };
 
-    let session = Session::start("performance")?;
+    let mut session = Session::start("performance")?;
+    session.set_capture_enabled(capture_enabled);
     let timeline_started = Instant::now();
     act(
         &session,
         serde_json::json!({
-            "command": "click",
-            "targetId": "lilia.project.equivalence-performance-v1-project"
+            "command": "ui-click",
+            "targetId": "lilia.project.v2-perf-project"
         }),
     )?;
     act(
         &session,
         serde_json::json!({
-            "command": "click",
-            "targetId": "lilia.task.equivalence-performance-v1-task"
+            "command": "ui-click",
+            "targetId": "lilia.task.v2-perf-task"
         }),
     )?;
-    let mut observation = observe(&session)?;
-    while observation
-        .pointer("/observation/timelineHasMoreBefore")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        observation = act(
-            &session,
-            serde_json::json!({
-                "command": "click",
-                "targetId": "lilia.task-session.timeline.load-earlier"
-            }),
-        )?;
-    }
+    let observation = wait_observation(&session, |value| {
+        value
+            .pointer("/observation/timelineEventCount")
+            .and_then(Value::as_u64)
+            == Some(EXPECTED_TIMELINE_EVENTS)
+    })?;
     let timeline_count = observation
         .pointer("/observation/timelineEventCount")
         .and_then(Value::as_u64)
@@ -153,21 +150,23 @@ pub fn run() -> Result {
         )?;
         composer.push(duration_ms(&response, "composer input-frame")?);
     }
-    if !visible(&observation, "lilia.task-session.inspector") {
-        observation = act(
+
+    if !inspector_visible(&session)? {
+        act(
             &session,
             serde_json::json!({
-                "command": "click",
+                "command": "ui-click",
                 "targetId": "lilia.task-session.inspector.toggle"
             }),
         )?;
     }
-    if !visible(&observation, "lilia.task-session.inspector") {
+    if !inspector_visible(&session)? {
         return Err(XtaskError::failure(
             "performance_inspector_missing",
             "inspector did not become visible before resize measurement",
         ));
     }
+
     let mut resize = Vec::with_capacity(SAMPLES);
     for index in 0..SAMPLES {
         let response = act(
@@ -181,7 +180,7 @@ pub fn run() -> Result {
         resize.push(duration_ms(&response, "panel resize-frame")?);
     }
 
-    crate::agent_debug::capture_window(session.pid(), &session.run_dir.join("performance.png"))?;
+    session.capture(&session.run_dir.join("performance.png"))?;
     thread::sleep(Duration::from_secs(5));
     let before = process_sample(session.pid())?;
     let sampling_started = Instant::now();
@@ -207,13 +206,18 @@ pub fn run() -> Result {
     let run_dir = session.run_dir.clone();
     // Each measured process uses the same seeded performance profile. Close the
     // first process before subsequent launches so it does not remain a background load.
+    session.quit()?;
     drop(session);
+
     for _ in 1..PROCESS_STARTUP_SAMPLES {
-        let startup = Session::start("performance")?;
+        let mut startup = Session::start("performance")?;
         startup.verify_runtime_artifact()?;
+        crate::agent_debug::verify_same_binary(&run_dir, &startup.run_dir)?;
         process_startup_ready_ms.push(startup.startup_ms);
         startup_runs.push(startup_evidence(&startup)?);
+        startup.quit()?;
     }
+
     let process_startup_ready_p95_ms = percentile(&process_startup_ready_ms, 0.95)?;
     let composer_frame_p95_ms = percentile(&composer, 0.95)?;
     let panel_resize_frame_p95_ms = percentile(&resize, 0.95)?;
@@ -240,15 +244,21 @@ pub fn run() -> Result {
         idle_rss_bytes,
         idle_process_sampling,
         timeline_event_count: timeline_count,
+        render_mode: "offscreen-wgpu",
+        visual_evidence: if capture_enabled {
+            "captured-offscreen"
+        } else {
+            "not_collected"
+        },
         measurement_contract: serde_json::json!({
-            "startup": "process spawn to debug ready file; same performance-v1 fixture in five isolated homes; excludes build, seeding and artifact verification; not OS-cache-cold or content-first-present latency",
-            "frame": "handler start to primary window_frame_presented; 30 serial operations per category; excludes request transport and dispatch wait; not continuous FPS",
+            "startup": "process spawn to debug ready file; same performance-v2 fixture in five isolated homes; excludes build, seeding and artifact verification; not OS-cache-cold or content-first-present latency",
+            "frame": "handler start to primary window presented; 30 serial operations per category; excludes request transport and dispatch wait; not continuous FPS",
             "percentile": "sorted[ceil((n - 1) * 0.95)]; raw arrays retain acquisition order",
-            "timeline": "project/task selection and pagination until observation reports 1000 loaded events; excludes seeding and startup; not 1000 simultaneous painted rows",
+            "timeline": "project/task selection until observation reports 1000 timeline events; excludes seeding and startup; not 1000 simultaneous painted rows",
             "cpu": "main-process cumulative CPU seconds delta / measured sample-completion interval / available_parallelism * 100; interval includes second process-query latency",
             "rss": "single after-sample main-process resident memory; macOS ps KiB converted to bytes; excludes child processes and GPU memory; not peak RSS",
             "frameRunIndex": 0,
-            "fixture": "tests/desktop/performance-v1.json"
+            "fixture": "tests/desktop/performance-v2.json"
         }),
         gates,
         passed,
@@ -274,6 +284,29 @@ pub fn run() -> Result {
     Ok(())
 }
 
+fn inspector_visible(session: &Session) -> Result<bool> {
+    let observed = act(session, serde_json::json!({ "command": "observe" }))?;
+    if observed.pointer("/observation/inspectorVisible") != Some(&Value::Bool(true)) {
+        return Ok(false);
+    }
+    let snapshot = act(session, serde_json::json!({ "command": "ui-snapshot" }))?;
+    Ok(snapshot_has_target(
+        &snapshot,
+        "lilia.task-session.inspector",
+    ))
+}
+
+fn snapshot_has_target(snapshot: &Value, target: &str) -> bool {
+    snapshot
+        .pointer("/snapshot/targets")
+        .and_then(Value::as_array)
+        .is_some_and(|targets| {
+            targets
+                .iter()
+                .any(|entry| entry["id"].as_str() == Some(target))
+        })
+}
+
 fn startup_evidence(session: &Session) -> Result<Value> {
     let read = |name: &str| -> Result<Value> {
         let path = session.run_dir.join(name);
@@ -296,10 +329,6 @@ fn startup_evidence(session: &Session) -> Result<Value> {
     }))
 }
 
-fn observe(session: &Session) -> Result<Value> {
-    act(session, serde_json::json!({ "command": "observe" }))
-}
-
 fn act(session: &Session, request: Value) -> Result<Value> {
     let command = request
         .get("command")
@@ -308,29 +337,19 @@ fn act(session: &Session, request: Value) -> Result<Value> {
     let response = session.request(&request)?;
     if let Err(error) = require_ok(&response, command) {
         let state = session
-            .request(&serde_json::json!({"command":"ui-observe"}))
+            .request(&serde_json::json!({ "command": "ui-snapshot" }))
             .ok();
         let _ = std::fs::write(
             session.run_dir.join("ui-failure.json"),
             serde_json::to_vec_pretty(
-                &serde_json::json!({"request":request,"response":response,"ui":state}),
+                &serde_json::json!({ "request": request, "response": response, "ui": state }),
             )
             .unwrap_or_default(),
         );
-        let _ = crate::agent_debug::capture_window(
-            session.pid(),
-            &session.run_dir.join("ui-failure.png"),
-        );
+        let _ = session.capture(&session.run_dir.join("ui-failure.png"));
         return Err(error);
     }
     Ok(response)
-}
-
-fn visible(response: &Value, target: &str) -> bool {
-    response
-        .pointer("/observation/visibleTargetIds")
-        .and_then(Value::as_array)
-        .is_some_and(|values| values.iter().any(|value| value.as_str() == Some(target)))
 }
 
 fn duration_ms(response: &Value, label: &str) -> Result<f64> {
@@ -481,11 +500,11 @@ mod tests {
     #[test]
     fn frame_duration_rejects_invalid_measurements() {
         assert_eq!(
-            duration_ms(&serde_json::json!({"durationMs": 0.0}), "frame").unwrap(),
+            duration_ms(&serde_json::json!({ "durationMs": 0.0 }), "frame").unwrap(),
             0.0
         );
-        assert!(duration_ms(&serde_json::json!({"durationMs": -1.0}), "frame").is_err());
-        assert!(duration_ms(&serde_json::json!({"durationMs": null}), "frame").is_err());
+        assert!(duration_ms(&serde_json::json!({ "durationMs": -1.0 }), "frame").is_err());
+        assert!(duration_ms(&serde_json::json!({ "durationMs": null }), "frame").is_err());
         assert!(duration_ms(&serde_json::json!({}), "frame").is_err());
     }
 
@@ -497,5 +516,22 @@ mod tests {
         assert_eq!(saved, samples);
         assert_eq!(percentile(&saved, 0.95).unwrap(), 29.0);
         assert_eq!(percentile(&[1.0, 5.0, 3.0, 2.0, 4.0], 0.95).unwrap(), 5.0);
+    }
+
+    #[test]
+    fn snapshot_has_target_detects_inspector_visibility() {
+        let with_inspector = serde_json::json!({
+            "ok": true,
+            "snapshot": {
+                "targets": [
+                    { "id": "lilia.task-session.inspector", "kind": "panel" }
+                ]
+            }
+        });
+        assert!(snapshot_has_target(
+            &with_inspector,
+            "lilia.task-session.inspector"
+        ));
+        assert!(!snapshot_has_target(&with_inspector, "lilia.missing"));
     }
 }

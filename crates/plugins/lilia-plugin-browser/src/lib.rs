@@ -1,0 +1,1071 @@
+pub mod artifacts;
+pub mod backend;
+pub mod session;
+pub mod tools;
+
+pub use artifacts::BrowserArtifactStore;
+pub use backend::{
+    BrowserBackend, BrowserBackendOutcome, BrowserError, UnavailableBrowserBackend, redact_url,
+};
+pub use session::{BrowserHostDecisionReceipt, BrowserSessionManager};
+pub use tools::{
+    BROWSER_TOOL_PROTOCOL, BrowserContextRunner, BrowserToolProtocol, BrowserToolRunner,
+    CONTEXT_PLUGIN_ID, CONTEXT_PROVIDER_ID, PLUGIN_ID, TOOLS_RUNNER_ID, collect_context_items,
+    context_plugin, context_plugin_descriptor, execute_tool_request, plugin_descriptors,
+    register_context_plugin, register_plugin, tool_descriptors, tools_plugin,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+
+    use lilia_contracts::{
+        BrowserControl, BrowserHostDecision, BrowserHostRequestKind, BrowserOperation, BrowserPage,
+        BrowserRequest, BrowserScope, BrowserState, BrowserTabRestoration, BrowserTarget,
+        ProjectId, TaskId, is_opaque_browser_resource_ref,
+    };
+    use mutsuki_agent_contracts::{
+        AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentPermissionMode, AgentToolApproval,
+        AgentToolExecuteRequest, CONTEXT_SOURCE_PROVIDER, ContextItemRef, ContextProviderRequest,
+        ContextProviderResult, PermissionDecision, PermissionDecisionKind, PermissionRequest,
+        ToolSideEffect, ToolTargetPayloadMode,
+    };
+    use mutsuki_runtime_contracts::{
+        BatchEntry, BatchPayload, DispatchLane, OrderingRequirement, RunnerContext, RunnerResult,
+        Task, WorkBatch, WorkResourcePlan,
+    };
+    use serde_json::{Value, json};
+    use tempfile::tempdir;
+
+    use super::*;
+
+    struct MockBrowserBackend {
+        pages: Mutex<BTreeMap<BrowserScope, BrowserPage>>,
+        history: Mutex<Vec<(BrowserScope, BrowserOperation)>>,
+        next_host_requests: Mutex<Vec<BrowserHostRequestKind>>,
+        next_screenshot_bytes: Mutex<Option<Vec<u8>>>,
+        override_raw_artifact: Mutex<Option<String>>,
+    }
+
+    impl MockBrowserBackend {
+        fn new() -> Self {
+            Self {
+                pages: Mutex::new(BTreeMap::new()),
+                history: Mutex::new(Vec::new()),
+                next_host_requests: Mutex::new(Vec::new()),
+                next_screenshot_bytes: Mutex::new(None),
+                override_raw_artifact: Mutex::new(None),
+            }
+        }
+
+        fn queue_host_request(&self, kind: BrowserHostRequestKind) {
+            self.next_host_requests
+                .lock()
+                .expect("host requests mutex")
+                .push(kind);
+        }
+
+        fn set_next_screenshot_bytes(&self, bytes: Vec<u8>) {
+            *self
+                .next_screenshot_bytes
+                .lock()
+                .expect("screenshot bytes mutex") = Some(bytes);
+        }
+
+        fn set_override_raw_artifact(&self, value: String) {
+            *self
+                .override_raw_artifact
+                .lock()
+                .expect("override artifact mutex") = Some(value);
+        }
+
+        fn recorded_ops(&self) -> Vec<(BrowserScope, BrowserOperation)> {
+            self.history.lock().expect("history mutex").clone()
+        }
+    }
+
+    impl BrowserBackend for MockBrowserBackend {
+        fn backend_name(&self) -> &'static str {
+            "mock-websurface"
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn open_scope(&self, scope: &BrowserScope) -> Result<BrowserPage, BrowserError> {
+            let mut pages = self.pages.lock().expect("pages mutex");
+            let page = pages.entry(scope.clone()).or_insert_with(|| BrowserPage {
+                url: "about:blank".to_owned(),
+                title: "Blank".to_owned(),
+                targets: vec![BrowserTarget {
+                    id: "btn-start".to_owned(),
+                    role: "button".to_owned(),
+                    name: "Start".to_owned(),
+                }],
+                screenshot_artifact: None,
+                screenshot_bytes: None,
+            });
+            Ok(page.clone())
+        }
+
+        fn execute(
+            &self,
+            scope: &BrowserScope,
+            op: &BrowserOperation,
+        ) -> Result<BrowserBackendOutcome, BrowserError> {
+            self.history
+                .lock()
+                .expect("history mutex")
+                .push((scope.clone(), op.clone()));
+
+            let mut pages = self.pages.lock().expect("pages mutex");
+            let page = pages.entry(scope.clone()).or_insert_with(|| BrowserPage {
+                url: "about:blank".to_owned(),
+                title: "Blank".to_owned(),
+                targets: Vec::new(),
+                screenshot_artifact: None,
+                screenshot_bytes: None,
+            });
+            page.screenshot_bytes = None;
+
+            match op {
+                BrowserOperation::Observe => {}
+                BrowserOperation::Navigate { url } => {
+                    page.url = url.clone();
+                    page.title = format!("Title for {}", redact_url(url));
+                    page.targets = vec![
+                        BrowserTarget {
+                            id: "input-email".to_owned(),
+                            role: "textbox".to_owned(),
+                            name: "Email".to_owned(),
+                        },
+                        BrowserTarget {
+                            id: "submit-login".to_owned(),
+                            role: "button".to_owned(),
+                            name: "Sign In".to_owned(),
+                        },
+                    ];
+                }
+                BrowserOperation::Back => {
+                    page.url = "https://example.test/previous".to_owned();
+                }
+                BrowserOperation::Forward => {
+                    page.url = "https://example.test/next".to_owned();
+                }
+                BrowserOperation::Reload => {
+                    page.title = format!("{} (reloaded)", page.title);
+                }
+                BrowserOperation::Click { target } => {
+                    page.title = format!("Clicked {target}");
+                }
+                BrowserOperation::Type { target, .. } => {
+                    page.title = format!("Typed into {target}");
+                }
+                BrowserOperation::Scroll { x, y } => {
+                    page.title = format!("Scrolled {x},{y}");
+                }
+                BrowserOperation::Screenshot => {
+                    let bytes = self
+                        .next_screenshot_bytes
+                        .lock()
+                        .expect("screenshot bytes mutex")
+                        .take()
+                        .unwrap_or_else(|| b"\x89PNG\r\n\x1a\nMOCKPNGDATA".to_vec());
+                    page.screenshot_bytes = Some(bytes);
+                }
+            }
+
+            if let Some(raw_bytes) = self
+                .next_screenshot_bytes
+                .lock()
+                .expect("screenshot bytes mutex")
+                .take()
+            {
+                page.screenshot_bytes = Some(raw_bytes);
+            }
+            if let Some(override_ref) = self
+                .override_raw_artifact
+                .lock()
+                .expect("override artifact mutex")
+                .take()
+            {
+                page.screenshot_artifact = Some(override_ref);
+            }
+
+            let host_requests = self
+                .next_host_requests
+                .lock()
+                .expect("host requests mutex")
+                .drain(..)
+                .collect();
+
+            Ok(BrowserBackendOutcome::with_host_requests(
+                page.clone(),
+                host_requests,
+            ))
+        }
+
+        fn close_scope(&self, scope: &BrowserScope) -> Result<(), BrowserError> {
+            self.pages.lock().expect("pages mutex").remove(scope);
+            Ok(())
+        }
+    }
+
+    fn test_scope(tab: &str) -> BrowserScope {
+        BrowserScope {
+            project_id: ProjectId::new("proj-1").expect("project id"),
+            task_id: TaskId::new("task-1").expect("task id"),
+            tab_id: tab.to_owned(),
+        }
+    }
+
+    fn scope_json(scope: &BrowserScope) -> Value {
+        json!({
+            "projectId": scope.project_id.as_str(),
+            "taskId": scope.task_id.as_str(),
+            "tabId": scope.tab_id,
+        })
+    }
+
+    fn work_batch(runner_id: &str, task: Task) -> WorkBatch {
+        WorkBatch {
+            batch_id: format!("batch-{}", task.task_id).into(),
+            tick_id: "tick-1".into(),
+            batch_key: runner_id.into(),
+            entries: vec![BatchEntry {
+                entry_id: task.task_id.as_str().into(),
+                task_id: task.task_id.clone(),
+                trace_id: None,
+                parent_id: None,
+                payload_index: 0,
+                resource_requirement_indices: Vec::new(),
+                cancel_index: Some(0),
+                deadline_tick: None,
+                priority: 0,
+                lane: DispatchLane::Normal,
+                ordering: OrderingRequirement::None,
+            }],
+            payload: BatchPayload::from_local_tasks(vec![task]),
+            resource_plan: WorkResourcePlan::empty(),
+            task_leases: Vec::new(),
+        }
+    }
+
+    fn runner_ctx() -> RunnerContext {
+        RunnerContext::new(
+            1,
+            1,
+            "executor-1",
+            None::<mutsuki_runtime_contracts::TaskLeaseId>,
+            "invoke-1",
+        )
+    }
+
+    fn run_single_task(
+        runner: &mut Box<dyn mutsuki_runtime_sdk::Runner>,
+        task: Task,
+    ) -> mutsuki_runtime_sdk::RuntimeResult<RunnerResult> {
+        let runner_id = runner.descriptor().runner_id.to_string();
+        let batch = work_batch(&runner_id, task);
+        let completion = runner
+            .run_batch(runner_ctx(), batch)
+            .expect("run_batch succeeds");
+        let entry = completion
+            .results
+            .into_iter()
+            .next()
+            .expect("single task completion");
+        match (entry.result, entry.error) {
+            (Some(result), None) => Ok(result),
+            (None, Some(error)) => Err(mutsuki_runtime_sdk::RuntimeFailure::new(error)),
+            other => panic!("unexpected completion state: {other:?}"),
+        }
+    }
+
+    fn approval_for_browser(
+        tool: &str,
+        session_id: &str,
+        turn_id: &str,
+        call_id: &str,
+        version: u64,
+        decision: PermissionDecisionKind,
+    ) -> AgentToolApproval {
+        AgentToolApproval {
+            request: PermissionRequest {
+                session_id: session_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                action_id: call_id.to_owned(),
+                tool: tool.to_owned(),
+                side_effect: ToolSideEffect::ExternalWrite,
+                summary: format!("Approve {tool}"),
+                version,
+            },
+            decision: PermissionDecision {
+                session_id: session_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                action_id: call_id.to_owned(),
+                version,
+                decision,
+            },
+        }
+    }
+
+    #[test]
+    fn unavailable_backend_fails_loud_and_reports_unavailable_context() {
+        let dir = tempdir().expect("tempdir");
+        let manager = Arc::new(BrowserSessionManager::unavailable_in_dir(dir.path()));
+        let scope = test_scope("tab-main");
+
+        assert!(!manager.is_available());
+        assert_eq!(manager.backend_name(), "unavailable");
+
+        let open_err = manager.open_scope(&scope).unwrap_err();
+        assert!(matches!(open_err, BrowserError::Unavailable(_)));
+        assert_eq!(open_err.code(), "agent.provider_unavailable");
+
+        let obs_err = manager.observe(&scope).unwrap_err();
+        assert!(matches!(obs_err, BrowserError::Unavailable(_)));
+
+        let nav_err = manager
+            .navigate(&scope, "https://example.test")
+            .unwrap_err();
+        assert!(matches!(nav_err, BrowserError::Unavailable(_)));
+
+        let mut tool_runner = register_plugin(Arc::clone(&manager))
+            .build()
+            .runners
+            .pop()
+            .expect("browser tool runner");
+
+        let observe_req = AgentToolExecuteRequest {
+            call_id: Some("call-obs-1".into()),
+            name: "browser.observe".into(),
+            input: json!({ "scope": scope_json(&scope) }),
+            session_id: Some("sess-1".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let err = run_single_task(
+            &mut tool_runner,
+            Task::new(
+                "task-obs-unavail",
+                BROWSER_TOOL_PROTOCOL,
+                serde_json::to_value(observe_req).unwrap(),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(err.error().code, "agent.provider_unavailable");
+
+        let nav_req = AgentToolExecuteRequest {
+            call_id: Some("call-nav-1".into()),
+            name: "browser.navigate".into(),
+            input: json!({
+                "scope": scope_json(&scope),
+                "url": "https://example.test"
+            }),
+            session_id: Some("sess-1".into()),
+            approval: Some(approval_for_browser(
+                "browser.navigate",
+                "sess-1",
+                "turn-1",
+                "call-nav-1",
+                1,
+                PermissionDecisionKind::Approved,
+            )),
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let err = run_single_task(
+            &mut tool_runner,
+            Task::new(
+                "task-nav-unavail",
+                BROWSER_TOOL_PROTOCOL,
+                serde_json::to_value(nav_req).unwrap(),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(err.error().code, "agent.provider_unavailable");
+
+        let mut ctx_runner = register_context_plugin(manager)
+            .build()
+            .runners
+            .pop()
+            .expect("browser context runner");
+        let ctx_req = ContextProviderRequest {
+            session_id: "sess-1".into(),
+            turn_id: "turn-1".into(),
+            provider_id: CONTEXT_PROVIDER_ID.into(),
+            input: Value::Null,
+        };
+        let ctx_res = run_single_task(
+            &mut ctx_runner,
+            Task::new(
+                "task-ctx-unavail",
+                AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL,
+                serde_json::to_value(ctx_req).unwrap(),
+            ),
+        )
+        .expect("unavailable context collect still returns non-empty summary");
+        let provider_res: ContextProviderResult =
+            serde_json::from_value(ctx_res.output.expect("ctx output")).unwrap();
+        assert_eq!(provider_res.provider_id, CONTEXT_PROVIDER_ID);
+        assert!(!provider_res.summary.trim().is_empty());
+        assert!(provider_res.summary.contains("unavailable"));
+    }
+
+    #[test]
+    fn takeover_resume_and_stale_version_enforcement() {
+        let dir = tempdir().expect("tempdir");
+        let backend = Arc::new(MockBrowserBackend::new());
+        let manager = BrowserSessionManager::with_artifacts_root(backend, dir.path());
+        let scope = test_scope("tab-1");
+
+        let initial = manager.open_scope(&scope).expect("open scope");
+        assert_eq!(initial.control, BrowserControl::Agent);
+        assert_eq!(initial.lifecycle, 1);
+        assert_eq!(initial.page_version, 1);
+        assert!(!initial.page.targets.is_empty());
+
+        // Navigate bumps page_version from 1 -> 2.
+        let navigated = manager
+            .execute_agent_request(&BrowserRequest {
+                scope: scope.clone(),
+                lifecycle: 1,
+                page_version: 1,
+                operation: BrowserOperation::Navigate {
+                    url: "https://example.test/app".into(),
+                },
+            })
+            .expect("navigate succeeds");
+        assert_eq!(navigated.lifecycle, 1);
+        assert_eq!(navigated.page_version, 2);
+
+        // Stale page_version (1) is rejected.
+        let stale_pv_err = manager
+            .execute_agent_request(&BrowserRequest {
+                scope: scope.clone(),
+                lifecycle: 1,
+                page_version: 1,
+                operation: BrowserOperation::Click {
+                    target: "submit-login".into(),
+                },
+            })
+            .unwrap_err();
+        assert!(matches!(stale_pv_err, BrowserError::StaleRequest { .. }));
+        assert_eq!(stale_pv_err.code(), "browser.stale_request");
+
+        // Human takeover switches control to Human, bumps lifecycle, clears targets.
+        let taken_over = manager.human_takeover(&scope).expect("takeover succeeds");
+        assert_eq!(taken_over.control, BrowserControl::Human);
+        assert!(taken_over.lifecycle > initial.lifecycle);
+        assert!(taken_over.page.targets.is_empty());
+
+        // Agent operations fail while Human control is active.
+        assert!(matches!(
+            manager.observe(&scope).unwrap_err(),
+            BrowserError::HumanControlActive { .. }
+        ));
+        assert!(matches!(
+            manager
+                .navigate(&scope, "https://example.test/blocked")
+                .unwrap_err(),
+            BrowserError::HumanControlActive { .. }
+        ));
+        assert!(matches!(
+            manager
+                .execute_agent_request(&BrowserRequest {
+                    scope: scope.clone(),
+                    lifecycle: taken_over.lifecycle,
+                    page_version: taken_over.page_version,
+                    operation: BrowserOperation::Click {
+                        target: "submit-login".into(),
+                    },
+                })
+                .unwrap_err(),
+            BrowserError::HumanControlActive { .. }
+        ));
+
+        // Explicit human resume restores Agent control and bumps page_version.
+        let resumed = manager
+            .human_resume_agent(&scope)
+            .expect("human resume succeeds");
+        assert_eq!(resumed.control, BrowserControl::Agent);
+        assert_eq!(resumed.lifecycle, taken_over.lifecycle);
+        assert!(resumed.page_version > taken_over.page_version);
+
+        // Stale lifecycle=1 from before takeover is rejected.
+        let stale_lc_err = manager
+            .execute_agent_request(&BrowserRequest {
+                scope: scope.clone(),
+                lifecycle: 1,
+                page_version: 2,
+                operation: BrowserOperation::Observe,
+            })
+            .unwrap_err();
+        assert!(matches!(stale_lc_err, BrowserError::StaleRequest { .. }));
+
+        // Fresh request with current lifecycle and page_version succeeds.
+        let after_resume = manager
+            .execute_agent_request(&BrowserRequest {
+                scope: scope.clone(),
+                lifecycle: resumed.lifecycle,
+                page_version: resumed.page_version,
+                operation: BrowserOperation::Click {
+                    target: "submit-login".into(),
+                },
+            })
+            .expect("click after explicit resume succeeds");
+        assert_eq!(after_resume.page_version, resumed.page_version + 1);
+    }
+
+    #[test]
+    fn restore_tab_opens_in_human_control_with_cleared_targets_and_new_lifecycle() {
+        let dir = tempdir().expect("tempdir");
+        let backend = Arc::new(MockBrowserBackend::new());
+        let manager = BrowserSessionManager::with_artifacts_root(backend, dir.path());
+        let scope = test_scope("tab-restore");
+
+        let opened = manager.open_scope(&scope).expect("open scope");
+        assert_eq!(opened.control, BrowserControl::Agent);
+        assert_eq!(opened.lifecycle, 1);
+        manager.close_scope(&scope).expect("close scope");
+
+        let restored = manager
+            .restore_tab(&BrowserTabRestoration {
+                scope: scope.clone(),
+                url: "https://example.test/restored".into(),
+            })
+            .expect("restore tab succeeds");
+        assert_eq!(restored.control, BrowserControl::Human);
+        assert_eq!(restored.lifecycle, 2);
+        assert_eq!(restored.page_version, 1);
+        assert_eq!(restored.page.url, "https://example.test/restored");
+        assert!(
+            restored.page.targets.is_empty(),
+            "restored tabs must never restore cached targets"
+        );
+        assert!(matches!(
+            manager.observe(&scope).unwrap_err(),
+            BrowserError::HumanControlActive { .. }
+        ));
+    }
+
+    #[test]
+    fn screenshot_materialization_writes_sha256_png_and_strips_raw_bytes() {
+        let dir = tempdir().expect("tempdir");
+        let backend = Arc::new(MockBrowserBackend::new());
+        let manager =
+            BrowserSessionManager::with_artifacts_root(Arc::clone(&backend) as _, dir.path());
+        let scope = test_scope("tab-shot");
+
+        let opened = manager.open_scope(&scope).expect("open scope");
+        assert!(opened.page.screenshot_bytes.is_none());
+        assert!(opened.page.screenshot_artifact.is_none());
+
+        let fake_png = b"\x89PNG\r\n\x1a\nSCREENSHOT_BYTES_TEST".to_vec();
+        backend.set_next_screenshot_bytes(fake_png.clone());
+
+        let after_shot = manager
+            .act(&scope, BrowserOperation::Screenshot)
+            .expect("screenshot succeeds");
+        assert!(
+            after_shot.page.screenshot_bytes.is_none(),
+            "wire BrowserPage must strip raw screenshot_bytes"
+        );
+        let artifact_ref = after_shot
+            .page
+            .screenshot_artifact
+            .as_deref()
+            .expect("opaque screenshot_artifact present");
+        assert!(is_opaque_browser_resource_ref(artifact_ref));
+        assert!(artifact_ref.starts_with("resource://browser/screenshots/"));
+        assert!(artifact_ref.ends_with(".png"));
+
+        let disk_path = manager
+            .artifacts()
+            .resolve_screenshot_path(artifact_ref)
+            .expect("resolve screenshot path");
+        assert!(disk_path.exists());
+        assert_eq!(fs::read(&disk_path).expect("read png"), fake_png);
+
+        let serialized = serde_json::to_string(&after_shot).expect("serialize state");
+        assert!(serialized.contains(artifact_ref));
+        assert!(!serialized.contains(&dir.path().to_string_lossy().to_string()));
+
+        // Backend injecting a raw filesystem path into screenshot_artifact is rejected.
+        backend.set_override_raw_artifact("/tmp/leak.png".to_owned());
+        let bad_ref_err = manager.act(&scope, BrowserOperation::Observe).unwrap_err();
+        assert!(matches!(bad_ref_err, BrowserError::InvalidResourceRef(_)));
+        assert_eq!(bad_ref_err.code(), "browser.invalid_resource_ref");
+    }
+
+    #[test]
+    fn redaction_hides_typed_text_and_url_secrets_across_debug_errors_and_context() {
+        let dir = tempdir().expect("tempdir");
+        let backend = Arc::new(MockBrowserBackend::new());
+        let manager = Arc::new(BrowserSessionManager::with_artifacts_root(
+            Arc::clone(&backend) as _,
+            dir.path(),
+        ));
+        let scope = test_scope("tab-secret");
+
+        manager.open_scope(&scope).expect("open scope");
+        let secret_url = "https://alice:hunter2-secret@example.test/auth?token=tok999#fragsec";
+        let secret_typed = "my-ultra-secret-passphrase";
+
+        let nav_state = manager
+            .navigate(&scope, secret_url)
+            .expect("navigate succeeds");
+        let page_debug = format!("{:?}", nav_state.page);
+        assert!(!page_debug.contains("hunter2-secret"));
+        assert!(!page_debug.contains("tok999"));
+        assert!(!page_debug.contains("fragsec"));
+        assert!(page_debug.contains("https://example.test/auth"));
+
+        let type_req = BrowserRequest {
+            scope: scope.clone(),
+            lifecycle: nav_state.lifecycle,
+            page_version: nav_state.page_version,
+            operation: BrowserOperation::Type {
+                target: "input-email".into(),
+                text: secret_typed.into(),
+            },
+        };
+        let req_debug = format!("{type_req:?}");
+        assert!(!req_debug.contains(secret_typed));
+        assert!(req_debug.contains("Type([REDACTED])"));
+
+        let typed_state = manager
+            .execute_agent_request(&type_req)
+            .expect("type succeeds");
+        assert_eq!(typed_state.page.title, "Typed into input-email");
+
+        let manager_debug = format!("{manager:?}");
+        assert!(!manager_debug.contains(secret_typed));
+        assert!(!manager_debug.contains("hunter2-secret"));
+        assert!(!manager_debug.contains("tok999"));
+        assert!(!manager_debug.contains("fragsec"));
+
+        let (summary, _items) = collect_context_items(&manager, "1");
+        assert!(summary.contains("https://example.test/auth"));
+        assert!(!summary.contains("hunter2-secret"));
+        assert!(!summary.contains("tok999"));
+        assert!(!summary.contains("fragsec"));
+        assert!(!summary.contains(secret_typed));
+    }
+
+    #[test]
+    fn host_decision_authority_and_stale_rejection() {
+        let dir = tempdir().expect("tempdir");
+        let backend = Arc::new(MockBrowserBackend::new());
+        let manager =
+            BrowserSessionManager::with_artifacts_root(Arc::clone(&backend) as _, dir.path());
+        let scope = test_scope("tab-host");
+
+        // Ensure no Agent tool accepts host decisions.
+        for tool in tool_descriptors() {
+            assert!(!tool.name.contains("host"));
+            assert!(!tool.name.contains("decide"));
+        }
+
+        manager.open_scope(&scope).expect("open scope");
+        backend.queue_host_request(BrowserHostRequestKind::Download {
+            suggested_filename: "report.pdf".into(),
+        });
+        backend.queue_host_request(BrowserHostRequestKind::Upload { multiple: false });
+
+        let after_click = manager
+            .act(
+                &scope,
+                BrowserOperation::Click {
+                    target: "download-btn".into(),
+                },
+            )
+            .expect("click succeeds");
+
+        let pending = manager.pending_host_requests_for_scope(&scope);
+        assert_eq!(pending.len(), 2);
+        let download_req_id = pending[0].id;
+        let upload_req_id = pending[1].id;
+        assert_eq!(pending[0].lifecycle, after_click.lifecycle);
+        assert_eq!(pending[0].page_version, after_click.page_version);
+
+        // Upload with multiple=false rejects multiple paths.
+        let multi_err = manager
+            .decide_host_request(
+                upload_req_id,
+                BrowserHostDecision::Upload {
+                    paths: vec!["a.txt".into(), "b.txt".into()],
+                },
+            )
+            .unwrap_err();
+        assert_eq!(multi_err.code(), "agent.invalid_input");
+
+        // Valid host decision succeeds and removes the pending request.
+        let receipt = manager
+            .decide_host_request(
+                download_req_id,
+                BrowserHostDecision::Download {
+                    path: "C:\\Users\\alice\\Downloads\\report.pdf".into(),
+                },
+            )
+            .expect("host download decision succeeds");
+        assert_eq!(receipt.request.id, download_req_id);
+        let receipt_debug = format!("{receipt:?}");
+        assert!(!receipt_debug.contains("alice"));
+        assert!(receipt_debug.contains("Download([HOST PATH])"));
+
+        // Re-deciding an already removed request fails with HostRequestNotFound.
+        assert!(matches!(
+            manager
+                .decide_host_request(download_req_id, BrowserHostDecision::Reject)
+                .unwrap_err(),
+            BrowserError::HostRequestNotFound { .. }
+        ));
+
+        // Queue a NewWindow request, then bump page_version via navigate; deciding old request fails as stale.
+        backend.queue_host_request(BrowserHostRequestKind::NewWindow {
+            url: "https://user:pw@popup.test/o?secret=1".into(),
+        });
+        manager
+            .act(
+                &scope,
+                BrowserOperation::Click {
+                    target: "open-popup".into(),
+                },
+            )
+            .expect("popup click");
+        let popup_id = manager
+            .pending_host_requests_for_scope(&scope)
+            .into_iter()
+            .next()
+            .expect("popup host request")
+            .id;
+
+        manager
+            .navigate(&scope, "https://example.test/elsewhere")
+            .expect("navigate invalidates popup version");
+        assert!(
+            manager.pending_host_requests_for_scope(&scope).is_empty(),
+            "stale host request must not remain active after navigation"
+        );
+        let stale_decision_err = manager
+            .decide_host_request(
+                popup_id,
+                BrowserHostDecision::NewWindow {
+                    target_scope: test_scope("tab-popup"),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            stale_decision_err,
+            BrowserError::StaleHostRequest { .. }
+        ));
+        assert_eq!(stale_decision_err.code(), "browser.stale_host_request");
+
+        // Takeover clears pending host requests for the scope.
+        backend.queue_host_request(BrowserHostRequestKind::Upload { multiple: true });
+        manager
+            .act(
+                &scope,
+                BrowserOperation::Click {
+                    target: "upload-btn".into(),
+                },
+            )
+            .expect("upload click");
+        assert_eq!(manager.pending_host_requests_for_scope(&scope).len(), 1);
+        manager.human_takeover(&scope).expect("takeover");
+        assert!(manager.pending_host_requests_for_scope(&scope).is_empty());
+    }
+
+    #[test]
+    fn mutsuki_tool_protocol_and_context_provider_execute_end_to_end() {
+        let dir = tempdir().expect("tempdir");
+        let backend = Arc::new(MockBrowserBackend::new());
+        let manager = Arc::new(BrowserSessionManager::with_artifacts_root(
+            Arc::clone(&backend) as _,
+            dir.path(),
+        ));
+        let scope = test_scope("tab-mutsuki");
+
+        // Verify descriptors and registration helpers.
+        let tools = tool_descriptors();
+        assert_eq!(tools.len(), 3);
+        let by_name: BTreeMap<_, _> = tools.into_iter().map(|t| (t.name.clone(), t)).collect();
+        assert_eq!(
+            by_name["browser.observe"].side_effect,
+            ToolSideEffect::ExternalRead
+        );
+        assert!(!by_name["browser.observe"].requires_approval);
+        assert_eq!(
+            by_name["browser.navigate"].side_effect,
+            ToolSideEffect::ExternalWrite
+        );
+        assert!(by_name["browser.navigate"].requires_approval);
+        assert_eq!(
+            by_name["browser.act"].side_effect,
+            ToolSideEffect::ExternalWrite
+        );
+        assert!(by_name["browser.act"].requires_approval);
+        for desc in by_name.values() {
+            assert_eq!(
+                desc.target_payload_mode,
+                ToolTargetPayloadMode::ExecutionRequest
+            );
+            assert_eq!(desc.target_protocol_id, BROWSER_TOOL_PROTOCOL);
+        }
+
+        let descriptors = plugin_descriptors();
+        assert_eq!(descriptors.len(), 2);
+        assert_eq!(descriptors[0].plugin_id, PLUGIN_ID);
+        assert_eq!(descriptors[0].tools.len(), 3);
+        assert_eq!(descriptors[1], context_plugin_descriptor());
+        assert_eq!(descriptors[1].plugin_id, CONTEXT_PLUGIN_ID);
+        assert_eq!(
+            descriptors[1].context_providers,
+            vec![CONTEXT_PROVIDER_ID.to_owned()]
+        );
+
+        let mut loaded = register_plugin(Arc::clone(&manager)).build();
+        assert_eq!(loaded.manifest.plugin_id.as_str(), PLUGIN_ID);
+        let mut runner = loaded.runners.pop().expect("browser runner");
+
+        // 1. browser.observe opens scope without approval even in ReadOnly mode.
+        let obs_req = AgentToolExecuteRequest {
+            call_id: Some("call-obs".into()),
+            name: "browser.observe".into(),
+            input: json!({ "scope": scope_json(&scope) }),
+            session_id: Some("sess-1".into()),
+            approval: None,
+            context: Some(json!({ "projectId": "proj-1", "taskId": "task-1" })),
+            permission_mode: AgentPermissionMode::ReadOnly,
+        };
+        let obs_res = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-obs",
+                BROWSER_TOOL_PROTOCOL,
+                serde_json::to_value(obs_req).unwrap(),
+            ),
+        )
+        .expect("observe succeeds");
+        let obs_state: BrowserState =
+            serde_json::from_value(obs_res.output.expect("obs output")).unwrap();
+        assert_eq!(obs_state.lifecycle, 1);
+        assert_eq!(obs_state.page_version, 1);
+
+        // 2. Host-bound context rejects mismatched model scope.
+        let hijack_obs = AgentToolExecuteRequest {
+            call_id: Some("call-hijack".into()),
+            name: "browser.observe".into(),
+            input: json!({
+                "scope": { "projectId": "other-proj", "taskId": "task-1", "tabId": "tab-mutsuki" }
+            }),
+            session_id: Some("sess-1".into()),
+            approval: None,
+            context: Some(json!({ "projectId": "proj-1", "taskId": "task-1" })),
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let hijack_err = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-hijack",
+                BROWSER_TOOL_PROTOCOL,
+                serde_json::to_value(hijack_obs).unwrap(),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(hijack_err.error().code, "browser.scope_authority_mismatch");
+
+        // 3. Unapproved browser.navigate fails even in Full mode.
+        let unapproved_nav = AgentToolExecuteRequest {
+            call_id: Some("call-nav-unapproved".into()),
+            name: "browser.navigate".into(),
+            input: json!({
+                "scope": scope_json(&scope),
+                "url": "https://example.test/dashboard"
+            }),
+            session_id: Some("sess-1".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Full,
+        };
+        let err = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-nav-1",
+                BROWSER_TOOL_PROTOCOL,
+                serde_json::to_value(unapproved_nav).unwrap(),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(err.error().code, "agent.approval_required");
+
+        // 4. Approved browser.navigate in ReadOnly mode fails.
+        let readonly_nav = AgentToolExecuteRequest {
+            call_id: Some("call-nav-ro".into()),
+            name: "browser.navigate".into(),
+            input: json!({
+                "scope": scope_json(&scope),
+                "url": "https://example.test/dashboard"
+            }),
+            session_id: Some("sess-1".into()),
+            approval: Some(approval_for_browser(
+                "browser.navigate",
+                "sess-1",
+                "turn-1",
+                "call-nav-ro",
+                1,
+                PermissionDecisionKind::Approved,
+            )),
+            context: None,
+            permission_mode: AgentPermissionMode::ReadOnly,
+        };
+        let err = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-nav-ro",
+                BROWSER_TOOL_PROTOCOL,
+                serde_json::to_value(readonly_nav).unwrap(),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(err.error().code, "agent.permission.read_only");
+
+        // 5. Approved browser.navigate with version check succeeds.
+        let approved_nav = AgentToolExecuteRequest {
+            call_id: Some("call-nav-ok".into()),
+            name: "browser.navigate".into(),
+            input: json!({
+                "scope": scope_json(&scope),
+                "lifecycle": 1,
+                "pageVersion": 1,
+                "url": "https://user:pw@example.test/dashboard?secret=1"
+            }),
+            session_id: Some("sess-1".into()),
+            approval: Some(approval_for_browser(
+                "browser.navigate",
+                "sess-1",
+                "turn-1",
+                "call-nav-ok",
+                1,
+                PermissionDecisionKind::Approved,
+            )),
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let nav_res = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-nav-ok",
+                BROWSER_TOOL_PROTOCOL,
+                serde_json::to_value(approved_nav).unwrap(),
+            ),
+        )
+        .expect("approved navigate succeeds");
+        let nav_state: BrowserState =
+            serde_json::from_value(nav_res.output.expect("nav output")).unwrap();
+        assert_eq!(nav_state.page_version, 2);
+
+        // 6. Execute all supported browser.act actions with bound approval.
+        let mut current_pv = nav_state.page_version;
+        let act_inputs = [
+            json!({ "scope": scope_json(&scope), "lifecycle": 1, "pageVersion": current_pv, "action": "click", "target": "submit-login" }),
+            json!({ "scope": scope_json(&scope), "action": "type", "target": "input-email", "text": "alice@example.test" }),
+            json!({ "scope": scope_json(&scope), "action": "scroll", "x": 0, "y": 240 }),
+            json!({ "scope": scope_json(&scope), "action": "back" }),
+            json!({ "scope": scope_json(&scope), "action": "forward" }),
+            json!({ "scope": scope_json(&scope), "action": "reload" }),
+            json!({ "scope": scope_json(&scope), "action": "screenshot" }),
+        ];
+
+        for (idx, act_input) in act_inputs.into_iter().enumerate() {
+            let call_id = format!("call-act-{idx}");
+            let act_req = AgentToolExecuteRequest {
+                call_id: Some(call_id.clone()),
+                name: "browser.act".into(),
+                input: act_input,
+                session_id: Some("sess-1".into()),
+                approval: Some(approval_for_browser(
+                    "browser.act",
+                    "sess-1",
+                    "turn-1",
+                    &call_id,
+                    (idx + 1) as u64,
+                    PermissionDecisionKind::Approved,
+                )),
+                context: None,
+                permission_mode: AgentPermissionMode::Ask,
+            };
+            let act_res = run_single_task(
+                &mut runner,
+                Task::new(
+                    format!("task-act-{idx}"),
+                    BROWSER_TOOL_PROTOCOL,
+                    serde_json::to_value(act_req).unwrap(),
+                ),
+            )
+            .expect("approved browser.act succeeds");
+            let state: BrowserState =
+                serde_json::from_value(act_res.output.expect("act output")).unwrap();
+            current_pv = state.page_version;
+            if idx == 6 {
+                assert!(state.page.screenshot_bytes.is_none());
+                let artifact = state
+                    .page
+                    .screenshot_artifact
+                    .as_deref()
+                    .expect("screenshot artifact");
+                assert!(is_opaque_browser_resource_ref(artifact));
+            }
+        }
+        assert!(current_pv > 2);
+        assert_eq!(backend.recorded_ops().len(), 8);
+
+        // 7. Context provider emits active summary with redacted URLs.
+        let mut loaded_ctx = register_context_plugin(Arc::clone(&manager)).build();
+        assert_eq!(loaded_ctx.manifest.plugin_id.as_str(), CONTEXT_PLUGIN_ID);
+        let mut ctx_runner = loaded_ctx.runners.pop().expect("context runner");
+        assert_eq!(
+            ctx_runner.descriptor().runner_id.as_str(),
+            CONTEXT_PROVIDER_ID
+        );
+
+        let ctx_req = ContextProviderRequest {
+            session_id: "sess-1".into(),
+            turn_id: "turn-1".into(),
+            provider_id: CONTEXT_PROVIDER_ID.into(),
+            input: Value::Null,
+        };
+        let ctx_res = run_single_task(
+            &mut ctx_runner,
+            Task::new(
+                "task-ctx-active",
+                AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL,
+                serde_json::to_value(ctx_req).unwrap(),
+            ),
+        )
+        .expect("active context collect succeeds");
+        let provider_res: ContextProviderResult =
+            serde_json::from_value(ctx_res.output.expect("ctx output")).unwrap();
+        assert_eq!(provider_res.provider_id, CONTEXT_PROVIDER_ID);
+        assert!(
+            provider_res
+                .summary
+                .contains("Browser capability: active (mock-websurface), 1 open tab(s).")
+        );
+        assert!(!provider_res.summary.contains("alice@example.test"));
+        assert!(!provider_res.summary.contains("secret"));
+
+        let items: Vec<ContextItemRef> =
+            serde_json::from_value(ctx_res.events[0].payload["items"].clone()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].item_id, "browser:capability");
+        assert_eq!(items[0].provenance.provider_id, CONTEXT_PROVIDER_ID);
+        assert_eq!(items[0].provenance.source_kind, CONTEXT_SOURCE_PROVIDER);
+    }
+}

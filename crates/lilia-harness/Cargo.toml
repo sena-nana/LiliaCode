@@ -1,0 +1,41 @@
+[package]
+name = "lilia-harness"
+description = "LiliaCode v2 Mutsuki Harness assembly: Mode Profiles, Context Caching, Trajectory, and Runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lilia-contracts = { workspace = true }
+lilia-platform = { workspace = true }
+lilia-plugin-browser = { workspace = true }
+lilia-plugin-coding = { workspace = true }
+lilia-plugin-creator = { workspace = true }
+lilia-plugin-ptc = { workspace = true }
+lilia-plugin-remote = { workspace = true }
+lilia-plugin-terminal = { workspace = true }
+lilia-plugin-workspace = { workspace = true }
+lilia-storage = { workspace = true }
+mutsuki-agent-adapter-api = { workspace = true }
+mutsuki-agent-adapter-anthropic = { workspace = true }
+mutsuki-agent-adapter-openai = { workspace = true }
+mutsuki-agent-bundle = { workspace = true }
+mutsuki-agent-contracts = { workspace = true }
+mutsuki-agent-ext-api = { workspace = true }
+mutsuki-agent-local-engine = { workspace = true }
+mutsuki-agent-sdk = { workspace = true }
+mutsuki-agent-services = { workspace = true }
+mutsuki-runtime-contracts = { workspace = true }
+mutsuki-runtime-core = { workspace = true }
+mutsuki-runtime-host = { workspace = true }
+mutsuki-runtime-sdk = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+tempfile = { workspace = true }

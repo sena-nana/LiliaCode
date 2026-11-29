@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use crate::repository::{ProductRepository, ensure_expected_revision};
 use lilia_contracts::{
     AgentSessionBinding, AgentSessionRef, AssignmentId, BindingId, ConflictKind, ConversationId,
     ExpectedRevision, LiliaCodeTaskHandoff, MilestoneId, Page, PageRequest, ProductCommandMeta,
@@ -17,12 +18,11 @@ use lilia_contracts::{
     ProductTaskReorderEntry, ProductTaskReorderOutcome, ProductTaskStatus, Project,
     ProjectArchiveState, ProjectId, TaskDependencyGraph, TaskId, WorkflowId,
 };
-use lilia_core::{ensure_expected_revision, ProductRepository};
 
 use crate::Db;
-use rusqlite::{params, Connection, OptionalExtension};
-use serde::de::DeserializeOwned;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 pub const PRODUCT_SCHEMA_VERSION: i64 = 6;
 
@@ -3101,9 +3101,11 @@ mod tests {
 
         let conflicting = handoff_import("handoff-2", "project-rollback", "task-1");
         assert!(store.accept_task_handoff(conflicting).is_err());
-        assert!(store
-            .get_project(&ProjectId::new("project-rollback").unwrap())
-            .is_err());
+        assert!(
+            store
+                .get_project(&ProjectId::new("project-rollback").unwrap())
+                .is_err()
+        );
         assert_eq!(store.list_projects().unwrap().len(), 1);
         assert_eq!(store.list_tasks().unwrap().len(), 1);
     }
@@ -3255,9 +3257,11 @@ mod tests {
             .unwrap();
         let meta = remove_meta(&project, "remove-rollback", "remove-rollback-key");
 
-        assert!(store
-            .remove_project_command(&meta, &project.id, 99)
-            .is_err());
+        assert!(
+            store
+                .remove_project_command(&meta, &project.id, 99)
+                .is_err()
+        );
         assert_eq!(
             store.get_project(&project.id).unwrap().archive,
             ProjectArchiveState::Active
@@ -3269,23 +3273,27 @@ mod tests {
                 .project_id,
             Some(project.id.clone())
         );
-        assert!(store
-            .list_entities(ProductEntityKind::Conversation)
-            .unwrap()
-            .iter()
-            .all(|entity| matches!(
-                entity,
-                ProductEntity::Conversation(conversation)
-                    if conversation.project_id.as_ref() == Some(&project.id)
-            )));
-        assert!(store
-            .product_events(&PageRequest {
-                after: None,
-                limit: 100,
-            })
-            .unwrap()
-            .items
-            .is_empty());
+        assert!(
+            store
+                .list_entities(ProductEntityKind::Conversation)
+                .unwrap()
+                .iter()
+                .all(|entity| matches!(
+                    entity,
+                    ProductEntity::Conversation(conversation)
+                        if conversation.project_id.as_ref() == Some(&project.id)
+                ))
+        );
+        assert!(
+            store
+                .product_events(&PageRequest {
+                    after: None,
+                    limit: 100,
+                })
+                .unwrap()
+                .items
+                .is_empty()
+        );
         let result_count = store
             .with_conn(|conn| {
                 conn.query_row("SELECT COUNT(*) FROM product_command_results", [], |row| {
@@ -3476,14 +3484,16 @@ mod tests {
                 .unwrap(),
             ProductEntity::Conversation(conversation)
         );
-        assert!(store
-            .product_events(&PageRequest {
-                after: None,
-                limit: 100,
-            })
-            .unwrap()
-            .items
-            .is_empty());
+        assert!(
+            store
+                .product_events(&PageRequest {
+                    after: None,
+                    limit: 100,
+                })
+                .unwrap()
+                .items
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3572,24 +3582,28 @@ mod tests {
         .unwrap();
 
         assert!(store.archive_project_command(&meta, &input).is_err());
-        assert!(input
-            .tasks
-            .iter()
-            .all(|entry| { !store.get_task(&entry.task_id).unwrap().archived }));
+        assert!(
+            input
+                .tasks
+                .iter()
+                .all(|entry| { !store.get_task(&entry.task_id).unwrap().archived })
+        );
         assert_eq!(
             store
                 .list_entities(ProductEntityKind::Conversation)
                 .unwrap(),
             conversations_before
         );
-        assert!(store
-            .product_events(&PageRequest {
-                after: None,
-                limit: 100,
-            })
-            .unwrap()
-            .items
-            .is_empty());
+        assert!(
+            store
+                .product_events(&PageRequest {
+                    after: None,
+                    limit: 100,
+                })
+                .unwrap()
+                .items
+                .is_empty()
+        );
     }
 
     fn project_reorder_fixture(store: &SqliteProductStore) -> Vec<Project> {
@@ -3644,13 +3658,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["project-order-c", "project-order-b", "project-order-a"]
         );
-        assert!(first
-            .value
-            .projects
-            .iter()
-            .enumerate()
-            .all(|(index, project)| project.sort_order == index as i64
-                && project.revision.get() == 2));
+        assert!(
+            first
+                .value
+                .projects
+                .iter()
+                .enumerate()
+                .all(|(index, project)| project.sort_order == index as i64
+                    && project.revision.get() == 2)
+        );
         assert_eq!(
             store
                 .list_projects()
@@ -3719,21 +3735,25 @@ mod tests {
         let meta = project_reorder_meta("reorder-rollback", "reorder-rollback-key");
 
         assert!(store.reorder_projects_command(&meta, &entries).is_err());
-        assert!(store
-            .list_projects()
-            .unwrap()
-            .iter()
-            .enumerate()
-            .all(|(index, project)| project.sort_order == index as i64
-                && project.revision == ProductRevision::INITIAL));
-        assert!(store
-            .product_events(&PageRequest {
-                after: None,
-                limit: 100,
-            })
-            .unwrap()
-            .items
-            .is_empty());
+        assert!(
+            store
+                .list_projects()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .all(|(index, project)| project.sort_order == index as i64
+                    && project.revision == ProductRevision::INITIAL)
+        );
+        assert!(
+            store
+                .product_events(&PageRequest {
+                    after: None,
+                    limit: 100,
+                })
+                .unwrap()
+                .items
+                .is_empty()
+        );
         let result_count = store
             .with_conn(|conn| {
                 conn.query_row("SELECT COUNT(*) FROM product_command_results", [], |row| {
@@ -3798,12 +3818,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["task-order-c", "task-order-b", "task-order-a"]
         );
-        assert!(first
-            .value
-            .tasks
-            .iter()
-            .enumerate()
-            .all(|(index, task)| task.sort_order == index as i64 && task.revision.get() == 2));
+        assert!(
+            first
+                .value
+                .tasks
+                .iter()
+                .enumerate()
+                .all(|(index, task)| task.sort_order == index as i64 && task.revision.get() == 2)
+        );
         assert_eq!(
             store
                 .list_tasks()
@@ -3872,21 +3894,25 @@ mod tests {
         let meta = project_reorder_meta("task-reorder-rollback", "task-reorder-rollback-key");
 
         assert!(store.reorder_tasks_command(&meta, &entries).is_err());
-        assert!(store
-            .list_tasks()
-            .unwrap()
-            .iter()
-            .enumerate()
-            .all(|(index, task)| task.sort_order == index as i64
-                && task.revision == ProductRevision::INITIAL));
-        assert!(store
-            .product_events(&PageRequest {
-                after: None,
-                limit: 100,
-            })
-            .unwrap()
-            .items
-            .is_empty());
+        assert!(
+            store
+                .list_tasks()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .all(|(index, task)| task.sort_order == index as i64
+                    && task.revision == ProductRevision::INITIAL)
+        );
+        assert!(
+            store
+                .product_events(&PageRequest {
+                    after: None,
+                    limit: 100,
+                })
+                .unwrap()
+                .items
+                .is_empty()
+        );
         let result_count = store
             .with_conn(|conn| {
                 conn.query_row("SELECT COUNT(*) FROM product_command_results", [], |row| {
@@ -4078,24 +4104,28 @@ mod tests {
                 .project_id,
             Some(source.id.clone())
         );
-        assert!(store
-            .list_entities(ProductEntityKind::Conversation)
-            .unwrap()
-            .iter()
-            .all(|entity| matches!(
-                entity,
-                ProductEntity::Conversation(conversation)
-                    if conversation.project_id.as_ref() == Some(&source.id)
-                        && conversation.revision == ProductRevision::INITIAL
-            )));
-        assert!(store
-            .product_events(&PageRequest {
-                after: None,
-                limit: 100,
-            })
-            .unwrap()
-            .items
-            .is_empty());
+        assert!(
+            store
+                .list_entities(ProductEntityKind::Conversation)
+                .unwrap()
+                .iter()
+                .all(|entity| matches!(
+                    entity,
+                    ProductEntity::Conversation(conversation)
+                        if conversation.project_id.as_ref() == Some(&source.id)
+                            && conversation.revision == ProductRevision::INITIAL
+                ))
+        );
+        assert!(
+            store
+                .product_events(&PageRequest {
+                    after: None,
+                    limit: 100,
+                })
+                .unwrap()
+                .items
+                .is_empty()
+        );
         let result_count = store
             .with_conn(|conn| {
                 conn.query_row("SELECT COUNT(*) FROM product_command_results", [], |row| {
@@ -4389,20 +4419,24 @@ mod tests {
         )
         .unwrap();
 
-        assert!(store
-            .create_entity_command(&meta, ProductEntity::Conversation(conversation), "created",)
-            .is_err());
+        assert!(
+            store
+                .create_entity_command(&meta, ProductEntity::Conversation(conversation), "created",)
+                .is_err()
+        );
         assert!(matches!(
             store.get_entity(ProductEntityKind::Conversation, "conversation-atomic"),
             Err(ProductError::NotFound { .. })
         ));
-        assert!(store
-            .product_events(&PageRequest {
-                after: None,
-                limit: 10,
-            })
-            .unwrap()
-            .items
-            .is_empty());
+        assert!(
+            store
+                .product_events(&PageRequest {
+                    after: None,
+                    limit: 10,
+                })
+                .unwrap()
+                .items
+                .is_empty()
+        );
     }
 }

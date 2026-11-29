@@ -1,0 +1,636 @@
+pub mod context;
+pub mod sandbox;
+pub mod tools;
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+pub use context::{
+    CONTEXT_PLUGIN_ID, CONTEXT_PROVIDER_ID, WorkspaceContextRunner, collect_context_items,
+    context_plugin,
+};
+pub use sandbox::{
+    BoundedRead, BoundedTextRead, DEFAULT_MAX_READ_BYTES, WorkspaceEntry, WorkspaceEntryKind,
+    WorkspaceError, WorkspaceListResult, WorkspaceSandbox, WorkspaceSearchMatch,
+    WorkspaceSearchResult, WorkspaceWriteResult,
+};
+pub use tools::{
+    PLUGIN_ID, TOOLS_RUNNER_ID, WORKSPACE_TOOL_PROTOCOL, WorkspaceToolProtocol,
+    WorkspaceToolRunner, execute_tool_request, tool_descriptors, tools_plugin,
+};
+
+/// Configuration for the LiliaCode workspace tools and context provider plugins.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacePluginConfig {
+    pub workspace_root: PathBuf,
+    pub max_read_bytes: usize,
+    pub max_list_entries: usize,
+    pub max_search_matches: usize,
+    pub max_search_file_bytes: usize,
+    pub max_context_entries: usize,
+    pub max_agents_excerpt_bytes: usize,
+}
+
+impl WorkspacePluginConfig {
+    /// Creates a configuration bound to `workspace_root` with conservative default limits.
+    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            max_read_bytes: DEFAULT_MAX_READ_BYTES,
+            max_list_entries: 200,
+            max_search_matches: 100,
+            max_search_file_bytes: 512 * 1024,
+            max_context_entries: 64,
+            max_agents_excerpt_bytes: 4 * 1024,
+        }
+    }
+
+    pub fn with_max_read_bytes(mut self, max_read_bytes: usize) -> Self {
+        self.max_read_bytes = max_read_bytes;
+        self
+    }
+
+    pub fn with_max_list_entries(mut self, max_list_entries: usize) -> Self {
+        self.max_list_entries = max_list_entries;
+        self
+    }
+
+    pub fn with_max_search_matches(mut self, max_search_matches: usize) -> Self {
+        self.max_search_matches = max_search_matches;
+        self
+    }
+
+    pub fn with_max_context_entries(mut self, max_context_entries: usize) -> Self {
+        self.max_context_entries = max_context_entries;
+        self
+    }
+
+    pub fn with_max_agents_excerpt_bytes(mut self, max_agents_excerpt_bytes: usize) -> Self {
+        self.max_agents_excerpt_bytes = max_agents_excerpt_bytes;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use mutsuki_agent_contracts::{
+        AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentPermissionMode, AgentToolApproval,
+        AgentToolExecuteRequest, CONTEXT_SOURCE_PROVIDER, ContextItemRef, ContextProviderRequest,
+        ContextProviderResult, PermissionDecision, PermissionDecisionKind, PermissionRequest,
+        ToolSideEffect, ToolTargetPayloadMode,
+    };
+    use mutsuki_runtime_contracts::{
+        BatchEntry, BatchPayload, DispatchLane, OrderingRequirement, RunnerContext, RunnerResult,
+        Task, WorkBatch, WorkResourcePlan,
+    };
+    use serde_json::{Value, json};
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn work_batch(runner_id: &str, task: Task) -> WorkBatch {
+        WorkBatch {
+            batch_id: format!("batch-{}", task.task_id).into(),
+            tick_id: "tick-1".into(),
+            batch_key: runner_id.into(),
+            entries: vec![BatchEntry {
+                entry_id: task.task_id.as_str().into(),
+                task_id: task.task_id.clone(),
+                trace_id: None,
+                parent_id: None,
+                payload_index: 0,
+                resource_requirement_indices: Vec::new(),
+                cancel_index: Some(0),
+                deadline_tick: None,
+                priority: 0,
+                lane: DispatchLane::Normal,
+                ordering: OrderingRequirement::None,
+            }],
+            payload: BatchPayload::from_local_tasks(vec![task]),
+            resource_plan: WorkResourcePlan::empty(),
+            task_leases: Vec::new(),
+        }
+    }
+
+    fn runner_ctx() -> RunnerContext {
+        RunnerContext::new(
+            1,
+            1,
+            "executor-1",
+            None::<mutsuki_runtime_contracts::TaskLeaseId>,
+            "invoke-1",
+        )
+    }
+
+    fn run_single_task(
+        runner: &mut Box<dyn mutsuki_runtime_sdk::Runner>,
+        task: Task,
+    ) -> mutsuki_runtime_sdk::RuntimeResult<RunnerResult> {
+        let runner_id = runner.descriptor().runner_id.to_string();
+        let batch = work_batch(&runner_id, task);
+        let completion = runner
+            .run_batch(runner_ctx(), batch)
+            .expect("run_batch succeeds");
+        let entry = completion
+            .results
+            .into_iter()
+            .next()
+            .expect("single task completion");
+        match (entry.result, entry.error) {
+            (Some(result), None) => Ok(result),
+            (None, Some(error)) => Err(mutsuki_runtime_sdk::RuntimeFailure::new(error)),
+            other => panic!("unexpected completion state: {other:?}"),
+        }
+    }
+
+    fn approval_for_write(
+        session_id: &str,
+        turn_id: &str,
+        call_id: &str,
+        version: u64,
+        decision: PermissionDecisionKind,
+    ) -> AgentToolApproval {
+        AgentToolApproval {
+            request: PermissionRequest {
+                session_id: session_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                action_id: call_id.to_owned(),
+                tool: "workspace.write_file".to_owned(),
+                side_effect: ToolSideEffect::WorkspaceWrite,
+                summary: "Write workspace file".to_owned(),
+                version,
+            },
+            decision: PermissionDecision {
+                session_id: session_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                action_id: call_id.to_owned(),
+                version,
+                decision,
+            },
+        }
+    }
+
+    fn try_create_symlink(original: &Path, link: &Path, is_dir: bool) -> bool {
+        #[cfg(unix)]
+        let result = {
+            let _ = is_dir;
+            std::os::unix::fs::symlink(original, link)
+        };
+        #[cfg(windows)]
+        let result = if is_dir {
+            std::os::windows::fs::symlink_dir(original, link)
+        } else {
+            std::os::windows::fs::symlink_file(original, link)
+        };
+        result.is_ok()
+    }
+
+    #[test]
+    fn sandbox_rejects_parent_traversal_and_out_of_root_paths() {
+        let root = tempdir().expect("workspace tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, "top-secret").expect("write outside");
+        fs::create_dir_all(root.path().join("src")).expect("create src");
+        fs::write(root.path().join("src/lib.rs"), "pub fn ok() {}\n").expect("write inside");
+
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+
+        for traversal in [
+            "..",
+            "../secret.txt",
+            "src/../../secret.txt",
+            "src/../lib.rs",
+        ] {
+            let err = sandbox.resolve_existing(traversal).unwrap_err();
+            assert!(
+                matches!(err, WorkspaceError::PathEscape { .. }),
+                "expected PathEscape for `{traversal}`, got {err:?}"
+            );
+            let write_err = sandbox.resolve_for_write(traversal).unwrap_err();
+            assert!(
+                matches!(write_err, WorkspaceError::PathEscape { .. }),
+                "expected PathEscape on write for `{traversal}`, got {write_err:?}"
+            );
+        }
+
+        let outside_abs = outside_file.to_string_lossy().into_owned();
+        assert!(matches!(
+            sandbox.resolve_existing(&outside_abs).unwrap_err(),
+            WorkspaceError::PathEscape { .. }
+        ));
+        let outside_new = outside
+            .path()
+            .join("new.txt")
+            .to_string_lossy()
+            .into_owned();
+        assert!(matches!(
+            sandbox.resolve_for_write(&outside_new).unwrap_err(),
+            WorkspaceError::PathEscape { .. }
+        ));
+        assert!(matches!(
+            sandbox.resolve_existing("/etc/passwd").unwrap_err(),
+            WorkspaceError::PathEscape { .. }
+        ));
+
+        // In-root absolute path resolves cleanly back to relative workspace path.
+        let in_root_abs = root
+            .path()
+            .join("src/lib.rs")
+            .to_string_lossy()
+            .into_owned();
+        let resolved = sandbox.resolve_existing(&in_root_abs).expect("in-root abs");
+        assert_eq!(sandbox.relative_path(&resolved).unwrap(), "src/lib.rs");
+    }
+
+    #[test]
+    fn sandbox_rejects_symlink_escapes_and_bounds_reads() {
+        let root = tempdir().expect("workspace tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let secret = outside.path().join("secret.txt");
+        fs::write(&secret, "classified").expect("write secret");
+
+        let link_file = root.path().join("leak.txt");
+        if try_create_symlink(&secret, &link_file, false) {
+            let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+            assert!(matches!(
+                sandbox.read_text_bounded("leak.txt", None).unwrap_err(),
+                WorkspaceError::PathEscape { .. }
+            ));
+            assert!(matches!(
+                sandbox.write_atomic("leak.txt", b"overwrite").unwrap_err(),
+                WorkspaceError::PathEscape { .. }
+            ));
+            assert_eq!(fs::read_to_string(&secret).unwrap(), "classified");
+        }
+
+        let link_dir = root.path().join("escape_dir");
+        if try_create_symlink(outside.path(), &link_dir, true) {
+            let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+            assert!(matches!(
+                sandbox
+                    .write_atomic("escape_dir/pwned.txt", b"nope")
+                    .unwrap_err(),
+                WorkspaceError::PathEscape { .. }
+            ));
+            assert!(!outside.path().join("pwned.txt").exists());
+        }
+
+        let dangling_target = outside.path().join("does_not_exist.txt");
+        let dangling_link = root.path().join("dangling.txt");
+        if try_create_symlink(&dangling_target, &dangling_link, false) {
+            let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+            assert!(matches!(
+                sandbox.resolve_existing("dangling.txt").unwrap_err(),
+                WorkspaceError::PathEscape { .. }
+            ));
+            assert!(matches!(
+                sandbox.write_atomic("dangling.txt", b"nope").unwrap_err(),
+                WorkspaceError::PathEscape { .. }
+            ));
+            assert!(!dangling_target.exists());
+        }
+
+        // Bounded read truncates cleanly even across multi-byte UTF-8 boundaries.
+        let utf8_path = root.path().join("utf8.txt");
+        fs::write(&utf8_path, "abc你好世界").expect("write utf8");
+        let sandbox = WorkspaceSandbox::with_max_read_bytes(root.path(), 5).expect("sandbox");
+        let read = sandbox
+            .read_text_bounded("utf8.txt", None)
+            .expect("bounded");
+        assert!(read.truncated);
+        assert_eq!(read.content, "abc");
+        assert_eq!(read.bytes_read, 3);
+        assert!(read.total_bytes > 5);
+    }
+
+    #[test]
+    fn tool_descriptors_declare_side_effects_and_approval_requirements() {
+        let descriptors = tool_descriptors();
+        assert_eq!(descriptors.len(), 4);
+        let by_name: std::collections::BTreeMap<_, _> = descriptors
+            .into_iter()
+            .map(|tool| (tool.name.clone(), tool))
+            .collect();
+
+        for read_tool in [
+            "workspace.read_file",
+            "workspace.list_dir",
+            "workspace.search_text",
+        ] {
+            let tool = by_name.get(read_tool).expect("read tool registered");
+            assert_eq!(tool.side_effect, ToolSideEffect::WorkspaceRead);
+            assert!(!tool.requires_approval);
+            assert_eq!(
+                tool.target_payload_mode,
+                ToolTargetPayloadMode::ExecutionRequest
+            );
+            assert_eq!(tool.target_protocol_id, WORKSPACE_TOOL_PROTOCOL);
+        }
+
+        let write_tool = by_name
+            .get("workspace.write_file")
+            .expect("write tool registered");
+        assert_eq!(write_tool.side_effect, ToolSideEffect::WorkspaceWrite);
+        assert!(write_tool.requires_approval);
+        assert_eq!(
+            write_tool.target_payload_mode,
+            ToolTargetPayloadMode::ExecutionRequest
+        );
+        assert_eq!(write_tool.target_protocol_id, WORKSPACE_TOOL_PROTOCOL);
+    }
+
+    #[test]
+    fn tools_plugin_executes_read_list_search_and_enforces_write_approval() {
+        let root = tempdir().expect("workspace tempdir");
+        fs::create_dir_all(root.path().join("src")).expect("create src");
+        fs::create_dir_all(root.path().join("target")).expect("create target");
+        fs::write(
+            root.path().join("src/main.rs"),
+            "fn main() {\n    println!(\"hello workspace\");\n}\n",
+        )
+        .expect("write main.rs");
+        fs::write(root.path().join("README.md"), "# Workspace\nhello docs\n")
+            .expect("write README.md");
+        fs::write(root.path().join("target/ignored.txt"), "hello target\n")
+            .expect("write target file");
+
+        let config = WorkspacePluginConfig::new(root.path()).with_max_read_bytes(1024);
+        let mut loaded = tools_plugin(config).build();
+        assert_eq!(loaded.manifest.plugin_id.as_str(), PLUGIN_ID);
+        let mut runner = loaded.runners.pop().expect("tools runner");
+
+        // 1. workspace.list_dir
+        let list_req = AgentToolExecuteRequest {
+            call_id: Some("call-list".into()),
+            name: "workspace.list_dir".into(),
+            input: json!({ "path": "." }),
+            session_id: Some("sess-1".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let list_res = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-list",
+                WORKSPACE_TOOL_PROTOCOL,
+                serde_json::to_value(list_req).unwrap(),
+            ),
+        )
+        .expect("list succeeds");
+        let list_out = list_res.output.expect("list output");
+        let entries = list_out["entries"].as_array().expect("entries array");
+        assert_eq!(entries[0]["name"], "src");
+        assert_eq!(entries[0]["kind"], "dir");
+        assert!(entries.iter().any(|e| e["name"] == "README.md"));
+
+        // 2. workspace.read_file
+        let read_req = AgentToolExecuteRequest {
+            call_id: Some("call-read".into()),
+            name: "workspace.read_file".into(),
+            input: json!({ "path": "src/main.rs", "max_bytes": 12 }),
+            session_id: Some("sess-1".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let read_res = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-read",
+                WORKSPACE_TOOL_PROTOCOL,
+                serde_json::to_value(read_req).unwrap(),
+            ),
+        )
+        .expect("read succeeds");
+        let read_out = read_res.output.expect("read output");
+        assert_eq!(read_out["content"], "fn main() {\n");
+        assert_eq!(read_out["truncated"], true);
+
+        // 3. workspace.search_text (ignores target/)
+        let search_req = AgentToolExecuteRequest {
+            call_id: Some("call-search".into()),
+            name: "workspace.search_text".into(),
+            input: json!({ "query": "hello" }),
+            session_id: Some("sess-1".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let search_res = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-search",
+                WORKSPACE_TOOL_PROTOCOL,
+                serde_json::to_value(search_req).unwrap(),
+            ),
+        )
+        .expect("search succeeds");
+        let search_out = search_res.output.expect("search output");
+        let matches = search_out["matches"].as_array().expect("matches");
+        assert_eq!(matches.len(), 2);
+        assert!(matches.iter().all(|m| m["path"] != "target/ignored.txt"));
+
+        // 4. workspace.write_file blocked without approval
+        let unapproved_write = AgentToolExecuteRequest {
+            call_id: Some("call-write-1".into()),
+            name: "workspace.write_file".into(),
+            input: json!({ "path": "notes/plan.md", "content": "unapproved" }),
+            session_id: Some("sess-1".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let err = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-write-1",
+                WORKSPACE_TOOL_PROTOCOL,
+                serde_json::to_value(unapproved_write).unwrap(),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(err.error().code, "agent.approval_required");
+        assert!(!root.path().join("notes/plan.md").exists());
+
+        // 5. workspace.write_file blocked when approval is rejected or mismatched
+        let rejected_write = AgentToolExecuteRequest {
+            call_id: Some("call-write-2".into()),
+            name: "workspace.write_file".into(),
+            input: json!({ "path": "notes/plan.md", "content": "rejected" }),
+            session_id: Some("sess-1".into()),
+            approval: Some(approval_for_write(
+                "sess-1",
+                "turn-1",
+                "call-write-2",
+                1,
+                PermissionDecisionKind::Rejected,
+            )),
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let err = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-write-2",
+                WORKSPACE_TOOL_PROTOCOL,
+                serde_json::to_value(rejected_write).unwrap(),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(err.error().code, "agent.permission.denied");
+        assert!(!root.path().join("notes/plan.md").exists());
+
+        // 6. workspace.write_file blocked in ReadOnly mode even with approval
+        let readonly_write = AgentToolExecuteRequest {
+            call_id: Some("call-write-3".into()),
+            name: "workspace.write_file".into(),
+            input: json!({ "path": "notes/plan.md", "content": "readonly" }),
+            session_id: Some("sess-1".into()),
+            approval: Some(approval_for_write(
+                "sess-1",
+                "turn-1",
+                "call-write-3",
+                1,
+                PermissionDecisionKind::Approved,
+            )),
+            context: None,
+            permission_mode: AgentPermissionMode::ReadOnly,
+        };
+        let err = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-write-3",
+                WORKSPACE_TOOL_PROTOCOL,
+                serde_json::to_value(readonly_write).unwrap(),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(err.error().code, "agent.permission.read_only");
+        assert!(!root.path().join("notes/plan.md").exists());
+
+        // 7. workspace.write_file succeeds atomically with valid approval
+        let approved_write = AgentToolExecuteRequest {
+            call_id: Some("call-write-4".into()),
+            name: "workspace.write_file".into(),
+            input: json!({ "path": "notes/plan.md", "content": "approved content\n" }),
+            session_id: Some("sess-1".into()),
+            approval: Some(approval_for_write(
+                "sess-1",
+                "turn-1",
+                "call-write-4",
+                2,
+                PermissionDecisionKind::Approved,
+            )),
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let write_res = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-write-4",
+                WORKSPACE_TOOL_PROTOCOL,
+                serde_json::to_value(approved_write).unwrap(),
+            ),
+        )
+        .expect("approved write succeeds");
+        let write_out = write_res.output.expect("write output");
+        assert_eq!(write_out["path"], "notes/plan.md");
+        assert_eq!(write_out["created"], true);
+        assert_eq!(
+            fs::read_to_string(root.path().join("notes/plan.md")).unwrap(),
+            "approved content\n"
+        );
+        // Ensure no temporary sibling files remain.
+        let notes_entries: Vec<_> = fs::read_dir(root.path().join("notes"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(notes_entries, vec!["plan.md"]);
+    }
+
+    #[test]
+    fn context_plugin_collects_deterministic_items_and_provenance() {
+        let root = tempdir().expect("workspace tempdir");
+        fs::create_dir_all(root.path().join("crates")).expect("create crates");
+        fs::write(root.path().join("Cargo.toml"), "[workspace]\n").expect("write Cargo.toml");
+        fs::write(
+            root.path().join("AGENTS.md"),
+            "# Rules\nAlways run cargo xtask verify.\n",
+        )
+        .expect("write AGENTS.md");
+
+        let config = WorkspacePluginConfig::new(root.path()).with_max_agents_excerpt_bytes(24);
+        let mut loaded = context_plugin(config).build();
+        let mut runner = loaded.runners.pop().expect("context runner");
+        assert_eq!(runner.descriptor().runner_id.as_str(), CONTEXT_PROVIDER_ID);
+
+        let request = ContextProviderRequest {
+            session_id: "sess-1".into(),
+            turn_id: "turn-1".into(),
+            provider_id: CONTEXT_PROVIDER_ID.into(),
+            input: Value::Null,
+        };
+
+        let first = run_single_task(
+            &mut runner,
+            Task::new(
+                "ctx-1",
+                AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL,
+                serde_json::to_value(&request).unwrap(),
+            ),
+        )
+        .expect("context collect 1");
+        let second = run_single_task(
+            &mut runner,
+            Task::new(
+                "ctx-2",
+                AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL,
+                serde_json::to_value(&request).unwrap(),
+            ),
+        )
+        .expect("context collect 2");
+
+        let result1: ContextProviderResult =
+            serde_json::from_value(first.output.expect("output 1")).expect("decode result 1");
+        let result2: ContextProviderResult =
+            serde_json::from_value(second.output.expect("output 2")).expect("decode result 2");
+        assert_eq!(result1, result2);
+        assert_eq!(result1.provider_id, CONTEXT_PROVIDER_ID);
+        assert!(!result1.required);
+        assert!(result1.summary.contains("- crates/"));
+        assert!(result1.summary.contains("- Cargo.toml"));
+        assert!(result1.summary.contains("AGENTS.md excerpt (truncated)"));
+
+        let items: Vec<ContextItemRef> =
+            serde_json::from_value(first.events[0].payload["items"].clone()).expect("decode items");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].item_id, "workspace:tree");
+        assert_eq!(items[0].provenance.provider_id, CONTEXT_PROVIDER_ID);
+        assert_eq!(items[0].provenance.source_kind, CONTEXT_SOURCE_PROVIDER);
+        assert_eq!(items[0].provenance.source_id, "workspace:tree");
+
+        assert_eq!(items[1].item_id, "workspace:agents_md");
+        assert_eq!(items[1].provenance.provider_id, CONTEXT_PROVIDER_ID);
+        assert_eq!(items[1].provenance.source_kind, CONTEXT_SOURCE_PROVIDER);
+        assert_eq!(items[1].provenance.source_id, "AGENTS.md");
+    }
+
+    #[test]
+    fn context_plugin_omits_agents_item_when_agents_md_missing() {
+        let root = tempdir().expect("workspace tempdir");
+        fs::write(root.path().join("README.md"), "hello\n").expect("write README");
+
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+        let config = WorkspacePluginConfig::new(root.path());
+        let items = collect_context_items(&sandbox, &config, "7").expect("collect items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].item_id, "workspace:tree");
+        assert_eq!(items[0].provenance.source_version, "7");
+    }
+}

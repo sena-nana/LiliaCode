@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::LiliaDataPaths;
 use lilia_contracts::{ProductError, ProductResult};
@@ -664,12 +664,12 @@ fn validate_hooks_document(document: &AgentkitHooksDocument) -> ProductResult<()
                 "Hook handler `{id}` must define a command"
             )));
         }
-        if let Some(timeout) = handler.timeout_seconds {
-            if !(1..=300).contains(&timeout) {
-                return Err(unavailable(format!(
-                    "Hook handler `{id}` timeout must be between 1 and 300 seconds"
-                )));
-            }
+        if let Some(timeout) = handler.timeout_seconds
+            && !(1..=300).contains(&timeout)
+        {
+            return Err(unavailable(format!(
+                "Hook handler `{id}` timeout must be between 1 and 300 seconds"
+            )));
         }
     }
     Ok(())
@@ -834,12 +834,16 @@ mod tests {
         registry.servers[0].enabled = false;
         save_mcp_registry(&paths, &registry).unwrap();
         assert_eq!(load_mcp_registry(&paths).unwrap(), Some(registry));
-        assert!(!mcp_registry_path(&paths)
-            .with_extension("json.tmp")
-            .exists());
-        assert!(!mcp_registry_path(&paths)
-            .with_extension("json.bak")
-            .exists());
+        assert!(
+            !mcp_registry_path(&paths)
+                .with_extension("json.tmp")
+                .exists()
+        );
+        assert!(
+            !mcp_registry_path(&paths)
+                .with_extension("json.bak")
+                .exists()
+        );
         let _ = fs::remove_dir_all(paths.home());
     }
 

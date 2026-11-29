@@ -27,13 +27,17 @@ impl LiliaDataPaths {
 
     /// Resolve home from `LILIA_HOME`, else `~/.lilia`, else `./.lilia`.
     pub fn resolve() -> Self {
-        if let Ok(env_val) = env::var(LILIA_HOME_ENV) {
+        Self::resolve_with_env(env::var(LILIA_HOME_ENV).ok().as_deref(), dirs_next_home())
+    }
+
+    fn resolve_with_env(env_override: Option<&str>, user_home: Option<PathBuf>) -> Self {
+        if let Some(env_val) = env_override {
             let trimmed = env_val.trim();
             if !trimmed.is_empty() {
                 return Self::from_home(PathBuf::from(trimmed));
             }
         }
-        let home = dirs_next_home()
+        let home = user_home
             .map(|d| d.join(".lilia"))
             .unwrap_or_else(|| PathBuf::from(".lilia"));
         Self::from_home(home)
@@ -125,15 +129,16 @@ mod tests {
 
     #[test]
     fn env_override_wins() {
-        let previous = env::var_os(LILIA_HOME_ENV);
         let custom = std::env::temp_dir().join("lilia-paths-env-home");
-        env::set_var(LILIA_HOME_ENV, &custom);
-        let paths = LiliaDataPaths::resolve();
+        let fallback_home = std::env::temp_dir().join("lilia-paths-user-home");
+        let paths = LiliaDataPaths::resolve_with_env(
+            Some(custom.to_string_lossy().as_ref()),
+            Some(fallback_home.clone()),
+        );
         assert_eq!(paths.home(), custom.as_path());
-        match previous {
-            Some(value) => env::set_var(LILIA_HOME_ENV, value),
-            None => env::remove_var(LILIA_HOME_ENV),
-        }
+
+        let fallback = LiliaDataPaths::resolve_with_env(Some("   "), Some(fallback_home.clone()));
+        assert_eq!(fallback.home(), fallback_home.join(".lilia").as_path());
     }
 
     /// #46 / #56 — legacy `lilia.db` is Desktop cache only; product facts live elsewhere.

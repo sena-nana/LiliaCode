@@ -222,12 +222,14 @@ mod tests {
             artifact.set_materialization(ArtifactMaterializationStatus::Materialized, None),
             Err(crate::ProductError::InvalidInput { .. })
         ));
-        assert!(artifact
-            .set_materialization(
-                ArtifactMaterializationStatus::Materialized,
-                Some("resource://artifact-1".into())
-            )
-            .unwrap());
+        assert!(
+            artifact
+                .set_materialization(
+                    ArtifactMaterializationStatus::Materialized,
+                    Some("resource://artifact-1".into())
+                )
+                .unwrap()
+        );
     }
 
     #[test]
@@ -240,12 +242,16 @@ mod tests {
             "resource://architecture",
         )
         .unwrap();
-        assert!(asset
-            .transition_proposal(ProjectAssetProposalStatus::Proposed)
-            .unwrap());
-        assert!(asset
-            .transition_proposal(ProjectAssetProposalStatus::Applied)
-            .unwrap());
+        assert!(
+            asset
+                .transition_proposal(ProjectAssetProposalStatus::Proposed)
+                .unwrap()
+        );
+        assert!(
+            asset
+                .transition_proposal(ProjectAssetProposalStatus::Applied)
+                .unwrap()
+        );
         assert!(matches!(
             asset.transition_proposal(ProjectAssetProposalStatus::Rejected),
             Err(crate::ProductError::InvalidState { .. })

@@ -31,10 +31,12 @@ mod tests {
         let value = json!({"workflowId":"workflow","trigger":{"id":"signal","kind":"manual","createdAt":1}});
         let request: AutomationBeginRunInput = serde_json::from_value(value).unwrap();
         assert!(request.expected_version_id.is_none());
-        assert!(serde_json::to_value(request)
-            .unwrap()
-            .get("expectedVersionId")
-            .is_none());
+        assert!(
+            serde_json::to_value(request)
+                .unwrap()
+                .get("expectedVersionId")
+                .is_none()
+        );
     }
 
     #[test]

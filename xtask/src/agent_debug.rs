@@ -1,99 +1,93 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::{repo_root, run as run_command, Result, XtaskError};
+use crate::{Result, XtaskError, repo_root, run as run_command};
 
+pub const AGENT_DEBUG_PROTOCOL_V2: &str = "lilia-agent-debug-v2";
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
-const DISCARD_MODEL_ENDPOINT: &str = "http://127.0.0.1:9/v1/chat/completions";
+const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
+const SECRET_CANARY_ENV: &str = "LILIA_AGENT_DEBUG_SECRET_CANARY";
+const SECRET_CANARY_VALUE: &str = "sk-lilia-v2-secret-canary-9f8e7d6c";
+const PERF_FIXTURE_MANIFEST: &str = "tests/desktop/performance-v2.json";
 
-#[path = "agent_debug_session.rs"]
-mod session_restart;
-
-#[path = "agent_debug_automation.rs"]
-mod automation_replay;
-
-#[path = "agent_debug_knowledge.rs"]
-mod knowledge_replay;
-
-#[path = "agent_debug_memory_popup.rs"]
-mod memory_popup_replay;
-
-#[path = "agent_debug_quota.rs"]
-mod quota_replay;
-
-#[path = "agent_debug_extensions_execution.rs"]
-mod extensions_execution;
+const V2_TABS: &[(&str, &[&str])] = &[
+    (
+        "conversation",
+        &[
+            "lilia.task-session.timeline",
+            "lilia.task-session.composer.input",
+            "lilia.task-session.composer.send",
+        ],
+    ),
+    ("diff", &["lilia.diff.refresh"]),
+    ("terminal", &[]),
+    ("subagents", &[]),
+    ("browser", &[]),
+    (
+        "plugins",
+        &["lilia.plugins.refresh", "lilia.plugins.scaffold"],
+    ),
+    (
+        "settings",
+        &[
+            "lilia.settings.provider.save",
+            "lilia.settings.remote.toggle",
+            "lilia.settings.remote.start-pairing",
+            "lilia.settings.remote.cancel-pairing",
+        ],
+    ),
+];
 
 #[path = "agent_debug_source.rs"]
 mod source;
 
-mod automation_view;
-mod browser_agent;
-mod settings_view;
-mod task_view;
-
-fn binary_fingerprint(path: &Path) -> Result<Value> {
-    use sha2::{Digest, Sha256};
-    let mut file = fs::File::open(path)
-        .map_err(|e| XtaskError::io("debug_binary_missing", "open desktop artifact", e))?;
-    let metadata = file.metadata().map_err(|e| {
-        XtaskError::io("debug_binary_metadata", "read desktop artifact metadata", e)
-    })?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 65536];
-    loop {
-        let size = file
-            .read(&mut buffer)
-            .map_err(|e| XtaskError::io("debug_binary_hash", "hash desktop artifact", e))?;
-        if size == 0 {
-            break;
-        }
-        hash.update(&buffer[..size]);
-    }
-    Ok(serde_json::json!({
-        "path": path,
-        "sha256": hex::encode(hash.finalize()),
-        "sizeBytes": metadata.len(),
-        "modifiedUnixMs": metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_millis()),
-    }))
-}
-
 pub(crate) fn verify_same_binary(first_run: &Path, second_run: &Path) -> Result<()> {
     let load_artifacts = |run: &Path| -> Result<Value> {
-        let file = fs::File::open(run.join("desktop-binary.json")).map_err(|error| {
+        let file = fs::File::open(run.join("build-artifact.json")).map_err(|error| {
             XtaskError::io(
                 "debug_binary_missing",
-                "read desktop binary evidence",
+                "read desktop build-artifact evidence",
                 error,
             )
         })?;
         serde_json::from_reader(file)
             .map_err(|error| XtaskError::failure("debug_binary_invalid", error.to_string()))
     };
-    let primary_artifacts = load_artifacts(first_run)?;
-    let browser_artifacts = load_artifacts(second_run)?;
-    for field in ["/sha256", "/hostLibrary/sha256"] {
-        let primary_hash = primary_artifacts.pointer(field).and_then(Value::as_str);
-        if primary_hash.is_none()
-            || primary_hash != browser_artifacts.pointer(field).and_then(Value::as_str)
-        {
-            return Err(XtaskError::failure(
-                "debug_binary_changed",
-                "desktop artifact changed between validation sessions",
-            ));
-        }
+    let first_artifacts = load_artifacts(first_run)?;
+    let second_artifacts = load_artifacts(second_run)?;
+    let first_exe = first_artifacts
+        .pointer("/executableSha256")
+        .and_then(Value::as_str);
+    if first_exe.is_none()
+        || first_exe
+            != second_artifacts
+                .pointer("/executableSha256")
+                .and_then(Value::as_str)
+    {
+        return Err(XtaskError::failure(
+            "debug_binary_changed",
+            "desktop artifact changed between validation sessions",
+        ));
+    }
+    let first_host = first_artifacts
+        .pointer("/hostLibrary/sha256")
+        .and_then(Value::as_str);
+    let second_host = second_artifacts
+        .pointer("/hostLibrary/sha256")
+        .and_then(Value::as_str);
+    if first_host != second_host {
+        return Err(XtaskError::failure(
+            "debug_binary_changed",
+            "desktop host library changed between validation sessions",
+        ));
     }
     Ok(())
 }
@@ -105,19 +99,20 @@ pub struct Session {
     /// Process spawn to debug-service ready file; excludes build, fixture setup,
     /// and artifact verification. This is not a content-first-present measurement.
     pub startup_ms: f64,
-    model_fixture: Option<crate::model_fixture::ModelFixture>,
     capture_enabled: bool,
 }
 
 impl Session {
     pub(crate) fn verify_runtime_artifact(&self) -> Result {
-        let artifact = read_replay_json(&self.run_dir.join("build-artifact.json"))?;
+        let artifact = read_json(&self.run_dir.join("build-artifact.json"))?;
         source::verify_runtime_artifact(&artifact)?;
         write_json(
             &self.run_dir.join("runtime-artifact-verified.json"),
-            &serde_json::json!({
-                "verified": true, "verifiedAt": timestamp(),
-                "executable": artifact["executable"], "executableSha256": artifact["executableSha256"],
+            &json!({
+                "verified": true,
+                "verifiedAt": timestamp(),
+                "executable": artifact["executable"],
+                "executableSha256": artifact["executableSha256"],
                 "hostLibrary": artifact["hostLibrary"],
             }),
         )
@@ -147,9 +142,9 @@ impl Session {
         if let Some((width, height, theme)) = viewport {
             write_json(
                 &home.join("main-window-state.json"),
-                &serde_json::json!({
-                    "x": 40, "y": 40, "width": width, "height": height,
-                    "scaleFactor": 1.0, "maximized": false
+                &json!({
+                    "width": width,
+                    "height": height,
                 }),
             )?;
             fs::write(home.join("appearance.theme"), theme).map_err(|error| {
@@ -184,29 +179,31 @@ impl Session {
             .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned());
         let local_path = source::local_nana_path(&root)?;
         let source_before = local_path.as_deref().map(source::fingerprint).transpose()?;
-        let mut source_evidence = serde_json::json!({
-            "revision": revision, "workingTree": dirty, "platform": std::env::consts::OS,
-            "nanaUi": {"localPatch": local_path.is_some(), "localPath":local_path,
-                "siblingRevision": nana_revision, "sourceFingerprint": source_before,
-                "verifiedAfterBuild": false},
-            "requestedViewport": viewport.map(|(width, height, theme)| serde_json::json!({"width":width,"height":height,"theme":theme}))
+        let mut source_evidence = json!({
+            "revision": revision,
+            "workingTree": dirty,
+            "platform": std::env::consts::OS,
+            "nanaUi": {
+                "localPatch": local_path.is_some(),
+                "localPath": local_path,
+                "siblingRevision": nana_revision,
+                "sourceFingerprint": source_before,
+                "verifiedAfterBuild": false,
+            },
+            "requestedViewport": viewport.map(|(width, height, theme)| {
+                json!({"width": width, "height": height, "theme": theme})
+            }),
         });
         if profile == "performance" {
-            source_evidence["performanceFixture"] = serde_json::json!({
-                "id": "equivalence-performance-v1",
-                "manifest": "tests/desktop/performance-v1.json",
-                "sha256": source::file_sha256(&root.join("tests/desktop/performance-v1.json"))?,
+            source_evidence["performanceFixture"] = json!({
+                "id": "v2-perf",
+                "manifest": PERF_FIXTURE_MANIFEST,
+                "sha256": source::file_sha256(&root.join(PERF_FIXTURE_MANIFEST))?,
             });
         }
         write_json(&run_dir.join("source.json"), &source_evidence)?;
 
-        let performance_fixture = (profile == "performance").then(|| {
-            (
-                root.join("tests/desktop/performance-v1.json"),
-                "equivalence-performance-v1",
-            )
-        });
-        if let Some((fixture, _)) = &performance_fixture {
+        if profile == "performance" {
             run_command(
                 crate::command("cargo").current_dir(&root).args([
                     "run",
@@ -215,16 +212,14 @@ impl Session {
                     "-p",
                     "lilia-desktop",
                     "--example",
-                    "equivalence_fixture",
+                    "performance_fixture_v2",
                     "--",
-                    "--manifest",
-                    fixture.to_string_lossy().as_ref(),
                     "--home",
                     home.to_string_lossy().as_ref(),
-                    "--identity",
-                    "liliacode",
+                    "--events",
+                    "1000",
                 ]),
-                "seed native performance corpus",
+                "seed native v2 performance corpus",
             )?;
         }
 
@@ -236,9 +231,11 @@ impl Session {
                 "--locked",
                 "-p",
                 "lilia-desktop",
+                "--example",
+                "agent_debug_offscreen",
                 "--message-format=json-render-diagnostics",
             ]),
-            "build native desktop",
+            "build native offscreen desktop",
         );
         let after_build = source::local_nana_path(&root).and_then(|path| {
             let fingerprint = path.as_deref().map(source::fingerprint).transpose()?;
@@ -271,19 +268,20 @@ impl Session {
         source_evidence["nanaUi"]["verifiedAfterBuild"] = Value::Bool(unchanged.is_ok());
         write_json(&run_dir.join("source.json"), &source_evidence)?;
         unchanged?;
+
         let build_output = build_output?;
         let mut artifact = build_output
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .find(|value| {
                 value["reason"] == "compiler-artifact"
-                    && value["target"]["name"] == "liliacode"
+                    && value["target"]["name"] == "agent_debug_offscreen"
                     && value["executable"].is_string()
             })
             .ok_or_else(|| {
                 XtaskError::failure(
                     "desktop_artifact_missing",
-                    "Cargo did not report the desktop executable",
+                    "Cargo did not report the agent_debug_offscreen executable",
                 )
             })?;
         let binary = PathBuf::from(
@@ -294,44 +292,30 @@ impl Session {
         artifact["executableSha256"] = Value::String(source::file_sha256(&binary)?);
         source::record_host_artifact(&mut artifact, &build_output)?;
         write_json(&run_dir.join("build-artifact.json"), &artifact)?;
+
         let stdout = fs::File::create(run_dir.join("desktop.stdout.log")).map_err(|error| {
             XtaskError::io("debug_log_failed", "create desktop stdout log", error)
         })?;
         let stderr = fs::File::create(run_dir.join("desktop.stderr.log")).map_err(|error| {
             XtaskError::io("debug_log_failed", "create desktop stderr log", error)
         })?;
-        let model_fixture = (profile == "agent-debug")
-            .then(crate::model_fixture::ModelFixture::start)
-            .transpose()?;
+
         let mut desktop = Command::new(&binary);
         desktop
             .current_dir(&root)
             .env("LILIA_HOME", &home)
             .env("LILIA_AGENT_DEBUG", "1")
+            .env("LILIA_AGENT_DEBUG_OFFSCREEN", "1")
             .env("LILIA_AGENT_DEBUG_ADDR", "127.0.0.1:0")
             .env("LILIA_AGENT_DEBUG_READY", &ready)
-            .env("LILIA_AGENT_DEBUG_SEED", "1")
-            .env_remove("LILIA_AGENT_DEBUG_RESUME")
-            .env("LILIA_AGENT_DEBUG_EPHEMERAL_CREDENTIALS", "1")
-            // Persists the kernel journal so a failed run leaves the ordered
-            // record of mutations, events and mounts behind, not just logs.
-            .env("LILIA_JOURNAL_PATH", run_dir.join("journal.jsonl"))
-            .env(
-                "LILIA_AGENT_DEBUG_MODEL_ENDPOINT",
-                model_fixture
-                    .as_ref()
-                    .map_or(DISCARD_MODEL_ENDPOINT, |fixture| fixture.endpoint()),
-            )
             // An inherited stdin would outlive a leaked desktop and wedge the caller's pipeline.
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr));
         if profile == "agent-debug" {
-            desktop.env("LILIA_AGENT_DEBUG_PAGINATION", "1");
+            desktop.env(SECRET_CANARY_ENV, SECRET_CANARY_VALUE);
         }
-        if let Some((_, fixture_id)) = &performance_fixture {
-            desktop.env("LILIA_EQUIVALENCE_FIXTURE_ID", fixture_id);
-        }
+
         source::verify_runtime_artifact(&artifact)?;
         let started = Instant::now();
         let mut child = desktop.spawn().map_err(|error| {
@@ -355,128 +339,8 @@ impl Session {
             address,
             run_dir,
             startup_ms,
-            model_fixture,
             capture_enabled: true,
         })
-    }
-
-    pub fn start_reusing(profile: &str) -> Result<Self> {
-        Self::start_with_endpoint(profile, DISCARD_MODEL_ENDPOINT, true)
-    }
-
-    pub(super) fn start_with_endpoint(
-        profile: &str,
-        endpoint: &str,
-        reuse_binary: bool,
-    ) -> Result<Self> {
-        let root = repo_root()?;
-        let run_dir = root
-            .join("agent-debug-runs")
-            .join(format!("lilia-{profile}-{}", timestamp()));
-        fs::create_dir_all(&run_dir).map_err(|error| {
-            XtaskError::io(
-                "artifact_directory_failed",
-                "create Agent Debug artifact directory",
-                error,
-            )
-        })?;
-        let ready = run_dir.join("ready.txt");
-        let home = run_dir.join("home");
-        fs::create_dir_all(&home).map_err(|error| {
-            XtaskError::io("debug_home_failed", "create isolated LILIA_HOME", error)
-        })?;
-        if !reuse_binary {
-            run_command(
-                crate::command("cargo").current_dir(&root).args([
-                    "build",
-                    "--locked",
-                    "-p",
-                    "lilia-desktop",
-                ]),
-                "build native desktop",
-            )?;
-        }
-        let metadata = crate::output(
-            crate::command("cargo").current_dir(&root).args([
-                "metadata",
-                "--locked",
-                "--format-version",
-                "1",
-                "--no-deps",
-            ]),
-            "locate native desktop build",
-        )?;
-        let metadata: Value = serde_json::from_str(&metadata)
-            .map_err(|error| XtaskError::failure("cargo_metadata_invalid", error.to_string()))?;
-        let target = metadata
-            .get("target_directory")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                XtaskError::failure(
-                    "cargo_target_missing",
-                    "Cargo did not report its target directory",
-                )
-            })?;
-        let binary = Path::new(target)
-            .join("debug")
-            .join(crate::executable("liliacode"));
-        let stdout = fs::File::create(run_dir.join("desktop.stdout.log")).map_err(|error| {
-            XtaskError::io("debug_log_failed", "create desktop stdout log", error)
-        })?;
-        let stderr = fs::File::create(run_dir.join("desktop.stderr.log")).map_err(|error| {
-            XtaskError::io("debug_log_failed", "create desktop stderr log", error)
-        })?;
-        let started = Instant::now();
-        let mut desktop = Command::new(&binary);
-        desktop
-            .current_dir(&root)
-            .env("LILIA_HOME", &home)
-            .env("LILIA_AGENT_DEBUG", "1")
-            .env("LILIA_AGENT_DEBUG_ADDR", "127.0.0.1:0")
-            .env("LILIA_AGENT_DEBUG_READY", &ready)
-            .env("LILIA_AGENT_DEBUG_SEED", "1")
-            .env_remove("LILIA_AGENT_DEBUG_RESUME")
-            .env("LILIA_AGENT_DEBUG_EPHEMERAL_CREDENTIALS", "1")
-            .env("LILIA_JOURNAL_PATH", run_dir.join("journal.jsonl"))
-            .env("LILIA_AGENT_DEBUG_MODEL_ENDPOINT", endpoint)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(stderr));
-        let mut child = desktop.spawn().map_err(|error| {
-            XtaskError::io(
-                "desktop_launch_failed",
-                &format!("launch {}", binary.display()),
-                error,
-            )
-        })?;
-        let address = match wait_ready(&ready) {
-            Ok(address) => address,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(describe_startup_failure(error, &run_dir));
-            }
-        };
-        let startup_ms = started.elapsed().as_secs_f64() * 1_000.0;
-        let session = Self {
-            child,
-            address,
-            run_dir,
-            startup_ms,
-            model_fixture: None,
-            capture_enabled: true,
-        };
-        let host_library = binary.with_file_name(format!(
-            "{}liliacode_host{}",
-            std::env::consts::DLL_PREFIX,
-            std::env::consts::DLL_SUFFIX,
-        ));
-        let mut artifacts = binary_fingerprint(&binary)?;
-        artifacts["hostLibrary"] = binary_fingerprint(&host_library)?;
-        artifacts["reused"] = Value::Bool(reuse_binary);
-        artifacts["sourceRebuilt"] = Value::Bool(!reuse_binary);
-        write_json(&session.run_dir.join("desktop-binary.json"), &artifacts)?;
-        Ok(session)
     }
 
     pub fn request(&self, payload: &Value) -> Result<Value> {
@@ -487,19 +351,75 @@ impl Session {
         self.child.id()
     }
 
-    fn capture(&self, output: &Path) -> Result {
-        if self.capture_enabled {
-            capture_window(self.pid(), output)
-        } else {
-            Ok(())
+    pub(crate) fn set_capture_enabled(&mut self, capture_enabled: bool) {
+        self.capture_enabled = capture_enabled;
+    }
+
+    pub(crate) fn capture(&self, output: &Path) -> Result {
+        if !self.capture_enabled {
+            return Ok(());
+        }
+        let response = self.request(&json!({
+            "command": "capture",
+            "path": output.display().to_string(),
+        }))?;
+        require_ok(&response, "capture")?;
+        if !output.is_file() || output.metadata().map(|value| value.len()).unwrap_or(0) == 0 {
+            return Err(XtaskError::failure(
+                "agent_debug_screenshot_missing",
+                format!("screenshot was not created: {}", output.display()),
+            ));
+        }
+        let image = image::open(output)
+            .map_err(|error| XtaskError::failure("capture_image_invalid", error.to_string()))?;
+        validate_capture_content(&image)?;
+        write_json(&output.with_extension("window.json"), &response)
+    }
+
+    pub(crate) fn quit(&mut self) -> Result {
+        let reply = self.request(&json!({ "command": "quit" }))?;
+        require_ok(&reply, "quit")?;
+        let deadline = Instant::now() + QUIT_TIMEOUT;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        return Ok(());
+                    }
+                    return Err(XtaskError::failure(
+                        "desktop_quit_nonzero",
+                        format!("desktop exited after quit with {status}"),
+                    ));
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                        return Err(XtaskError::failure(
+                            "desktop_quit_timeout",
+                            "desktop did not exit cleanly within 5s after quit",
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(error) => {
+                    return Err(XtaskError::io(
+                        "desktop_wait_failed",
+                        "wait for desktop exit after quit",
+                        error,
+                    ));
+                }
+            }
         }
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if matches!(self.child.try_wait(), Ok(None) | Err(_)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -508,918 +428,406 @@ pub fn run() -> Result {
 }
 
 pub fn run_with_capture(capture_enabled: bool) -> Result {
-    run_with_viewport(capture_enabled, None)
-}
-
-pub fn run_browser_agent(reuse_binary: bool) -> Result {
-    if !cfg!(target_os = "windows") {
-        return Err(XtaskError::blocker(
-            "windows_required",
-            "Browser Agent acceptance requires Windows with a real native desktop",
-        ));
-    }
-    let result = browser_agent::run(reuse_binary)?;
-    println!("agent-debug browser-agent: {result}");
-    Ok(())
+    run_with_viewport(capture_enabled, None).map(|_| ())
 }
 
 pub fn run_matrix() -> Result {
+    let mut first_run: Option<PathBuf> = None;
     for (width, height) in [(960, 600), (1440, 900)] {
         for theme in ["light", "dark"] {
-            run_with_viewport(true, Some((width, height, theme)))?;
+            let run_dir = run_with_viewport(true, Some((width, height, theme)))?;
+            if let Some(baseline) = &first_run {
+                verify_same_binary(baseline, &run_dir)?;
+            } else {
+                first_run = Some(run_dir);
+            }
         }
     }
     Ok(())
 }
 
-fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) -> Result {
-    if !cfg!(any(target_os = "windows", target_os = "macos")) {
-        return Err(XtaskError::blocker(
-            "desktop_required",
-            "Agent Debug acceptance requires macOS or Windows with a real WGPU desktop",
-        ));
-    }
-    if capture_enabled {
-        require_interactive_desktop_session()?;
-    }
+fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) -> Result<PathBuf> {
     let mut session = Session::start_with_viewport("agent-debug", viewport)?;
-    session.capture_enabled = capture_enabled;
-    let observation = session.request(&serde_json::json!({ "command": "observe" }))?;
-    require_ok(&observation, "observe")?;
-    let visible = wait_ui(&session)?;
-    write_json(&session.run_dir.join("ui-before.json"), &visible)?;
-    let settings_target = visible
-        .pointer("/snapshot/targets")
-        .and_then(Value::as_array)
-        .and_then(|targets| {
-            targets
-                .iter()
-                .filter_map(|target| target["id"].as_str())
-                .find(|id| id.starts_with("lilia.ui.navigation.") && id.contains("settings"))
-        })
-        .ok_or_else(|| {
-            XtaskError::failure(
-                "settings_control_missing",
-                "settings navigation has no mounted control",
-            )
-        })?;
-    let action = session.request(&serde_json::json!({
-        "command": "ui-click", "targetId": settings_target
-    }))?;
-    require_ok(&action, "click settings")?;
-    let replay = wait_observation(&session, |value| {
-        value
-            .pointer("/observation/page")
-            .and_then(Value::as_str)
-            .is_some_and(|page| page.contains("settings"))
-    })?;
-    require_ok(&replay, "observe after action")?;
-    let mut scenarios = Vec::new();
-    for tab in [
-        "appearance",
-        "project",
-        "provider",
-        "agent",
-        "quota",
-        "extensions",
-        "remote",
-        "desktop",
-        "data",
-        "about",
-    ] {
-        reveal_scrolled_control(
-            &session,
-            "lilia.ui.settings.scroll",
-            &format!("lilia.ui.settings.tab.{tab}"),
-        )?;
-        let action = session.request(&serde_json::json!({"command": "ui-click",
-            "targetId": format!("lilia.ui.settings.tab.{tab}")}))?;
-        require_ok(&action, "activate settings tab")?;
-        let state = wait_observation(&session, |value| {
-            value
-                .pointer("/observation/settingsTab")
-                .and_then(Value::as_str)
-                == Some(tab)
-                && (tab != "quota"
-                    || (value["observation"]["quotaBusy"] == false
-                        && value["observation"]["quotaError"].is_null()
-                        && value["observation"]["quotaRecordCount"]
-                            .as_u64()
-                            .unwrap_or(0)
-                            >= 21))
-        })?;
-        if tab == "quota" {
-            write_json(&session.run_dir.join("settings-quota-state.json"), &state)?;
-            quota_replay::replay(&session)?;
-        }
-        if tab == "remote" {
-            replay_remote(&session)?;
-        }
-        if tab == "appearance" {
-            replay_sidebar_modes(&session)?;
-        }
-        let controls = wait_ui(&session)?;
-        let capture = session.run_dir.join(format!("settings-{tab}.png"));
-        session.capture(&capture)?;
-        scenarios.push(serde_json::json!({"tab": tab, "state": state, "ui": controls}));
-    }
-    write_json(&session.run_dir.join("scenarios.json"), &scenarios.into())?;
-    replay_extensions(&session)?;
-    wait_target(&session, "lilia.ui.settings.back")?;
-    require_ok(
-        &session.request(
-            &serde_json::json!({"command": "ui-click", "targetId": "lilia.ui.settings.back"}),
-        )?,
-        "return from settings",
-    )?;
-    wait_observation(&session, |value| {
-        value.pointer("/observation/page").and_then(Value::as_str) != Some("settings")
-    })?;
-    wait_target(&session, "lilia.ui.new-conversation")?;
-    require_ok(
-        &session.request(
-            &serde_json::json!({"command": "ui-click", "targetId": "lilia.ui.new-conversation"}),
-        )?,
-        "open new conversation",
-    )?;
-    wait_target(&session, "lilia.task-session.composer.input")?;
-    session.capture(&session.run_dir.join("empty-conversation.png"))?;
-    require_ok(&session.request(&serde_json::json!({"command": "ui-input", "targetId": "lilia.task-session.composer.input", "text": "中文草稿\n第二行\n#Composer"}))?, "search conversation references")?;
-    let reference = "lilia.ui.composer.reference-result-native-agent-debug-task";
-    wait_target(&session, reference)?;
-    require_ok(
-        &session.request(&serde_json::json!({"command": "ui-click", "targetId": reference}))?,
-        "select conversation reference",
-    )?;
-    wait_observation(&session, |value| {
-        value
-            .pointer("/observation/composerConversationReferenceCount")
-            .and_then(Value::as_u64)
-            == Some(1)
-    })?;
-    let reasoning = replay_composer_dropdown(
-        &session,
-        "lilia.ui.composer.reasoning",
-        "composer-reasoning-steps.json",
-    )?;
-    wait_observation(&session, |value| {
-        value
-            .pointer("/observation/composerReasoning")
-            .and_then(Value::as_str)
-            == Some(reasoning.as_str())
-    })?;
-    let model = replay_composer_dropdown(
-        &session,
-        "lilia.ui.composer.model",
-        "composer-model-steps.json",
-    )?;
-    let composer = wait_observation(&session, |value| {
-        value
-            .pointer("/observation/composerModel")
-            .and_then(Value::as_str)
-            == Some(model.as_str())
-    })?;
-    write_json(&session.run_dir.join("composer.json"), &composer)?;
-    session.capture(&session.run_dir.join("composer.png"))?;
-    wait_target(&session, "lilia.ui.send")?;
-    require_ok(
-        &session.request(&serde_json::json!({"command":"ui-key", "targetId":"lilia.task-session.composer.input", "key":"Enter"}))?,
-        "send referenced conversation with Enter",
-    )?;
-    let fixture = session
-        .model_fixture
-        .as_ref()
-        .expect("agent-debug model fixture");
-    let deadline = Instant::now() + RESPONSE_TIMEOUT;
-    let model_request = loop {
-        if let Some(request) = fixture
-            .requests()
-            .into_iter()
-            .find(|request| request["messages"].to_string().contains("中文草稿"))
-        {
-            break request;
-        }
-        if Instant::now() >= deadline {
-            write_json(
-                &session.run_dir.join("send-failure.json"),
-                &session.request(&serde_json::json!({"command":"observe"}))?,
-            )?;
-            return Err(XtaskError::failure(
-                "model_request_missing",
-                "normal send did not reach the loopback provider",
-            ));
-        }
-        thread::sleep(Duration::from_millis(100));
-    };
-    write_json(&session.run_dir.join("model-request.json"), &model_request)?;
-    if model_request["model"] != composer["observation"]["composerModel"] {
-        return Err(XtaskError::failure(
-            "model_selection_not_applied",
-            "request model differs from the visible composer selection",
-        ));
-    }
-    let referenced_context = model_request["messages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|message| message["content"].as_str())
-        .filter_map(|content| {
-            content.strip_prefix(
-                "Product-provided workspace and turn context (authoritative for this turn): ",
-            )
-        })
-        .filter_map(|context| serde_json::from_str::<Value>(context).ok())
-        .any(|context| {
-            context["conversationReferences"]
-                .as_array()
-                .is_some_and(|references| {
-                    references.len() == 1
-                        && references[0]["taskId"] == "native-agent-debug-task"
-                        && references[0]["title"] == "验证 Native Composer 与时间线"
-                })
-        });
-    if !referenced_context {
-        return Err(XtaskError::failure(
-            "reference_content_missing",
-            "selected structured conversation reference is absent from the actual model request",
-        ));
-    }
-    let completion = wait_observation(&session, |value| {
-        value
-            .pointer("/observation/turnState")
-            .and_then(Value::as_str)
-            == Some("completed")
-            && value
-                .pointer("/observation/timelineEventCount")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                > 1
-            && value
-                .pointer("/observation/activeTurnId")
-                .is_none_or(Value::is_null)
-    })?;
-    write_json(&session.run_dir.join("completed-turn.json"), &completion)?;
-    replay_markdown_image(&session)?;
-    session.capture(&session.run_dir.join("completed-turn.png"))?;
-    write_json(
-        &session.run_dir.join("completed-ui.json"),
-        &session.request(&serde_json::json!({"command":"ui-observe"}))?,
-    )?;
-    let fork_target = reveal_timeline_target(&session, ".fork")?;
-    hover_timeline_message(&session, &fork_target)?;
-    require_ok(
-        &session.request(&serde_json::json!({"command":"ui-click", "targetId":fork_target}))?,
-        "choose reply fork anchor",
-    )?;
-    wait_target(&session, "lilia.ui.composer.branch-clear")?;
-    require_ok(
-        &session.request(
-            &serde_json::json!({"command":"ui-click", "targetId":"lilia.ui.composer.branch-clear"}),
-        )?,
-        "clear reply fork anchor",
-    )?;
-    replay_fork_history(&session)?;
-    replay_review_targets(&session)?;
-    replay_todo(&session)?;
-    replay_pending_approval(&session)?;
-    replay_browser(&session)?;
-    replay_project_sessions_and_handoff(&session)?;
-    replay_automation(&session)?;
-    automation_replay::replay(&mut session)?;
-    knowledge_replay::replay(&mut session)?;
-    extensions_execution::replay(&session)?;
-    memory_popup_replay::replay(&mut session)?;
-    let errors = session.request(&serde_json::json!({ "command": "recent-errors" }))?;
-    require_ok(&errors, "recent-errors")?;
-    let secret_canary = "sk-native-agent-debug-fixture";
-    for (label, artifact) in [
-        ("observation", &observation),
-        ("action", &action),
-        ("replay", &replay),
-        ("errors", &errors),
-    ] {
-        if artifact.to_string().contains(secret_canary) {
-            return Err(XtaskError::failure(
-                "agent_debug_secret_leak",
-                format!("{label} artifact contains the secret canary"),
-            ));
-        }
-    }
-    let journal = read_journal(&session.run_dir.join("journal.jsonl"))?;
-    write_json(&session.run_dir.join("observe.json"), &observation)?;
-    write_json(&session.run_dir.join("action.json"), &action)?;
-    write_json(&session.run_dir.join("replay.json"), &replay)?;
-    write_json(&session.run_dir.join("errors.json"), &errors)?;
-    session.capture(&session.run_dir.join("desktop.png"))?;
+    session.set_capture_enabled(capture_enabled);
     session.verify_runtime_artifact()?;
+
+    // 1) Initial observe + ui-snapshot + desktop.png
+    let observe = session.request(&json!({ "command": "observe" }))?;
+    require_ok(&observe, "observe")?;
+    if observe.get("protocol").and_then(Value::as_str) != Some(AGENT_DEBUG_PROTOCOL_V2) {
+        return Err(XtaskError::failure(
+            "agent_debug_protocol_mismatch",
+            format!(
+                "expected protocol `{AGENT_DEBUG_PROTOCOL_V2}`, got {:?}",
+                observe.get("protocol")
+            ),
+        ));
+    }
+    write_json(&session.run_dir.join("observe.json"), &observe)?;
+    let ui_before = wait_ui(&session)?;
+    write_json(&session.run_dir.join("ui-before.json"), &ui_before)?;
+    session.capture(&session.run_dir.join("desktop.png"))?;
+
+    // 2) Create task via lilia.workbench.new-task
+    let task_created = ui_click(&session, "lilia.workbench.new-task")?;
+    let task_count = task_created
+        .pointer("/observation/taskCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let project_count = task_created
+        .pointer("/observation/projectCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if task_count < 1 || project_count < 1 {
+        return Err(XtaskError::failure(
+            "agent_debug_new_task_failed",
+            format!(
+                "expected taskCount >= 1 and projectCount >= 1, got taskCount={task_count}, projectCount={project_count}"
+            ),
+        ));
+    }
+    write_json(&session.run_dir.join("task-created.json"), &task_created)?;
+
+    // 3) Switch modes Code -> Creator -> Standard
+    let mut mode_steps = Vec::new();
+    for (expected_mode, target_id) in [
+        ("code", "lilia.workbench.mode.code"),
+        ("creator", "lilia.workbench.mode.creator"),
+        ("standard", "lilia.workbench.mode.standard"),
+    ] {
+        let reply = ui_click(&session, target_id)?;
+        let active_mode = reply
+            .pointer("/observation/activeMode")
+            .and_then(Value::as_str);
+        if active_mode != Some(expected_mode) {
+            return Err(XtaskError::failure(
+                "agent_debug_mode_mismatch",
+                format!(
+                    "clicked {target_id}, expected activeMode={expected_mode}, got {active_mode:?}"
+                ),
+            ));
+        }
+        mode_steps.push(json!({
+            "targetId": target_id,
+            "expectedMode": expected_mode,
+            "observation": reply["observation"],
+        }));
+    }
+    write_json(
+        &session.run_dir.join("modes.json"),
+        &Value::Array(mode_steps),
+    )?;
+
+    // 4) Sweep all 7 v2 tabs
+    for &(tab, expected_targets) in V2_TABS {
+        let tab_target = format!("lilia.workbench.tab.{tab}");
+        let reply = ui_click(&session, &tab_target)?;
+        let active_tab = reply
+            .pointer("/observation/activeTab")
+            .and_then(Value::as_str);
+        if active_tab != Some(tab) {
+            return Err(XtaskError::failure(
+                "agent_debug_tab_mismatch",
+                format!("clicked {tab_target}, expected activeTab={tab}, got {active_tab:?}"),
+            ));
+        }
+        let snapshot = session.request(&json!({ "command": "ui-snapshot" }))?;
+        require_ok(&snapshot, "ui-snapshot")?;
+        assert_snapshot_contains(&snapshot, &tab_target)?;
+        for required_target in expected_targets {
+            assert_snapshot_contains(&snapshot, required_target)?;
+        }
+        write_json(
+            &session.run_dir.join(format!("tab-{tab}.json")),
+            &json!({
+                "tab": tab,
+                "observation": reply["observation"],
+                "snapshot": snapshot["snapshot"],
+            }),
+        )?;
+        session.capture(&session.run_dir.join(format!("tab-{tab}.png")))?;
+    }
+
+    // 5) Remote Control UI on settings tab
+    let toggle = ui_click(&session, "lilia.settings.remote.toggle")?;
+    if toggle.pointer("/observation/remoteHostEnabled") != Some(&Value::Bool(true)) {
+        return Err(XtaskError::failure(
+            "agent_debug_remote_toggle_failed",
+            format!(
+                "expected remoteHostEnabled == true, got {:?}",
+                toggle.pointer("/observation/remoteHostEnabled")
+            ),
+        ));
+    }
+    let start_pairing = ui_click(&session, "lilia.settings.remote.start-pairing")?;
+    if start_pairing.pointer("/observation/remotePairingActive") != Some(&Value::Bool(true)) {
+        return Err(XtaskError::failure(
+            "agent_debug_remote_pairing_failed",
+            format!(
+                "expected remotePairingActive == true, got {:?}",
+                start_pairing.pointer("/observation/remotePairingActive")
+            ),
+        ));
+    }
+    let cancel_pairing = ui_click(&session, "lilia.settings.remote.cancel-pairing")?;
+    if cancel_pairing.pointer("/observation/remotePairingActive") != Some(&Value::Bool(false)) {
+        return Err(XtaskError::failure(
+            "agent_debug_remote_cancel_failed",
+            format!(
+                "expected remotePairingActive == false, got {:?}",
+                cancel_pairing.pointer("/observation/remotePairingActive")
+            ),
+        ));
+    }
+    write_json(
+        &session.run_dir.join("remote.json"),
+        &json!({
+            "toggle": toggle["observation"],
+            "startPairing": start_pairing["observation"],
+            "cancelPairing": cancel_pairing["observation"],
+        }),
+    )?;
+
+    // 6) Return to conversation & test Chinese multiline draft input
+    let back_to_conv = ui_click(&session, "lilia.workbench.tab.conversation")?;
+    if back_to_conv
+        .pointer("/observation/activeTab")
+        .and_then(Value::as_str)
+        != Some("conversation")
+    {
+        return Err(XtaskError::failure(
+            "agent_debug_tab_mismatch",
+            "failed to return to conversation tab",
+        ));
+    }
+    let composer = ui_input(
+        &session,
+        "lilia.task-session.composer.input",
+        "中文草稿\n第二行",
+    )?;
+    let draft_length = composer
+        .pointer("/observation/draftLength")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if draft_length == 0 {
+        return Err(XtaskError::failure(
+            "agent_debug_composer_input_failed",
+            "expected draftLength > 0 after ui-input",
+        ));
+    }
+    write_json(&session.run_dir.join("composer.json"), &composer)?;
+
+    // 7) Switch theme light and dark via set-theme
+    let light_png = session.run_dir.join("task-light.png");
+    let light = set_theme(&session, "light")?;
+    write_json(&session.run_dir.join("task-light.json"), &light)?;
+    session.capture(&light_png)?;
+
+    let dark_png = session.run_dir.join("task-dark.png");
+    let dark = set_theme(&session, "dark")?;
+    write_json(&session.run_dir.join("task-dark.json"), &dark)?;
+    session.capture(&dark_png)?;
+
+    if capture_enabled {
+        let light_bytes = fs::read(&light_png).map_err(|error| {
+            XtaskError::io(
+                "agent_debug_screenshot_missing",
+                "read task-light.png",
+                error,
+            )
+        })?;
+        let dark_bytes = fs::read(&dark_png).map_err(|error| {
+            XtaskError::io(
+                "agent_debug_screenshot_missing",
+                "read task-dark.png",
+                error,
+            )
+        })?;
+        if light_bytes == dark_bytes {
+            return Err(XtaskError::failure(
+                "agent_debug_theme_capture_identical",
+                "task-light.png and task-dark.png are byte-identical; theme switch did not alter rendered pixels",
+            ));
+        }
+    }
+
+    // Collect runtime errors and close cleanly before checking logs and JSON artifacts.
+    let final_observe = session.request(&json!({ "command": "observe" }))?;
+    require_ok(&final_observe, "observe final errors")?;
+    let debug_errors = final_observe
+        .pointer("/observation/errors")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    write_json(&session.run_dir.join("errors.json"), &debug_errors)?;
+    if debug_errors
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+    {
+        return Err(XtaskError::failure(
+            "agent_debug_runtime_errors",
+            format!("desktop reported debug errors: {debug_errors}"),
+        ));
+    }
+
+    // 9a) Send quit cleanly so stdout/stderr logs are flushed before canary scan.
+    session.quit()?;
+
+    // 8) Secret canary check across all written JSON artifacts + stdout/stderr logs.
+    let canary_report = scan_secret_canary(&session.run_dir, SECRET_CANARY_VALUE)?;
+    write_json(&session.run_dir.join("secret-canary.json"), &canary_report)?;
+
+    // 9b) Write summary.json
     write_json(
         &session.run_dir.join("summary.json"),
-        &serde_json::json!({
+        &json!({
             "ok": true,
-            "protocol": "lilia-agent-debug-v1",
+            "passed": true,
+            "protocol": AGENT_DEBUG_PROTOCOL_V2,
             "artifacts": session.run_dir,
-            "journalRecords": journal,
             "platform": std::env::consts::OS,
             "interactionPath": "mounted-runtime-control",
-            "visualEvidence": if capture_enabled { "captured" } else { "not_collected" },
+            "renderMode": "offscreen-wgpu",
+            "visualEvidence": if capture_enabled { "captured-offscreen" } else { "not_collected" },
         }),
     )?;
     println!("agent-debug: ok ({})", session.run_dir.display());
-    Ok(())
+    Ok(session.run_dir.clone())
 }
 
-/// `PrintWindow` asks the window to redraw into our bitmap, so the capture stays
-/// correct while the desktop is occluded and never picks up other applications.
-///
-/// `MainWindowHandle` is unreliable because the process also owns tool and
-/// helper windows, so the largest visible top-level window wins instead. The
-/// drop-shadow companion (`NanaWindowShadow`) is one of those helpers: its
-/// client is larger than the real window by the shadow margin, it has no
-/// redirection bitmap, and `PrintWindow` of it is a uniform black frame. It is
-/// excluded from both selection and the visible-window inventory so a popup
-/// still adds exactly one native window. The capturing process must also opt
-/// into per-monitor DPI awareness, or Windows virtualises `GetClientRect` down
-/// to 96dpi and `PrintWindow` silently crops the physical window to that
-/// smaller bitmap.
-const CAPTURE_SCRIPT: &str = r#"
-param([int]$ProcessId, [string]$Output, [long]$NativeWindowId = 0, [switch]$ListOnly, [int]$LogicalWidth = 0, [int]$LogicalHeight = 0)
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Drawing
-Add-Type @'
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-using System.Text;
-public static class LiliaCapture {
-    public delegate bool EnumProc(IntPtr handle, IntPtr param);
-    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc callback, IntPtr param);
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr handle, out uint pid);
-    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr handle);
-    [DllImport("user32.dll")] public static extern int GetClassName(IntPtr handle, StringBuilder name, int capacity);
-    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr handle, out RECT rect);
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr handle, out RECT rect);
-    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr handle, IntPtr context, uint flags);
-    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr handle, int command);
-    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr handle, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
-    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr handle);
-    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
-    public struct RECT { public int Left, Top, Right, Bottom; }
-    public static bool IsContentWindow(IntPtr handle) {
-        var name = new StringBuilder(64);
-        GetClassName(handle, name, name.Capacity);
-        return name.ToString() != "NanaWindowShadow";
-    }
-    public static long[] VisibleWindows(uint target) {
-        var windows = new List<long>();
-        EnumWindows(delegate(IntPtr handle, IntPtr param) {
-            uint owner;
-            GetWindowThreadProcessId(handle, out owner);
-            if (owner == target && IsWindowVisible(handle) && IsContentWindow(handle)) { windows.Add(handle.ToInt64()); }
-            return true;
-        }, IntPtr.Zero);
-        return windows.ToArray();
-    }
-    public static IntPtr LargestVisibleWindow(uint target) {
-        IntPtr best = IntPtr.Zero;
-        long bestArea = 0;
-        EnumWindows(delegate(IntPtr handle, IntPtr param) {
-            uint owner;
-            GetWindowThreadProcessId(handle, out owner);
-            if (owner != target || !IsWindowVisible(handle) || !IsContentWindow(handle)) { return true; }
-            RECT rect;
-            if (!GetClientRect(handle, out rect)) { return true; }
-            long area = (long)(rect.Right - rect.Left) * (rect.Bottom - rect.Top);
-            if (area > bestArea) { bestArea = area; best = handle; }
-            return true;
-        }, IntPtr.Zero);
-        return best;
-    }
-}
-'@
-# DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-[LiliaCapture]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
-if ($ListOnly) {
-    ConvertTo-Json -InputObject @([LiliaCapture]::VisibleWindows($ProcessId)) -Compress
-    exit
-}
-$handle = [IntPtr]::Zero
-for ($attempt = 0; $attempt -lt 60; $attempt++) {
-    if ($NativeWindowId -ne 0) {
-        if ([LiliaCapture]::VisibleWindows($ProcessId) -notcontains $NativeWindowId) { throw 'requested window is not visible or belongs to another process' }
-        $handle = [IntPtr]$NativeWindowId
-    } else {
-        $handle = [LiliaCapture]::LargestVisibleWindow($ProcessId)
-    }
-    if ($handle -ne [IntPtr]::Zero) { break }
-    Start-Sleep -Milliseconds 250
-}
-if ($handle -eq [IntPtr]::Zero) { throw 'desktop window not ready' }
-[LiliaCapture]::ShowWindow($handle, 9) | Out-Null
-$previous = New-Object LiliaCapture+RECT
-$dpi = 0
-$resized = $false
-$restore = $false
-try {
-    if ($LogicalWidth -ne 0 -or $LogicalHeight -ne 0) {
-        if ($LogicalWidth -le 0 -or $LogicalHeight -le 0) { throw 'desktop window resize failed: LogicalWidth and LogicalHeight are required together' }
-        if (-not [LiliaCapture]::GetWindowRect($handle, [ref]$previous)) { throw 'desktop window resize failed: previous bounds unavailable' }
-        $dpi = [LiliaCapture]::GetDpiForWindow($handle)
-        if ($dpi -eq 0) { throw 'desktop window resize failed: dpi unavailable' }
-        $client = New-Object LiliaCapture+RECT
-        if (-not [LiliaCapture]::GetClientRect($handle, [ref]$client)) { throw 'desktop window resize failed: client bounds unavailable' }
-        $frameW = ($previous.Right - $previous.Left) - ($client.Right - $client.Left)
-        $frameH = ($previous.Bottom - $previous.Top) - ($client.Bottom - $client.Top)
-        $targetW = [int][Math]::Round($LogicalWidth * $dpi / 96.0)
-        $targetH = [int][Math]::Round($LogicalHeight * $dpi / 96.0)
-        if (-not [LiliaCapture]::SetWindowPos($handle, [IntPtr]::Zero, 0, 0, $targetW + $frameW, $targetH + $frameH, 0x16)) {
-            throw 'desktop window resize failed'
-        }
-        $resized = $true
-        $restore = $true
-    }
-    Start-Sleep -Milliseconds 700
-    $rect = New-Object LiliaCapture+RECT
-    [LiliaCapture]::GetClientRect($handle, [ref]$rect) | Out-Null
-    $width = $rect.Right - $rect.Left
-    $height = $rect.Bottom - $rect.Top
-    if ($width -le 0 -or $height -le 0) {
-        if ($resized) { throw 'desktop window resize failed: client bounds unavailable' }
-        throw 'desktop window has invalid bounds'
-    }
-    if ($resized) {
-        $targetW = [int][Math]::Round($LogicalWidth * $dpi / 96.0)
-        $targetH = [int][Math]::Round($LogicalHeight * $dpi / 96.0)
-        if ([Math]::Abs($width - $targetW) -gt 1 -or [Math]::Abs($height - $targetH) -gt 1) {
-            throw "desktop window resize failed: client ${width}x${height}, expected ${targetW}x${targetH}"
-        }
-    }
-    $bitmap = New-Object Drawing.Bitmap $width, $height
-    $graphics = [Drawing.Graphics]::FromImage($bitmap)
-    $context = $graphics.GetHdc()
-    # PW_RENDERFULLCONTENT: required for composited GPU surfaces.
-    $printed = [LiliaCapture]::PrintWindow($handle, $context, 2)
-    $graphics.ReleaseHdc($context)
-    $graphics.Dispose()
-    if (-not $printed) { $bitmap.Dispose(); throw 'PrintWindow refused the desktop window' }
-    $bitmap.Save($Output, [Drawing.Imaging.ImageFormat]::Png)
-    $bitmap.Dispose()
-    $restore = $false
-    $result = @{ windowId = $handle.ToInt64(); pid = $ProcessId; pixelWidth = $width; pixelHeight = $height; platform = 'windows'; captureStatus = 'complete' }
-    if ($resized) {
-        $result.logicalWidth = $LogicalWidth
-        $result.logicalHeight = $LogicalHeight
-        $result.scaleFactor = $dpi / 96.0
-        $result.previousOuterWidth = $previous.Right - $previous.Left
-        $result.previousOuterHeight = $previous.Bottom - $previous.Top
-    }
-    $result | ConvertTo-Json -Compress
-} finally {
-    if ($restore) {
-        [LiliaCapture]::SetWindowPos($handle, [IntPtr]::Zero, 0, 0, ($previous.Right - $previous.Left), ($previous.Bottom - $previous.Top), 0x16) | Out-Null
-    }
-}
-"#;
-
-fn browser_target(observation: &Value, suffix: &str) -> Option<String> {
-    observation
-        .pointer("/observation/visibleTargetIds")?
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_str)
-        .find(|target| target.starts_with("lilia.browser.") && target.ends_with(suffix))
-        .map(str::to_owned)
-}
-
-fn wait_browser(
-    session: &Session,
-    name: &str,
-    predicate: impl Fn(&Value) -> bool,
-) -> Result<Value> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let state = session.request(&serde_json::json!({"command": "observe"}))?;
-        require_ok(&state, "observe browser")?;
-        if predicate(&state) {
-            return Ok(state);
-        }
-        if state
-            .pointer("/observation/iabError")
-            .is_some_and(|error| !error.is_null())
-            || Instant::now() >= deadline
-        {
-            write_json(
-                &session.run_dir.join(format!("browser-{name}-blocked.json")),
-                &state,
-            )?;
-            capture_window(
-                session.pid(),
-                &session.run_dir.join(format!("browser-{name}-blocked.png")),
-            )?;
-            write_json(
-                &session.run_dir.join("browser-acceptance.json"),
-                &serde_json::json!({
-                    "passed": false,
-                    "blockedAt": name,
-                    "recovery": "Use the browser Retry or Install runtime action; this scenario did not pass."
-                }),
-            )?;
-            return Err(XtaskError::blocker(
-                "browser_acceptance_blocked",
-                format!(
-                    "browser {name} did not become available; inspect browser-{name}-blocked.json/png and use its runtime recovery action"
-                ),
-            ));
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn record_browser(session: &Session, name: &str, state: &Value) -> Result {
-    if state.to_string().contains("sk-native-agent-debug-fixture") {
-        return Err(XtaskError::failure(
-            "agent_debug_secret_leak",
-            "browser observation contains the secret canary",
-        ));
-    }
-    write_json(&session.run_dir.join(format!("browser-{name}.json")), state)?;
-    capture_window(
-        session.pid(),
-        &session.run_dir.join(format!("browser-{name}.png")),
-    )
-}
-
-pub(crate) fn capture_window(pid: u32, output: &Path) -> Result {
-    capture_selected_window(pid, output, None, None)
-}
-
-fn capture_named_window(pid: u32, output: &Path, _title: &str) -> Result {
-    capture_window(pid, output)
-}
-
-pub(super) fn capture_resized_window(pid: u32, output: &Path, size: [u32; 2]) -> Result {
-    capture_selected_window(pid, output, None, Some(size))
-}
-
-fn capture_selected_window(
-    pid: u32,
-    output: &Path,
-    native_window: Option<u64>,
-    size: Option<[u32; 2]>,
-) -> Result {
-    require_interactive_desktop_session()?;
-    if cfg!(target_os = "macos") {
-        if size.is_some() {
-            return Err(XtaskError::blocker(
-                "capture_window_resize_failed",
-                "resized window capture requires Windows",
-            ));
-        }
-        return capture_macos_window(pid, output, native_window);
-    }
-    // A `-Command` string cannot carry this much inline C#, so the script goes to
-    // a temporary file rather than beside the screenshot the caller asked for.
-    let script = std::env::temp_dir().join("liliacode-capture-window.ps1");
-    fs::write(&script, CAPTURE_SCRIPT).map_err(|error| {
+fn scan_secret_canary(run_dir: &Path, canary: &str) -> Result<Value> {
+    let mut files_to_check = Vec::new();
+    for entry in fs::read_dir(run_dir).map_err(|error| {
         XtaskError::io(
-            "agent_debug_capture_script_failed",
-            "write capture script",
+            "secret_canary_scan_failed",
+            "read agent-debug run dir",
             error,
         )
-    })?;
-    let script_path = script.display().to_string();
-    let output_path = output.display().to_string();
-    let pid_text = pid.to_string();
-    let window_text = native_window.unwrap_or(0).to_string();
-    let width_text = size.map(|value| value[0].to_string());
-    let height_text = size.map(|value| value[1].to_string());
-    let mut command = crate::command("powershell.exe");
-    command.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        &script_path,
-        "-ProcessId",
-        &pid_text,
-        "-Output",
-        &output_path,
-        "-NativeWindowId",
-        &window_text,
-    ]);
-    if let (Some(width), Some(height)) = (&width_text, &height_text) {
-        command.args(["-LogicalWidth", width, "-LogicalHeight", height]);
-    }
-    let metadata =
-        crate::output(&mut command, "capture native desktop screenshot").map_err(|error| {
-            if size.is_some()
-                && error.code == "command_failed"
-                && error.message.contains("desktop window resize failed")
-            {
-                XtaskError::blocker("capture_window_resize_failed", error.message)
-            } else {
-                error
-            }
+    })? {
+        let entry = entry.map_err(|error| {
+            XtaskError::io("secret_canary_scan_failed", "read run dir entry", error)
         })?;
-    if !output.is_file() || output.metadata().map(|value| value.len()).unwrap_or(0) == 0 {
-        return Err(XtaskError::failure(
-            "agent_debug_screenshot_missing",
-            format!("screenshot was not created: {}", output.display()),
-        ));
-    }
-    let metadata: Value = serde_json::from_str(metadata.trim())
-        .map_err(|error| XtaskError::failure("capture_window_invalid", error.to_string()))?;
-    let image = image::open(output)
-        .map_err(|error| XtaskError::failure("capture_image_invalid", error.to_string()))?;
-    validate_capture_content(&image)?;
-    if let Some([width, height]) = size {
-        let scale = metadata
-            .get("scaleFactor")
-            .and_then(Value::as_f64)
-            .unwrap_or(1.0);
-        let expected_width = (f64::from(width) * scale).round() as u32;
-        let expected_height = (f64::from(height) * scale).round() as u32;
-        if image.width().abs_diff(expected_width) > 1
-            || image.height().abs_diff(expected_height) > 1
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("json")
+            || matches!(name, "desktop.stdout.log" | "desktop.stderr.log")
         {
-            let _ = fs::remove_file(output);
-            return Err(XtaskError::blocker(
-                "capture_window_resize_failed",
-                format!(
-                    "screenshot {} is {}x{}, expected {}x{} for logical {width}x{height}",
-                    output.display(),
-                    image.width(),
-                    image.height(),
-                    expected_width,
-                    expected_height
-                ),
-            ));
+            files_to_check.push(path);
         }
     }
-    write_json(&output.with_extension("window.json"), &metadata)
-}
+    files_to_check.sort();
 
-pub(crate) fn require_interactive_desktop_session() -> Result {
-    #[cfg(target_os = "macos")]
-    {
-        let state = Command::new("/usr/sbin/ioreg")
-            .args(["-n", "Root", "-d1"])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
-        if state.as_deref().is_some_and(macos_session_is_locked) {
-            return Err(XtaskError::blocker(
-                "desktop_session_locked",
-                "the macOS user session is locked; unlock it before running screenshot or frame-performance acceptance",
-            ));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn macos_session_is_locked(state: &str) -> bool {
-    state.lines().any(|line| {
-        line.contains("\"CGSSessionScreenIsLocked\"=Yes")
-            || line.contains("\"IOConsoleLocked\" = Yes")
-    })
-}
-
-const MACOS_WINDOW_SCRIPT: &str = r#"
-import Foundation
-import CoreGraphics
-let pid = Int(CommandLine.arguments[1])!
-let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-let candidates = windows.filter { ($0[kCGWindowOwnerPID as String] as? Int) == pid && ($0[kCGWindowLayer as String] as? Int) == 0 }
-let selection = CommandLine.arguments[2]
-if selection == "list" {
-    let ids = candidates.compactMap { $0[kCGWindowNumber as String] as? Int }
-    print(String(data: try JSONSerialization.data(withJSONObject: ids), encoding: .utf8)!)
-    exit(0)
-}
-func area(_ window: [String: Any]) -> Double {
-    let bounds = window[kCGWindowBounds as String] as? [String: Double] ?? [:]
-    return (bounds["Width"] ?? 0) * (bounds["Height"] ?? 0)
-}
-let requested = Int(selection)!
-let selected = requested == 0 ? candidates.max(by: { area($0) < area($1) }) : candidates.first { ($0[kCGWindowNumber as String] as? Int) == requested }
-guard let window = selected, area(window) > 0 else { exit(2) }
-let result: [String: Any] = ["windowId": window[kCGWindowNumber as String]!, "pid": pid, "bounds": window[kCGWindowBounds as String]!, "screenCaptureAccess": CGPreflightScreenCaptureAccess()]
-print(String(data: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]), encoding: .utf8)!)
-"#;
-
-fn visible_native_windows(pid: u32) -> Result<Vec<u64>> {
-    let macos = cfg!(target_os = "macos");
-    let script = std::env::temp_dir().join(if macos {
-        "liliacode-native-windows.swift"
-    } else {
-        "liliacode-native-windows.ps1"
-    });
-    fs::write(
-        &script,
-        if macos {
-            MACOS_WINDOW_SCRIPT
-        } else {
-            CAPTURE_SCRIPT
-        },
-    )
-    .map_err(|error| {
-        XtaskError::io(
-            "window_inventory_failed",
-            "write native window inventory",
-            error,
-        )
-    })?;
-    let mut command = crate::command(if macos {
-        "/usr/bin/swift"
-    } else {
-        "powershell.exe"
-    });
-    if macos {
-        command.arg(&script).arg(pid.to_string()).arg("list");
-    } else {
-        command
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(&script)
-            .arg("-ProcessId")
-            .arg(pid.to_string())
-            .arg("-ListOnly");
-    }
-    let output = crate::output(&mut command, "enumerate visible native windows")?;
-    serde_json::from_str(output.trim())
-        .map_err(|error| XtaskError::failure("window_inventory_invalid", error.to_string()))
-}
-
-fn unique_added_window(before: &[u64], after: &[u64]) -> Result<u64> {
-    let before: std::collections::BTreeSet<_> = before.iter().copied().collect();
-    let added: std::collections::BTreeSet<_> = after
-        .iter()
-        .copied()
-        .filter(|id| !before.contains(id))
-        .collect();
-    match added.iter().copied().collect::<Vec<_>>().as_slice() {
-        [id] if *id != 0 => Ok(*id),
-        _ => Err(XtaskError::failure(
-            "popup_native_identity_ambiguous",
-            format!("expected one newly visible native window; before={before:?}, after={after:?}"),
-        )),
-    }
-}
-
-fn capture_task_popup(
-    session: &Session,
-    runtime_window: u64,
-    task: &str,
-    before: &[u64],
-) -> Result {
-    if !session.capture_enabled {
-        return Ok(());
-    }
-    let after = visible_native_windows(session.pid())?;
-    let native_window = unique_added_window(before, &after)?;
-    let snapshot = session.request(&serde_json::json!({
-        "command": "ui-observe", "windowId": runtime_window.to_string()
-    }))?;
-    require_ok(&snapshot, "observe popup immediately before native capture")?;
-    let output = session.run_dir.join("task-popup.png");
-    write_json(&session.run_dir.join("task-popup-ui.json"), &snapshot)?;
-    capture_selected_window(session.pid(), &output, Some(native_window), None)?;
-    let confirmed = visible_native_windows(session.pid())?;
-    if !confirmed.contains(&native_window) {
-        return Err(XtaskError::failure(
-            "popup_native_window_disappeared",
-            "the captured popup is no longer visible in the same process",
-        ));
-    }
-    let metadata_path = output.with_extension("window.json");
-    let mut metadata: Value =
-        serde_json::from_slice(&fs::read(&metadata_path).map_err(|error| {
+    let mut checked_names = Vec::new();
+    for path in files_to_check {
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let contents = fs::read_to_string(&path).map_err(|error| {
             XtaskError::io(
-                "popup_capture_metadata_failed",
-                "read captured window identity",
+                "secret_canary_scan_failed",
+                &path.display().to_string(),
                 error,
             )
-        })?)
-        .map_err(|error| {
-            XtaskError::failure("popup_capture_metadata_invalid", error.to_string())
         })?;
-    if metadata["windowId"].as_u64() != Some(native_window)
-        || metadata["pid"].as_u64() != Some(u64::from(session.pid()))
-    {
-        return Err(XtaskError::failure(
-            "popup_capture_identity_mismatch",
-            "the captured native identity does not match the opened popup",
-        ));
+        if contents.contains(canary) {
+            return Err(XtaskError::failure(
+                "agent_debug_secret_leak",
+                format!("artifact {name} contains the secret canary"),
+            ));
+        }
+        checked_names.push(name);
     }
-    metadata["runtimeWindowId"] = runtime_window.into();
-    metadata["nativeWindowId"] = native_window.into();
-    metadata["taskId"] = task.into();
-    metadata["identityMethod"] = "unique-native-window-added-by-normal-popup-action".into();
-    metadata["nativeWindowsBefore"] = serde_json::json!(before);
-    metadata["nativeWindowsAfter"] = serde_json::json!(after);
-    metadata["nativeWindowsAfterCapture"] = serde_json::json!(confirmed);
-    write_json(&metadata_path, &metadata)
+
+    Ok(json!({
+        "envVar": SECRET_CANARY_ENV,
+        "leakCount": 0,
+        "checkedFiles": checked_names,
+        "passed": true,
+    }))
 }
 
-fn capture_macos_window(pid: u32, output: &Path, native_window: Option<u64>) -> Result {
-    let script = output.with_extension("capture.swift");
-    fs::write(&script, MACOS_WINDOW_SCRIPT).map_err(|error| {
-        XtaskError::io(
-            "capture_script_failed",
-            "write macOS window selector",
-            error,
-        )
-    })?;
-    let result = crate::output(
-        crate::command("/usr/bin/swift")
-            .arg(&script)
-            .arg(pid.to_string())
-            .arg(native_window.unwrap_or(0).to_string()),
-        "identify native macOS window",
-    )?;
-    let mut metadata: Value = serde_json::from_str(result.trim())
-        .map_err(|error| XtaskError::failure("capture_window_invalid", error.to_string()))?;
-    let window = metadata["windowId"].as_u64().ok_or_else(|| {
-        XtaskError::failure(
-            "capture_window_missing",
-            "no visible window belongs to the desktop process",
-        )
-    })?;
-    metadata["captureStatus"] = "pending".into();
-    write_json(&output.with_extension("window.json"), &metadata)?;
-    let mut attempts = Vec::new();
-    for attempt in 1..=3 {
-        match crate::run(
-            crate::command("/usr/sbin/screencapture")
-                .args(["-x", "-o", "-l", &window.to_string()])
-                .arg(output),
-            "capture native macOS window",
-        ) {
-            Ok(()) => {
-                attempts.push(serde_json::json!({"attempt": attempt, "status": "complete"}));
-                metadata["captureAttempts"] = attempts.into();
-                break;
-            }
-            Err(error) => {
-                let after = crate::output(
-                    crate::command("/usr/bin/swift")
-                        .arg(&script)
-                        .arg(pid.to_string())
-                        .arg(native_window.unwrap_or(0).to_string()),
-                    "inspect native window after capture failure",
-                )
-                .ok()
-                .and_then(|result| serde_json::from_str::<Value>(result.trim()).ok())
-                .unwrap_or(Value::Null);
-                attempts.push(serde_json::json!({
-                    "attempt": attempt, "status": "failed", "error": error.to_string(),
-                    "windowAfterFailure": after
-                }));
-                let same_surface = after["windowId"].as_u64() == Some(window)
-                    && after["pid"].as_u64() == Some(pid.into())
-                    && after["bounds"] == metadata["bounds"]
-                    && after["screenCaptureAccess"].as_bool() == Some(true);
-                metadata["captureAttempts"] = attempts.clone().into();
-                if attempt == 3 || !same_surface {
-                    metadata["captureStatus"] = "failed".into();
-                    metadata["captureError"] = error.to_string().into();
-                    let _ = write_json(&output.with_extension("window.json"), &metadata);
-                    return Err(error);
-                }
-                write_json(&output.with_extension("window.json"), &metadata)?;
-                thread::sleep(Duration::from_millis(200));
-            }
-        }
-    }
-    let image = image::open(output)
-        .map_err(|error| XtaskError::failure("capture_image_invalid", error.to_string()))?;
-    if image.width() < 100 || image.height() < 100 {
+fn set_theme(session: &Session, theme: &str) -> Result<Value> {
+    let response = session.request(&json!({
+        "command": "set-theme",
+        "theme": theme,
+    }))?;
+    require_ok(&response, &format!("set-theme {theme}"))?;
+    let actual = response
+        .pointer("/observation/theme")
+        .and_then(Value::as_str);
+    if actual != Some(theme) {
         return Err(XtaskError::failure(
-            "capture_image_empty",
-            "captured window has no usable surface",
+            "agent_debug_theme_mismatch",
+            format!("expected theme `{theme}`, got {actual:?}"),
         ));
     }
-    validate_capture_content(&image)?;
-    metadata["captureStatus"] = "complete".into();
-    metadata["pixelWidth"] = image.width().into();
-    metadata["pixelHeight"] = image.height().into();
-    metadata["scaleFactor"] =
-        (image.width() as f64 / metadata["bounds"]["Width"].as_f64().unwrap_or(1.0)).into();
-    metadata["platform"] = "macos".into();
-    write_json(&output.with_extension("window.json"), &metadata)
+    Ok(response)
+}
+
+pub(crate) fn ui_click(session: &Session, target: &str) -> Result<Value> {
+    wait_target(session, target)?;
+    let response = session.request(&json!({
+        "command": "ui-click",
+        "targetId": target,
+    }))?;
+    if response["ok"] != true {
+        let ui = session.request(&json!({ "command": "ui-snapshot" })).ok();
+        let state = session.request(&json!({ "command": "observe" })).ok();
+        let _ = write_json(
+            &session.run_dir.join("ui-click-failure.json"),
+            &json!({
+                "targetId": target,
+                "response": response,
+                "ui": ui,
+                "state": state,
+            }),
+        );
+        let _ = session.capture(&session.run_dir.join("ui-click-failure.png"));
+    }
+    require_ok(&response, target)?;
+    Ok(response)
+}
+
+fn ui_input(session: &Session, target: &str, text: &str) -> Result<Value> {
+    wait_target(session, target)?;
+    let response = session.request(&json!({
+        "command": "ui-input",
+        "targetId": target,
+        "text": text,
+    }))?;
+    require_ok(&response, target)?;
+    Ok(response)
+}
+
+pub(crate) fn assert_snapshot_contains(snapshot: &Value, target_id: &str) -> Result {
+    let found = snapshot
+        .pointer("/snapshot/targets")
+        .and_then(Value::as_array)
+        .is_some_and(|targets| {
+            targets
+                .iter()
+                .any(|entry| entry["id"].as_str() == Some(target_id))
+        });
+    if !found {
+        return Err(XtaskError::failure(
+            "ui_target_not_visible",
+            format!("{target_id} is missing from ui-snapshot"),
+        ));
+    }
+    Ok(())
 }
 
 fn wait_ui(session: &Session) -> Result<Value> {
     let deadline = Instant::now() + RESPONSE_TIMEOUT;
     loop {
-        let response = session.request(&serde_json::json!({"command": "ui-observe"}))?;
+        let response = session.request(&json!({ "command": "ui-snapshot" }))?;
         require_ok(&response, "observe mounted UI")?;
         if response
             .pointer("/snapshot/targets")
@@ -1441,7 +849,7 @@ fn wait_ui(session: &Session) -> Result<Value> {
 pub(crate) fn wait_target(session: &Session, target: &str) -> Result<Value> {
     let deadline = Instant::now() + RESPONSE_TIMEOUT;
     loop {
-        let response = session.request(&serde_json::json!({"command": "ui-observe"}))?;
+        let response = session.request(&json!({ "command": "ui-snapshot" }))?;
         require_ok(&response, "observe target")?;
         if response
             .pointer("/snapshot/targets")
@@ -1462,106 +870,13 @@ pub(crate) fn wait_target(session: &Session, target: &str) -> Result<Value> {
     }
 }
 
-fn wait_matching_target(session: &Session, predicate: impl Fn(&str) -> bool) -> Result<String> {
+pub(crate) fn wait_observation(
+    session: &Session,
+    predicate: impl Fn(&Value) -> bool,
+) -> Result<Value> {
     let deadline = Instant::now() + RESPONSE_TIMEOUT;
     loop {
-        let response = session.request(&serde_json::json!({"command":"ui-observe"}))?;
-        require_ok(&response, "observe matching UI target")?;
-        if let Some(id) = response
-            .pointer("/snapshot/targets")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| entry["id"].as_str())
-            .find(|id| predicate(id))
-        {
-            return Ok(id.to_owned());
-        }
-        if Instant::now() >= deadline {
-            write_json(&session.run_dir.join("ui-failure.json"), &response)?;
-            let _ = session.capture(&session.run_dir.join("ui-failure.png"));
-            return Err(XtaskError::failure(
-                "ui_target_not_visible",
-                "expected action is not exposed after the state transition",
-            ));
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn replay_composer_dropdown(session: &Session, target: &str, artifact: &str) -> Result<String> {
-    let before = wait_target(session, target)?;
-    let dropdown = before
-        .pointer("/snapshot/targets")
-        .and_then(Value::as_array)
-        .and_then(|targets| targets.iter().find(|entry| entry["id"] == target))
-        .and_then(|entry| entry.get("dropdown"))
-        .ok_or_else(|| {
-            XtaskError::failure(
-                "dropdown_diagnostics_missing",
-                format!("{target} has no Dropdown diagnostics"),
-            )
-        })?;
-    let selected = dropdown["selection"].as_str().ok_or_else(|| {
-        XtaskError::failure(
-            "dropdown_selection_missing",
-            format!("{target} is not a selected single Dropdown"),
-        )
-    })?;
-    let enabled = dropdown["options"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|option| option["disabled"].as_bool() == Some(false))
-        .filter_map(|option| option["value"].as_str())
-        .collect::<Vec<_>>();
-    let current = enabled
-        .iter()
-        .position(|value| *value == selected)
-        .ok_or_else(|| {
-            XtaskError::failure(
-                "dropdown_selection_missing",
-                format!("{target} selected value is not enabled"),
-            )
-        })?;
-    let expected = enabled[(current + 1) % enabled.len()].to_owned();
-    if expected == selected {
-        return Err(XtaskError::failure(
-            "dropdown_alternative_missing",
-            format!("{target} has no different keyboard choice"),
-        ));
-    }
-    let mut steps = vec![serde_json::json!({"step":"before","ui":before,
-        "business":session.request(&serde_json::json!({"command":"observe"}))?})];
-    write_json(&session.run_dir.join(artifact), &serde_json::json!(steps))?;
-    for (step, request) in [
-        (
-            "click",
-            serde_json::json!({"command":"ui-click","targetId":target}),
-        ),
-        (
-            "ArrowDown",
-            serde_json::json!({"command":"ui-key","targetId":target,"key":"ArrowDown"}),
-        ),
-        (
-            "Enter",
-            serde_json::json!({"command":"ui-key","targetId":target,"key":"Enter"}),
-        ),
-    ] {
-        require_ok(&session.request(&request)?, step)?;
-    }
-    let ui = wait_ui(session)?;
-    let business = session.request(&serde_json::json!({"command":"observe"}))?;
-    require_ok(&business, "observe Dropdown selection")?;
-    steps.push(serde_json::json!({"step":"after-continuous-keys","ui":ui,"business":business}));
-    write_json(&session.run_dir.join(artifact), &serde_json::json!(steps))?;
-    Ok(expected)
-}
-
-fn wait_observation(session: &Session, predicate: impl Fn(&Value) -> bool) -> Result<Value> {
-    let deadline = Instant::now() + RESPONSE_TIMEOUT;
-    loop {
-        let response = session.request(&serde_json::json!({"command": "observe"}))?;
+        let response = session.request(&json!({ "command": "observe" }))?;
         require_ok(&response, "observe product state")?;
         if predicate(&response) {
             return Ok(response);
@@ -1578,1612 +893,6 @@ fn wait_observation(session: &Session, predicate: impl Fn(&Value) -> bool) -> Re
     }
 }
 
-fn turn_context_from_request(request: &Value) -> Option<Value> {
-    request["messages"]
-        .as_array()?
-        .iter()
-        .rev()
-        .filter_map(|message| {
-            let content = message["content"].as_str()?;
-            let context = content.strip_prefix(
-                "Product-provided workspace and turn context (authoritative for this turn): ",
-            )?;
-            serde_json::from_str::<Value>(context).ok()
-        })
-        .next()
-}
-
-fn wait_model_request(
-    session: &Session,
-    after: usize,
-    predicate: impl Fn(&Value) -> bool,
-) -> Result<Value> {
-    let fixture = session.model_fixture.as_ref().expect("loopback fixture");
-    let deadline = Instant::now() + RESPONSE_TIMEOUT;
-    loop {
-        if let Some(request) = fixture
-            .requests()
-            .into_iter()
-            .skip(after)
-            .find(|request| turn_context_from_request(request).is_some() && predicate(request))
-        {
-            return Ok(request);
-        }
-        if Instant::now() >= deadline {
-            write_json(
-                &session.run_dir.join("request-failure.json"),
-                &serde_json::json!({
-                    "requests":fixture.requests().into_iter().skip(after).collect::<Vec<_>>(),
-                    "state":session.request(&serde_json::json!({"command":"observe"}))?
-                }),
-            )?;
-            session.capture(&session.run_dir.join("request-failure.png"))?;
-            return Err(XtaskError::failure(
-                "model_request_missing",
-                "normal UI submission did not produce the expected provider request",
-            ));
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn wait_completed_turn(session: &Session) -> Result<Value> {
-    wait_observation(session, |value| {
-        value["observation"]["turnState"] == "completed"
-            && value["observation"]["activeTurnId"].is_null()
-            && value["observation"]["composerLength"] == 0
-    })
-}
-
-fn send_marked_turn(session: &Session, marker: &str, label: &str) -> Result<Value> {
-    let after = session
-        .model_fixture
-        .as_ref()
-        .expect("loopback fixture")
-        .requests()
-        .len();
-    ui_input(session, "lilia.task-session.composer.input", marker)?;
-    wait_observation(session, |value| {
-        value["observation"]["composerContentSha256"] == composer_digest(marker)
-    })?;
-    require_ok(
-        &session.request(&serde_json::json!({"command":"ui-key",
-        "targetId":"lilia.task-session.composer.input", "key":"Enter"}))?,
-        "send marked history turn",
-    )?;
-    let request = wait_model_request(session, after, |request| {
-        request["messages"].as_array().is_some_and(|messages| {
-            messages
-                .iter()
-                .rev()
-                .find(|message| message["role"] == "user")
-                .is_some_and(|message| {
-                    message["content"]
-                        .as_str()
-                        .is_some_and(|content| content.contains(marker))
-                })
-        })
-    })?;
-    write_json(
-        &session.run_dir.join(format!("fork-{label}-request.json")),
-        &request,
-    )?;
-    let state = wait_completed_turn(session)?;
-    write_json(
-        &session.run_dir.join(format!("fork-{label}-completed.json")),
-        &state,
-    )?;
-    Ok(request)
-}
-
-fn select_replay_model(session: &Session) -> Result {
-    for control in ["reasoning", "model"] {
-        let target = format!("lilia.ui.composer.{control}");
-        ui_click(session, &target)?;
-        for key in ["ArrowDown", "Enter"] {
-            require_ok(
-                &session.request(&serde_json::json!({"command":"ui-key",
-                "targetId":target,"key":key}))?,
-                "select explicit replay model settings",
-            )?;
-        }
-    }
-    wait_observation(session, |value| {
-        value["observation"]["composerModel"].is_string()
-            && value["observation"]["composerReasoning"].is_string()
-    })?;
-    Ok(())
-}
-
-fn replay_fork_history(session: &Session) -> Result {
-    ui_click(session, "lilia.ui.new-conversation")?;
-    let first = send_marked_turn(session, "NATIVE_PARITY_FORK_A_20260903", "a")?;
-    let selection = turn_context_from_request(&first).expect("first turn context")
-        ["automaticSelection"]
-        .clone();
-    if selection["source"] != "auto"
-        || selection["model"] != first["model"]
-        || selection["reasoningEffort"] != first["reasoning_effort"]
-    {
-        return Err(XtaskError::failure(
-            "automatic_selection_not_applied",
-            "automatic model decision differs from the actual first turn request",
-        ));
-    }
-    write_json(
-        &session.run_dir.join("automatic-model-selection.json"),
-        &selection,
-    )?;
-    let anchor = reveal_timeline_target(session, ".fork")?;
-    let second = send_marked_turn(session, "NATIVE_PARITY_FORK_B_20260903", "b")?;
-    let messages = second["messages"].to_string();
-    if !messages.contains("NATIVE_PARITY_FORK_A_20260903")
-        || !messages.contains("NATIVE_PARITY_REPLY_A_20260903")
-    {
-        return Err(XtaskError::failure(
-            "fork_fixture_history_missing",
-            "second ordinary turn did not inherit the first turn",
-        ));
-    }
-    reveal_scrolled_control(
-        session,
-        "lilia.ui.timeline.scroll",
-        &timeline_message_of(&anchor),
-    )?;
-    hover_timeline_message(session, &anchor)?;
-    ui_click(session, &anchor)?;
-    wait_target(session, "lilia.ui.composer.branch-clear")?;
-    session.capture(&session.run_dir.join("fork-anchor-selected.png"))?;
-    let forked = send_marked_turn(session, "NATIVE_PARITY_FORK_C_20260903", "c")?;
-    let messages = forked["messages"].to_string();
-    let context = turn_context_from_request(&forked).expect("captured turn context");
-    if !messages.contains("NATIVE_PARITY_FORK_A_20260903")
-        || !messages.contains("NATIVE_PARITY_REPLY_A_20260903")
-        || messages.contains("NATIVE_PARITY_FORK_B_20260903")
-        || messages.contains("NATIVE_PARITY_REPLY_B_20260903")
-        || context["sessionBranch"]["mode"] != "fork"
-    {
-        return Err(XtaskError::failure(
-            "fork_history_not_truncated",
-            "forked HTTP request did not retain only history through the selected first reply",
-        ));
-    }
-    write_json(
-        &session.run_dir.join("fork-history-verified.json"),
-        &serde_json::json!({
-            "anchorTarget":anchor, "firstTurnRetained":true, "laterTurnExcluded":true,
-            "sessionBranch":context["sessionBranch"]
-        }),
-    )?;
-    session.capture(&session.run_dir.join("fork-completed.png"))?;
-    Ok(())
-}
-
-fn replay_review_targets(session: &Session) -> Result {
-    for (label, steps, target, input) in [
-        (
-            "changes",
-            0,
-            serde_json::json!({"type":"uncommittedChanges"}),
-            None,
-        ),
-        (
-            "branch",
-            1,
-            serde_json::json!({"type":"baseBranch","branch":"parity-review-base"}),
-            Some("parity-review-base"),
-        ),
-        (
-            "commit",
-            2,
-            serde_json::json!({"type":"commit","sha":"0123456789abcdef0123456789abcdef01234567"}),
-            Some("0123456789abcdef0123456789abcdef01234567"),
-        ),
-    ] {
-        ui_click(session, "lilia.ui.new-conversation")?;
-        select_replay_model(session)?;
-        ui_input(session, "lilia.task-session.composer.input", "/review")?;
-        wait_target(session, "lilia.ui.completion.slash-review")?;
-        require_ok(
-            &session.request(&serde_json::json!({"command":"ui-key",
-            "targetId":"lilia.task-session.composer.input","key":"Tab"}))?,
-            "select review slash completion",
-        )?;
-        wait_target(session, "lilia.ui.composer.review-target")?;
-        if steps > 0 {
-            ui_click(session, "lilia.ui.composer.review-target")?;
-            for _ in 0..steps {
-                require_ok(
-                    &session.request(&serde_json::json!({"command":"ui-key",
-                    "targetId":"lilia.ui.composer.review-target","key":"ArrowDown"}))?,
-                    "choose review target",
-                )?;
-            }
-            require_ok(
-                &session.request(&serde_json::json!({"command":"ui-key",
-                "targetId":"lilia.ui.composer.review-target","key":"Enter"}))?,
-                "confirm review target",
-            )?;
-        }
-        if let Some(input) = input {
-            ui_input(session, "lilia.ui.composer.review-value", input)?;
-        }
-        session.capture(&session.run_dir.join(format!("review-{label}-target.png")))?;
-        let after = session
-            .model_fixture
-            .as_ref()
-            .expect("loopback fixture")
-            .requests()
-            .len();
-        ui_click(session, "lilia.ui.composer.review-submit")?;
-        let request = wait_model_request(session, after, |request| {
-            turn_context_from_request(request)
-                .is_some_and(|context| context["workflow"]["type"] == "lilia_review")
-        })?;
-        write_json(
-            &session.run_dir.join(format!("review-{label}-request.json")),
-            &request,
-        )?;
-        let context = turn_context_from_request(&request).expect("review turn context");
-        if context["workflow"]["target"] != target || context["workflow"]["delivery"] != "inline" {
-            return Err(XtaskError::failure(
-                "review_target_not_applied",
-                format!(
-                    "{label} selection differs from the actual workflow in the provider request"
-                ),
-            ));
-        }
-        write_json(
-            &session
-                .run_dir
-                .join(format!("review-{label}-completed.json")),
-            &wait_completed_turn(session)?,
-        )?;
-    }
-    Ok(())
-}
-
-fn replay_project_sessions_and_handoff(session: &Session) -> Result {
-    const PROJECT: &str = "native-agent-debug-zz-pagination";
-    const LAST: &str = "native-pagination-105";
-    ui_click(session, &format!("lilia.ui.sidebar.row.{PROJECT}"))?;
-    wait_observation(session, |value| {
-        value["observation"]["selectedProject"] == PROJECT
-            && value["observation"]["taskCount"] == 105
-    })?;
-    for page in 0..6 {
-        let first = page * 20 + 1;
-        wait_target(
-            session,
-            &format!("lilia.ui.project-card.session-native-pagination-{first:03}"),
-        )?;
-        write_json(
-            &session
-                .run_dir
-                .join(format!("sessions-page-{}.json", page + 1)),
-            &session.request(&serde_json::json!({"command":"ui-observe"}))?,
-        )?;
-        if page < 5 {
-            ui_click(session, "lilia.ui.composer.session-next")?;
-        }
-    }
-    session.capture(&session.run_dir.join("sessions-page-6.png"))?;
-    ui_click(session, &format!("lilia.ui.project-card.session-{LAST}"))?;
-    let selected = wait_observation(session, |value| {
-        value["observation"]["selectedTask"] == LAST
-    })?;
-    write_json(
-        &session.run_dir.join("sessions-selected-105.json"),
-        &selected,
-    )?;
-    wait_target(session, "lilia.task-session.composer.input")?;
-
-    let workspace = session.run_dir.join("handoff-workspace");
-    fs::create_dir_all(&workspace).map_err(|error| {
-        XtaskError::io(
-            "handoff_workspace_failed",
-            "create isolated handoff workspace",
-            error,
-        )
-    })?;
-    let payload = session.run_dir.join("handoff.json");
-    write_json(
-        &payload,
-        &serde_json::json!({
-            "protocol":"lilia-code-task-handoff", "version":1,
-            "id":"native-ui-handoff", "createdAt":"2026-09-03T00:00:00Z",
-            "title":"正常导航恢复草稿", "kind":"repository",
-            "repository":{"fullName":"fixture/native-ui", "worktreePath":workspace, "branch":"main"},
-            "source":{"application":"LiliaGithub", "route":"/fixture/native-ui"},
-            "problem":"请检查此仓库，保留这段提示词供编辑。",
-            "relatedFiles":[], "acceptanceCriteria":["草稿由用户确认后发送"]
-        }),
-    )?;
-    launch_handoff_cli(session, &payload, "first")?;
-    let receipt_path = PathBuf::from(format!("{}.receipt.json", payload.display()));
-    let receipt = read_replay_json(&receipt_path)?;
-    let task = receipt["taskId"].as_str().ok_or_else(|| {
-        XtaskError::failure(
-            "handoff_receipt_missing_task",
-            "normal CLI did not report its imported task",
-        )
-    })?;
-    let imported = wait_observation(session, |value| {
-        value["observation"]["selectedTask"] == task
-            && value["observation"]["composerLength"]
-                .as_u64()
-                .is_some_and(|length| length > 20)
-            && value["observation"]["activeTurnId"].is_null()
-    })?;
-    wait_target(session, "lilia.task-session.composer.input")?;
-    write_json(&session.run_dir.join("handoff-imported.json"), &imported)?;
-    session.capture(&session.run_dir.join("handoff-imported.png"))?;
-    let edited = "Edited handoff draft\nUser decides when to send.";
-    let edited_digest = composer_digest(edited);
-    ui_input(session, "lilia.task-session.composer.input", edited)?;
-    let changed = wait_observation(session, |value| {
-        value["observation"]["composerLength"] == edited.len()
-            && value["observation"]["composerContentSha256"] == edited_digest
-            && value["observation"]["composerRevision"].as_u64()
-                > imported["observation"]["composerRevision"].as_u64()
-    })?;
-    // Leave the task through the normal project control, so the second CLI must navigate again.
-    ui_click(session, &format!("lilia.ui.sidebar.row.{PROJECT}"))?;
-    wait_observation(session, |value| {
-        value["observation"]["selectedTask"].is_null()
-    })?;
-    launch_handoff_cli(session, &payload, "duplicate")?;
-    let duplicate = read_replay_json(&receipt_path)?;
-    if duplicate["taskId"] != task || duplicate["status"] != "accepted" {
-        return Err(XtaskError::failure(
-            "handoff_duplicate_changed_task",
-            "reopening the same handoff did not preserve its task identity",
-        ));
-    }
-    let reopened = wait_observation(session, |value| {
-        value["observation"]["selectedTask"] == task
-            && value["observation"]["composerLength"] == edited.len()
-            && value["observation"]["composerContentSha256"] == edited_digest
-            && value["observation"]["composerRevision"]
-                == changed["observation"]["composerRevision"]
-            && value["observation"]["activeTurnId"].is_null()
-    })?;
-    wait_target(session, "lilia.task-session.composer.input")?;
-    write_json(&session.run_dir.join("handoff-reopened.json"), &reopened)?;
-    session.capture(&session.run_dir.join("handoff-reopened.png"))?;
-    Ok(())
-}
-
-fn read_replay_json(path: &Path) -> Result<Value> {
-    let bytes = fs::read(path).map_err(|error| {
-        XtaskError::io(
-            "replay_artifact_read_failed",
-            "read UI replay artifact",
-            error,
-        )
-    })?;
-    serde_json::from_slice(&bytes)
-        .map_err(|error| XtaskError::failure("replay_artifact_invalid", error.to_string()))
-}
-
-fn launch_handoff_cli(session: &Session, payload: &Path, label: &str) -> Result {
-    let artifact = read_replay_json(&session.run_dir.join("build-artifact.json"))?;
-    let executable = artifact["executable"].as_str().ok_or_else(|| {
-        XtaskError::failure(
-            "desktop_artifact_missing",
-            "desktop executable missing from build artifact",
-        )
-    })?;
-    let stdout = fs::File::create(session.run_dir.join(format!("handoff-{label}.stdout.log")))
-        .map_err(|error| {
-            XtaskError::io("handoff_log_failed", "create handoff stdout log", error)
-        })?;
-    let stderr = fs::File::create(session.run_dir.join(format!("handoff-{label}.stderr.log")))
-        .map_err(|error| {
-            XtaskError::io("handoff_log_failed", "create handoff stderr log", error)
-        })?;
-    let mut child = Command::new(executable)
-        .arg("--task-handoff")
-        .arg(payload)
-        .env("LILIA_HOME", session.run_dir.join("home"))
-        .env_remove("LILIA_AGENT_DEBUG")
-        .env_remove("LILIA_AGENT_DEBUG_SEED")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr))
-        .spawn()
-        .map_err(|error| {
-            XtaskError::io("handoff_launch_failed", "launch normal handoff CLI", error)
-        })?;
-    let deadline = Instant::now() + READY_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => {
-                return Err(XtaskError::failure(
-                    "handoff_cli_failed",
-                    format!("normal handoff CLI exited with {status}"),
-                ));
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(XtaskError::io(
-                    "handoff_wait_failed",
-                    "wait for handoff CLI forwarding",
-                    error,
-                ));
-            }
-            Ok(None) => {}
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(XtaskError::failure(
-                "handoff_cli_timeout",
-                "normal CLI did not forward to the existing desktop within the timeout",
-            ));
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn replay_todo(session: &Session) -> Result {
-    let before = session.request(&serde_json::json!({"command":"observe"}))?;
-    let count = before
-        .pointer("/observation/todoCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    ui_click(session, "lilia.ui.composer.plus")?;
-    ui_click(session, "lilia.ui.plus.new-guide")?;
-    ui_input(session, "lilia.ui.todo.input", "验证引导编辑\n第二行")?;
-    ui_click(session, "lilia.ui.todo.save")?;
-    wait_observation(session, |state| {
-        state
-            .pointer("/observation/todoCount")
-            .and_then(Value::as_u64)
-            == Some(count + 1)
-            && state
-                .pointer("/observation/todoTitles")
-                .and_then(Value::as_array)
-                .is_some_and(|titles| titles.iter().any(|title| title == "验证引导编辑\n第二行"))
-    })?;
-    let priority = wait_matching_target(session, |id| {
-        id.starts_with("lilia.ui.todo.") && id.ends_with("-priority")
-    })?;
-    ui_click(session, &priority)?;
-    let prioritized = wait_observation(session, |state| {
-        state
-            .pointer("/observation/todoPriorities")
-            .and_then(Value::as_array)
-            .is_some_and(|values| values.iter().any(|value| value == "low"))
-    })?;
-    write_json(&session.run_dir.join("todo-priority.json"), &prioritized)?;
-    let edit = priority.trim_end_matches("-priority").to_owned() + "-edit";
-    ui_click(session, &edit)?;
-    ui_input(session, "lilia.ui.todo.input", "取消后不能保存的草稿")?;
-    ui_click(session, "lilia.ui.todo.cancel")?;
-    let unchanged = wait_observation(session, |state| {
-        state
-            .pointer("/observation/todoTitles")
-            .and_then(Value::as_array)
-            .is_some_and(|titles| {
-                titles.iter().any(|title| title == "验证引导编辑\n第二行")
-                    && !titles.iter().any(|title| title == "取消后不能保存的草稿")
-            })
-    })?;
-    write_json(
-        &session.run_dir.join("todo-cancelled-edit.json"),
-        &unchanged,
-    )?;
-    session.capture(&session.run_dir.join("todo.png"))?;
-    let delete = priority.trim_end_matches("-priority").to_owned() + "-delete";
-    ui_click(session, &delete)?;
-    wait_observation(session, |state| {
-        state
-            .pointer("/observation/todoCount")
-            .and_then(Value::as_u64)
-            == Some(count)
-    })?;
-    Ok(())
-}
-
-fn remote_authority(session: &Session) -> Result<Value> {
-    let read = || -> rusqlite::Result<Value> {
-        let db = rusqlite::Connection::open_with_flags(
-            session.run_dir.join("home/db/product.db"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        let name: String = db.query_row(
-            "SELECT value FROM remote_control_settings WHERE key = 'pc_name'",
-            [],
-            |row| row.get(0),
-        )?;
-        let (device_id, trusted, revoked): (String, bool, Option<i64>) = db.query_row(
-            "SELECT id, trusted, revoked_at FROM remote_control_trusted_devices WHERE endpoint_id = 'native-agent-debug-android'",
-            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        let active: i64 = db.query_row(
-            "SELECT COUNT(*) FROM remote_control_pairing_tickets WHERE consumed_at IS NULL AND expires_at > ?1",
-            [timestamp() as i64], |row| row.get(0),
-        )?;
-        Ok(
-            serde_json::json!({"pcName":name,"fixtureDeviceId":device_id,"fixtureDeviceTrusted":trusted,"fixtureDeviceRevoked":revoked.is_some(),"activeTicketCount":active}),
-        )
-    };
-    read().map_err(|error| XtaskError::failure("remote_authority_read_failed", error.to_string()))
-}
-
-fn replay_remote(session: &Session) -> Result {
-    let ready = wait_observation(session, |value| {
-        value["observation"]["remoteBusy"] == false
-            && value["observation"]["remoteError"].is_null()
-            && value["observation"]["remoteTrustedDeviceCount"] == 1
-    })?;
-    let name = "Native UI 配对验收电脑";
-    reveal_scrolled_control(
-        session,
-        "lilia.ui.settings.content-scroll",
-        "lilia.ui.settings.remote-name",
-    )?;
-    ui_input(session, "lilia.ui.settings.remote-name", name)?;
-    ui_click(session, "lilia.ui.settings.remote-name-save")?;
-    wait_observation(session, |value| {
-        value["observation"]["remotePcName"] == name && value["observation"]["remoteBusy"] == false
-    })?;
-    let saved = remote_authority(session)?;
-    if saved["pcName"] != name {
-        return Err(XtaskError::failure(
-            "remote_name_not_persisted",
-            "normal name save did not reach authority",
-        ));
-    }
-    reveal_scrolled_control(
-        session,
-        "lilia.ui.settings.content-scroll",
-        "lilia.ui.settings.remote-pair",
-    )?;
-    ui_click(session, "lilia.ui.settings.remote-pair")?;
-    wait_observation(session, |value| {
-        value["observation"]["remotePairingActive"] == true
-            && value["observation"]["remoteBusy"] == false
-    })?;
-    let pairing = remote_authority(session)?;
-    if pairing["activeTicketCount"].as_i64().unwrap_or(0) < 1 {
-        return Err(XtaskError::failure(
-            "remote_pairing_not_persisted",
-            "normal QR generation created no active ticket",
-        ));
-    }
-    reveal_scrolled_control(
-        session,
-        "lilia.ui.settings.content-scroll",
-        "lilia.ui.settings.remote-cancel",
-    )?;
-    session.capture(&session.run_dir.join("remote-pairing.png"))?;
-    ui_click(session, "lilia.ui.settings.remote-cancel")?;
-    wait_observation(session, |value| {
-        value["observation"]["remotePairingActive"] == false
-            && value["observation"]["remoteBusy"] == false
-    })?;
-    let cancelled = remote_authority(session)?;
-    if cancelled["activeTicketCount"] != 0 {
-        return Err(XtaskError::failure(
-            "remote_pairing_cancel_not_persisted",
-            "cancelled ticket remains active",
-        ));
-    }
-    let device_id = cancelled["fixtureDeviceId"].as_str().ok_or_else(|| {
-        XtaskError::failure(
-            "remote_device_id_missing",
-            "fixture authority has no device id",
-        )
-    })?;
-    let revoke = format!("lilia.ui.settings.remote-revoke-{device_id}");
-    reveal_scrolled_control(session, "lilia.ui.settings.content-scroll", &revoke)?;
-    ui_click(session, &revoke)?;
-    wait_target(session, "lilia.ui.confirm.cancel")?;
-    ui_click(session, "lilia.ui.confirm.cancel")?;
-    wait_target(session, &revoke)?;
-    let revoke_cancelled = remote_authority(session)?;
-    if revoke_cancelled["fixtureDeviceTrusted"] != true
-        || revoke_cancelled["fixtureDeviceRevoked"] != false
-    {
-        return Err(XtaskError::failure(
-            "remote_revoke_cancel_changed_authority",
-            "cancel changed trusted device",
-        ));
-    }
-    ui_click(session, &revoke)?;
-    wait_target(session, "lilia.ui.confirm.commit")?;
-    ui_click(session, "lilia.ui.confirm.commit")?;
-    wait_observation(session, |value| {
-        value["observation"]["remoteTrustedDeviceCount"] == 0
-            && value["observation"]["remoteBusy"] == false
-    })?;
-    reveal_scrolled_control(
-        session,
-        "lilia.ui.settings.content-scroll",
-        "lilia.ui.settings.remote-refresh",
-    )?;
-    ui_click(session, "lilia.ui.settings.remote-refresh")?;
-    let final_state = wait_observation(session, |value| {
-        value["observation"]["remoteTrustedDeviceCount"] == 0
-            && value["observation"]["remoteBusy"] == false
-            && value["observation"]["remoteError"].is_null()
-    })?;
-    let revoked = remote_authority(session)?;
-    if revoked["fixtureDeviceTrusted"] != false || revoked["fixtureDeviceRevoked"] != true {
-        return Err(XtaskError::failure(
-            "remote_revoke_not_persisted",
-            "normal confirmed revoke did not persist",
-        ));
-    }
-    session.capture(&session.run_dir.join("remote-device-revoked.png"))?;
-    write_json(
-        &session.run_dir.join("remote-local-verified.json"),
-        &serde_json::json!({
-            "initial":ready,"nameSaved":saved,"pairing":pairing,"pairingCancelled":cancelled,
-            "revokeCancelled":revoke_cancelled,"revoked":revoked,"final":final_state,"realAndroidPairing":false
-        }),
-    )
-}
-
-fn replay_sidebar_modes(session: &Session) -> Result {
-    let selector = "lilia.ui.settings.appearance-sidebar";
-    wait_observation(session, |value| {
-        value["observation"]["sidebarDisplayMode"] == "grouped"
-    })?;
-    let mut evidence = Vec::new();
-    for mode in ["unified", "grouped"] {
-        reveal_scrolled_control(session, "lilia.ui.settings.content-scroll", selector)?;
-        ui_click(session, &format!("{selector}.{mode}"))?;
-        let state = wait_observation(session, |value| {
-            value["observation"]["sidebarDisplayMode"] == mode
-        })?;
-        let authority = wait_extension_file(
-            &session.run_dir.join("home/sidebar-display-mode.json"),
-            |value| value == mode,
-        )?;
-        ui_click(session, "lilia.ui.settings.back")?;
-        wait_observation(session, |value| {
-            value["observation"]["page"] != "settings"
-                && value["observation"]["sidebarDisplayMode"] == mode
-        })?;
-        let ui = wait_ui(session)?;
-        let targets = ui
-            .pointer("/snapshot/targets")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                XtaskError::failure("sidebar_targets_missing", "sidebar has no mounted targets")
-            })?;
-        let project_visible = targets
-            .iter()
-            .any(|target| target["id"] == "lilia.ui.sidebar.row.native-agent-debug-project");
-        let rows_visible = targets.iter().any(|target| {
-            target["id"]
-                .as_str()
-                .is_some_and(|id| id.starts_with("lilia.ui.sidebar.row."))
-        });
-        if !rows_visible || project_visible != (mode == "grouped") {
-            return Err(XtaskError::failure(
-                "sidebar_mode_projection_mismatch",
-                "normal settings selection did not change the mounted sidebar hierarchy",
-            ));
-        }
-        session.capture(
-            &session
-                .run_dir
-                .join(format!("appearance-sidebar-{mode}.png")),
-        )?;
-        evidence.push(
-            serde_json::json!({"mode":mode,"state":state,"authority":authority,"ui":ui.clone()}),
-        );
-        let target = targets
-            .iter()
-            .filter_map(|target| target["id"].as_str())
-            .find(|id| id.starts_with("lilia.ui.navigation.") && id.contains("settings"))
-            .ok_or_else(|| {
-                XtaskError::failure(
-                    "settings_control_missing",
-                    "sidebar has no settings navigation control",
-                )
-            })?;
-        ui_click(session, target)?;
-        reveal_scrolled_control(
-            session,
-            "lilia.ui.settings.scroll",
-            "lilia.ui.settings.tab.appearance",
-        )?;
-        ui_click(session, "lilia.ui.settings.tab.appearance")?;
-        wait_observation(session, |value| {
-            value["observation"]["settingsTab"] == "appearance"
-        })?;
-    }
-    write_json(
-        &session.run_dir.join("appearance-sidebar-modes.json"),
-        &Value::Array(evidence),
-    )
-}
-
-fn replay_pending_approval(session: &Session) -> Result {
-    replay_plan_response(session, false)?;
-    replay_plan_response(session, true)
-}
-
-fn replay_plan_response(session: &Session, revise: bool) -> Result {
-    let prefix = if revise { "plan-revise" } else { "approval" };
-    let call_id = if revise {
-        "plan-revise-fixture-call"
-    } else {
-        "approval-fixture-call"
-    };
-    let feedback = "请保留现有配置，只检查界面。\n第二步先验证草稿恢复，再继续。";
-    let fixture = session.model_fixture.as_ref().expect("loopback fixture");
-    let request_start = fixture.requests().len();
-    fixture.hold_responses(true);
-    ui_input(
-        session,
-        "lilia.task-session.composer.input",
-        if revise {
-            "验证修改计划与草稿恢复"
-        } else {
-            "验证审批与草稿恢复"
-        },
-    )?;
-    require_ok(&session.request(&serde_json::json!({"command":"ui-key", "targetId":"lilia.task-session.composer.input", "key":"Enter"}))?, "request plan approval")?;
-    let draft = "审批之后继续编辑的草稿\n保留第二行";
-    ui_input(session, "lilia.task-session.composer.input", draft)?;
-    fixture.hold_responses(false);
-    let approve = wait_matching_target(session, |id| {
-        id.starts_with("lilia.ui.pending.pending-plan-approve-")
-    })?;
-    let pending = session.request(&serde_json::json!({"command":"ui-observe"}))?;
-    if pending
-        .pointer("/snapshot/targets")
-        .and_then(Value::as_array)
-        .is_some_and(|targets| {
-            targets
-                .iter()
-                .any(|target| target["id"] == "lilia.task-session.composer.input")
-        })
-    {
-        return Err(XtaskError::failure(
-            "pending_composer_not_replaced",
-            "ordinary composer remained exposed during approval",
-        ));
-    }
-    let action_target = if revise {
-        let target = approve.replace("pending-plan-approve-", "pending-plan-revise-");
-        if pending
-            .pointer("/snapshot/targets")
-            .and_then(Value::as_array)
-            .is_some_and(|targets| targets.iter().any(|entry| entry["id"] == target))
-        {
-            return Err(XtaskError::failure(
-                "empty_plan_feedback_executable",
-                "plan revision was interactive before any feedback was entered",
-            ));
-        }
-        ui_input(session, "lilia.ui.pending.draft", feedback)?;
-        wait_target(session, &target)?;
-        target
-    } else {
-        approve
-    };
-    session.capture(&session.run_dir.join(format!("pending-{prefix}.png")))?;
-    ui_click(session, &action_target)?;
-    wait_target(session, "lilia.task-session.composer.input")?;
-    let completed = wait_observation(session, |value| {
-        value
-            .pointer("/observation/turnState")
-            .and_then(Value::as_str)
-            == Some("completed")
-            && value
-                .pointer("/observation/activeTurnId")
-                .is_none_or(Value::is_null)
-    })?;
-    if completed["observation"]["composerLength"].as_u64() != Some(draft.len() as u64)
-        || completed["observation"]["composerContentSha256"] != composer_digest(draft)
-    {
-        return Err(XtaskError::failure(
-            "pending_draft_lost",
-            "approval replaced the independently edited ordinary draft",
-        ));
-    }
-    let resumed = fixture
-        .requests()
-        .into_iter()
-        .skip(request_start)
-        .rev()
-        .find(|request| {
-            request["messages"].as_array().is_some_and(|messages| {
-                messages
-                    .iter()
-                    .any(|message| message["role"] == "tool" && message["tool_call_id"] == call_id)
-            })
-        })
-        .ok_or_else(|| {
-            XtaskError::failure(
-                "approval_resume_missing",
-                "normal approval did not resume the same model tool call",
-            )
-        })?;
-    let result = resumed["messages"]
-        .as_array()
-        .and_then(|messages| {
-            messages
-                .iter()
-                .rev()
-                .find(|message| message["role"] == "tool" && message["tool_call_id"] == call_id)
-        })
-        .and_then(|message| message["content"].as_str())
-        .and_then(|content| serde_json::from_str::<Value>(content).ok());
-    let expected = if revise {
-        serde_json::json!({"action":"revise", "feedback":feedback})
-    } else {
-        serde_json::json!({"action":"approve"})
-    };
-    if result.as_ref() != Some(&expected) {
-        return Err(XtaskError::failure(
-            "plan_response_mismatch",
-            "normal plan action did not preserve its exact tool result",
-        ));
-    }
-    write_json(
-        &session.run_dir.join(format!("{prefix}-verified.json")),
-        &serde_json::json!({
-            "toolCallId":call_id, "toolResult":result, "ordinaryDraftSha256":composer_digest(draft),
-            "ordinaryDraftRestored":true, "sameToolCall":true
-        }),
-    )?;
-    write_json(
-        &session
-            .run_dir
-            .join(format!("{prefix}-resumed-request.json")),
-        &resumed,
-    )?;
-    write_json(
-        &session.run_dir.join(format!("{prefix}-completed.json")),
-        &completed,
-    )?;
-    session.capture(&session.run_dir.join(format!("{prefix}-draft-restored.png")))?;
-    ui_input(session, "lilia.task-session.composer.input", "")?;
-    Ok(())
-}
-
-fn replay_browser(session: &Session) -> Result {
-    if !cfg!(target_os = "macos") {
-        return Ok(());
-    }
-    ui_click(session, "lilia.ui.sidebar.more")?;
-    let menu = wait_target(session, "lilia.ui.menu.window")?;
-    session.capture(&session.run_dir.join("task-menu.png"))?;
-    let item = menu
-        .pointer("/snapshot/menu/items")
-        .and_then(Value::as_array)
-        .and_then(|items| items.iter().find(|item| item["value"] == "more-browser"))
-        .ok_or_else(|| {
-            XtaskError::failure(
-                "browser_menu_missing",
-                "normal task menu has no browser entry",
-            )
-        })?;
-    require_ok(&session.request(&serde_json::json!({"command":"ui-click-at", "targetId":"lilia.ui.menu.window", "x":item["x"].to_string(), "y":item["y"].to_string()}))?, "open browser from task menu")?;
-    wait_target(session, "lilia.ui.iab.address")?;
-    let fixture = session.model_fixture.as_ref().expect("loopback fixture");
-    for page in ["one", "two"] {
-        let url = fixture.page_url(page);
-        ui_input(session, "lilia.ui.iab.address", &url)?;
-        ui_click(session, "lilia.ui.iab.navigate")?;
-        wait_observation(session, |value| {
-            value.pointer("/observation/iabUrl").and_then(Value::as_str) == Some(url.as_str())
-                && value
-                    .pointer("/observation/iabBrowserReady")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-        })?;
-    }
-    ui_click(session, "lilia.ui.iab.back")?;
-    let first_url = fixture.page_url("one");
-    wait_observation(session, |value| {
-        value.pointer("/observation/iabUrl").and_then(Value::as_str) == Some(first_url.as_str())
-            && value
-                .pointer("/observation/iabBrowserReady")
-                .and_then(Value::as_bool)
-                == Some(true)
-    })?;
-    session.capture(&session.run_dir.join("browser.png"))?;
-    ui_click(session, "lilia.ui.iab.capture")?;
-    let captured = wait_observation(session, |value| {
-        value
-            .pointer("/observation/composerAttachmentCount")
-            .and_then(Value::as_u64)
-            == Some(1)
-            && value
-                .pointer("/observation/composerLength")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                > 0
-    })?;
-    write_json(&session.run_dir.join("browser-captured.json"), &captured)?;
-    Ok(())
-}
-
-/// Message actions only paint while the pointer is over their message, so
-/// each visible message is hovered in turn until one exposes `suffix`.
-fn reveal_timeline_target(session: &Session, suffix: &str) -> Result<String> {
-    let markdown_prefix = "lilia.ui.timeline.markdown.";
-    for delta in std::iter::once(10_000.0).chain(std::iter::repeat_n(-200.0, 32)) {
-        let ui = session.request(&serde_json::json!({"command":"ui-observe"}))?;
-        let messages = ui
-            .pointer("/snapshot/targets")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| entry["id"].as_str())
-            .filter_map(|id| id.strip_prefix(markdown_prefix))
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        for event_id in messages.iter().rev() {
-            let action = format!("lilia.ui.timeline.{event_id}{suffix}");
-            hover_timeline_message(session, &action)?;
-            // The hover reveal lands with the next frame.
-            for _ in 0..5 {
-                let ui = session.request(&serde_json::json!({"command":"ui-observe"}))?;
-                let exposed = ui
-                    .pointer("/snapshot/targets")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .any(|entry| entry["id"].as_str() == Some(action.as_str()));
-                if exposed {
-                    return Ok(action);
-                }
-                thread::sleep(Duration::from_millis(60));
-            }
-        }
-        require_ok(&session.request(&serde_json::json!({"command":"ui-scroll", "targetId":"lilia.ui.timeline.scroll", "deltaY":delta.to_string()}))?, "reveal timeline action")?;
-        thread::sleep(Duration::from_millis(100));
-    }
-    wait_matching_target(session, |id| {
-        id.starts_with("lilia.ui.timeline.") && id.ends_with(suffix)
-    })
-}
-
-/// The message target owning `action` (`lilia.ui.timeline.<event>.<verb>`).
-fn timeline_message_of(action: &str) -> String {
-    let event_id = action
-        .strip_prefix("lilia.ui.timeline.")
-        .and_then(|rest| rest.rsplit_once('.'))
-        .map(|(event_id, _)| event_id)
-        .unwrap_or_default();
-    format!("lilia.ui.timeline.markdown.{event_id}")
-}
-
-fn hover_timeline_message(session: &Session, action: &str) -> Result {
-    require_ok(
-        &session.request(&serde_json::json!({
-            "command":"ui-hover",
-            "targetId":timeline_message_of(action),
-        }))?,
-        "hover timeline message",
-    )
-}
-
-fn replay_markdown_image(session: &Session) -> Result {
-    let mut image_target = None;
-    for delta in std::iter::once(10_000.0).chain(std::iter::repeat_n(-180.0, 32)) {
-        let ui = session.request(&serde_json::json!({"command":"ui-observe"}))?;
-        image_target = ui
-            .pointer("/snapshot/targets")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .find_map(|entry| {
-                let image = entry["images"].as_array()?.first()?;
-                Some((
-                    entry["id"].as_str()?.to_owned(),
-                    image["x"].as_f64()?,
-                    image["y"].as_f64()?,
-                ))
-            });
-        if image_target.is_some() {
-            break;
-        }
-        require_ok(&session.request(&serde_json::json!({"command":"ui-scroll", "targetId":"lilia.ui.timeline.scroll", "deltaY":delta.to_string()}))?, "reveal rendered Markdown image")?;
-        thread::sleep(Duration::from_millis(100));
-    }
-    let Some((target, x, y)) = image_target else {
-        write_json(
-            &session.run_dir.join("ui-failure.json"),
-            &session.request(&serde_json::json!({"command":"ui-observe"}))?,
-        )?;
-        session.capture(&session.run_dir.join("ui-failure.png"))?;
-        return Err(XtaskError::failure(
-            "markdown_image_not_rendered",
-            "no exposed image primitive appeared in the reply",
-        ));
-    };
-    require_ok(&session.request(&serde_json::json!({"command":"ui-click-at", "targetId":target, "x":x.to_string(), "y":y.to_string()}))?, "open rendered Markdown image")?;
-    wait_target(session, "lilia.ui.image.viewer")?;
-    session.capture(&session.run_dir.join("markdown-image.png"))?;
-    require_ok(&session.request(&serde_json::json!({"command":"ui-key", "targetId":"lilia.ui.image.viewer", "key":"Escape"}))?, "close image viewer")?;
-    wait_target(session, "lilia.task-session.composer.input")?;
-    Ok(())
-}
-
-fn replay_automation(session: &Session) -> Result {
-    let navigation = wait_matching_target(session, |id| {
-        id.starts_with("lilia.ui.navigation.") && id.contains("automation")
-    })?;
-    ui_click(session, &navigation)?;
-    ui_click(session, "lilia.ui.automation.new")?;
-    wait_observation(session, |value| {
-        value
-            .pointer("/observation/automationNodeCount")
-            .and_then(Value::as_u64)
-            == Some(1)
-    })?;
-    reveal_automation_control(session, "auto-name")?;
-    ui_input(session, "lilia.ui.automation.auto-name", "验收工作流")?;
-    reveal_automation_control(session, "auto-add-human")?;
-    ui_click(session, "lilia.ui.automation.auto-add-human")?;
-    wait_observation(session, |value| {
-        value
-            .pointer("/observation/automationNodeCount")
-            .and_then(Value::as_u64)
-            == Some(2)
-    })?;
-    reveal_automation_control(session, "auto-node-prompt")?;
-    ui_input(
-        session,
-        "lilia.ui.automation.auto-node-prompt",
-        "请确认本次发布",
-    )?;
-    wait_observation(session, |value| {
-        value
-            .pointer("/observation/automationSelectedNodeConfigDraft/prompt")
-            .and_then(Value::as_str)
-            == Some("请确认本次发布")
-    })?;
-    reveal_automation_control(session, "auto-publish")?;
-    ui_click(session, "lilia.ui.automation.auto-publish")?;
-    let published = wait_observation(session, |value| {
-        value
-            .pointer("/observation/automationPublished")
-            .and_then(Value::as_bool)
-            == Some(true)
-    })?;
-    write_json(
-        &session.run_dir.join("automation-published.json"),
-        &published,
-    )?;
-    let run = wait_matching_target(session, |id| id.ends_with(".auto-run"))?;
-    ui_click(session, &run)?;
-    let waiting = wait_observation(session, |value| {
-        value
-            .pointer("/observation/automationRunStatus")
-            .and_then(Value::as_str)
-            == Some("waiting_user")
-    })?;
-    write_json(&session.run_dir.join("automation-waiting.json"), &waiting)?;
-    reveal_automation_control(session, "auto-response")?;
-    ui_input(session, "lilia.ui.automation.auto-response", "确认继续")?;
-    reveal_automation_control(session, "auto-resume")?;
-    ui_click(session, "lilia.ui.automation.auto-resume")?;
-    let completed = wait_observation(session, |value| {
-        value
-            .pointer("/observation/automationRunStatus")
-            .and_then(Value::as_str)
-            == Some("succeeded")
-    })?;
-    write_json(
-        &session.run_dir.join("automation-completed.json"),
-        &completed,
-    )?;
-    ui_click(session, &run)?;
-    wait_observation(session, |value| {
-        value
-            .pointer("/observation/automationRunStatus")
-            .and_then(Value::as_str)
-            == Some("waiting_user")
-    })?;
-    reveal_automation_control(session, "auto-cancel")?;
-    ui_click(session, "lilia.ui.automation.auto-cancel")?;
-    let cancelled = wait_observation(session, |value| {
-        value
-            .pointer("/observation/automationRunStatus")
-            .and_then(Value::as_str)
-            == Some("cancelled")
-    })?;
-    write_json(
-        &session.run_dir.join("automation-cancelled.json"),
-        &cancelled,
-    )?;
-    session.capture(&session.run_dir.join("automation.png"))
-}
-
-fn extension_page(session: &Session, tab: &str) -> Result {
-    let tab_target = format!("lilia.ui.settings.tab.{tab}");
-    reveal_scrolled_control(session, "lilia.ui.settings.scroll", &tab_target)?;
-    ui_click(session, &tab_target)?;
-    wait_observation(session, |value| {
-        value
-            .pointer("/observation/settingsTab")
-            .and_then(Value::as_str)
-            == Some(tab)
-    })?;
-    ui_input(session, "lilia.ui.settings.extensions-search", "")
-}
-
-fn extension_editor_input(session: &Session, field: &str, value: &str) -> Result {
-    let target = format!("lilia.ui.settings.{field}");
-    reveal_scrolled_control(
-        session,
-        "lilia.ui.settings.extensions-editor-scroll",
-        &target,
-    )?;
-    ui_input(session, &target, value)
-}
-
-fn wait_extension_dialog_closed(session: &Session) -> Result {
-    let deadline = Instant::now() + RESPONSE_TIMEOUT;
-    loop {
-        let ui = session.request(&serde_json::json!({"command":"ui-observe"}))?;
-        require_ok(&ui, "observe extension editor dismissal")?;
-        if ui
-            .pointer("/snapshot/targets")
-            .and_then(Value::as_array)
-            .is_some_and(|targets| {
-                !targets
-                    .iter()
-                    .any(|target| target["id"] == "lilia.ui.settings.extension-editor-cancel")
-            })
-        {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(XtaskError::failure(
-                "extension_dialog_still_open",
-                "extension editor did not dismiss",
-            ));
-        }
-        thread::sleep(Duration::from_millis(80));
-    }
-}
-
-fn wait_extension_file(path: &Path, predicate: impl Fn(&Value) -> bool) -> Result<Value> {
-    let deadline = Instant::now() + RESPONSE_TIMEOUT;
-    loop {
-        if let Ok(bytes) = fs::read(path) {
-            if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
-                if predicate(&value) {
-                    return Ok(value);
-                }
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(XtaskError::failure(
-                "extension_authority_not_updated",
-                format!(
-                    "UI save did not update {}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                ),
-            ));
-        }
-        thread::sleep(Duration::from_millis(80));
-    }
-}
-
-fn assert_extension_unchanged(path: &Path, before: &Value, page: &str) -> Result {
-    if &read_replay_json(path)? != before {
-        return Err(XtaskError::failure(
-            "extension_cancel_wrote_state",
-            format!("{page} cancellation changed its authoritative file"),
-        ));
-    }
-    Ok(())
-}
-
-fn replay_extensions(session: &Session) -> Result {
-    let home = session.run_dir.join("home");
-    let config = home.join("config");
-    let skills_path = config.join("agentkit-skills-registry.json");
-    let hooks_path = config.join("agentkit-hooks.json");
-    let mcp_path = config.join("agentkit-mcp-registry.json");
-    let plugins_path = config.join("agentkit-plugins-registry.json");
-    let mut evidence = Vec::new();
-
-    extension_page(session, "extensions")?;
-    let skill_entry = wait_matching_target(session, |id| {
-        id.starts_with("lilia.ui.settings.extensions-entry-skill:user:")
-            && id.ends_with("native-debug-skill")
-    })?;
-    ui_click(session, &skill_entry)?;
-    wait_target(session, "lilia.ui.settings.skill-native-debug-skill")?;
-    session.capture(&session.run_dir.join("extensions-skill-detail.png"))?;
-    let skills_before = read_replay_json(&skills_path)?;
-    ui_click(session, "lilia.ui.settings.skill-create-open")?;
-    extension_editor_input(session, "skill_id", "native-debug-cancelled-skill")?;
-    extension_editor_input(session, "skill_description", "Cancelled local skill")?;
-    session.capture(&session.run_dir.join("extensions-skill-dialog.png"))?;
-    ui_click(session, "lilia.ui.settings.extension-editor-cancel")?;
-    wait_extension_dialog_closed(session)?;
-    assert_extension_unchanged(&skills_path, &skills_before, "Skills")?;
-    if home.join("skills/native-debug-cancelled-skill").exists() {
-        return Err(XtaskError::failure(
-            "cancelled_skill_materialized",
-            "cancelled skill created a package directory",
-        ));
-    }
-    ui_click(session, "lilia.ui.settings.skill-create-open")?;
-    extension_editor_input(session, "skill_id", "native-debug-created-skill")?;
-    extension_editor_input(
-        session,
-        "skill_description",
-        "Created through the normal Native dialog",
-    )?;
-    ui_click(session, "lilia.ui.settings.create-skill")?;
-    let skills_after = wait_extension_file(&skills_path, |value| {
-        value["packages"].as_array().is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item["skillId"] == "native-debug-created-skill")
-        })
-    })?;
-    wait_extension_dialog_closed(session)?;
-    let skill_entry = wait_matching_target(session, |id| {
-        id.starts_with("lilia.ui.settings.extensions-entry-skill:user:")
-            && id.ends_with("native-debug-created-skill")
-    })?;
-    ui_click(session, &skill_entry)?;
-    wait_target(
-        session,
-        "lilia.ui.settings.skill-native-debug-created-skill",
-    )?;
-    let skill_document = fs::read_to_string(
-        home.join("skills/native-debug-created-skill/SKILL.md"),
-    )
-    .map_err(|error| {
-        XtaskError::io(
-            "created_skill_missing",
-            "read UI-created Skill package",
-            error,
-        )
-    })?;
-    if !skill_document.contains("Created through the normal Native dialog") {
-        return Err(XtaskError::failure(
-            "created_skill_description_missing",
-            "created Skill did not preserve the entered description",
-        ));
-    }
-    evidence.push(serde_json::json!({"page":"extensions","cancelUnchanged":true,"authority":skills_after,"ui":wait_ui(session)?}));
-
-    extension_page(session, "plugin-hooks")?;
-    let hook_entry = wait_matching_target(session, |id| {
-        id.starts_with("lilia.ui.settings.extensions-entry-hook:native-agentkit:user:")
-    })?;
-    ui_click(session, &hook_entry)?;
-    let hook_edit = "lilia.ui.settings.hook-edit-native-agentkit:user";
-    wait_target(session, hook_edit)?;
-    session.capture(&session.run_dir.join("extensions-hooks-detail.png"))?;
-    let hooks_before = read_replay_json(&hooks_path)?;
-    ui_click(session, hook_edit)?;
-    extension_editor_input(
-        session,
-        "hook-native-agentkit:user-0-command",
-        "native-debug-cancelled-hook",
-    )?;
-    session.capture(&session.run_dir.join("extensions-hooks-dialog.png"))?;
-    ui_click(session, "lilia.ui.settings.extension-editor-cancel")?;
-    wait_extension_dialog_closed(session)?;
-    assert_extension_unchanged(&hooks_path, &hooks_before, "Hooks")?;
-    ui_click(session, hook_edit)?;
-    extension_editor_input(
-        session,
-        "hook-native-agentkit:user-0-command",
-        "native-debug-saved-disabled-hook",
-    )?;
-    ui_click(session, "lilia.ui.settings.hook-save-native-agentkit:user")?;
-    let hooks_after = wait_extension_file(&hooks_path, |value| {
-        value["handlers"][0]["command"] == "native-debug-saved-disabled-hook"
-    })?;
-    wait_extension_dialog_closed(session)?;
-    if hooks_after["enabled"] != false {
-        return Err(XtaskError::failure(
-            "fixture_hook_enabled",
-            "editing a disabled Hook unexpectedly enabled execution",
-        ));
-    }
-    wait_target(session, hook_edit)?;
-    evidence.push(serde_json::json!({"page":"plugin-hooks","cancelUnchanged":true,"authority":hooks_after,"ui":wait_ui(session)?}));
-
-    extension_page(session, "plugin-mcp")?;
-    let mcp_entry = wait_matching_target(session, |id| {
-        id.starts_with("lilia.ui.settings.extensions-entry-mcp:")
-            && id.ends_with(":native-debug-invalid")
-    })?;
-    ui_click(session, &mcp_entry)?;
-    wait_target(session, "lilia.ui.settings.mcp-edit-native-debug-invalid")?;
-    session.capture(&session.run_dir.join("extensions-mcp-detail.png"))?;
-    let mcp_before = read_replay_json(&mcp_path)?;
-    ui_click(session, "lilia.ui.settings.mcp-new")?;
-    extension_editor_input(session, "mcp-id", "native-debug-cancelled-mcp")?;
-    extension_editor_input(session, "mcp-location", "native-debug-never-execute")?;
-    ui_click(session, "lilia.ui.settings.extension-editor-cancel")?;
-    wait_extension_dialog_closed(session)?;
-    assert_extension_unchanged(&mcp_path, &mcp_before, "MCP")?;
-    ui_click(session, "lilia.ui.settings.mcp-new")?;
-    extension_editor_input(session, "mcp-id", "native-debug-created-mcp")?;
-    extension_editor_input(session, "mcp-location", "native-debug-never-execute")?;
-    reveal_scrolled_control(
-        session,
-        "lilia.ui.settings.extensions-editor-scroll",
-        "lilia.ui.settings.mcp-enabled",
-    )?;
-    ui_click(session, "lilia.ui.settings.mcp-enabled")?;
-    write_json(
-        &session.run_dir.join("extensions-mcp-dialog-ui.json"),
-        &session.request(&serde_json::json!({"command":"ui-observe"}))?,
-    )?;
-    session.capture(&session.run_dir.join("extensions-mcp-dialog.png"))?;
-    ui_click(session, "lilia.ui.settings.mcp-save")?;
-    let mcp_after = wait_extension_file(&mcp_path, |value| {
-        value["servers"].as_array().is_some_and(|items| {
-            items.iter().any(|item| {
-                item["serverId"] == "native-debug-created-mcp" && item["enabled"] == false
-            })
-        })
-    })?;
-    wait_extension_dialog_closed(session)?;
-    let mcp_entry = wait_matching_target(session, |id| {
-        id.starts_with("lilia.ui.settings.extensions-entry-mcp:")
-            && id.ends_with(":native-debug-created-mcp")
-    })?;
-    ui_click(session, &mcp_entry)?;
-    wait_target(
-        session,
-        "lilia.ui.settings.mcp-edit-native-debug-created-mcp",
-    )?;
-    evidence.push(serde_json::json!({"page":"plugin-mcp","cancelUnchanged":true,"authority":mcp_after,"ui":wait_ui(session)?}));
-
-    extension_page(session, "plugin-packages")?;
-    let plugin_source = home.join("agent-debug-fixtures/empty-plugin");
-    ui_input(
-        session,
-        "lilia.ui.settings.plugin-source",
-        &plugin_source.display().to_string(),
-    )?;
-    ui_click(session, "lilia.ui.settings.plugin-install")?;
-    let installed = wait_extension_file(&plugins_path, |value| {
-        value["packages"].as_array().is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item["pluginId"] == "native-debug-empty-plugin")
-        })
-    })?;
-    if !installed["packages"].as_array().is_some_and(|items| {
-        items
-            .iter()
-            .any(|item| item["pluginId"] == "native-debug-empty-plugin" && item["enabled"] == false)
-    }) {
-        return Err(XtaskError::failure(
-            "plugin_install_default_changed",
-            "local plugin must be installed disabled before explicit activation",
-        ));
-    }
-    wait_observation(session, |value| {
-        value.pointer("/observation/extensionsPluginsRegistryRevision")
-            == Some(&installed["revision"])
-            && value.pointer("/observation/extensionsBusy") == Some(&Value::Bool(false))
-    })?;
-    let plugin_path = installed["packages"]
-        .as_array()
-        .and_then(|items| {
-            items
-                .iter()
-                .find(|item| item["pluginId"] == "native-debug-empty-plugin")
-        })
-        .and_then(|item| item["path"].as_str())
-        .ok_or_else(|| {
-            XtaskError::failure(
-                "plugin_path_missing",
-                "installed local plugin has no authoritative path",
-            )
-        })?;
-    ui_click(
-        session,
-        &format!("lilia.ui.settings.extensions-entry-plugin:{plugin_path}"),
-    )?;
-    let toggle = "lilia.ui.settings.plugin-toggle-native-debug-empty-plugin";
-    wait_target(session, toggle)?;
-    session.capture(&session.run_dir.join("extensions-plugin-detail.png"))?;
-    ui_click(session, toggle)?;
-    let enabled = wait_extension_file(&plugins_path, |value| {
-        value["packages"].as_array().is_some_and(|items| {
-            items.iter().any(|item| {
-                item["pluginId"] == "native-debug-empty-plugin" && item["enabled"] == true
-            })
-        })
-    })?;
-    wait_observation(session, |value| {
-        value.pointer("/observation/extensionsPluginsRegistryRevision")
-            == Some(&enabled["revision"])
-            && value.pointer("/observation/extensionsBusy") == Some(&Value::Bool(false))
-    })?;
-    ui_click(session, toggle)?;
-    let disabled = wait_extension_file(&plugins_path, |value| {
-        value["packages"].as_array().is_some_and(|items| {
-            items.iter().any(|item| {
-                item["pluginId"] == "native-debug-empty-plugin" && item["enabled"] == false
-            })
-        })
-    })?;
-    wait_observation(session, |value| {
-        value.pointer("/observation/extensionsPluginsRegistryRevision")
-            == Some(&disabled["revision"])
-            && value.pointer("/observation/extensionsBusy") == Some(&Value::Bool(false))
-    })?;
-    evidence.push(serde_json::json!({"page":"plugin-packages","localInstall":true,
-        "transitions":["installed-disabled","enabled","disabled"],
-        "installedDisabledAuthority":installed,"enabledAuthority":enabled,"finalDisabledAuthority":disabled,"ui":wait_ui(session)?}));
-    write_json(
-        &session.run_dir.join("extensions-replay.json"),
-        &Value::Array(evidence),
-    )
-}
-
-fn ui_click(session: &Session, target: &str) -> Result {
-    wait_target(session, target)?;
-    let response =
-        session.request(&serde_json::json!({"command":"ui-click", "targetId":target}))?;
-    if response["ok"] != true {
-        let ui = session
-            .request(&serde_json::json!({"command":"ui-observe"}))
-            .ok();
-        let state = session
-            .request(&serde_json::json!({"command":"observe"}))
-            .ok();
-        let _ = write_json(
-            &session.run_dir.join("ui-click-failure.json"),
-            &serde_json::json!({"targetId":target,"response":response,"ui":ui,"state":state}),
-        );
-        let _ = session.capture(&session.run_dir.join("ui-click-failure.png"));
-    }
-    require_ok(&response, target)
-}
-
-fn ui_input(session: &Session, target: &str, text: &str) -> Result {
-    wait_target(session, target)?;
-    require_ok(
-        &session
-            .request(&serde_json::json!({"command":"ui-input", "targetId":target,"text":text}))?,
-        target,
-    )
-}
-
-fn reveal_automation_control(session: &Session, control: &str) -> Result {
-    let target = format!("lilia.ui.automation.{control}");
-    reveal_scrolled_control(session, "lilia.ui.automation.scroll", &target)
-}
-
-// Targets retain their complete layout bounds even when only a hit-testable
-// portion is exposed. Presence alone is therefore not a reveal assertion.
-fn scrolled_control_delta(ui: &Value, scroll: &str, target: &str) -> Result<Option<f64>> {
-    let entries = ui.pointer("/snapshot/targets").and_then(Value::as_array);
-    let find =
-        |id: &str| entries.and_then(|entries| entries.iter().find(|entry| entry["id"] == id));
-    let Some(control) = find(target) else {
-        return Ok(None);
-    };
-    let viewport = find(scroll).ok_or_else(|| {
-        XtaskError::failure(
-            "scroll_reveal_geometry_missing",
-            format!("missing scroll viewport {scroll}"),
-        )
-    })?;
-    let rect = |entry: &Value| -> Result<[f64; 4]> {
-        let mut result = [0.0; 4];
-        for (index, field) in ["x", "y", "width", "height"].into_iter().enumerate() {
-            result[index] = entry["bounds"][field]
-                .as_f64()
-                .filter(|value| value.is_finite())
-                .ok_or_else(|| {
-                    XtaskError::failure(
-                        "scroll_reveal_geometry_missing",
-                        format!("{} has no finite {field}", entry["id"]),
-                    )
-                })?;
-        }
-        if result[2] <= 0.0 || result[3] <= 0.0 {
-            return Err(XtaskError::failure(
-                "scroll_reveal_geometry_invalid",
-                "empty target or viewport",
-            ));
-        }
-        Ok(result)
-    };
-    let [x, y, width, height] = rect(control)?;
-    let [left, top, mut viewport_width, mut viewport_height] = rect(viewport)?;
-    // Scrollbar space is excluded by the authoritative viewport metrics.
-    if let Some(value) = viewport
-        .pointer("/scroll/metrics/viewportWidth")
-        .and_then(Value::as_f64)
-    {
-        viewport_width = viewport_width.min(value);
-    }
-    if let Some(value) = viewport
-        .pointer("/scroll/metrics/viewportHeight")
-        .and_then(Value::as_f64)
-    {
-        viewport_height = viewport_height.min(value);
-    }
-    if width > viewport_width
-        || height > viewport_height
-        || x < left
-        || x + width > left + viewport_width
-    {
-        return Err(XtaskError::failure(
-            "scroll_reveal_unreachable",
-            format!("{target} cannot fit the vertical viewport {scroll}"),
-        ));
-    }
-    let delta = if y < top {
-        y - top
-    } else if y + height > top + viewport_height {
-        y + height - top - viewport_height
-    } else {
-        0.0
-    };
-    // ui-scroll carries native Wheel delta, not a content-offset delta.
-    // RuntimeInputAdapter converts pixels to ScrollOffset by negating the wheel.
-    Ok(Some(-delta))
-}
-
-fn reveal_scrolled_control(session: &Session, scroll: &str, target: &str) -> Result {
-    wait_target(session, scroll)?;
-    let mut attempts = Vec::new();
-    let mut search = std::iter::once(10_000.0).chain(std::iter::repeat_n(-240.0, 32));
-    for _ in 0..40 {
-        let ui = session.request(&serde_json::json!({"command":"ui-observe"}))?;
-        let delta = match scrolled_control_delta(&ui, scroll, target)? {
-            Some(0.0) => {
-                write_json(
-                    &session.run_dir.join("scroll-reveal-last.json"),
-                    &serde_json::json!({"scroll":scroll,"target":target,"ui":ui,"attempts":attempts}),
-                )?;
-                return Ok(());
-            }
-            Some(delta) => delta,
-            None => match search.next() {
-                Some(delta) => delta,
-                None => break,
-            },
-        };
-        attempts.push(serde_json::json!({"deltaY":delta,"ui":ui}));
-        let response = session.request(&serde_json::json!({"command":"ui-scroll", "targetId":scroll, "deltaY":delta.to_string()}))?;
-        if response["ok"] != true {
-            write_json(&session.run_dir.join("ui-failure.json"), &ui)?;
-            write_json(
-                &session.run_dir.join("state-failure.json"),
-                &session.request(&serde_json::json!({"command":"observe"}))?,
-            )?;
-            session.capture(&session.run_dir.join("ui-failure.png"))?;
-        }
-        require_ok(&response, &format!("scroll to {target}"))?;
-        thread::sleep(Duration::from_millis(80));
-    }
-    write_json(
-        &session.run_dir.join("scroll-reveal-failure.json"),
-        &serde_json::json!({"scroll":scroll,"target":target,"attempts":attempts}),
-    )?;
-    Err(XtaskError::failure(
-        "scroll_reveal_incomplete",
-        format!("{target} was not fully revealed inside {scroll}"),
-    ))
-}
-
 pub(crate) fn require_ok(response: &Value, command: &str) -> Result {
     if response.get("ok").and_then(Value::as_bool) == Some(true) {
         Ok(())
@@ -3193,53 +902,6 @@ pub(crate) fn require_ok(response: &Value, command: &str) -> Result {
             format!("{command}: {response}"),
         ))
     }
-}
-
-/// Checks that the exported journal is a usable post-mortem log and returns how
-/// many records it holds.
-///
-/// An export that silently produces nothing, or loses ordering, is worse than no
-/// export at all: a later investigation would read the gap as "nothing
-/// happened". Feature mounts are the one class of record every run must contain,
-/// so their absence is what proves the pipeline broke.
-fn read_journal(path: &Path) -> Result<usize> {
-    let exported = fs::read_to_string(path).map_err(|error| {
-        XtaskError::io(
-            "journal_export_missing",
-            &format!("read the exported kernel journal at {}", path.display()),
-            error,
-        )
-    })?;
-    let mut previous = 0_u64;
-    let mut mounted = 0_usize;
-    let mut records = 0_usize;
-    for line in exported.lines().filter(|line| !line.trim().is_empty()) {
-        let record: Value = serde_json::from_str(line).map_err(|error| {
-            XtaskError::failure(
-                "journal_export_malformed",
-                format!("the exported journal holds a line that is not a record: {error}"),
-            )
-        })?;
-        let sequence = record["sequence"].as_u64().unwrap_or_default();
-        if sequence <= previous {
-            return Err(XtaskError::failure(
-                "journal_export_unordered",
-                format!("record {sequence} does not follow {previous}"),
-            ));
-        }
-        previous = sequence;
-        records += 1;
-        if record["topic"] == "feature.mounted" {
-            mounted += 1;
-        }
-    }
-    if mounted == 0 {
-        return Err(XtaskError::failure(
-            "journal_export_empty",
-            "the exported journal records no feature mount, so the sink never received the log",
-        ));
-    }
-    Ok(records)
 }
 
 /// A readiness timeout on its own hides the reason the desktop never came up, so
@@ -3303,6 +965,14 @@ fn request(address: &str, request: &Value) -> Result<Value> {
         .map_err(|error| XtaskError::failure("agent_debug_response_invalid", error.to_string()))
 }
 
+fn read_json(path: &Path) -> Result<Value> {
+    let bytes = fs::read(path).map_err(|error| {
+        XtaskError::io("artifact_read_failed", &path.display().to_string(), error)
+    })?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| XtaskError::failure("artifact_parse_failed", error.to_string()))
+}
+
 fn write_json(path: &Path, value: &Value) -> Result {
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| XtaskError::failure("artifact_serialize_failed", error.to_string()))?;
@@ -3316,11 +986,6 @@ fn timestamp() -> u128 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
-}
-
-fn composer_digest(content: &str) -> String {
-    use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(content.as_bytes()))
 }
 
 fn validate_capture_content(image: &image::DynamicImage) -> Result {
@@ -3354,94 +1019,114 @@ fn validate_capture_content(image: &image::DynamicImage) -> Result {
 }
 
 #[cfg(test)]
-mod capture_tests {
+mod tests {
     use super::*;
 
     #[test]
-    fn reveal_requires_complete_control_bounds_and_scrolls_the_clipped_edge() {
-        let observation = |y, height| {
-            serde_json::json!({"snapshot":{"targets":[
-                {"id":"scroll","bounds":{"x":10,"y":100,"width":200,"height":300},
-                 "scroll":{"metrics":{"viewportWidth":200,"viewportHeight":300}}},
-                {"id":"toggle","bounds":{"x":20,"y":y,"width":40,"height":height}}
-            ]}})
-        };
-        // A half-exposed toggle is already in targets but must still move upward.
+    fn v2_tabs_cover_all_seven_workbench_tabs() {
+        let tabs: Vec<&str> = V2_TABS.iter().map(|&(tab, _)| tab).collect();
         assert_eq!(
-            scrolled_control_delta(&observation(390, 20), "scroll", "toggle").unwrap(),
-            Some(-10.0)
+            tabs,
+            vec![
+                "conversation",
+                "diff",
+                "terminal",
+                "subagents",
+                "browser",
+                "plugins",
+                "settings",
+            ]
         );
-        assert_eq!(
-            scrolled_control_delta(&observation(380, 20), "scroll", "toggle").unwrap(),
-            Some(0.0)
-        );
-        assert_eq!(
-            scrolled_control_delta(&observation(90, 20), "scroll", "toggle").unwrap(),
-            Some(10.0)
-        );
-        assert_eq!(
-            scrolled_control_delta(&observation(100, 20), "scroll", "toggle").unwrap(),
-            Some(0.0)
-        );
-        assert_eq!(
-            scrolled_control_delta(&observation(100, 20), "scroll", "absent").unwrap(),
-            None
-        );
-        assert!(scrolled_control_delta(&observation(100, 301), "scroll", "toggle").is_err());
-        let mut invalid = observation(100, 20);
-        invalid["snapshot"]["targets"][1]["bounds"]["width"] = Value::Null;
-        assert!(scrolled_control_delta(&invalid, "scroll", "toggle").is_err());
-    }
-
-    // An explicit, bounded native acceptance entry; never starts a window in normal tests.
-    #[test]
-    #[ignore = "requires an unlocked desktop and exclusive native-window access"]
-    fn native_extensions_reveal_wide_themes() {
-        require_interactive_desktop_session().unwrap();
-        for theme in ["light", "dark"] {
-            let session =
-                Session::start_with_viewport("agent-debug", Some((1440, 900, theme))).unwrap();
-            let visible = wait_ui(&session).unwrap();
-            let target = visible
-                .pointer("/snapshot/targets")
-                .and_then(Value::as_array)
-                .unwrap()
-                .iter()
-                .filter_map(|entry| entry["id"].as_str())
-                .find(|id| id.starts_with("lilia.ui.navigation.") && id.contains("settings"))
-                .unwrap();
-            ui_click(&session, target).unwrap();
-            wait_observation(&session, |value| {
-                value
-                    .pointer("/observation/page")
-                    .and_then(Value::as_str)
-                    .is_some_and(|page| page.contains("settings"))
-            })
-            .unwrap();
-            replay_extensions(&session).unwrap();
-            println!("extensions reveal {theme}: {}", session.run_dir.display());
-        }
     }
 
     #[test]
-    fn popup_capture_selects_the_new_native_identity_without_size_or_order_assumptions() {
-        assert_eq!(unique_added_window(&[100, 20], &[5, 20, 100]).unwrap(), 5);
-        // Closing an unrelated helper or changing enumeration order is harmless.
-        assert_eq!(unique_added_window(&[100, 20], &[100, 5]).unwrap(), 5);
-        assert!(unique_added_window(&[100], &[100]).is_err());
-        assert!(unique_added_window(&[100], &[100, 5, 6]).is_err());
-        assert!(unique_added_window(&[100], &[100, 0]).is_err());
+    fn verify_same_binary_validates_executable_and_host_library_hashes() {
+        let temp = tempfile::tempdir().unwrap();
+        let run_a = temp.path().join("run-a");
+        let run_b = temp.path().join("run-b");
+        let run_c = temp.path().join("run-c");
+        fs::create_dir_all(&run_a).unwrap();
+        fs::create_dir_all(&run_b).unwrap();
+        fs::create_dir_all(&run_c).unwrap();
+
+        let artifact = json!({
+            "executableSha256": "aaa",
+            "hostLibrary": { "sha256": "bbb" }
+        });
+        write_json(&run_a.join("build-artifact.json"), &artifact).unwrap();
+        write_json(&run_b.join("build-artifact.json"), &artifact).unwrap();
+        verify_same_binary(&run_a, &run_b).unwrap();
+
+        let changed = json!({
+            "executableSha256": "aaa",
+            "hostLibrary": { "sha256": "ccc" }
+        });
+        write_json(&run_c.join("build-artifact.json"), &changed).unwrap();
+        assert_eq!(
+            verify_same_binary(&run_a, &run_c).unwrap_err().code,
+            "debug_binary_changed"
+        );
+
+        let static_offscreen = json!({
+            "executableSha256": "ddd",
+            "hostLibrary": null
+        });
+        let run_d = temp.path().join("run-d");
+        let run_e = temp.path().join("run-e");
+        fs::create_dir_all(&run_d).unwrap();
+        fs::create_dir_all(&run_e).unwrap();
+        write_json(&run_d.join("build-artifact.json"), &static_offscreen).unwrap();
+        write_json(&run_e.join("build-artifact.json"), &static_offscreen).unwrap();
+        verify_same_binary(&run_d, &run_e).unwrap();
+        assert_eq!(
+            verify_same_binary(&run_a, &run_d).unwrap_err().code,
+            "debug_binary_changed"
+        );
     }
 
     #[test]
-    fn macos_lock_state_distinguishes_console_and_user_session_locks() {
-        assert!(macos_session_is_locked(
-            r#""CGSSessionScreenIsLocked"=Yes,"IOConsoleLocked" = No"#
-        ));
-        assert!(macos_session_is_locked(r#""IOConsoleLocked" = Yes"#));
-        assert!(!macos_session_is_locked(
-            r#""CGSSessionScreenIsLocked"=No,"IOConsoleLocked" = No"#
-        ));
+    fn secret_canary_scan_rejects_leaks_and_ignores_non_artifact_files() {
+        let temp = tempfile::tempdir().unwrap();
+        write_json(&temp.path().join("observe.json"), &json!({"ok": true})).unwrap();
+        fs::write(temp.path().join("desktop.stdout.log"), "ready\n").unwrap();
+        fs::write(temp.path().join("desktop.stderr.log"), "").unwrap();
+        fs::write(temp.path().join("notes.txt"), SECRET_CANARY_VALUE).unwrap();
+
+        let report = scan_secret_canary(temp.path(), SECRET_CANARY_VALUE).unwrap();
+        assert_eq!(report["passed"], true);
+        assert_eq!(report["leakCount"], 0);
+        assert!(!report.to_string().contains(SECRET_CANARY_VALUE));
+
+        fs::write(
+            temp.path().join("desktop.stderr.log"),
+            format!("leaked {SECRET_CANARY_VALUE}"),
+        )
+        .unwrap();
+        assert_eq!(
+            scan_secret_canary(temp.path(), SECRET_CANARY_VALUE)
+                .unwrap_err()
+                .code,
+            "agent_debug_secret_leak"
+        );
+    }
+
+    #[test]
+    fn snapshot_assertion_checks_exact_target_presence() {
+        let snapshot = json!({
+            "ok": true,
+            "snapshot": {
+                "targets": [
+                    { "id": "lilia.workbench.tab.settings", "kind": "tab", "visible": true, "enabled": true }
+                ]
+            }
+        });
+        assert_snapshot_contains(&snapshot, "lilia.workbench.tab.settings").unwrap();
+        assert_eq!(
+            assert_snapshot_contains(&snapshot, "lilia.settings.remote.toggle")
+                .unwrap_err()
+                .code,
+            "ui_target_not_visible"
+        );
     }
 
     #[test]

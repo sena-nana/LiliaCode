@@ -1,0 +1,716 @@
+use lilia_plugin_workspace::WorkspaceSandbox;
+use mutsuki_agent_contracts::{
+    AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentError, AgentPermissionMode, AgentResult,
+    AgentToolDescriptor, AgentToolExecuteRequest, CONTEXT_SOURCE_PROVIDER, ContextItemRef,
+    ContextPriority, ContextProvenance, ContextProviderRequest, ContextProviderResult,
+    PermissionDecisionKind, ToolSideEffect, ToolTargetPayloadMode,
+};
+use mutsuki_agent_sdk::{
+    AgentContextProviderCollectProtocol, ToolBuilder, orchestration_runner, result_event,
+    runtime_failure, task_payload, unsupported_protocol,
+};
+use mutsuki_runtime_contracts::{
+    CompletionBatch, DomainEvent, RunnerContext, RunnerDescriptor, RunnerResult, Task, WorkBatch,
+};
+use mutsuki_runtime_sdk::{
+    PluginBuilder, ProtocolSpec, Runner, RuntimeResult, SdkProtocol, map_work_batch_entries,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::git::{git_diff_bounded, git_status, git_worktree_list};
+use crate::index::index_symbols_bounded;
+use crate::{CodingError, CodingPluginConfig};
+
+/// Mutsuki plugin ID for LiliaCode coding tools.
+pub const PLUGIN_ID: &str = "lilia.plugin.coding";
+/// Mutsuki runner ID for LiliaCode coding tools.
+pub const TOOLS_RUNNER_ID: &str = "lilia.plugin.coding.tools.runner";
+/// Mutsuki task protocol handled by the coding tools runner.
+pub const CODING_TOOL_PROTOCOL: &str = "lilia.coding.tool/execute@1";
+/// Mutsuki plugin ID hosting the coding git context provider runner.
+pub const CONTEXT_PLUGIN_ID: &str = "lilia.plugin.coding.context";
+/// Mutsuki context provider ID for coding/git metadata.
+pub const CONTEXT_PROVIDER_ID: &str = "lilia.context.coding";
+
+const MAX_CONTEXT_PATHS_PER_BUCKET: usize = 15;
+
+/// Protocol marker for executing coding/git/patch tools.
+#[derive(Clone, Debug)]
+pub struct CodingToolProtocol;
+
+impl SdkProtocol for CodingToolProtocol {
+    const PROTOCOL_ID: &'static str = CODING_TOOL_PROTOCOL;
+}
+
+impl ProtocolSpec for CodingToolProtocol {}
+
+/// Exact search/replace edit operation for `coding.apply_patch`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchEdit {
+    pub search: String,
+    pub replace: String,
+}
+
+/// Result of applying exact search/replace edits atomically inside [`WorkspaceSandbox`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchApplyResult {
+    pub path: String,
+    pub edits_applied: usize,
+    pub bytes_written: usize,
+}
+
+/// Returns the Mutsuki tool descriptors exposed by `lilia-plugin-coding`.
+pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
+    vec![
+        routed_tool(
+            "coding.git_status",
+            "Inspect git branch, staged, unstaged, and untracked files inside the workspace",
+            ToolSideEffect::WorkspaceRead,
+            false,
+            json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        ),
+        routed_tool(
+            "coding.git_diff",
+            "Inspect bounded unified diff against HEAD (or staged/unstaged changes) in the workspace",
+            ToolSideEffect::WorkspaceRead,
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "max_bytes": { "type": "integer", "minimum": 1 }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        routed_tool(
+            "coding.git_worktree_list",
+            "List git worktrees associated with the workspace repository",
+            ToolSideEffect::WorkspaceRead,
+            false,
+            json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        ),
+        routed_tool(
+            "coding.code_index",
+            "Index Rust, Markdown, and TOML symbols inside the workspace with optional query and path prefix",
+            ToolSideEffect::WorkspaceRead,
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "path_prefix": { "type": "string" },
+                    "max_results": { "type": "integer", "minimum": 1 }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        routed_tool(
+            "coding.apply_patch",
+            "Atomically apply exact search/replace edits to a workspace file (requires approval)",
+            ToolSideEffect::WorkspaceWrite,
+            true,
+            json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "required": ["search", "replace"],
+                            "properties": {
+                                "search": { "type": "string" },
+                                "replace": { "type": "string" }
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    "search": { "type": "string" },
+                    "replace": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+fn routed_tool(
+    name: &str,
+    description: &str,
+    side_effect: ToolSideEffect,
+    requires_approval: bool,
+    input_schema: Value,
+) -> AgentToolDescriptor {
+    let mut descriptor = ToolBuilder::for_protocol::<CodingToolProtocol>(name, description)
+        .input_schema(input_schema)
+        .side_effect(side_effect)
+        .requires_approval(requires_approval)
+        .build();
+    descriptor.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
+    descriptor
+}
+
+/// Builds the Mutsuki `PluginBuilder` hosting the coding tools runner.
+pub fn tools_plugin(config: CodingPluginConfig) -> PluginBuilder {
+    PluginBuilder::new(PLUGIN_ID)
+        .protocol::<CodingToolProtocol>()
+        .runner(Box::new(CodingToolRunner::new(config)))
+}
+
+/// Builds the Mutsuki `PluginBuilder` hosting the coding git context provider runner.
+pub fn context_plugin(config: CodingPluginConfig) -> PluginBuilder {
+    PluginBuilder::new(CONTEXT_PLUGIN_ID)
+        .protocol::<AgentContextProviderCollectProtocol>()
+        .runner(Box::new(CodingContextRunner::new(config)))
+}
+
+/// Mutsuki [`Runner`] executing `coding.*` tool requests inside a [`WorkspaceSandbox`].
+pub struct CodingToolRunner {
+    descriptor: RunnerDescriptor,
+    config: CodingPluginConfig,
+    sandbox: Result<WorkspaceSandbox, String>,
+}
+
+impl CodingToolRunner {
+    /// Creates a coding tool runner bound to `config.workspace_root`.
+    pub fn new(config: CodingPluginConfig) -> Self {
+        let sandbox =
+            WorkspaceSandbox::with_max_read_bytes(&config.workspace_root, config.max_read_bytes)
+                .map_err(|err| err.to_string());
+        Self::from_parts(config, sandbox)
+    }
+
+    /// Creates a coding tool runner using an already initialized [`WorkspaceSandbox`].
+    pub fn with_sandbox(sandbox: WorkspaceSandbox, config: CodingPluginConfig) -> Self {
+        Self::from_parts(config, Ok(sandbox))
+    }
+
+    fn from_parts(config: CodingPluginConfig, sandbox: Result<WorkspaceSandbox, String>) -> Self {
+        let descriptor = orchestration_runner(TOOLS_RUNNER_ID, PLUGIN_ID)
+            .accepts::<CodingToolProtocol>()
+            .build();
+        Self {
+            descriptor,
+            config,
+            sandbox,
+        }
+    }
+
+    fn run_task(&self, task: &Task) -> RuntimeResult<RunnerResult> {
+        if task.protocol_id != CODING_TOOL_PROTOCOL {
+            return Err(unsupported_protocol(PLUGIN_ID, task));
+        }
+        let sandbox = self.sandbox.as_ref().map_err(|message| {
+            runtime_failure(
+                PLUGIN_ID,
+                &task.task_id,
+                AgentError::provider_unavailable(message.clone()),
+            )
+        })?;
+        let request: AgentToolExecuteRequest = task_payload(PLUGIN_ID, task)?;
+        let output = execute_tool_request(sandbox, &self.config, &request)
+            .map_err(|err| runtime_failure(PLUGIN_ID, &task.task_id, err))?;
+        result_event(task.task_id.clone(), "lilia.coding.tool.executed", output)
+    }
+}
+
+impl Runner for CodingToolRunner {
+    fn descriptor(&self) -> &RunnerDescriptor {
+        &self.descriptor
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn run_batch(
+        &mut self,
+        _ctx: RunnerContext,
+        batch: WorkBatch,
+    ) -> RuntimeResult<CompletionBatch> {
+        map_work_batch_entries(&batch, |task| {
+            self.run_task(task).map_err(|failure| *failure.0)
+        })
+    }
+}
+
+/// Executes a single [`AgentToolExecuteRequest`] against `sandbox` and `config`.
+pub fn execute_tool_request(
+    sandbox: &WorkspaceSandbox,
+    config: &CodingPluginConfig,
+    request: &AgentToolExecuteRequest,
+) -> AgentResult<Value> {
+    let input = request
+        .input
+        .as_object()
+        .ok_or_else(|| AgentError::invalid_input("tool input must be a JSON object"))?;
+
+    match request.name.as_str() {
+        "coding.git_status" => {
+            let status = git_status(sandbox).map_err(coding_to_agent_error)?;
+            serialize_tool_output(status)
+        }
+        "coding.git_diff" => {
+            let max_bytes = optional_positive_usize(input, "max_bytes")?
+                .unwrap_or(config.max_diff_bytes)
+                .min(config.max_diff_bytes);
+            let diff = git_diff_bounded(sandbox, max_bytes).map_err(coding_to_agent_error)?;
+            serialize_tool_output(diff)
+        }
+        "coding.git_worktree_list" => {
+            let worktrees = git_worktree_list(sandbox).map_err(coding_to_agent_error)?;
+            serialize_tool_output(json!({ "worktrees": worktrees }))
+        }
+        "coding.code_index" => {
+            let query = optional_string(input, "query")?;
+            let path_prefix = optional_string(input, "path_prefix")?;
+            let max_results = optional_positive_usize(input, "max_results")?
+                .unwrap_or(config.max_index_results)
+                .min(config.max_index_results);
+            let indexed = index_symbols_bounded(
+                sandbox,
+                query.as_deref(),
+                path_prefix.as_deref(),
+                max_results,
+                config.max_index_file_bytes,
+            )
+            .map_err(coding_to_agent_error)?;
+            serialize_tool_output(indexed)
+        }
+        "coding.apply_patch" => {
+            validate_write_approval(request)?;
+            let path = required_non_empty_string(input, "path")?;
+            let edits = parse_patch_edits(input)?;
+            let applied =
+                apply_patch_edits(sandbox, &path, &edits).map_err(coding_to_agent_error)?;
+            serialize_tool_output(applied)
+        }
+        other => Err(AgentError::not_found(format!(
+            "unknown coding tool `{other}`"
+        ))),
+    }
+}
+
+/// Applies exact search/replace `edits` sequentially in memory and atomically writes `path`.
+pub fn apply_patch_edits(
+    sandbox: &WorkspaceSandbox,
+    path: &str,
+    edits: &[PatchEdit],
+) -> Result<PatchApplyResult, CodingError> {
+    if edits.is_empty() {
+        return Err(CodingError::InvalidPatch {
+            path: path.to_owned(),
+            reason: "at least one search/replace edit is required".into(),
+        });
+    }
+
+    let read = sandbox.read_text_bounded(path, None)?;
+    if read.truncated {
+        return Err(CodingError::InvalidPatch {
+            path: read.path,
+            reason: "file exceeds sandbox max_read_bytes; refusing partial patch".into(),
+        });
+    }
+
+    let mut content = read.content;
+    for (idx, edit) in edits.iter().enumerate() {
+        if edit.search.is_empty() {
+            return Err(CodingError::InvalidPatch {
+                path: read.path,
+                reason: format!("edit #{idx} search string must not be empty"),
+            });
+        }
+        let mut matches = content.match_indices(&edit.search);
+        let Some((start, matched)) = matches.next() else {
+            return Err(CodingError::InvalidPatch {
+                path: read.path,
+                reason: format!("edit #{idx} search text not found"),
+            });
+        };
+        if matches.next().is_some() {
+            return Err(CodingError::InvalidPatch {
+                path: read.path,
+                reason: format!(
+                    "edit #{idx} search text matched multiple locations; provide more context"
+                ),
+            });
+        }
+        let end = start + matched.len();
+        content.replace_range(start..end, &edit.replace);
+    }
+
+    let written = sandbox.write_atomic(&read.path, content.as_bytes())?;
+    Ok(PatchApplyResult {
+        path: written.path,
+        edits_applied: edits.len(),
+        bytes_written: written.bytes_written,
+    })
+}
+
+/// Collects deterministic git status context items when `sandbox.root()` is inside a git repository.
+pub fn collect_context_items(
+    sandbox: &WorkspaceSandbox,
+    source_version: &str,
+) -> Result<Vec<ContextItemRef>, CodingError> {
+    let status = git_status(sandbox)?;
+    if !status.is_git_repo {
+        return Ok(Vec::new());
+    }
+
+    let branch_label = status.branch.as_deref().unwrap_or("(detached HEAD)");
+    let mut lines = vec![
+        "Git repository status:".to_owned(),
+        format!("- branch: {branch_label}"),
+        format!("- staged: {}", status.staged.len()),
+        format!("- unstaged: {}", status.unstaged.len()),
+        format!("- untracked: {}", status.untracked.len()),
+    ];
+    append_bucket_paths(&mut lines, "staged files", &status.staged);
+    append_bucket_paths(&mut lines, "unstaged files", &status.unstaged);
+    append_bucket_paths(&mut lines, "untracked files", &status.untracked);
+
+    let summary = lines.join("\n");
+    let estimated_bytes = summary.len() as u64;
+    let estimated_tokens = estimated_bytes.div_ceil(4).max(1);
+
+    Ok(vec![ContextItemRef {
+        item_id: "coding:git_status".to_owned(),
+        category: "coding_git".to_owned(),
+        summary,
+        details: None,
+        priority: ContextPriority::Normal,
+        estimated_tokens,
+        estimated_bytes,
+        provenance: ContextProvenance::new(
+            CONTEXT_PROVIDER_ID,
+            CONTEXT_SOURCE_PROVIDER,
+            "coding:git_status",
+            source_version,
+        ),
+        required: false,
+    }])
+}
+
+fn append_bucket_paths(lines: &mut Vec<String>, label: &str, paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    let shown: Vec<&str> = paths
+        .iter()
+        .take(MAX_CONTEXT_PATHS_PER_BUCKET)
+        .map(String::as_str)
+        .collect();
+    let extra = paths.len().saturating_sub(shown.len());
+    if extra > 0 {
+        lines.push(format!("- {label}: {} (+{extra} more)", shown.join(", ")));
+    } else {
+        lines.push(format!("- {label}: {}", shown.join(", ")));
+    }
+}
+
+/// Mutsuki [`Runner`] handling `AgentContextProviderCollectProtocol` for [`CONTEXT_PROVIDER_ID`].
+pub struct CodingContextRunner {
+    descriptor: RunnerDescriptor,
+    sandbox: Result<WorkspaceSandbox, String>,
+}
+
+impl CodingContextRunner {
+    /// Creates a coding context runner bound to `config.workspace_root`.
+    pub fn new(config: CodingPluginConfig) -> Self {
+        let sandbox =
+            WorkspaceSandbox::with_max_read_bytes(&config.workspace_root, config.max_read_bytes)
+                .map_err(|err| err.to_string());
+        Self::from_sandbox(sandbox)
+    }
+
+    /// Creates a coding context runner using an existing [`WorkspaceSandbox`].
+    pub fn with_sandbox(sandbox: WorkspaceSandbox) -> Self {
+        Self::from_sandbox(Ok(sandbox))
+    }
+
+    fn from_sandbox(sandbox: Result<WorkspaceSandbox, String>) -> Self {
+        let descriptor = orchestration_runner(CONTEXT_PROVIDER_ID, CONTEXT_PLUGIN_ID)
+            .accepts::<AgentContextProviderCollectProtocol>()
+            .build();
+        Self {
+            descriptor,
+            sandbox,
+        }
+    }
+
+    fn run_task(&self, task: &Task) -> RuntimeResult<RunnerResult> {
+        if task.protocol_id != AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL {
+            return Err(unsupported_protocol(CONTEXT_PLUGIN_ID, task));
+        }
+        let sandbox = self.sandbox.as_ref().map_err(|message| {
+            runtime_failure(
+                CONTEXT_PLUGIN_ID,
+                &task.task_id,
+                AgentError::provider_unavailable(message.clone()),
+            )
+        })?;
+        let request: ContextProviderRequest = task_payload(CONTEXT_PLUGIN_ID, task)?;
+        if request.provider_id != CONTEXT_PROVIDER_ID {
+            return Err(runtime_failure(
+                CONTEXT_PLUGIN_ID,
+                &task.task_id,
+                AgentError::invalid_input(format!(
+                    "context provider `{CONTEXT_PROVIDER_ID}` cannot serve `{}`",
+                    request.provider_id
+                )),
+            ));
+        }
+
+        let source_version = request
+            .input
+            .get("source_version")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("1");
+        let items = collect_context_items(sandbox, source_version).map_err(|err| {
+            runtime_failure(CONTEXT_PLUGIN_ID, &task.task_id, coding_to_agent_error(err))
+        })?;
+
+        let summary = if items.is_empty() {
+            "Git repository: not detected in workspace.".to_owned()
+        } else {
+            items
+                .iter()
+                .map(|item| item.summary.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        let estimated_bytes = summary.len() as u64;
+        let estimated_tokens = if items.is_empty() {
+            estimated_bytes.div_ceil(4).max(1)
+        } else {
+            items.iter().map(|item| item.estimated_tokens).sum()
+        };
+        let required = request
+            .input
+            .get("required")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let output = ContextProviderResult {
+            provider_id: request.provider_id,
+            summary,
+            details: None,
+            estimated_tokens,
+            estimated_bytes,
+            priority: 0,
+            required,
+        };
+        let output_value = serde_json::to_value(&output).map_err(|err| {
+            runtime_failure(
+                CONTEXT_PLUGIN_ID,
+                &task.task_id,
+                AgentError::invalid_input(err.to_string()),
+            )
+        })?;
+        let items_value = json!({
+            "provider_id": CONTEXT_PROVIDER_ID,
+            "items": items,
+        });
+
+        let mut result = RunnerResult::completed(task.task_id.clone());
+        result.output = Some(output_value.clone());
+        result.events.push(DomainEvent {
+            event_id: format!("{}:items", task.task_id),
+            kind: "lilia.context.coding.items".into(),
+            payload: items_value,
+        });
+        result.events.push(DomainEvent {
+            event_id: format!("{}:result", task.task_id),
+            kind: "lilia.context.coding.collected".into(),
+            payload: output_value,
+        });
+        Ok(result)
+    }
+}
+
+impl Runner for CodingContextRunner {
+    fn descriptor(&self) -> &RunnerDescriptor {
+        &self.descriptor
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn run_batch(
+        &mut self,
+        _ctx: RunnerContext,
+        batch: WorkBatch,
+    ) -> RuntimeResult<CompletionBatch> {
+        map_work_batch_entries(&batch, |task| {
+            self.run_task(task).map_err(|failure| *failure.0)
+        })
+    }
+}
+
+fn validate_write_approval(execution: &AgentToolExecuteRequest) -> AgentResult<()> {
+    if execution.permission_mode == AgentPermissionMode::ReadOnly {
+        return Err(AgentError::new(
+            "agent.permission.read_only",
+            format!("tool `{}` is blocked by read-only policy", execution.name),
+        ));
+    }
+    let approval = execution.approval.as_ref().ok_or_else(|| {
+        AgentError::new(
+            "agent.approval_required",
+            format!("tool `{}` requires explicit approval", execution.name),
+        )
+    })?;
+    let req = &approval.request;
+    let dec = &approval.decision;
+    if dec.decision != PermissionDecisionKind::Approved {
+        return Err(AgentError::new(
+            "agent.permission.denied",
+            format!(
+                "tool `{}` approval decision is `{:?}`, expected Approved",
+                execution.name, dec.decision
+            ),
+        ));
+    }
+    if req.session_id.trim().is_empty() || req.action_id.trim().is_empty() {
+        return Err(AgentError::new(
+            "agent.approval.invalid_binding",
+            "approval request must specify non-empty session_id and action_id",
+        ));
+    }
+    if req.tool != execution.name || req.side_effect != ToolSideEffect::WorkspaceWrite {
+        return Err(AgentError::new(
+            "agent.approval.invalid_binding",
+            "approval request does not match coding.apply_patch",
+        ));
+    }
+    let Some(call_id) = execution.call_id.as_deref() else {
+        return Err(AgentError::new(
+            "agent.approval.invalid_binding",
+            "tool call_id is required to bind approval decision",
+        ));
+    };
+    if call_id.trim().is_empty() || req.action_id != call_id {
+        return Err(AgentError::new(
+            "agent.approval.invalid_binding",
+            "approval action_id does not match tool call_id",
+        ));
+    }
+    if let Some(session_id) = execution.session_id.as_deref()
+        && (session_id.trim().is_empty() || req.session_id != session_id)
+    {
+        return Err(AgentError::new(
+            "agent.approval.invalid_binding",
+            "approval session_id does not match tool session_id",
+        ));
+    }
+    if dec.session_id != req.session_id
+        || dec.turn_id != req.turn_id
+        || dec.action_id != req.action_id
+        || dec.version != req.version
+    {
+        return Err(AgentError::new(
+            "agent.approval.invalid_binding",
+            "approval decision must bind session, turn, action, and version",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_patch_edits(input: &Map<String, Value>) -> AgentResult<Vec<PatchEdit>> {
+    if let Some(edits_val) = input.get("edits") {
+        let array = edits_val
+            .as_array()
+            .ok_or_else(|| AgentError::invalid_input("tool input `edits` must be an array"))?;
+        if array.is_empty() {
+            return Err(AgentError::invalid_input(
+                "tool input `edits` must not be empty",
+            ));
+        }
+        let mut edits = Vec::with_capacity(array.len());
+        for (idx, item) in array.iter().enumerate() {
+            let obj = item.as_object().ok_or_else(|| {
+                AgentError::invalid_input(format!("tool input `edits[{idx}]` must be an object"))
+            })?;
+            let search = required_string_allow_empty(obj, "search")?;
+            let replace = required_string_allow_empty(obj, "replace")?;
+            edits.push(PatchEdit { search, replace });
+        }
+        return Ok(edits);
+    }
+
+    let search = required_string_allow_empty(input, "search")?;
+    let replace = required_string_allow_empty(input, "replace")?;
+    Ok(vec![PatchEdit { search, replace }])
+}
+
+fn coding_to_agent_error(error: CodingError) -> AgentError {
+    AgentError::new(error.code(), error.to_string())
+}
+
+fn serialize_tool_output(value: impl serde::Serialize) -> AgentResult<Value> {
+    serde_json::to_value(value).map_err(|err| AgentError::invalid_input(err.to_string()))
+}
+
+fn required_non_empty_string(input: &Map<String, Value>, field: &str) -> AgentResult<String> {
+    let value = required_string_allow_empty(input, field)?;
+    if value.trim().is_empty() {
+        return Err(AgentError::invalid_input(format!(
+            "tool input `{field}` must not be empty"
+        )));
+    }
+    Ok(value)
+}
+
+fn required_string_allow_empty(input: &Map<String, Value>, field: &str) -> AgentResult<String> {
+    match input.get(field) {
+        Some(Value::String(value)) => Ok(value.clone()),
+        Some(_) => Err(AgentError::invalid_input(format!(
+            "tool input `{field}` must be a string"
+        ))),
+        None => Err(AgentError::invalid_input(format!(
+            "tool input requires `{field}`"
+        ))),
+    }
+}
+
+fn optional_string(input: &Map<String, Value>, field: &str) -> AgentResult<Option<String>> {
+    match input.get(field) {
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err(AgentError::invalid_input(format!(
+            "tool input `{field}` must be a string"
+        ))),
+    }
+}
+
+fn optional_positive_usize(input: &Map<String, Value>, field: &str) -> AgentResult<Option<usize>> {
+    match input.get(field) {
+        Some(Value::Number(value)) => {
+            let parsed = value.as_u64().ok_or_else(|| {
+                AgentError::invalid_input(format!(
+                    "tool input `{field}` must be a positive integer"
+                ))
+            })?;
+            let clamped = usize::try_from(parsed).map_err(|_| {
+                AgentError::invalid_input(format!("tool input `{field}` exceeds platform usize"))
+            })?;
+            if clamped == 0 {
+                return Err(AgentError::invalid_input(format!(
+                    "tool input `{field}` must be greater than zero"
+                )));
+            }
+            Ok(Some(clamped))
+        }
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err(AgentError::invalid_input(format!(
+            "tool input `{field}` must be an integer"
+        ))),
+    }
+}

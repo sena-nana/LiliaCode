@@ -1,6 +1,6 @@
 [package]
 name = "lilia-service-bin"
-description = "Minimal apps/service entry: shared LiliaCore + AgentKit authority with remote-observe HTTP (#60)"
+description = "LiliaCode v2 headless service entry backed by lilia-harness"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,5 +10,9 @@ name = "lilia-service"
 path = "src/main.rs"
 
 [dependencies]
-lilia-service = { workspace = true }
+lilia-harness = { workspace = true }
+lilia-storage = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

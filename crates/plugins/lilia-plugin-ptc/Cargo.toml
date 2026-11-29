@@ -1,0 +1,21 @@
+[package]
+name = "lilia-plugin-ptc"
+description = "LiliaCode pure-Rust Programmatic Tool Calling (PTC) plugin for Mutsuki"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lilia-plugin-workspace = { path = "../lilia-plugin-workspace" }
+mutsuki-agent-contracts = { workspace = true }
+mutsuki-agent-sdk = { workspace = true }
+mutsuki-agent-services = { workspace = true }
+mutsuki-runtime-contracts = { workspace = true }
+mutsuki-runtime-sdk = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

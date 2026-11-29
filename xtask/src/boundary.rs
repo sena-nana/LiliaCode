@@ -4,7 +4,7 @@ use std::path::Path;
 
 use walkdir::WalkDir;
 
-use crate::{repo_root, Result, XtaskError};
+use crate::{Result, XtaskError, repo_root};
 
 const FORBIDDEN_DEPENDENCIES: &[&str] =
     &["tauri", "vue", "vite", "node", "napi", "wasm-bindgen-vue"];
@@ -147,11 +147,15 @@ mod tests {
         )
         .unwrap();
         let violations = collect_violations(directory.path()).unwrap();
-        assert!(violations
-            .iter()
-            .any(|value| value.contains("package-manager")));
-        assert!(violations
-            .iter()
-            .any(|value| value.contains("forbidden dependency `tauri`")));
+        assert!(
+            violations
+                .iter()
+                .any(|value| value.contains("package-manager"))
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|value| value.contains("forbidden dependency `tauri`"))
+        );
     }
 }

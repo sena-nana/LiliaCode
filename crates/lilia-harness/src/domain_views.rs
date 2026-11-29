@@ -1,0 +1,201 @@
+use lilia_contracts::{
+    ArtifactMaterializationStatus, ProductEntity, ProductEntityKind, ProductMilestoneStatus,
+    ProductWorkflowStatus,
+};
+use lilia_storage::ProductRepository;
+use serde::{Deserialize, Serialize};
+
+use crate::HarnessError;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainItemSummary {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainSummary {
+    pub memory_count: usize,
+    pub milestone_count: usize,
+    pub workflow_count: usize,
+    pub asset_count: usize,
+    pub memories: Vec<DomainItemSummary>,
+    pub milestones: Vec<DomainItemSummary>,
+    pub workflows: Vec<DomainItemSummary>,
+}
+
+/// Reads persisted domain entities from `product.db` via [`ProductRepository::list_entities`].
+pub fn read_domain_summary(repo: &dyn ProductRepository) -> Result<DomainSummary, HarnessError> {
+    let milestones = repo
+        .list_entities(ProductEntityKind::Milestone)?
+        .into_iter()
+        .filter_map(|entity| match entity {
+            ProductEntity::Milestone(m) => Some(DomainItemSummary {
+                id: m.id.as_str().to_owned(),
+                title: m.title,
+                status: milestone_status_label(m.status).to_owned(),
+            }),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    let workflows = repo
+        .list_entities(ProductEntityKind::Workflow)?
+        .into_iter()
+        .filter_map(|entity| match entity {
+            ProductEntity::Workflow(w) => Some(DomainItemSummary {
+                id: w.id.as_str().to_owned(),
+                title: w.name,
+                status: workflow_status_label(w.status).to_owned(),
+            }),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    let asset_count = repo
+        .list_entities(ProductEntityKind::ProjectAsset)?
+        .into_iter()
+        .filter(|entity| matches!(entity, ProductEntity::ProjectAsset(_)))
+        .count();
+
+    let memories = repo
+        .list_entities(ProductEntityKind::Artifact)?
+        .into_iter()
+        .filter_map(|entity| match entity {
+            ProductEntity::Artifact(artifact)
+                if artifact
+                    .provenance
+                    .as_deref()
+                    .is_some_and(is_memory_provenance)
+                    || artifact.artifact_ref.starts_with("memory:") =>
+            {
+                Some(DomainItemSummary {
+                    id: artifact.id.as_str().to_owned(),
+                    title: artifact.artifact_ref,
+                    status: artifact_status_label(artifact.materialization).to_owned(),
+                })
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    Ok(DomainSummary {
+        memory_count: memories.len(),
+        milestone_count: milestones.len(),
+        workflow_count: workflows.len(),
+        asset_count,
+        memories,
+        milestones,
+        workflows,
+    })
+}
+
+fn is_memory_provenance(provenance: &str) -> bool {
+    let lower = provenance.trim().to_ascii_lowercase();
+    lower == "memory" || lower.starts_with("memory.") || lower.starts_with("memory:")
+}
+
+const fn milestone_status_label(status: ProductMilestoneStatus) -> &'static str {
+    match status {
+        ProductMilestoneStatus::Planned => "planned",
+        ProductMilestoneStatus::Active => "active",
+        ProductMilestoneStatus::Completed => "completed",
+        ProductMilestoneStatus::Cancelled => "cancelled",
+    }
+}
+
+const fn workflow_status_label(status: ProductWorkflowStatus) -> &'static str {
+    match status {
+        ProductWorkflowStatus::Draft => "draft",
+        ProductWorkflowStatus::Published => "published",
+        ProductWorkflowStatus::Disabled => "disabled",
+    }
+}
+
+const fn artifact_status_label(status: ArtifactMaterializationStatus) -> &'static str {
+    match status {
+        ArtifactMaterializationStatus::Referenced => "referenced",
+        ArtifactMaterializationStatus::Materialized => "materialized",
+        ArtifactMaterializationStatus::Missing => "missing",
+        ArtifactMaterializationStatus::Archived => "archived",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lilia_contracts::{
+        AgentSessionRef, ArtifactId, MilestoneId, ProductArtifact, ProductMilestone,
+        ProductWorkflow, ProjectAsset, ProjectAssetId, ProjectAssetKind, ProjectId, TaskId,
+        WorkflowId,
+    };
+    use lilia_storage::SqliteProductStore;
+
+    use super::*;
+
+    #[test]
+    fn domain_summary_reads_persisted_milestones_workflows_assets_and_memories() {
+        let store = SqliteProductStore::open_in_memory().expect("open store");
+        let empty = read_domain_summary(&store).expect("empty summary");
+        assert_eq!(empty, DomainSummary::default());
+
+        let project_id = ProjectId::new("proj-1").unwrap();
+        let task_id = TaskId::new("task-1").unwrap();
+        let project = lilia_contracts::Project::new(project_id.clone(), "Demo").unwrap();
+        store.create_project(project).unwrap();
+        let task =
+            lilia_contracts::ProductTask::new(task_id.clone(), Some(project_id.clone()), "Task")
+                .unwrap();
+        store.create_task(task).unwrap();
+
+        let milestone =
+            ProductMilestone::new(MilestoneId::new("ms-1").unwrap(), project_id.clone(), "M3")
+                .unwrap();
+        store
+            .create_entity(ProductEntity::Milestone(milestone))
+            .unwrap();
+
+        let mut workflow =
+            ProductWorkflow::new(WorkflowId::new("wf-1").unwrap(), "Review").unwrap();
+        workflow.publish();
+        store
+            .create_entity(ProductEntity::Workflow(workflow))
+            .unwrap();
+
+        let asset = ProjectAsset::new(
+            ProjectAssetId::new("asset-1").unwrap(),
+            project_id,
+            ProjectAssetKind::Architecture,
+            "Harness",
+            "docs/design/v2-harness-architecture.md",
+        )
+        .unwrap();
+        store
+            .create_entity(ProductEntity::ProjectAsset(asset))
+            .unwrap();
+
+        let mut memory_artifact = ProductArtifact::new(
+            ArtifactId::new("mem-1").unwrap(),
+            task_id,
+            AgentSessionRef::new("sess-1").unwrap(),
+            "memory:cargo-first",
+            "text/plain",
+        )
+        .unwrap();
+        memory_artifact.provenance = Some("memory".into());
+        store
+            .create_entity(ProductEntity::Artifact(memory_artifact))
+            .unwrap();
+
+        let summary = read_domain_summary(&store).expect("populated summary");
+        assert_eq!(summary.milestone_count, 1);
+        assert_eq!(summary.workflow_count, 1);
+        assert_eq!(summary.asset_count, 1);
+        assert_eq!(summary.memory_count, 1);
+        assert_eq!(summary.milestones[0].title, "M3");
+        assert_eq!(summary.milestones[0].status, "planned");
+        assert_eq!(summary.workflows[0].title, "Review");
+        assert_eq!(summary.workflows[0].status, "published");
+        assert_eq!(summary.memories[0].title, "memory:cargo-first");
+    }
+}

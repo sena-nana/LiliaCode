@@ -11,7 +11,7 @@ use lilia_contracts::{
     ProductResult, ProjectionEventId, TaskId, TimelineProjectionCommand, TimelineProjectionCursor,
     TimelineProjectionEvent, TimelineProjectionPage, TodoProjection,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::timeline::{ProjectionApplyResult, TimelineProjectionRepository};
 
