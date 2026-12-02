@@ -13,13 +13,13 @@ use lilia_plugin_creator::{
 };
 use lilia_plugin_ptc::PtcPluginConfig;
 use lilia_plugin_terminal::TerminalPluginConfig;
-use lilia_plugin_workspace::{CONTEXT_PROVIDER_ID, WorkspacePluginConfig};
+use lilia_plugin_workspace::{CONTEXT_PROVIDER_ID, WorkspacePluginConfig, WorkspaceResolver};
 use mutsuki_agent_adapter_anthropic::AnthropicMessagesAdapter;
 use mutsuki_agent_adapter_api::{CredentialBroker, ModelProtocolAdapter};
 use mutsuki_agent_adapter_openai::OpenAiCompatibleAdapter;
 use mutsuki_agent_bundle::{
     AdapterBackedModelProvider, AgentLoop, AgentPluginBundle, AgentRuntimeRunner, ModelGateway,
-    SessionStore, ToolRegistry,
+    ModelStreamSubscription, SessionEventSubscription, SessionStore, ToolRegistry,
 };
 use mutsuki_agent_contracts::{
     AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AGENT_RUN_PROTOCOL, AgentEvent, AgentMessage,
@@ -83,6 +83,7 @@ pub enum LiliaProviderConfig {
 pub struct LiliaAgentEngineConfig {
     pub sessions_db_path: PathBuf,
     pub workspace_root: Option<PathBuf>,
+    pub workspace_resolver: Option<Arc<dyn WorkspaceResolver>>,
     pub plugins_root: Option<PathBuf>,
     pub ptc_artifacts_dir: Option<PathBuf>,
     pub browser_artifacts_dir: Option<PathBuf>,
@@ -103,6 +104,7 @@ impl LiliaAgentEngineConfig {
         Self {
             sessions_db_path: sessions_db_path.into(),
             workspace_root: None,
+            workspace_resolver: None,
             plugins_root: None,
             ptc_artifacts_dir: None,
             browser_artifacts_dir: None,
@@ -120,6 +122,18 @@ impl LiliaAgentEngineConfig {
     }
 }
 
+pub struct SessionStreamHandle {
+    pub durable: SessionEventSubscription,
+    pub live: ModelStreamSubscription,
+}
+
+impl std::fmt::Debug for SessionStreamHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionStreamHandle")
+            .finish_non_exhaustive()
+    }
+}
+
 /// In-process Mutsuki AgentKit engine backed by [`HostRuntime`] + [`AgentPluginBundle`]
 /// and durable [`SqliteSessionPersistence`].
 pub struct LiliaAgentEngine {
@@ -132,6 +146,7 @@ pub struct LiliaAgentEngine {
     plugins_root: Option<PathBuf>,
     browser_sessions: Arc<BrowserSessionManager>,
     mounted_context_providers: BTreeSet<String>,
+    provider_models: Mutex<BTreeMap<String, String>>,
     turn_timeout: Duration,
     next_task_seq: AtomicU64,
     active_tasks: Mutex<BTreeMap<String, Vec<TaskHandle>>>,
@@ -224,9 +239,10 @@ impl LiliaAgentEngine {
             None => BrowserSessionManager::unavailable_in_dir(&browser_artifacts_dir),
         });
         let browser_enabled = config.active_mode.capabilities().enable_browser;
+        let has_workspace = config.workspace_root.is_some() || config.workspace_resolver.is_some();
 
         let tools = ToolRegistry::default();
-        if config.workspace_root.is_some() {
+        if has_workspace {
             for descriptor in lilia_plugin_workspace::tool_descriptors()
                 .into_iter()
                 .chain(lilia_plugin_coding::tool_descriptors())
@@ -266,7 +282,7 @@ impl LiliaAgentEngine {
         };
 
         let mut mounted_context_providers = BTreeSet::new();
-        if config.workspace_root.is_some() {
+        if has_workspace {
             mounted_context_providers.insert(CONTEXT_PROVIDER_ID.to_owned());
             mounted_context_providers.insert(CODING_CONTEXT_PROVIDER_ID.to_owned());
         }
@@ -289,14 +305,18 @@ impl LiliaAgentEngine {
             bundle.context.set_tools(prompt_tools.clone());
         }
 
+        let mut initial_provider_models = BTreeMap::new();
         for provider_cfg in &config.providers {
+            let (pid, model_opt, _) = provider_meta(provider_cfg);
+            if let Some(model_name) = model_opt {
+                initial_provider_models.insert(pid, model_name);
+            }
             let provider = build_model_provider(provider_cfg, &prompt_tools)?;
             bundle.model.register(provider);
         }
 
         let deferred = Arc::new(DeferredHostClient::new("lilia.harness.agent"));
         let client: RuntimeClientRef = deferred.clone();
-        let has_workspace = config.workspace_root.is_some();
         let has_plugins_root = config.plugins_root.is_some();
         let has_context_plugins = has_workspace || has_plugins_root || browser_enabled;
         let manifests: Vec<_> = bundle
@@ -324,9 +344,16 @@ impl LiliaAgentEngine {
             .map(|manifest| manifest.plugin_id.clone())
             .collect();
 
-        if let Some(workspace_root) = &config.workspace_root {
-            let workspace_cfg = WorkspacePluginConfig::new(workspace_root)
+        if has_workspace {
+            let root_fallback = config
+                .workspace_root
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("."));
+            let mut workspace_cfg = WorkspacePluginConfig::new(&root_fallback)
                 .with_max_read_bytes(config.max_read_bytes);
+            if let Some(resolver) = config.workspace_resolver.as_ref() {
+                workspace_cfg = workspace_cfg.with_resolver(Arc::clone(resolver));
+            }
             let tools_loaded = lilia_plugin_workspace::tools_plugin(workspace_cfg.clone()).build();
             let context_loaded = lilia_plugin_workspace::context_plugin(workspace_cfg).build();
             enabled_plugins.push(tools_loaded.manifest.plugin_id.clone());
@@ -334,8 +361,11 @@ impl LiliaAgentEngine {
             bootstrapper.register_loaded_plugin(tools_loaded);
             bootstrapper.register_loaded_plugin(context_loaded);
 
-            let coding_cfg =
-                CodingPluginConfig::new(workspace_root).with_max_read_bytes(config.max_read_bytes);
+            let mut coding_cfg =
+                CodingPluginConfig::new(&root_fallback).with_max_read_bytes(config.max_read_bytes);
+            if let Some(resolver) = config.workspace_resolver.as_ref() {
+                coding_cfg = coding_cfg.with_resolver(Arc::clone(resolver));
+            }
             let coding_tools_loaded = lilia_plugin_coding::tools_plugin(coding_cfg.clone()).build();
             let coding_ctx_loaded = lilia_plugin_coding::context_plugin(coding_cfg).build();
             enabled_plugins.push(coding_tools_loaded.manifest.plugin_id.clone());
@@ -343,7 +373,10 @@ impl LiliaAgentEngine {
             bootstrapper.register_loaded_plugin(coding_tools_loaded);
             bootstrapper.register_loaded_plugin(coding_ctx_loaded);
 
-            let terminal_cfg = TerminalPluginConfig::new(workspace_root);
+            let mut terminal_cfg = TerminalPluginConfig::new(&root_fallback);
+            if let Some(resolver) = config.workspace_resolver.as_ref() {
+                terminal_cfg = terminal_cfg.with_resolver(Arc::clone(resolver));
+            }
             let terminal_loaded = lilia_plugin_terminal::tools_plugin(terminal_cfg).build();
             enabled_plugins.push(terminal_loaded.manifest.plugin_id.clone());
             bootstrapper.register_loaded_plugin(terminal_loaded);
@@ -464,6 +497,7 @@ impl LiliaAgentEngine {
             plugins_root: config.plugins_root,
             browser_sessions,
             mounted_context_providers,
+            provider_models: Mutex::new(initial_provider_models),
             turn_timeout: config.turn_timeout,
             next_task_seq: AtomicU64::new(0),
             active_tasks: Mutex::new(BTreeMap::new()),
@@ -534,15 +568,106 @@ impl LiliaAgentEngine {
         descriptor: ProviderInstanceDescriptor,
         adapter: Arc<dyn ModelProtocolAdapter>,
     ) -> Result<(), HarnessError> {
+        self.upsert_provider(LiliaProviderConfig::Adapter {
+            descriptor,
+            adapter,
+            set_as_default: false,
+        })
+    }
+
+    pub fn upsert_provider(&self, cfg: LiliaProviderConfig) -> Result<(), HarnessError> {
+        let (provider_id, model_opt, set_as_default) = provider_meta(&cfg);
         let tools = self
             .bundle
             .tools
             .list(AgentToolListRequest::default())
             .tools;
-        let provider = AdapterBackedModelProvider::new(descriptor, adapter, tools)
-            .map_err(|err| HarnessError::Agent(err.message))?;
-        self.bundle.model.register(Arc::new(provider));
+        let provider = build_model_provider(&cfg, &tools)?;
+        self.bundle.model.register(provider);
+        if let Ok(mut guard) = self.provider_models.lock() {
+            if let Some(model) = model_opt {
+                guard.insert(provider_id.clone(), model);
+            } else {
+                guard.remove(&provider_id);
+            }
+        }
+        let current_default = self.bundle.model.default_provider();
+        let active_ids = self.bundle.model.list_provider_ids();
+        let default_is_valid = !current_default.is_empty()
+            && active_ids
+                .iter()
+                .any(|existing| existing == &current_default);
+        if set_as_default || !default_is_valid {
+            self.bundle.model.set_default_provider(provider_id);
+        }
         Ok(())
+    }
+
+    pub fn remove_provider(&self, provider_id: &str) -> Result<bool, HarnessError> {
+        let target = provider_id.trim();
+        let removed = self.bundle.model.unregister(target);
+        if let Ok(mut guard) = self.provider_models.lock() {
+            guard.remove(target);
+        }
+        let current_default = self.bundle.model.default_provider();
+        let remaining = self.bundle.model.list_provider_ids();
+        if current_default == target
+            || current_default.is_empty()
+            || !remaining
+                .iter()
+                .any(|existing| existing == &current_default)
+        {
+            if let Some(next_id) = remaining.into_iter().next() {
+                self.bundle.model.set_default_provider(next_id);
+            } else {
+                self.bundle.model.set_default_provider(String::new());
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn set_default_provider(&self, provider_id: &str) -> Result<(), HarnessError> {
+        let target = provider_id.trim();
+        let registered = self.bundle.model.list_provider_ids();
+        if !registered.iter().any(|id| id == target) {
+            return Err(HarnessError::Agent(format!(
+                "provider `{target}` is not registered"
+            )));
+        }
+        self.bundle.model.set_default_provider(target.to_owned());
+        Ok(())
+    }
+
+    pub fn default_provider_id(&self) -> Option<String> {
+        let registered = self.bundle.model.list_provider_ids();
+        let current = self.bundle.model.default_provider();
+        if !current.is_empty() && registered.iter().any(|existing| existing == &current) {
+            return Some(current);
+        }
+        registered.into_iter().next()
+    }
+
+    pub fn active_default_model(&self) -> Option<String> {
+        let provider_id = self.default_provider_id()?;
+        self.provider_models
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&provider_id).cloned())
+    }
+
+    pub fn subscribe_session_stream(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionStreamHandle, HarnessError> {
+        let session = self.get_session(session_id)?;
+        let after_seq = session.events.last().map_or(0, |env| env.sequence);
+        let durable = self
+            .bundle
+            .sessions
+            .subscribe_events(session_id, after_seq)
+            .map_err(|err| HarnessError::Agent(err.to_string()))?;
+        let live = self.bundle.model.subscribe_live(session_id);
+        Ok(SessionStreamHandle { durable, live })
     }
 
     pub fn create_session(
@@ -650,6 +775,9 @@ impl LiliaAgentEngine {
         request.session_id = Some(session_id.to_owned());
         request.turn_id = Some(turn_id.to_owned());
         request.permission_decisions = decisions;
+        request.stream = true;
+        request.provider_hint = self.default_provider_id();
+        request.model = self.active_default_model();
         self.run_turn(request)
     }
 
@@ -664,6 +792,9 @@ impl LiliaAgentEngine {
         request.session_id = Some(session_id.to_owned());
         request.turn_id = Some(turn_id.to_owned());
         request.interaction_resolutions = resolutions;
+        request.stream = true;
+        request.provider_hint = self.default_provider_id();
+        request.model = self.active_default_model();
         self.run_turn(request)
     }
 
@@ -845,6 +976,32 @@ fn slice_messages_for_user_turns(
         out.push(message.clone());
     }
     out
+}
+
+fn provider_meta(config: &LiliaProviderConfig) -> (String, Option<String>, bool) {
+    match config {
+        LiliaProviderConfig::OpenAi {
+            provider_id,
+            model,
+            set_as_default,
+            ..
+        }
+        | LiliaProviderConfig::Anthropic {
+            provider_id,
+            model,
+            set_as_default,
+            ..
+        } => (provider_id.clone(), Some(model.clone()), *set_as_default),
+        LiliaProviderConfig::Adapter {
+            descriptor,
+            set_as_default,
+            ..
+        } => (
+            descriptor.provider_id.clone(),
+            descriptor.models.keys().next().cloned(),
+            *set_as_default,
+        ),
+    }
 }
 
 fn build_model_provider(

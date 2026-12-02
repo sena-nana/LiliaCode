@@ -29,6 +29,7 @@ mutsuki-runtime-contracts = { workspace = true }
 mutsuki-runtime-core = { workspace = true }
 mutsuki-runtime-host = { workspace = true }
 mutsuki-runtime-sdk = { workspace = true }
+reqwest = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -37,5 +38,4 @@ tokio = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-reqwest = { workspace = true }
 tempfile = { workspace = true }

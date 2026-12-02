@@ -2,15 +2,18 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 #[cfg(debug_assertions)]
 use std::time::Instant;
 
 use lilia_harness::{
-    AgentMessage, BrowserHostDecision, BrowserScope, DomainSummary, HarnessError,
-    LiliaHarnessRuntime, LiliaMode, LiliaProviderProfile, LiliaTrajectoryView, PermissionDecision,
-    PermissionDecisionKind, ProductTask, Project, ProjectId, RemoteBridgeServer,
-    RemoteControlStatus, RuntimeIntrospection, ScaffoldPluginRequest, SubagentNode, TaskId,
+    AgentEvent, AgentMessage, BrowserHostDecision, BrowserScope, DomainSummary, HarnessError,
+    LiliaHarnessRuntime, LiliaMode, LiliaProviderProfile, LiliaTrajectoryView, ModelStreamEvent,
+    PermissionDecision, PermissionDecisionKind, ProductTask, Project, ProjectId,
+    ProviderConnectionTestResult, RemoteBridgeServer, RemoteControlStatus, RuntimeIntrospection,
+    ScaffoldPluginRequest, SubagentNode, TaskId, default_credential_key_for_provider,
+    test_provider_connection,
 };
 use lilia_storage::LiliaDataPaths;
 use nana_ui::runtime::view::{Store, StoreList, StorePath};
@@ -20,7 +23,8 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::{CompiledTheme, ThemeAppearance, builtin_theme_arc};
 use nana_ui::{ApplicationState, ApplicationWindow, RuntimeProgramContext, RuntimeProgramUpdate};
-use nana_ui_platform::WindowId;
+use nana_ui_platform::host::WindowCommand;
+use nana_ui_platform::{WindowEvent, WindowId};
 use thiserror::Error;
 
 use crate::actions::{
@@ -34,7 +38,7 @@ use crate::store::{
     TrajectoryRow, UserPluginRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
     WorkspaceFileEntryRow, approval_rows_from_view, browser_host_request_rows_from_requests,
     browser_tab_rows_from_states, build_ready_status, context_provider_rows_from_introspection,
-    diff_file_rows_from_result, domain_item_rows_from_summary,
+    detected_env_rows_from_harness, diff_file_rows_from_result, domain_item_rows_from_summary,
     effective_open_right_cards_untracked, fallback_right_card_for_tab,
     format_browser_backend_label, git_status_entries_from_snapshot, git_status_summary_text,
     message_rows_from_agent, provider_rows_from_profiles, remote_device_rows_from_status,
@@ -88,6 +92,7 @@ pub struct LiliaDesktopApp {
     remote_bridge: Option<RemoteBridgeServer>,
     appearance: ThemeAppearance,
     viewport_width_px: f32,
+    window_size: (f32, f32),
     #[cfg(debug_assertions)]
     debug_listener_started: bool,
     #[cfg(debug_assertions)]
@@ -100,7 +105,7 @@ impl LiliaDesktopApp {
     pub fn from_harness(harness: LiliaHarnessRuntime) -> Result<Self, DesktopError> {
         let existing_tasks = harness.list_tasks()?.len() as u64;
         let appearance = read_appearance_from_home(harness.paths().home());
-        let viewport_width_px = read_viewport_width_from_home(harness.paths().home());
+        let window_size = read_window_size_from_home(harness.paths().home());
         Ok(Self {
             harness,
             windows: HashMap::new(),
@@ -108,7 +113,8 @@ impl LiliaDesktopApp {
             next_task_seq: AtomicU64::new(existing_tasks + 1),
             remote_bridge: None,
             appearance,
-            viewport_width_px,
+            viewport_width_px: window_size.0,
+            window_size,
             #[cfg(debug_assertions)]
             debug_listener_started: false,
             #[cfg(debug_assertions)]
@@ -690,43 +696,174 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let id = store.draft_provider_id().get_untracked();
+        let trimmed_id = id.trim().to_owned();
         let protocol_family = store.draft_protocol_family().get_untracked();
         let endpoint = store.draft_endpoint().get_untracked();
         let model = store.draft_model().get_untracked();
-        let credential_key = store.draft_credential_key().get_untracked();
+        let mut credential_key = store
+            .draft_credential_key()
+            .get_untracked()
+            .trim()
+            .to_owned();
+        let api_key = store.draft_api_key().get_untracked();
+        let trimmed_api_key = api_key.trim();
+        let editing_id = store.editing_provider_id().get_untracked();
+        if credential_key.is_empty()
+            && !editing_id.trim().is_empty()
+            && let Ok(existing) = self.harness.list_provider_profiles()
+            && let Some(found) = existing.into_iter().find(|p| p.id == editing_id.trim())
+        {
+            credential_key = found.credential_key;
+        }
+        if credential_key.is_empty() && !trimmed_api_key.is_empty() {
+            credential_key = default_credential_key_for_provider(&trimmed_id);
+        }
         let is_default = store.draft_provider_is_default().get_untracked();
 
         let profile = LiliaProviderProfile {
-            id: id.trim().to_owned(),
-            label: id.trim().to_owned(),
+            id: trimmed_id.clone(),
+            label: trimmed_id.clone(),
             protocol_family,
             endpoint,
             model,
             credential_key,
             is_default,
         };
-        let saved = self.harness.save_provider_profile(profile)?;
-        let rows = provider_rows_from_profiles(&saved);
-        if store.providers().get_untracked() != rows {
-            store.providers().set(rows);
-        }
+        let _saved = self.harness.save_provider_profile_with_secret(
+            profile,
+            (!trimmed_api_key.is_empty()).then_some(trimmed_api_key),
+        )?;
 
-        let provider_ready = self.harness.has_registered_provider();
-        if store.provider_ready().get_untracked() != provider_ready {
-            store.provider_ready().set(provider_ready);
-        }
-
+        store.draft_api_key().set(String::new());
+        store.editing_provider_id().set(String::new());
         store.draft_provider_id().set(String::new());
         store.draft_protocol_family().set(String::new());
         store.draft_endpoint().set(String::new());
         store.draft_model().set(String::new());
         store.draft_credential_key().set(String::new());
+        store.provider_test_status().set(String::new());
+        self.sync_providers(store)?;
 
-        let saved_id = id.trim();
         store
             .status_text()
-            .set(format!("Saved provider profile `{saved_id}`"));
-        Self::show_toast(store, "success", format!("已保存模型服务 `{saved_id}`"));
+            .set(format!("Saved provider profile `{trimmed_id}`"));
+        Self::show_toast(store, "success", format!("已保存模型服务 `{trimmed_id}`"));
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn edit_provider_profile(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        provider_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let profiles = self.harness.list_provider_profiles()?;
+        let Some(profile) = profiles.into_iter().find(|p| p.id == provider_id) else {
+            return Ok(());
+        };
+        store.editing_provider_id().set(profile.id.clone());
+        store.draft_provider_id().set(profile.id);
+        store.draft_protocol_family().set(profile.protocol_family);
+        store.draft_endpoint().set(profile.endpoint);
+        store.draft_model().set(profile.model);
+        store.draft_credential_key().set(profile.credential_key);
+        store.draft_api_key().set(String::new());
+        store.draft_provider_is_default().set(profile.is_default);
+        store.provider_test_status().set(String::new());
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn reset_provider_form(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        store.editing_provider_id().set(String::new());
+        store.draft_provider_id().set(String::new());
+        store.draft_protocol_family().set(String::new());
+        store.draft_endpoint().set(String::new());
+        store.draft_model().set(String::new());
+        store.draft_credential_key().set(String::new());
+        store.draft_api_key().set(String::new());
+        store.provider_test_status().set(String::new());
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn delete_provider_profile(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        provider_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let _ = self.harness.delete_provider_profile(provider_id)?;
+        if store.editing_provider_id().get_untracked() == provider_id {
+            store.editing_provider_id().set(String::new());
+            store.draft_api_key().set(String::new());
+        }
+        self.sync_providers(store)?;
+        store
+            .status_text()
+            .set(format!("Deleted provider `{provider_id}`"));
+        Self::show_toast(store, "info", format!("已删除模型服务 `{provider_id}`"));
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn set_default_provider(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        provider_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let _ = self.harness.set_default_provider_profile(provider_id)?;
+        self.sync_providers(store)?;
+        store.status_text().set(format!(
+            "Switched default model provider to `{provider_id}`"
+        ));
+        Self::show_toast(
+            store,
+            "success",
+            format!("已切换默认模型服务 `{provider_id}`"),
+        );
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn import_env_provider(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        env_var: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let _ = self.harness.import_env_provider(env_var)?;
+        self.sync_providers(store)?;
+        store.status_text().set(format!(
+            "Imported API credential from {env_var} to Keychain"
+        ));
+        Self::show_toast(store, "success", format!("已从 {env_var} 导入凭据到钥匙串"));
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1040,6 +1177,176 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
+    pub fn start_rename_project(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        project_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let current_name = store
+            .projects()
+            .get_untracked()
+            .into_iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.name)
+            .unwrap_or_default();
+        store.renaming_task_id().set(String::new());
+        store.renaming_project_id().set(project_id.to_owned());
+        store.rename_draft().set(current_name);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn start_rename_task(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let current_title = store
+            .tasks()
+            .get_untracked()
+            .into_iter()
+            .find(|t| t.id == task_id)
+            .map(|t| t.title)
+            .unwrap_or_default();
+        store.renaming_project_id().set(String::new());
+        store.renaming_task_id().set(task_id.to_owned());
+        store.rename_draft().set(current_title);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn cancel_rename(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        store.renaming_project_id().set(String::new());
+        store.renaming_task_id().set(String::new());
+        store.rename_draft().set(String::new());
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn commit_rename(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let project_id = store.renaming_project_id().get_untracked();
+        let task_id = store.renaming_task_id().get_untracked();
+        let draft = store.rename_draft().get_untracked();
+        let trimmed = draft.trim();
+        if trimmed.is_empty() {
+            return self.cancel_rename(window_id, cx);
+        }
+
+        if !project_id.is_empty() {
+            let pid = ProjectId::new(&project_id).map_err(HarnessError::from)?;
+            let _ = self.harness.rename_project(&pid, trimmed)?;
+        } else if !task_id.is_empty() {
+            let tid = TaskId::new(&task_id).map_err(HarnessError::from)?;
+            let _ = self.harness.rename_task(&tid, trimmed)?;
+        }
+        store.renaming_project_id().set(String::new());
+        store.renaming_task_id().set(String::new());
+        store.rename_draft().set(String::new());
+
+        let active_project = store.active_project_id().get_untracked();
+        let active_task = store.active_task_id().get_untracked();
+        self.sync_store_from_harness(
+            store,
+            (!active_project.is_empty()).then_some(active_project.as_str()),
+            (!active_task.is_empty()).then_some(active_task.as_str()),
+            None,
+        )?;
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn delete_project(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        project_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let pid = ProjectId::new(project_id).map_err(HarnessError::from)?;
+        self.harness.delete_project(&pid)?;
+
+        let active_project = store.active_project_id().get_untracked();
+        let active_task = store.active_task_id().get_untracked();
+        let preferred_project = (active_project != project_id && !active_project.is_empty())
+            .then_some(active_project.as_str());
+        self.sync_store_from_harness(
+            store,
+            preferred_project,
+            (!active_task.is_empty()).then_some(active_task.as_str()),
+            Some(format!("已删除项目 `{project_id}`")),
+        )?;
+        self.sync_breadcrumb(window_id, cx)?;
+        Self::show_toast(store, "info", "已删除项目");
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn delete_task(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let tid = TaskId::new(task_id).map_err(HarnessError::from)?;
+        self.harness.delete_task(&tid)?;
+
+        if store.generating_task_id().get_untracked() == task_id {
+            store.is_generating().set(false);
+            store.generating_task_id().set(String::new());
+            store.streaming_reply_text().set(String::new());
+            store.streaming_reasoning_text().set(String::new());
+            store.streaming_status_label().set(String::new());
+        }
+        let active_project = store.active_project_id().get_untracked();
+        let active_task = store.active_task_id().get_untracked();
+        let preferred_task =
+            (active_task != task_id && !active_task.is_empty()).then_some(active_task.as_str());
+        self.sync_store_from_harness(
+            store,
+            (!active_project.is_empty()).then_some(active_project.as_str()),
+            preferred_task,
+            Some(format!("已删除会话 `{task_id}`")),
+        )?;
+        self.sync_breadcrumb(window_id, cx)?;
+        Self::show_toast(store, "info", "已删除会话");
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
     pub fn select_project(
         &mut self,
         window_id: WindowId,
@@ -1292,12 +1599,22 @@ impl LiliaDesktopApp {
                 "https://api.deepseek.com/v1",
                 "deepseek-chat",
             ),
+            "ollama" => (
+                "ollama-local",
+                "openai.chat-completions",
+                "http://127.0.0.1:11434/v1",
+                "qwen2.5-coder:7b",
+            ),
             _ => ("custom-provider", "openai.chat-completions", "", ""),
         };
+        store.editing_provider_id().set(String::new());
         store.draft_provider_id().set(id.to_owned());
         store.draft_protocol_family().set(protocol.to_owned());
         store.draft_endpoint().set(endpoint.to_owned());
         store.draft_model().set(model.to_owned());
+        store.draft_credential_key().set(String::new());
+        store.draft_api_key().set(String::new());
+        store.provider_test_status().set(String::new());
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1705,6 +2022,102 @@ impl LiliaDesktopApp {
         self.submit_prompt_text(window_id, cx, &prompt, false)
     }
 
+    pub fn timeline_regenerate(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        _row_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let current_project = store.active_project_id().get_untracked();
+        let current_task = store.active_task_id().get_untracked();
+        if current_task.is_empty() {
+            return Ok(());
+        }
+        let parsed_task = TaskId::new(&current_task).map_err(HarnessError::from)?;
+        let result = self.harness.regenerate_last_reply(&parsed_task)?;
+        self.sync_store_from_harness(
+            store,
+            (!current_project.is_empty()).then_some(current_project.as_str()),
+            Some(&current_task),
+            Some(format!("Turn regenerated ({:?})", result.status)),
+        )?;
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn timeline_start_edit(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        row_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let Some(entry) = store
+            .timeline_entries()
+            .get_untracked()
+            .into_iter()
+            .find(|item| item.id == row_id)
+        else {
+            return Ok(());
+        };
+        let Some(turn_idx) = entry.user_turn_index else {
+            return Ok(());
+        };
+        store.editing_user_turn_index().set(Some(turn_idx));
+        store.draft_prompt().set(entry.markdown);
+        store.status_text().set(String::from("正在编辑历史消息"));
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn cancel_edit_user_message(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        store.editing_user_turn_index().set(None);
+        store.draft_prompt().set(String::new());
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn stop_generation(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if !store.is_generating().get_untracked() {
+            return Ok(());
+        }
+        let task_id = store.generating_task_id().get_untracked();
+        if !task_id.is_empty()
+            && let Ok(parsed) = TaskId::new(&task_id)
+        {
+            let _ = self.harness.interrupt_task(&parsed);
+        }
+        store
+            .streaming_status_label()
+            .set(String::from("正在停止..."));
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
     pub fn resolve_approval(
         &mut self,
         window_id: WindowId,
@@ -1823,6 +2236,8 @@ impl LiliaDesktopApp {
 
         let providers = self.harness.list_provider_profiles()?;
         initial.providers = provider_rows_from_profiles(&providers);
+        initial.detected_env_providers =
+            detected_env_rows_from_harness(&self.harness.detect_env_providers());
 
         let introspection = self.harness.inspect_runtime()?;
         initial.runtime_active_mode = introspection.active_mode.clone();
@@ -1851,6 +2266,12 @@ impl LiliaDesktopApp {
             .map(|pairing| pairing.pairing_uri.clone())
             .unwrap_or_default();
         initial.remote_devices = remote_device_rows_from_status(&remote_status);
+
+        let active_workspace = projects
+            .iter()
+            .find(|project| project.id.as_str() == active_project_id)
+            .and_then(project_workspace_root);
+        self.harness.set_active_workspace_root(active_workspace);
 
         if let Some(project) = projects
             .iter()
@@ -2021,6 +2442,12 @@ impl LiliaDesktopApp {
         let domain = self.harness.domain_summary()?;
         Self::apply_domain_summary(store, &domain);
 
+        let active_workspace = projects
+            .iter()
+            .find(|project| project.id.as_str() == active_project_id)
+            .and_then(project_workspace_root);
+        self.harness.set_active_workspace_root(active_workspace);
+
         self.sync_providers(store)?;
         self.sync_runtime_introspection(store)?;
         self.sync_browser(store);
@@ -2067,6 +2494,14 @@ impl LiliaDesktopApp {
         let rows = provider_rows_from_profiles(&providers);
         if store.providers().get_untracked() != rows {
             store.providers().set(rows);
+        }
+        let env_rows = detected_env_rows_from_harness(&self.harness.detect_env_providers());
+        if store.detected_env_providers().get_untracked() != env_rows {
+            store.detected_env_providers().set(env_rows);
+        }
+        let provider_ready = self.harness.has_registered_provider();
+        if store.provider_ready().get_untracked() != provider_ready {
+            store.provider_ready().set(provider_ready);
         }
         Ok(())
     }
@@ -2451,20 +2886,561 @@ impl LiliaDesktopApp {
             let _ = cx.flush_reactive();
         }
     }
+
+    fn spawn_turn_worker<F>(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        task_id: String,
+        initial_status: &str,
+        run_fn: F,
+    ) -> Result<(), DesktopError>
+    where
+        F: FnOnce(
+                &lilia_harness::LiliaTurnExecutor,
+                &TaskId,
+            ) -> Result<lilia_harness::AgentRunResult, HarnessError>
+            + Send
+            + 'static,
+    {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.is_generating().get_untracked() {
+            return Ok(());
+        }
+
+        let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        store.is_generating().set(true);
+        store.generating_task_id().set(task_id.clone());
+        store.streaming_reply_text().set(String::new());
+        store.streaming_reasoning_text().set(String::new());
+        store
+            .streaming_status_label()
+            .set(initial_status.to_owned());
+        cx.flush_reactive()?;
+
+        let turn_executor = self.harness.turn_executor();
+        let dispatch_ctx = context.clone();
+        std::thread::spawn(move || {
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let reader_handle = match turn_executor
+                .ensure_task_session(&parsed_task)
+                .and_then(|sess| turn_executor.subscribe_session_stream(&sess.session_id))
+            {
+                Ok(stream) => {
+                    let reader_stop = Arc::clone(&stop_flag);
+                    let reader_ctx = dispatch_ctx.clone();
+                    let reader_task_id = task_id.clone();
+                    Some(std::thread::spawn(move || {
+                        let forward_live = |live: lilia_harness::LiveModelStreamEvent| match live
+                            .event
+                        {
+                            ModelStreamEvent::ReasoningDelta { text, .. } if !text.is_empty() => {
+                                reader_ctx.dispatch(DesktopMessage::StreamReasoningDelta {
+                                    task_id: reader_task_id.clone(),
+                                    delta: text,
+                                });
+                            }
+                            ModelStreamEvent::MessageDelta { text, .. } if !text.is_empty() => {
+                                reader_ctx.dispatch(DesktopMessage::StreamTextDelta {
+                                    task_id: reader_task_id.clone(),
+                                    delta: text,
+                                });
+                            }
+                            _ => {}
+                        };
+
+                        let forward_durable =
+                            |envelopes: Vec<lilia_harness::AgentEventEnvelope>| {
+                                for env in envelopes {
+                                    match env.event {
+                                        AgentEvent::ToolCallStarted { name, .. } => {
+                                            reader_ctx.dispatch(DesktopMessage::StreamStatusNote {
+                                                task_id: reader_task_id.clone(),
+                                                note: format!("正在执行 {name}..."),
+                                            });
+                                        }
+                                        AgentEvent::ToolCallCompleted { .. } => {
+                                            reader_ctx.dispatch(DesktopMessage::StreamStatusNote {
+                                                task_id: reader_task_id.clone(),
+                                                note: String::from("正在整理回复..."),
+                                            });
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            };
+
+                        while !reader_stop.load(Ordering::Acquire) {
+                            if let Some(ev) = stream.live.recv_timeout(Duration::from_millis(16)) {
+                                forward_live(ev);
+                                while let Some(more) = stream.live.try_recv() {
+                                    forward_live(more);
+                                }
+                            }
+                            while let Ok(Some(envelopes)) =
+                                stream.durable.next_timeout(Duration::ZERO)
+                            {
+                                forward_durable(envelopes);
+                            }
+                        }
+                        while let Some(more) = stream.live.try_recv() {
+                            forward_live(more);
+                        }
+                        while let Ok(Some(envelopes)) = stream.durable.next_timeout(Duration::ZERO)
+                        {
+                            forward_durable(envelopes);
+                        }
+                    }))
+                }
+                Err(_) => None,
+            };
+
+            let outcome = run_fn(&turn_executor, &parsed_task);
+            stop_flag.store(true, Ordering::Release);
+            if let Some(handle) = reader_handle {
+                let _ = handle.join();
+            }
+
+            let finished = match outcome {
+                Ok(run) => DesktopMessage::TurnFinished {
+                    task_id,
+                    status_note: Some(format!("Turn completed ({:?})", run.status)),
+                    error: None,
+                },
+                Err(err) => DesktopMessage::TurnFinished {
+                    task_id,
+                    status_note: None,
+                    error: Some(err.to_string()),
+                },
+            };
+            dispatch_ctx.dispatch(finished);
+        });
+
+        Ok(())
+    }
+
+    fn start_async_submit_prompt(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        override_prompt: Option<String>,
+        clear_draft: bool,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.is_generating().get_untracked() {
+            return Ok(());
+        }
+        let raw_prompt = override_prompt.unwrap_or_else(|| store.draft_prompt().get_untracked());
+        let trimmed = raw_prompt.trim().to_owned();
+        if trimmed.is_empty() {
+            store
+                .status_text()
+                .set(String::from("Enter a prompt before sending"));
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        if !self.harness.has_registered_provider() {
+            store.provider_ready().set(false);
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "No model provider configured (provider_unavailable)",
+            ))));
+        }
+
+        let current_project = store.active_project_id().get_untracked();
+        let current_task = store.active_task_id().get_untracked();
+        let (project_id, task_id) = if current_task.is_empty() {
+            let (pid, tid, _) = self.create_bound_task(&current_project)?;
+            (pid, tid)
+        } else {
+            (current_project, current_task)
+        };
+
+        let editing_turn = store.editing_user_turn_index().get_untracked();
+        if clear_draft {
+            store.draft_prompt().set(String::new());
+            store.editing_user_turn_index().set(None);
+        }
+
+        if editing_turn.is_none()
+            && let Ok(parsed_task) = TaskId::new(&task_id)
+        {
+            let _ = self
+                .harness
+                .auto_title_task_if_default(&parsed_task, &trimmed);
+        }
+        self.sync_store_from_harness(
+            store,
+            (!project_id.is_empty()).then_some(project_id.as_str()),
+            Some(&task_id),
+            Some(String::from("正在生成回复...")),
+        )?;
+        self.sync_breadcrumb(window_id, cx)?;
+
+        self.spawn_turn_worker(
+            window_id,
+            cx,
+            context,
+            task_id,
+            "正在连接模型...",
+            move |exec, tid| {
+                if let Some(user_turn_index) = editing_turn {
+                    exec.edit_and_resend_user_message(tid, user_turn_index, &trimmed)
+                } else {
+                    exec.run_task_prompt(tid, &trimmed)
+                }
+            },
+        )
+    }
+
+    fn start_async_regenerate(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.is_generating().get_untracked() {
+            return Ok(());
+        }
+        if !self.harness.has_registered_provider() {
+            store.provider_ready().set(false);
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "No model provider configured (provider_unavailable)",
+            ))));
+        }
+        let task_id = store.active_task_id().get_untracked();
+        if task_id.is_empty() {
+            return Ok(());
+        }
+        self.spawn_turn_worker(
+            window_id,
+            cx,
+            context,
+            task_id,
+            "正在重新生成...",
+            |exec, tid| exec.regenerate_last_reply(tid),
+        )
+    }
+
+    fn start_async_approval(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        resolution: ApprovalResolution,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.is_generating().get_untracked() {
+            return Ok(());
+        }
+        let task_id = store.active_task_id().get_untracked();
+        if task_id.is_empty() {
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "No active task selected for approval",
+            ))));
+        }
+        let kind = if resolution.approved {
+            PermissionDecisionKind::Approved
+        } else {
+            PermissionDecisionKind::Rejected
+        };
+        let turn_id = resolution.turn_id.clone();
+        let decision = PermissionDecision {
+            session_id: resolution.session_id,
+            turn_id: resolution.turn_id,
+            action_id: resolution.action_id,
+            version: resolution.version,
+            decision: kind,
+        };
+        self.spawn_turn_worker(
+            window_id,
+            cx,
+            context,
+            task_id,
+            "正在继续执行...",
+            move |exec, tid| exec.submit_task_approval(tid, &turn_id, vec![decision]),
+        )
+    }
+
+    fn handle_stream_reasoning_delta(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+        delta: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.generating_task_id().get_untracked() != task_id {
+            return Ok(());
+        }
+        let mut buf = store.streaming_reasoning_text().get_untracked();
+        buf.push_str(delta);
+        store.streaming_reasoning_text().set(buf);
+        if store.streaming_reply_text().get_untracked().is_empty() {
+            store
+                .streaming_status_label()
+                .set(String::from("正在思考..."));
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    fn handle_stream_text_delta(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+        delta: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.generating_task_id().get_untracked() != task_id {
+            return Ok(());
+        }
+        let mut buf = store.streaming_reply_text().get_untracked();
+        buf.push_str(delta);
+        store.streaming_reply_text().set(buf);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    fn handle_stream_status_note(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+        note: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.generating_task_id().get_untracked() != task_id {
+            return Ok(());
+        }
+        store.streaming_status_label().set(note.to_owned());
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    fn handle_turn_finished(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+        status_note: Option<String>,
+        error: Option<String>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        store.is_generating().set(false);
+        store.generating_task_id().set(String::new());
+        store.streaming_reply_text().set(String::new());
+        store.streaming_reasoning_text().set(String::new());
+        store.streaming_status_label().set(String::new());
+
+        let active_project = store.active_project_id().get_untracked();
+        let active_task = store.active_task_id().get_untracked();
+        let sync_task = if active_task.is_empty() {
+            task_id
+        } else {
+            active_task.as_str()
+        };
+        let status_override = error.clone().or(status_note);
+        self.sync_store_from_harness(
+            store,
+            (!active_project.is_empty()).then_some(active_project.as_str()),
+            Some(sync_task),
+            status_override,
+        )?;
+        if let Some(err_msg) = error {
+            Self::show_toast(store, "danger", err_msg);
+        }
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    fn start_test_provider_connection(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        target_id: Option<String>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let (profile, secret_override, label) = if let Some(id) = target_id {
+            let profiles = self.harness.list_provider_profiles()?;
+            let Some(found) = profiles.into_iter().find(|p| p.id == id) else {
+                return Err(DesktopError::Harness(HarnessError::Agent(format!(
+                    "provider `{id}` was not found"
+                ))));
+            };
+            let label = found.label.clone();
+            (found, None, label)
+        } else {
+            let id = store.draft_provider_id().get_untracked().trim().to_owned();
+            let protocol_family = store
+                .draft_protocol_family()
+                .get_untracked()
+                .trim()
+                .to_owned();
+            let endpoint = store.draft_endpoint().get_untracked().trim().to_owned();
+            let model = store.draft_model().get_untracked().trim().to_owned();
+            let mut credential_key = store
+                .draft_credential_key()
+                .get_untracked()
+                .trim()
+                .to_owned();
+            let editing_id = store.editing_provider_id().get_untracked();
+            if credential_key.is_empty()
+                && !editing_id.trim().is_empty()
+                && let Ok(existing) = self.harness.list_provider_profiles()
+                && let Some(found) = existing.into_iter().find(|p| p.id == editing_id.trim())
+            {
+                credential_key = found.credential_key;
+            }
+            let api_key = store.draft_api_key().get_untracked();
+            let secret_override = (!api_key.trim().is_empty()).then(|| api_key.trim().to_owned());
+            let label = if id.is_empty() {
+                String::from("当前配置")
+            } else {
+                id.clone()
+            };
+            let profile = LiliaProviderProfile {
+                id: if id.is_empty() {
+                    String::from("draft")
+                } else {
+                    id
+                },
+                label: label.clone(),
+                protocol_family: if protocol_family.is_empty() {
+                    String::from("openai.chat-completions")
+                } else {
+                    protocol_family
+                },
+                endpoint,
+                model: if model.is_empty() {
+                    String::from("default")
+                } else {
+                    model
+                },
+                credential_key,
+                is_default: false,
+            };
+            (profile, secret_override, label)
+        };
+
+        store.provider_testing().set(true);
+        store
+            .provider_test_status()
+            .set(format!("正在测试 `{label}` 连接..."));
+        cx.flush_reactive()?;
+
+        let dispatch_ctx = context.clone();
+        std::thread::spawn(move || {
+            let result = match test_provider_connection(&profile, secret_override.as_deref()) {
+                Ok(res) => res,
+                Err(err) => ProviderConnectionTestResult {
+                    ok: false,
+                    latency_ms: 0,
+                    status_code: None,
+                    message: err.to_string(),
+                },
+            };
+            dispatch_ctx.dispatch(DesktopMessage::ProviderConnectionTested { label, result });
+        });
+        Ok(())
+    }
+
+    fn handle_provider_connection_tested(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        label: &str,
+        result: ProviderConnectionTestResult,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        store.provider_testing().set(false);
+        let summary = format!("{label}: {}", result.message);
+        store.provider_test_status().set(summary.clone());
+        store.status_text().set(summary.clone());
+        Self::show_toast(
+            store,
+            if result.ok { "success" } else { "warning" },
+            summary,
+        );
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    fn persist_window_state(&self) {
+        let home = self.harness.paths().home();
+        let _ = write_window_size_to_home(home, self.window_size.0, self.window_size.1);
+    }
 }
 
-fn read_viewport_width_from_home(home: &Path) -> f32 {
+pub fn read_window_size_from_home(home: &Path) -> (f32, f32) {
+    let default = (1440.0_f32, 900.0_f32);
     let path = home.join("main-window-state.json");
     let Ok(raw) = std::fs::read_to_string(path) else {
-        return 1440.0;
+        return default;
     };
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return 1440.0;
+        return default;
     };
-    match json.get("width").and_then(serde_json::Value::as_f64) {
-        Some(width) if width.is_finite() && width > 0.0 => width as f32,
-        _ => 1440.0,
+    let width = match json.get("width").and_then(serde_json::Value::as_f64) {
+        Some(w) if w.is_finite() && w > 100.0 => w as f32,
+        _ => return default,
+    };
+    let height = match json.get("height").and_then(serde_json::Value::as_f64) {
+        Some(h) if h.is_finite() && h > 100.0 => h as f32,
+        _ => default.1,
+    };
+    (width, height)
+}
+
+pub fn write_window_size_to_home(home: &Path, width: f32, height: f32) -> std::io::Result<()> {
+    if !width.is_finite() || !height.is_finite() || width <= 100.0 || height <= 100.0 {
+        return Ok(());
     }
+    std::fs::create_dir_all(home)?;
+    let path = home.join("main-window-state.json");
+    let tmp = home.join(".main-window-state.json.tmp");
+    let payload = serde_json::json!({
+        "width": (width.round() as u32),
+        "height": (height.round() as u32),
+    });
+    std::fs::write(&tmp, serde_json::to_string_pretty(&payload)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
 }
 
 fn project_workspace_root(project: &Project) -> Option<PathBuf> {
@@ -2647,6 +3623,36 @@ impl ApplicationState for LiliaDesktopApp {
         RuntimeProgramUpdate::default()
     }
 
+    fn window_event(
+        &mut self,
+        event: &WindowEvent,
+        _context: &RuntimeProgramContext<Self::Message>,
+    ) -> RuntimeProgramUpdate {
+        if let WindowEvent::Resized { geometry, .. } = event
+            && !geometry.maximized
+            && geometry.logical_size.0 > 100.0
+            && geometry.logical_size.1 > 100.0
+        {
+            self.window_size = geometry.logical_size;
+            self.viewport_width_px = geometry.logical_size.0;
+            self.persist_window_state();
+        }
+        RuntimeProgramUpdate::default()
+    }
+
+    fn close_requested(
+        &mut self,
+        id: WindowId,
+        _windows: &mut HashMap<WindowId, ApplicationWindow>,
+        _context: &RuntimeProgramContext<Self::Message>,
+    ) -> RuntimeProgramUpdate {
+        self.persist_window_state();
+        RuntimeProgramUpdate {
+            window_commands: vec![WindowCommand::Close(id)],
+            ..RuntimeProgramUpdate::default()
+        }
+    }
+
     fn update(
         &mut self,
         message: Self::Message,
@@ -2732,7 +3738,43 @@ impl ApplicationState for LiliaDesktopApp {
                 self.reload_plugin(window_id, cx, &plugin_id)
             }
             DesktopMessage::SaveProviderProfile => self.save_provider_profile(window_id, cx),
-            DesktopMessage::SubmitPrompt => self.submit_prompt(window_id, cx),
+            DesktopMessage::EditProviderProfile(provider_id) => {
+                self.edit_provider_profile(window_id, cx, &provider_id)
+            }
+            DesktopMessage::DeleteProviderProfile(provider_id) => {
+                self.delete_provider_profile(window_id, cx, &provider_id)
+            }
+            DesktopMessage::SetDefaultProvider(provider_id) => {
+                self.set_default_provider(window_id, cx, &provider_id)
+            }
+            DesktopMessage::TestProviderConnection(target_id) => {
+                self.start_test_provider_connection(window_id, cx, context, target_id)
+            }
+            DesktopMessage::ProviderConnectionTested { label, result } => {
+                self.handle_provider_connection_tested(window_id, cx, &label, result)
+            }
+            DesktopMessage::ImportEnvProvider(env_var) => {
+                self.import_env_provider(window_id, cx, &env_var)
+            }
+            DesktopMessage::ResetProviderForm => self.reset_provider_form(window_id, cx),
+            DesktopMessage::SubmitPrompt => {
+                self.start_async_submit_prompt(window_id, cx, context, None, true)
+            }
+            DesktopMessage::StreamReasoningDelta { task_id, delta } => {
+                self.handle_stream_reasoning_delta(window_id, cx, &task_id, &delta)
+            }
+            DesktopMessage::StreamTextDelta { task_id, delta } => {
+                self.handle_stream_text_delta(window_id, cx, &task_id, &delta)
+            }
+            DesktopMessage::StreamStatusNote { task_id, note } => {
+                self.handle_stream_status_note(window_id, cx, &task_id, &note)
+            }
+            DesktopMessage::TurnFinished {
+                task_id,
+                status_note,
+                error,
+            } => self.handle_turn_finished(window_id, cx, &task_id, status_note, error),
+            DesktopMessage::StopGeneration => self.stop_generation(window_id, cx),
             DesktopMessage::TimelineToggleExpand(row_id) => {
                 self.timeline_toggle_expand(window_id, cx, &row_id)
             }
@@ -2741,16 +3783,55 @@ impl ApplicationState for LiliaDesktopApp {
             }
             DesktopMessage::TimelineQuote(row_id) => self.timeline_quote(window_id, cx, &row_id),
             DesktopMessage::TimelineCopy(row_id) => self.timeline_copy(window_id, cx, &row_id),
-            DesktopMessage::TimelineRetry(row_id) => self.timeline_retry(window_id, cx, &row_id),
+            DesktopMessage::TimelineRetry(row_id) => {
+                let prompt = self
+                    .windows
+                    .get(&window_id)
+                    .and_then(|session| {
+                        session
+                            .store
+                            .timeline_entries()
+                            .get_untracked()
+                            .into_iter()
+                            .find(|item| item.id == row_id && item.can_retry)
+                    })
+                    .map(|entry| entry.copy_text());
+                match prompt {
+                    Some(text) => {
+                        self.start_async_submit_prompt(window_id, cx, context, Some(text), false)
+                    }
+                    None => Ok(()),
+                }
+            }
+            DesktopMessage::TimelineRegenerate(_row_id) => {
+                self.start_async_regenerate(window_id, cx, context)
+            }
+            DesktopMessage::TimelineStartEdit(row_id) => {
+                self.timeline_start_edit(window_id, cx, &row_id)
+            }
+            DesktopMessage::CancelEditUserMessage => self.cancel_edit_user_message(window_id, cx),
+            DesktopMessage::StartRenameProject(project_id) => {
+                self.start_rename_project(window_id, cx, &project_id)
+            }
+            DesktopMessage::StartRenameTask(task_id) => {
+                self.start_rename_task(window_id, cx, &task_id)
+            }
+            DesktopMessage::CommitRename => self.commit_rename(window_id, cx),
+            DesktopMessage::CancelRename => self.cancel_rename(window_id, cx),
+            DesktopMessage::DeleteProject(project_id) => {
+                self.delete_project(window_id, cx, &project_id)
+            }
+            DesktopMessage::DeleteTask(task_id) => self.delete_task(window_id, cx, &task_id),
             DesktopMessage::ResolveApproval {
                 session_id,
                 turn_id,
                 action_id,
                 version,
                 approved,
-            } => self.resolve_approval(
+            } => self.start_async_approval(
                 window_id,
                 cx,
+                context,
                 ApprovalResolution {
                     session_id,
                     turn_id,

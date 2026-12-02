@@ -533,6 +533,85 @@ impl SqliteProductStore {
         })
     }
 
+    pub fn find_task_id_by_session(&self, session_id: &str) -> ProductResult<Option<TaskId>> {
+        self.with_conn(|conn| {
+            let task_id: Option<String> = conn
+                .query_row(
+                    "SELECT task_id FROM agent_session_bindings WHERE agent_session = ?1 LIMIT 1",
+                    params![session_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            task_id.map(TaskId::new).transpose()
+        })
+    }
+
+    pub fn delete_task(&self, task_id: &TaskId) -> ProductResult<()> {
+        let _mutation = self.lock_mutation()?;
+        self.with_conn(|conn| {
+            let transaction = conn.unchecked_transaction().map_err(db_err)?;
+            let exists = load_task_on(&transaction, task_id)?.is_some();
+            if !exists {
+                return Err(ProductError::NotFound {
+                    entity: "task".into(),
+                    id: task_id.as_str().into(),
+                });
+            }
+            transaction
+                .execute(
+                    "DELETE FROM task_dependencies WHERE task_id = ?1 OR depends_on_id = ?1",
+                    params![task_id.as_str()],
+                )
+                .map_err(db_err)?;
+            transaction
+                .execute(
+                    "DELETE FROM agent_session_bindings WHERE task_id = ?1",
+                    params![task_id.as_str()],
+                )
+                .map_err(db_err)?;
+            transaction
+                .execute(
+                    "DELETE FROM product_task_handoffs WHERE task_id = ?1",
+                    params![task_id.as_str()],
+                )
+                .map_err(db_err)?;
+            transaction
+                .execute("DELETE FROM tasks WHERE id = ?1", params![task_id.as_str()])
+                .map_err(db_err)?;
+            transaction.commit().map_err(db_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_project(&self, project_id: &ProjectId) -> ProductResult<()> {
+        let _mutation = self.lock_mutation()?;
+        self.with_conn(|conn| {
+            let transaction = conn.unchecked_transaction().map_err(db_err)?;
+            let exists = load_project_on(&transaction, project_id)?.is_some();
+            if !exists {
+                return Err(ProductError::NotFound {
+                    entity: "project".into(),
+                    id: project_id.as_str().into(),
+                });
+            }
+            transaction
+                .execute(
+                    "UPDATE tasks SET project_id = NULL, revision = revision + 1 WHERE project_id = ?1",
+                    params![project_id.as_str()],
+                )
+                .map_err(db_err)?;
+            transaction
+                .execute(
+                    "DELETE FROM projects WHERE id = ?1",
+                    params![project_id.as_str()],
+                )
+                .map_err(db_err)?;
+            transaction.commit().map_err(db_err)?;
+            Ok(())
+        })
+    }
+
     pub fn clear_bindings_for_task(&self, task_id: &TaskId) -> ProductResult<usize> {
         self.with_conn(|conn| {
             let removed = conn
@@ -1868,12 +1947,36 @@ impl ProductRepository for SqliteProductStore {
         SqliteProductStore::get_project(self, project_id)
     }
 
+    fn update_project(&self, mut project: Project) -> ProductResult<Project> {
+        let _mutation = self.lock_mutation()?;
+        let current = self.get_project(&project.id)?;
+        project.revision = current.revision.next();
+        self.upsert_project(&project)?;
+        Ok(project)
+    }
+
+    fn delete_project(&self, project_id: &ProjectId) -> ProductResult<()> {
+        SqliteProductStore::delete_project(self, project_id)
+    }
+
     fn list_projects(&self) -> ProductResult<Vec<Project>> {
         SqliteProductStore::list_projects(self)
     }
 
     fn get_task(&self, task_id: &TaskId) -> ProductResult<ProductTask> {
         SqliteProductStore::get_task(self, task_id)
+    }
+
+    fn update_task(&self, mut task: ProductTask) -> ProductResult<ProductTask> {
+        let _mutation = self.lock_mutation()?;
+        let current = self.get_task(&task.id)?;
+        task.revision = current.revision.next();
+        self.upsert_task(&task)?;
+        Ok(task)
+    }
+
+    fn delete_task(&self, task_id: &TaskId) -> ProductResult<()> {
+        SqliteProductStore::delete_task(self, task_id)
     }
 
     fn list_tasks(&self) -> ProductResult<Vec<ProductTask>> {
@@ -1899,6 +2002,10 @@ impl ProductRepository for SqliteProductStore {
 
     fn list_bindings_for_task(&self, task_id: &TaskId) -> ProductResult<Vec<AgentSessionBinding>> {
         SqliteProductStore::list_bindings_for_task(self, task_id)
+    }
+
+    fn find_task_id_by_session(&self, session_id: &str) -> ProductResult<Option<TaskId>> {
+        SqliteProductStore::find_task_id_by_session(self, session_id)
     }
 
     fn replace_binding_for_task(

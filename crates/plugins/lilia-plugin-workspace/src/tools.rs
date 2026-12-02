@@ -14,8 +14,12 @@ use mutsuki_runtime_sdk::{
 };
 use serde_json::{Map, Value, json};
 
+use std::sync::Arc;
+
 use crate::WorkspacePluginConfig;
-use crate::sandbox::{WorkspaceError, WorkspaceSandbox};
+use crate::sandbox::{
+    StaticWorkspaceResolver, WorkspaceError, WorkspaceResolver, WorkspaceSandbox,
+};
 
 /// Mutsuki plugin ID for LiliaCode workspace tools.
 pub const PLUGIN_ID: &str = "lilia.plugin.workspace";
@@ -128,34 +132,33 @@ pub fn tools_plugin(config: WorkspacePluginConfig) -> PluginBuilder {
 pub struct WorkspaceToolRunner {
     descriptor: RunnerDescriptor,
     config: WorkspacePluginConfig,
-    sandbox: Result<WorkspaceSandbox, String>,
+    resolver: Arc<dyn WorkspaceResolver>,
 }
 
 impl WorkspaceToolRunner {
-    /// Creates a workspace tool runner bound to `config.workspace_root`.
+    /// Creates a workspace tool runner bound to `config.workspace_root` or `config.resolver()`.
     pub fn new(config: WorkspacePluginConfig) -> Self {
-        let sandbox =
-            WorkspaceSandbox::with_max_read_bytes(&config.workspace_root, config.max_read_bytes)
-                .map_err(|err| err.to_string());
-        Self::from_parts(config, sandbox)
+        let resolver = config.resolver();
+        Self::from_parts(config, resolver)
     }
 
     /// Creates a workspace tool runner using an already initialized [`WorkspaceSandbox`].
     pub fn with_sandbox(sandbox: WorkspaceSandbox, config: WorkspacePluginConfig) -> Self {
-        Self::from_parts(config, Ok(sandbox))
+        let resolver = Arc::new(StaticWorkspaceResolver::new(
+            sandbox.root(),
+            sandbox.max_read_bytes(),
+        ));
+        Self::from_parts(config, resolver)
     }
 
-    fn from_parts(
-        config: WorkspacePluginConfig,
-        sandbox: Result<WorkspaceSandbox, String>,
-    ) -> Self {
+    fn from_parts(config: WorkspacePluginConfig, resolver: Arc<dyn WorkspaceResolver>) -> Self {
         let descriptor = orchestration_runner(TOOLS_RUNNER_ID, PLUGIN_ID)
             .accepts::<WorkspaceToolProtocol>()
             .build();
         Self {
             descriptor,
             config,
-            sandbox,
+            resolver,
         }
     }
 
@@ -163,15 +166,18 @@ impl WorkspaceToolRunner {
         if task.protocol_id != WORKSPACE_TOOL_PROTOCOL {
             return Err(unsupported_protocol(PLUGIN_ID, task));
         }
-        let sandbox = self.sandbox.as_ref().map_err(|message| {
-            runtime_failure(
-                PLUGIN_ID,
-                &task.task_id,
-                AgentError::provider_unavailable(message.clone()),
-            )
-        })?;
         let request: AgentToolExecuteRequest = task_payload(PLUGIN_ID, task)?;
-        let output = execute_tool_request(sandbox, &self.config, &request)
+        let sandbox = self
+            .resolver
+            .resolve_workspace(request.session_id.as_deref())
+            .map_err(|err| {
+                runtime_failure(
+                    PLUGIN_ID,
+                    &task.task_id,
+                    AgentError::provider_unavailable(err.to_string()),
+                )
+            })?;
+        let output = execute_tool_request(&sandbox, &self.config, &request)
             .map_err(|err| runtime_failure(PLUGIN_ID, &task.task_id, err))?;
         result_event(
             task.task_id.clone(),

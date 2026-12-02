@@ -4,8 +4,11 @@ pub mod index;
 pub mod tools;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use lilia_plugin_workspace::{DEFAULT_MAX_READ_BYTES, WorkspaceError};
+use lilia_plugin_workspace::{
+    DEFAULT_MAX_READ_BYTES, StaticWorkspaceResolver, WorkspaceError, WorkspaceResolver,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -63,14 +66,41 @@ impl CodingError {
 }
 
 /// Configuration for LiliaCode coding tools and git context provider plugins.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CodingPluginConfig {
     pub workspace_root: PathBuf,
     pub max_read_bytes: usize,
     pub max_diff_bytes: usize,
     pub max_index_results: usize,
     pub max_index_file_bytes: usize,
+    #[serde(skip)]
+    resolver: Option<Arc<dyn WorkspaceResolver>>,
 }
+
+impl std::fmt::Debug for CodingPluginConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodingPluginConfig")
+            .field("workspace_root", &self.workspace_root)
+            .field("max_read_bytes", &self.max_read_bytes)
+            .field("max_diff_bytes", &self.max_diff_bytes)
+            .field("max_index_results", &self.max_index_results)
+            .field("max_index_file_bytes", &self.max_index_file_bytes)
+            .field("has_custom_resolver", &self.resolver.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for CodingPluginConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.workspace_root == other.workspace_root
+            && self.max_read_bytes == other.max_read_bytes
+            && self.max_diff_bytes == other.max_diff_bytes
+            && self.max_index_results == other.max_index_results
+            && self.max_index_file_bytes == other.max_index_file_bytes
+    }
+}
+
+impl Eq for CodingPluginConfig {}
 
 impl CodingPluginConfig {
     /// Creates a configuration bound to `workspace_root` with conservative default limits.
@@ -81,7 +111,22 @@ impl CodingPluginConfig {
             max_diff_bytes: DEFAULT_MAX_DIFF_BYTES,
             max_index_results: DEFAULT_MAX_INDEX_RESULTS,
             max_index_file_bytes: DEFAULT_MAX_INDEX_FILE_BYTES,
+            resolver: None,
         }
+    }
+
+    pub fn with_resolver(mut self, resolver: Arc<dyn WorkspaceResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    pub fn resolver(&self) -> Arc<dyn WorkspaceResolver> {
+        self.resolver.clone().unwrap_or_else(|| {
+            Arc::new(StaticWorkspaceResolver::new(
+                &self.workspace_root,
+                self.max_read_bytes,
+            ))
+        })
     }
 
     pub fn with_max_read_bytes(mut self, max_read_bytes: usize) -> Self {

@@ -7,7 +7,7 @@ use lilia_contracts::{
 };
 use lilia_storage::ProductRepository;
 use mutsuki_agent_contracts::{
-    AgentMessage, AgentPermissionMode, AgentRunRequest, AgentRunResult, AgentRunStatus,
+    AgentEvent, AgentMessage, AgentPermissionMode, AgentRunRequest, AgentRunResult, AgentRunStatus,
     AgentSession, PermissionDecision, PermissionRequest,
 };
 use uuid::Uuid;
@@ -133,14 +133,189 @@ impl<'a> LiliaTaskBridge<'a> {
             return Err(HarnessError::Agent("task prompt must not be empty".into()));
         }
         let session = self.ensure_task_session(task_id)?;
+        let _ = self.auto_title_task_if_default(task_id, prompt);
         let mut request =
             AgentRunRequest::new(session.profile_id, vec![AgentMessage::user(prompt)]);
         request.session_id = Some(session.session_id);
         request.turn_id = Some(format!("turn-{}", Uuid::new_v4()));
         request.permission_mode = self.default_permission_mode;
+        request.stream = true;
+        request.provider_hint = self.engine.default_provider_id();
+        request.model = self.engine.active_default_model();
         let result = self.engine.run_turn(request)?;
         self.sync_task_status_from_run(task_id, &result.status)?;
         Ok(result)
+    }
+
+    pub fn rename_project(
+        &self,
+        project_id: &ProjectId,
+        new_name: &str,
+    ) -> Result<Project, HarnessError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(HarnessError::Agent("project name must not be empty".into()));
+        }
+        let mut project = self.product_store.get_project(project_id)?;
+        project.name = trimmed.to_owned();
+        Ok(self.product_store.update_project(project)?)
+    }
+
+    pub fn delete_project(&self, project_id: &ProjectId) -> Result<(), HarnessError> {
+        Ok(self.product_store.delete_project(project_id)?)
+    }
+
+    pub fn rename_task(
+        &self,
+        task_id: &TaskId,
+        new_title: &str,
+    ) -> Result<ProductTask, HarnessError> {
+        let trimmed = new_title.trim();
+        if trimmed.is_empty() {
+            return Err(HarnessError::Agent("task title must not be empty".into()));
+        }
+        let mut task = self.product_store.get_task(task_id)?;
+        task.title = trimmed.to_owned();
+        task.updated_at = now_unix_ms();
+        Ok(self.product_store.update_task(task)?)
+    }
+
+    pub fn delete_task(&self, task_id: &TaskId) -> Result<(), HarnessError> {
+        if let Ok(bindings) = self.product_store.list_bindings_for_task(task_id) {
+            for binding in bindings {
+                let _ = self
+                    .engine
+                    .interrupt_session(binding.agent_session.as_str());
+            }
+        }
+        Ok(self.product_store.delete_task(task_id)?)
+    }
+
+    pub fn auto_title_task_if_default(
+        &self,
+        task_id: &TaskId,
+        prompt: &str,
+    ) -> Result<Option<ProductTask>, HarnessError> {
+        let task = self.product_store.get_task(task_id)?;
+        if !is_default_task_title(&task.title) {
+            return Ok(None);
+        }
+        let Some(candidate) = summarize_prompt_title(prompt) else {
+            return Ok(None);
+        };
+        if candidate == task.title {
+            return Ok(None);
+        }
+        self.rename_task(task_id, &candidate).map(Some)
+    }
+
+    pub fn interrupt_task(&self, task_id: &TaskId) -> Result<bool, HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        let bindings = self.product_store.list_bindings_for_task(task_id)?;
+        let Some(binding) = bindings.first() else {
+            return Ok(false);
+        };
+        self.engine
+            .interrupt_session(binding.agent_session.as_str())
+    }
+
+    pub fn regenerate_last_reply(&self, task_id: &TaskId) -> Result<AgentRunResult, HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        let bindings = self.product_store.list_bindings_for_task(task_id)?;
+        let binding = bindings.first().ok_or_else(|| {
+            HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
+        })?;
+        let session = self.engine.get_session(binding.agent_session.as_str())?;
+        let user_messages: Vec<(usize, String)> = session
+            .events
+            .iter()
+            .filter_map(|env| match &env.event {
+                AgentEvent::UserMessage { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .enumerate()
+            .collect();
+        let Some((last_idx, last_prompt)) = user_messages.last() else {
+            return Err(HarnessError::Agent(
+                "no user message found to regenerate from".into(),
+            ));
+        };
+        self.edit_and_resend_user_message(task_id, *last_idx, last_prompt)
+    }
+
+    pub fn edit_and_resend_user_message(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: usize,
+        new_prompt: &str,
+    ) -> Result<AgentRunResult, HarnessError> {
+        let trimmed = new_prompt.trim();
+        if trimmed.is_empty() {
+            return Err(HarnessError::Agent("task prompt must not be empty".into()));
+        }
+        let task = self.product_store.get_task(task_id)?;
+        let bindings = self.product_store.list_bindings_for_task(task_id)?;
+        let binding = bindings.first().ok_or_else(|| {
+            HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
+        })?;
+        let source = self.engine.get_session(binding.agent_session.as_str())?;
+
+        let user_turns: Vec<(u64, &str)> = source
+            .events
+            .iter()
+            .filter_map(|env| match &env.event {
+                AgentEvent::UserMessage { turn_id, .. } => Some((env.sequence, turn_id.as_str())),
+                _ => None,
+            })
+            .collect();
+        if user_turn_index >= user_turns.len() {
+            return Err(HarnessError::Agent(format!(
+                "user turn index {user_turn_index} out of bounds ({} user turns)",
+                user_turns.len()
+            )));
+        }
+        let target_turn_id = user_turns[user_turn_index].1;
+        let cut_seq = if user_turn_index == 0 {
+            None
+        } else {
+            source
+                .events
+                .iter()
+                .take_while(|env| {
+                    env.meta.turn_id.as_deref() != Some(target_turn_id)
+                        && match &env.event {
+                            AgentEvent::UserMessage { turn_id, .. }
+                            | AgentEvent::TurnState { turn_id, .. } => {
+                                turn_id.as_str() != target_turn_id
+                            }
+                            _ => true,
+                        }
+                })
+                .last()
+                .map(|env| env.sequence)
+        };
+
+        let replacement_session = match cut_seq {
+            Some(seq) => {
+                let target_session_id = format!("sess-{}", Uuid::new_v4());
+                self.engine
+                    .fork_session(&source.session_id, &target_session_id, Some(seq))?
+            }
+            None => self
+                .engine
+                .create_session(&source.profile_id, Some(task.title.clone()))?,
+        };
+
+        let replacement = AgentSessionBinding {
+            binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
+            task_id: task.id.clone(),
+            conversation_id: binding.conversation_id.clone(),
+            agent_session: AgentSessionRef::new(replacement_session.session_id)?,
+            profile_id: Some(replacement_session.profile_id),
+            revision: ProductRevision::INITIAL,
+        };
+        self.product_store.replace_binding_for_task(replacement)?;
+        self.run_task_prompt(task_id, trimmed)
     }
 
     pub fn submit_task_approval(
@@ -228,6 +403,32 @@ impl<'a> LiliaTaskBridge<'a> {
                 .update_entity(ProductEntity::Task(task), expected)?;
         }
         Ok(())
+    }
+}
+
+fn is_default_task_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty()
+        || trimmed.starts_with("Task #")
+        || trimmed == "新任务"
+        || trimmed.eq_ignore_ascii_case("Untitled Task")
+}
+
+fn summarize_prompt_title(prompt: &str) -> Option<String> {
+    let first_line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let collapsed = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let char_count = collapsed.chars().count();
+    if char_count <= 36 {
+        Some(collapsed)
+    } else {
+        let prefix: String = collapsed.chars().take(36).collect();
+        Some(format!("{prefix}..."))
     }
 }
 

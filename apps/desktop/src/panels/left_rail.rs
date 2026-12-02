@@ -5,9 +5,10 @@ use nana_ui::runtime::view::{
     IntoView, Store, StoreList, StorePath, computed, divider, dynamic, each, text, widget,
 };
 use nana_ui::runtime::{
-    ActionId, Activate, AlignSpec, ControlSize, Icon, IconButton, LengthSpec, SemanticColorRole,
-    SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState, Stack, Text, TextInput,
-    WhiteSpaceSpec, sidebar_row_tool_button, sidebar_section_tool_button,
+    ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, ControlSize, Icon, IconButton,
+    LengthSpec, PopoverPlacement, SemanticColorRole, SidebarFrame, SidebarRow, SidebarRowIcon,
+    SidebarRowState, Stack, Text, TextInput, TextSubmitted, WhiteSpaceSpec,
+    sidebar_row_tool_button, sidebar_section_tool_button,
 };
 use nana_ui::theme::{TextWeight, TypeRole, space};
 use nana_ui::{ButtonKind, Icon as BuiltinIcon};
@@ -309,39 +310,124 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
     });
 
     let project_name = project.name.clone();
-    let project_row = widget(single_line_sidebar_row(project.name))
-        .leading(widget(SidebarRowIcon::new(BuiltinIcon::Folder)))
-        .flex_grow(1.0)
-        .flex_shrink(1.0)
-        .min_width(LengthSpec::Px(0.0))
-        .bind(move |row| {
-            row.state = if store.active_project_id().get() == active_check_id {
-                SidebarRowState::Active
-            } else {
-                SidebarRowState::Idle
-            };
-        })
-        .on_cx(move |_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::SelectProject(select_id.clone()));
-        });
+    let project_id_for_rename_check = project.id.clone();
+    let project_id_for_menu_rename = project.id.clone();
+    let project_id_for_menu_delete = project.id.clone();
+    let display_name = project.name.clone();
 
-    let new_task_button = widget(
-        IconButton::new(tabler::PLUS, "在此项目中新建会话")
-            .kind(ButtonKind::Text)
-            .size(ControlSize::Small)
-            .with_tooltip("在此项目中新建会话"),
+    let project_header_content = dynamic(
+        move || store.renaming_project_id().get() == project_id_for_rename_check,
+        move |is_renaming| {
+            if *is_renaming {
+                let rename_input = widget(TextInput::new("").size(ControlSize::Small))
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0))
+                    .model(store.rename_draft())
+                    .on_cx(|_, _: &TextSubmitted, cx| {
+                        cx.dispatch_program_all(DesktopMessage::CommitRename);
+                    });
+                let save_btn = widget(
+                    IconButton::new(tabler::CHECK, "确认重命名")
+                        .kind(ButtonKind::Text)
+                        .size(ControlSize::Small),
+                )
+                .flex_shrink(0.0)
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::CommitRename);
+                });
+                let cancel_btn = widget(
+                    IconButton::new(tabler::X, "取消")
+                        .kind(ButtonKind::Text)
+                        .size(ControlSize::Small),
+                )
+                .flex_shrink(0.0)
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::CancelRename);
+                });
+                widget(
+                    Stack::bar(space::XXS)
+                        .align(AlignSpec::Center)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((rename_input, save_btn, cancel_btn))
+                .into_any()
+            } else {
+                let select_id = select_id.clone();
+                let active_check_id = active_check_id.clone();
+                let new_task_id = new_task_id.clone();
+                let menu_rename_id = project_id_for_menu_rename.clone();
+                let menu_delete_id = project_id_for_menu_delete.clone();
+                let project_row = widget(single_line_sidebar_row(display_name.clone()))
+                    .leading(widget(SidebarRowIcon::new(BuiltinIcon::Folder)))
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0))
+                    .bind(move |row| {
+                        row.state = if store.active_project_id().get() == active_check_id {
+                            SidebarRowState::Active
+                        } else {
+                            SidebarRowState::Idle
+                        };
+                    })
+                    .on_cx(move |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::SelectProject(select_id.clone()));
+                    });
+
+                let new_task_button = widget(
+                    IconButton::new(tabler::PLUS, "在此项目中新建会话")
+                        .kind(ButtonKind::Text)
+                        .size(ControlSize::Small)
+                        .with_tooltip("在此项目中新建会话"),
+                )
+                .flex_shrink(0.0)
+                .on_cx(move |_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::NewTaskInProject(new_task_id.clone()));
+                });
+
+                let project_menu = widget(
+                    ActionMenu::new()
+                        .trigger_icon(tabler::DOTS, "项目操作")
+                        .bare_trigger(true)
+                        .compact_trigger(true)
+                        .placement(PopoverPlacement::Right)
+                        .width(150.0),
+                )
+                .children((
+                    widget(ActionMenuItem::new("重命名").leading(tabler::PENCIL)).on_cx(
+                        move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::StartRenameProject(
+                                menu_rename_id.clone(),
+                            ));
+                        },
+                    ),
+                    widget(ActionMenuItem::new("删除项目").leading(tabler::TRASH)).on_cx(
+                        move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::DeleteProject(
+                                menu_delete_id.clone(),
+                            ));
+                        },
+                    ),
+                ));
+
+                widget(
+                    Stack::bar(space::XXS)
+                        .align(AlignSpec::Center)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((project_row, new_task_button, project_menu))
+                .into_any()
+            }
+        },
     )
-    .flex_shrink(0.0)
-    .on_cx(move |_, _: &Activate, cx| {
-        cx.dispatch_program_all(DesktopMessage::NewTaskInProject(new_task_id.clone()));
-    });
+    .grow();
 
     let header = widget(
         Stack::bar(space::XXS)
             .align(AlignSpec::Center)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((collapse_button, project_row, new_task_button));
+    .children((collapse_button, project_header_content));
 
     let child_tasks = computed(move || {
         let query = store.sidebar_search().get();
@@ -385,19 +471,103 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
 
 fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> impl IntoView {
     let task_id = task.id.clone();
-    let active_id = task.id;
-    widget(single_line_sidebar_row(task.title).depth(depth))
-        .leading(widget(SidebarRowIcon::new(BuiltinIcon::MessageSquarePlus)))
-        .bind(move |row| {
-            row.state = if store.active_task_id().get() == active_id {
-                SidebarRowState::Active
+    let rename_check_id = task.id.clone();
+    let active_id = task.id.clone();
+    let rename_id = task.id.clone();
+    let delete_id = task.id;
+    let title = task.title;
+
+    dynamic(
+        move || store.renaming_task_id().get() == rename_check_id,
+        move |is_renaming| {
+            if *is_renaming {
+                let rename_input = widget(TextInput::new("").size(ControlSize::Small))
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0))
+                    .model(store.rename_draft())
+                    .on_cx(|_, _: &TextSubmitted, cx| {
+                        cx.dispatch_program_all(DesktopMessage::CommitRename);
+                    });
+                let save_btn = widget(
+                    IconButton::new(tabler::CHECK, "确认重命名")
+                        .kind(ButtonKind::Text)
+                        .size(ControlSize::Small),
+                )
+                .flex_shrink(0.0)
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::CommitRename);
+                });
+                let cancel_btn = widget(
+                    IconButton::new(tabler::X, "取消")
+                        .kind(ButtonKind::Text)
+                        .size(ControlSize::Small),
+                )
+                .flex_shrink(0.0)
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::CancelRename);
+                });
+                widget(
+                    Stack::bar(space::XXS)
+                        .align(AlignSpec::Center)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((rename_input, save_btn, cancel_btn))
+                .into_any()
             } else {
-                SidebarRowState::Idle
-            };
-        })
-        .on_cx(move |_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::SelectTask(task_id.clone()));
-        })
+                let select_id = task_id.clone();
+                let active_id = active_id.clone();
+                let rename_id = rename_id.clone();
+                let delete_id = delete_id.clone();
+                let row = widget(single_line_sidebar_row(title.clone()).depth(depth))
+                    .leading(widget(SidebarRowIcon::new(BuiltinIcon::MessageSquarePlus)))
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0))
+                    .bind(move |row| {
+                        row.state = if store.active_task_id().get() == active_id {
+                            SidebarRowState::Active
+                        } else {
+                            SidebarRowState::Idle
+                        };
+                    })
+                    .on_cx(move |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::SelectTask(select_id.clone()));
+                    });
+
+                let menu = widget(
+                    ActionMenu::new()
+                        .trigger_icon(tabler::DOTS, "会话操作")
+                        .bare_trigger(true)
+                        .compact_trigger(true)
+                        .placement(PopoverPlacement::Right)
+                        .width(150.0),
+                )
+                .children((
+                    widget(ActionMenuItem::new("重命名").leading(tabler::PENCIL)).on_cx(
+                        move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::StartRenameTask(
+                                rename_id.clone(),
+                            ));
+                        },
+                    ),
+                    widget(ActionMenuItem::new("删除会话").leading(tabler::TRASH)).on_cx(
+                        move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::DeleteTask(delete_id.clone()));
+                        },
+                    ),
+                ));
+
+                widget(
+                    Stack::bar(space::XXS)
+                        .align(AlignSpec::Center)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((row, menu))
+                .into_any()
+            }
+        },
+    )
 }
 
 fn build_sidebar_footer(store: Store<WorkbenchStore>) -> impl IntoView {

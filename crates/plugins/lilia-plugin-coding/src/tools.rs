@@ -1,4 +1,8 @@
-use lilia_plugin_workspace::WorkspaceSandbox;
+use std::sync::Arc;
+
+use lilia_plugin_workspace::{
+    StaticWorkspaceResolver, WorkspaceError, WorkspaceResolver, WorkspaceSandbox,
+};
 use mutsuki_agent_contracts::{
     AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentError, AgentPermissionMode, AgentResult,
     AgentToolDescriptor, AgentToolExecuteRequest, CONTEXT_SOURCE_PROVIDER, ContextItemRef,
@@ -179,31 +183,33 @@ pub fn context_plugin(config: CodingPluginConfig) -> PluginBuilder {
 pub struct CodingToolRunner {
     descriptor: RunnerDescriptor,
     config: CodingPluginConfig,
-    sandbox: Result<WorkspaceSandbox, String>,
+    resolver: Arc<dyn WorkspaceResolver>,
 }
 
 impl CodingToolRunner {
-    /// Creates a coding tool runner bound to `config.workspace_root`.
+    /// Creates a coding tool runner bound to `config.workspace_root` or `config.resolver()`.
     pub fn new(config: CodingPluginConfig) -> Self {
-        let sandbox =
-            WorkspaceSandbox::with_max_read_bytes(&config.workspace_root, config.max_read_bytes)
-                .map_err(|err| err.to_string());
-        Self::from_parts(config, sandbox)
+        let resolver = config.resolver();
+        Self::from_parts(config, resolver)
     }
 
     /// Creates a coding tool runner using an already initialized [`WorkspaceSandbox`].
     pub fn with_sandbox(sandbox: WorkspaceSandbox, config: CodingPluginConfig) -> Self {
-        Self::from_parts(config, Ok(sandbox))
+        let resolver = Arc::new(StaticWorkspaceResolver::new(
+            sandbox.root(),
+            sandbox.max_read_bytes(),
+        ));
+        Self::from_parts(config, resolver)
     }
 
-    fn from_parts(config: CodingPluginConfig, sandbox: Result<WorkspaceSandbox, String>) -> Self {
+    fn from_parts(config: CodingPluginConfig, resolver: Arc<dyn WorkspaceResolver>) -> Self {
         let descriptor = orchestration_runner(TOOLS_RUNNER_ID, PLUGIN_ID)
             .accepts::<CodingToolProtocol>()
             .build();
         Self {
             descriptor,
             config,
-            sandbox,
+            resolver,
         }
     }
 
@@ -211,15 +217,18 @@ impl CodingToolRunner {
         if task.protocol_id != CODING_TOOL_PROTOCOL {
             return Err(unsupported_protocol(PLUGIN_ID, task));
         }
-        let sandbox = self.sandbox.as_ref().map_err(|message| {
-            runtime_failure(
-                PLUGIN_ID,
-                &task.task_id,
-                AgentError::provider_unavailable(message.clone()),
-            )
-        })?;
         let request: AgentToolExecuteRequest = task_payload(PLUGIN_ID, task)?;
-        let output = execute_tool_request(sandbox, &self.config, &request)
+        let sandbox = self
+            .resolver
+            .resolve_workspace(request.session_id.as_deref())
+            .map_err(|err| {
+                runtime_failure(
+                    PLUGIN_ID,
+                    &task.task_id,
+                    AgentError::provider_unavailable(err.to_string()),
+                )
+            })?;
+        let output = execute_tool_request(&sandbox, &self.config, &request)
             .map_err(|err| runtime_failure(PLUGIN_ID, &task.task_id, err))?;
         result_event(task.task_id.clone(), "lilia.coding.tool.executed", output)
     }
@@ -419,30 +428,31 @@ fn append_bucket_paths(lines: &mut Vec<String>, label: &str, paths: &[String]) {
 /// Mutsuki [`Runner`] handling `AgentContextProviderCollectProtocol` for [`CONTEXT_PROVIDER_ID`].
 pub struct CodingContextRunner {
     descriptor: RunnerDescriptor,
-    sandbox: Result<WorkspaceSandbox, String>,
+    resolver: Arc<dyn WorkspaceResolver>,
 }
 
 impl CodingContextRunner {
-    /// Creates a coding context runner bound to `config.workspace_root`.
+    /// Creates a coding context runner bound to `config.workspace_root` or `config.resolver()`.
     pub fn new(config: CodingPluginConfig) -> Self {
-        let sandbox =
-            WorkspaceSandbox::with_max_read_bytes(&config.workspace_root, config.max_read_bytes)
-                .map_err(|err| err.to_string());
-        Self::from_sandbox(sandbox)
+        Self::from_resolver(config.resolver())
     }
 
     /// Creates a coding context runner using an existing [`WorkspaceSandbox`].
     pub fn with_sandbox(sandbox: WorkspaceSandbox) -> Self {
-        Self::from_sandbox(Ok(sandbox))
+        let resolver = Arc::new(StaticWorkspaceResolver::new(
+            sandbox.root(),
+            sandbox.max_read_bytes(),
+        ));
+        Self::from_resolver(resolver)
     }
 
-    fn from_sandbox(sandbox: Result<WorkspaceSandbox, String>) -> Self {
+    fn from_resolver(resolver: Arc<dyn WorkspaceResolver>) -> Self {
         let descriptor = orchestration_runner(CONTEXT_PROVIDER_ID, CONTEXT_PLUGIN_ID)
             .accepts::<AgentContextProviderCollectProtocol>()
             .build();
         Self {
             descriptor,
-            sandbox,
+            resolver,
         }
     }
 
@@ -450,13 +460,6 @@ impl CodingContextRunner {
         if task.protocol_id != AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL {
             return Err(unsupported_protocol(CONTEXT_PLUGIN_ID, task));
         }
-        let sandbox = self.sandbox.as_ref().map_err(|message| {
-            runtime_failure(
-                CONTEXT_PLUGIN_ID,
-                &task.task_id,
-                AgentError::provider_unavailable(message.clone()),
-            )
-        })?;
         let request: ContextProviderRequest = task_payload(CONTEXT_PLUGIN_ID, task)?;
         if request.provider_id != CONTEXT_PROVIDER_ID {
             return Err(runtime_failure(
@@ -469,13 +472,48 @@ impl CodingContextRunner {
             ));
         }
 
+        let sandbox = match self.resolver.resolve_workspace(Some(&request.session_id)) {
+            Ok(sandbox) => sandbox,
+            Err(WorkspaceError::Unbound) => {
+                let summary = String::from(
+                    "Git status unavailable: no workspace directory is bound to this task.",
+                );
+                let output = ContextProviderResult {
+                    provider_id: request.provider_id,
+                    estimated_tokens: 14,
+                    estimated_bytes: summary.len() as u64,
+                    summary,
+                    details: None,
+                    priority: 0,
+                    required: false,
+                };
+                let output_value = serde_json::to_value(&output).map_err(|err| {
+                    runtime_failure(
+                        CONTEXT_PLUGIN_ID,
+                        &task.task_id,
+                        AgentError::invalid_input(err.to_string()),
+                    )
+                })?;
+                let mut result = RunnerResult::completed(task.task_id.clone());
+                result.output = Some(output_value);
+                return Ok(result);
+            }
+            Err(err) => {
+                return Err(runtime_failure(
+                    CONTEXT_PLUGIN_ID,
+                    &task.task_id,
+                    AgentError::provider_unavailable(err.to_string()),
+                ));
+            }
+        };
+
         let source_version = request
             .input
             .get("source_version")
             .and_then(Value::as_str)
             .filter(|value| !value.trim().is_empty())
             .unwrap_or("1");
-        let items = collect_context_items(sandbox, source_version).map_err(|err| {
+        let items = collect_context_items(&sandbox, source_version).map_err(|err| {
             runtime_failure(CONTEXT_PLUGIN_ID, &task.task_id, coding_to_agent_error(err))
         })?;
 

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lilia_harness::BrowserScope;
+use lilia_harness::{BrowserScope, ProviderConnectionTestResult};
 use nana_ui::runtime::view::{Store, StorePath, entity_ref, store, widget, with_refs};
 use nana_ui::runtime::{
     ActionId, Activate, AppContext, Breadcrumb, BreadcrumbItem, BreadcrumbTone, ControlSize,
@@ -61,12 +61,49 @@ pub enum DesktopMessage {
     ValidatePlugin(String),
     ReloadPlugin(String),
     SaveProviderProfile,
+    EditProviderProfile(String),
+    DeleteProviderProfile(String),
+    SetDefaultProvider(String),
+    TestProviderConnection(Option<String>),
+    ProviderConnectionTested {
+        label: String,
+        result: ProviderConnectionTestResult,
+    },
+    ImportEnvProvider(String),
+    ResetProviderForm,
     SubmitPrompt,
+    StreamReasoningDelta {
+        task_id: String,
+        delta: String,
+    },
+    StreamTextDelta {
+        task_id: String,
+        delta: String,
+    },
+    StreamStatusNote {
+        task_id: String,
+        note: String,
+    },
+    TurnFinished {
+        task_id: String,
+        status_note: Option<String>,
+        error: Option<String>,
+    },
+    StopGeneration,
     TimelineToggleExpand(String),
     TimelineInspect(String),
     TimelineQuote(String),
     TimelineCopy(String),
     TimelineRetry(String),
+    TimelineRegenerate(String),
+    TimelineStartEdit(String),
+    CancelEditUserMessage,
+    StartRenameProject(String),
+    StartRenameTask(String),
+    CommitRename,
+    CancelRename,
+    DeleteProject(String),
+    DeleteTask(String),
     ResolveApproval {
         session_id: String,
         turn_id: String,

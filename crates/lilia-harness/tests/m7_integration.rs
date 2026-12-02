@@ -1,0 +1,611 @@
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use lilia_harness::{
+    LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaProviderConfig, LiliaProviderProfile,
+    ModelStreamEvent, delete_provider_secret, is_local_keyless_endpoint, test_provider_connection,
+};
+use lilia_storage::LiliaDataPaths;
+use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
+use mutsuki_agent_contracts::{AgentRole, AgentRunStatus, CredentialRef};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+struct TestCredentialBroker;
+
+impl CredentialBroker for TestCredentialBroker {
+    fn resolve(&self, _credential: CredentialRef) -> CredentialFuture {
+        Box::pin(async { CredentialValue::new("test-loopback-key") })
+    }
+}
+
+fn read_http_request(stream: &mut TcpStream) -> (String, Value) {
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let count = stream.read(&mut chunk).expect("read request chunk");
+        assert!(count > 0, "client closed before request completed");
+        bytes.extend_from_slice(&chunk[..count]);
+        let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
+            continue;
+        };
+        let header_text = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+        let headers_lower = header_text.to_ascii_lowercase();
+        let content_length = headers_lower
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .map(str::trim)
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        if bytes.len() >= body_start + content_length {
+            let body = if content_length == 0 {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes[body_start..body_start + content_length])
+                    .expect("valid JSON request body")
+            };
+            return (header_text, body);
+        }
+    }
+}
+
+fn write_http_json_response(stream: &mut TcpStream, status_line: &str, body: &Value) {
+    let payload = body.to_string();
+    write!(
+        stream,
+        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    )
+    .expect("write HTTP response");
+}
+
+fn openai_provider(
+    provider_id: &str,
+    endpoint: String,
+    model: &str,
+    is_default: bool,
+) -> LiliaProviderConfig {
+    LiliaProviderConfig::OpenAi {
+        provider_id: provider_id.to_owned(),
+        endpoint,
+        model: model.to_owned(),
+        credential: CredentialRef {
+            credential_id: "test-key".into(),
+            revision: 1,
+        },
+        credentials: Arc::new(TestCredentialBroker),
+        set_as_default: is_default,
+    }
+}
+
+#[test]
+fn dynamic_workspace_resolver_routes_each_task_to_its_own_project_directory() {
+    let home = tempfile::tempdir().expect("temp home");
+    let dir_a = tempfile::tempdir().expect("dir_a");
+    let dir_b = tempfile::tempdir().expect("dir_b");
+    std::fs::write(dir_a.path().join("alpha.txt"), "secret-alpha-content").expect("write alpha");
+    std::fs::write(dir_b.path().join("beta.txt"), "secret-beta-content").expect("write beta");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        // Turn 1 (project A): tool call workspace.read_file alpha.txt -> final reply
+        {
+            let (mut s, _) = listener.accept().expect("accept 1");
+            let _ = read_http_request(&mut s);
+            write_http_json_response(
+                &mut s,
+                "HTTP/1.1 200 OK",
+                &json!({
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call_a",
+                                "type": "function",
+                                "function": {
+                                    "name": "workspace.read_file",
+                                    "arguments": "{\"path\":\"alpha.txt\"}"
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+                }),
+            );
+        }
+        {
+            let (mut s, _) = listener.accept().expect("accept 2");
+            let req = read_http_request(&mut s).1;
+            let messages = req["messages"].as_array().expect("messages");
+            let tool_msg = messages
+                .iter()
+                .find(|m| m["role"] == "tool")
+                .and_then(|m| m["content"].as_str())
+                .expect("tool result");
+            assert!(
+                tool_msg.contains("secret-alpha-content"),
+                "expected project A file content, got: {tool_msg}"
+            );
+            write_http_json_response(
+                &mut s,
+                "HTTP/1.1 200 OK",
+                &json!({
+                    "id": "chatcmpl-2",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "Read alpha ok" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25 }
+                }),
+            );
+        }
+        // Turn 2 (project B): tool call workspace.read_file beta.txt -> final reply
+        {
+            let (mut s, _) = listener.accept().expect("accept 3");
+            let _ = read_http_request(&mut s);
+            write_http_json_response(
+                &mut s,
+                "HTTP/1.1 200 OK",
+                &json!({
+                    "id": "chatcmpl-3",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call_b",
+                                "type": "function",
+                                "function": {
+                                    "name": "workspace.read_file",
+                                    "arguments": "{\"path\":\"beta.txt\"}"
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+                }),
+            );
+        }
+        {
+            let (mut s, _) = listener.accept().expect("accept 4");
+            let req = read_http_request(&mut s).1;
+            let messages = req["messages"].as_array().expect("messages");
+            let tool_msg = messages
+                .iter()
+                .find(|m| m["role"] == "tool")
+                .and_then(|m| m["content"].as_str())
+                .expect("tool result");
+            assert!(
+                tool_msg.contains("secret-beta-content"),
+                "expected project B file content, got: {tool_msg}"
+            );
+            write_http_json_response(
+                &mut s,
+                "HTTP/1.1 200 OK",
+                &json!({
+                    "id": "chatcmpl-4",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "Read beta ok" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25 }
+                }),
+            );
+        }
+    });
+
+    // Boot WITHOUT any static workspace_root — TaskWorkspaceResolver must route dynamically!
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Code,
+        LiliaHarnessOptions {
+            workspace_root: None,
+            providers: vec![openai_provider(
+                "test-openai",
+                endpoint,
+                "gpt-4o-mini",
+                true,
+            )],
+            default_provider_id: Some("test-openai".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let proj_a = runtime
+        .create_project("Project A", Some(&dir_a.path().display().to_string()))
+        .expect("create proj A");
+    let proj_b = runtime
+        .create_project("Project B", Some(&dir_b.path().display().to_string()))
+        .expect("create proj B");
+    let task_a = runtime
+        .create_task(Some(&proj_a.id), "Task #1")
+        .expect("task A");
+    let task_b = runtime
+        .create_task(Some(&proj_b.id), "Task #2")
+        .expect("task B");
+
+    let res_a = runtime
+        .run_task_prompt(&task_a.id, "Read alpha.txt from project A")
+        .expect("run task A");
+    assert_eq!(res_a.status, AgentRunStatus::Completed);
+
+    let res_b = runtime
+        .run_task_prompt(&task_b.id, "Read beta.txt from project B")
+        .expect("run task B");
+    assert_eq!(res_b.status, AgentRunStatus::Completed);
+
+    // Also verify auto-title updated the default "Task #*" titles cleanly.
+    let tasks = runtime.list_tasks().expect("list tasks");
+    let updated_a = tasks.iter().find(|t| t.id == task_a.id).expect("find A");
+    assert_eq!(updated_a.title, "Read alpha.txt from project A");
+
+    server.join().expect("server thread");
+}
+
+#[test]
+fn hot_provider_keyless_localhost_default_switch_delete_and_connection_test() {
+    let home = tempfile::tempdir().expect("temp home");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+
+    let server = thread::spawn(move || {
+        // Expect 1 GET /v1/models connection probe + 1 POST /v1/chat/completions
+        let (mut probe_stream, _) = listener.accept().expect("accept probe");
+        let (headers, _) = read_http_request(&mut probe_stream);
+        assert!(headers.starts_with("GET /v1/models"));
+        write_http_json_response(
+            &mut probe_stream,
+            "HTTP/1.1 200 OK",
+            &json!({ "object": "list", "data": [{ "id": "qwen2.5-coder:7b" }] }),
+        );
+
+        let (mut chat_stream, _) = listener.accept().expect("accept chat");
+        let (_, body) = read_http_request(&mut chat_stream);
+        assert_eq!(body["model"].as_str(), Some("qwen2.5-coder:7b"));
+        write_http_json_response(
+            &mut chat_stream,
+            "HTTP/1.1 200 OK",
+            &json!({
+                "id": "chatcmpl-local",
+                "object": "chat.completion",
+                "model": "qwen2.5-coder:7b",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "Local Ollama hello" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9 }
+            }),
+        );
+    });
+
+    assert!(is_local_keyless_endpoint(&endpoint));
+    assert!(!is_local_keyless_endpoint("https://api.openai.com/v1"));
+
+    // Boot with ZERO providers initially.
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard)
+        .expect("open without providers");
+    assert!(!runtime.has_registered_provider());
+
+    let local_profile = LiliaProviderProfile {
+        id: "ollama-local".into(),
+        label: "Ollama 本地".into(),
+        protocol_family: "openai.chat-completions".into(),
+        endpoint: endpoint.clone(),
+        model: "qwen2.5-coder:7b".into(),
+        credential_key: String::new(),
+        is_default: true,
+    };
+
+    let probe = test_provider_connection(&local_profile, None).expect("probe connection");
+    assert!(probe.ok, "probe should succeed: {probe:?}");
+    assert_eq!(probe.status_code, Some(200));
+
+    // Save keyless localhost provider: must hot-register into engine without restart!
+    let saved = runtime
+        .save_provider_profile(local_profile)
+        .expect("save keyless local profile");
+    assert_eq!(saved.len(), 1);
+    assert!(runtime.has_registered_provider());
+
+    let task = runtime
+        .create_task(None, "Local test")
+        .expect("create task");
+    let result = runtime
+        .run_task_prompt(&task.id, "Say hello")
+        .expect("run local turn");
+    assert_eq!(result.status, AgentRunStatus::Completed);
+    let msgs = runtime.task_messages(&task.id).expect("messages");
+    assert!(
+        msgs.iter()
+            .any(|m| m.role == AgentRole::Assistant && m.content == "Local Ollama hello")
+    );
+
+    // Also test secret write + cleanup with unique test-only keychain key, then delete provider profile.
+    let test_key = format!("test.lilia.{}", Uuid::new_v4());
+    let keyed_profile = LiliaProviderProfile {
+        id: "test-cloud".into(),
+        label: "Test Cloud".into(),
+        protocol_family: "openai.chat-completions".into(),
+        endpoint: "https://api.openai.com/v1".into(),
+        model: "gpt-4o-mini".into(),
+        credential_key: test_key.clone(),
+        is_default: true,
+    };
+    let _ = runtime
+        .save_provider_profile_with_secret(keyed_profile, Some("sk-test-1234567890"))
+        .expect("save keyed profile");
+    let remaining = runtime
+        .delete_provider_profile("test-cloud")
+        .expect("delete keyed profile");
+    let _ = delete_provider_secret(&test_key);
+    assert_eq!(remaining.len(), 1);
+    assert!(
+        remaining[0].is_default,
+        "ollama-local promoted back to default"
+    );
+    assert_eq!(
+        runtime.engine().default_provider_id().as_deref(),
+        Some("ollama-local")
+    );
+
+    server.join().expect("server thread");
+}
+
+#[test]
+fn streaming_sse_delivers_live_deltas_and_supports_interrupt_and_edit_regenerate() {
+    let home = tempfile::tempdir().expect("temp home");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind sse server");
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+
+    let seen_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_prompts_server = Arc::clone(&seen_prompts);
+
+    let server = thread::spawn(move || {
+        // Request 1: chunked SSE with reasoning + 2 content chunks
+        {
+            let (mut stream, _) = listener.accept().expect("accept sse 1");
+            let (_, body) = read_http_request(&mut stream);
+            assert_eq!(body["stream"].as_bool(), Some(true));
+            let last_user = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "user")
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("")
+                .to_owned();
+            seen_prompts_server.lock().unwrap().push(last_user);
+
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let chunks = [
+                json!({"choices":[{"index":0,"delta":{"reasoning_content":"Think step 1."},"finish_reason":null}]}),
+                json!({"choices":[{"index":0,"delta":{"content":"Hello "},"finish_reason":null}]}),
+                json!({"choices":[{"index":0,"delta":{"content":"Stream!"},"finish_reason":"stop"}], "usage":{"prompt_tokens":8,"completion_tokens":4,"total_tokens":12}}),
+            ];
+            for chunk in chunks {
+                write!(stream, "data: {chunk}\n\n").unwrap();
+                stream.flush().unwrap();
+                thread::sleep(Duration::from_millis(15));
+            }
+            write!(stream, "data: [DONE]\n\n").unwrap();
+            stream.flush().unwrap();
+        }
+        // Request 2 (regenerate): non-SSE JSON response
+        {
+            let (mut stream, _) = listener.accept().expect("accept regen 2");
+            let (_, body) = read_http_request(&mut stream);
+            let last_user = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "user")
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("")
+                .to_owned();
+            seen_prompts_server.lock().unwrap().push(last_user);
+            write_http_json_response(
+                &mut stream,
+                "HTTP/1.1 200 OK",
+                &json!({
+                    "id": "chatcmpl-regen",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "Regenerated reply" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11 }
+                }),
+            );
+        }
+        // Request 3 (edit user turn 0 and resend)
+        {
+            let (mut stream, _) = listener.accept().expect("accept edit 3");
+            let (_, body) = read_http_request(&mut stream);
+            let last_user = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "user")
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("")
+                .to_owned();
+            seen_prompts_server.lock().unwrap().push(last_user);
+            write_http_json_response(
+                &mut stream,
+                "HTTP/1.1 200 OK",
+                &json!({
+                    "id": "chatcmpl-edit",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "Edited branch reply" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11 }
+                }),
+            );
+        }
+        // Request 4 (slow turn that gets interrupted)
+        {
+            let (mut stream, _) = listener.accept().expect("accept slow 4");
+            let _ = read_http_request(&mut stream);
+            thread::sleep(Duration::from_secs(2));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        }
+    });
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Standard,
+        LiliaHarnessOptions {
+            providers: vec![openai_provider(
+                "stream-provider",
+                endpoint,
+                "gpt-4o-mini",
+                true,
+            )],
+            default_provider_id: Some("stream-provider".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let proj = runtime.create_project("Demo", None).expect("project");
+    let task = runtime
+        .create_task(Some(&proj.id), "Initial Title")
+        .expect("task");
+    let session = runtime.ensure_task_session(&task.id).expect("session");
+    let stream_handle = runtime
+        .subscribe_session_stream(&session.session_id)
+        .expect("subscribe");
+
+    let collected_reasoning = Arc::new(Mutex::new(String::new()));
+    let collected_text = Arc::new(Mutex::new(String::new()));
+    let stop_reader = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_r = Arc::clone(&collected_reasoning);
+    let reader_t = Arc::clone(&collected_text);
+    let reader_stop = Arc::clone(&stop_reader);
+    let reader = thread::spawn(move || {
+        while !reader_stop.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(ev) = stream_handle.live.recv_timeout(Duration::from_millis(10)) {
+                match ev.event {
+                    ModelStreamEvent::ReasoningDelta { text, .. } => {
+                        reader_r.lock().unwrap().push_str(&text);
+                    }
+                    ModelStreamEvent::MessageDelta { text, .. } => {
+                        reader_t.lock().unwrap().push_str(&text);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        while let Some(ev) = stream_handle.live.try_recv() {
+            match ev.event {
+                ModelStreamEvent::ReasoningDelta { text, .. } => {
+                    reader_r.lock().unwrap().push_str(&text);
+                }
+                ModelStreamEvent::MessageDelta { text, .. } => {
+                    reader_t.lock().unwrap().push_str(&text);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let run1 = runtime
+        .run_task_prompt(&task.id, "First prompt")
+        .expect("run 1");
+    stop_reader.store(true, std::sync::atomic::Ordering::Release);
+    reader.join().expect("join reader");
+    assert_eq!(run1.status, AgentRunStatus::Completed);
+    assert_eq!(
+        collected_reasoning.lock().unwrap().as_str(),
+        "Think step 1."
+    );
+    assert_eq!(collected_text.lock().unwrap().as_str(), "Hello Stream!");
+
+    // Regenerate last reply
+    let run2 = runtime.regenerate_last_reply(&task.id).expect("regenerate");
+    assert_eq!(run2.status, AgentRunStatus::Completed);
+    let msgs2 = runtime.task_messages(&task.id).expect("msgs 2");
+    assert!(msgs2.iter().any(|m| m.content == "Regenerated reply"));
+    assert!(!msgs2.iter().any(|m| m.content == "Hello Stream!"));
+
+    // Edit user turn 0 and resend
+    let run3 = runtime
+        .edit_and_resend_user_message(&task.id, 0, "Edited prompt")
+        .expect("edit resend");
+    assert_eq!(run3.status, AgentRunStatus::Completed);
+    let msgs3 = runtime.task_messages(&task.id).expect("msgs 3");
+    assert!(
+        msgs3
+            .iter()
+            .any(|m| m.role == AgentRole::User && m.content == "Edited prompt")
+    );
+    assert!(!msgs3.iter().any(|m| m.content == "First prompt"));
+
+    // Rename & delete lifecycle
+    let renamed_p = runtime
+        .rename_project(&proj.id, "Renamed Project")
+        .expect("rename project");
+    assert_eq!(renamed_p.name, "Renamed Project");
+    let renamed_t = runtime
+        .rename_task(&task.id, "Renamed Task")
+        .expect("rename task");
+    assert_eq!(renamed_t.title, "Renamed Task");
+
+    // Interrupt slow turn
+    let executor = runtime.turn_executor();
+    let tid_bg = task.id.clone();
+    let bg_turn = thread::spawn(move || executor.run_task_prompt(&tid_bg, "Slow prompt"));
+    thread::sleep(Duration::from_millis(80));
+    let _ = runtime.interrupt_task(&task.id).expect("interrupt task");
+    let bg_res = bg_turn.join().expect("join slow turn");
+    assert!(
+        bg_res.is_err(),
+        "interrupted turn must fail/cancel, got: {bg_res:?}"
+    );
+
+    runtime.delete_task(&task.id).expect("delete task");
+    runtime.delete_project(&proj.id).expect("delete project");
+
+    let prompts = seen_prompts.lock().unwrap().clone();
+    assert_eq!(prompts[0], "First prompt");
+    assert_eq!(prompts[1], "First prompt");
+    assert_eq!(prompts[2], "Edited prompt");
+
+    let _ = server.join();
+}

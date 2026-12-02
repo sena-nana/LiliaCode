@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use lilia_platform::credential::CredentialEntry;
 use lilia_storage::LiliaDataPaths;
@@ -12,6 +13,25 @@ use crate::engine::LiliaProviderConfig;
 
 pub const PROVIDERS_FILE_NAME: &str = "providers.json";
 pub const CREDENTIAL_SERVICE: &str = "liliacode";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedEnvProvider {
+    pub env_var: String,
+    pub provider_id: String,
+    pub label: String,
+    pub protocol_family: String,
+    pub endpoint: String,
+    pub default_model: String,
+    pub masked_preview: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderConnectionTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub status_code: Option<u16>,
+    pub message: String,
+}
 
 /// Non-secret provider metadata persisted in `$LILIA_HOME/providers.json`.
 ///
@@ -111,6 +131,103 @@ pub fn load_provider_profiles(
     Ok(profiles)
 }
 
+fn write_provider_profiles(
+    paths: &LiliaDataPaths,
+    profiles: &[LiliaProviderProfile],
+) -> Result<(), HarnessError> {
+    std::fs::create_dir_all(paths.home())?;
+    let path = providers_file_path(paths);
+    let tmp_path = paths.home().join(format!(".{PROVIDERS_FILE_NAME}.tmp"));
+    let encoded = serde_json::to_string_pretty(profiles)?;
+    std::fs::write(&tmp_path, encoded)?;
+    std::fs::rename(&tmp_path, &path)?;
+    Ok(())
+}
+
+pub fn default_credential_key_for_provider(provider_id: &str) -> String {
+    let sanitized: String = provider_id
+        .trim()
+        .chars()
+        .map(|ch| if ch.is_whitespace() { '-' } else { ch })
+        .collect();
+    if sanitized.is_empty() {
+        String::from("provider.default")
+    } else {
+        format!("provider.{sanitized}")
+    }
+}
+
+pub fn is_local_keyless_endpoint(endpoint: &str) -> bool {
+    let trimmed = endpoint.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| {
+            trimmed
+                .get(..7)
+                .filter(|p| p.eq_ignore_ascii_case("http://"))
+                .and(Some(&trimmed[7..]))
+        })
+        .or_else(|| {
+            trimmed
+                .get(..8)
+                .filter(|p| p.eq_ignore_ascii_case("https://"))
+                .and(Some(&trimmed[8..]))
+        })
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, right)| right);
+    let host = if let Some(inner) = host_port.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+pub fn store_provider_secret(credential_key: &str, secret: &str) -> Result<(), HarnessError> {
+    let trimmed_key = credential_key.trim();
+    if trimmed_key.is_empty() {
+        return Err(HarnessError::Agent(
+            "credential_key must not be empty when storing a secret".into(),
+        ));
+    }
+    validate_credential_key(trimmed_key)?;
+    let trimmed_secret = secret.trim();
+    if trimmed_secret.is_empty() {
+        return Err(HarnessError::Agent("API secret must not be empty".into()));
+    }
+    let entry = CredentialEntry::open(CREDENTIAL_SERVICE, trimmed_key)
+        .map_err(|err| HarnessError::Agent(err.to_string()))?;
+    entry
+        .write(trimmed_secret.as_bytes())
+        .map_err(|err| HarnessError::Agent(err.to_string()))
+}
+
+pub fn delete_provider_secret(credential_key: &str) -> Result<(), HarnessError> {
+    let trimmed_key = credential_key.trim();
+    if trimmed_key.is_empty() {
+        return Ok(());
+    }
+    validate_credential_key(trimmed_key)?;
+    let entry = CredentialEntry::open(CREDENTIAL_SERVICE, trimmed_key)
+        .map_err(|err| HarnessError::Agent(err.to_string()))?;
+    entry
+        .delete()
+        .map_err(|err| HarnessError::Agent(err.to_string()))
+}
+
+pub fn has_provider_credential(credential_key: &str) -> bool {
+    resolve_provider_credential(credential_key)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
 /// Validates and atomically persists a non-secret [`LiliaProviderProfile`] in `$LILIA_HOME/providers.json`.
 pub fn save_provider_profile(
     paths: &LiliaDataPaths,
@@ -128,13 +245,55 @@ pub fn save_provider_profile(
     } else {
         profiles.push(profile);
     }
+    if !profiles.is_empty() && !profiles.iter().any(|item| item.is_default) {
+        profiles[0].is_default = true;
+    }
 
-    std::fs::create_dir_all(paths.home())?;
-    let path = providers_file_path(paths);
-    let tmp_path = paths.home().join(format!(".{PROVIDERS_FILE_NAME}.tmp"));
-    let encoded = serde_json::to_string_pretty(&profiles)?;
-    std::fs::write(&tmp_path, encoded)?;
-    std::fs::rename(&tmp_path, &path)?;
+    write_provider_profiles(paths, &profiles)?;
+    Ok(profiles)
+}
+
+pub fn delete_provider_profile(
+    paths: &LiliaDataPaths,
+    provider_id: &str,
+) -> Result<Vec<LiliaProviderProfile>, HarnessError> {
+    let target = provider_id.trim();
+    let mut profiles = load_provider_profiles(paths)?;
+    let before = profiles.len();
+    profiles.retain(|item| item.id != target);
+    if profiles.len() == before {
+        return Err(HarnessError::Agent(format!(
+            "provider profile `{target}` was not found"
+        )));
+    }
+    if !profiles.is_empty() && !profiles.iter().any(|item| item.is_default) {
+        profiles[0].is_default = true;
+    }
+    write_provider_profiles(paths, &profiles)?;
+    Ok(profiles)
+}
+
+pub fn set_default_provider_profile(
+    paths: &LiliaDataPaths,
+    provider_id: &str,
+) -> Result<Vec<LiliaProviderProfile>, HarnessError> {
+    let target = provider_id.trim();
+    let mut profiles = load_provider_profiles(paths)?;
+    let mut found = false;
+    for profile in &mut profiles {
+        if profile.id == target {
+            profile.is_default = true;
+            found = true;
+        } else {
+            profile.is_default = false;
+        }
+    }
+    if !found {
+        return Err(HarnessError::Agent(format!(
+            "provider profile `{target}` was not found"
+        )));
+    }
+    write_provider_profiles(paths, &profiles)?;
     Ok(profiles)
 }
 
@@ -227,21 +386,216 @@ impl CredentialBroker for KeychainCredentialBroker {
     }
 }
 
-/// Converts a persisted [`LiliaProviderProfile`] into a live [`LiliaProviderConfig`] only when
-/// an actual keychain credential exists for `profile.credential_key`.
+fn mask_secret_preview(secret: &str) -> String {
+    let trimmed = secret.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return String::from("****");
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}...{tail}")
+}
+
+struct EnvProviderSpec {
+    env_var: &'static str,
+    provider_id: &'static str,
+    label: &'static str,
+    protocol_family: &'static str,
+    endpoint: &'static str,
+    default_model: &'static str,
+}
+
+const ENV_PROVIDER_SPECS: [EnvProviderSpec; 3] = [
+    EnvProviderSpec {
+        env_var: "DEEPSEEK_API_KEY",
+        provider_id: "deepseek-env",
+        label: "DeepSeek",
+        protocol_family: "openai.chat-completions",
+        endpoint: "https://api.deepseek.com/v1",
+        default_model: "deepseek-chat",
+    },
+    EnvProviderSpec {
+        env_var: "OPENAI_API_KEY",
+        provider_id: "openai-env",
+        label: "OpenAI",
+        protocol_family: "openai.chat-completions",
+        endpoint: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+    },
+    EnvProviderSpec {
+        env_var: "ANTHROPIC_API_KEY",
+        provider_id: "anthropic-env",
+        label: "Anthropic",
+        protocol_family: "anthropic.messages",
+        endpoint: "https://api.anthropic.com",
+        default_model: "claude-sonnet-4-20250514",
+    },
+];
+
+pub fn detect_env_providers() -> Vec<DetectedEnvProvider> {
+    ENV_PROVIDER_SPECS
+        .iter()
+        .filter_map(|spec| {
+            let value = std::env::var(spec.env_var).ok()?;
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            Some(DetectedEnvProvider {
+                env_var: spec.env_var.to_owned(),
+                provider_id: spec.provider_id.to_owned(),
+                label: spec.label.to_owned(),
+                protocol_family: spec.protocol_family.to_owned(),
+                endpoint: spec.endpoint.to_owned(),
+                default_model: spec.default_model.to_owned(),
+                masked_preview: mask_secret_preview(trimmed),
+            })
+        })
+        .collect()
+}
+
+pub fn env_provider_template(env_var: &str) -> Option<(LiliaProviderProfile, String)> {
+    let target = env_var.trim();
+    let spec = ENV_PROVIDER_SPECS
+        .iter()
+        .find(|item| item.env_var == target)?;
+    let value = std::env::var(spec.env_var).ok()?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let profile = LiliaProviderProfile {
+        id: spec.provider_id.to_owned(),
+        label: spec.label.to_owned(),
+        protocol_family: spec.protocol_family.to_owned(),
+        endpoint: spec.endpoint.to_owned(),
+        model: spec.default_model.to_owned(),
+        credential_key: default_credential_key_for_provider(spec.provider_id),
+        is_default: false,
+    };
+    Some((profile, trimmed.to_owned()))
+}
+
+pub fn test_provider_connection(
+    profile: &LiliaProviderProfile,
+    secret_override: Option<&str>,
+) -> Result<ProviderConnectionTestResult, HarnessError> {
+    let resolved_override = secret_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let secret = match resolved_override {
+        Some(value) => Some(value),
+        None => resolve_provider_credential(&profile.credential_key)?,
+    };
+
+    let endpoint = profile.endpoint.trim().trim_end_matches('/');
+    if endpoint.is_empty() {
+        return Ok(ProviderConnectionTestResult {
+            ok: false,
+            latency_ms: 0,
+            status_code: None,
+            message: String::from("接口地址不能为空"),
+        });
+    }
+
+    let family = profile.protocol_family.to_ascii_lowercase();
+    let is_anthropic = family.starts_with("anthropic");
+    if secret.is_none() && (is_anthropic || !is_local_keyless_endpoint(endpoint)) {
+        return Ok(ProviderConnectionTestResult {
+            ok: false,
+            latency_ms: 0,
+            status_code: None,
+            message: String::from("未配置 API 密钥"),
+        });
+    }
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|err| HarnessError::Agent(err.to_string()))?;
+
+    let probe_url = if is_anthropic {
+        if endpoint.ends_with("/v1") {
+            format!("{endpoint}/models")
+        } else {
+            format!("{endpoint}/v1/models")
+        }
+    } else {
+        format!("{endpoint}/models")
+    };
+
+    let mut req = client.get(&probe_url);
+    if is_anthropic {
+        if let Some(key) = secret.as_deref() {
+            req = req
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01");
+        }
+    } else if let Some(key) = secret.as_deref() {
+        req = req.bearer_auth(key);
+    }
+
+    let started = Instant::now();
+    match req.send() {
+        Ok(response) => {
+            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let status = response.status();
+            let code = status.as_u16();
+            if status.is_success() {
+                Ok(ProviderConnectionTestResult {
+                    ok: true,
+                    latency_ms,
+                    status_code: Some(code),
+                    message: format!("连接成功 (HTTP {code}, {latency_ms}ms)"),
+                })
+            } else {
+                Ok(ProviderConnectionTestResult {
+                    ok: false,
+                    latency_ms,
+                    status_code: Some(code),
+                    message: format!("服务返回 HTTP {code}"),
+                })
+            }
+        }
+        Err(err) => {
+            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            Ok(ProviderConnectionTestResult {
+                ok: false,
+                latency_ms,
+                status_code: None,
+                message: format!("连接失败: {err}"),
+            })
+        }
+    }
+}
+
+/// Converts a persisted [`LiliaProviderProfile`] into a live [`LiliaProviderConfig`] when
+/// a keychain credential exists, or when an OpenAI-compatible provider targets a loopback endpoint.
 pub fn profile_to_provider_config(
     profile: &LiliaProviderProfile,
 ) -> Result<Option<LiliaProviderConfig>, HarnessError> {
-    if resolve_provider_credential(&profile.credential_key)?.is_none() {
+    let family = profile.protocol_family.to_ascii_lowercase();
+    let is_anthropic = family.starts_with("anthropic");
+    let has_secret = resolve_provider_credential(&profile.credential_key)?.is_some();
+    let keyless_local = !is_anthropic && is_local_keyless_endpoint(&profile.endpoint);
+    if !has_secret && !keyless_local {
         return Ok(None);
     }
-    let credential = CredentialRef {
-        credential_id: profile.credential_key.clone(),
-        revision: 1,
+    let credential = if has_secret {
+        CredentialRef {
+            credential_id: profile.credential_key.clone(),
+            revision: 1,
+        }
+    } else {
+        CredentialRef {
+            credential_id: String::new(),
+            revision: 0,
+        }
     };
     let credentials: Arc<dyn CredentialBroker> = Arc::new(KeychainCredentialBroker::default());
-    let family = profile.protocol_family.to_ascii_lowercase();
-    let cfg = if family.starts_with("anthropic") {
+    let cfg = if is_anthropic {
         LiliaProviderConfig::Anthropic {
             provider_id: profile.id.clone(),
             endpoint: profile.endpoint.clone(),

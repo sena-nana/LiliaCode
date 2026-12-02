@@ -2,10 +2,11 @@ use std::collections::HashSet;
 
 use lilia_harness::{
     AgentMessage, AgentRole, BrowserControl, BrowserHostRequest, BrowserHostRequestKind,
-    BrowserState, DiffLine, DomainSummary, GitDiffResult, GitStatusSnapshot, LiliaMode,
-    LiliaProviderProfile, LiliaTrajectoryView, PairedDeviceSummary, PermissionRequest, ProductTask,
-    ProductTaskStatus, Project, RemoteControlStatus, RuntimeIntrospection, RuntimeScopeSummary,
-    SubagentNode, UserPluginSummary, redact_url,
+    BrowserState, DetectedEnvProvider, DiffLine, DomainSummary, GitDiffResult, GitStatusSnapshot,
+    LiliaMode, LiliaProviderProfile, LiliaTrajectoryView, PairedDeviceSummary, PermissionRequest,
+    ProductTask, ProductTaskStatus, Project, RemoteControlStatus, RuntimeIntrospection,
+    RuntimeScopeSummary, SubagentNode, UserPluginSummary, has_provider_credential,
+    is_local_keyless_endpoint, redact_url,
 };
 use nana_ui::runtime::view::{Store, StorePath};
 
@@ -272,10 +273,16 @@ pub struct ProviderProfileRow {
     pub model: String,
     pub credential_key: String,
     pub is_default: bool,
+    pub has_credential: bool,
+    pub is_local_keyless: bool,
 }
 
 impl ProviderProfileRow {
     pub fn from_profile(profile: &LiliaProviderProfile) -> Self {
+        let is_anthropic = profile
+            .protocol_family
+            .to_ascii_lowercase()
+            .starts_with("anthropic");
         Self {
             id: profile.id.clone(),
             label: profile.label.clone(),
@@ -284,6 +291,33 @@ impl ProviderProfileRow {
             model: profile.model.clone(),
             credential_key: profile.credential_key.clone(),
             is_default: profile.is_default,
+            has_credential: has_provider_credential(&profile.credential_key),
+            is_local_keyless: !is_anthropic && is_local_keyless_endpoint(&profile.endpoint),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct DetectedEnvProviderRow {
+    pub env_var: String,
+    pub provider_id: String,
+    pub label: String,
+    pub protocol_family: String,
+    pub endpoint: String,
+    pub default_model: String,
+    pub masked_preview: String,
+}
+
+impl DetectedEnvProviderRow {
+    pub fn from_detected(detected: &DetectedEnvProvider) -> Self {
+        Self {
+            env_var: detected.env_var.clone(),
+            provider_id: detected.provider_id.clone(),
+            label: detected.label.clone(),
+            protocol_family: detected.protocol_family.clone(),
+            endpoint: detected.endpoint.clone(),
+            default_model: detected.default_model.clone(),
+            masked_preview: detected.masked_preview.clone(),
         }
     }
 }
@@ -542,12 +576,26 @@ pub struct WorkbenchStore {
     pub domain_asset_count: usize,
     pub domain_items: Vec<DomainItemRow>,
     pub providers: Vec<ProviderProfileRow>,
+    pub detected_env_providers: Vec<DetectedEnvProviderRow>,
     pub draft_provider_id: String,
     pub draft_protocol_family: String,
     pub draft_endpoint: String,
     pub draft_model: String,
     pub draft_credential_key: String,
+    pub draft_api_key: String,
+    pub editing_provider_id: String,
+    pub provider_test_status: String,
+    pub provider_testing: bool,
     pub draft_provider_is_default: bool,
+    pub is_generating: bool,
+    pub generating_task_id: String,
+    pub streaming_reply_text: String,
+    pub streaming_reasoning_text: String,
+    pub streaming_status_label: String,
+    pub renaming_project_id: String,
+    pub renaming_task_id: String,
+    pub rename_draft: String,
+    pub editing_user_turn_index: Option<usize>,
     pub runtime_active_mode: String,
     pub runtime_scopes: Vec<RuntimeScopeRow>,
     pub runtime_tools: Vec<RuntimeToolRow>,
@@ -625,12 +673,26 @@ impl WorkbenchStore {
             domain_asset_count: 0,
             domain_items: Vec::new(),
             providers: Vec::new(),
+            detected_env_providers: Vec::new(),
             draft_provider_id: String::new(),
             draft_protocol_family: String::new(),
             draft_endpoint: String::new(),
             draft_model: String::new(),
             draft_credential_key: String::new(),
+            draft_api_key: String::new(),
+            editing_provider_id: String::new(),
+            provider_test_status: String::new(),
+            provider_testing: false,
             draft_provider_is_default: true,
+            is_generating: false,
+            generating_task_id: String::new(),
+            streaming_reply_text: String::new(),
+            streaming_reasoning_text: String::new(),
+            streaming_status_label: String::new(),
+            renaming_project_id: String::new(),
+            renaming_task_id: String::new(),
+            rename_draft: String::new(),
+            editing_user_turn_index: None,
             runtime_active_mode: mode.as_str().to_owned(),
             runtime_scopes: Vec::new(),
             runtime_tools: Vec::new(),
@@ -740,12 +802,26 @@ impl WorkbenchStore {
             domain_asset_count: 0,
             domain_items: Vec::new(),
             providers: Vec::new(),
+            detected_env_providers: Vec::new(),
             draft_provider_id: String::new(),
             draft_protocol_family: String::new(),
             draft_endpoint: String::new(),
             draft_model: String::new(),
             draft_credential_key: String::new(),
+            draft_api_key: String::new(),
+            editing_provider_id: String::new(),
+            provider_test_status: String::new(),
+            provider_testing: false,
             draft_provider_is_default: true,
+            is_generating: false,
+            generating_task_id: String::new(),
+            streaming_reply_text: String::new(),
+            streaming_reasoning_text: String::new(),
+            streaming_status_label: String::new(),
+            renaming_project_id: String::new(),
+            renaming_task_id: String::new(),
+            rename_draft: String::new(),
+            editing_user_turn_index: None,
             runtime_active_mode: mode.as_str().to_owned(),
             runtime_scopes: Vec::new(),
             runtime_tools: Vec::new(),
@@ -1126,6 +1202,15 @@ pub fn provider_rows_from_profiles(profiles: &[LiliaProviderProfile]) -> Vec<Pro
     profiles
         .iter()
         .map(ProviderProfileRow::from_profile)
+        .collect()
+}
+
+pub fn detected_env_rows_from_harness(
+    detected: &[DetectedEnvProvider],
+) -> Vec<DetectedEnvProviderRow> {
+    detected
+        .iter()
+        .map(DetectedEnvProviderRow::from_detected)
         .collect()
 }
 

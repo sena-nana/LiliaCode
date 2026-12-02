@@ -3,6 +3,7 @@ pub mod sandbox;
 pub mod tools;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -11,9 +12,9 @@ pub use context::{
     context_plugin,
 };
 pub use sandbox::{
-    BoundedRead, BoundedTextRead, DEFAULT_MAX_READ_BYTES, WorkspaceEntry, WorkspaceEntryKind,
-    WorkspaceError, WorkspaceListResult, WorkspaceSandbox, WorkspaceSearchMatch,
-    WorkspaceSearchResult, WorkspaceWriteResult,
+    BoundedRead, BoundedTextRead, DEFAULT_MAX_READ_BYTES, StaticWorkspaceResolver, WorkspaceEntry,
+    WorkspaceEntryKind, WorkspaceError, WorkspaceListResult, WorkspaceResolver, WorkspaceSandbox,
+    WorkspaceSearchMatch, WorkspaceSearchResult, WorkspaceWriteResult,
 };
 pub use tools::{
     PLUGIN_ID, TOOLS_RUNNER_ID, WORKSPACE_TOOL_PROTOCOL, WorkspaceToolProtocol,
@@ -21,7 +22,7 @@ pub use tools::{
 };
 
 /// Configuration for the LiliaCode workspace tools and context provider plugins.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WorkspacePluginConfig {
     pub workspace_root: PathBuf,
     pub max_read_bytes: usize,
@@ -30,7 +31,38 @@ pub struct WorkspacePluginConfig {
     pub max_search_file_bytes: usize,
     pub max_context_entries: usize,
     pub max_agents_excerpt_bytes: usize,
+    #[serde(skip)]
+    resolver: Option<Arc<dyn WorkspaceResolver>>,
 }
+
+impl std::fmt::Debug for WorkspacePluginConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspacePluginConfig")
+            .field("workspace_root", &self.workspace_root)
+            .field("max_read_bytes", &self.max_read_bytes)
+            .field("max_list_entries", &self.max_list_entries)
+            .field("max_search_matches", &self.max_search_matches)
+            .field("max_search_file_bytes", &self.max_search_file_bytes)
+            .field("max_context_entries", &self.max_context_entries)
+            .field("max_agents_excerpt_bytes", &self.max_agents_excerpt_bytes)
+            .field("has_custom_resolver", &self.resolver.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for WorkspacePluginConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.workspace_root == other.workspace_root
+            && self.max_read_bytes == other.max_read_bytes
+            && self.max_list_entries == other.max_list_entries
+            && self.max_search_matches == other.max_search_matches
+            && self.max_search_file_bytes == other.max_search_file_bytes
+            && self.max_context_entries == other.max_context_entries
+            && self.max_agents_excerpt_bytes == other.max_agents_excerpt_bytes
+    }
+}
+
+impl Eq for WorkspacePluginConfig {}
 
 impl WorkspacePluginConfig {
     /// Creates a configuration bound to `workspace_root` with conservative default limits.
@@ -43,7 +75,22 @@ impl WorkspacePluginConfig {
             max_search_file_bytes: 512 * 1024,
             max_context_entries: 64,
             max_agents_excerpt_bytes: 4 * 1024,
+            resolver: None,
         }
+    }
+
+    pub fn with_resolver(mut self, resolver: Arc<dyn WorkspaceResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    pub fn resolver(&self) -> Arc<dyn WorkspaceResolver> {
+        self.resolver.clone().unwrap_or_else(|| {
+            Arc::new(StaticWorkspaceResolver::new(
+                &self.workspace_root,
+                self.max_read_bytes,
+            ))
+        })
     }
 
     pub fn with_max_read_bytes(mut self, max_read_bytes: usize) -> Self {

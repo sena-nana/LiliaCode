@@ -27,7 +27,10 @@ pub const TASK_PREFIX: &str = "lilia.task.";
 
 pub const COMPOSER_INPUT: &str = "lilia.task-session.composer.input";
 pub const COMPOSER_SEND: &str = "lilia.task-session.composer.send";
+pub const COMPOSER_STOP: &str = "lilia.task-session.composer.stop";
+pub const COMPOSER_MODEL_MENU: &str = "lilia.task-session.composer.model-menu";
 pub const TIMELINE: &str = "lilia.task-session.timeline";
+pub const STREAMING_REPLY_ROW: &str = "lilia.task-session.streaming-reply";
 
 pub const INSPECTOR: &str = "lilia.task-session.inspector";
 pub const INSPECTOR_TOGGLE: &str = "lilia.task-session.inspector.toggle";
@@ -39,6 +42,9 @@ pub const PLUGINS_REFRESH: &str = "lilia.plugins.refresh";
 pub const PLUGINS_SCAFFOLD: &str = "lilia.plugins.scaffold";
 
 pub const SETTINGS_PROVIDER_SAVE: &str = "lilia.settings.provider.save";
+pub const SETTINGS_PROVIDER_API_KEY: &str = "lilia.settings.provider.api-key";
+pub const SETTINGS_PROVIDER_TEST: &str = "lilia.settings.provider.test";
+pub const SETTINGS_PRESET_OLLAMA: &str = "lilia.settings.provider.preset.ollama";
 pub const SETTINGS_REMOTE_TOGGLE: &str = "lilia.settings.remote.toggle";
 pub const SETTINGS_REMOTE_START_PAIRING: &str = "lilia.settings.remote.start-pairing";
 pub const SETTINGS_REMOTE_CANCEL_PAIRING: &str = "lilia.settings.remote.cancel-pairing";

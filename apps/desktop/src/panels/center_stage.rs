@@ -59,7 +59,11 @@ pub fn build_center_stage(store: Store<WorkbenchStore>) -> impl IntoView {
 
 fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
     let body = dynamic(
-        move || store.timeline_entries().is_empty(),
+        move || {
+            let active_generating = store.is_generating().get()
+                && store.generating_task_id().get() == store.active_task_id().get();
+            store.timeline_entries().is_empty() && !active_generating
+        },
         move |is_empty| {
             if *is_empty {
                 widget(
@@ -94,6 +98,7 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
                 .children((
                     build_message_timeline(store),
+                    build_live_streaming_row(store),
                     build_approval_section(store),
                     build_composer_block(store),
                 ))
@@ -390,7 +395,118 @@ fn timeline_entry_key(row: &TimelineEntryRow) -> (String, u64) {
     row.can_retry.hash(&mut hasher);
     row.can_copy.hash(&mut hasher);
     row.can_branch.hash(&mut hasher);
+    row.user_turn_index.hash(&mut hasher);
     (row.id.clone(), hasher.finish())
+}
+
+fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
+    when(
+        move || {
+            store.is_generating().get()
+                && store.generating_task_id().get() == store.active_task_id().get()
+        },
+        move || {
+            let icon_disc = widget(
+                Stack::row(0.0)
+                    .align(AlignSpec::Center)
+                    .justify(JustifySpec::Center)
+                    .width(LengthSpec::Px(22.0))
+                    .height(LengthSpec::Px(22.0))
+                    .shrink(0.0)
+                    .surface(SemanticColorRole::Background)
+                    .radius_px(11.0),
+            )
+            .children(widget(
+                IconGlyph::new(tabler::SPARKLES)
+                    .size(14.0)
+                    .role(SemanticColorRole::Accent),
+            ));
+
+            let rail = widget(
+                Stack::column(0.0)
+                    .align(AlignSpec::Center)
+                    .width(LengthSpec::Px(28.0))
+                    .shrink(0.0),
+            )
+            .children(icon_disc);
+
+            let status_line = when(
+                move || {
+                    store.streaming_reply_text().get().trim().is_empty()
+                        && !store.streaming_status_label().get().trim().is_empty()
+                },
+                move || {
+                    text(move || store.streaming_status_label().get())
+                        .foreground(Some(SemanticColorRole::Muted))
+                },
+            );
+
+            let reasoning_block = when(
+                move || !store.streaming_reasoning_text().get().trim().is_empty(),
+                move || {
+                    widget(
+                        Stack::column(space::XXS)
+                            .padding_xy(space::LG, space::MD)
+                            .surface(SemanticColorRole::Subtle)
+                            .border(SemanticColorRole::BorderSoft, 1.0)
+                            .radius(RadiusTier::Sm)
+                            .width(LengthSpec::Fill)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        widget(
+                            Text::new("思考过程")
+                                .role(TypeRole::Hint)
+                                .weight(TextWeight::Semibold)
+                                .color(SemanticColorRole::Muted),
+                        ),
+                        widget({
+                            let mut t = Text::new("")
+                                .role(TypeRole::Hint)
+                                .color(SemanticColorRole::Muted);
+                            let layout = Arc::make_mut(&mut t.style.layout);
+                            layout.width = Some(LengthSpec::Fill);
+                            layout.white_space = WhiteSpaceSpec::Normal;
+                            t
+                        })
+                        .value(move || store.streaming_reasoning_text().get()),
+                    ))
+                },
+            );
+
+            let reply_text = when(
+                move || !store.streaming_reply_text().get().is_empty(),
+                move || {
+                    widget({
+                        let mut t = Text::new("").color(SemanticColorRole::Text);
+                        let layout = Arc::make_mut(&mut t.style.layout);
+                        layout.width = Some(LengthSpec::Fill);
+                        layout.white_space = WhiteSpaceSpec::Normal;
+                        t
+                    })
+                    .value(move || store.streaming_reply_text().get())
+                },
+            );
+
+            let body = widget(
+                Stack::column(space::XS)
+                    .grow(1.0)
+                    .shrink(1.0)
+                    .width(LengthSpec::Px(0.0))
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((status_line, reasoning_block, reply_text));
+
+            widget(
+                Stack::row(0.0)
+                    .align(AlignSpec::Start)
+                    .width(LengthSpec::Fill)
+                    .padding_xy(0.0, space::SM)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((rail, body))
+        },
+    )
 }
 
 fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -611,7 +727,97 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
     })
 }
 
+fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
+    dynamic(
+        move || store.providers().get(),
+        move |providers| {
+            if providers.is_empty() {
+                widget(
+                    Button::new("配置模型")
+                        .kind(ButtonKind::Warning)
+                        .size(ControlSize::Small)
+                        .icon(tabler::KEY),
+                )
+                .max_width(LengthSpec::Px(180.0))
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::SelectSettingsSection(
+                        SettingsSection::Providers,
+                    ));
+                })
+                .into_any()
+            } else {
+                widget(
+                    ActionMenu::new()
+                        .bare_trigger(true)
+                        .placement(PopoverPlacement::Top)
+                        .width(260.0),
+                )
+                .label(move || Arc::<str>::from(format!("{} ▾", model_chip_label(store))))
+                .with(|menu| {
+                    for provider in providers {
+                        let id = provider.id.clone();
+                        let label = format!("{} · {}", provider.label, provider.model);
+                        let hint = provider.endpoint.clone();
+                        let is_default = provider.is_default;
+                        menu.add(
+                            widget(ActionMenuItem::new(label).leading(tabler::CPU).hint(hint))
+                                .bind(move |item| {
+                                    item.mark = MenuItemMark::Radio(is_default);
+                                })
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::SetDefaultProvider(
+                                        id.clone(),
+                                    ));
+                                }),
+                        );
+                    }
+                    menu.add(
+                        widget(ActionMenuItem::new("管理模型服务...").leading(tabler::SETTINGS))
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::SelectSettingsSection(
+                                    SettingsSection::Providers,
+                                ));
+                            }),
+                    );
+                })
+                .into_any()
+            }
+        },
+    )
+}
+
 fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
+    let edit_banner = when(
+        move || store.editing_user_turn_index().get().is_some(),
+        move || {
+            widget(
+                Stack::bar(space::XS)
+                    .padding_xy(space::MD, space::XS)
+                    .surface(SemanticColorRole::AccentSoft)
+                    .border(SemanticColorRole::BorderSoft, 1.0)
+                    .radius(RadiusTier::Sm)
+                    .align(AlignSpec::Center)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                widget(
+                    Text::new("正在编辑历史消息，发送后将从此处重新生成")
+                        .role(TypeRole::Hint)
+                        .color(SemanticColorRole::Text),
+                ),
+                widget(Stack::spacer()),
+                widget(
+                    Button::new("取消")
+                        .kind(ButtonKind::Text)
+                        .size(ControlSize::Small),
+                )
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::CancelEditUserMessage);
+                }),
+            ))
+        },
+    );
+
     let prompt_area = widget(flatten_composer_textarea(
         TextArea::new("").auto_grow(2, 6).submit_on_enter(true),
     ))
@@ -624,42 +830,40 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     let left_controls = widget(Stack::row(space::XXS).align(AlignSpec::Center).shrink(0.0))
         .children((build_quick_action_menu(), build_mode_picker_menu(store)));
 
-    let model_chip = widget(
-        Button::new("配置模型")
-            .kind(ButtonKind::Text)
-            .size(ControlSize::Small),
-    )
-    .max_width(LengthSpec::Px(180.0))
-    .label(move || model_chip_label(store))
-    .kind(move || {
-        if store.provider_ready().get() {
-            ButtonKind::Text
-        } else {
-            ButtonKind::Warning
-        }
-    })
-    .bind(move |button| {
-        button.icon = Some(if store.provider_ready().get() {
-            tabler::CPU
-        } else {
-            tabler::KEY
-        });
-    })
-    .on_cx(|_, _: &Activate, cx| {
-        cx.dispatch_program_all(DesktopMessage::SelectSettingsSection(
-            SettingsSection::Providers,
-        ));
-    });
+    let model_chip = build_model_picker_control(store);
 
-    let send_button = widget(composer_send_button())
-        .flex_shrink(0.0)
-        .disabled(move || store.draft_prompt().get().trim().is_empty())
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::SubmitPrompt);
-        });
+    let action_button = dynamic(
+        move || {
+            store.is_generating().get()
+                && store.generating_task_id().get() == store.active_task_id().get()
+        },
+        move |generating| {
+            if *generating {
+                widget(
+                    Button::new("停止")
+                        .kind(ButtonKind::Danger)
+                        .size(ControlSize::Small)
+                        .icon(tabler::PLAYER_STOP),
+                )
+                .flex_shrink(0.0)
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::StopGeneration);
+                })
+                .into_any()
+            } else {
+                widget(composer_send_button())
+                    .flex_shrink(0.0)
+                    .disabled(move || store.draft_prompt().get().trim().is_empty())
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::SubmitPrompt);
+                    })
+                    .into_any()
+            }
+        },
+    );
 
     let right_controls = widget(Stack::row(space::XS).align(AlignSpec::Center).shrink(0.0))
-        .children((model_chip, send_button));
+        .children((model_chip, action_button));
 
     let toolbar = widget(
         Stack::bar(space::XS)
@@ -669,7 +873,7 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     )
     .children((left_controls, widget(Stack::spacer()), right_controls));
 
-    let card = widget(composer_card()).children((prompt_area, toolbar));
+    let card = widget(composer_card()).children((edit_banner, prompt_area, toolbar));
 
     widget(
         Stack::column(6.0)

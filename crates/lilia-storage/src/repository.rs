@@ -86,7 +86,11 @@ pub trait ProductRepository: Send + Sync {
     ) -> ProductResult<ProductCommandResult<ProductTaskMoveOutcome>>;
     fn product_events(&self, request: &PageRequest) -> ProductResult<Page<ProductEvent>>;
     fn create_project(&self, project: Project) -> ProductResult<Project>;
+    fn update_project(&self, project: Project) -> ProductResult<Project>;
+    fn delete_project(&self, project_id: &ProjectId) -> ProductResult<()>;
     fn create_task(&self, task: ProductTask) -> ProductResult<ProductTask>;
+    fn update_task(&self, task: ProductTask) -> ProductResult<ProductTask>;
+    fn delete_task(&self, task_id: &TaskId) -> ProductResult<()>;
     fn update_task_dependencies(
         &self,
         task_id: &TaskId,
@@ -107,6 +111,7 @@ pub trait ProductRepository: Send + Sync {
     ) -> ProductResult<Option<ProductTaskHandoffRecord>>;
     fn record_binding(&self, binding: AgentSessionBinding) -> ProductResult<AgentSessionBinding>;
     fn list_bindings_for_task(&self, task_id: &TaskId) -> ProductResult<Vec<AgentSessionBinding>>;
+    fn find_task_id_by_session(&self, session_id: &str) -> ProductResult<Option<TaskId>>;
     fn replace_binding_for_task(
         &self,
         binding: AgentSessionBinding,

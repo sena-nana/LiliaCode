@@ -14,7 +14,8 @@ pub mod trajectory;
 pub use context_cache::{ContextSegment, ContextSegmentTier, LiliaContextPrefixOrder};
 pub use domain_views::{DomainItemSummary, DomainSummary, read_domain_summary};
 pub use engine::{
-    DEFAULT_MAX_WORKSPACE_READ_BYTES, LiliaAgentEngine, LiliaAgentEngineConfig, LiliaProviderConfig,
+    DEFAULT_MAX_WORKSPACE_READ_BYTES, LiliaAgentEngine, LiliaAgentEngineConfig,
+    LiliaProviderConfig, SessionStreamHandle,
 };
 pub use lilia_contracts::{
     BrowserControl, BrowserHostDecision, BrowserHostRequest, BrowserHostRequestKind,
@@ -41,22 +42,30 @@ pub use lilia_plugin_remote::{
     RemoteError, RemoteErrorEnvelope,
 };
 pub use mode::{LiliaMode, LiliaModeCapabilities, LiliaProfileSpec};
+pub use mutsuki_agent_bundle::{
+    LiveModelStreamEvent, ModelStreamSubscription, SessionEventSubscription,
+};
 pub use mutsuki_agent_contracts::{
-    AgentMessage, AgentRole, AgentRunResult, AgentRunStatus, AgentSession, DelegationBudget,
-    DelegationScope, PermissionDecision, PermissionDecisionKind, PermissionRequest,
-    SubAgentRunStatus, TrajectoryMetrics,
+    AgentEvent, AgentEventEnvelope, AgentMessage, AgentRole, AgentRunResult, AgentRunStatus,
+    AgentSession, DelegationBudget, DelegationScope, ModelStreamEvent, PermissionDecision,
+    PermissionDecisionKind, PermissionRequest, SubAgentRunStatus, TrajectoryMetrics,
 };
 pub use profile_store::{
     load_all_profile_specs, load_profile_spec, profile_override_path, profiles_dir,
     save_profile_spec,
 };
 pub use provider_config::{
-    CREDENTIAL_SERVICE, KeychainCredentialBroker, LiliaProviderProfile, PROVIDERS_FILE_NAME,
-    load_provider_profiles, profile_to_provider_config, providers_file_path,
-    resolve_provider_credential, save_provider_profile,
+    CREDENTIAL_SERVICE, DetectedEnvProvider, KeychainCredentialBroker, LiliaProviderProfile,
+    PROVIDERS_FILE_NAME, ProviderConnectionTestResult, default_credential_key_for_provider,
+    delete_provider_profile, delete_provider_secret, detect_env_providers, has_provider_credential,
+    is_local_keyless_endpoint, load_provider_profiles, profile_to_provider_config,
+    providers_file_path, resolve_provider_credential, save_provider_profile,
+    set_default_provider_profile, store_provider_secret, test_provider_connection,
 };
 pub use remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer};
-pub use runtime::{HarnessError, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaHarnessStatus};
+pub use runtime::{
+    HarnessError, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaHarnessStatus, LiliaTurnExecutor,
+};
 pub use session_store::SqliteSessionPersistence;
 pub use subagent::{SubagentNode, intersect_delegation_policy, project_subagent_tree};
 pub use task_bridge::LiliaTaskBridge;

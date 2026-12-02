@@ -12,8 +12,13 @@ use mutsuki_runtime_contracts::{
 use mutsuki_runtime_sdk::{PluginBuilder, Runner, RuntimeResult, map_work_batch_entries};
 use serde_json::Value;
 
+use std::sync::Arc;
+
 use crate::WorkspacePluginConfig;
-use crate::sandbox::{WorkspaceEntryKind, WorkspaceError, WorkspaceSandbox};
+use crate::sandbox::{
+    StaticWorkspaceResolver, WorkspaceEntryKind, WorkspaceError, WorkspaceResolver,
+    WorkspaceSandbox,
+};
 
 /// Mutsuki context provider ID for workspace metadata and rules.
 pub const CONTEXT_PROVIDER_ID: &str = "lilia.context.workspace";
@@ -130,27 +135,26 @@ fn build_item(
 pub struct WorkspaceContextRunner {
     descriptor: RunnerDescriptor,
     config: WorkspacePluginConfig,
-    sandbox: Result<WorkspaceSandbox, String>,
+    resolver: Arc<dyn WorkspaceResolver>,
 }
 
 impl WorkspaceContextRunner {
-    /// Creates a workspace context runner bound to `config.workspace_root`.
+    /// Creates a workspace context runner bound to `config.workspace_root` or `config.resolver()`.
     pub fn new(config: WorkspacePluginConfig) -> Self {
-        let sandbox =
-            WorkspaceSandbox::with_max_read_bytes(&config.workspace_root, config.max_read_bytes)
-                .map_err(|err| err.to_string());
-        Self::from_parts(config, sandbox)
+        let resolver = config.resolver();
+        Self::from_parts(config, resolver)
     }
 
     /// Creates a workspace context runner using an existing [`WorkspaceSandbox`].
     pub fn with_sandbox(sandbox: WorkspaceSandbox, config: WorkspacePluginConfig) -> Self {
-        Self::from_parts(config, Ok(sandbox))
+        let resolver = Arc::new(StaticWorkspaceResolver::new(
+            sandbox.root(),
+            sandbox.max_read_bytes(),
+        ));
+        Self::from_parts(config, resolver)
     }
 
-    fn from_parts(
-        config: WorkspacePluginConfig,
-        sandbox: Result<WorkspaceSandbox, String>,
-    ) -> Self {
+    fn from_parts(config: WorkspacePluginConfig, resolver: Arc<dyn WorkspaceResolver>) -> Self {
         // Runner ID matches CONTEXT_PROVIDER_ID so ContextBuilder targets it via runner_hint.
         let descriptor = orchestration_runner(CONTEXT_PROVIDER_ID, CONTEXT_PLUGIN_ID)
             .accepts::<AgentContextProviderCollectProtocol>()
@@ -158,7 +162,7 @@ impl WorkspaceContextRunner {
         Self {
             descriptor,
             config,
-            sandbox,
+            resolver,
         }
     }
 
@@ -166,13 +170,6 @@ impl WorkspaceContextRunner {
         if task.protocol_id != AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL {
             return Err(unsupported_protocol(CONTEXT_PLUGIN_ID, task));
         }
-        let sandbox = self.sandbox.as_ref().map_err(|message| {
-            runtime_failure(
-                CONTEXT_PLUGIN_ID,
-                &task.task_id,
-                AgentError::provider_unavailable(message.clone()),
-            )
-        })?;
         let request: ContextProviderRequest = task_payload(CONTEXT_PLUGIN_ID, task)?;
         if request.provider_id != CONTEXT_PROVIDER_ID {
             return Err(runtime_failure(
@@ -185,6 +182,39 @@ impl WorkspaceContextRunner {
             ));
         }
 
+        let sandbox = match self.resolver.resolve_workspace(Some(&request.session_id)) {
+            Ok(sandbox) => sandbox,
+            Err(WorkspaceError::Unbound) => {
+                let summary = String::from("No workspace directory is bound to this task.");
+                let output = ContextProviderResult {
+                    provider_id: request.provider_id,
+                    estimated_tokens: 10,
+                    estimated_bytes: summary.len() as u64,
+                    summary,
+                    details: None,
+                    priority: 0,
+                    required: false,
+                };
+                let output_value = serde_json::to_value(&output).map_err(|err| {
+                    runtime_failure(
+                        CONTEXT_PLUGIN_ID,
+                        &task.task_id,
+                        AgentError::invalid_input(err.to_string()),
+                    )
+                })?;
+                let mut result = RunnerResult::completed(task.task_id.clone());
+                result.output = Some(output_value);
+                return Ok(result);
+            }
+            Err(err) => {
+                return Err(runtime_failure(
+                    CONTEXT_PLUGIN_ID,
+                    &task.task_id,
+                    AgentError::provider_unavailable(err.to_string()),
+                ));
+            }
+        };
+
         let source_version = request
             .input
             .get("source_version")
@@ -192,7 +222,7 @@ impl WorkspaceContextRunner {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or("1");
         let items =
-            collect_context_items(sandbox, &self.config, source_version).map_err(|err| {
+            collect_context_items(&sandbox, &self.config, source_version).map_err(|err| {
                 runtime_failure(
                     CONTEXT_PLUGIN_ID,
                     &task.task_id,

@@ -6,15 +6,15 @@ use nana_ui::runtime::view::{
     status_badge, switch, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, LengthSpec, QrCode, SemanticColorRole, SettingsGroup, Stack, StatusTone,
-    Text, ToggleChanged,
+    Activate, AlignSpec, Button, ControlSize, LengthSpec, QrCode, SemanticColorRole, SettingsGroup,
+    Stack, StatusTone, Text, TextInput, ToggleChanged,
 };
 use nana_ui::theme::{RadiusTier, TextWeight, ThemeAppearance, TypeRole, space};
 
 use crate::panels::{CHAT_CONTENT_MAX_WIDTH, pill_button, settings_card, vertical_fill_scroll};
 use crate::store::{
-    ProviderProfileRowStoreFields, RemoteDeviceRowStoreFields, SettingsSection, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkbenchTab,
+    DetectedEnvProviderRowStoreFields, ProviderProfileRowStoreFields, RemoteDeviceRowStoreFields,
+    SettingsSection, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
 };
 use crate::view::DesktopMessage;
 
@@ -176,10 +176,11 @@ fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoView {
 }
 
 fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
-    const PRESETS: [(&str, &str, &str); 4] = [
+    const PRESETS: [(&str, &str, &str); 5] = [
         ("OpenAI", "openai", "openai-main"),
         ("Anthropic", "anthropic", "anthropic-main"),
         ("DeepSeek", "deepseek", "deepseek-main"),
+        ("Ollama (本地)", "ollama", "ollama-local"),
         ("自定义", "custom", "custom-provider"),
     ];
 
@@ -262,7 +263,11 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
         store
             .providers()
             .keyed(|provider| provider.id.clone())
-            .each(|provider| {
+            .each(move |provider| {
+                let default_id = provider.id().get_untracked();
+                let edit_id = default_id.clone();
+                let test_id = default_id.clone();
+                let delete_id = default_id.clone();
                 widget(
                     Stack::column(space::XS)
                         .padding_xy(space::XXL, space::XL)
@@ -283,6 +288,25 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         status_badge(move || Arc::<str>::from(provider.protocol_family().get()))
                             .tone(StatusTone::Info)
                             .compact(true),
+                        status_badge(move || {
+                            if provider.has_credential().get() {
+                                Arc::from("已配置密钥")
+                            } else if provider.is_local_keyless().get() {
+                                Arc::from("本地免密钥")
+                            } else {
+                                Arc::from("未配置密钥")
+                            }
+                        })
+                        .tone(move || {
+                            if provider.has_credential().get() {
+                                StatusTone::Success
+                            } else if provider.is_local_keyless().get() {
+                                StatusTone::Info
+                            } else {
+                                StatusTone::Warning
+                            }
+                        })
+                        .compact(true),
                         when(
                             move || provider.is_default().get(),
                             || status_badge("默认").tone(StatusTone::Success).compact(true),
@@ -292,18 +316,128 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         format!("{} · {}", provider.model().get(), provider.endpoint().get())
                     })
                     .foreground(Some(SemanticColorRole::Muted)),
-                    text(move || format!("凭据引用: {}", provider.credential_key().get()))
-                        .foreground(Some(SemanticColorRole::Muted))
-                        .visible(move || !provider.credential_key().get().is_empty()),
+                    widget(
+                        Stack::bar(space::XS)
+                            .wrap(true)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        when(
+                            move || !provider.is_default().get(),
+                            move || {
+                                let id = default_id.clone();
+                                widget(
+                                    Button::new("设为默认")
+                                        .kind(ButtonKind::Subtle)
+                                        .size(ControlSize::Small),
+                                )
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(
+                                            DesktopMessage::SetDefaultProvider(id.clone()),
+                                        );
+                                    },
+                                )
+                            },
+                        ),
+                        widget(
+                            Button::new("编辑")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::EditProviderProfile(
+                                edit_id.clone(),
+                            ));
+                        }),
+                        widget(
+                            Button::new("测试连接")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small),
+                        )
+                        .disabled(move || store.provider_testing().get())
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::TestProviderConnection(Some(
+                                test_id.clone(),
+                            )));
+                        }),
+                        widget(Stack::spacer()),
+                        widget(
+                            Button::new("删除")
+                                .kind(ButtonKind::Danger)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::DeleteProviderProfile(
+                                delete_id.clone(),
+                            ));
+                        }),
+                    )),
                 ))
             })
             .gap(space::LG),
     ));
 
+    let env_detected_card = when(
+        move || !store.detected_env_providers().is_empty(),
+        move || {
+            widget(settings_card("检测到环境变量中的密钥")).children(
+                widget(SettingsGroup::new()).children(
+                    settings_row("可一键导入系统钥匙串")
+                        .hint("从当前运行环境的 API 密钥环境变量导入为本地加密凭据，不以明文落盘")
+                        .stacked(true)
+                        .control(
+                            store
+                                .detected_env_providers()
+                                .keyed(|item| item.env_var.clone())
+                                .each(|item| {
+                                    let env_var = item.env_var().get_untracked();
+                                    widget(
+                                        Stack::bar(space::SM)
+                                            .padding_xy(space::XXL, space::LG)
+                                            .surface(SemanticColorRole::Subtle)
+                                            .border(SemanticColorRole::BorderSoft, 1.0)
+                                            .radius(RadiusTier::Md)
+                                            .min_width(LengthSpec::Px(0.0)),
+                                    )
+                                    .children((
+                                        text(move || {
+                                            format!(
+                                                "{} ({}) · {}",
+                                                item.label().get(),
+                                                item.env_var().get(),
+                                                item.masked_preview().get()
+                                            )
+                                        })
+                                        .foreground(Some(SemanticColorRole::Text)),
+                                        widget(Stack::spacer()),
+                                        widget(
+                                            Button::new("导入到钥匙串")
+                                                .kind(ButtonKind::Primary)
+                                                .size(ControlSize::Small),
+                                        )
+                                        .on_cx(
+                                            move |_, _: &Activate, cx| {
+                                                cx.dispatch_program_all(
+                                                    DesktopMessage::ImportEnvProvider(
+                                                        env_var.clone(),
+                                                    ),
+                                                );
+                                            },
+                                        ),
+                                    ))
+                                })
+                                .gap(space::MD),
+                        ),
+                ),
+            )
+        },
+    );
+
     let saved_card = widget(settings_card("已保存的模型服务")).children(
         widget(SettingsGroup::new()).children(
             settings_row("服务列表")
-                .hint("仅保存服务元数据与系统凭据索引")
+                .hint("密钥安全保存在系统钥匙串中，配置文件仅保存非敏感元数据")
                 .stacked(true)
                 .control(provider_list),
         ),
@@ -345,35 +479,65 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         .placeholder("如 gpt-4o-mini")
                         .model(store.draft_model()),
                 ),
-            settings_row("系统凭据键")
-                .hint("仅保存系统凭据索引，不存储明文密钥")
+            settings_row("API 密钥")
+                .hint("保存时自动写入系统钥匙串，不写明文；本地 Ollama 可留空")
                 .divided(true)
                 .stacked(true)
                 .control(
-                    text_input()
-                        .placeholder("可选，如 provider.openai-main")
-                        .model(store.draft_credential_key()),
+                    widget(TextInput::new("").secure(true))
+                        .placeholder("输入 API 密钥（编辑已有配置且无需更换密钥时可留空）")
+                        .model(store.draft_api_key()),
                 ),
             settings_row("默认与保存").stacked(true).control(
-                widget(
-                    Stack::bar(space::SM)
-                        .wrap(true)
-                        .min_width(LengthSpec::Px(0.0)),
-                )
-                .children((
-                    switch("设为默认模型服务").model(store.draft_provider_is_default()),
-                    widget(Stack::spacer()),
-                    button("保存配置")
-                        .kind(ButtonKind::Primary)
-                        .disabled(move || {
-                            store.draft_provider_id().get().trim().is_empty()
-                                || store.draft_protocol_family().get().trim().is_empty()
-                                || store.draft_endpoint().get().trim().is_empty()
-                                || store.draft_model().get().trim().is_empty()
-                        })
-                        .on_cx(|_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::SaveProviderProfile);
-                        }),
+                widget(Stack::column(space::SM).min_width(LengthSpec::Px(0.0))).children((
+                    widget(
+                        Stack::bar(space::SM)
+                            .wrap(true)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        switch("设为默认模型服务").model(store.draft_provider_is_default()),
+                        widget(Stack::spacer()),
+                        when(
+                            move || !store.editing_provider_id().get().is_empty(),
+                            || {
+                                button("取消编辑").kind(ButtonKind::Subtle).on_cx(
+                                    |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::ResetProviderForm);
+                                    },
+                                )
+                            },
+                        ),
+                        button("测试连接")
+                            .kind(ButtonKind::Subtle)
+                            .disabled(move || {
+                                store.provider_testing().get()
+                                    || store.draft_endpoint().get().trim().is_empty()
+                            })
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::TestProviderConnection(
+                                    None,
+                                ));
+                            }),
+                        button("保存配置")
+                            .kind(ButtonKind::Primary)
+                            .disabled(move || {
+                                store.draft_provider_id().get().trim().is_empty()
+                                    || store.draft_protocol_family().get().trim().is_empty()
+                                    || store.draft_endpoint().get().trim().is_empty()
+                                    || store.draft_model().get().trim().is_empty()
+                            })
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::SaveProviderProfile);
+                            }),
+                    )),
+                    when(
+                        move || !store.provider_test_status().get().trim().is_empty(),
+                        move || {
+                            text(move || store.provider_test_status().get())
+                                .foreground(Some(SemanticColorRole::Muted))
+                        },
+                    ),
                 )),
             ),
         )),
@@ -381,6 +545,7 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
 
     widget(Stack::column(space::XXXL).min_width(LengthSpec::Px(0.0))).children((
         status_and_preset_card,
+        env_detected_card,
         saved_card,
         form_card,
     ))

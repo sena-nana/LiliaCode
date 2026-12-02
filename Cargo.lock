@@ -2612,19 +2612,20 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-adapter-anthropic"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-agent-adapter-api",
  "mutsuki-agent-contracts",
  "mutsuki-agent-sdk",
  "reqwest",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
 name = "mutsuki-agent-adapter-api"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-agent-contracts",
  "serde_json",
@@ -2633,7 +2634,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-adapter-openai"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "futures",
  "mutsuki-agent-adapter-api",
@@ -2642,12 +2643,13 @@ dependencies = [
  "mutsuki-runtime-sdk",
  "reqwest",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
 name = "mutsuki-agent-bundle"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-ext-api",
@@ -2673,7 +2675,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-client"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-link-core",
@@ -2684,7 +2686,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-contracts"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-runtime-contracts",
  "serde",
@@ -2695,7 +2697,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-ext-api"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-runtime-contracts",
@@ -2706,7 +2708,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-ext-code-index"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "hex",
  "mutsuki-agent-contracts",
@@ -2721,7 +2723,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-ext-computer-use"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-ext-api",
@@ -2732,7 +2734,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-ext-git"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "hex",
  "mutsuki-agent-contracts",
@@ -2746,7 +2748,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-ext-lsp"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-ext-api",
@@ -2757,7 +2759,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-ext-mcp"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-ext-api",
@@ -2771,7 +2773,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-local-engine"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "async-trait",
  "mutsuki-agent-adapter-api",
@@ -2794,7 +2796,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-macros"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2804,7 +2806,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-sdk"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-macros",
@@ -2817,7 +2819,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-services"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "hex",
  "mutsuki-agent-contracts",
@@ -2831,7 +2833,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-config-derive"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2841,7 +2843,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-config-service"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "async-trait",
  "mutsuki-config-derive",
@@ -2853,7 +2855,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-link-core"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "sha2 0.11.0",
 ]
@@ -2861,7 +2863,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-plugin-agent-context"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-sdk",
@@ -2873,7 +2875,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-plugin-agent-essentials"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-agent-adapter-api",
  "mutsuki-agent-contracts",
@@ -2885,7 +2887,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-plugin-agent-loop"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-sdk",
@@ -2898,7 +2900,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-plugin-agent-model-gateway"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-agent-adapter-api",
  "mutsuki-agent-contracts",
@@ -2912,7 +2914,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-plugin-agent-proactive"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-sdk",
@@ -2924,7 +2926,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-plugin-agent-tool-router"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-sdk",
@@ -2936,7 +2938,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-plugin-api"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-runtime-contracts",
  "mutsuki-runtime-wire",
@@ -2947,7 +2949,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-plugin-host"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "libloading 0.9.0",
  "mutsuki-plugin-api",
@@ -2959,7 +2961,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-protocol-config"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "serde",
  "serde_json",
@@ -2969,7 +2971,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-runtime-contracts"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "serde",
  "serde_json",
@@ -2978,7 +2980,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-runtime-core"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-runtime-contracts",
  "serde_json",
@@ -2988,7 +2990,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-runtime-host"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "crossbeam-channel",
  "futures",
@@ -3006,7 +3008,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-runtime-portability"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-runtime-contracts",
  "serde",
@@ -3016,7 +3018,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-runtime-sdk"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-plugin-api",
  "mutsuki-runtime-contracts",
@@ -3031,7 +3033,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-runtime-sdk-macros"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3041,7 +3043,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-runtime-wire"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=949793af367a900a5b69459e5cc52d5b71ee690e#949793af367a900a5b69459e5cc52d5b71ee690e"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=77bc855986ef26af26e34834081ca1285675b3f9#77bc855986ef26af26e34834081ca1285675b3f9"
 dependencies = [
  "mutsuki-runtime-contracts",
  "rmp-serde",

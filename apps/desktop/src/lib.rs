@@ -851,6 +851,8 @@ mod tests {
                     model: String::from("gpt-4o-mini"),
                     credential_key: String::from("provider.openai-main"),
                     is_default: true,
+                    has_credential: true,
+                    is_local_keyless: false,
                 });
 
                 let (_mounted, _store) =
@@ -2391,6 +2393,7 @@ mod tests {
                 can_copy: true,
                 can_branch: false,
                 key_node: false,
+                user_turn_index: None,
             },
             TimelineEntryRow::step(
                 "sig-step-expanded",
@@ -3548,6 +3551,8 @@ mod tests {
                 model: String::from("gpt-4o-mini"),
                 credential_key: String::from("provider.openai-main"),
                 is_default: true,
+                has_credential: true,
+                is_local_keyless: false,
             },
             ProviderProfileRow {
                 id: String::from("anthropic-main"),
@@ -3557,6 +3562,8 @@ mod tests {
                 model: String::from("claude-sonnet-4-20250514"),
                 credential_key: String::from("provider.anthropic-main"),
                 is_default: false,
+                has_credential: true,
+                is_local_keyless: false,
             },
         ];
         overview_base.inspector_visible = true;
@@ -4004,5 +4011,156 @@ mod tests {
             compact_frames[0], compact_frames[1],
             "960x600 Light and Dark snapshots must differ visually"
         );
+    }
+
+    #[test]
+    fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects_and_window_state() {
+        let home = tempfile::tempdir().expect("temp home");
+        let runtime =
+            LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+        let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+
+        let doc_id = DocumentId::new(1210).expect("valid doc id");
+        let mut document = RuntimeDocument::new(doc_id);
+        let mut shaper = NanaTextShaper::default();
+        let viewport = LayoutViewport::new(1280.0, 800.0);
+        app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+            .expect("mount window");
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(viewport, &mut shaper).expect("layout");
+
+        // 1. Ollama preset + keyless local provider registration
+        app.apply_provider_preset(WindowId::PRIMARY, document.context_mut(), "ollama")
+            .expect("ollama preset");
+        {
+            let session = app.window_session(WindowId::PRIMARY).expect("session");
+            assert_eq!(
+                session.store.draft_provider_id().get_untracked(),
+                "ollama-local"
+            );
+            assert_eq!(
+                session.store.draft_endpoint().get_untracked(),
+                "http://127.0.0.1:11434/v1"
+            );
+            assert_eq!(
+                session.store.draft_model().get_untracked(),
+                "qwen2.5-coder:7b"
+            );
+        }
+        app.save_provider_profile(WindowId::PRIMARY, document.context_mut())
+            .expect("save ollama");
+        {
+            let session = app.window_session(WindowId::PRIMARY).expect("session");
+            assert!(session.store.provider_ready().get_untracked());
+            assert_eq!(session.store.providers().len(), 1);
+            assert!(session.store.providers().get_untracked()[0].is_local_keyless);
+        }
+
+        // 2. Saving a keyed provider stores secret in Keychain, never leaks to providers.json,
+        //    and immediately clears `draft_api_key`.
+        let unique_id = format!("test-cloud-{}", std::process::id());
+        let secret_sample = "sk-never-write-this-to-disk-998877";
+        {
+            let session = app.window_session(WindowId::PRIMARY).expect("session");
+            session.store.draft_provider_id().set(unique_id.clone());
+            session
+                .store
+                .draft_protocol_family()
+                .set(String::from("openai.chat-completions"));
+            session
+                .store
+                .draft_endpoint()
+                .set(String::from("https://api.openai.com/v1"));
+            session.store.draft_model().set(String::from("gpt-4o-mini"));
+            session
+                .store
+                .draft_api_key()
+                .set(String::from(secret_sample));
+            session.store.draft_provider_is_default().set(true);
+        }
+        app.save_provider_profile(WindowId::PRIMARY, document.context_mut())
+            .expect("save keyed provider");
+        {
+            let session = app.window_session(WindowId::PRIMARY).expect("session");
+            assert!(
+                session.store.draft_api_key().get_untracked().is_empty(),
+                "draft_api_key must be cleared immediately after saving"
+            );
+            assert_eq!(session.store.providers().len(), 2);
+        }
+        let providers_json =
+            std::fs::read_to_string(home.path().join("providers.json")).expect("providers.json");
+        assert!(!providers_json.contains(secret_sample));
+
+        app.delete_provider_profile(WindowId::PRIMARY, document.context_mut(), &unique_id)
+            .expect("delete keyed provider");
+
+        // 3. Project & Task rename and delete
+        app.dispatch_window_action(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            &ActionId::new(ACTION_NEW_TASK),
+        )
+        .expect("new task");
+        let (project_id, task_id) = {
+            let session = app.window_session(WindowId::PRIMARY).expect("session");
+            (
+                session.store.active_project_id().get_untracked(),
+                session.store.active_task_id().get_untracked(),
+            )
+        };
+        app.start_rename_project(WindowId::PRIMARY, document.context_mut(), &project_id)
+            .expect("start rename project");
+        {
+            let session = app.window_session(WindowId::PRIMARY).expect("session");
+            session
+                .store
+                .rename_draft()
+                .set(String::from("Renamed Desktop Project"));
+        }
+        app.commit_rename(WindowId::PRIMARY, document.context_mut())
+            .expect("commit project rename");
+        {
+            let session = app.window_session(WindowId::PRIMARY).expect("session");
+            assert_eq!(
+                session.store.projects().get_untracked()[0].name,
+                "Renamed Desktop Project"
+            );
+        }
+
+        app.start_rename_task(WindowId::PRIMARY, document.context_mut(), &task_id)
+            .expect("start rename task");
+        {
+            let session = app.window_session(WindowId::PRIMARY).expect("session");
+            session
+                .store
+                .rename_draft()
+                .set(String::from("Renamed Desktop Task"));
+        }
+        app.commit_rename(WindowId::PRIMARY, document.context_mut())
+            .expect("commit task rename");
+        {
+            let session = app.window_session(WindowId::PRIMARY).expect("session");
+            assert_eq!(
+                session.store.tasks().get_untracked()[0].title,
+                "Renamed Desktop Task"
+            );
+        }
+
+        app.delete_task(WindowId::PRIMARY, document.context_mut(), &task_id)
+            .expect("delete task");
+        app.delete_project(WindowId::PRIMARY, document.context_mut(), &project_id)
+            .expect("delete project");
+        {
+            let session = app.window_session(WindowId::PRIMARY).expect("session");
+            assert_eq!(session.store.tasks().len(), 0);
+            assert_eq!(session.store.projects().len(), 0);
+        }
+
+        // 4. Window size state round-trip
+        crate::app::write_window_size_to_home(home.path(), 1536.0, 912.0)
+            .expect("write window state");
+        let restored = crate::app::read_window_size_from_home(home.path());
+        assert_eq!(restored, (1536.0, 912.0));
     }
 }

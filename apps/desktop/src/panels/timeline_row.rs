@@ -351,6 +351,8 @@ fn actions_row(row: &TimelineEntryRow, reveal: Reveal, trailing: bool) -> impl I
     let quote_id = row.id.clone();
     let copy_id = row.id.clone();
     let retry_id = row.id.clone();
+    let regen_id = row.id.clone();
+    let edit_id = row.id.clone();
 
     let quote = widget(row_action(tabler::QUOTE, "引用"))
         .visible(row.can_copy)
@@ -362,10 +364,20 @@ fn actions_row(row: &TimelineEntryRow, reveal: Reveal, trailing: bool) -> impl I
         .on_cx(move |_, _: &Activate, cx| {
             cx.dispatch_program_all(DesktopMessage::TimelineCopy(copy_id.clone()));
         });
+    let edit = widget(row_action(tabler::PENCIL, "编辑并重发"))
+        .visible(row.can_edit())
+        .on_cx(move |_, _: &Activate, cx| {
+            cx.dispatch_program_all(DesktopMessage::TimelineStartEdit(edit_id.clone()));
+        });
     let retry = widget(row_action(tabler::REFRESH, "重试"))
         .visible(row.can_retry)
         .on_cx(move |_, _: &Activate, cx| {
             cx.dispatch_program_all(DesktopMessage::TimelineRetry(retry_id.clone()));
+        });
+    let regenerate = widget(row_action(tabler::REFRESH, "重新生成"))
+        .visible(row.can_regenerate())
+        .on_cx(move |_, _: &Activate, cx| {
+            cx.dispatch_program_all(DesktopMessage::TimelineRegenerate(regen_id.clone()));
         });
 
     let mut bar = Stack::row(2.0).align(AlignSpec::Center);
@@ -380,5 +392,5 @@ fn actions_row(row: &TimelineEntryRow, reveal: Reveal, trailing: bool) -> impl I
                 .clone()
                 .with_layout(|layout| layout.opacity = Some(opacity));
         })
-        .children((quote, copy, retry))
+        .children((quote, copy, edit, retry, regenerate))
 }

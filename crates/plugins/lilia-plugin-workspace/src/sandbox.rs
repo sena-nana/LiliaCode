@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,8 @@ pub enum WorkspaceError {
     NotADirectory { path: String },
     #[error("approval required for `{tool}`: {reason}")]
     ApprovalRequired { tool: String, reason: String },
+    #[error("no workspace root is bound for this task or session")]
+    Unbound,
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("workspace I/O error: {0}")]
@@ -49,9 +52,52 @@ impl WorkspaceError {
             Self::NotAFile { .. } => "workspace.not_a_file",
             Self::NotADirectory { .. } => "workspace.not_a_directory",
             Self::ApprovalRequired { .. } => "agent.approval_required",
+            Self::Unbound => "workspace.unbound",
             Self::InvalidInput(_) => "agent.invalid_input",
             Self::Io(_) => "workspace.io",
         }
+    }
+}
+
+/// Resolves a task/session-scoped [`WorkspaceSandbox`] on demand.
+pub trait WorkspaceResolver: Send + Sync {
+    fn resolve_workspace(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<WorkspaceSandbox, WorkspaceError>;
+}
+
+/// Static [`WorkspaceResolver`] bound to a single fixed root directory.
+#[derive(Clone, Debug)]
+pub struct StaticWorkspaceResolver {
+    root: PathBuf,
+    max_read_bytes: usize,
+}
+
+impl StaticWorkspaceResolver {
+    pub fn new(root: impl Into<PathBuf>, max_read_bytes: usize) -> Self {
+        Self {
+            root: root.into(),
+            max_read_bytes,
+        }
+    }
+}
+
+impl WorkspaceResolver for StaticWorkspaceResolver {
+    fn resolve_workspace(
+        &self,
+        _session_id: Option<&str>,
+    ) -> Result<WorkspaceSandbox, WorkspaceError> {
+        WorkspaceSandbox::with_max_read_bytes(&self.root, self.max_read_bytes)
+    }
+}
+
+impl<T: WorkspaceResolver + ?Sized> WorkspaceResolver for Arc<T> {
+    fn resolve_workspace(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<WorkspaceSandbox, WorkspaceError> {
+        (**self).resolve_workspace(session_id)
     }
 }
 

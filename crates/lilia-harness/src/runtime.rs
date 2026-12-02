@@ -22,7 +22,7 @@ use lilia_plugin_remote::{
     RemoteCommandHandler, RemoteControlManager, RemoteControlStatus, RemoteDispatchEnvelope,
     start_bridge,
 };
-use lilia_plugin_workspace::WorkspaceSandbox;
+use lilia_plugin_workspace::{WorkspaceError, WorkspaceResolver, WorkspaceSandbox};
 use lilia_storage::{LiliaDataPaths, SqliteProductStore};
 use mutsuki_agent_contracts::{
     AgentMessage, AgentRunResult, AgentRuntimeProfile, AgentSession, PermissionDecision,
@@ -34,13 +34,19 @@ use thiserror::Error;
 
 use crate::domain_views::{DomainSummary, read_domain_summary};
 use crate::engine::{
-    DEFAULT_MAX_WORKSPACE_READ_BYTES, LiliaAgentEngine, LiliaAgentEngineConfig, LiliaProviderConfig,
+    DEFAULT_MAX_WORKSPACE_READ_BYTES, LiliaAgentEngine, LiliaAgentEngineConfig,
+    LiliaProviderConfig, SessionStreamHandle,
 };
 use crate::mode::{LiliaMode, LiliaModeCapabilities, LiliaProfileSpec};
 use crate::profile_store::{load_all_profile_specs, load_profile_spec, save_profile_spec};
 use crate::provider_config::{
-    LiliaProviderProfile, load_provider_profiles, profile_to_provider_config,
+    DetectedEnvProvider, LiliaProviderProfile, ProviderConnectionTestResult,
+    default_credential_key_for_provider, delete_provider_profile as remove_provider_profile,
+    delete_provider_secret, detect_env_providers as scan_env_providers, env_provider_template,
+    load_provider_profiles, profile_to_provider_config,
     save_provider_profile as persist_provider_profile,
+    set_default_provider_profile as update_default_provider_profile, store_provider_secret,
+    test_provider_connection as probe_provider_connection,
 };
 use crate::remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer, SharedHarnessMode};
 use crate::session_store::SqliteSessionPersistence;
@@ -114,8 +120,50 @@ pub struct LiliaHarnessRuntime {
     active_spec: LiliaProfileSpec,
     active_profile: AgentRuntimeProfile,
     shared_mode: Arc<Mutex<SharedHarnessMode>>,
+    active_workspace_fallback: Arc<Mutex<Option<PathBuf>>>,
     engine: Arc<LiliaAgentEngine>,
     remote_manager: Arc<RemoteControlManager>,
+}
+
+struct TaskWorkspaceResolver {
+    product_store: Arc<SqliteProductStore>,
+    active_workspace_fallback: Arc<Mutex<Option<PathBuf>>>,
+    static_fallback: Option<PathBuf>,
+    max_read_bytes: usize,
+}
+
+impl WorkspaceResolver for TaskWorkspaceResolver {
+    fn resolve_workspace(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<WorkspaceSandbox, WorkspaceError> {
+        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(Some(task_id)) = self.product_store.find_task_id_by_session(sid)
+            && let Ok(task) = self.product_store.get_task(&task_id)
+            && let Some(project_id) = task.project_id.as_ref()
+            && let Ok(project) = self.product_store.get_project(project_id)
+        {
+            let bound = project
+                .git_workspace
+                .as_ref()
+                .and_then(|git| git.worktree_path.as_deref().or(git.repository.as_deref()))
+                .or(project.workspace_path.as_deref())
+                .map(str::trim)
+                .filter(|p| !p.is_empty());
+            if let Some(path) = bound {
+                return WorkspaceSandbox::with_max_read_bytes(path, self.max_read_bytes);
+            }
+        }
+        if let Ok(guard) = self.active_workspace_fallback.lock()
+            && let Some(path) = guard.as_ref()
+        {
+            return WorkspaceSandbox::with_max_read_bytes(path, self.max_read_bytes);
+        }
+        if let Some(path) = self.static_fallback.as_ref() {
+            return WorkspaceSandbox::with_max_read_bytes(path, self.max_read_bytes);
+        }
+        Err(WorkspaceError::Unbound)
+    }
 }
 
 impl LiliaHarnessRuntime {
@@ -174,9 +222,18 @@ impl LiliaHarnessRuntime {
             }
         }
 
+        let active_workspace_fallback = Arc::new(Mutex::new(options.workspace_root.clone()));
+        let workspace_resolver: Arc<dyn WorkspaceResolver> = Arc::new(TaskWorkspaceResolver {
+            product_store: Arc::clone(&product_store),
+            active_workspace_fallback: Arc::clone(&active_workspace_fallback),
+            static_fallback: options.workspace_root.clone(),
+            max_read_bytes: options.max_read_bytes,
+        });
+
         let mut engine_cfg =
             LiliaAgentEngineConfig::new(SqliteSessionPersistence::default_path(&paths));
         engine_cfg.workspace_root = options.workspace_root;
+        engine_cfg.workspace_resolver = Some(workspace_resolver);
         engine_cfg.plugins_root = Some(plugins_dir);
         engine_cfg.ptc_artifacts_dir = Some(ptc_artifacts_dir);
         engine_cfg.browser_artifacts_dir = Some(browser_artifacts_dir);
@@ -207,9 +264,16 @@ impl LiliaHarnessRuntime {
             active_spec,
             active_profile,
             shared_mode,
+            active_workspace_fallback,
             engine,
             remote_manager,
         })
+    }
+
+    pub fn set_active_workspace_root(&self, path: Option<PathBuf>) {
+        if let Ok(mut guard) = self.active_workspace_fallback.lock() {
+            *guard = path;
+        }
     }
 
     pub fn open_in_dir(home: &Path, initial_mode: LiliaMode) -> Result<Self, HarnessError> {
@@ -310,6 +374,14 @@ impl LiliaHarnessRuntime {
         )
     }
 
+    pub fn turn_executor(&self) -> LiliaTurnExecutor {
+        LiliaTurnExecutor {
+            product_store: Arc::clone(&self.product_store),
+            engine: Arc::clone(&self.engine),
+            shared_mode: Arc::clone(&self.shared_mode),
+        }
+    }
+
     pub fn create_project(
         &self,
         name: &str,
@@ -368,6 +440,64 @@ impl LiliaHarnessRuntime {
         self.engine.has_registered_provider()
     }
 
+    pub fn rename_project(
+        &self,
+        project_id: &ProjectId,
+        new_name: &str,
+    ) -> Result<Project, HarnessError> {
+        self.task_bridge().rename_project(project_id, new_name)
+    }
+
+    pub fn delete_project(&self, project_id: &ProjectId) -> Result<(), HarnessError> {
+        self.task_bridge().delete_project(project_id)
+    }
+
+    pub fn rename_task(
+        &self,
+        task_id: &TaskId,
+        new_title: &str,
+    ) -> Result<ProductTask, HarnessError> {
+        self.task_bridge().rename_task(task_id, new_title)
+    }
+
+    pub fn delete_task(&self, task_id: &TaskId) -> Result<(), HarnessError> {
+        self.task_bridge().delete_task(task_id)
+    }
+
+    pub fn auto_title_task_if_default(
+        &self,
+        task_id: &TaskId,
+        prompt: &str,
+    ) -> Result<Option<ProductTask>, HarnessError> {
+        self.task_bridge()
+            .auto_title_task_if_default(task_id, prompt)
+    }
+
+    pub fn subscribe_session_stream(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionStreamHandle, HarnessError> {
+        self.engine.subscribe_session_stream(session_id)
+    }
+
+    pub fn interrupt_task(&self, task_id: &TaskId) -> Result<bool, HarnessError> {
+        self.task_bridge().interrupt_task(task_id)
+    }
+
+    pub fn regenerate_last_reply(&self, task_id: &TaskId) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge().regenerate_last_reply(task_id)
+    }
+
+    pub fn edit_and_resend_user_message(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: usize,
+        new_prompt: &str,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge()
+            .edit_and_resend_user_message(task_id, user_turn_index, new_prompt)
+    }
+
     pub fn task_pending_approvals(
         &self,
         task_id: &TaskId,
@@ -379,7 +509,104 @@ impl LiliaHarnessRuntime {
         &self,
         profile: LiliaProviderProfile,
     ) -> Result<Vec<LiliaProviderProfile>, HarnessError> {
-        persist_provider_profile(&self.paths, profile)
+        self.save_provider_profile_with_secret(profile, None)
+    }
+
+    pub fn save_provider_profile_with_secret(
+        &self,
+        mut profile: LiliaProviderProfile,
+        api_key: Option<&str>,
+    ) -> Result<Vec<LiliaProviderProfile>, HarnessError> {
+        let trimmed_secret = api_key.map(str::trim).filter(|value| !value.is_empty());
+        if let Some(secret) = trimmed_secret {
+            if profile.credential_key.trim().is_empty() {
+                profile.credential_key = default_credential_key_for_provider(&profile.id);
+            }
+            store_provider_secret(&profile.credential_key, secret)?;
+        }
+        let target_id = profile.id.trim().to_owned();
+        let profiles = persist_provider_profile(&self.paths, profile)?;
+        if let Some(saved) = profiles.iter().find(|item| item.id == target_id) {
+            self.sync_provider_into_engine(saved)?;
+        }
+        Ok(profiles)
+    }
+
+    pub fn delete_provider_profile(
+        &self,
+        provider_id: &str,
+    ) -> Result<Vec<LiliaProviderProfile>, HarnessError> {
+        let target = provider_id.trim();
+        let existing = load_provider_profiles(&self.paths)?;
+        let old_cred_key = existing
+            .iter()
+            .find(|item| item.id == target)
+            .map(|item| item.credential_key.clone());
+
+        let profiles = remove_provider_profile(&self.paths, target)?;
+        if let Some(cred_key) = old_cred_key {
+            let _ = delete_provider_secret(&cred_key);
+        }
+        let _ = self.engine.remove_provider(target);
+        if let Some(default_profile) = profiles.iter().find(|item| item.is_default) {
+            let _ = self.sync_provider_into_engine(default_profile);
+        }
+        Ok(profiles)
+    }
+
+    pub fn set_default_provider_profile(
+        &self,
+        provider_id: &str,
+    ) -> Result<Vec<LiliaProviderProfile>, HarnessError> {
+        let target = provider_id.trim();
+        let profiles = update_default_provider_profile(&self.paths, target)?;
+        if let Some(profile) = profiles.iter().find(|item| item.id == target) {
+            self.sync_provider_into_engine(profile)?;
+            let _ = self.engine.set_default_provider(&profile.id);
+        }
+        Ok(profiles)
+    }
+
+    pub fn detect_env_providers(&self) -> Vec<DetectedEnvProvider> {
+        scan_env_providers()
+    }
+
+    pub fn import_env_provider(
+        &self,
+        env_var: &str,
+    ) -> Result<Vec<LiliaProviderProfile>, HarnessError> {
+        let Some((mut profile, secret)) = env_provider_template(env_var) else {
+            return Err(HarnessError::Agent(format!(
+                "environment variable `{env_var}` is missing or empty"
+            )));
+        };
+        if load_provider_profiles(&self.paths)?.is_empty() {
+            profile.is_default = true;
+        }
+        self.save_provider_profile_with_secret(profile, Some(&secret))
+    }
+
+    pub fn test_provider_connection(
+        &self,
+        profile: &LiliaProviderProfile,
+        secret_override: Option<&str>,
+    ) -> Result<ProviderConnectionTestResult, HarnessError> {
+        probe_provider_connection(profile, secret_override)
+    }
+
+    fn sync_provider_into_engine(
+        &self,
+        profile: &LiliaProviderProfile,
+    ) -> Result<(), HarnessError> {
+        if let Some(cfg) = profile_to_provider_config(profile)? {
+            self.engine.upsert_provider(cfg)?;
+            if profile.is_default {
+                let _ = self.engine.set_default_provider(&profile.id);
+            }
+        } else {
+            let _ = self.engine.remove_provider(&profile.id);
+        }
+        Ok(())
     }
 
     pub fn list_provider_profiles(&self) -> Result<Vec<LiliaProviderProfile>, HarnessError> {
@@ -654,5 +881,82 @@ impl LiliaHarnessRuntime {
             project_count: projects.len(),
             task_count: tasks.len(),
         })
+    }
+}
+
+/// Cloneable, `Send + Sync` turn executor that background UI worker threads can use
+/// to stream and execute turns without holding a borrow on [`LiliaHarnessRuntime`].
+#[derive(Clone)]
+pub struct LiliaTurnExecutor {
+    product_store: Arc<SqliteProductStore>,
+    engine: Arc<LiliaAgentEngine>,
+    shared_mode: Arc<Mutex<SharedHarnessMode>>,
+}
+
+impl LiliaTurnExecutor {
+    fn task_bridge(&self) -> LiliaTaskBridge<'_> {
+        let (profile_id, permission_mode) = self
+            .shared_mode
+            .lock()
+            .map(|guard| (guard.profile_id.clone(), guard.default_permission_mode))
+            .unwrap_or_else(|_| {
+                (
+                    format!("lilia.profile.{}", LiliaMode::Standard.as_str()),
+                    LiliaMode::Standard.capabilities().default_permission_mode,
+                )
+            });
+        LiliaTaskBridge::new(
+            self.product_store.as_ref(),
+            self.engine.as_ref(),
+            profile_id,
+            permission_mode,
+        )
+    }
+
+    pub fn ensure_task_session(&self, task_id: &TaskId) -> Result<AgentSession, HarnessError> {
+        self.task_bridge().ensure_task_session(task_id)
+    }
+
+    pub fn subscribe_session_stream(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionStreamHandle, HarnessError> {
+        self.engine.subscribe_session_stream(session_id)
+    }
+
+    pub fn run_task_prompt(
+        &self,
+        task_id: &TaskId,
+        prompt: &str,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge().run_task_prompt(task_id, prompt)
+    }
+
+    pub fn submit_task_approval(
+        &self,
+        task_id: &TaskId,
+        turn_id: &str,
+        decisions: Vec<PermissionDecision>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge()
+            .submit_task_approval(task_id, turn_id, decisions)
+    }
+
+    pub fn interrupt_task(&self, task_id: &TaskId) -> Result<bool, HarnessError> {
+        self.task_bridge().interrupt_task(task_id)
+    }
+
+    pub fn regenerate_last_reply(&self, task_id: &TaskId) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge().regenerate_last_reply(task_id)
+    }
+
+    pub fn edit_and_resend_user_message(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: usize,
+        new_prompt: &str,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge()
+            .edit_and_resend_user_message(task_id, user_turn_index, new_prompt)
     }
 }

@@ -3,8 +3,11 @@ pub mod runner;
 pub mod tools;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use lilia_plugin_workspace::WorkspaceError;
+use lilia_plugin_workspace::{
+    DEFAULT_MAX_READ_BYTES, StaticWorkspaceResolver, WorkspaceError, WorkspaceResolver,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -49,12 +52,35 @@ impl TerminalError {
 }
 
 /// Configuration for the LiliaCode sandboxed terminal plugin.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TerminalPluginConfig {
     pub workspace_root: PathBuf,
     pub max_timeout_ms: u64,
     pub max_output_bytes: usize,
+    #[serde(skip)]
+    resolver: Option<Arc<dyn WorkspaceResolver>>,
 }
+
+impl std::fmt::Debug for TerminalPluginConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminalPluginConfig")
+            .field("workspace_root", &self.workspace_root)
+            .field("max_timeout_ms", &self.max_timeout_ms)
+            .field("max_output_bytes", &self.max_output_bytes)
+            .field("has_custom_resolver", &self.resolver.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for TerminalPluginConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.workspace_root == other.workspace_root
+            && self.max_timeout_ms == other.max_timeout_ms
+            && self.max_output_bytes == other.max_output_bytes
+    }
+}
+
+impl Eq for TerminalPluginConfig {}
 
 impl TerminalPluginConfig {
     /// Creates a terminal plugin configuration bound to `workspace_root` with default limits.
@@ -63,7 +89,22 @@ impl TerminalPluginConfig {
             workspace_root: workspace_root.into(),
             max_timeout_ms: DEFAULT_MAX_TIMEOUT_MS,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            resolver: None,
         }
+    }
+
+    pub fn with_resolver(mut self, resolver: Arc<dyn WorkspaceResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    pub fn resolver(&self) -> Arc<dyn WorkspaceResolver> {
+        self.resolver.clone().unwrap_or_else(|| {
+            Arc::new(StaticWorkspaceResolver::new(
+                &self.workspace_root,
+                DEFAULT_MAX_READ_BYTES,
+            ))
+        })
     }
 
     pub fn with_max_timeout_ms(mut self, max_timeout_ms: u64) -> Self {

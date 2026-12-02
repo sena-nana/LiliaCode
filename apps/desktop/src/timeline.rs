@@ -295,6 +295,7 @@ pub struct TimelineEntryRow {
     pub can_copy: bool,
     pub can_branch: bool,
     pub key_node: bool,
+    pub user_turn_index: Option<usize>,
 }
 
 impl TimelineEntryRow {
@@ -308,6 +309,14 @@ impl TimelineEntryRow {
 
     pub fn is_step(&self) -> bool {
         matches!(self.role(), TimelineRole::Step(_) | TimelineRole::Group)
+    }
+
+    pub fn can_regenerate(&self) -> bool {
+        self.role() == TimelineRole::Reply && !self.markdown.trim().is_empty()
+    }
+
+    pub fn can_edit(&self) -> bool {
+        self.role() == TimelineRole::User && self.user_turn_index.is_some()
     }
 
     pub fn inspect_target_tab(&self) -> Option<crate::store::WorkbenchTab> {
@@ -327,7 +336,11 @@ impl TimelineEntryRow {
     }
 
     pub fn has_actions(&self) -> bool {
-        self.can_copy || self.can_branch || (self.can_retry && !self.is_step())
+        self.can_copy
+            || self.can_branch
+            || (self.can_retry && !self.is_step())
+            || self.can_regenerate()
+            || self.can_edit()
     }
 
     pub fn copy_text(&self) -> String {
@@ -361,6 +374,7 @@ impl TimelineEntryRow {
             can_copy: has_text,
             can_branch: false,
             key_node: true,
+            user_turn_index: None,
         }
     }
 
@@ -381,6 +395,7 @@ impl TimelineEntryRow {
             can_copy: has_text,
             can_branch: false,
             key_node: true,
+            user_turn_index: None,
         }
     }
 
@@ -411,6 +426,7 @@ impl TimelineEntryRow {
             can_copy: has_body,
             can_branch: false,
             key_node: false,
+            user_turn_index: None,
         }
     }
 }
@@ -574,7 +590,15 @@ pub fn timeline_entries_from_harness(
         }
     }
 
-    fold_consecutive_steps(raw_entries, expanded_ids)
+    let mut folded = fold_consecutive_steps(raw_entries, expanded_ids);
+    let mut user_turn = 0usize;
+    for entry in &mut folded {
+        if entry.role() == TimelineRole::User {
+            entry.user_turn_index = Some(user_turn);
+            user_turn += 1;
+        }
+    }
+    folded
 }
 
 fn stable_item_id(
@@ -896,6 +920,7 @@ fn build_group_row(
         can_copy: true,
         can_branch: false,
         key_node: false,
+        user_turn_index: None,
     }
 }
 
