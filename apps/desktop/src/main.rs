@@ -24,6 +24,8 @@ enum CliAction {
 struct MainWindowState {
     width: Option<f64>,
     height: Option<f64>,
+    x: Option<f64>,
+    y: Option<f64>,
 }
 
 fn format_help_text() -> &'static str {
@@ -32,6 +34,7 @@ fn format_help_text() -> &'static str {
         "USAGE:\n",
         "    liliacode [project-path] [OPTIONS]\n\n",
         "OPTIONS:\n",
+        "    --open <path>                            Open a project directory on launch\n",
         "    --mode <standard|code|minimal|creator>   Select initial or target harness mode\n",
         "    --new-task <title>                       Create a new task with the given title\n",
         "    --import-legacy <path>                   Request explicit import from a legacy database path\n",
@@ -77,6 +80,31 @@ where
         if !positional_only {
             if arg == "--help" || arg == "-h" {
                 return Ok(CliAction::Help);
+            }
+            if arg == "--open" {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --open".to_string())?;
+                let trimmed = value.to_string_lossy().trim().to_string();
+                if trimmed.is_empty() {
+                    return Err("--open path cannot be empty".to_string());
+                }
+                if request.project_path.is_some() {
+                    return Err("at most one project path is allowed".to_string());
+                }
+                request.project_path = Some(resolve_cli_path(&trimmed, cwd));
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--open=") {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err("--open path cannot be empty".to_string());
+                }
+                if request.project_path.is_some() {
+                    return Err("at most one project path is allowed".to_string());
+                }
+                request.project_path = Some(resolve_cli_path(trimmed, cwd));
+                continue;
             }
             if arg == "--mode" {
                 let value = iter
@@ -149,23 +177,28 @@ where
     Ok(CliAction::Launch(request))
 }
 
-fn resolve_initial_window_size(paths: &LiliaDataPaths) -> (f64, f64) {
+fn resolve_initial_window_geometry(paths: &LiliaDataPaths) -> ((f64, f64), Option<(f64, f64)>) {
     let default = (1280.0_f64, 800.0_f64);
     let path = paths.home().join("main-window-state.json");
     let Ok(raw) = std::fs::read_to_string(path) else {
-        return default;
+        return (default, None);
     };
     let Ok(state) = serde_json::from_str::<MainWindowState>(&raw) else {
-        return default;
+        return (default, None);
     };
-    match (state.width, state.height) {
+    let size = match (state.width, state.height) {
         (Some(width), Some(height))
             if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 =>
         {
             (width, height)
         }
         _ => default,
-    }
+    };
+    let pos = match (state.x, state.y) {
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x, y)),
+        _ => None,
+    };
+    (size, pos)
 }
 
 fn main() -> Result<(), HostedRunError> {
@@ -198,12 +231,14 @@ fn main() -> Result<(), HostedRunError> {
 
     let identity =
         ApplicationIdentity::new("dev.lilia.code", "LiliaCode", env!("CARGO_PKG_VERSION"));
-    let (width, height) = resolve_initial_window_size(&paths);
+    let ((width, height), initial_pos) = resolve_initial_window_geometry(&paths);
+    let mut descriptor = WindowDescriptor::new("LiliaCode").initial_size(width, height);
+    if let Some((x, y)) = initial_pos {
+        descriptor.initial_position = Some((x, y));
+    }
     NanaApplication::builder(identity)
         .diagnostics(DiagnosticsConfig::default())
-        .run::<RuntimeApplication<LiliaDesktopApp>>(
-            WindowDescriptor::new("LiliaCode").initial_size(width, height),
-        )
+        .run::<RuntimeApplication<LiliaDesktopApp>>(descriptor)
 }
 
 #[cfg(test)]
@@ -245,6 +280,17 @@ mod tests {
                 mode: Some("code".to_string()),
                 new_task_title: Some("Implement remote SSE".to_string()),
                 import_legacy_path: Some(cwd.join("backup/lilia.db")),
+            })
+        );
+
+        let open_flag = parse_cli_args(["--open", "repo-open"], &cwd).expect("parse --open");
+        assert_eq!(
+            open_flag,
+            CliAction::Launch(LaunchRequest {
+                project_path: Some(cwd.join("repo-open")),
+                mode: None,
+                new_task_title: None,
+                import_legacy_path: None,
             })
         );
 

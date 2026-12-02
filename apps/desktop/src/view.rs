@@ -123,6 +123,10 @@ pub enum DesktopMessage {
         value: String,
         multi_select: bool,
     },
+    SetAskUserFreeText {
+        key: String,
+        value: String,
+    },
     SubmitAskUser {
         interaction_id: String,
     },
@@ -241,6 +245,14 @@ pub enum DesktopMessage {
     BrowserHostForward(BrowserScope),
     BrowserHostReload(BrowserScope),
     BrowserHostScreenshot(BrowserScope),
+    BrowserHostClick,
+    BrowserHostType,
+    BrowserHostScroll(i32, i32),
+    BrowserHostResult {
+        scope: BrowserScope,
+        result: Result<lilia_harness::BrowserState, String>,
+        toast_on_success: Option<String>,
+    },
     BrowserApproveHostRequest(u64),
     BrowserUploadFilesPicked {
         request_id: u64,
@@ -248,6 +260,8 @@ pub enum DesktopMessage {
     },
     // M10 Subagent abort, Memories, Automations, Legacy Import, System Tray
     AbortSubagent(String),
+    ToggleSubagentTranscript(String),
+    SetDraftPluginKind(&'static str),
     SetDraftMemoryScope(&'static str),
     SaveMemory,
     DeleteMemory(String),

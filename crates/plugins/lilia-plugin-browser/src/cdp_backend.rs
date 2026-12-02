@@ -155,7 +155,12 @@ struct RunningBrowser {
     child: Child,
     conn: CdpConnection,
     owned_profile_dir: Option<PathBuf>,
+    #[cfg(windows)]
+    job_handle: *mut core::ffi::c_void,
 }
+
+#[cfg(windows)]
+unsafe impl Send for RunningBrowser {}
 
 impl RunningBrowser {
     fn shutdown(&mut self) {
@@ -175,6 +180,11 @@ impl RunningBrowser {
                     break;
                 }
             }
+        }
+        #[cfg(windows)]
+        if !self.job_handle.is_null() {
+            win_job::terminate_and_close(self.job_handle);
+            self.job_handle = std::ptr::null_mut();
         }
         if let Some(dir) = self.owned_profile_dir.take() {
             let _ = fs::remove_dir_all(&dir);
@@ -394,6 +404,177 @@ impl BrowserBackend for CdpBrowserBackend {
             .state
             .lock()
             .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
+        let res = self.execute_locked(&mut guard, scope, op);
+        if let Err(BrowserError::BackendFailure(_)) = &res {
+            if let Some(mut old) = guard.browser.take() {
+                old.shutdown();
+            }
+            guard.tabs.clear();
+        }
+        res
+    }
+
+    fn press_key(
+        &self,
+        scope: &BrowserScope,
+        key: &str,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Err(BrowserError::InvalidInput(
+                "browser key name must not be empty".to_owned(),
+            ));
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
+        let timeout = self.config.command_timeout;
+        let session_id = guard
+            .tabs
+            .get(scope)
+            .map(|t| t.session_id.clone())
+            .ok_or_else(|| BrowserError::ScopeNotFound {
+                scope: scope.clone(),
+            })?;
+
+        let res: Result<(BrowserPage, Option<String>), BrowserError> = (|| {
+            let browser = self.ensure_browser_locked(&mut guard)?;
+            let conn = &mut browser.conn;
+            let _ = conn.drain_events();
+            dispatch_key_press(conn, &session_id, trimmed, timeout)?;
+            let _ = conn.wait_for_event(
+                &session_id,
+                "Page.loadEventFired",
+                Duration::from_millis(300),
+            );
+            inspect_page(conn, &session_id, timeout)
+        })();
+        let (page, excerpt) = match res {
+            Ok(pair) => pair,
+            Err(err) => {
+                if matches!(err, BrowserError::BackendFailure(_)) {
+                    if let Some(mut old) = guard.browser.take() {
+                        old.shutdown();
+                    }
+                    guard.tabs.clear();
+                }
+                return Err(err);
+            }
+        };
+        if let Some(tab) = guard.tabs.get_mut(scope) {
+            tab.text_excerpt = excerpt;
+        }
+        Ok(BrowserBackendOutcome::new(page))
+    }
+
+    fn page_text_excerpt(&self, scope: &BrowserScope) -> Option<String> {
+        let guard = self.state.lock().ok()?;
+        guard.tabs.get(scope)?.text_excerpt.clone()
+    }
+
+    fn apply_host_decision(
+        &self,
+        request: &BrowserHostRequest,
+        decision: &BrowserHostDecision,
+    ) -> Result<Option<BrowserPage>, BrowserError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
+        let timeout = self.config.command_timeout;
+
+        let (session_id, pending) =
+            {
+                let tab = guard.tabs.get_mut(&request.scope).ok_or_else(|| {
+                    BrowserError::ScopeNotFound {
+                        scope: request.scope.clone(),
+                    }
+                })?;
+                let taken = std::mem::take(&mut tab.pending_host);
+                (tab.session_id.clone(), taken)
+            };
+
+        match decision {
+            BrowserHostDecision::Reject => Ok(None),
+            BrowserHostDecision::Download { path } => {
+                let url = pending.download_url.ok_or_else(|| {
+                    BrowserError::BackendFailure(
+                        "no pending download URL associated with host request".to_owned(),
+                    )
+                })?;
+                validate_navigation_url(&url)?;
+                let browser = self.ensure_browser_locked(&mut guard)?;
+                let bytes = fetch_bytes_in_session(&mut browser.conn, &session_id, &url, timeout)?;
+                let target_path = PathBuf::from(path);
+                if let Some(parent) = target_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&target_path, &bytes)?;
+                Ok(None)
+            }
+            BrowserHostDecision::Upload { paths } => {
+                let target_id = pending.upload_target_id.ok_or_else(|| {
+                    BrowserError::BackendFailure(
+                        "no pending file input target associated with host request".to_owned(),
+                    )
+                })?;
+                let browser = self.ensure_browser_locked(&mut guard)?;
+                set_file_input_files(&mut browser.conn, &session_id, &target_id, paths, timeout)?;
+                Ok(None)
+            }
+            BrowserHostDecision::NewWindow { target_scope } => {
+                let url = pending
+                    .new_window_url
+                    .or_else(|| match &request.kind {
+                        BrowserHostRequestKind::NewWindow { url } => Some(url.clone()),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        BrowserError::BackendFailure(
+                            "no pending new-window URL associated with host request".to_owned(),
+                        )
+                    })?;
+                validate_navigation_url(&url)?;
+                let page = self.open_tab_locked(&mut guard, target_scope, &url)?;
+                Ok(Some(page))
+            }
+        }
+    }
+
+    fn close_scope(&self, scope: &BrowserScope) -> Result<(), BrowserError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
+        let Some(tab) = guard.tabs.remove(scope) else {
+            return Ok(());
+        };
+        if let Some(browser) = guard.browser.as_mut() {
+            let _ = browser.conn.send_command(
+                None,
+                "Target.closeTarget",
+                json!({ "targetId": tab.target_id }),
+                Duration::from_secs(3),
+            );
+        }
+        Ok(())
+    }
+
+    fn shutdown(&self) {
+        CdpBrowserBackend::shutdown(self);
+    }
+}
+
+impl CdpBrowserBackend {
+    fn execute_locked(
+        &self,
+        guard: &mut BackendState,
+        scope: &BrowserScope,
+        op: &BrowserOperation,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
         let timeout = self.config.command_timeout;
         let session_id = guard
             .tabs
@@ -408,7 +589,7 @@ impl BrowserBackend for CdpBrowserBackend {
         let mut screenshot_bytes: Option<Vec<u8>> = None;
 
         {
-            let browser = self.ensure_browser_locked(&mut guard)?;
+            let browser = self.ensure_browser_locked(guard)?;
             let conn = &mut browser.conn;
 
             match op {
@@ -529,7 +710,7 @@ impl BrowserBackend for CdpBrowserBackend {
         }
 
         let (mut page, excerpt) = {
-            let browser = self.ensure_browser_locked(&mut guard)?;
+            let browser = self.ensure_browser_locked(guard)?;
             inspect_page(&mut browser.conn, &session_id, timeout)?
         };
         page.screenshot_bytes = screenshot_bytes;
@@ -545,143 +726,6 @@ impl BrowserBackend for CdpBrowserBackend {
             page,
             host_requests,
         ))
-    }
-
-    fn press_key(
-        &self,
-        scope: &BrowserScope,
-        key: &str,
-    ) -> Result<BrowserBackendOutcome, BrowserError> {
-        let trimmed = key.trim();
-        if trimmed.is_empty() {
-            return Err(BrowserError::InvalidInput(
-                "browser key name must not be empty".to_owned(),
-            ));
-        }
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
-        let timeout = self.config.command_timeout;
-        let session_id = guard
-            .tabs
-            .get(scope)
-            .map(|t| t.session_id.clone())
-            .ok_or_else(|| BrowserError::ScopeNotFound {
-                scope: scope.clone(),
-            })?;
-
-        let (page, excerpt) = {
-            let browser = self.ensure_browser_locked(&mut guard)?;
-            let conn = &mut browser.conn;
-            let _ = conn.drain_events();
-            dispatch_key_press(conn, &session_id, trimmed, timeout)?;
-            let _ = conn.wait_for_event(
-                &session_id,
-                "Page.loadEventFired",
-                Duration::from_millis(300),
-            );
-            inspect_page(conn, &session_id, timeout)?
-        };
-        if let Some(tab) = guard.tabs.get_mut(scope) {
-            tab.text_excerpt = excerpt;
-        }
-        Ok(BrowserBackendOutcome::new(page))
-    }
-
-    fn page_text_excerpt(&self, scope: &BrowserScope) -> Option<String> {
-        let guard = self.state.lock().ok()?;
-        guard.tabs.get(scope)?.text_excerpt.clone()
-    }
-
-    fn apply_host_decision(
-        &self,
-        request: &BrowserHostRequest,
-        decision: &BrowserHostDecision,
-    ) -> Result<Option<BrowserPage>, BrowserError> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
-        let timeout = self.config.command_timeout;
-
-        let (session_id, pending) =
-            {
-                let tab = guard.tabs.get_mut(&request.scope).ok_or_else(|| {
-                    BrowserError::ScopeNotFound {
-                        scope: request.scope.clone(),
-                    }
-                })?;
-                let taken = std::mem::take(&mut tab.pending_host);
-                (tab.session_id.clone(), taken)
-            };
-
-        match decision {
-            BrowserHostDecision::Reject => Ok(None),
-            BrowserHostDecision::Download { path } => {
-                let url = pending.download_url.ok_or_else(|| {
-                    BrowserError::BackendFailure(
-                        "no pending download URL associated with host request".to_owned(),
-                    )
-                })?;
-                validate_navigation_url(&url)?;
-                let browser = self.ensure_browser_locked(&mut guard)?;
-                let bytes = fetch_bytes_in_session(&mut browser.conn, &session_id, &url, timeout)?;
-                let target_path = PathBuf::from(path);
-                if let Some(parent) = target_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&target_path, &bytes)?;
-                Ok(None)
-            }
-            BrowserHostDecision::Upload { paths } => {
-                let target_id = pending.upload_target_id.ok_or_else(|| {
-                    BrowserError::BackendFailure(
-                        "no pending file input target associated with host request".to_owned(),
-                    )
-                })?;
-                let browser = self.ensure_browser_locked(&mut guard)?;
-                set_file_input_files(&mut browser.conn, &session_id, &target_id, paths, timeout)?;
-                Ok(None)
-            }
-            BrowserHostDecision::NewWindow { target_scope } => {
-                let url = pending
-                    .new_window_url
-                    .or_else(|| match &request.kind {
-                        BrowserHostRequestKind::NewWindow { url } => Some(url.clone()),
-                        _ => None,
-                    })
-                    .ok_or_else(|| {
-                        BrowserError::BackendFailure(
-                            "no pending new-window URL associated with host request".to_owned(),
-                        )
-                    })?;
-                validate_navigation_url(&url)?;
-                let page = self.open_tab_locked(&mut guard, target_scope, &url)?;
-                Ok(Some(page))
-            }
-        }
-    }
-
-    fn close_scope(&self, scope: &BrowserScope) -> Result<(), BrowserError> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
-        let Some(tab) = guard.tabs.remove(scope) else {
-            return Ok(());
-        };
-        if let Some(browser) = guard.browser.as_mut() {
-            let _ = browser.conn.send_command(
-                None,
-                "Target.closeTarget",
-                json!({ "targetId": tab.target_id }),
-                Duration::from_secs(3),
-            );
-        }
-        Ok(())
     }
 }
 
@@ -745,6 +789,9 @@ fn spawn_cdp_browser(
         ))
     })?;
 
+    #[cfg(windows)]
+    let job_handle = win_job::attach_process_to_kill_on_close_job(&child);
+
     let deadline = Instant::now() + Duration::from_millis(STARTUP_TIMEOUT_MS);
     let (port, ws_path) = loop {
         if let Ok(Some(status)) = child.try_wait() {
@@ -766,6 +813,10 @@ fn spawn_cdp_browser(
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            #[cfg(windows)]
+            if !job_handle.is_null() {
+                win_job::terminate_and_close(job_handle);
+            }
             if let Some(dir) = &owned_profile_dir {
                 let _ = fs::remove_dir_all(dir);
             }
@@ -781,6 +832,10 @@ fn spawn_cdp_browser(
         Err(err) => {
             let _ = child.kill();
             let _ = child.wait();
+            #[cfg(windows)]
+            if !job_handle.is_null() {
+                win_job::terminate_and_close(job_handle);
+            }
             if let Some(dir) = &owned_profile_dir {
                 let _ = fs::remove_dir_all(dir);
             }
@@ -792,7 +847,111 @@ fn spawn_cdp_browser(
         child,
         conn,
         owned_profile_dir,
+        #[cfg(windows)]
+        job_handle,
     })
+}
+
+#[cfg(windows)]
+mod win_job {
+    use core::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::ptr::null_mut;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub fn attach_process_to_kill_on_close_job(child: &Child) -> *mut c_void {
+        let job = unsafe { CreateJobObjectW(null_mut(), null_mut()) };
+        if job.is_null() {
+            return null_mut();
+        }
+        let mut info: JobObjectExtendedLimitInformation = unsafe { zeroed() };
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = unsafe {
+            SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        if ok == 0 {
+            unsafe {
+                CloseHandle(job);
+            }
+            return null_mut();
+        }
+        let proc_handle = child.as_raw_handle().cast::<c_void>();
+        if unsafe { AssignProcessToJobObject(job, proc_handle) } == 0 {
+            unsafe {
+                CloseHandle(job);
+            }
+            return null_mut();
+        }
+        job
+    }
+
+    pub fn terminate_and_close(job: *mut c_void) {
+        if !job.is_null() {
+            unsafe {
+                TerminateJobObject(job, 1);
+                CloseHandle(job);
+            }
+        }
+    }
 }
 
 fn validate_navigation_url(url: &str) -> Result<(), BrowserError> {

@@ -557,10 +557,7 @@ fn run_git_with_stdin(
         .stderr(Stdio::piped());
 
     let mut child = command.spawn().map_err(CodingError::GitSpawn)?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(stdin_bytes)?;
-        stdin.flush()?;
-    }
+    let stdin_pipe = child.stdin.take();
     let stdout_pipe = child
         .stdout
         .take()
@@ -570,18 +567,29 @@ fn run_git_with_stdin(
         .take()
         .ok_or_else(|| CodingError::InvalidInput("failed to capture git stderr".into()))?;
 
-    let (stdout_res, stderr_res) = std::thread::scope(|scope| {
+    let (stdin_res, stdout_res, stderr_res) = std::thread::scope(|scope| {
         let out_handle = scope.spawn(|| read_bounded(stdout_pipe, DEFAULT_MAX_GIT_OUTPUT_BYTES));
         let err_handle = scope.spawn(|| read_bounded(stderr_pipe, MAX_STDERR_BYTES));
+        let in_handle = scope.spawn(move || -> std::io::Result<()> {
+            if let Some(mut stdin) = stdin_pipe {
+                stdin.write_all(stdin_bytes)?;
+                stdin.flush()?;
+            }
+            Ok(())
+        });
+        let in_res = in_handle
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")));
         let out = out_handle
             .join()
             .unwrap_or_else(|_| Err(std::io::Error::other("stdout reader thread panicked")));
         let err = err_handle
             .join()
             .unwrap_or_else(|_| Err(std::io::Error::other("stderr reader thread panicked")));
-        (out, err)
+        (in_res, out, err)
     });
 
+    stdin_res?;
     let (stdout, stdout_truncated) = stdout_res?;
     let (stderr, _) = stderr_res?;
     let status = child.wait()?;

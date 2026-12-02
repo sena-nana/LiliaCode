@@ -588,6 +588,11 @@ fn m8_plan_mode_restricts_writes_handles_revision_feedback_and_exits_on_approval
             "expected `{unlocked}` unlocked after plan approval, got: {post_approval_tools:?}"
         );
     }
+    let post_approval_msgs_str = reqs[3]["messages"].to_string();
+    assert!(
+        !post_approval_msgs_str.contains(PLAN_MODE_SYSTEM_RULE),
+        "expected PLAN_MODE_SYSTEM_RULE stripped after plan approval, got: {post_approval_msgs_str}"
+    );
 }
 
 #[test]
@@ -1769,4 +1774,127 @@ fn m8_hot_reload_web_search_mcp_auth_skills_custom_profile_and_live_terminal_str
         req4_tools.iter().any(|t| t == "mcp.hotmcp.ping_tool"),
         "expected hot-connected MCP tool synced into activated custom profile, got: {req4_tools:?}"
     );
+}
+
+#[test]
+fn m8_remote_agent_wire_and_chat_retry_drive_harness_sessions() {
+    use lilia_harness::RemoteCommandHandler as _;
+
+    let home = tempfile::tempdir().expect("temp home");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind model listener");
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+
+    let seen_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen_prompts);
+    let server = thread::spawn(move || {
+        for reply in ["Wire first answer", "Retried second answer"] {
+            let (mut s, _) = listener.accept().expect("accept");
+            let (_, body) = read_http_request(&mut s);
+            seen_srv.lock().unwrap().push(body.to_string());
+            write_http_json_response(
+                &mut s,
+                &json!({
+                    "id": "chatcmpl-remote",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": reply },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9 }
+                }),
+            );
+        }
+    });
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Standard,
+        LiliaHarnessOptions {
+            providers: vec![openai_provider(endpoint)],
+            default_provider_id: Some("m8-provider".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+    let project = runtime
+        .create_project("Remote Wire", None)
+        .expect("project");
+    let task = runtime
+        .create_task(Some(&project.id), "Wire Task")
+        .expect("task");
+    let handler = runtime.remote_handler();
+
+    let neg = handler
+        .handle(
+            "dev-1",
+            json!({
+                "type": "agent.wire",
+                "envelope": {
+                    "request_id": 1,
+                    "request": { "method": "negotiate" }
+                }
+            }),
+        )
+        .expect("negotiate");
+    assert_eq!(
+        neg["envelope"]["response"]["Ok"]["value"]["version"],
+        json!(1)
+    );
+
+    let opened = handler
+        .handle(
+            "dev-1",
+            json!({
+                "type": "agent.session.open",
+                "taskId": task.id.as_str(),
+            }),
+        )
+        .expect("agent.session.open");
+    let session_id = opened["session"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+
+    let accepted = handler
+        .handle(
+            "dev-1",
+            json!({
+                "type": "agent.wire",
+                "envelope": {
+                    "request_id": 2,
+                    "request": {
+                        "method": "submit_turn",
+                        "params": {
+                            "session_id": session_id,
+                            "messages": [{ "role": "user", "content": "Hello via agent.wire" }]
+                        }
+                    }
+                }
+            }),
+        )
+        .expect("submit_turn");
+    assert_eq!(
+        accepted["envelope"]["response"]["Ok"]["value"]["session_id"],
+        json!(session_id)
+    );
+
+    let retried = handler
+        .handle(
+            "dev-1",
+            json!({
+                "type": "chat.retry",
+                "taskId": task.id.as_str(),
+            }),
+        )
+        .expect("chat.retry");
+    assert_eq!(retried["accepted"], json!(true));
+    assert_eq!(retried["status"], json!("completed"));
+
+    server.join().expect("model server");
+    let captured = seen_prompts.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert!(captured[0].contains("Hello via agent.wire"));
+    assert!(captured[1].contains("Hello via agent.wire"));
 }

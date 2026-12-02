@@ -239,7 +239,7 @@ fn prompt_submission_with_missing_provider_fails_cleanly_without_corrupting_time
     let err = app
         .submit_prompt(WindowId::PRIMARY, document.context_mut())
         .expect_err("missing provider must fail cleanly");
-    assert!(err.to_string().contains("provider_unavailable"));
+    assert!(err.to_string().contains("尚未配置模型服务"));
 
     let session = app.window_session(WindowId::PRIMARY).expect("session");
     session.store.status_text().set(err.to_string());
@@ -256,7 +256,7 @@ fn prompt_submission_with_missing_provider_fails_cleanly_without_corrupting_time
             .store
             .status_text()
             .get_untracked()
-            .contains("provider_unavailable")
+            .contains("尚未配置模型服务")
     );
 
     let parsed_task = TaskId::new(&task_id).expect("task id");
@@ -606,6 +606,7 @@ fn desktop_syncs_subagents_terminal_records_and_domain_summary() {
     let subagent_rows = crate::store::subagent_rows_from_nodes(&[SubagentNode {
         subagent_id: String::from("sub-1"),
         parent_event_id: Some(String::from("evt-root")),
+        child_session_id: None,
         status: SubAgentRunStatus::Completed,
         summary: String::from("Reviewed changes"),
         event_count: 3,
@@ -736,7 +737,7 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
             .store
             .status_text()
             .get_untracked()
-            .contains("Validated plugin `demo-helper`")
+            .contains("扩展 `demo-helper` 校验通过")
     );
 
     app.reload_plugin(WindowId::PRIMARY, document.context_mut(), "demo-helper")
@@ -768,7 +769,7 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
                 .store
                 .status_text()
                 .get_untracked()
-                .contains("prev disposed: true")
+                .contains("已热重载扩展 `demo-helper`")
         );
     }
 
@@ -819,7 +820,7 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
             .store
             .status_text()
             .get_untracked()
-            .contains("invalid")
+            .contains("校验失败")
     );
 
     assert!(

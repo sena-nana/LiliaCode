@@ -80,10 +80,12 @@ pub struct LiliaDesktopApp {
     next_browser_tab_seq: AtomicU64,
     remote_bridge: Option<RemoteBridgeServer>,
     tray_handle: Option<SystemTrayHandle>,
+    keep_awake_guard: Option<lilia_platform::power::KeepAwakeGuard>,
     pty_reader_stops: HashMap<String, Arc<AtomicBool>>,
     appearance: ThemeAppearance,
     viewport_width_px: f32,
     window_size: (f32, f32),
+    window_position: Option<(f32, f32)>,
     window_state_dirty: bool,
     window_state_flush_at: Option<Instant>,
     toast_dismiss_at: Option<Instant>,
@@ -101,7 +103,7 @@ impl LiliaDesktopApp {
     pub fn from_harness(harness: LiliaHarnessRuntime) -> Result<Self, DesktopError> {
         let existing_tasks = harness.list_tasks()?.len() as u64;
         let appearance = read_appearance_from_home(harness.paths().home());
-        let window_size = read_window_size_from_home(harness.paths().home());
+        let (window_size, window_position) = read_window_geometry_from_home(harness.paths().home());
         let has_enabled_automations = harness
             .list_automations()
             .ok()
@@ -114,10 +116,12 @@ impl LiliaDesktopApp {
             next_browser_tab_seq: AtomicU64::new(1),
             remote_bridge: None,
             tray_handle: None,
+            keep_awake_guard: None,
             pty_reader_stops: HashMap::new(),
             appearance,
             viewport_width_px: window_size.0,
             window_size,
+            window_position,
             window_state_dirty: false,
             window_state_flush_at: None,
             toast_dismiss_at: None,
@@ -330,6 +334,15 @@ impl LiliaDesktopApp {
         self.window_state_flush_at = Some(Instant::now() + WINDOW_STATE_DEBOUNCE);
     }
 
+    pub fn schedule_window_position_persist(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.window_position = Some((x, y));
+        self.window_state_dirty = true;
+        self.window_state_flush_at = Some(Instant::now() + WINDOW_STATE_DEBOUNCE);
+    }
+
     pub fn flush_window_state(&mut self) {
         if !self.window_state_dirty && self.window_state_flush_at.is_none() {
             return;
@@ -337,44 +350,77 @@ impl LiliaDesktopApp {
         self.window_state_dirty = false;
         self.window_state_flush_at = None;
         let home = self.harness.paths().home();
-        let _ = write_window_size_to_home(home, self.window_size.0, self.window_size.1);
+        let _ = write_window_geometry_to_home(
+            home,
+            self.window_size.0,
+            self.window_size.1,
+            self.window_position,
+        );
     }
 }
 
-pub fn read_window_size_from_home(home: &Path) -> (f32, f32) {
+pub fn read_window_geometry_from_home(home: &Path) -> ((f32, f32), Option<(f32, f32)>) {
     let default = (1440.0_f32, 900.0_f32);
     let path = home.join("main-window-state.json");
     let Ok(raw) = std::fs::read_to_string(path) else {
-        return default;
+        return (default, None);
     };
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return default;
+        return (default, None);
     };
     let width = match json.get("width").and_then(serde_json::Value::as_f64) {
         Some(w) if w.is_finite() && w > 100.0 => w as f32,
-        _ => return default,
+        _ => return (default, None),
     };
     let height = match json.get("height").and_then(serde_json::Value::as_f64) {
         Some(h) if h.is_finite() && h > 100.0 => h as f32,
         _ => default.1,
     };
-    (width, height)
+    let pos = match (
+        json.get("x").and_then(serde_json::Value::as_f64),
+        json.get("y").and_then(serde_json::Value::as_f64),
+    ) {
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x as f32, y as f32)),
+        _ => None,
+    };
+    ((width, height), pos)
 }
 
-pub fn write_window_size_to_home(home: &Path, width: f32, height: f32) -> std::io::Result<()> {
+pub fn read_window_size_from_home(home: &Path) -> (f32, f32) {
+    read_window_geometry_from_home(home).0
+}
+
+pub fn write_window_geometry_to_home(
+    home: &Path,
+    width: f32,
+    height: f32,
+    position: Option<(f32, f32)>,
+) -> std::io::Result<()> {
     if !width.is_finite() || !height.is_finite() || width <= 100.0 || height <= 100.0 {
         return Ok(());
     }
     std::fs::create_dir_all(home)?;
     let path = home.join("main-window-state.json");
     let tmp = home.join(".main-window-state.json.tmp");
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "width": (width.round() as u32),
         "height": (height.round() as u32),
     });
+    if let Some((x, y)) = position
+        && x.is_finite()
+        && y.is_finite()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("x".to_owned(), serde_json::json!(x.round() as i32));
+        obj.insert("y".to_owned(), serde_json::json!(y.round() as i32));
+    }
     std::fs::write(&tmp, serde_json::to_string_pretty(&payload)?)?;
     std::fs::rename(&tmp, &path)?;
     Ok(())
+}
+
+pub fn write_window_size_to_home(home: &Path, width: f32, height: f32) -> std::io::Result<()> {
+    write_window_geometry_to_home(home, width, height, None)
 }
 
 fn appearance_name(appearance: ThemeAppearance) -> &'static str {
@@ -422,6 +468,8 @@ impl ApplicationState for LiliaDesktopApp {
                 stop.store(true, Ordering::Release);
             }
             self.harness.pty_sessions().close_all();
+            self.harness.shutdown_browser();
+            self.keep_awake_guard.take();
             if let Some(tray) = self.tray_handle.take() {
                 tray.shutdown();
             }
@@ -478,6 +526,12 @@ impl ApplicationState for LiliaDesktopApp {
             && geometry.logical_size.1 > 100.0
         {
             self.schedule_window_state_persist(geometry.logical_size.0, geometry.logical_size.1);
+        }
+        if let WindowEvent::Moved { geometry, .. } = event
+            && !geometry.maximized
+            && let Some((x, y)) = geometry.logical_position
+        {
+            self.schedule_window_position_persist(x, y);
         }
         RuntimeProgramUpdate::default()
     }
@@ -610,6 +664,26 @@ impl ApplicationState for LiliaDesktopApp {
         _context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
         self.flush_window_state();
+        let tray_native = self
+            .tray_handle
+            .as_ref()
+            .is_some_and(|tray| tray.status().native_active);
+        let background_active = self.remote_bridge.is_some() || self.automation_tick_at.is_some();
+        if id == WindowId::PRIMARY && tray_native && background_active {
+            return RuntimeProgramUpdate {
+                window_commands: vec![
+                    WindowCommand::SetMinimized {
+                        id,
+                        minimized: true,
+                    },
+                    WindowCommand::SetSkipTaskbar {
+                        id,
+                        skip_taskbar: true,
+                    },
+                ],
+                ..RuntimeProgramUpdate::default()
+            };
+        }
         RuntimeProgramUpdate {
             window_commands: vec![WindowCommand::Close(id)],
             ..RuntimeProgramUpdate::default()
@@ -843,6 +917,14 @@ impl ApplicationState for LiliaDesktopApp {
                 &value,
                 multi_select,
             ),
+            DesktopMessage::SetAskUserFreeText { key, value } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let mut map = session.store.ask_user_free_texts().get_untracked();
+                    map.insert(key, value);
+                    session.store.ask_user_free_texts().set(map);
+                }
+                Ok(())
+            }
             DesktopMessage::SubmitAskUser { interaction_id } => {
                 self.start_async_submit_ask_user(window_id, cx, context, &interaction_id)
             }
@@ -856,7 +938,24 @@ impl ApplicationState for LiliaDesktopApp {
                 self.start_async_cancel_interaction(window_id, cx, context, &interaction_id)
             }
             DesktopMessage::ApplyLaunchRequest(request) => {
-                self.apply_launch_request(window_id, cx, request)
+                match self.apply_launch_request(window_id, cx, request) {
+                    Ok(()) => {
+                        let mut update = RuntimeProgramUpdate::redraw(window_id);
+                        update.window_commands = vec![
+                            WindowCommand::SetSkipTaskbar {
+                                id: window_id,
+                                skip_taskbar: false,
+                            },
+                            WindowCommand::SetMinimized {
+                                id: window_id,
+                                minimized: false,
+                            },
+                            WindowCommand::Focus(window_id),
+                        ];
+                        return update;
+                    }
+                    Err(err) => Err(err),
+                }
             }
             DesktopMessage::StartRenameProject(project_id) => {
                 self.start_rename_project(window_id, cx, &project_id)
@@ -1022,17 +1121,33 @@ impl ApplicationState for LiliaDesktopApp {
             }
             DesktopMessage::BrowserNewTab => self.browser_new_tab(window_id, cx),
             DesktopMessage::BrowserSelectTab(key) => self.browser_select_tab(window_id, cx, &key),
-            DesktopMessage::BrowserHostNavigate => self.browser_host_navigate(window_id, cx),
-            DesktopMessage::BrowserHostBack(scope) => self.browser_host_back(window_id, cx, &scope),
+            DesktopMessage::BrowserHostNavigate => {
+                self.browser_host_navigate(window_id, cx, Some(context))
+            }
+            DesktopMessage::BrowserHostBack(scope) => {
+                self.browser_host_back(window_id, cx, Some(context), &scope)
+            }
             DesktopMessage::BrowserHostForward(scope) => {
-                self.browser_host_forward(window_id, cx, &scope)
+                self.browser_host_forward(window_id, cx, Some(context), &scope)
             }
             DesktopMessage::BrowserHostReload(scope) => {
-                self.browser_host_reload(window_id, cx, &scope)
+                self.browser_host_reload(window_id, cx, Some(context), &scope)
             }
             DesktopMessage::BrowserHostScreenshot(scope) => {
-                self.browser_host_screenshot(window_id, cx, &scope)
+                self.browser_host_screenshot(window_id, cx, Some(context), &scope)
             }
+            DesktopMessage::BrowserHostClick => {
+                self.browser_host_click(window_id, cx, Some(context))
+            }
+            DesktopMessage::BrowserHostType => self.browser_host_type(window_id, cx, Some(context)),
+            DesktopMessage::BrowserHostScroll(x, y) => {
+                self.browser_host_scroll(window_id, cx, Some(context), x, y)
+            }
+            DesktopMessage::BrowserHostResult {
+                scope,
+                result,
+                toast_on_success,
+            } => self.handle_browser_host_result(window_id, cx, &scope, result, toast_on_success),
             DesktopMessage::BrowserApproveHostRequest(req_id) => {
                 self.browser_approve_host_request(window_id, cx, Some(context), req_id)
             }
@@ -1045,6 +1160,16 @@ impl ApplicationState for LiliaDesktopApp {
                     Some(paths),
                 ),
             DesktopMessage::AbortSubagent(sub_id) => self.abort_subagent(window_id, cx, &sub_id),
+            DesktopMessage::ToggleSubagentTranscript(sub_id) => {
+                self.toggle_subagent_transcript(window_id, cx, &sub_id)
+            }
+            DesktopMessage::SetDraftPluginKind(kind) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session.store.draft_plugin_kind().set(kind.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
             DesktopMessage::SetDraftMemoryScope(scope) => {
                 if let Some(session) = self.windows.get(&window_id) {
                     session.store.draft_memory_scope().set(scope.to_owned());
@@ -1059,7 +1184,7 @@ impl ApplicationState for LiliaDesktopApp {
                 self.toggle_automation_action(window_id, cx, &id, enabled)
             }
             DesktopMessage::RunAutomationNow(id) => {
-                self.run_automation_now_action(window_id, cx, &id)
+                self.run_automation_now_action(window_id, cx, Some(context), &id)
             }
             DesktopMessage::DeleteAutomation(id) => {
                 self.delete_automation_action(window_id, cx, &id)

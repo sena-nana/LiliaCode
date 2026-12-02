@@ -185,15 +185,8 @@ fn build_interactive_pty_track(store: Store<WorkbenchStore>) -> impl IntoView {
     );
 
     let terminal_stage = dynamic(
-        move || {
-            (
-                store.active_pty_id().get(),
-                store.pty_output_text().get(),
-                store.pty_cols().get(),
-                store.pty_rows().get(),
-            )
-        },
-        move |(active_id, output, cols, rows)| {
+        move || store.active_pty_id().get(),
+        move |active_id| {
             if active_id.is_empty() {
                 return widget(
                     Stack::fill_column(space::MD)
@@ -220,7 +213,10 @@ fn build_interactive_pty_track(store: Store<WorkbenchStore>) -> impl IntoView {
                 .into_any();
             }
 
-            let screen = parse_ansi_to_terminal_screen(output, *cols, *rows);
+            let initial_output = store.pty_output_text().get_untracked();
+            let initial_cols = store.pty_cols().get_untracked();
+            let initial_rows = store.pty_rows().get_untracked();
+            let screen = parse_ansi_to_terminal_screen(&initial_output, initial_cols, initial_rows);
             let mut view = TerminalView::new(screen);
             {
                 let layout = Arc::make_mut(&mut view.style.layout);
@@ -232,7 +228,14 @@ fn build_interactive_pty_track(store: Store<WorkbenchStore>) -> impl IntoView {
                 layout.flex_shrink = Some(1.0);
             }
             let event_session_id = active_id.clone();
-            let terminal_widget = widget(view).on_cx(move |_, event: &TerminalEvent, cx| match event {
+            let terminal_widget = widget(view)
+                .bind(move |tv| {
+                    let output = store.pty_output_text().get();
+                    let cols = store.pty_cols().get();
+                    let rows = store.pty_rows().get();
+                    tv.screen = parse_ansi_to_terminal_screen(&output, cols, rows);
+                })
+                .on_cx(move |_, event: &TerminalEvent, cx| match event {
                 TerminalEvent::Input(bytes) => {
                     cx.dispatch_program_all(DesktopMessage::PtySendInput {
                         session_id: event_session_id.clone(),

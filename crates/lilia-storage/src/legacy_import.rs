@@ -28,7 +28,38 @@ use crate::{LegacySessionProvenance, ProductRepository, SqliteProductStore};
 const LEGACY_SOURCE_LABEL: &str = "legacy_lilia_db";
 const LEGACY_MEMORY_ENTITY_KIND: &str = "legacy_memory";
 const LEGACY_MESSAGE_ENTITY_KIND: &str = "legacy_message";
+const PRODUCT_MEMORIES_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS product_memories (
+  id TEXT PRIMARY KEY NOT NULL,
+  scope TEXT NOT NULL,
+  project_id TEXT,
+  task_id TEXT,
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL DEFAULT 'manual',
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_product_memories_scope_project
+  ON product_memories(scope, project_id, updated_at_ms DESC);
+"#;
 static NEXT_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Imported legacy message row stored in `product_entities` (`legacy_message`) for task hydration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyImportedMessage {
+    pub id: String,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub role: String,
+    pub content: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
 
 /// Entity counts discovered, imported, or skipped during a legacy `db/lilia.db` import.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,6 +275,15 @@ pub fn execute_legacy_import(
     let mut imported = LegacyImportCounts::default();
     let mut skipped_existing = LegacyImportCounts::default();
     let mut warnings = snapshot.warnings;
+
+    {
+        let db = product_store.db();
+        let conn = db.lock();
+        conn.execute_batch("SAVEPOINT legacy_import_tx;")
+            .map_err(|err| ProductError::Unavailable {
+                message: format!("failed to begin legacy import savepoint: {err}"),
+            })?;
+    }
 
     let import_res: ProductResult<()> = (|| {
         let mut known_project_ids: BTreeSet<String> = product_store
@@ -487,31 +527,97 @@ pub fn execute_legacy_import(
             }
         }
 
-        // 5. Legacy memories (stored durably & idempotently in product_entities under legacy_memory)
+        // 5. Legacy memories -> durable `product_memories` table (plus legacy_memory provenance)
+        {
+            let db = product_store.db();
+            let conn = db.lock();
+            conn.execute_batch(PRODUCT_MEMORIES_SCHEMA).map_err(|err| {
+                ProductError::Unavailable {
+                    message: format!("failed to ensure product_memories schema: {err}"),
+                }
+            })?;
+        }
         for row in &snapshot.memories {
+            let scope = match row.scope.trim().to_ascii_lowercase().as_str() {
+                "project"
+                    if row
+                        .project_id
+                        .as_deref()
+                        .is_some_and(|pid| known_project_ids.contains(pid)) =>
+                {
+                    "project"
+                }
+                "task" => "task",
+                _ => "global",
+            };
+            let project_id = if scope == "project" {
+                row.project_id
+                    .as_deref()
+                    .filter(|pid| known_project_ids.contains(*pid))
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            let content_text = if row.content.trim().is_empty() {
+                row.key.trim().to_owned()
+            } else {
+                row.content.trim().to_owned()
+            };
+            let title = if !row.key.trim().is_empty() {
+                row.key.trim().to_owned()
+            } else {
+                content_text.chars().take(60).collect::<String>()
+            };
+            let ts_ms = normalize_legacy_timestamp_ms(row.created_at);
+            let inserted_memory = {
+                let db = product_store.db();
+                let conn = db.lock();
+                let affected = conn
+                    .execute(
+                        "INSERT OR IGNORE INTO product_memories
+                         (id, scope, project_id, task_id, title, content, tags_json, source, created_at_ms, updated_at_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        params![
+                            row.id,
+                            scope,
+                            project_id,
+                            Option::<String>::None,
+                            title,
+                            content_text,
+                            serde_json::to_string(&vec![LEGACY_SOURCE_LABEL]).unwrap_or_else(|_| "[]".into()),
+                            "manual",
+                            ts_ms,
+                            ts_ms,
+                        ],
+                    )
+                    .map_err(|err| ProductError::Unavailable {
+                        message: format!("failed to insert legacy memory `{}`: {err}", row.id),
+                    })?;
+                affected > 0
+            };
             let payload = json!({
                 "id": row.id,
-                "scope": row.scope,
+                "scope": scope,
                 "key": row.key,
                 "content": row.content,
                 "projectId": row.project_id,
                 "createdAt": row.created_at,
                 "legacySource": LEGACY_SOURCE_LABEL,
             });
-            let inserted = insert_aux_entity_idempotent(
+            let _ = insert_aux_entity_idempotent(
                 product_store,
                 LEGACY_MEMORY_ENTITY_KIND,
                 &row.id,
                 &payload,
             )?;
-            if inserted {
+            if inserted_memory {
                 imported.memories += 1;
             } else {
                 skipped_existing.memories += 1;
             }
         }
 
-        // 6. Legacy automations -> ProductWorkflow entities
+        // 6. Legacy automations -> ProductWorkflow entities (compatible with AutomationService)
         let existing_workflows: BTreeSet<String> = product_store
             .list_entities(ProductEntityKind::Workflow)?
             .into_iter()
@@ -538,11 +644,19 @@ pub fn execute_legacy_import(
             } else {
                 row.name.trim().to_owned()
             };
+            let interval_secs = parse_legacy_schedule_secs(row.schedule.as_deref());
+            let valid_project_id = row
+                .project_id
+                .as_deref()
+                .filter(|pid| known_project_ids.contains(*pid));
+            let prompt = row.prompt.clone().unwrap_or_default();
             let definition_ref = json!({
                 "legacySource": LEGACY_SOURCE_LABEL,
                 "schedule": row.schedule,
-                "prompt": row.prompt,
-                "projectId": row.project_id,
+                "interval_secs": interval_secs,
+                "interval_ms": interval_secs.saturating_mul(1000),
+                "prompt": prompt,
+                "project_id": valid_project_id,
             })
             .to_string();
             let workflow = ProductWorkflow {
@@ -563,6 +677,21 @@ pub fn execute_legacy_import(
 
         Ok(())
     })();
+
+    {
+        let db = product_store.db();
+        let conn = db.lock();
+        if import_res.is_ok() {
+            conn.execute_batch("RELEASE SAVEPOINT legacy_import_tx;")
+                .map_err(|err| ProductError::Unavailable {
+                    message: format!("failed to commit legacy import savepoint: {err}"),
+                })?;
+        } else {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT legacy_import_tx; RELEASE SAVEPOINT legacy_import_tx;",
+            );
+        }
+    }
 
     let finished_at = now_iso_timestamp();
     match import_res {
@@ -610,6 +739,119 @@ pub fn list_migration_runs(
     product_store: &SqliteProductStore,
 ) -> ProductResult<Vec<MigrationRunRecord>> {
     product_store.list_migration_runs()
+}
+
+/// Lists imported legacy messages bound to `task_id` in chronological order.
+pub fn list_legacy_messages_for_task(
+    product_store: &SqliteProductStore,
+    task_id: &str,
+) -> ProductResult<Vec<LegacyImportedMessage>> {
+    list_legacy_messages_for_task_on_db(&product_store.db(), task_id)
+}
+
+pub(crate) fn list_legacy_messages_for_task_on_db(
+    db: &crate::Db,
+    task_id: &str,
+) -> ProductResult<Vec<LegacyImportedMessage>> {
+    let conn = db.lock();
+    let mut stmt = conn
+        .prepare(
+            r#"SELECT payload_json FROM product_entities
+               WHERE kind = ?1 ORDER BY id ASC"#,
+        )
+        .map_err(|err| ProductError::Unavailable {
+            message: format!("failed to query legacy messages: {err}"),
+        })?;
+    let rows = stmt
+        .query_map(params![LEGACY_MESSAGE_ENTITY_KIND], |row| {
+            let payload_json: String = row.get(0)?;
+            Ok(payload_json)
+        })
+        .map_err(|err| ProductError::Unavailable {
+            message: format!("failed to map legacy messages: {err}"),
+        })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let json_str = row.map_err(|err| ProductError::Unavailable {
+            message: format!("failed to decode legacy message row: {err}"),
+        })?;
+        if let Ok(msg) = serde_json::from_str::<LegacyImportedMessage>(&json_str)
+            && msg.task_id.as_deref() == Some(task_id)
+            && !msg.content.trim().is_empty()
+        {
+            out.push(msg);
+        }
+    }
+    out.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(out)
+}
+
+fn normalize_legacy_timestamp_ms(raw: i64) -> i64 {
+    if raw <= 0 {
+        return SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+    }
+    if raw < 10_000_000_000 {
+        raw.saturating_mul(1000)
+    } else {
+        raw
+    }
+}
+
+fn parse_legacy_schedule_secs(raw: Option<&str>) -> u64 {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 3600;
+    };
+    let normalized = raw
+        .strip_prefix("interval:")
+        .or_else(|| raw.strip_prefix("every:"))
+        .unwrap_or(raw)
+        .trim()
+        .to_ascii_lowercase();
+    if let Ok(secs) = normalized.parse::<u64>() {
+        return secs.max(1);
+    }
+    if let Some(num) = normalized
+        .strip_suffix('s')
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        return num.max(1);
+    }
+    if let Some(num) = normalized
+        .strip_suffix('m')
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        return num.saturating_mul(60).max(1);
+    }
+    if let Some(num) = normalized
+        .strip_suffix('h')
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        return num.saturating_mul(3600).max(1);
+    }
+    if let Some(num) = normalized
+        .strip_suffix('d')
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        return num.saturating_mul(86_400).max(1);
+    }
+    // Simple 5-field cron step in minutes (`*/N * * * *`)
+    let parts: Vec<&str> = normalized.split_whitespace().collect();
+    if parts.len() == 5
+        && let Some(mins) = parts[0]
+            .strip_prefix("*/")
+            .and_then(|v| v.parse::<u64>().ok())
+        && parts[1] == "*"
+    {
+        return mins.saturating_mul(60).max(60);
+    }
+    3600
 }
 
 fn record_migration_run(

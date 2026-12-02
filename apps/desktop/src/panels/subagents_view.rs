@@ -13,8 +13,8 @@ use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
 
 use crate::panels::vertical_fill_scroll;
 use crate::store::{
-    DomainItemRowStoreFields, SubagentRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
-    WorkbenchTab,
+    DomainItemRowStoreFields, SubagentRowStoreFields, SubagentTranscriptRowStoreFields,
+    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
 };
 use crate::view::DesktopMessage;
 
@@ -167,6 +167,27 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         })
                         .compact(true),
                         {
+                            let detail_id = node.subagent_id().get_untracked();
+                            let detail_id_label = detail_id.clone();
+                            widget(
+                                Button::new("查看详情")
+                                    .kind(ButtonKind::Text)
+                                    .size(ControlSize::Small),
+                            )
+                            .label(move || {
+                                if store.expanded_subagent_id().get() == detail_id_label {
+                                    String::from("收起详情")
+                                } else {
+                                    String::from("查看详情")
+                                }
+                            })
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::ToggleSubagentTranscript(
+                                    detail_id.clone(),
+                                ));
+                            })
+                        },
+                        {
                             let abort_id = node.subagent_id().get_untracked();
                             when(
                                 move || {
@@ -194,6 +215,52 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         .value(move || format!("父级事件: {}", node.parent_event_id().get()))
                         .visible(move || !node.parent_event_id().get().is_empty()),
                     text(node.summary()).foreground(Some(SemanticColorRole::Muted)),
+                    {
+                        let expanded_match_id = node.subagent_id().get_untracked();
+                        when(
+                            move || store.expanded_subagent_id().get() == expanded_match_id,
+                            move || {
+                                widget(
+                                    Stack::column(space::XS)
+                                        .padding_xy(space::LG, space::MD)
+                                        .surface(SemanticColorRole::Subtle)
+                                        .border(SemanticColorRole::BorderSoft, 1.0)
+                                        .radius(RadiusTier::Sm)
+                                        .min_width(LengthSpec::Px(0.0)),
+                                )
+                                .children((
+                                    when(
+                                        move || store.active_subagent_transcript().is_empty(),
+                                        || {
+                                            text("暂无详细对话与执行记录")
+                                                .foreground(Some(SemanticColorRole::Muted))
+                                        },
+                                    ),
+                                    store
+                                        .active_subagent_transcript()
+                                        .keyed(|row| row.id.clone())
+                                        .each(|row| {
+                                            widget(
+                                                Stack::column(space::XXS)
+                                                    .min_width(LengthSpec::Px(0.0)),
+                                            )
+                                            .children(
+                                                (
+                                                    status_badge(move || {
+                                                        Arc::<str>::from(row.role().get())
+                                                    })
+                                                    .tone(StatusTone::Neutral)
+                                                    .compact(true),
+                                                    text(row.content())
+                                                        .foreground(Some(SemanticColorRole::Text)),
+                                                ),
+                                            )
+                                        })
+                                        .gap(space::SM),
+                                ))
+                            },
+                        )
+                    },
                 ))
             })
             .gap(space::MD),

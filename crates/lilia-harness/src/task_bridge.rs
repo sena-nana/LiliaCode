@@ -7,9 +7,10 @@ use lilia_contracts::{
 };
 use lilia_storage::ProductRepository;
 use mutsuki_agent_contracts::{
-    AGENT_MESSAGE_CONTEXT_INJECTIONS_META, AgentContentPart, AgentEvent, AgentMessage,
-    AgentPermissionMode, AgentRole, AgentRunRequest, AgentRunResult, AgentRunStatus, AgentSession,
-    InteractionRequest, InteractionResolution, PermissionDecision, PermissionRequest,
+    AGENT_MESSAGE_CONTEXT_INJECTIONS_META, AgentContentPart, AgentEvent, AgentEventEnvelope,
+    AgentEventMeta, AgentMessage, AgentPermissionMode, AgentRole, AgentRunRequest, AgentRunResult,
+    AgentRunStatus, AgentSession, InteractionRequest, InteractionResolution, PermissionDecision,
+    PermissionRequest,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -172,9 +173,70 @@ impl<'a> LiliaTaskBridge<'a> {
             return Ok(session);
         }
 
-        let session = self
+        let mut session = self
             .engine
             .create_session(&target_profile_id, Some(task.title.clone()))?;
+        if let Ok(legacy_msgs) = self.product_store.list_legacy_messages_for_task(task_id)
+            && !legacy_msgs.is_empty()
+        {
+            let mut hydrated_messages = Vec::with_capacity(legacy_msgs.len());
+            let mut hydrated_events = Vec::with_capacity(legacy_msgs.len());
+            let mut seq: u64 = 0;
+            let mut current_turn_id = String::from("legacy-turn-0");
+            let mut has_user = false;
+            for (idx, msg) in legacy_msgs.iter().enumerate() {
+                let role_lower = msg.role.trim().to_ascii_lowercase();
+                if role_lower == "assistant" {
+                    hydrated_messages.push(AgentMessage::assistant(msg.content.clone()));
+                    seq += 1;
+                    hydrated_events.push(AgentEventEnvelope {
+                        session_id: session.session_id.clone(),
+                        sequence: seq,
+                        meta: AgentEventMeta::new(
+                            format!("legacy-msg:{seq}:{}", msg.id),
+                            "legacy_lilia_db",
+                        )
+                        .with_turn(current_turn_id.clone()),
+                        event: AgentEvent::FinalResponse {
+                            turn_id: current_turn_id.clone(),
+                            summary: msg.content.clone(),
+                            result: None,
+                        },
+                    });
+                } else if role_lower == "system" {
+                    hydrated_messages.push(AgentMessage::system(msg.content.clone()));
+                } else {
+                    has_user = true;
+                    current_turn_id = format!("legacy-turn-{idx}");
+                    hydrated_messages.push(AgentMessage::user(msg.content.clone()));
+                    seq += 1;
+                    hydrated_events.push(AgentEventEnvelope {
+                        session_id: session.session_id.clone(),
+                        sequence: seq,
+                        meta: AgentEventMeta::new(
+                            format!("legacy-msg:{seq}:{}", msg.id),
+                            "legacy_lilia_db",
+                        )
+                        .with_turn(current_turn_id.clone()),
+                        event: AgentEvent::UserMessage {
+                            turn_id: current_turn_id.clone(),
+                            content: msg.content.clone(),
+                            metadata: None,
+                        },
+                    });
+                }
+            }
+            if !hydrated_messages.is_empty()
+                && let Ok(updated) = self.engine.append_session_history(
+                    &session.session_id,
+                    hydrated_messages,
+                    hydrated_events,
+                    has_user,
+                )
+            {
+                session = updated;
+            }
+        }
         let binding = AgentSessionBinding {
             binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
             task_id: task.id.clone(),
@@ -241,20 +303,22 @@ impl<'a> LiliaTaskBridge<'a> {
         }
         let turn_id = format!("turn-{}", Uuid::new_v4());
         let session_id = session.session_id.clone();
-        let mut request = AgentRunRequest::new(session.profile_id, vec![user_message]);
+        let mut request = AgentRunRequest::new(session.profile_id.clone(), vec![user_message]);
         request.session_id = Some(session.session_id);
         request.turn_id = Some(turn_id.clone());
         request.permission_mode = self.effective_permission_mode_for_task(task_id);
         request.stream = true;
         request.provider_hint = self.engine.default_provider_id();
-        request.model = self.engine.active_default_model();
+        request.model = self.engine.effective_model_for_profile(&session.profile_id);
         match self.engine.run_turn(request) {
             Ok(result) => {
                 self.sync_task_status_from_run(task_id, &result.status)?;
                 if result.status == AgentRunStatus::Completed {
                     self.maybe_auto_extract_memories(task_id, prompt, &result);
                 }
-                self.fire_turn_end_hooks(&session_id, &turn_id, &result.status);
+                if is_terminal_run_status(&result.status) {
+                    self.fire_turn_end_hooks(&session_id, &turn_id, &result.status);
+                }
                 Ok(result)
             }
             Err(err @ HarnessError::Cancelled { .. }) => {
@@ -262,7 +326,10 @@ impl<'a> LiliaTaskBridge<'a> {
                 self.fire_turn_end_hooks(&session_id, &turn_id, &AgentRunStatus::Cancelled);
                 Err(err)
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                self.fire_turn_end_hooks(&session_id, &turn_id, &AgentRunStatus::Failed);
+                Err(err)
+            }
         }
     }
 
@@ -768,6 +835,7 @@ impl<'a> LiliaTaskBridge<'a> {
             }
         }
         let permission_mode = self.effective_permission_mode_for_task(task_id);
+        let last_user_prompt = last_user_prompt_from_session(&session);
         match self.engine.resolve_approval_with_profile(
             &session.session_id,
             &session.profile_id,
@@ -777,13 +845,23 @@ impl<'a> LiliaTaskBridge<'a> {
         ) {
             Ok(result) => {
                 self.sync_task_status_from_run(task_id, &result.status)?;
+                if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
+                    self.maybe_auto_extract_memories(task_id, &last_user_prompt, &result);
+                }
+                if is_terminal_run_status(&result.status) {
+                    self.fire_turn_end_hooks(&session.session_id, turn_id, &result.status);
+                }
                 Ok(result)
             }
             Err(err @ HarnessError::Cancelled { .. }) => {
                 let _ = self.sync_task_status_from_run(task_id, &AgentRunStatus::Cancelled);
+                self.fire_turn_end_hooks(&session.session_id, turn_id, &AgentRunStatus::Cancelled);
                 Err(err)
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                self.fire_turn_end_hooks(&session.session_id, turn_id, &AgentRunStatus::Failed);
+                Err(err)
+            }
         }
     }
 
@@ -837,6 +915,7 @@ impl<'a> LiliaTaskBridge<'a> {
             }
         }
         let permission_mode = self.effective_permission_mode_for_task(task_id);
+        let last_user_prompt = last_user_prompt_from_session(&session);
         match self.engine.resolve_interaction_with_profile(
             &session.session_id,
             &session.profile_id,
@@ -846,13 +925,23 @@ impl<'a> LiliaTaskBridge<'a> {
         ) {
             Ok(result) => {
                 self.sync_task_status_from_run(task_id, &result.status)?;
+                if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
+                    self.maybe_auto_extract_memories(task_id, &last_user_prompt, &result);
+                }
+                if is_terminal_run_status(&result.status) {
+                    self.fire_turn_end_hooks(&session.session_id, turn_id, &result.status);
+                }
                 Ok(result)
             }
             Err(err @ HarnessError::Cancelled { .. }) => {
                 let _ = self.sync_task_status_from_run(task_id, &AgentRunStatus::Cancelled);
+                self.fire_turn_end_hooks(&session.session_id, turn_id, &AgentRunStatus::Cancelled);
                 Err(err)
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                self.fire_turn_end_hooks(&session.session_id, turn_id, &AgentRunStatus::Failed);
+                Err(err)
+            }
         }
     }
 
@@ -973,6 +1062,23 @@ impl<'a> LiliaTaskBridge<'a> {
         }
         Ok(())
     }
+}
+
+fn is_terminal_run_status(status: &AgentRunStatus) -> bool {
+    matches!(
+        status,
+        AgentRunStatus::Completed | AgentRunStatus::Failed | AgentRunStatus::Cancelled
+    )
+}
+
+fn last_user_prompt_from_session(session: &AgentSession) -> String {
+    session
+        .messages
+        .iter()
+        .rev()
+        .find(|msg| msg.role == AgentRole::User)
+        .map(|msg| msg.content.trim().to_owned())
+        .unwrap_or_default()
 }
 
 fn is_default_task_title(title: &str) -> bool {

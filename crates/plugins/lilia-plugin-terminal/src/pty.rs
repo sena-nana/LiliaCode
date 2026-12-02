@@ -725,7 +725,15 @@ mod platform {
             si.startup_info.h_std_error = null_mut();
             si.lp_attribute_list = attr_list;
 
-            let mut cmd_utf16: Vec<u16> = shell.encode_utf16().chain(std::iter::once(0)).collect();
+            let formatted_shell = if shell.contains(' ') && !shell.starts_with('"') {
+                format!("\"{shell}\"")
+            } else {
+                shell.to_owned()
+            };
+            let mut cmd_utf16: Vec<u16> = formatted_shell
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
             let cwd_utf16: Vec<u16> = cwd
                 .as_os_str()
                 .to_string_lossy()

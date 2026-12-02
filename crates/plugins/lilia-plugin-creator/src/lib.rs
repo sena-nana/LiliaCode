@@ -100,6 +100,7 @@ pub struct CreatorPluginConfig {
     pub tools: ToolRegistry,
     pub mounted_context_providers: Vec<String>,
     pub runtime: Arc<CreatorPluginRuntime>,
+    pub on_live_reload: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl CreatorPluginConfig {
@@ -120,11 +121,17 @@ impl CreatorPluginConfig {
             tools,
             mounted_context_providers,
             runtime: Arc::new(CreatorPluginRuntime::new()),
+            on_live_reload: None,
         }
     }
 
     pub fn with_runtime(mut self, runtime: Arc<CreatorPluginRuntime>) -> Self {
         self.runtime = runtime;
+        self
+    }
+
+    pub fn with_on_live_reload(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_live_reload = Some(hook);
         self
     }
 }

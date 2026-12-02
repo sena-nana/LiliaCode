@@ -2096,6 +2096,13 @@ impl ProductRepository for SqliteProductStore {
         let _mutation = self.lock_mutation()?;
         SqliteProductStore::clear_bindings_for_task(self, task_id)
     }
+
+    fn list_legacy_messages_for_task(
+        &self,
+        task_id: &TaskId,
+    ) -> ProductResult<Vec<crate::LegacyImportedMessage>> {
+        crate::legacy_import::list_legacy_messages_for_task_on_db(&self.conn, task_id.as_str())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

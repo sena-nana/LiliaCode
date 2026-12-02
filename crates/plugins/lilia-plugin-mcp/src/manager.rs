@@ -232,6 +232,64 @@ impl McpManager {
             .collect())
     }
 
+    /// Updates the workspace root and reconciles active MCP connections with the newly merged
+    /// global + project configuration (disconnecting stale/disabled/project-changed servers and
+    /// best-effort connecting enabled servers).
+    pub fn sync_workspace_servers(&self, workspace_root: Option<PathBuf>) -> Vec<McpServerStatus> {
+        self.set_workspace_root(workspace_root);
+        let Ok(configured) = self.load_configured_servers() else {
+            return Vec::new();
+        };
+        let configured_map: BTreeMap<String, McpServerConfig> = configured
+            .iter()
+            .map(|cfg| (cfg.name.clone(), cfg.clone()))
+            .collect();
+
+        let to_disconnect: Vec<String> = self
+            .connections
+            .lock()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|(name, entry)| match configured_map.get(*name) {
+                        None => true,
+                        Some(new_cfg) => !new_cfg.enabled || new_cfg != &entry.config,
+                    })
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for name in to_disconnect {
+            let _ = self.disconnect_server(&name);
+        }
+
+        let mut statuses = Vec::with_capacity(configured.len());
+        for server in configured {
+            if !server.enabled {
+                statuses.push(status_from_parts(&server, None, None));
+                continue;
+            }
+            let already_connected = self
+                .connections
+                .lock()
+                .ok()
+                .is_some_and(|guard| guard.contains_key(&server.name));
+            if already_connected {
+                if let Ok(guard) = self.connections.lock()
+                    && let Some(entry) = guard.get(&server.name)
+                {
+                    statuses.push(status_from_parts(&server, Some(entry), None));
+                }
+                continue;
+            }
+            match self.connect_server(&server.name) {
+                Ok(status) => statuses.push(status),
+                Err(err) => statuses.push(status_from_parts(&server, None, Some(err.to_string()))),
+            }
+        }
+        statuses
+    }
+
     /// Returns Mutsuki [`AgentToolDescriptor`] entries for every tool on every connected MCP server,
     /// namespaced as `mcp.<server>.<tool>` in deterministic sorted order.
     pub fn tool_descriptors(&self) -> Vec<AgentToolDescriptor> {

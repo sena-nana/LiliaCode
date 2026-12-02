@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lilia_harness::{
-    BrowserHostDecision, BrowserHostRequestKind, BrowserScope, HarnessError, ProjectId, TaskId,
+    BrowserHostDecision, BrowserHostRequestKind, BrowserOperation, BrowserScope, BrowserState,
+    HarnessError, ProjectId, TaskId, is_opaque_browser_resource_ref,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -33,10 +34,9 @@ impl LiliaDesktopApp {
         let store = session.store;
         self.harness.browser_human_takeover(scope)?;
         self.sync_browser(store);
-        store.status_text().set(format!(
-            "Human control active for browser tab `{}`",
-            scope.tab_id
-        ));
+        store
+            .status_text()
+            .set(format!("已接管浏览器标签页 `{}`", scope.tab_id));
         cx.flush_reactive()?;
         Ok(())
     }
@@ -53,10 +53,9 @@ impl LiliaDesktopApp {
         let store = session.store;
         self.harness.browser_human_resume(scope)?;
         self.sync_browser(store);
-        store.status_text().set(format!(
-            "Agent control resumed for browser tab `{}`",
-            scope.tab_id
-        ));
+        store
+            .status_text()
+            .set(format!("已恢复代理控制标签页 `{}`", scope.tab_id));
         cx.flush_reactive()?;
         Ok(())
     }
@@ -110,7 +109,11 @@ impl LiliaDesktopApp {
         if store.browser_backend_label().get_untracked() != backend_label {
             store.browser_backend_label().set(backend_label);
         }
-        let tabs: Vec<BrowserTabRow> = browser_tab_rows_from_states(&self.harness.browser_states());
+        let mut tabs: Vec<BrowserTabRow> =
+            browser_tab_rows_from_states(&self.harness.browser_states());
+        for tab in &mut tabs {
+            tab.screenshot_artifact = self.resolve_browser_screenshot_ref(&tab.screenshot_artifact);
+        }
         if store.browser_tabs().get_untracked() != tabs {
             store.browser_tabs().set(tabs);
         }
@@ -410,7 +413,20 @@ impl LiliaDesktopApp {
         })
     }
 
-    fn sync_browser_viewport(
+    fn resolve_browser_screenshot_ref(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        if is_opaque_browser_resource_ref(trimmed)
+            && let Ok(path) = self.harness.browser_resolve_screenshot_path(trimmed)
+        {
+            return path.to_string_lossy().into_owned();
+        }
+        trimmed.to_owned()
+    }
+
+    pub(super) fn sync_browser_viewport(
         &self,
         store: Store<WorkbenchStore>,
         preferred_scope: Option<&BrowserScope>,
@@ -492,10 +508,109 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
+    fn active_or_next_browser_scope(
+        &self,
+        store: Store<WorkbenchStore>,
+    ) -> Result<BrowserScope, DesktopError> {
+        let tabs = store.browser_tabs().get_untracked();
+        let active_key = store.active_browser_tab_key().get_untracked();
+        if let Some(tab) = tabs
+            .iter()
+            .find(|t| t.key == active_key)
+            .or_else(|| tabs.first())
+            && let (Ok(project_id), Ok(task_id)) =
+                (ProjectId::new(&tab.project_id), TaskId::new(&tab.task_id))
+        {
+            return Ok(BrowserScope {
+                project_id,
+                task_id,
+                tab_id: tab.tab_id.clone(),
+            });
+        }
+        self.next_browser_scope(store)
+    }
+
+    fn apply_browser_host_outcome(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        scope: &BrowserScope,
+        result: Result<BrowserState, String>,
+        toast_on_success: Option<String>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        match result {
+            Ok(_) => {
+                self.sync_browser_viewport(store, Some(scope));
+                if let Some(msg) = toast_on_success {
+                    self.show_toast(store, "success", msg);
+                }
+            }
+            Err(err) => {
+                self.sync_browser_viewport(store, Some(scope));
+                self.show_toast(store, "error", err);
+            }
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    fn dispatch_browser_host_op(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        scope: BrowserScope,
+        operation: BrowserOperation,
+        toast_on_success: Option<String>,
+    ) -> Result<(), DesktopError> {
+        let auto_screenshot = !matches!(operation, BrowserOperation::Screenshot);
+        if let Some(ctx) = context {
+            let sessions = self.harness.browser_sessions();
+            let dispatch_ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let mut res = sessions.host_execute(&scope, operation);
+                if auto_screenshot && let Ok(state) = res {
+                    res = Ok(sessions.host_screenshot(&scope).unwrap_or(state));
+                }
+                dispatch_ctx.dispatch(DesktopMessage::BrowserHostResult {
+                    scope,
+                    result: res.map_err(|err| err.to_string()),
+                    toast_on_success,
+                });
+            });
+            return Ok(());
+        }
+        let mut res = self.harness.browser_host_execute(&scope, operation);
+        if auto_screenshot && let Ok(state) = res {
+            res = Ok(self
+                .harness
+                .browser_host_screenshot(&scope)
+                .unwrap_or(state));
+        }
+        let state = res?;
+        self.apply_browser_host_outcome(window_id, cx, &scope, Ok(state), toast_on_success)
+    }
+
+    pub fn handle_browser_host_result(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        scope: &BrowserScope,
+        result: Result<BrowserState, String>,
+        toast_on_success: Option<String>,
+    ) -> Result<(), DesktopError> {
+        self.apply_browser_host_outcome(window_id, cx, scope, result, toast_on_success)
+    }
+
     pub fn browser_host_navigate(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
@@ -514,91 +629,163 @@ impl LiliaDesktopApp {
         } else {
             format!("https://{trimmed}")
         };
-        let tabs = store.browser_tabs().get_untracked();
-        let active_key = store.active_browser_tab_key().get_untracked();
-        let scope = tabs
-            .iter()
-            .find(|t| t.key == active_key)
-            .or_else(|| tabs.first())
-            .and_then(|t| {
-                Some(BrowserScope {
-                    project_id: ProjectId::new(&t.project_id).ok()?,
-                    task_id: TaskId::new(&t.task_id).ok()?,
-                    tab_id: t.tab_id.clone(),
-                })
-            })
-            .unwrap_or(self.next_browser_scope(store)?);
-        self.harness
-            .browser_host_navigate(&scope, &normalized_url)?;
-        self.sync_browser_viewport(store, Some(&scope));
-        self.show_toast(store, "info", format!("已打开页面：{normalized_url}"));
-        cx.flush_reactive()?;
-        Ok(())
+        let scope = self.active_or_next_browser_scope(store)?;
+        self.dispatch_browser_host_op(
+            window_id,
+            cx,
+            context,
+            scope,
+            BrowserOperation::Navigate {
+                url: normalized_url.clone(),
+            },
+            Some(format!("已打开页面：{normalized_url}")),
+        )
     }
 
     pub fn browser_host_back(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
         scope: &BrowserScope,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
-            return Ok(());
-        };
-        let store = session.store;
-        self.harness.browser_host_back(scope)?;
-        self.sync_browser_viewport(store, Some(scope));
-        cx.flush_reactive()?;
-        Ok(())
+        self.dispatch_browser_host_op(
+            window_id,
+            cx,
+            context,
+            scope.clone(),
+            BrowserOperation::Back,
+            None,
+        )
     }
 
     pub fn browser_host_forward(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
         scope: &BrowserScope,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
-            return Ok(());
-        };
-        let store = session.store;
-        self.harness.browser_host_forward(scope)?;
-        self.sync_browser_viewport(store, Some(scope));
-        cx.flush_reactive()?;
-        Ok(())
+        self.dispatch_browser_host_op(
+            window_id,
+            cx,
+            context,
+            scope.clone(),
+            BrowserOperation::Forward,
+            None,
+        )
     }
 
     pub fn browser_host_reload(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
         scope: &BrowserScope,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
-            return Ok(());
-        };
-        let store = session.store;
-        self.harness.browser_host_reload(scope)?;
-        self.sync_browser_viewport(store, Some(scope));
-        cx.flush_reactive()?;
-        Ok(())
+        self.dispatch_browser_host_op(
+            window_id,
+            cx,
+            context,
+            scope.clone(),
+            BrowserOperation::Reload,
+            None,
+        )
     }
 
     pub fn browser_host_screenshot(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
         scope: &BrowserScope,
+    ) -> Result<(), DesktopError> {
+        self.dispatch_browser_host_op(
+            window_id,
+            cx,
+            context,
+            scope.clone(),
+            BrowserOperation::Screenshot,
+            Some(String::from("已保存当前页面截图")),
+        )
+    }
+
+    pub fn browser_host_click(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
-        self.harness.browser_host_screenshot(scope)?;
-        self.sync_browser_viewport(store, Some(scope));
-        self.show_toast(store, "success", "已保存当前页面截图");
-        cx.flush_reactive()?;
-        Ok(())
+        let target = store.browser_click_target().get_untracked();
+        let trimmed = target.trim().to_owned();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let scope = self.active_or_next_browser_scope(store)?;
+        self.dispatch_browser_host_op(
+            window_id,
+            cx,
+            context,
+            scope,
+            BrowserOperation::Click { target: trimmed },
+            Some(String::from("已触发页面点击")),
+        )
+    }
+
+    pub fn browser_host_type(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let target = store.browser_type_target().get_untracked();
+        let text = store.browser_type_text().get_untracked();
+        if target.trim().is_empty() {
+            return Ok(());
+        }
+        let scope = self.active_or_next_browser_scope(store)?;
+        self.dispatch_browser_host_op(
+            window_id,
+            cx,
+            context,
+            scope,
+            BrowserOperation::Type {
+                target: target.trim().to_owned(),
+                text,
+            },
+            Some(String::from("已输入网页内容")),
+        )
+    }
+
+    pub fn browser_host_scroll(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        x: i32,
+        y: i32,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let scope = self.active_or_next_browser_scope(store)?;
+        self.dispatch_browser_host_op(
+            window_id,
+            cx,
+            context,
+            scope,
+            BrowserOperation::Scroll { x, y },
+            None,
+        )
     }
 
     pub fn browser_approve_host_request(

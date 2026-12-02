@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use lilia_harness::{
     AgentMessage, AgentRole, BrowserControl, BrowserHostRequest, BrowserHostRequestKind,
@@ -434,6 +434,13 @@ impl SubagentRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct SubagentTranscriptRow {
+    pub id: String,
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct DomainItemRow {
     pub id: String,
     pub kind: String,
@@ -730,11 +737,12 @@ pub struct WorkbenchStore {
     pub composer_attachments: Vec<ComposerAttachmentRow>,
     pub file_drag_hovering: bool,
     pub composer_popup_dismissed: bool,
+    pub composer_popup_selected: usize,
     pub discovered_skills: Vec<ComposerSkillRow>,
     pub plan_mode_enabled: bool,
     pub pending_ask_users: Vec<AskUserCardRow>,
     pub ask_user_selected: Vec<String>,
-    pub ask_user_free_text: String,
+    pub ask_user_free_texts: BTreeMap<String, String>,
     pub pending_plan_reviews: Vec<PlanReviewCardRow>,
     pub plan_revision_feedback: String,
     pub provider_ready: bool,
@@ -794,6 +802,7 @@ pub struct WorkbenchStore {
     pub draft_plugin_id: String,
     pub draft_plugin_name: String,
     pub draft_plugin_description: String,
+    pub draft_plugin_kind: String,
     pub browser_available: bool,
     pub browser_backend_label: String,
     pub browser_tabs: Vec<BrowserTabRow>,
@@ -833,6 +842,7 @@ pub struct WorkbenchStore {
     pub draft_new_file_path: String,
     // M9 Diff review & commit state
     pub diff_view_staged: bool,
+    pub staged_diff_truncated: bool,
     pub staged_diff_files: Vec<DiffFileRow>,
     pub draft_commit_message: String,
     // M9 Dual-Track Terminal state
@@ -848,11 +858,16 @@ pub struct WorkbenchStore {
     pub live_terminal_stdout: String,
     pub live_terminal_stderr: String,
     pub live_terminal_elapsed_ms: u64,
+    pub expanded_subagent_id: String,
+    pub active_subagent_transcript: Vec<SubagentTranscriptRow>,
     // M9 Browser interactive controls
     pub browser_address_input: String,
     pub active_browser_tab_key: String,
     pub browser_page_excerpt: String,
     pub browser_viewport_screenshot: String,
+    pub browser_click_target: String,
+    pub browser_type_target: String,
+    pub browser_type_text: String,
     // M10 Memories, Automations, Legacy Import, Custom Profiles & System Tray
     pub custom_profiles: Vec<CustomProfileRow>,
     pub active_profile_name: String,
@@ -914,11 +929,12 @@ impl WorkbenchStore {
             composer_attachments: Vec::new(),
             file_drag_hovering: false,
             composer_popup_dismissed: false,
+            composer_popup_selected: 0,
             discovered_skills: Vec::new(),
             plan_mode_enabled: false,
             pending_ask_users: Vec::new(),
             ask_user_selected: Vec::new(),
-            ask_user_free_text: String::new(),
+            ask_user_free_texts: BTreeMap::new(),
             pending_plan_reviews: Vec::new(),
             plan_revision_feedback: String::new(),
             provider_ready: false,
@@ -978,6 +994,7 @@ impl WorkbenchStore {
             draft_plugin_id: String::new(),
             draft_plugin_name: String::new(),
             draft_plugin_description: String::new(),
+            draft_plugin_kind: String::from("rust_crate"),
             browser_available: false,
             browser_backend_label: format_browser_backend_label(false, "unavailable"),
             browser_tabs: Vec::new(),
@@ -1015,6 +1032,7 @@ impl WorkbenchStore {
             new_file_form_open: false,
             draft_new_file_path: String::new(),
             diff_view_staged: false,
+            staged_diff_truncated: false,
             staged_diff_files: Vec::new(),
             draft_commit_message: String::new(),
             terminal_subtab: String::from("interactive"),
@@ -1029,10 +1047,15 @@ impl WorkbenchStore {
             live_terminal_stdout: String::new(),
             live_terminal_stderr: String::new(),
             live_terminal_elapsed_ms: 0,
+            expanded_subagent_id: String::new(),
+            active_subagent_transcript: Vec::new(),
             browser_address_input: String::from("https://"),
             active_browser_tab_key: String::new(),
             browser_page_excerpt: String::new(),
             browser_viewport_screenshot: String::new(),
+            browser_click_target: String::new(),
+            browser_type_target: String::new(),
+            browser_type_text: String::new(),
             custom_profiles: Vec::new(),
             active_profile_name: String::new(),
             draft_profile_name: String::new(),
@@ -1123,11 +1146,12 @@ impl WorkbenchStore {
             composer_attachments: Vec::new(),
             file_drag_hovering: false,
             composer_popup_dismissed: false,
+            composer_popup_selected: 0,
             discovered_skills: Vec::new(),
             plan_mode_enabled: false,
             pending_ask_users: Vec::new(),
             ask_user_selected: Vec::new(),
-            ask_user_free_text: String::new(),
+            ask_user_free_texts: BTreeMap::new(),
             pending_plan_reviews: Vec::new(),
             plan_revision_feedback: String::new(),
             provider_ready,
@@ -1189,6 +1213,7 @@ impl WorkbenchStore {
             draft_plugin_id: String::new(),
             draft_plugin_name: String::new(),
             draft_plugin_description: String::new(),
+            draft_plugin_kind: String::from("rust_crate"),
             browser_available: false,
             browser_backend_label: format_browser_backend_label(false, "unavailable"),
             browser_tabs: Vec::new(),
@@ -1226,6 +1251,7 @@ impl WorkbenchStore {
             new_file_form_open: false,
             draft_new_file_path: String::new(),
             diff_view_staged: false,
+            staged_diff_truncated: false,
             staged_diff_files: Vec::new(),
             draft_commit_message: String::new(),
             terminal_subtab: String::from("interactive"),
@@ -1240,10 +1266,15 @@ impl WorkbenchStore {
             live_terminal_stdout: String::new(),
             live_terminal_stderr: String::new(),
             live_terminal_elapsed_ms: 0,
+            expanded_subagent_id: String::new(),
+            active_subagent_transcript: Vec::new(),
             browser_address_input: String::from("https://"),
             active_browser_tab_key: String::new(),
             browser_page_excerpt: String::new(),
             browser_viewport_screenshot: String::new(),
+            browser_click_target: String::new(),
+            browser_type_target: String::new(),
+            browser_type_text: String::new(),
             custom_profiles: Vec::new(),
             active_profile_name: String::new(),
             draft_profile_name: String::new(),
@@ -1678,7 +1709,7 @@ pub fn user_plugin_rows_from_summaries(plugins: &[UserPluginSummary]) -> Vec<Use
 
 pub fn format_browser_backend_label(available: bool, backend_name: &str) -> String {
     if !available || backend_name.trim().is_empty() || backend_name == "unavailable" {
-        String::from("Unavailable (no native WebSurface attached)")
+        String::from("未连接可用浏览器")
     } else {
         backend_name.to_owned()
     }

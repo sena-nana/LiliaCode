@@ -147,8 +147,12 @@ pub fn list_custom_profiles(
         let Ok(safe_name) = validate_custom_profile_name(stem) else {
             continue;
         };
-        let raw = std::fs::read_to_string(&path)?;
-        let spec: LiliaProfileSpec = serde_json::from_str(&raw)?;
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(spec) = serde_json::from_str::<LiliaProfileSpec>(&raw) else {
+            continue;
+        };
         out.push(NamedCustomProfile {
             name: safe_name,
             spec,

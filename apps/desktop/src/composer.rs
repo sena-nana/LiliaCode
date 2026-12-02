@@ -10,6 +10,7 @@ use lilia_platform::ClipboardImage;
 use crate::store::{ComposerAttachmentRow, ComposerSkillRow, WorkspaceFileEntryRow};
 
 pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+pub const MAX_MENTION_FILE_BYTES: usize = 32 * 1024;
 const ATTACHMENTS_SUBDIR: &str = "artifacts/attachments";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,6 +237,78 @@ pub fn format_prompt_with_attachments(
         ));
     }
     lines.join("\n")
+}
+
+/// Resolves `@rel_path` tokens referencing UTF-8 workspace files (bounded to 32 KiB per file)
+/// and appends `<file path="...">` context blocks without mutating the visible draft.
+pub fn expand_workspace_mentions(prompt: &str, workspace_root: Option<&Path>) -> String {
+    let trimmed = prompt.trim();
+    let Some(root) = workspace_root else {
+        return trimmed.to_owned();
+    };
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return trimmed.to_owned();
+    };
+    let mut attached_blocks = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for raw_token in trimmed.split_whitespace() {
+        let Some(after_at) = raw_token.strip_prefix('@') else {
+            continue;
+        };
+        let rel = after_at.trim_end_matches([',', '.', ';', ':', ')', ']', '}']);
+        if rel.is_empty()
+            || rel.contains("..")
+            || Path::new(rel).is_absolute()
+            || !seen.insert(rel.to_owned())
+        {
+            continue;
+        }
+        let candidate = root.join(rel);
+        let Ok(canon_file) = fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !canon_file.starts_with(&canon_root) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&canon_file) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&canon_file) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let (snippet, truncated) = if text.len() > MAX_MENTION_FILE_BYTES {
+            let mut end = MAX_MENTION_FILE_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            (&text[..end], true)
+        } else {
+            (text, false)
+        };
+        let suffix = if truncated {
+            "\n... [truncated to 32 KiB]"
+        } else {
+            ""
+        };
+        attached_blocks.push(format!("<file path=\"{rel}\">\n{snippet}{suffix}\n</file>"));
+        if attached_blocks.len() >= 8 {
+            break;
+        }
+    }
+    if attached_blocks.is_empty() {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}\n\n{}", attached_blocks.join("\n\n"))
+    }
 }
 
 pub fn active_mention_query(draft: &str) -> Option<MentionQuery> {

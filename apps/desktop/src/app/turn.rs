@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -13,7 +14,9 @@ use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::StorePath;
 use nana_ui_platform::WindowId;
 
-use crate::composer::{attachments_to_content_parts, format_prompt_with_attachments};
+use crate::composer::{
+    attachments_to_content_parts, expand_workspace_mentions, format_prompt_with_attachments,
+};
 use crate::store::{
     AskUserCardRow, AskUserOptionRow, AskUserQuestionRow, PlanReviewCardRow, PlanStepRow,
     WorkbenchStoreStoreFields,
@@ -36,7 +39,7 @@ impl LiliaDesktopApp {
         if prompt.trim().is_empty() {
             store
                 .status_text()
-                .set(String::from("Enter a prompt before sending"));
+                .set(String::from("请先输入任务指令后再发送"));
             cx.flush_reactive()?;
             return Ok(());
         }
@@ -44,7 +47,7 @@ impl LiliaDesktopApp {
         if !self.harness.has_registered_provider() {
             store.provider_ready().set(false);
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
-                "No model provider configured (provider_unavailable)",
+                "尚未配置模型服务，请先在设置中添加模型服务",
             ))));
         }
 
@@ -57,10 +60,14 @@ impl LiliaDesktopApp {
             (current_project, current_task)
         };
 
+        let workspace_root = self.active_workspace_root(store)?;
+        let expanded_prompt = expand_workspace_mentions(&prompt, workspace_root.as_deref());
         let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
-        let result = self.harness.run_task_prompt(&parsed_task, prompt.trim())?;
+        let _result = self
+            .harness
+            .run_task_prompt(&parsed_task, &expanded_prompt)?;
         store.draft_prompt().set(String::new());
-        let status = format!("Turn completed ({:?})", result.status);
+        let status = String::from("本轮回复已完成");
         self.sync_store_from_harness(
             store,
             (!project_id.is_empty()).then_some(project_id.as_str()),
@@ -334,16 +341,26 @@ impl LiliaDesktopApp {
         let result =
             self.harness
                 .submit_task_approval(&parsed_task, &resolution.turn_id, vec![decision])?;
-        let verb = if resolution.approved {
-            "Approved"
-        } else {
-            "Rejected"
+        let status_label = match result.status {
+            lilia_harness::AgentRunStatus::WaitingApproval => "等待工具审批",
+            lilia_harness::AgentRunStatus::WaitingInteraction => "等待用户交互",
+            lilia_harness::AgentRunStatus::Cancelled => "已停止生成",
+            lilia_harness::AgentRunStatus::Failed => "执行失败",
+            lilia_harness::AgentRunStatus::BudgetExceeded => "已达到预算上限",
+            lilia_harness::AgentRunStatus::Completed => "已处理",
         };
         self.sync_store_from_harness(
             store,
             (!current_project.is_empty()).then_some(current_project.as_str()),
             Some(&current_task),
-            Some(format!("{verb} action ({:?})", result.status)),
+            Some(format!(
+                "{}：{status_label}",
+                if resolution.approved {
+                    "已批准操作"
+                } else {
+                    "已拒绝操作"
+                }
+            )),
         )?;
         cx.flush_reactive()?;
         Ok(())
@@ -425,6 +442,22 @@ impl LiliaDesktopApp {
         store.live_terminal_stderr().set(String::new());
         store.live_terminal_elapsed_ms().set(0);
         cx.flush_reactive()?;
+        self.publish_desktop_remote_event(
+            "turn.started",
+            &task_id,
+            serde_json::json!({
+                "taskId": task_id,
+                "status": "running",
+            }),
+        );
+        self.publish_desktop_remote_event(
+            "task.updated",
+            &task_id,
+            serde_json::json!({
+                "taskId": task_id,
+                "status": "running",
+            }),
+        );
 
         let turn_executor = self.harness.turn_executor();
         let dispatch_ctx = context.clone();
@@ -551,9 +584,19 @@ impl LiliaDesktopApp {
             let finished = match outcome {
                 Ok(run) => DesktopMessage::TurnFinished {
                     task_id,
-                    status_note: Some(format!("Turn completed ({:?})", run.status)),
+                    status_note: Some(
+                        match run.status {
+                            lilia_harness::AgentRunStatus::WaitingApproval => "等待工具审批",
+                            lilia_harness::AgentRunStatus::WaitingInteraction => "等待用户交互",
+                            lilia_harness::AgentRunStatus::Cancelled => "已停止生成",
+                            lilia_harness::AgentRunStatus::Failed => "执行失败",
+                            lilia_harness::AgentRunStatus::BudgetExceeded => "已达到预算上限",
+                            lilia_harness::AgentRunStatus::Completed => "本轮回复已完成",
+                        }
+                        .to_owned(),
+                    ),
                     error: None,
-                    cancelled: false,
+                    cancelled: matches!(run.status, lilia_harness::AgentRunStatus::Cancelled),
                 },
                 Err(err) if err.is_cancelled() => DesktopMessage::TurnFinished {
                     task_id,
@@ -608,18 +651,20 @@ impl LiliaDesktopApp {
             return Ok(());
         }
 
-        let effective_prompt = format_prompt_with_attachments(&trimmed_raw, &attachments);
+        let workspace_root = self.active_workspace_root(store)?;
+        let expanded_raw = expand_workspace_mentions(&trimmed_raw, workspace_root.as_deref());
+        let effective_prompt = format_prompt_with_attachments(&expanded_raw, &attachments);
         if effective_prompt.trim().is_empty() {
             store
                 .status_text()
-                .set(String::from("Enter a prompt before sending"));
+                .set(String::from("请先输入任务指令后再发送"));
             cx.flush_reactive()?;
             return Ok(());
         }
         if !self.harness.has_registered_provider() {
             store.provider_ready().set(false);
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
-                "No model provider configured (provider_unavailable)",
+                "尚未配置模型服务，请先在设置中添加模型服务",
             ))));
         }
 
@@ -777,11 +822,14 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let selected_keys = store.ask_user_selected().get_untracked();
-        let free_text_raw = store.ask_user_free_text().get_untracked();
-        let answers = build_ask_user_answers(interaction_id, &form, &selected_keys, &free_text_raw);
+        let free_texts = store.ask_user_free_texts().get_untracked();
+        let answers = build_ask_user_answers(interaction_id, &form, &selected_keys, &free_texts);
         let turn_id = req.turn_id.clone();
         let resolution = build_ask_user_resolution(&req, answers);
-        store.ask_user_free_text().set(String::new());
+        let mut next_free_texts = free_texts;
+        let prefix = format!("{interaction_id}::");
+        next_free_texts.retain(|k, _| !k.starts_with(&prefix));
+        store.ask_user_free_texts().set(next_free_texts);
         store.ask_user_selected().set(Vec::new());
         self.spawn_turn_worker(
             window_id,
@@ -920,7 +968,10 @@ impl LiliaDesktopApp {
         };
         let turn_id = req.turn_id.clone();
         let resolution = cancel_interaction_resolution(&req, Some(String::from("用户取消了交互")));
-        store.ask_user_free_text().set(String::new());
+        let mut next_free_texts = store.ask_user_free_texts().get_untracked();
+        let prefix = format!("{interaction_id}::");
+        next_free_texts.retain(|k, _| !k.starts_with(&prefix));
+        store.ask_user_free_texts().set(next_free_texts);
         store.ask_user_selected().set(Vec::new());
         store.plan_revision_feedback().set(String::new());
         self.spawn_turn_worker(
@@ -980,6 +1031,22 @@ impl LiliaDesktopApp {
         )
     }
 
+    fn publish_desktop_remote_event(
+        &self,
+        event_type: &str,
+        task_id: &str,
+        payload: serde_json::Value,
+    ) {
+        if self.remote_bridge.is_some() {
+            self.harness.remote_manager().publish_event(
+                event_type,
+                (!task_id.is_empty()).then(|| task_id.to_owned()),
+                None,
+                payload,
+            );
+        }
+    }
+
     pub(super) fn handle_stream_reasoning_delta(
         &mut self,
         window_id: WindowId,
@@ -1002,6 +1069,11 @@ impl LiliaDesktopApp {
                 .streaming_status_label()
                 .set(String::from("正在思考..."));
         }
+        self.publish_desktop_remote_event(
+            "turn.event",
+            task_id,
+            serde_json::json!({ "kind": "reasoning.delta", "text": delta }),
+        );
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1023,6 +1095,11 @@ impl LiliaDesktopApp {
         let mut buf = store.streaming_reply_text().get_untracked();
         buf.push_str(delta);
         store.streaming_reply_text().set(buf);
+        self.publish_desktop_remote_event(
+            "turn.event",
+            task_id,
+            serde_json::json!({ "kind": "message.delta", "text": delta }),
+        );
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1042,6 +1119,12 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         store.streaming_status_label().set(note.to_owned());
+        let _ = self.sync_subagents_and_domain(store, task_id);
+        self.publish_desktop_remote_event(
+            "turn.event",
+            task_id,
+            serde_json::json!({ "kind": "status", "note": note }),
+        );
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1069,6 +1152,38 @@ impl LiliaDesktopApp {
         store.live_terminal_stdout().set(String::new());
         store.live_terminal_stderr().set(String::new());
         store.live_terminal_elapsed_ms().set(0);
+
+        let topic = if cancelled {
+            "turn.cancelled"
+        } else if error.is_some() {
+            "turn.failed"
+        } else {
+            "turn.completed"
+        };
+        let status_payload = if cancelled {
+            "cancelled"
+        } else if error.is_some() {
+            "failed"
+        } else {
+            "completed"
+        };
+        self.publish_desktop_remote_event(
+            topic,
+            task_id,
+            serde_json::json!({
+                "taskId": task_id,
+                "status": status_payload,
+                "error": error,
+            }),
+        );
+        self.publish_desktop_remote_event(
+            "task.updated",
+            task_id,
+            serde_json::json!({
+                "taskId": task_id,
+                "status": status_payload,
+            }),
+        );
 
         let active_project = store.active_project_id().get_untracked();
         let active_task = store.active_task_id().get_untracked();
@@ -1099,21 +1214,23 @@ pub(crate) fn build_ask_user_answers(
     interaction_id: &str,
     form: &lilia_harness::AskUserForm,
     selected_keys: &[String],
-    free_text_raw: &str,
+    free_texts: &BTreeMap<String, String>,
 ) -> Vec<AskUserAnswer> {
-    let free_text = (!free_text_raw.trim().is_empty()).then(|| free_text_raw.trim().to_owned());
-    let first_free_text_idx = form.questions.iter().position(|q| q.allow_free_text);
     form.questions
         .iter()
-        .enumerate()
-        .map(|(idx, q)| {
+        .map(|q| {
             let prefix = format!("{interaction_id}::{}::", q.id);
             let chosen: Vec<String> = selected_keys
                 .iter()
                 .filter_map(|k| k.strip_prefix(&prefix).map(str::to_owned))
                 .collect();
-            let q_free_text = if Some(idx) == first_free_text_idx {
-                free_text.clone()
+            let free_key = format!("{interaction_id}::{}", q.id);
+            let q_free_text = if q.allow_free_text {
+                free_texts
+                    .get(&free_key)
+                    .map(|raw| raw.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
             } else {
                 None
             };

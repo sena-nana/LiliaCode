@@ -356,8 +356,12 @@ fn discover_under_root(
 
     let mut parsed = Vec::with_capacity(skill_files.len());
     for file_path in skill_files {
-        let raw = fs::read_to_string(&file_path)?;
-        parsed.push(parse_skill_markdown(&file_path, &raw, scope)?);
+        let Ok(raw) = fs::read_to_string(&file_path) else {
+            continue;
+        };
+        if let Ok(skill) = parse_skill_markdown(&file_path, &raw, scope) {
+            parsed.push(skill);
+        }
     }
     Ok(parsed)
 }
@@ -780,4 +784,35 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_skill_file_does_not_abort_valid_skill_discovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let bad_dir = home.join("skills").join("broken-skill");
+        let good_dir = home.join("skills").join("good-skill");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::create_dir_all(&good_dir).unwrap();
+
+        fs::write(
+            bad_dir.join(SKILL_FILE_NAME),
+            "---\nname: [unterminated\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            good_dir.join(SKILL_FILE_NAME),
+            "---\nname: good-skill\ndescription: Valid skill\n---\nDo good work.\n",
+        )
+        .unwrap();
+
+        let reg = SkillRegistry::discover(Some(&home), None)
+            .expect("discovery should tolerate bad skill");
+        assert_eq!(reg.skills.len(), 1);
+        assert_eq!(reg.skills[0].name, "good-skill");
+    }
 }

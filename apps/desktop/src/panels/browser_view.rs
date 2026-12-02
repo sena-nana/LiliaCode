@@ -281,6 +281,73 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         }),
     ));
 
+    let action_bar = widget(
+        Stack::bar(space::XS)
+            .wrap(true)
+            .align(AlignSpec::Center)
+            .padding_xy(space::XXXL, space::XS)
+            .surface(SemanticColorRole::Subtle)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .visible(move || store.browser_available().get() && active_browser_scope(store).is_some())
+    .children((
+        widget(
+            Stack::fill_row(0.0)
+                .grow(1.0)
+                .shrink(1.0)
+                .min_width(LengthSpec::Px(120.0)),
+        )
+        .children(
+            text_input()
+                .placeholder("点击目标选择器 / 文本")
+                .model(store.browser_click_target()),
+        ),
+        button("点击")
+            .kind(ButtonKind::Subtle)
+            .disabled(move || store.browser_click_target().get().trim().is_empty())
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(DesktopMessage::BrowserHostClick);
+            }),
+        widget(
+            Stack::fill_row(0.0)
+                .grow(1.0)
+                .shrink(1.0)
+                .min_width(LengthSpec::Px(110.0)),
+        )
+        .children(
+            text_input()
+                .placeholder("输入框选择器")
+                .model(store.browser_type_target()),
+        ),
+        widget(
+            Stack::fill_row(0.0)
+                .grow(1.0)
+                .shrink(1.0)
+                .min_width(LengthSpec::Px(110.0)),
+        )
+        .children(
+            text_input()
+                .placeholder("输入文本")
+                .model(store.browser_type_text()),
+        ),
+        button("输入")
+            .kind(ButtonKind::Subtle)
+            .disabled(move || store.browser_type_target().get().trim().is_empty())
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(DesktopMessage::BrowserHostType);
+            }),
+        button("上滚")
+            .kind(ButtonKind::Ghost)
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(DesktopMessage::BrowserHostScroll(0, -400));
+            }),
+        button("下滚")
+            .kind(ButtonKind::Ghost)
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(DesktopMessage::BrowserHostScroll(0, 400));
+            }),
+    ));
+
     let focus_banner = when(
         move || !store.activity_focus_id().get().is_empty(),
         move || {
@@ -333,6 +400,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         toolbar,
         divider(),
         nav_bar,
+        action_bar,
         focus_banner,
         divider(),
         widget(vertical_fill_scroll("浏览器状态")).children(body),

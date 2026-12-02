@@ -619,11 +619,6 @@ fn execute_hook_command(
         message: format!("failed to spawn hook `{}`: {err}", rule.id),
     })?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&payload_bytes);
-        let _ = stdin.flush();
-    }
-
     let remaining_budget = Arc::new(AtomicUsize::new(MAX_HOOK_OUTPUT_BYTES));
     let truncated = Arc::new(AtomicBool::new(false));
     let stdout_rx = spawn_pipe_reader(
@@ -636,6 +631,15 @@ fn execute_hook_command(
         Arc::clone(&remaining_budget),
         Arc::clone(&truncated),
     );
+
+    // Write stdin asynchronously on a background thread AFTER pipe readers are active so large
+    // payloads never deadlock on full OS pipe buffers or bypass `timeout_ms`.
+    if let Some(mut stdin) = child.stdin.take() {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload_bytes);
+            let _ = stdin.flush();
+        });
+    }
 
     let mut timed_out = false;
     let status = loop {
@@ -834,4 +838,50 @@ const fn default_true() -> bool {
 
 const fn default_global_scope() -> HookScope {
     HookScope::Global
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_payload_hook_does_not_deadlock_stdin_and_respects_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rule = HookRule {
+            id: "no-stdin-drain".into(),
+            event: HookEvent::PostToolUse,
+            matcher: Some("*".into()),
+            matcher_kind: HookMatcherKind::Glob,
+            #[cfg(windows)]
+            command: "powershell".into(),
+            #[cfg(not(windows))]
+            command: "sh".into(),
+            #[cfg(windows)]
+            args: vec![
+                "-NoProfile".into(),
+                "-Command".into(),
+                "Write-Output '{\"decision\":\"allow\"}'".into(),
+            ],
+            #[cfg(not(windows))]
+            args: vec!["-c".into(), "echo '{\"decision\":\"allow\"}'".into()],
+            env: BTreeMap::new(),
+            cwd: Some(dir.path().to_path_buf()),
+            timeout_ms: 5_000,
+            enabled: true,
+            scope: HookScope::Global,
+        };
+        let payload = HookPayload {
+            event: HookEvent::PostToolUse,
+            session_id: Some("sess-hook".into()),
+            turn_id: Some("turn-1".into()),
+            tool_name: Some("terminal.exec".into()),
+            tool_input: None,
+            tool_output: Some(serde_json::json!({ "output": "x".repeat(256 * 1024) })),
+            workspace_root: None,
+            metadata: Value::Null,
+        };
+        let res = execute_hook_command(&rule, &payload, Some(dir.path()))
+            .expect("hook should complete without pipe deadlock");
+        assert_eq!(res.decision, HookDecisionKind::Allow);
+    }
 }

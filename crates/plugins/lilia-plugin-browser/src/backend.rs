@@ -164,6 +164,9 @@ pub trait BrowserBackend: Send + Sync {
     }
 
     fn close_scope(&self, scope: &BrowserScope) -> Result<(), BrowserError>;
+
+    /// Shuts down any underlying browser process managed by this backend.
+    fn shutdown(&self) {}
 }
 
 /// Production default backend when no native WebSurface is attached; fails loud on all operations.

@@ -308,6 +308,7 @@ fn walk_ast_node(
                     };
                     push_symbol(out, path, line, sym_kind, name);
                 }
+                child_inside_container = false;
             }
             _ => {}
         },
@@ -316,11 +317,13 @@ fn walk_ast_node(
                 if let Some(name) = field_text(node, "name", src) {
                     push_symbol(out, path, line, SymbolKind::Function, name);
                 }
+                child_inside_container = false;
             }
             "method_definition" | "method_signature" => {
                 if let Some(name) = field_text(node, "name", src) {
                     push_symbol(out, path, line, SymbolKind::Method, name);
                 }
+                child_inside_container = false;
             }
             "class_declaration" | "abstract_class_declaration" => {
                 if let Some(name) = field_text(node, "name", src) {
@@ -373,6 +376,7 @@ fn walk_ast_node(
                     };
                     push_symbol(out, path, line, sym_kind, name);
                 }
+                child_inside_container = false;
             }
             _ => {}
         },

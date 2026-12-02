@@ -132,7 +132,7 @@ fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         }),
                 ),
             settings_row("右侧浮动面板")
-                .hint("控制 Claude Desktop 风格右侧活动浮动卡片的默认显示")
+                .hint("控制右侧活动详情浮动卡片的默认显示")
                 .divided(true)
                 .control(
                     switch("")
@@ -462,12 +462,12 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         .model(store.draft_provider_id()),
                 ),
             settings_row("协议类型")
-                .hint("openai.chat-completions 或 anthropic.messages")
+                .hint("支持 OpenAI 兼容接口或 Anthropic 接口")
                 .divided(true)
                 .stacked(true)
                 .control(
                     text_input()
-                        .placeholder("如 openai.chat-completions")
+                        .placeholder("OpenAI 兼容接口或 Anthropic")
                         .model(store.draft_protocol_family()),
                 ),
             settings_row("接口地址")
@@ -1203,8 +1203,9 @@ fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoView {
                             widget(Stack::spacer()),
                             status_badge(move || Arc::<str>::from(run.status().get()))
                                 .tone(move || match run.status().get().as_str() {
-                                    "completed" | "Completed" => StatusTone::Success,
-                                    "failed" | "Failed" => StatusTone::Danger,
+                                    "completed" | "Completed" | "已完成" => StatusTone::Success,
+                                    "failed" | "Failed" | "失败" => StatusTone::Danger,
+                                    "cancelled" | "Cancelled" | "已取消" => StatusTone::Warning,
                                     _ => StatusTone::Info,
                                 })
                                 .compact(true),
@@ -1365,7 +1366,10 @@ fn build_legacy_import_card(store: Store<WorkbenchStore>) -> impl IntoView {
                             widget(Stack::spacer()),
                             status_badge(move || Arc::<str>::from(run.status().get()))
                                 .tone(move || {
-                                    if run.status().get().eq_ignore_ascii_case("completed") {
+                                    let status = run.status().get();
+                                    if status.eq_ignore_ascii_case("completed")
+                                        || status == "已完成"
+                                    {
                                         StatusTone::Success
                                     } else {
                                         StatusTone::Warning

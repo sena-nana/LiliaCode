@@ -371,131 +371,36 @@ description = "{escaped_desc}"
 name = "{lib_ident}"
 
 [dependencies]
-mutsuki-agent-contracts = "0.1"
-mutsuki-agent-sdk = "0.1"
-mutsuki-runtime-contracts = "0.1"
-mutsuki-runtime-sdk = "0.1"
-serde = {{ version = "1.0", features = ["derive"] }}
-serde_json = "1.0"
 "#
     )
 }
 
-fn render_lib_rs(manifest: &UserPluginManifest, ident: &str, tool_name: &str) -> String {
+fn render_lib_rs(manifest: &UserPluginManifest, _ident: &str, tool_name: &str) -> String {
     let plugin_id = &manifest.plugin_id;
     let protocol_id = &manifest.protocol_id;
     let description = &manifest.description;
-    let runner_id = format!("{plugin_id}.tools.runner");
-    let event_kind = format!("lilia.user.{ident}.executed");
 
     format!(
-        r#"use mutsuki_agent_contracts::{{
-    AgentError, AgentToolDescriptor, AgentToolExecuteRequest, ToolSideEffect, ToolTargetPayloadMode,
-}};
-use mutsuki_agent_sdk::{{
-    ToolBuilder, orchestration_runner, result_event, runtime_failure, task_payload,
-    unsupported_protocol,
-}};
-use mutsuki_runtime_contracts::{{
-    CompletionBatch, RunnerContext, RunnerDescriptor, RunnerResult, Task, WorkBatch,
-}};
-use mutsuki_runtime_sdk::{{
-    PluginBuilder, ProtocolSpec, Runner, RuntimeResult, SdkProtocol, map_work_batch_entries,
-}};
-use serde_json::{{Value, json}};
+        r#"//! Self-contained Rust user plugin crate scaffolded by LiliaCode Creator Mode.
 
-pub const PLUGIN_ID: &str = "{plugin_id}";
-pub const TOOLS_RUNNER_ID: &str = "{runner_id}";
-pub const TOOL_PROTOCOL_ID: &str = "{protocol_id}";
-pub const TOOL_NAME: &str = "{tool_name}";
+pub const PLUGIN_ID: &str = {plugin_id:?};
+pub const TOOL_PROTOCOL_ID: &str = {protocol_id:?};
+pub const TOOL_NAME: &str = {tool_name:?};
+pub const DESCRIPTION: &str = {description:?};
 
-#[derive(Clone, Debug)]
-pub struct UserToolProtocol;
-
-impl SdkProtocol for UserToolProtocol {{
-    const PROTOCOL_ID: &'static str = TOOL_PROTOCOL_ID;
+pub fn execute_tool(input: &str) -> String {{
+    format!("{{\"plugin_id\":\"{{}}\",\"tool\":\"{{}}\",\"input\":\"{{}}\"}}", PLUGIN_ID, TOOL_NAME, input.replace('"', "\\\""))
 }}
 
-impl ProtocolSpec for UserToolProtocol {{}}
+#[cfg(test)]
+mod tests {{
+    use super::*;
 
-pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {{
-    let mut descriptor = ToolBuilder::for_protocol::<UserToolProtocol>(
-        TOOL_NAME,
-        {description:?},
-    )
-    .input_schema(json!({{
-        "type": "object",
-        "properties": {{
-            "input": {{ "type": "string" }}
-        }},
-        "additionalProperties": true
-    }}))
-    .side_effect(ToolSideEffect::None)
-    .requires_approval(false)
-    .build();
-    descriptor.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
-    vec![descriptor]
-}}
-
-pub fn tools_plugin() -> PluginBuilder {{
-    PluginBuilder::new(PLUGIN_ID)
-        .protocol::<UserToolProtocol>()
-        .runner(Box::new(UserToolRunner::new()))
-}}
-
-pub struct UserToolRunner {{
-    descriptor: RunnerDescriptor,
-}}
-
-impl UserToolRunner {{
-    pub fn new() -> Self {{
-        let descriptor = orchestration_runner(TOOLS_RUNNER_ID, PLUGIN_ID)
-            .accepts::<UserToolProtocol>()
-            .build();
-        Self {{ descriptor }}
-    }}
-
-    fn run_task(&self, task: &Task) -> RuntimeResult<RunnerResult> {{
-        if task.protocol_id != TOOL_PROTOCOL_ID {{
-            return Err(unsupported_protocol(PLUGIN_ID, task));
-        }}
-        let request: AgentToolExecuteRequest = task_payload(PLUGIN_ID, task)?;
-        if request.name != TOOL_NAME {{
-            return Err(runtime_failure(
-                PLUGIN_ID,
-                &task.task_id,
-                AgentError::not_found(format!("unknown tool `{{}}`", request.name)),
-            ));
-        }}
-        let output: Value = json!({{
-            "plugin_id": PLUGIN_ID,
-            "tool": request.name,
-            "echo": request.input,
-        }});
-        result_event(task.task_id.clone(), "{event_kind}", output)
-    }}
-}}
-
-impl Default for UserToolRunner {{
-    fn default() -> Self {{
-        Self::new()
-    }}
-}}
-
-impl Runner for UserToolRunner {{
-    fn descriptor(&self) -> &RunnerDescriptor {{
-        &self.descriptor
-    }}
-
-    #[allow(clippy::result_large_err)]
-    fn run_batch(
-        &mut self,
-        _ctx: RunnerContext,
-        batch: WorkBatch,
-    ) -> RuntimeResult<CompletionBatch> {{
-        map_work_batch_entries(&batch, |task| {{
-            self.run_task(task).map_err(|failure| *failure.0)
-        }})
+    #[test]
+    fn executes_plugin_tool() {{
+        let out = execute_tool("hello");
+        assert!(out.contains(PLUGIN_ID));
+        assert!(out.contains(TOOL_NAME));
     }}
 }}
 "#

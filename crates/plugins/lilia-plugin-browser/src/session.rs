@@ -136,6 +136,17 @@ impl BrowserSessionManager {
         &self.artifacts
     }
 
+    /// Resolves an opaque `resource://browser/screenshots/<sha256>.png` reference to its local
+    /// PNG file path for trusted host UI presentation.
+    pub fn resolve_screenshot_path(&self, opaque_ref: &str) -> Result<PathBuf, BrowserError> {
+        self.artifacts.resolve_screenshot_path(opaque_ref)
+    }
+
+    /// Explicitly shuts down the managed browser backend process (if any).
+    pub fn shutdown(&self) {
+        self.backend.shutdown();
+    }
+
     /// Returns the latest plain-text body excerpt captured for `scope`, if available.
     pub fn page_text_excerpt(&self, scope: &BrowserScope) -> Option<String> {
         self.backend.page_text_excerpt(scope)

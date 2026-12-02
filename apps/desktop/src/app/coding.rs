@@ -47,10 +47,10 @@ impl LiliaDesktopApp {
                 let branch = snapshot.branch.clone().unwrap_or_default();
                 let entries = git_status_entries_from_snapshot(&snapshot);
                 let files = diff_file_rows_from_result(&diff);
-                let staged_files = self
+                let (staged_files, staged_truncated) = self
                     .harness
                     .workspace_git_diff_staged(&parsed_project)
-                    .map(|d| diff_file_rows_from_result(&d))
+                    .map(|d| (diff_file_rows_from_result(&d), d.truncated))
                     .unwrap_or_default();
                 Self::apply_git_state(
                     store,
@@ -60,6 +60,7 @@ impl LiliaDesktopApp {
                     diff.truncated,
                     entries,
                     files,
+                    staged_truncated,
                     staged_files,
                 );
                 Self::sync_overview_auto_expand(store, false);
@@ -272,10 +273,10 @@ impl LiliaDesktopApp {
                 let branch = snapshot.branch.clone().unwrap_or_default();
                 let entries = git_status_entries_from_snapshot(&snapshot);
                 let files = diff_file_rows_from_result(&diff);
-                let staged_files = self
+                let (staged_files, staged_truncated) = self
                     .harness
                     .workspace_git_diff_staged(&project.id)
-                    .map(|d| diff_file_rows_from_result(&d))
+                    .map(|d| (diff_file_rows_from_result(&d), d.truncated))
                     .unwrap_or_default();
                 Self::apply_git_state(
                     store,
@@ -285,6 +286,7 @@ impl LiliaDesktopApp {
                     diff.truncated,
                     entries,
                     files,
+                    staged_truncated,
                     staged_files,
                 );
             }
@@ -303,6 +305,7 @@ impl LiliaDesktopApp {
         truncated: bool,
         entries: Vec<GitStatusEntryRow>,
         files: Vec<DiffFileRow>,
+        staged_truncated: bool,
         staged_files: Vec<DiffFileRow>,
     ) {
         if store.git_is_repo().get_untracked() != is_repo {
@@ -323,6 +326,9 @@ impl LiliaDesktopApp {
         if store.diff_files().get_untracked() != files {
             store.diff_files().set(files);
         }
+        if store.staged_diff_truncated().get_untracked() != staged_truncated {
+            store.staged_diff_truncated().set(staged_truncated);
+        }
         if store.staged_diff_files().get_untracked() != staged_files {
             store.staged_diff_files().set(staged_files);
         }
@@ -337,6 +343,7 @@ impl LiliaDesktopApp {
             false,
             Vec::new(),
             Vec::new(),
+            false,
             Vec::new(),
         );
     }
@@ -393,6 +400,11 @@ impl LiliaDesktopApp {
         })?;
         store.selected_file_dirty().set(false);
         let active_project = store.active_project_id().get_untracked();
+        if let Ok(project_id) = ProjectId::new(&active_project) {
+            let _ = self
+                .harness
+                .notify_project_file_saved(&project_id, &rel_path);
+        }
         let _ = self.sync_git_passive(store, &active_project);
         let msg = format!("已保存文件：{rel_path}");
         store.status_text().set(msg.clone());

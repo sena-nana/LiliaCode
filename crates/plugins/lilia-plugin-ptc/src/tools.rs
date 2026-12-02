@@ -1,4 +1,7 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use mutsuki_agent_contracts::{
     AgentError, AgentResult, AgentToolDescriptor, AgentToolExecuteRequest, AgentToolExecution,
@@ -12,7 +15,7 @@ use mutsuki_agent_services::ToolRegistry;
 use mutsuki_runtime_contracts::{RunnerResult, ScalarValue, Task, TaskOutcome};
 use mutsuki_runtime_sdk::{
     AsyncRunnerContext, PluginBuilder, ProtocolSpec, RuntimeClientRef, RuntimeFailure,
-    RuntimeResult, SdkProtocol, TaskAwaitRunnerAdapter,
+    RuntimeResult, SdkProtocol, TaskAwaitRunnerAdapter, TaskBatchBuilder,
 };
 use serde_json::{Value, json};
 
@@ -125,13 +128,15 @@ pub fn tools_runner(
         }
     }
     let descriptor = descriptor.build();
+    let batch_client = client.clone();
     TaskAwaitRunnerAdapter::new(
         descriptor,
         client,
         Box::new(move |ctx, task| {
             let config = config.clone();
             let tools = tools.clone();
-            Box::pin(async move { run_task(tools, config, ctx, task).await })
+            let batch_client = batch_client.clone();
+            Box::pin(async move { run_task(tools, config, batch_client, ctx, task).await })
         }),
     )
     .with_self_call_policy(false)
@@ -140,6 +145,7 @@ pub fn tools_runner(
 async fn run_task(
     tools: ToolRegistry,
     config: PtcPluginConfig,
+    client: RuntimeClientRef,
     ctx: AsyncRunnerContext,
     task: Task,
 ) -> RuntimeResult<RunnerResult> {
@@ -174,7 +180,11 @@ async fn run_task(
         hook: config.hook.clone(),
     };
 
-    let dispatcher = MutsukiRunnerDispatcher { ctx };
+    let dispatcher = MutsukiRunnerDispatcher {
+        ctx,
+        client,
+        batch_seq: Arc::new(AtomicU64::new(1)),
+    };
     let result = match input_payload {
         PtcExecutionInput::Script(script_prog) => {
             evaluate_script(&script_prog, &tools, &dispatcher, &config, &options).await
@@ -188,10 +198,14 @@ async fn run_task(
     result_event(task.task_id, "lilia.ptc.tool.executed", result)
 }
 
-/// Dispatches child tool calls directly to each tool descriptor's `target_protocol_id`
-/// using [`AsyncRunnerContext`], bypassing `ToolRouter` to avoid re-entrancy deadlocks.
+/// Dispatches child tool calls directly to each tool descriptor's `target_protocol_id`.
+///
+/// Single calls use [`AsyncRunnerContext::call_raw`], while multi-call batches submit a single
+/// [`TaskBatch`] through [`RuntimeClientRef::submit_batch`] and await all handles concurrently.
 struct MutsukiRunnerDispatcher {
     ctx: AsyncRunnerContext,
+    client: RuntimeClientRef,
+    batch_seq: Arc<AtomicU64>,
 }
 
 impl PtcToolDispatcher for MutsukiRunnerDispatcher {
@@ -216,13 +230,109 @@ impl PtcToolDispatcher for MutsukiRunnerDispatcher {
         calls: Vec<(AgentToolDescriptor, AgentToolExecuteRequest)>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AgentResult<Vec<Value>>> + Send + 'a>>
     {
-        // Mutsuki's AsyncRunnerContext tracks one PendingAwait per poll cycle for dynamic
-        // `call_raw` calls; polling two `CallFuture`s concurrently would overwrite the first
-        // child task before the runtime submits it.
         Box::pin(async move {
-            let mut results = Vec::with_capacity(calls.len());
-            for (descriptor, request) in calls {
-                results.push(self.call_tool(&descriptor, request).await?);
+            if calls.is_empty() {
+                return Ok(Vec::new());
+            }
+            if calls.len() == 1 {
+                let (descriptor, request) = calls.into_iter().next().expect("single call");
+                return Ok(vec![self.call_tool(&descriptor, request).await?]);
+            }
+
+            let seq = self.batch_seq.fetch_add(1, Ordering::Relaxed);
+            let batch_id = format!("{}:ptc-batch:{seq}", self.ctx.task_id());
+            let mut prepared = Vec::with_capacity(calls.len());
+            let mut builder = TaskBatchBuilder::new(batch_id.clone());
+            for (idx, (descriptor, request)) in calls.into_iter().enumerate() {
+                let payload = target_payload(&descriptor, &request)?;
+                let proto = descriptor.target_protocol_id;
+                let child_task =
+                    Task::new(format!("{batch_id}:{idx}"), proto.clone(), payload.clone());
+                prepared.push((proto, payload));
+                builder = builder.task(child_task);
+            }
+            let handles = self
+                .client
+                .submit_batch(builder.build())
+                .map_err(runtime_failure_to_agent_error)?;
+            if handles.len() != prepared.len() {
+                return Err(AgentError::new(
+                    "agent.tool_failed",
+                    format!(
+                        "PTC batch submitted {} tasks but received {} handles",
+                        prepared.len(),
+                        handles.len()
+                    ),
+                ));
+            }
+
+            let wait_timeout = Duration::from_secs(120);
+            let wait_started = Instant::now();
+            enum WaitSlot {
+                Outcome(AgentResult<TaskOutcome>),
+                NotReady,
+            }
+            let outcomes: Vec<WaitSlot> = std::thread::scope(|scope| {
+                let join_handles: Vec<_> = handles
+                    .iter()
+                    .map(|handle| {
+                        let client = self.client.clone();
+                        scope.spawn(
+                            move || match client.wait_outcome(handle, Some(wait_timeout)) {
+                                Ok(Some(outcome)) => WaitSlot::Outcome(Ok(outcome)),
+                                Ok(None) => WaitSlot::NotReady,
+                                Err(failure) => {
+                                    WaitSlot::Outcome(Err(runtime_failure_to_agent_error(failure)))
+                                }
+                            },
+                        )
+                    })
+                    .collect();
+                join_handles
+                    .into_iter()
+                    .map(|jh| {
+                        jh.join().unwrap_or_else(|_| {
+                            WaitSlot::Outcome(Err(AgentError::new(
+                                "agent.tool_failed",
+                                "PTC parallel worker thread panicked",
+                            )))
+                        })
+                    })
+                    .collect()
+            });
+
+            let has_not_ready = outcomes
+                .iter()
+                .any(|slot| matches!(slot, WaitSlot::NotReady));
+            if has_not_ready && wait_started.elapsed() < Duration::from_secs(1) {
+                for handle in &handles {
+                    let _ = self.client.cancel_task(handle);
+                }
+                let mut fallback_results = Vec::with_capacity(prepared.len());
+                for (proto, payload) in prepared {
+                    let outcome = self
+                        .ctx
+                        .call_raw(proto, payload)
+                        .await
+                        .map_err(runtime_failure_to_agent_error)?;
+                    fallback_results.push(decode_child_outcome(outcome.into_outcome())?);
+                }
+                return Ok(fallback_results);
+            }
+
+            let mut results = Vec::with_capacity(outcomes.len());
+            for slot in outcomes {
+                match slot {
+                    WaitSlot::Outcome(outcome_res) => {
+                        results.push(decode_child_outcome(outcome_res?)?);
+                    }
+                    WaitSlot::NotReady => {
+                        return Err(AgentError::new(
+                            "agent.timeout",
+                            "PTC parallel child tool timed out",
+                        ));
+                    }
+                }
             }
             Ok(results)
         })

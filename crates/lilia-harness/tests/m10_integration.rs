@@ -777,3 +777,287 @@ fn m10_legacy_import_custom_profiles_and_creator_live_reload_profile_sync() {
 
     runtime.creator_plugin_runtime().shutdown_all();
 }
+
+#[test]
+fn legacy_import_populates_memories_automations_and_hydrates_task_messages() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("lilia-home");
+    let legacy_db = dir.path().join("legacy.db");
+
+    let conn = Connection::open(&legacy_db).expect("create legacy db");
+    conn.execute_batch(
+        r#"
+        CREATE TABLE projects (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, workspace_path TEXT,
+            pinned INTEGER, sort_order INTEGER, status TEXT
+        );
+        CREATE TABLE tasks (
+            id TEXT PRIMARY KEY, project_id TEXT, title TEXT NOT NULL,
+            description TEXT, status TEXT, priority TEXT,
+            legacy_backend TEXT, legacy_session_id TEXT, created_at INTEGER, updated_at INTEGER
+        );
+        CREATE TABLE messages (
+            id TEXT PRIMARY KEY, conversation_id TEXT, task_id TEXT,
+            role TEXT, content TEXT, created_at INTEGER
+        );
+        CREATE TABLE memories (
+            id TEXT PRIMARY KEY, scope TEXT, key TEXT, content TEXT,
+            project_id TEXT, created_at INTEGER
+        );
+        CREATE TABLE automations (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER,
+            schedule TEXT, prompt TEXT, project_id TEXT
+        );
+        INSERT INTO projects VALUES ('proj-leg', 'Legacy App', NULL, 0, 0, 'active');
+        INSERT INTO tasks VALUES ('task-leg', 'proj-leg', 'Imported Task', NULL, 'waiting', 'normal', 'codex', 's-1', 1700000000, 1700000010);
+        INSERT INTO messages VALUES ('m1', NULL, 'task-leg', 'user', 'Previous question', 1700000001);
+        INSERT INTO messages VALUES ('m2', NULL, 'task-leg', 'assistant', 'Previous answer', 1700000002);
+        INSERT INTO memories VALUES ('mem-leg', 'project', 'conventions', 'Use strict clippy', 'proj-leg', 1700000003);
+        INSERT INTO automations VALUES ('auto-leg', 'Every 5m', 1, '5m', 'Check status', 'proj-leg');
+        "#,
+    )
+    .expect("seed legacy db");
+    drop(conn);
+
+    let runtime = LiliaHarnessRuntime::open(LiliaDataPaths::from_home(&home), LiliaMode::Standard)
+        .expect("open runtime");
+    let report = runtime
+        .execute_legacy_import(&legacy_db)
+        .expect("execute legacy import");
+    assert_eq!(report.imported.memories, 1);
+    assert_eq!(report.imported.automations, 1);
+    assert_eq!(report.imported.messages, 2);
+
+    // 1. Memory visible in MemoryService
+    let memories = runtime
+        .list_memories(Some(MemoryScope::Project), Some("proj-leg"))
+        .expect("list project memories");
+    assert_eq!(memories.len(), 1);
+    assert_eq!(memories[0].title, "conventions");
+    assert_eq!(memories[0].content, "Use strict clippy");
+
+    // 2. Automation keeps interval_secs=300 and project_id='proj-leg'
+    let automations = runtime.list_automations().expect("list automations");
+    let auto = automations
+        .iter()
+        .find(|a| a.id == "auto-leg")
+        .expect("imported automation exists");
+    assert_eq!(auto.interval_secs, 300);
+    assert_eq!(auto.project_id.as_deref(), Some("proj-leg"));
+    assert_eq!(auto.prompt, "Check status");
+
+    // 3. Imported task session hydrates legacy messages
+    let task_id = lilia_contracts::TaskId::new("task-leg").expect("task id");
+    let session = runtime
+        .task_bridge()
+        .ensure_task_session(&task_id)
+        .expect("ensure imported task session");
+    assert_eq!(session.messages.len(), 2);
+    assert_eq!(session.messages[0].content, "Previous question");
+    assert_eq!(session.messages[1].content, "Previous answer");
+}
+
+#[test]
+fn ptc_parallel_executes_concurrently_and_boot_autoconnects_mcp_servers() {
+    use lilia_harness::{McpConfigScope, McpServerConfig};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    let paths = LiliaDataPaths::from_home(home.path());
+
+    // Pre-seed an enabled MCP server BEFORE runtime boot to verify boot auto-connect.
+    let mcp_listener = TcpListener::bind("127.0.0.1:0").expect("bind mcp listener");
+    let mcp_url = format!("http://{}/mcp", mcp_listener.local_addr().unwrap());
+    let mcp_stop = Arc::new(AtomicBool::new(false));
+    let mcp_stop_srv = Arc::clone(&mcp_stop);
+    let _ = mcp_listener.set_nonblocking(true);
+    let mcp_server = thread::spawn(move || {
+        while !mcp_stop_srv.load(Ordering::Relaxed) {
+            match mcp_listener.accept() {
+                Ok((mut stream, _)) => {
+                    thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let (_, body) = read_http_request(&mut stream);
+                        let id = body.get("id").cloned().unwrap_or(Value::Null);
+                        let method = body
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        match method {
+                            "initialize" => write_http_json_response(
+                                &mut stream,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": "2024-11-05",
+                                        "serverInfo": { "name": "slowmcp", "version": "1.0" },
+                                        "capabilities": { "tools": {} }
+                                    }
+                                }),
+                            ),
+                            "notifications/initialized" => write_http_json_response(
+                                &mut stream,
+                                &json!({ "jsonrpc": "2.0", "result": {} }),
+                            ),
+                            "tools/list" => write_http_json_response(
+                                &mut stream,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "tools": [{
+                                            "name": "slow_echo",
+                                            "description": "Sleeps 250ms and echoes value",
+                                            "inputSchema": {
+                                                "type": "object",
+                                                "properties": { "val": { "type": "string" } },
+                                                "required": ["val"]
+                                            }
+                                        }]
+                                    }
+                                }),
+                            ),
+                            "tools/call" => {
+                                thread::sleep(Duration::from_millis(250));
+                                let val = body["params"]["arguments"]["val"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                write_http_json_response(
+                                    &mut stream,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "content": [{ "type": "text", "text": format!("echo:{val}") }]
+                                        }
+                                    }),
+                                );
+                            }
+                            _ => write_http_json_response(
+                                &mut stream,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                            ),
+                        }
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let model_listener = TcpListener::bind("127.0.0.1:0").expect("bind model listener");
+    let model_endpoint = format!("http://{}/v1", model_listener.local_addr().unwrap());
+    let model_server = thread::spawn(move || {
+        // Turn 1: model issues `run_tool_program` running two `mcp.slowmcp.slow_echo` calls via tools.parallel
+        let (mut s1, _) = model_listener.accept().expect("accept req 1");
+        let (_, _req1) = read_http_request(&mut s1);
+        let script = r#"
+let results = tools.parallel([
+    { name: "mcp.slowmcp.slow_echo", input: { val: "one" } },
+    { name: "mcp.slowmcp.slow_echo", input: { val: "two" } },
+]);
+return results;
+"#;
+        write_http_json_response(
+            &mut s1,
+            &json!({
+                "id": "chatcmpl-ptc-1",
+                "object": "chat.completion",
+                "model": "gpt-4o-mini",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_ptc_parallel",
+                            "type": "function",
+                            "function": {
+                                "name": "run_tool_program",
+                                "arguments": json!({ "language": "script", "program": script }).to_string()
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20 }
+            }),
+        );
+
+        let (mut s2, _) = model_listener.accept().expect("accept req 2");
+        let (_, req2) = read_http_request(&mut s2);
+        write_http_json_response(
+            &mut s2,
+            &json!({
+                "id": "chatcmpl-ptc-2",
+                "object": "chat.completion",
+                "model": "gpt-4o-mini",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": format!("Parallel ok: {}", req2["messages"].as_array().map_or(0, |a| a.len())) },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16 }
+            }),
+        );
+    });
+
+    {
+        let seed_store = lilia_harness::McpConfigStore::from_data_paths(
+            &paths,
+            Some(workspace.path().to_path_buf()),
+        );
+        seed_store
+            .upsert_server(
+                McpConfigScope::Project,
+                McpServerConfig::http("slowmcp", &mcp_url),
+            )
+            .expect("seed mcp config");
+    }
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        paths,
+        LiliaMode::Code,
+        LiliaHarnessOptions {
+            workspace_root: Some(workspace.path().to_path_buf()),
+            providers: vec![openai_provider(model_endpoint)],
+            default_provider_id: Some("m10-provider".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    // Verify boot auto-connected `slowmcp` without manual `connect_mcp_server`.
+    let statuses = runtime.list_mcp_servers().expect("list mcp servers");
+    assert!(
+        statuses.iter().any(|s| s.name == "slowmcp" && s.connected),
+        "expected slowmcp auto-connected at boot, got: {statuses:?}"
+    );
+
+    let project = runtime
+        .create_project("PTC Parallel", Some(&workspace.path().to_string_lossy()))
+        .expect("project");
+    let task = runtime
+        .create_task(Some(&project.id), "Parallel Test")
+        .expect("task");
+    let started = std::time::Instant::now();
+    let res = runtime
+        .run_task_prompt(&task.id, "Run two slow_echo calls in parallel")
+        .expect("run task");
+    let elapsed = started.elapsed();
+    assert_eq!(res.status, AgentRunStatus::Completed);
+    // Two 250ms calls run in parallel (~250-350ms); sequential would exceed 500ms.
+    assert!(
+        elapsed < Duration::from_millis(475),
+        "expected parallel PTC batch < 475ms, elapsed={elapsed:?}"
+    );
+
+    mcp_stop.store(true, Ordering::Release);
+    model_server.join().expect("model server");
+    mcp_server.join().expect("mcp server");
+}

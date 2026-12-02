@@ -229,7 +229,13 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
     )
     .children((
         when(
-            move || store.git_diff_truncated().get(),
+            move || {
+                if store.diff_view_staged().get() {
+                    store.staged_diff_truncated().get()
+                } else {
+                    store.git_diff_truncated().get()
+                }
+            },
             || {
                 status_badge("变更内容较长，已截断显示")
                     .tone(StatusTone::Warning)

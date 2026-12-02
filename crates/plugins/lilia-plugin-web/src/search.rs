@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::error::WebError;
 use crate::html::{decode_html_entities, html_fragment_to_plain_text};
-use crate::ssrf::{SsrfPolicy, validate_public_url};
+use crate::ssrf::{SsrfPolicy, build_ssrf_blocking_client, validate_and_resolve_url};
 
 pub const CREDENTIAL_SERVICE: &str = DEFAULT_CREDENTIAL_SERVICE;
 pub const WEB_CONFIG_FILE_NAME: &str = "web.json";
@@ -463,8 +463,9 @@ fn search_tavily(
     api_key: &str,
     ssrf_policy: SsrfPolicy,
 ) -> Result<WebSearchResponse, WebError> {
-    let url = validate_public_url(endpoint, ssrf_policy)?;
-    let client = build_client(timeout)?;
+    let (url, addrs) = validate_and_resolve_url(endpoint, ssrf_policy)?;
+    let (client, redirect_block) =
+        build_ssrf_blocking_client(timeout, ssrf_policy, &url, &addrs, 5)?;
     let body = json!({
         "api_key": api_key,
         "query": query,
@@ -476,7 +477,7 @@ fn search_tavily(
         .header(USER_AGENT, SEARCH_USER_AGENT)
         .json(&body)
         .send()
-        .map_err(|err| map_search_error("tavily", err, timeout))?;
+        .map_err(|err| map_search_error_with_redirect("tavily", err, timeout, &redirect_block))?;
     let status = resp.status();
     let payload: Value = resp.json().map_err(|err| WebError::ProviderError {
         provider: "tavily".into(),
@@ -540,18 +541,19 @@ fn search_brave(
     api_key: &str,
     ssrf_policy: SsrfPolicy,
 ) -> Result<WebSearchResponse, WebError> {
-    let mut url = validate_public_url(endpoint, ssrf_policy)?;
+    let (mut url, addrs) = validate_and_resolve_url(endpoint, ssrf_policy)?;
     url.query_pairs_mut()
         .append_pair("q", query)
         .append_pair("count", &max_results.to_string());
-    let client = build_client(timeout)?;
+    let (client, redirect_block) =
+        build_ssrf_blocking_client(timeout, ssrf_policy, &url, &addrs, 5)?;
     let resp = client
         .get(url)
         .header(USER_AGENT, SEARCH_USER_AGENT)
         .header(ACCEPT, "application/json")
         .header("X-Subscription-Token", api_key)
         .send()
-        .map_err(|err| map_search_error("brave", err, timeout))?;
+        .map_err(|err| map_search_error_with_redirect("brave", err, timeout, &redirect_block))?;
     let status = resp.status();
     let payload: Value = resp.json().map_err(|err| WebError::ProviderError {
         provider: "brave".into(),
@@ -611,8 +613,9 @@ fn search_exa(
     api_key: &str,
     ssrf_policy: SsrfPolicy,
 ) -> Result<WebSearchResponse, WebError> {
-    let url = validate_public_url(endpoint, ssrf_policy)?;
-    let client = build_client(timeout)?;
+    let (url, addrs) = validate_and_resolve_url(endpoint, ssrf_policy)?;
+    let (client, redirect_block) =
+        build_ssrf_blocking_client(timeout, ssrf_policy, &url, &addrs, 5)?;
     let body = json!({
         "query": query,
         "numResults": max_results,
@@ -624,7 +627,7 @@ fn search_exa(
         .header("x-api-key", api_key)
         .json(&body)
         .send()
-        .map_err(|err| map_search_error("exa", err, timeout))?;
+        .map_err(|err| map_search_error_with_redirect("exa", err, timeout, &redirect_block))?;
     let status = resp.status();
     let payload: Value = resp.json().map_err(|err| WebError::ProviderError {
         provider: "exa".into(),
@@ -692,7 +695,7 @@ fn search_searxng(
     api_key: Option<&str>,
     ssrf_policy: SsrfPolicy,
 ) -> Result<WebSearchResponse, WebError> {
-    let mut url = validate_public_url(endpoint, ssrf_policy)?;
+    let (mut url, addrs) = validate_and_resolve_url(endpoint, ssrf_policy)?;
     if !url.path().ends_with("/search") {
         let base_path = url.path().trim_end_matches('/');
         url.set_path(&format!("{base_path}/search"));
@@ -701,7 +704,8 @@ fn search_searxng(
         .append_pair("q", query)
         .append_pair("format", "json");
 
-    let client = build_client(timeout)?;
+    let (client, redirect_block) =
+        build_ssrf_blocking_client(timeout, ssrf_policy, &url, &addrs, 5)?;
     let mut req = client
         .get(url)
         .header(USER_AGENT, SEARCH_USER_AGENT)
@@ -711,7 +715,7 @@ fn search_searxng(
     }
     let resp = req
         .send()
-        .map_err(|err| map_search_error("searxng", err, timeout))?;
+        .map_err(|err| map_search_error_with_redirect("searxng", err, timeout, &redirect_block))?;
     let status = resp.status();
     let payload: Value = resp.json().map_err(|err| WebError::ProviderError {
         provider: "searxng".into(),
@@ -773,15 +777,18 @@ fn search_duckduckgo(
     endpoint: &str,
     ssrf_policy: SsrfPolicy,
 ) -> Result<WebSearchResponse, WebError> {
-    let mut url = validate_public_url(endpoint, ssrf_policy)?;
+    let (mut url, addrs) = validate_and_resolve_url(endpoint, ssrf_policy)?;
     url.query_pairs_mut().append_pair("q", query);
-    let client = build_client(timeout)?;
+    let (client, redirect_block) =
+        build_ssrf_blocking_client(timeout, ssrf_policy, &url, &addrs, 5)?;
     let resp = client
         .get(url)
         .header(USER_AGENT, SEARCH_USER_AGENT)
         .header(ACCEPT, "text/html,application/xhtml+xml")
         .send()
-        .map_err(|err| map_search_error("duckduckgo", err, timeout))?;
+        .map_err(|err| {
+            map_search_error_with_redirect("duckduckgo", err, timeout, &redirect_block)
+        })?;
     let status = resp.status();
     let html = resp.text().map_err(|err| WebError::ProviderError {
         provider: "duckduckgo".into(),
@@ -922,7 +929,7 @@ fn search_wikipedia(
     endpoint: &str,
     ssrf_policy: SsrfPolicy,
 ) -> Result<WebSearchResponse, WebError> {
-    let mut url = validate_public_url(endpoint, ssrf_policy)?;
+    let (mut url, addrs) = validate_and_resolve_url(endpoint, ssrf_policy)?;
     url.query_pairs_mut()
         .append_pair("action", "query")
         .append_pair("list", "search")
@@ -930,13 +937,16 @@ fn search_wikipedia(
         .append_pair("srlimit", &max_results.to_string())
         .append_pair("utf8", "1")
         .append_pair("format", "json");
-    let client = build_client(timeout)?;
+    let (client, redirect_block) =
+        build_ssrf_blocking_client(timeout, ssrf_policy, &url, &addrs, 5)?;
     let resp = client
         .get(url)
         .header(USER_AGENT, SEARCH_USER_AGENT)
         .header(ACCEPT, "application/json")
         .send()
-        .map_err(|err| map_search_error("wikipedia", err, timeout))?;
+        .map_err(|err| {
+            map_search_error_with_redirect("wikipedia", err, timeout, &redirect_block)
+        })?;
     let status = resp.status();
     let payload: Value = resp.json().map_err(|err| WebError::ProviderError {
         provider: "wikipedia".into(),
@@ -1019,17 +1029,17 @@ fn optional_provider_key(
     credentials.read_secret(key_name)
 }
 
-fn build_client(timeout: Duration) -> Result<reqwest::blocking::Client, WebError> {
-    reqwest::blocking::Client::builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|err| WebError::Http {
-            status: None,
-            message: format!("failed to build HTTP client: {err}"),
-        })
-}
-
-fn map_search_error(provider: &str, err: reqwest::Error, timeout: Duration) -> WebError {
+fn map_search_error_with_redirect(
+    provider: &str,
+    err: reqwest::Error,
+    timeout: Duration,
+    redirect_block: &std::sync::Arc<std::sync::Mutex<Option<WebError>>>,
+) -> WebError {
+    if let Ok(mut guard) = redirect_block.lock()
+        && let Some(ssrf_err) = guard.take()
+    {
+        return ssrf_err;
+    }
     if err.is_timeout() {
         return WebError::Timeout {
             timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),

@@ -18,7 +18,8 @@ pub const LSP_CONFIG_FILE_NAME: &str = "lsp.json";
 pub const DEFAULT_LSP_TIMEOUT_MS: u64 = 15_000;
 const SHUTDOWN_GRACE_MS: u64 = 300;
 const STDERR_BUFFER_LIMIT: usize = 16 * 1024;
-const DIAGNOSTICS_SETTLE_WAIT_MS: u64 = 250;
+const DIAGNOSTICS_SETTLE_WAIT_MS: u64 = 1200;
+const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
 const SECRET_SUBSTRINGS: &[&str] = &["API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL"];
 const SECRET_PREFIXES: &[&str] = &[
@@ -345,6 +346,11 @@ pub fn read_lsp_message(reader: &mut impl BufRead) -> Result<Option<Value>, Codi
 
     let length = content_length
         .ok_or_else(|| CodingError::Lsp("LSP message missing Content-Length header".into()))?;
+    if length > MAX_LSP_MESSAGE_BYTES {
+        return Err(CodingError::Lsp(format!(
+            "LSP message Content-Length {length} exceeds maximum {MAX_LSP_MESSAGE_BYTES}"
+        )));
+    }
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body)?;
     let value: Value = serde_json::from_slice(&body)
@@ -373,6 +379,7 @@ pub struct LspClient {
     open_docs: Mutex<BTreeMap<String, (i32, String)>>,
     stderr_buf: Arc<Mutex<String>>,
     closed: Arc<AtomicBool>,
+    initialized: AtomicBool,
     capabilities: Mutex<Value>,
 }
 
@@ -385,9 +392,8 @@ impl LspClient {
                 config.language_id
             )));
         }
-        let mut cmd = Command::new(&config.command);
-        cmd.args(&config.args)
-            .current_dir(workspace_root)
+        let mut cmd = build_lsp_command(&config.command, &config.args);
+        cmd.current_dir(workspace_root)
             .env_clear()
             .envs(filtered_lsp_env())
             .stdin(Stdio::piped())
@@ -488,9 +494,11 @@ impl LspClient {
             open_docs: Mutex::new(BTreeMap::new()),
             stderr_buf,
             closed,
+            initialized: AtomicBool::new(false),
             capabilities: Mutex::new(Value::Null),
         };
         let init_result = client.initialize(config.initialization_options.clone())?;
+        client.initialized.store(true, Ordering::Release);
         if let Ok(mut guard) = client.capabilities.lock() {
             *guard = init_result
                 .get("capabilities")
@@ -724,9 +732,13 @@ impl LspClient {
         Ok(parse_lsp_hover(&result))
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     /// Performs LSP `shutdown` request + `exit` notification and cleanly stops the child process.
     pub fn shutdown(&self) -> Result<(), CodingError> {
-        if !self.closed.swap(true, Ordering::AcqRel) {
+        if !self.closed.swap(true, Ordering::AcqRel) && self.initialized.load(Ordering::Acquire) {
             let _ = self.send_request_with_timeout("shutdown", Value::Null, Duration::from_secs(2));
             let _ = self.send_notification("exit", Value::Null);
         }
@@ -841,6 +853,7 @@ impl Drop for LspClient {
 pub struct LspManager {
     configs: Mutex<Vec<LspServerConfig>>,
     clients: Mutex<BTreeMap<(PathBuf, String), Arc<LspClient>>>,
+    start_lock: Mutex<()>,
 }
 
 impl LspManager {
@@ -848,6 +861,7 @@ impl LspManager {
         Self {
             configs: Mutex::new(configs),
             clients: Mutex::new(BTreeMap::new()),
+            start_lock: Mutex::new(()),
         }
     }
 
@@ -1007,10 +1021,34 @@ impl LspManager {
             workspace_root.to_path_buf(),
             cfg.language_id.to_ascii_lowercase(),
         );
-        if let Ok(guard) = self.clients.lock()
-            && let Some(existing) = guard.get(&key)
         {
-            return Ok((Arc::clone(existing), cfg.language_id));
+            let mut guard = self
+                .clients
+                .lock()
+                .map_err(|_| CodingError::Lsp("LSP clients mutex poisoned".into()))?;
+            if let Some(existing) = guard.get(&key) {
+                if !existing.is_closed() {
+                    return Ok((Arc::clone(existing), cfg.language_id));
+                }
+                guard.remove(&key);
+            }
+        }
+
+        let _start_guard = self
+            .start_lock
+            .lock()
+            .map_err(|_| CodingError::Lsp("LSP start mutex poisoned".into()))?;
+        {
+            let mut guard = self
+                .clients
+                .lock()
+                .map_err(|_| CodingError::Lsp("LSP clients mutex poisoned".into()))?;
+            if let Some(existing) = guard.get(&key) {
+                if !existing.is_closed() {
+                    return Ok((Arc::clone(existing), cfg.language_id));
+                }
+                guard.remove(&key);
+            }
         }
 
         let started = Arc::new(LspClient::start(&cfg, workspace_root)?);
@@ -1029,6 +1067,61 @@ impl Drop for LspManager {
     }
 }
 
+fn build_lsp_command(command: &str, args: &[String]) -> Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let cmd_path = Path::new(command);
+        let needs_cmd_wrapper = if cmd_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+        {
+            true
+        } else if cmd_path.extension().is_none() && cmd_path.components().count() == 1 {
+            resolve_windows_cmd_shim(command).is_some()
+        } else {
+            false
+        };
+        let mut cmd = if needs_cmd_wrapper {
+            let resolved = resolve_windows_cmd_shim(command).unwrap_or_else(|| command.to_owned());
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg(resolved).args(args);
+            c
+        } else {
+            let mut c = Command::new(command);
+            c.args(args);
+            c
+        };
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut cmd = Command::new(command);
+        cmd.args(args);
+        cmd
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_cmd_shim(command: &str) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for ext in ["exe", "com", "cmd", "bat"] {
+            let candidate = dir.join(format!("{command}.{ext}"));
+            if candidate.is_file() {
+                if ext == "cmd" || ext == "bat" {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
 fn handle_incoming_lsp_message(
     msg: Value,
     pending: &Arc<Mutex<PendingLspMap>>,
@@ -1041,7 +1134,15 @@ fn handle_incoming_lsp_message(
     // 1. Server-to-client request (has both `id` and `method`) -> reply politely so servers don't stall.
     if let (Some(method), Some(id)) = (has_method, has_id) {
         let reply_result = match method {
-            "workspace/configuration" => json!([]),
+            "workspace/configuration" => {
+                let count = msg
+                    .get("params")
+                    .and_then(|p| p.get("items"))
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                Value::Array(vec![Value::Null; count])
+            }
             _ => Value::Null,
         };
         let reply = json!({

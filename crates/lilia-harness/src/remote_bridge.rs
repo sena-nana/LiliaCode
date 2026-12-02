@@ -602,6 +602,47 @@ impl HarnessRemoteCommandHandler {
         }))
     }
 
+    fn execute_task_turn<F>(
+        &self,
+        task_id: &TaskId,
+        session_id: &str,
+        run_fn: F,
+    ) -> Result<crate::AgentRunResult, RemoteError>
+    where
+        F: FnOnce() -> Result<crate::AgentRunResult, crate::HarnessError>,
+    {
+        self.emit_event(
+            "turn.started",
+            Some(task_id.as_str()),
+            Some(session_id),
+            json!({
+                "taskId": task_id.as_str(),
+                "sessionId": session_id,
+                "status": "running",
+            }),
+        );
+        self.emit_event(
+            "task.updated",
+            Some(task_id.as_str()),
+            Some(session_id),
+            json!({
+                "taskId": task_id.as_str(),
+                "sessionId": session_id,
+                "status": "running",
+            }),
+        );
+
+        let relay = self.spawn_session_sse_relay(task_id, session_id);
+        let result = run_fn().map_err(harness_to_remote_error);
+        if let Some((stop, join)) = relay {
+            stop.store(true, Ordering::Release);
+            let _ = join.join();
+        }
+        let result = result?;
+        self.emit_run_outcome_events(task_id, session_id, &result.status);
+        Ok(result)
+    }
+
     fn handle_chat_send(&self, request: &Value) -> Result<Value, RemoteError> {
         let task_id = parse_task_id(request, "taskId")?;
         let content = required_non_empty_str(request, "content")?;
@@ -610,38 +651,9 @@ impl HarnessRemoteCommandHandler {
         let session = bridge
             .ensure_task_session(&task_id)
             .map_err(harness_to_remote_error)?;
-        self.emit_event(
-            "turn.started",
-            Some(task_id.as_str()),
-            Some(&session.session_id),
-            json!({
-                "taskId": task_id.as_str(),
-                "sessionId": session.session_id,
-                "status": "running",
-            }),
-        );
-        self.emit_event(
-            "task.updated",
-            Some(task_id.as_str()),
-            Some(&session.session_id),
-            json!({
-                "taskId": task_id.as_str(),
-                "sessionId": session.session_id,
-                "status": "running",
-            }),
-        );
-
-        let relay = self.spawn_session_sse_relay(&task_id, &session.session_id);
-        let result = bridge
-            .run_task_prompt(&task_id, &content)
-            .map_err(harness_to_remote_error);
-        if let Some((stop, join)) = relay {
-            stop.store(true, Ordering::Release);
-            let _ = join.join();
-        }
-        let result = result?;
-
-        self.emit_run_outcome_events(&task_id, &session.session_id, &result.status);
+        let result = self.execute_task_turn(&task_id, &session.session_id, || {
+            bridge.run_task_prompt(&task_id, &content)
+        })?;
 
         Ok(json!({
             "type": "chat.send",
@@ -650,6 +662,120 @@ impl HarnessRemoteCommandHandler {
             "sessionId": session.session_id,
             "status": run_status_str(&result.status),
         }))
+    }
+
+    fn handle_chat_retry(&self, request: &Value) -> Result<Value, RemoteError> {
+        let task_id = parse_task_id(request, "taskId")?;
+        let mode = self.current_mode()?;
+        let bridge = self.task_bridge(&mode);
+        let prepared = bridge
+            .prepare_regenerate_session(&task_id, None)
+            .map_err(harness_to_remote_error)?;
+        let result = self.execute_task_turn(&task_id, &prepared.session_id, || {
+            bridge.run_prepared_turn(&prepared)
+        })?;
+
+        Ok(json!({
+            "type": "chat.retry",
+            "accepted": true,
+            "taskId": task_id.as_str(),
+            "sessionId": prepared.session_id,
+            "status": run_status_str(&result.status),
+        }))
+    }
+
+    fn handle_agent_session_open(&self, request: &Value) -> Result<Value, RemoteError> {
+        let task_id = parse_task_id(request, "taskId")?;
+        let mode = self.current_mode()?;
+        let session = self
+            .task_bridge(&mode)
+            .ensure_task_session(&task_id)
+            .map_err(harness_to_remote_error)?;
+        Ok(json!({
+            "type": "agent.session.open",
+            "session": {
+                "session_id": session.session_id,
+                "cell": {
+                    "generation": session.turn_count,
+                },
+            },
+            "context": {},
+        }))
+    }
+
+    fn handle_agent_wire(&self, request: &Value) -> Result<Value, RemoteError> {
+        let envelope = request
+            .get("envelope")
+            .ok_or_else(|| RemoteError::invalid_request("agent.wire requires `envelope`"))?;
+        let req_id = envelope
+            .get("request_id")
+            .cloned()
+            .unwrap_or_else(|| json!(1));
+        let wire_req = envelope.get("request").ok_or_else(|| {
+            RemoteError::invalid_request("agent.wire envelope requires `request`")
+        })?;
+        let method = required_non_empty_str(wire_req, "method")?;
+        match method.as_str() {
+            "negotiate" => Ok(json!({
+                "type": "agent.wire",
+                "envelope": {
+                    "request_id": req_id,
+                    "response": {
+                        "Ok": {
+                            "type": "negotiated",
+                            "value": { "version": 1 }
+                        }
+                    }
+                }
+            })),
+            "submit_turn" => {
+                let params = wire_req.get("params").ok_or_else(|| {
+                    RemoteError::invalid_request("agent.wire `submit_turn` requires `params`")
+                })?;
+                let session_id = required_non_empty_str(params, "session_id")?;
+                let content = params
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|msg| msg.get("content"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        RemoteError::invalid_request(
+                            "agent.wire `submit_turn` requires non-empty messages[0].content",
+                        )
+                    })?
+                    .to_owned();
+                let task_id = self
+                    .product_store
+                    .find_task_id_by_session(&session_id)
+                    .map_err(product_to_remote_error)?
+                    .ok_or_else(|| {
+                        RemoteError::not_found(format!("no task bound to session `{session_id}`"))
+                    })?;
+                let mode = self.current_mode()?;
+                let bridge = self.task_bridge(&mode);
+                self.execute_task_turn(&task_id, &session_id, || {
+                    bridge.run_task_prompt(&task_id, &content)
+                })?;
+                Ok(json!({
+                    "type": "agent.wire",
+                    "envelope": {
+                        "request_id": req_id,
+                        "response": {
+                            "Ok": {
+                                "type": "accepted",
+                                "value": { "session_id": session_id }
+                            }
+                        }
+                    }
+                }))
+            }
+            other => Err(RemoteError::invalid_request(format!(
+                "unsupported agent.wire method `{other}`"
+            ))),
+        }
     }
 
     fn handle_chat_interrupt(&self, request: &Value) -> Result<Value, RemoteError> {
@@ -832,7 +958,10 @@ impl RemoteCommandHandler for HarnessRemoteCommandHandler {
             "interaction.pending.read" => self.handle_interaction_pending(&request),
             "interaction.respond" => self.handle_interaction_respond(&request),
             "chat.send" => self.handle_chat_send(&request),
+            "chat.retry" => self.handle_chat_retry(&request),
             "chat.interrupt" => self.handle_chat_interrupt(&request),
+            "agent.session.open" => self.handle_agent_session_open(&request),
+            "agent.wire" => self.handle_agent_wire(&request),
             "harness.status" => self.handle_harness_status(),
             "harness.mode.switch" => self.handle_harness_mode_switch(&request),
             "harness.trajectory.read" => self.handle_harness_trajectory_read(&request),

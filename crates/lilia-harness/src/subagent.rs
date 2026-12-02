@@ -135,10 +135,21 @@ pub struct SubagentRecord {
 pub struct SubagentNode {
     pub subagent_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_event_id: Option<String>,
     pub status: SubAgentRunStatus,
     pub summary: String,
     pub event_count: usize,
+}
+
+/// One persisted transcript entry from a delegated child subagent session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentTranscriptEntry {
+    pub role: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
 }
 
 impl SubagentNode {
@@ -177,6 +188,7 @@ pub fn project_subagent_tree(events: &[AgentEventEnvelope]) -> Vec<SubagentNode>
             index_by_id.insert(status.child_run_id.clone(), idx);
             nodes.push(SubagentNode {
                 subagent_id: status.child_run_id.clone(),
+                child_session_id: Some(format!("sess-subagent-{}", status.child_run_id)),
                 parent_event_id: envelope.meta.parent_event_id.clone(),
                 status: status.status.clone(),
                 summary: status.summary.clone(),
@@ -369,6 +381,9 @@ impl SubagentManager {
             }
             if let Some(&idx) = index_by_id.get(&entry.record.subagent_id) {
                 let node = &mut persisted[idx];
+                if node.child_session_id.is_none() {
+                    node.child_session_id = Some(entry.record.child_session_id.clone());
+                }
                 node.status = entry.record.status.clone();
                 if !entry.record.summary.trim().is_empty() {
                     node.summary = entry.record.summary.clone();
@@ -379,6 +394,7 @@ impl SubagentManager {
                 index_by_id.insert(entry.record.subagent_id.clone(), idx);
                 persisted.push(SubagentNode {
                     subagent_id: entry.record.subagent_id.clone(),
+                    child_session_id: Some(entry.record.child_session_id.clone()),
                     parent_event_id: entry.parent_event_id.clone(),
                     status: entry.record.status.clone(),
                     summary: entry.record.summary.clone(),
@@ -387,6 +403,52 @@ impl SubagentManager {
             }
         }
         persisted
+    }
+
+    /// Reads the durable child session transcript for `subagent_id`.
+    pub fn transcript(
+        &self,
+        subagent_id: &str,
+    ) -> Result<Vec<SubagentTranscriptEntry>, HarnessError> {
+        let child_session_id = self
+            .entries
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .get(subagent_id)
+                    .map(|e| e.record.child_session_id.clone())
+            })
+            .unwrap_or_else(|| format!("sess-subagent-{subagent_id}"));
+        let session = self
+            .sessions
+            .get(AgentSessionGetRequest {
+                session_id: child_session_id,
+            })
+            .map_err(|err| HarnessError::Agent(err.to_string()))?;
+        let entries = session
+            .messages
+            .into_iter()
+            .filter_map(|msg| {
+                let content = msg.content.trim().to_owned();
+                if content.is_empty() {
+                    return None;
+                }
+                let role = match msg.role {
+                    AgentRole::User => "user",
+                    AgentRole::Assistant => "assistant",
+                    AgentRole::Tool => "tool",
+                    AgentRole::System => "system",
+                }
+                .to_owned();
+                Some(SubagentTranscriptEntry {
+                    role,
+                    content,
+                    tool_name: msg.name,
+                })
+            })
+            .collect();
+        Ok(entries)
     }
 
     /// Flushes any `SubAgentStatus` updates buffered during an active parent `AgentLoop` turn

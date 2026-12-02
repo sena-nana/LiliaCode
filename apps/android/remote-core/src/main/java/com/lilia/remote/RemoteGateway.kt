@@ -56,6 +56,15 @@ class RemoteGateway(
     suspend fun subscribeTimeline(pc: SavedPc, taskId: String, afterEventId: String?): Result<List<RemoteTimelineItem>> =
         client.subscribeTimeline(pc, taskId, afterEventId)
 
+    suspend fun streamEvents(
+        pc: SavedPc,
+        taskId: String? = null,
+        lastEventId: String? = null,
+        readTimeoutMs: Int = 30_000,
+        onEvent: (RemoteSseEvent) -> Boolean,
+    ): Result<Unit> =
+        client.streamEvents(pc, taskId, lastEventId, readTimeoutMs, onEvent)
+
     suspend fun sendMessage(pc: SavedPc, input: RemoteSendMessageInput): Result<Unit> =
         client.sendMessage(pc, input)
 

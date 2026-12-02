@@ -12,7 +12,7 @@ use nana_ui::runtime::{
     CursorSpec, ElevationRole, FlexDirection, Icon, IconButton, IconGlyph, JustifySpec, LengthSpec,
     LineHeightSpec, MenuItemMark, NativeMarkdown, NodeStyle, OverflowSpec, PointerDragPhase,
     PointerDragged, PointerHoverChanged, PopoverPlacement, SemanticColorRole, Stack, StatusTone,
-    Text, TextArea, TextChanged, TextHorizontalAlignment, TextSubmitted, WhiteSpaceSpec,
+    Text, TextArea, TextChanged, TextHorizontalAlignment, TextInput, TextSubmitted, WhiteSpaceSpec,
 };
 use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
 use nana_ui::{ButtonKind, CardKind, UI_METRICS};
@@ -971,22 +971,36 @@ fn build_ask_user_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                                     }
                                                 })
                                             });
+                                            let free_text_key =
+                                                format!("{}::{}", form.interaction_id, q.id);
+                                            let q_free_input = q.allow_free_text.then(|| {
+                                                let initial_val = store
+                                                    .ask_user_free_texts()
+                                                    .get_untracked()
+                                                    .get(&free_text_key)
+                                                    .cloned()
+                                                    .unwrap_or_default();
+                                                let free_key = free_text_key.clone();
+                                                widget(TextInput::new(initial_val))
+                                                    .placeholder("输入补充说明或自定义回答...")
+                                                    .on_cx(move |_, ev: &TextChanged, cx| {
+                                                        cx.dispatch_program_all(
+                                                            DesktopMessage::SetAskUserFreeText {
+                                                                key: free_key.clone(),
+                                                                value: ev.value.to_string(),
+                                                            },
+                                                        );
+                                                    })
+                                            });
                                             qcol.add(
                                                 widget(
                                                     Stack::column(space::XS)
                                                         .min_width(LengthSpec::Px(0.0)),
                                                 )
-                                                .children((q_label, opts_row)),
+                                                .children((q_label, opts_row, q_free_input)),
                                             );
                                         }
                                     });
-
-                            let any_free_text = form.questions.iter().any(|q| q.allow_free_text);
-                            let free_text_input = any_free_text.then(|| {
-                                text_input()
-                                    .placeholder("输入补充说明或自定义回答...")
-                                    .model(store.ask_user_free_text())
-                            });
 
                             let actions = widget(
                                 Stack::bar(space::SM)
@@ -1016,7 +1030,6 @@ fn build_ask_user_section(store: Store<WorkbenchStore>) -> impl IntoView {
                             col.add(widget(pending_approval_card()).children((
                                 header,
                                 questions_col,
-                                free_text_input,
                                 actions,
                             )));
                         }
@@ -1281,12 +1294,13 @@ fn build_composer_autocomplete_popup(store: Store<WorkbenchStore>) -> impl IntoV
     dynamic(
         move || {
             let dismissed = store.composer_popup_dismissed().get();
+            let selected = store.composer_popup_selected().get();
             let draft = store.draft_prompt().get();
             let files = store.workspace_files().get();
             let skills = store.discovered_skills().get();
-            (dismissed, draft, files, skills)
+            (dismissed, selected, draft, files, skills)
         },
-        move |(dismissed, draft, files, skills)| {
+        move |(dismissed, selected, draft, files, skills)| {
             if *dismissed {
                 return widget(Stack::column(0.0)).into_any();
             }
@@ -1294,6 +1308,7 @@ fn build_composer_autocomplete_popup(store: Store<WorkbenchStore>) -> impl IntoV
             // Priority 1: `/` slash command popup at start of composer
             let slash_matches = matching_slash_commands(draft, skills, 8);
             if !slash_matches.is_empty() {
+                let selected_idx = (*selected).min(slash_matches.len() - 1);
                 let rows =
                     widget(
                         Stack::column(space::XXS)
@@ -1301,7 +1316,8 @@ fn build_composer_autocomplete_popup(store: Store<WorkbenchStore>) -> impl IntoV
                             .min_width(LengthSpec::Px(0.0)),
                     )
                     .with(|col| {
-                        for cmd in slash_matches {
+                        for (idx, cmd) in slash_matches.into_iter().enumerate() {
+                            let is_selected = idx == selected_idx;
                             let exec_cmd = cmd.command.clone();
                             let label = cmd.label.clone();
                             let desc = cmd.description.clone();
@@ -1333,7 +1349,11 @@ fn build_composer_autocomplete_popup(store: Store<WorkbenchStore>) -> impl IntoV
                             ));
 
                             let mut btn = Button::new("")
-                                .kind(ButtonKind::Ghost)
+                                .kind(if is_selected {
+                                    ButtonKind::Selected
+                                } else {
+                                    ButtonKind::Ghost
+                                })
                                 .content_align(TextHorizontalAlignment::Start);
                             let layout = Arc::make_mut(&mut btn.style.layout);
                             layout.width = Some(LengthSpec::Fill);
@@ -1396,13 +1416,15 @@ fn build_composer_autocomplete_popup(store: Store<WorkbenchStore>) -> impl IntoV
             if let Some(mention) = active_mention_query(draft) {
                 let candidates = match_workspace_mentions(files, &mention.query, 8);
                 if !candidates.is_empty() {
+                    let selected_idx = (*selected).min(candidates.len() - 1);
                     let rows = widget(
                         Stack::column(space::XXS)
                             .padding_xy(space::XS, space::XS)
                             .min_width(LengthSpec::Px(0.0)),
                     )
                     .with(|col| {
-                        for cand in candidates {
+                        for (idx, cand) in candidates.into_iter().enumerate() {
+                            let is_selected = idx == selected_idx;
                             let target_path = cand.path.clone();
                             let name = cand.name.clone();
                             let parent = cand.parent_path.clone();
@@ -1437,7 +1459,11 @@ fn build_composer_autocomplete_popup(store: Store<WorkbenchStore>) -> impl IntoV
                             ));
 
                             let mut btn = Button::new("")
-                                .kind(ButtonKind::Ghost)
+                                .kind(if is_selected {
+                                    ButtonKind::Selected
+                                } else {
+                                    ButtonKind::Ghost
+                                })
                                 .content_align(TextHorizontalAlignment::Start);
                             let layout = Arc::make_mut(&mut btn.style.layout);
                             layout.width = Some(LengthSpec::Fill);
@@ -1572,6 +1598,9 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     .on_cx(move |_, _: &TextChanged, _| {
         if store.composer_popup_dismissed().get_untracked() {
             store.composer_popup_dismissed().set(false);
+        }
+        if store.composer_popup_selected().get_untracked() != 0 {
+            store.composer_popup_selected().set(0);
         }
     })
     .on_cx(|_, _: &TextSubmitted, cx| {

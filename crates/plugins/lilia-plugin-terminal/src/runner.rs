@@ -13,6 +13,7 @@ use crate::{TerminalError, TerminalExecOutput, TerminalExecRequest, TerminalPlug
 
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const TERMINATED_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
+const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(1_000);
 const PIPE_READ_CHUNK_BYTES: usize = 4 * 1024;
 
 /// Output stream identifier for incremental terminal chunks.
@@ -361,12 +362,12 @@ fn claim_budget(remaining: &AtomicUsize, want: usize) -> usize {
 }
 
 fn collect_pipe_bytes(rx: mpsc::Receiver<Vec<u8>>, terminated_early: bool) -> Vec<u8> {
-    if terminated_early {
-        rx.recv_timeout(TERMINATED_PIPE_DRAIN_GRACE)
-            .unwrap_or_default()
+    let grace = if terminated_early {
+        TERMINATED_PIPE_DRAIN_GRACE
     } else {
-        rx.recv().unwrap_or_default()
-    }
+        POST_EXIT_PIPE_DRAIN_GRACE
+    };
+    rx.recv_timeout(grace).unwrap_or_default()
 }
 
 fn decode_output(mut bytes: Vec<u8>, truncated: bool) -> String {

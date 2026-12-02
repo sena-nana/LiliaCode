@@ -118,4 +118,11 @@ pub trait ProductRepository: Send + Sync {
     ) -> ProductResult<AgentSessionBinding>;
     /// Drop product Agent session bindings for a task (e.g. user session reset).
     fn clear_bindings_for_task(&self, task_id: &TaskId) -> ProductResult<usize>;
+    /// Lists imported legacy messages bound to `task_id` in chronological order.
+    fn list_legacy_messages_for_task(
+        &self,
+        _task_id: &TaskId,
+    ) -> ProductResult<Vec<crate::LegacyImportedMessage>> {
+        Ok(Vec::new())
+    }
 }

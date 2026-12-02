@@ -343,7 +343,7 @@ impl LiliaHarnessRuntime {
             default_permission_mode: initial_mode.capabilities().default_permission_mode,
         }));
 
-        Ok(Self {
+        let runtime = Self {
             paths,
             product_store,
             scope_manager,
@@ -357,14 +357,18 @@ impl LiliaHarnessRuntime {
             memory_service,
             automation_service,
             remote_manager,
-        })
+        };
+        let _ = runtime.engine.mcp_manager().connect_all_enabled();
+        let _ = runtime.sync_mcp_tools_into_profiles();
+        Ok(runtime)
     }
 
     pub fn set_active_workspace_root(&self, path: Option<PathBuf>) {
         if let Ok(mut guard) = self.active_workspace_fallback.lock() {
             *guard = path.clone();
         }
-        self.engine.mcp_manager().set_workspace_root(path);
+        let _ = self.engine.mcp_manager().sync_workspace_servers(path);
+        let _ = self.sync_mcp_tools_into_profiles();
     }
 
     pub fn open_in_dir(home: &Path, initial_mode: LiliaMode) -> Result<Self, HarnessError> {
@@ -489,7 +493,37 @@ impl LiliaHarnessRuntime {
     }
 
     pub fn delete_custom_profile(&self, name: &str) -> Result<bool, HarnessError> {
-        remove_custom_profile(&self.paths, name)
+        let prior_profile_id = read_custom_profile(&self.paths, name)
+            .ok()
+            .map(|spec| spec.profile_id);
+        let removed = remove_custom_profile(&self.paths, name)?;
+        if removed && let Some(deleted_id) = prior_profile_id {
+            let was_active = self
+                .shared_mode
+                .lock()
+                .map(|guard| guard.profile_id == deleted_id)
+                .unwrap_or(false);
+            if was_active {
+                let spec = load_profile_spec(&self.paths, LiliaMode::Standard)?;
+                let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
+                let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
+                let compiled = spec
+                    .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
+                    .map_err(|err| HarnessError::Profile(err.message))?;
+                let compiled_plan = spec
+                    .compile_plan_agent_profile()
+                    .map_err(|err| HarnessError::Profile(err.message))?;
+                self.engine.configure_profile(&compiled)?;
+                self.engine.configure_profile(&compiled_plan)?;
+                if let Ok(mut guard) = self.shared_mode.lock() {
+                    guard.active_mode = LiliaMode::Standard;
+                    guard.profile_id = compiled.profile_id;
+                    guard.default_permission_mode =
+                        LiliaMode::Standard.capabilities().default_permission_mode;
+                }
+            }
+        }
+        Ok(removed)
     }
 
     /// Loads, compiles, configures, and activates a named custom profile on the live engine.
@@ -1106,7 +1140,9 @@ impl LiliaHarnessRuntime {
             .map(|item| item.credential_key.clone());
 
         let profiles = remove_provider_profile(&self.paths, target)?;
-        if let Some(cred_key) = old_cred_key {
+        if let Some(cred_key) = old_cred_key
+            && !profiles.iter().any(|item| item.credential_key == cred_key)
+        {
             let _ = delete_provider_secret(&cred_key);
         }
         let _ = self.engine.remove_provider(target);
@@ -1531,8 +1567,37 @@ impl LiliaHarnessRuntime {
         Ok(self.engine.browser_sessions().host_screenshot(scope)?)
     }
 
+    pub fn browser_host_execute(
+        &self,
+        scope: &BrowserScope,
+        operation: crate::BrowserOperation,
+    ) -> Result<BrowserState, HarnessError> {
+        Ok(self
+            .engine
+            .browser_sessions()
+            .host_execute(scope, operation)?)
+    }
+
     pub fn browser_page_text_excerpt(&self, scope: &BrowserScope) -> Option<String> {
         self.engine.browser_sessions().page_text_excerpt(scope)
+    }
+
+    pub fn browser_resolve_screenshot_path(
+        &self,
+        opaque_ref: &str,
+    ) -> Result<PathBuf, HarnessError> {
+        self.engine.browser_resolve_screenshot_path(opaque_ref)
+    }
+
+    pub fn shutdown_browser(&self) {
+        self.engine.shutdown_browser();
+    }
+
+    pub fn subagent_transcript(
+        &self,
+        subagent_id: &str,
+    ) -> Result<Vec<crate::SubagentTranscriptEntry>, HarnessError> {
+        self.engine.subagent_transcript(subagent_id)
     }
 
     pub fn remote_manager(&self) -> Arc<RemoteControlManager> {
@@ -1698,6 +1763,19 @@ impl LiliaHarnessRuntime {
         let _ = self.sync_mcp_tools_into_profiles()?;
         self.engine.sync_context_tools();
         Ok(receipt)
+    }
+
+    pub fn notify_project_file_saved(
+        &self,
+        project_id: &ProjectId,
+        rel_path: &str,
+    ) -> Result<(), HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        self.engine
+            .lsp_manager()
+            .notify_document_saved(&sandbox, rel_path)
+            .map_err(|err| HarnessError::Agent(err.to_string()))?;
+        Ok(())
     }
 
     pub fn creator_plugin_runtime(&self) -> Arc<CreatorPluginRuntime> {
@@ -2034,6 +2112,15 @@ impl LiliaTurnExecutor {
             .tick_due_automations_with_executor(automation_now_unix_ms(), |spec| {
                 execute_automation_spec_with_bridge(self.product_store.as_ref(), &bridge, spec)
             })
+    }
+
+    pub fn run_automation_now(&self, id: &str) -> Result<AutomationRunRecord, HarnessError> {
+        let bridge = self.task_bridge();
+        self.automation_service.run_automation_now_with_executor(
+            id,
+            automation_now_unix_ms(),
+            |spec| execute_automation_spec_with_bridge(self.product_store.as_ref(), &bridge, spec),
+        )
     }
 
     pub fn list_automation_runs(

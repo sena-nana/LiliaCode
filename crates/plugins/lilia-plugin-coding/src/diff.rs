@@ -260,7 +260,7 @@ pub fn render_single_hunk_patch(file: &DiffFile, hunk_index: usize) -> Option<St
 }
 
 /// Extracts exact raw unified patch text for hunk `hunk_index` from a single-file `git diff` output,
-/// preserving git file headers and `\ No newline at end of file` markers for `git apply`.
+/// preserving original CRLF/LF line endings and `\ No newline at end of file` markers for `git apply`.
 pub fn extract_single_hunk_patch_from_raw(raw_diff: &str, hunk_index: usize) -> Option<String> {
     let mut header_lines: Vec<&str> = Vec::new();
     let mut hunks: Vec<Vec<&str>> = Vec::new();
@@ -268,12 +268,12 @@ pub fn extract_single_hunk_patch_from_raw(raw_diff: &str, hunk_index: usize) -> 
     let mut rem_old: usize = 0;
     let mut rem_new: usize = 0;
 
-    for raw_line in raw_diff.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    for raw_segment in raw_diff.split_inclusive('\n') {
+        let line = raw_segment.trim_end_matches(['\r', '\n']);
         let in_active_hunk = current_hunk.is_some() && (rem_old > 0 || rem_new > 0);
         if in_active_hunk {
             if let Some(hunk) = current_hunk.as_mut() {
-                hunk.push(line);
+                hunk.push(raw_segment);
             }
             if line == r"\ No newline at end of file" {
                 continue;
@@ -291,7 +291,7 @@ pub fn extract_single_hunk_patch_from_raw(raw_diff: &str, hunk_index: usize) -> 
 
         if line == r"\ No newline at end of file" {
             if let Some(hunk) = current_hunk.as_mut() {
-                hunk.push(line);
+                hunk.push(raw_segment);
             }
             continue;
         }
@@ -302,13 +302,13 @@ pub fn extract_single_hunk_patch_from_raw(raw_diff: &str, hunk_index: usize) -> 
             }
             rem_old = old_lines;
             rem_new = new_lines;
-            current_hunk = Some(vec![line]);
+            current_hunk = Some(vec![raw_segment]);
             continue;
         }
 
         if current_hunk.is_none() {
             if !line.is_empty() {
-                header_lines.push(line);
+                header_lines.push(raw_segment);
             }
         } else if line.starts_with("diff --git ") {
             break;
@@ -325,13 +325,17 @@ pub fn extract_single_hunk_patch_from_raw(raw_diff: &str, hunk_index: usize) -> 
     }
 
     let mut out = String::new();
-    for line in &header_lines {
-        out.push_str(line);
-        out.push('\n');
+    for segment in &header_lines {
+        out.push_str(segment);
+        if !segment.ends_with('\n') {
+            out.push('\n');
+        }
     }
-    for line in selected {
-        out.push_str(line);
-        out.push('\n');
+    for segment in selected {
+        out.push_str(segment);
+        if !segment.ends_with('\n') {
+            out.push('\n');
+        }
     }
     Some(out)
 }

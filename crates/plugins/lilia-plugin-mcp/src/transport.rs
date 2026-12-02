@@ -448,11 +448,9 @@ impl McpTransport for StreamableHttpTransport {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let body = response
-            .text()
-            .map_err(|err| McpError::Transport(format!("failed reading HTTP body: {err}")))?;
 
         if !status.is_success() {
+            let body = response.text().unwrap_or_default();
             return Err(McpError::Transport(format!(
                 "MCP HTTP server returned status {}: {}",
                 status.as_u16(),
@@ -461,9 +459,12 @@ impl McpTransport for StreamableHttpTransport {
         }
 
         if content_type.contains("text/event-stream") {
-            let parsed = parse_sse_jsonrpc_response(&body, id)?;
+            let parsed = read_sse_jsonrpc_response(response, id, timeout, method)?;
             unwrap_jsonrpc_response(parsed)
         } else {
+            let body = response
+                .text()
+                .map_err(|err| McpError::Transport(format!("failed reading HTTP body: {err}")))?;
             let parsed: JsonRpcResponse = serde_json::from_str(&body).map_err(|err| {
                 McpError::Protocol(format!(
                     "invalid JSON-RPC response from MCP HTTP server: {err}"
@@ -517,6 +518,72 @@ impl McpTransport for StreamableHttpTransport {
         }
         Ok(())
     }
+}
+
+/// Incrementally reads a `text/event-stream` response and returns as soon as the JSON-RPC
+/// response matching `expected_id` arrives without waiting for persistent SSE streams to close.
+fn read_sse_jsonrpc_response<R: Read>(
+    reader: R,
+    expected_id: u64,
+    timeout: Duration,
+    operation: &str,
+) -> Result<JsonRpcResponse, McpError> {
+    let mut buf_reader = BufReader::new(reader);
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut last_response: Option<JsonRpcResponse> = None;
+    let mut raw_line = String::new();
+
+    loop {
+        raw_line.clear();
+        let read_bytes = buf_reader.read_line(&mut raw_line).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::TimedOut
+                || err.kind() == std::io::ErrorKind::WouldBlock
+            {
+                McpError::Timeout {
+                    operation: operation.to_owned(),
+                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                }
+            } else {
+                McpError::Transport(format!("failed reading SSE stream: {err}"))
+            }
+        })?;
+
+        let line = raw_line.trim_end_matches(&['\r', '\n'][..]);
+        if read_bytes == 0 || line.is_empty() {
+            if !data_lines.is_empty() {
+                let payload = data_lines.join("\n");
+                data_lines.clear();
+                let trimmed = payload.trim();
+                if !trimmed.is_empty()
+                    && trimmed != "[DONE]"
+                    && let Ok(response) = serde_json::from_str::<JsonRpcResponse>(trimmed)
+                {
+                    if response.id.as_ref().and_then(Value::as_u64) == Some(expected_id) {
+                        return Ok(response);
+                    }
+                    if response.id.is_some() {
+                        last_response = Some(response);
+                    }
+                }
+            }
+            if read_bytes == 0 {
+                break;
+            }
+            continue;
+        }
+        if line.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+        }
+    }
+
+    last_response.ok_or_else(|| {
+        McpError::Protocol(format!(
+            "SSE response stream did not contain a JSON-RPC response for id {expected_id}"
+        ))
+    })
 }
 
 /// Parses a `text/event-stream` response body and extracts the JSON-RPC response matching `expected_id`.

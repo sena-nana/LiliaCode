@@ -1,14 +1,14 @@
 use std::io::Read;
-use std::sync::{Arc, Mutex};
+use std::net::IpAddr;
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT, CONTENT_TYPE, USER_AGENT};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, LOCATION, USER_AGENT};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 
 use crate::error::WebError;
 use crate::html::html_to_markdown;
-use crate::ssrf::{SsrfPolicy, validate_parsed_url, validate_public_url};
+use crate::ssrf::{SsrfPolicy, validate_and_resolve_parsed_url, validate_and_resolve_url};
 
 pub const DEFAULT_MAX_FETCH_BYTES: usize = 256 * 1024;
 pub const DEFAULT_FETCH_TIMEOUT_MS: u64 = 20_000;
@@ -82,7 +82,8 @@ pub fn fetch_url(
         ));
     }
 
-    let target = validate_public_url(&request.url, limits.ssrf_policy)?;
+    let (initial_target, initial_addrs) =
+        validate_and_resolve_url(&request.url, limits.ssrf_policy)?;
     let max_bytes = request
         .max_bytes
         .unwrap_or(limits.max_bytes)
@@ -94,47 +95,60 @@ pub fn fetch_url(
     let extract_markdown = request.extract_markdown.unwrap_or(true);
 
     let ssrf_policy = limits.ssrf_policy;
-    let redirect_block: Arc<Mutex<Option<WebError>>> = Arc::new(Mutex::new(None));
-    let redirect_block_ref = Arc::clone(&redirect_block);
-    let redirect_policy = Policy::custom(move |attempt| {
-        if attempt.previous().len() >= MAX_REDIRECTS {
-            return attempt.error("too many HTTP redirects");
-        }
-        if let Err(err) = validate_parsed_url(attempt.url(), ssrf_policy) {
-            let msg = err.to_string();
-            if let Ok(mut guard) = redirect_block_ref.lock() {
-                *guard = Some(err);
-            }
-            return attempt.error(msg);
-        }
-        attempt.follow()
-    });
+    let mut current_url = initial_target.clone();
+    let mut current_addrs = initial_addrs;
+    let mut redirects_followed = 0usize;
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_millis(timeout_ms))
-        .redirect(redirect_policy)
-        .build()
-        .map_err(|err| WebError::Http {
+    let response = loop {
+        let mut builder = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_millis(timeout_ms))
+            .redirect(Policy::none());
+        if let Some(host) = current_url.host_str()
+            && !current_addrs.is_empty()
+            && host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+                .is_err()
+        {
+            builder = builder.resolve_to_addrs(host, &current_addrs);
+        }
+        let client = builder.build().map_err(|err| WebError::Http {
             status: None,
             message: format!("failed to build HTTP client: {err}"),
         })?;
 
-    let response = client
-        .get(target.clone())
-        .header(USER_AGENT, DEFAULT_USER_AGENT)
-        .header(
-            ACCEPT,
-            "text/html,application/xhtml+xml,text/markdown,text/plain,application/json;q=0.9,*/*;q=0.5",
-        )
-        .send()
-        .map_err(|err| {
-            if let Ok(mut guard) = redirect_block.lock()
-                && let Some(ssrf_err) = guard.take()
-            {
-                return ssrf_err;
+        let resp = client
+            .get(current_url.clone())
+            .header(USER_AGENT, DEFAULT_USER_AGENT)
+            .header(
+                ACCEPT,
+                "text/html,application/xhtml+xml,text/markdown,text/plain,application/json;q=0.9,*/*;q=0.5",
+            )
+            .send()
+            .map_err(|err| map_reqwest_error(err, timeout_ms))?;
+
+        if resp.status().is_redirection() {
+            let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
+                break resp;
+            };
+            if redirects_followed >= MAX_REDIRECTS {
+                return Err(WebError::Http {
+                    status: Some(resp.status().as_u16()),
+                    message: "too many HTTP redirects".into(),
+                });
             }
-            map_reqwest_error(err, timeout_ms)
-        })?;
+            let next_url = current_url
+                .join(loc)
+                .map_err(|err| WebError::InvalidUrl(err.to_string()))?;
+            let next_addrs = validate_and_resolve_parsed_url(&next_url, ssrf_policy)?;
+            current_url = next_url;
+            current_addrs = next_addrs;
+            redirects_followed += 1;
+            continue;
+        }
+        break resp;
+    };
 
     let status_code = response.status().as_u16();
     let final_url = response.url().clone();
@@ -192,7 +206,7 @@ pub fn fetch_url(
     };
 
     Ok(WebFetchResult {
-        url: target.to_string(),
+        url: initial_target.to_string(),
         final_url: final_url.to_string(),
         status_code,
         content_type,

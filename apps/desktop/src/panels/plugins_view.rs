@@ -198,8 +198,41 @@ pub fn build_plugins_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         .placeholder("一句话说明插件职责")
                         .model(store.draft_plugin_description()),
                 ),
+            settings_row("扩展类型")
+                .hint("进程扩展可跨语言运行，Rust 扩展直接基于 Cargo 工程编译")
+                .divided(true)
+                .control(
+                    widget(Stack::row(space::XS)).children((
+                        widget(pill_button("进程扩展", ButtonKind::Subtle))
+                            .kind(move || {
+                                if store.draft_plugin_kind().get() != "rust_crate" {
+                                    ButtonKind::Selected
+                                } else {
+                                    ButtonKind::Subtle
+                                }
+                            })
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::SetDraftPluginKind(
+                                    "process",
+                                ));
+                            }),
+                        widget(pill_button("Rust 扩展", ButtonKind::Subtle))
+                            .kind(move || {
+                                if store.draft_plugin_kind().get() == "rust_crate" {
+                                    ButtonKind::Selected
+                                } else {
+                                    ButtonKind::Subtle
+                                }
+                            })
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::SetDraftPluginKind(
+                                    "rust_crate",
+                                ));
+                            }),
+                    )),
+                ),
             settings_row("脚手架操作")
-                .hint("在本地扩展目录创建新的 Rust 插件骨架")
+                .hint("在本地扩展目录创建新的扩展骨架")
                 .control(
                     button("生成扩展模板")
                         .kind(ButtonKind::Primary)

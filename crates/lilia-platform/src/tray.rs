@@ -562,14 +562,14 @@ mod win32_tray {
             return;
         }
 
-        let open_label = utf16_null("Open LiliaCode");
-        let hide_label = utf16_null("Hide Window");
+        let open_label = utf16_null("显示 LiliaCode");
+        let hide_label = utf16_null("隐藏窗口");
         let awake_label = utf16_null(if remote_on {
-            "Keep Awake (Remote Active)"
+            "保持唤醒（远程服务运行中）"
         } else {
-            "Keep Awake"
+            "保持唤醒"
         });
-        let quit_label = utf16_null("Quit");
+        let quit_label = utf16_null("退出");
 
         unsafe {
             AppendMenuW(menu, MF_STRING, IDM_SHOW as usize, open_label.as_ptr());

@@ -280,11 +280,37 @@ fn apply_csi(
         }
         b'J' => {
             let mode = nums.first().copied().unwrap_or(0);
-            if mode == 2 || mode == 3 {
-                lines.clear();
-                lines.push(vec![TerminalCell::default(); cols]);
-                *row = 0;
-                *col = 0;
+            match mode {
+                0 => {
+                    ensure_row(lines, row, cols);
+                    for cell in lines[*row].iter_mut().skip((*col).min(cols)) {
+                        *cell = TerminalCell::default();
+                    }
+                    for line in lines.iter_mut().skip(*row + 1) {
+                        for cell in line.iter_mut() {
+                            *cell = TerminalCell::default();
+                        }
+                    }
+                }
+                1 => {
+                    ensure_row(lines, row, cols);
+                    let base = lines.len().saturating_sub(rows);
+                    for line in lines.iter_mut().take(*row).skip(base) {
+                        for cell in line.iter_mut() {
+                            *cell = TerminalCell::default();
+                        }
+                    }
+                    for cell in lines[*row].iter_mut().take((*col + 1).min(cols)) {
+                        *cell = TerminalCell::default();
+                    }
+                }
+                2 | 3 => {
+                    lines.clear();
+                    lines.push(vec![TerminalCell::default(); cols]);
+                    *row = 0;
+                    *col = 0;
+                }
+                _ => {}
             }
         }
         b'K' => {

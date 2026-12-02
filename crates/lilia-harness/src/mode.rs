@@ -479,6 +479,8 @@ impl LiliaProfileSpec {
                 ]),
                 services: Vec::new(),
             });
+        }
+        if caps.enable_subagents {
             plugins.push(AgentProfilePlugin {
                 plugin_id: SUBAGENT_PLUGIN_ID.to_owned(),
                 generation: 1,

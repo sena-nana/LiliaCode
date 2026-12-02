@@ -1207,25 +1207,111 @@ impl LiliaDesktopApp {
                 Ok(true)
             }
             ParsedSlashCommand::Skill { name, args } => {
-                if let Some(skill) = skills.into_iter().find(|s| s.name == name) {
+                let prompt = if let Ok(Some(invocation)) =
+                    self.harness.resolve_slash_skill(raw_command)
+                {
+                    invocation.expanded_prompt
+                } else if let Some(skill) = skills.into_iter().find(|s| s.name == name) {
                     let instructions = std::fs::read_to_string(&skill.path).unwrap_or_default();
-                    let prompt = if args.is_empty() {
+                    if args.is_empty() {
                         format!("请遵循技能 `{name}` 的指令执行当前任务。\n\n{instructions}")
                     } else {
                         format!("请遵循技能 `{name}` 的指令执行以下需求：{args}\n\n{instructions}")
-                    };
-                    if let Some(ctx) = context {
-                        self.start_async_submit_prompt(window_id, cx, ctx, Some(prompt), false)?;
-                    } else {
-                        store.draft_prompt().set(prompt);
-                        self.show_toast(store, "info", format!("已载入技能 `{name}`"));
-                        cx.flush_reactive()?;
                     }
-                    Ok(true)
                 } else {
-                    Ok(false)
+                    return Ok(false);
+                };
+                if let Some(ctx) = context {
+                    self.start_async_submit_prompt(window_id, cx, ctx, Some(prompt), false)?;
+                } else {
+                    store.draft_prompt().set(prompt);
+                    self.show_toast(store, "info", format!("已载入技能 `{name}`"));
+                    cx.flush_reactive()?;
                 }
+                Ok(true)
             }
+        }
+    }
+
+    fn handle_composer_popup_key(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        logical: &str,
+    ) -> Result<bool, DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(false);
+        };
+        let store = session.store;
+        if store.active_tab().get_untracked() != WorkbenchTab::Conversation
+            || store.command_palette_open().get_untracked()
+            || store.composer_popup_dismissed().get_untracked()
+        {
+            return Ok(false);
+        }
+        let draft = store.draft_prompt().get_untracked();
+        let skills = store.discovered_skills().get_untracked();
+        let slash_matches = crate::composer::matching_slash_commands(&draft, &skills, 8);
+        let mention_candidates = if slash_matches.is_empty() {
+            crate::composer::active_mention_query(&draft)
+                .map(|m| {
+                    let files = store.workspace_files().get_untracked();
+                    crate::composer::match_workspace_mentions(&files, &m.query, 8)
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let count = if !slash_matches.is_empty() {
+            slash_matches.len()
+        } else {
+            mention_candidates.len()
+        };
+        if count == 0 {
+            return Ok(false);
+        }
+        let current = store
+            .composer_popup_selected()
+            .get_untracked()
+            .min(count - 1);
+        match logical {
+            "ArrowDown" => {
+                store.composer_popup_selected().set((current + 1) % count);
+                cx.flush_reactive()?;
+                Ok(true)
+            }
+            "ArrowUp" => {
+                store.composer_popup_selected().set(if current == 0 {
+                    count - 1
+                } else {
+                    current - 1
+                });
+                cx.flush_reactive()?;
+                Ok(true)
+            }
+            "Tab" | "Enter" => {
+                if let Some(cmd) = slash_matches.get(current) {
+                    if logical == "Tab" {
+                        store.draft_prompt().set(format!("{} ", cmd.command));
+                        store.composer_popup_selected().set(0);
+                        cx.flush_reactive()?;
+                    } else {
+                        self.execute_slash_command(window_id, cx, context, &cmd.command)?;
+                    }
+                    return Ok(true);
+                }
+                if let Some(cand) = mention_candidates.get(current) {
+                    let updated = crate::composer::apply_mention_selection(&draft, &cand.path);
+                    store.draft_prompt().set(updated);
+                    store.composer_popup_dismissed().set(true);
+                    store.composer_popup_selected().set(0);
+                    cx.flush_reactive()?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
         }
     }
 
@@ -1241,6 +1327,18 @@ impl LiliaDesktopApp {
             return Ok(false);
         }
         let logical = key.logical.0.as_ref();
+        if !key.modifiers.control
+            && !key.modifiers.meta
+            && !key.modifiers.alt
+            && !key.modifiers.shift
+            && matches!(logical, "ArrowUp" | "ArrowDown" | "Tab" | "Enter")
+            && self.handle_composer_popup_key(window_id, cx, context, logical)?
+        {
+            return Ok(true);
+        }
+        if prevent_default {
+            return Ok(false);
+        }
         let primary = (key.modifiers.control || key.modifiers.meta) && !key.modifiers.alt;
 
         if primary {
@@ -1314,7 +1412,7 @@ impl LiliaDesktopApp {
             }
         }
 
-        if logical == "Escape" && !prevent_default {
+        if logical == "Escape" {
             let Some(session) = self.windows.get(&window_id) else {
                 return Ok(false);
             };
@@ -1998,7 +2096,7 @@ impl LiliaDesktopApp {
 
         self.sync_providers(store)?;
         self.sync_runtime_introspection(store)?;
-        self.sync_browser(store);
+        self.sync_browser_viewport(store, None);
         self.sync_remote(store)?;
         self.sync_git_with_projects(store, &projects, &active_project_id);
         if project_switched || store.active_tab().get_untracked() == WorkbenchTab::Files {
@@ -2016,7 +2114,7 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    fn sync_subagents_and_domain(
+    pub(super) fn sync_subagents_and_domain(
         &self,
         store: Store<WorkbenchStore>,
         active_task_id: &str,
@@ -2204,6 +2302,46 @@ impl LiliaDesktopApp {
             Some(msg.clone()),
         )?;
         self.show_toast(store, "info", msg);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn toggle_subagent_transcript(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        subagent_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.expanded_subagent_id().get_untracked() == subagent_id {
+            store.expanded_subagent_id().set(String::new());
+            store.active_subagent_transcript().set(Vec::new());
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let entries = self.harness.subagent_transcript(subagent_id)?;
+        let rows: Vec<crate::store::SubagentTranscriptRow> = entries
+            .into_iter()
+            .enumerate()
+            .map(|(idx, entry)| {
+                let role = match entry.role.as_str() {
+                    "user" => String::from("委派"),
+                    "assistant" => String::from("回复"),
+                    "tool" => String::from("工具"),
+                    other => other.to_owned(),
+                };
+                crate::store::SubagentTranscriptRow {
+                    id: format!("{subagent_id}:{idx}"),
+                    role,
+                    content: entry.content,
+                }
+            })
+            .collect();
+        store.expanded_subagent_id().set(subagent_id.to_owned());
+        store.active_subagent_transcript().set(rows);
         cx.flush_reactive()?;
         Ok(())
     }

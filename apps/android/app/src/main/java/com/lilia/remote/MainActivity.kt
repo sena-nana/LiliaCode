@@ -53,9 +53,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val DETAIL_LIVE_UPDATE_ERROR_MESSAGE = "实时更新暂时不可用，正在显示上次加载的任务。"
 private const val DETAIL_SUBSCRIBE_INTERVAL_MS = 1_500L
@@ -571,30 +575,66 @@ fun LiliaRemoteApp(
         activePc?.bridgeUrl,
         selectedTask?.task?.taskId,
         bridgeStatus?.capabilities?.supportsTimelineSubscription,
+        bridgeStatus?.capabilities?.supportsSseEvents,
     ) {
         val pc = activePc ?: return@LaunchedEffect
         val remoteClient = gateway ?: return@LaunchedEffect
         val taskId = selectedTask?.task?.taskId ?: return@LaunchedEffect
-        var fallbackDelayMs: Long? = null
-        while (true) {
-            val supportsTimelineSubscription =
-                bridgeStatus?.capabilities?.supportsTimelineSubscription != false
-            delay(
-                if (supportsTimelineSubscription && fallbackDelayMs == null) {
+        val supportsSse = bridgeStatus?.capabilities?.supportsSseEvents == true
+        val refreshSignals = Channel<Unit>(Channel.CONFLATED)
+
+        coroutineScope {
+            if (supportsSse) {
+                launch {
+                    var lastSseEventId: String? = null
+                    var backoffMs = 1_000L
+                    while (isActive && !shouldIgnorePcResult(activePc, pc) && selectedTask?.task?.taskId == taskId) {
+                        val result = remoteClient.streamEvents(
+                            pc = pc,
+                            taskId = taskId,
+                            lastEventId = lastSseEventId,
+                        ) { event ->
+                            if (!event.id.isNullOrBlank()) {
+                                lastSseEventId = event.id
+                            }
+                            backoffMs = 1_000L
+                            refreshSignals.trySend(Unit)
+                            !shouldIgnorePcResult(activePc, pc) && selectedTask?.task?.taskId == taskId
+                        }
+                        if (result.isFailure || !isActive) {
+                            delay(backoffMs)
+                            backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
+                        } else {
+                            delay(500L)
+                        }
+                    }
+                }
+            }
+
+            var fallbackDelayMs: Long? = null
+            while (isActive) {
+                val supportsTimelineSubscription =
+                    bridgeStatus?.capabilities?.supportsTimelineSubscription != false
+                val waitMs = if (supportsSse && fallbackDelayMs == null) {
+                    15_000L
+                } else if (supportsTimelineSubscription && fallbackDelayMs == null) {
                     DETAIL_SUBSCRIBE_INTERVAL_MS
                 } else {
                     fallbackDelayMs ?: DETAIL_SNAPSHOT_FALLBACK_BASE_MS
-                },
-            )
-            if (shouldIgnorePcResult(activePc, pc) || selectedTask?.task?.taskId != taskId) {
-                return@LaunchedEffect
+                }
+                withTimeoutOrNull(waitMs) {
+                    refreshSignals.receive()
+                }
+                if (shouldIgnorePcResult(activePc, pc) || selectedTask?.task?.taskId != taskId) {
+                    return@coroutineScope
+                }
+                val updated = if (supportsTimelineSubscription) {
+                    refreshTaskSubscription(pc, remoteClient, taskId)
+                } else {
+                    refreshTaskSnapshot(pc, remoteClient, taskId)
+                }
+                fallbackDelayMs = if (updated) null else nextLiveUpdateDelay(fallbackDelayMs)
             }
-            val updated = if (supportsTimelineSubscription) {
-                refreshTaskSubscription(pc, remoteClient, taskId)
-            } else {
-                refreshTaskSnapshot(pc, remoteClient, taskId)
-            }
-            fallbackDelayMs = if (updated) null else nextLiveUpdateDelay(fallbackDelayMs)
         }
     }
 

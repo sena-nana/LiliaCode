@@ -673,11 +673,15 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
             },
         ],
     };
+    let free_texts = std::collections::BTreeMap::from([(
+        String::from("int-ask-2::q1"),
+        String::from("custom answer for q1"),
+    )]);
     let built_answers = crate::app::build_ask_user_answers(
         "int-ask-2",
         &multi_free_text_form,
         &[String::from("int-ask-2::q0::optA")],
-        "custom answer for q1",
+        &free_texts,
     );
     assert_eq!(built_answers.len(), 2);
     assert_eq!(built_answers[0].selected_options, vec!["optA"]);
@@ -1471,7 +1475,7 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
             lilia_platform::tray::TrayEvent::ShowWindow,
         )
         .expect("tray show");
-    assert_eq!(show_cmds.len(), 2);
+    assert_eq!(show_cmds.len(), 3);
     let _ = app
         .handle_tray_event(
             WindowId::PRIMARY,
@@ -1530,11 +1534,11 @@ fn m9_browser_host_controls_and_m10_subagent_abort_route_cleanly() {
         task_id: lilia_contracts::TaskId::new("task-test").expect("task id"),
         tab_id: String::from("tab-1"),
     };
-    let _ = app.browser_host_navigate(WindowId::PRIMARY, document.context_mut());
-    let _ = app.browser_host_back(WindowId::PRIMARY, document.context_mut(), &scope);
-    let _ = app.browser_host_forward(WindowId::PRIMARY, document.context_mut(), &scope);
-    let _ = app.browser_host_reload(WindowId::PRIMARY, document.context_mut(), &scope);
-    let _ = app.browser_host_screenshot(WindowId::PRIMARY, document.context_mut(), &scope);
+    let _ = app.browser_host_navigate(WindowId::PRIMARY, document.context_mut(), None);
+    let _ = app.browser_host_back(WindowId::PRIMARY, document.context_mut(), None, &scope);
+    let _ = app.browser_host_forward(WindowId::PRIMARY, document.context_mut(), None, &scope);
+    let _ = app.browser_host_reload(WindowId::PRIMARY, document.context_mut(), None, &scope);
+    let _ = app.browser_host_screenshot(WindowId::PRIMARY, document.context_mut(), None, &scope);
     app.browser_approve_host_request_with_paths(
         WindowId::PRIMARY,
         document.context_mut(),

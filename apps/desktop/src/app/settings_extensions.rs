@@ -9,7 +9,7 @@ use lilia_harness::{
     McpConfigScope, McpServerConfig, McpTransportConfig, MemoryRecord, MemoryScope, MemorySource,
     MigrationRunRecord, NamedCustomProfile, ProviderConnectionTestResult, RemoteBridgeServer,
     RemoteControlStatus, RuntimeIntrospection, SaveAutomationInput, SaveMemoryInput,
-    ScaffoldPluginRequest, WebSearchConfig, WebSearchProviderKind,
+    ScaffoldPluginRequest, UserPluginKind, WebSearchConfig, WebSearchProviderKind,
     default_credential_key_for_provider, test_provider_connection,
 };
 use lilia_platform::tray::{SystemTrayConfig, SystemTrayHandle, TrayEvent};
@@ -228,9 +228,8 @@ impl LiliaDesktopApp {
         let introspection = self.harness.inspect_runtime()?;
         Self::apply_runtime_introspection(store, &introspection);
         store.status_text().set(format!(
-            "Runtime refreshed · Mode: {} · {} scope(s) · {} tool(s) · {} plugin(s)",
-            introspection.active_mode,
-            introspection.scopes.len(),
+            "运行环境已刷新 · {} · {} 个工具 · {} 个扩展",
+            crate::store::mode_label_zh(&introspection.active_mode),
             introspection.registered_tools.len(),
             introspection.user_plugins.len()
         ));
@@ -250,8 +249,14 @@ impl LiliaDesktopApp {
         let plugin_id = store.draft_plugin_id().get_untracked();
         let name = store.draft_plugin_name().get_untracked();
         let description = store.draft_plugin_description().get_untracked();
+        let kind = if store.draft_plugin_kind().get_untracked() == "rust_crate" {
+            UserPluginKind::RustCrate
+        } else {
+            UserPluginKind::Process
+        };
 
-        let request = ScaffoldPluginRequest::new(plugin_id.trim(), name.trim(), description.trim());
+        let request = ScaffoldPluginRequest::new(plugin_id.trim(), name.trim(), description.trim())
+            .with_kind(kind);
         let result = self.harness.scaffold_user_plugin(request)?;
 
         store.draft_plugin_id().set(String::new());
@@ -260,7 +265,7 @@ impl LiliaDesktopApp {
 
         self.sync_runtime_introspection(store)?;
         store.status_text().set(format!(
-            "Scaffolded plugin `{}` ({} files)",
+            "已创建扩展 `{}`（共 {} 个文件）",
             result.plugin_id,
             result.files_created.len()
         ));
@@ -288,15 +293,15 @@ impl LiliaDesktopApp {
 
         let status = if report.valid {
             format!(
-                "Validated plugin `{}` ({} checks passed)",
+                "扩展 `{}` 校验通过（{} 项检查）",
                 report.plugin_id,
                 report.checks.len()
             )
         } else {
             format!(
-                "Plugin `{}` invalid: {}",
+                "扩展 `{}` 校验失败：{}",
                 report.plugin_id,
-                report.errors.join("; ")
+                report.errors.join("；")
             )
         };
         store.status_text().set(status);
@@ -323,15 +328,14 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let receipt = self.harness.reload_user_plugin(plugin_id)?;
+        let receipt = self
+            .harness
+            .reload_user_plugin_live(plugin_id, &lilia_harness::ReloadOptions::default())?;
         self.sync_runtime_introspection(store)?;
 
         store.status_text().set(format!(
-            "Reloaded plugin `{}` (scope {}, gen {}, prev disposed: {})",
-            receipt.plugin_id,
-            receipt.scope_id,
-            receipt.generation,
-            receipt.previous_scope_disposed
+            "已热重载扩展 `{}`（版本第 {} 次）",
+            receipt.plugin_id, receipt.generation,
         ));
         self.show_toast(
             store,
@@ -362,9 +366,9 @@ impl LiliaDesktopApp {
         }
         Self::apply_remote_status(store, &status);
         store.status_text().set(if next_enabled {
-            String::from("Remote Control host enabled")
+            String::from("远程控制服务已启用")
         } else {
-            String::from("Remote Control host disabled")
+            String::from("远程控制服务已停用")
         });
         self.show_toast(
             store,
@@ -399,9 +403,7 @@ impl LiliaDesktopApp {
             .unwrap_or_else(|| String::from("http://127.0.0.1:41478"));
         self.harness.remote_start_pairing(&bridge_url)?;
         self.sync_remote(store)?;
-        store
-            .status_text()
-            .set(String::from("Remote pairing started"));
+        store.status_text().set(String::from("已开启远程设备配对"));
         self.show_toast(store, "info", "已开启远程配对");
         cx.flush_reactive()?;
         Ok(())
@@ -418,9 +420,7 @@ impl LiliaDesktopApp {
         let store = session.store;
         let status = self.harness.remote_cancel_pairing()?;
         Self::apply_remote_status(store, &status);
-        store
-            .status_text()
-            .set(String::from("Remote pairing cancelled"));
+        store.status_text().set(String::from("已取消远程设备配对"));
         self.show_toast(store, "info", "已取消远程配对");
         cx.flush_reactive()?;
         Ok(())
@@ -440,7 +440,7 @@ impl LiliaDesktopApp {
         Self::apply_remote_status(store, &status);
         store
             .status_text()
-            .set(format!("Revoked remote device `{device_id}`"));
+            .set(format!("已撤销远程设备 `{device_id}`"));
         self.show_toast(store, "info", format!("已撤销设备 `{device_id}`"));
         cx.flush_reactive()?;
         Ok(())
@@ -1446,12 +1446,36 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
         id: &str,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
+        if let Some(ctx) = context {
+            let turn_executor = self.harness.turn_executor();
+            let dispatch_ctx = ctx.clone();
+            let target_id = id.to_owned();
+            std::thread::spawn(move || match turn_executor.run_automation_now(&target_id) {
+                Ok(record) => {
+                    let error = record.error.clone();
+                    dispatch_ctx.dispatch(DesktopMessage::AutomationTickCompleted {
+                        runs: vec![record],
+                        error,
+                    });
+                }
+                Err(err) => {
+                    dispatch_ctx.dispatch(DesktopMessage::AutomationTickCompleted {
+                        runs: Vec::new(),
+                        error: Some(err.to_string()),
+                    });
+                }
+            });
+            self.show_toast(store, "info", "正在后台执行定时任务...");
+            cx.flush_reactive()?;
+            return Ok(());
+        }
         let record = self.harness.run_automation_now(id)?;
         self.sync_m10_settings_data(store);
         let msg = if let Some(err) = record.error {
@@ -1842,6 +1866,9 @@ impl LiliaDesktopApp {
         }) {
             let status = handle.status();
             self.tray_handle = Some(handle);
+            if status.keep_awake_enabled && self.keep_awake_guard.is_none() {
+                self.keep_awake_guard = lilia_platform::power::KeepAwakeGuard::acquire().ok();
+            }
             if let Some(session) = self.windows.get(&window_id) {
                 session.store.tray_active().set(true);
                 session
@@ -1868,6 +1895,7 @@ impl LiliaDesktopApp {
                     id: window_id,
                     minimized: false,
                 },
+                WindowCommand::Focus(window_id),
             ]),
             TrayEvent::HideWindow => Ok(vec![
                 WindowCommand::SetMinimized {
@@ -1887,6 +1915,14 @@ impl LiliaDesktopApp {
                     .unwrap_or(false);
                 let next = !current;
                 let _ = self.harness.remote_set_keep_awake_enabled(next);
+                if next {
+                    if self.keep_awake_guard.is_none() {
+                        self.keep_awake_guard =
+                            lilia_platform::power::KeepAwakeGuard::acquire().ok();
+                    }
+                } else {
+                    self.keep_awake_guard.take();
+                }
                 if let Some(tray) = &self.tray_handle {
                     let _ = tray.set_keep_awake_checked(next);
                 }
@@ -1908,12 +1944,33 @@ impl LiliaDesktopApp {
             }
             TrayEvent::Quit => {
                 self.flush_window_state();
+                self.keep_awake_guard.take();
                 if let Some(tray) = self.tray_handle.take() {
                     tray.shutdown();
                 }
                 Ok(vec![WindowCommand::Close(window_id)])
             }
         }
+    }
+}
+
+fn format_relative_ms(ms: u64) -> String {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if ms == 0 || now_ms < ms {
+        return String::from("已运行");
+    }
+    let elapsed_secs = (now_ms - ms) / 1000;
+    if elapsed_secs < 60 {
+        String::from("刚刚运行")
+    } else if elapsed_secs < 3600 {
+        format!("{} 分钟前运行", elapsed_secs / 60)
+    } else if elapsed_secs < 86_400 {
+        format!("{} 小时前运行", elapsed_secs / 3600)
+    } else {
+        format!("{} 天前运行", elapsed_secs / 86_400)
     }
 }
 
@@ -1931,7 +1988,7 @@ pub(super) fn memory_row_from_record(rec: &MemoryRecord) -> MemoryItemRow {
 pub(super) fn automation_row_from_spec(spec: &AutomationSpec) -> AutomationItemRow {
     let last_run_label = spec
         .last_run_at_ms
-        .map(|ms| format!("上次运行时间戳: {ms}"))
+        .map(format_relative_ms)
         .unwrap_or_default();
     AutomationItemRow {
         id: spec.id.clone(),
@@ -1944,10 +2001,18 @@ pub(super) fn automation_row_from_spec(spec: &AutomationSpec) -> AutomationItemR
 }
 
 pub(super) fn automation_run_row_from_record(run: &AutomationRunRecord) -> AutomationRunRow {
+    let status = match run.status {
+        lilia_harness::ProductWorkflowRunStatus::Running => String::from("运行中"),
+        lilia_harness::ProductWorkflowRunStatus::Completed => String::from("已完成"),
+        lilia_harness::ProductWorkflowRunStatus::Failed => String::from("失败"),
+        lilia_harness::ProductWorkflowRunStatus::Cancelled => String::from("已取消"),
+        lilia_harness::ProductWorkflowRunStatus::Queued => String::from("排队中"),
+        lilia_harness::ProductWorkflowRunStatus::Waiting => String::from("等待中"),
+    };
     AutomationRunRow {
         run_id: run.run_id.clone(),
         automation_id: run.automation_id.clone(),
-        status: format!("{:?}", run.status),
+        status,
         summary: run.summary.clone(),
         error: run.error.clone().unwrap_or_default(),
     }

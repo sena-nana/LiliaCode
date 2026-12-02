@@ -137,7 +137,8 @@ pub use subagent::{
     SUBAGENT_CANCEL_TOOL_NAME, SUBAGENT_LIST_TOOL_NAME, SUBAGENT_PLUGIN_ID,
     SUBAGENT_SPAWN_TOOL_NAME, SUBAGENT_TOOL_PROTOCOL, SubagentExecutionMode,
     SubagentExecutionResult, SubagentManager, SubagentNode, SubagentRecord, SubagentRunOutcome,
-    SubagentSpawnRequest, SubagentTaskSpec, intersect_delegation_policy, project_subagent_tree,
+    SubagentSpawnRequest, SubagentTaskSpec, SubagentTranscriptEntry, intersect_delegation_policy,
+    project_subagent_tree,
 };
 pub use task_bridge::{LiliaTaskBridge, PreparedTaskTurn};
 pub use trajectory::{LiliaTrajectoryView, pending_approvals_from_events};

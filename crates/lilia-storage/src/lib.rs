@@ -36,8 +36,9 @@ pub use artifact_policy::{
 };
 pub use db::{Db, DbError, Migration};
 pub use legacy_import::{
-    LegacyImportCounts, LegacyImportPreview, LegacyImportReport, MigrationRunRecord,
-    execute_legacy_import, list_migration_runs, preview_legacy_import,
+    LegacyImportCounts, LegacyImportPreview, LegacyImportReport, LegacyImportedMessage,
+    MigrationRunRecord, execute_legacy_import, list_legacy_messages_for_task, list_migration_runs,
+    preview_legacy_import,
 };
 pub use paths::{
     AGENT_RUNTIME_DB_FILE, LEGACY_DESKTOP_DB_FILE, LILIA_HOME_ENV, LiliaDataPaths, PRODUCT_DB_FILE,

@@ -255,6 +255,9 @@ pub fn execute_tool_request(
             };
             let receipt = reload_user_plugin_live(config, &plugin_id, &options)
                 .map_err(creator_to_agent_error)?;
+            if let Some(hook) = &config.on_live_reload {
+                hook();
+            }
             serialize_tool_output(receipt)
         }
         other => Err(AgentError::not_found(format!(
