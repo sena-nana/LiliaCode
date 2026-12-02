@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-lilia-plugin-workspace = { path = "../lilia-plugin-workspace" }
+lilia-plugin-workspace = { workspace = true }
 mutsuki-agent-contracts = { workspace = true }
 mutsuki-agent-sdk = { workspace = true }
 mutsuki-agent-services = { workspace = true }

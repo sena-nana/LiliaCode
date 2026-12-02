@@ -1,4 +1,9 @@
-use mutsuki_agent_contracts::{AgentMessage, AgentRole};
+use std::collections::BTreeMap;
+
+use mutsuki_agent_contracts::{
+    AgentMessage, AgentMessageContextInjection, AgentPromptFragment, AgentRole,
+    AgentToolDescriptor, CONTEXT_SOURCE_PERSONA, CONTEXT_SOURCE_PROMPT,
+};
 use serde::{Deserialize, Serialize};
 
 /// Monotonic cache stability tiers: static prefixes precede dynamic suffixes
@@ -82,6 +87,90 @@ impl LiliaContextPrefixOrder {
             })
         });
         indexed.into_iter().map(|(_, seg)| seg).collect()
+    }
+
+    /// Orders tool descriptors deterministically by tool name so prompt prefix caches
+    /// never invalidate due to tool schema permutation.
+    pub fn order_tool_descriptors(tools: &[AgentToolDescriptor]) -> Vec<AgentToolDescriptor> {
+        let mut order = Self::new();
+        let mut by_name: BTreeMap<String, AgentToolDescriptor> = BTreeMap::new();
+        for tool in tools {
+            order.register_tool_id(&tool.name);
+            by_name.insert(tool.name.clone(), tool.clone());
+        }
+        order
+            .stable_tool_ids()
+            .into_iter()
+            .filter_map(|id| by_name.remove(&id))
+            .collect()
+    }
+
+    /// Returns static system-tier instruction strings (`SystemPersona` then `StaticWorkspaceRules`)
+    /// in monotonic cache-friendly order.
+    pub fn ordered_system_instructions(&self) -> Vec<String> {
+        self.ordered_segments()
+            .into_iter()
+            .filter(|seg| {
+                matches!(
+                    seg.tier,
+                    ContextSegmentTier::SystemPersona | ContextSegmentTier::StaticWorkspaceRules
+                )
+            })
+            .map(|seg| seg.content)
+            .collect()
+    }
+
+    /// Compiles static segments into [`AgentPromptFragment`] entries with tier-monotonic priorities.
+    pub fn ordered_prompt_fragments(&self) -> Vec<AgentPromptFragment> {
+        self.ordered_segments()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, seg)| {
+                matches!(
+                    seg.tier,
+                    ContextSegmentTier::SystemPersona
+                        | ContextSegmentTier::ToolSchemas
+                        | ContextSegmentTier::StaticWorkspaceRules
+                )
+            })
+            .map(|(idx, seg)| {
+                let tier_base = match seg.tier {
+                    ContextSegmentTier::SystemPersona => 100,
+                    ContextSegmentTier::ToolSchemas => 200,
+                    ContextSegmentTier::StaticWorkspaceRules => 300,
+                    ContextSegmentTier::SessionTranscript => 400,
+                    ContextSegmentTier::DynamicTurnContext => 500,
+                };
+                AgentPromptFragment {
+                    fragment_id: seg.segment_id,
+                    content: seg.content,
+                    priority: tier_base + i32::try_from(idx).unwrap_or(0),
+                }
+            })
+            .collect()
+    }
+
+    /// Compiles static segments into [`AgentMessageContextInjection`] entries so Mutsuki's
+    /// `ContextBuilder` prepends them as `role: system` prefix messages in monotonic cache order
+    /// and records them as `AgentEvent::ContextInjected` in the append-only session log.
+    pub fn to_message_context_injections(&self) -> Vec<AgentMessageContextInjection> {
+        self.ordered_segments()
+            .into_iter()
+            .filter(|seg| {
+                matches!(
+                    seg.tier,
+                    ContextSegmentTier::SystemPersona | ContextSegmentTier::StaticWorkspaceRules
+                )
+            })
+            .map(|seg| AgentMessageContextInjection {
+                source_kind: match seg.tier {
+                    ContextSegmentTier::SystemPersona => CONTEXT_SOURCE_PERSONA.to_owned(),
+                    _ => CONTEXT_SOURCE_PROMPT.to_owned(),
+                },
+                text: seg.content,
+                source_id: seg.segment_id,
+            })
+            .collect()
     }
 
     /// Compiles ordered segments into Mutsuki [`AgentMessage`] prefix entries.

@@ -10,6 +10,7 @@
 mod agentkit_registry;
 mod artifact_policy;
 mod db;
+mod legacy_import;
 mod paths;
 mod product;
 mod repository;
@@ -34,6 +35,10 @@ pub use artifact_policy::{
     ArtifactRetentionPolicy, apply_retention_for_task, evaluate_artifact, pin_artifact_row,
 };
 pub use db::{Db, DbError, Migration};
+pub use legacy_import::{
+    LegacyImportCounts, LegacyImportPreview, LegacyImportReport, MigrationRunRecord,
+    execute_legacy_import, list_migration_runs, preview_legacy_import,
+};
 pub use paths::{
     AGENT_RUNTIME_DB_FILE, LEGACY_DESKTOP_DB_FILE, LILIA_HOME_ENV, LiliaDataPaths, PRODUCT_DB_FILE,
     PRODUCT_PROJECTIONS_DB_FILE,

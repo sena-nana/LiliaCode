@@ -1,0 +1,1070 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use lilia_platform::credential::{
+    DEFAULT_CREDENTIAL_SERVICE, delete_secret, read_secret, store_secret,
+};
+use lilia_storage::LiliaDataPaths;
+use reqwest::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::error::WebError;
+use crate::html::{decode_html_entities, html_fragment_to_plain_text};
+use crate::ssrf::{SsrfPolicy, validate_public_url};
+
+pub const CREDENTIAL_SERVICE: &str = DEFAULT_CREDENTIAL_SERVICE;
+pub const WEB_CONFIG_FILE_NAME: &str = "web.json";
+pub const DEFAULT_SEARCH_MAX_RESULTS: usize = 5;
+pub const MAX_SEARCH_RESULTS: usize = 20;
+pub const DEFAULT_SEARCH_TIMEOUT_MS: u64 = 15_000;
+
+const TAVILY_DEFAULT_ENDPOINT: &str = "https://api.tavily.com/search";
+const BRAVE_DEFAULT_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
+const EXA_DEFAULT_ENDPOINT: &str = "https://api.exa.ai/search";
+const DUCKDUCKGO_HTML_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
+const WIKIPEDIA_API_ENDPOINT: &str = "https://en.wikipedia.org/w/api.php";
+const SEARCH_USER_AGENT: &str =
+    "Mozilla/5.0 (compatible; LiliaCode-WebSearch/0.1; +https://liliacode.dev)";
+
+/// Supported `web_search` provider backends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSearchProviderKind {
+    #[default]
+    Auto,
+    Tavily,
+    Brave,
+    Exa,
+    Searxng,
+    DuckDuckGo,
+    Wikipedia,
+}
+
+impl WebSearchProviderKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Tavily => "tavily",
+            Self::Brave => "brave",
+            Self::Exa => "exa",
+            Self::Searxng => "searxng",
+            Self::DuckDuckGo => "duckduckgo",
+            Self::Wikipedia => "wikipedia",
+        }
+    }
+
+    pub fn from_str_id(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "tavily" => Some(Self::Tavily),
+            "brave" => Some(Self::Brave),
+            "exa" => Some(Self::Exa),
+            "searxng" => Some(Self::Searxng),
+            "duckduckgo" | "ddg" => Some(Self::DuckDuckGo),
+            "wikipedia" | "wiki" => Some(Self::Wikipedia),
+            _ => None,
+        }
+    }
+
+    pub fn default_credential_key(self) -> Option<&'static str> {
+        match self {
+            Self::Tavily => Some("web.search.tavily"),
+            Self::Brave => Some("web.search.brave"),
+            Self::Exa => Some("web.search.exa"),
+            Self::Searxng => Some("web.search.searxng"),
+            Self::Auto | Self::DuckDuckGo | Self::Wikipedia => None,
+        }
+    }
+}
+
+/// Resolves search API keys without persisting plaintext keys on disk.
+pub trait WebCredentialResolver: Send + Sync {
+    fn read_secret(&self, credential_key: &str) -> Result<Option<String>, WebError>;
+}
+
+/// OS keyring credential resolver (`lilia-platform::credential`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeyringWebCredentialResolver;
+
+impl WebCredentialResolver for KeyringWebCredentialResolver {
+    fn read_secret(&self, credential_key: &str) -> Result<Option<String>, WebError> {
+        read_search_api_key(credential_key)
+    }
+}
+
+/// In-memory credential resolver for tests or explicit injection.
+#[derive(Clone, Debug, Default)]
+pub struct InMemoryWebCredentialResolver {
+    secrets: BTreeMap<String, String>,
+}
+
+impl InMemoryWebCredentialResolver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_secret(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.secrets.insert(key.into(), value.into());
+        self
+    }
+}
+
+impl WebCredentialResolver for InMemoryWebCredentialResolver {
+    fn read_secret(&self, credential_key: &str) -> Result<Option<String>, WebError> {
+        Ok(self.secrets.get(credential_key).cloned())
+    }
+}
+
+pub fn store_search_api_key(credential_key: &str, secret: &str) -> Result<(), WebError> {
+    validate_credential_key(credential_key)?;
+    if secret.trim().is_empty() {
+        return Err(WebError::Credential(
+            "search API key must not be empty".into(),
+        ));
+    }
+    store_secret(credential_key, secret).map_err(|err| WebError::Credential(err.to_string()))
+}
+
+pub fn read_search_api_key(credential_key: &str) -> Result<Option<String>, WebError> {
+    validate_credential_key(credential_key)?;
+    read_secret(credential_key).map_err(|err| WebError::Credential(err.to_string()))
+}
+
+pub fn delete_search_api_key(credential_key: &str) -> Result<(), WebError> {
+    validate_credential_key(credential_key)?;
+    delete_secret(credential_key).map_err(|err| WebError::Credential(err.to_string()))
+}
+
+/// Non-secret web search configuration persisted at `$LILIA_HOME/config/web.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSearchConfig {
+    #[serde(default)]
+    pub provider: WebSearchProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_override: Option<String>,
+    #[serde(default = "default_max_results")]
+    pub max_results: usize,
+    #[serde(default = "default_search_timeout_ms")]
+    pub timeout_ms: u64,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub test_fallback_ddg_endpoint: Option<String>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub test_fallback_wiki_endpoint: Option<String>,
+}
+
+impl Default for WebSearchConfig {
+    fn default() -> Self {
+        Self {
+            provider: WebSearchProviderKind::Auto,
+            credential_key: None,
+            endpoint_override: None,
+            max_results: DEFAULT_SEARCH_MAX_RESULTS,
+            timeout_ms: DEFAULT_SEARCH_TIMEOUT_MS,
+            #[cfg(test)]
+            test_fallback_ddg_endpoint: None,
+            #[cfg(test)]
+            test_fallback_wiki_endpoint: None,
+        }
+    }
+}
+
+impl WebSearchConfig {
+    pub fn normalized(mut self) -> Result<Self, WebError> {
+        if self.max_results == 0 || self.max_results > MAX_SEARCH_RESULTS {
+            return Err(WebError::InvalidInput(format!(
+                "max_results must be between 1 and {MAX_SEARCH_RESULTS}"
+            )));
+        }
+        if self.timeout_ms == 0 {
+            return Err(WebError::InvalidInput(
+                "timeout_ms must be greater than zero".into(),
+            ));
+        }
+        if let Some(key) = self.credential_key.as_mut() {
+            *key = key.trim().to_owned();
+            if key.is_empty() {
+                self.credential_key = None;
+            } else {
+                validate_credential_key(key)?;
+            }
+        }
+        if let Some(endpoint) = self.endpoint_override.as_mut() {
+            *endpoint = endpoint.trim().to_owned();
+            if endpoint.is_empty() {
+                self.endpoint_override = None;
+            } else {
+                let parsed = Url::parse(endpoint).map_err(|err| {
+                    WebError::InvalidUrl(format!("invalid search endpoint `{endpoint}`: {err}"))
+                })?;
+                if !matches!(parsed.scheme(), "http" | "https") {
+                    return Err(WebError::InvalidUrl(
+                        "search endpoint must use http or https".into(),
+                    ));
+                }
+            }
+        }
+        Ok(self)
+    }
+}
+
+pub fn web_config_file_path(paths: &LiliaDataPaths) -> PathBuf {
+    paths.home().join("config").join(WEB_CONFIG_FILE_NAME)
+}
+
+pub fn load_web_search_config(paths: &LiliaDataPaths) -> Result<WebSearchConfig, WebError> {
+    let path = web_config_file_path(paths);
+    if !path.exists() {
+        return Ok(WebSearchConfig::default());
+    }
+    let raw = std::fs::read_to_string(&path)?;
+    if raw.trim().is_empty() {
+        return Ok(WebSearchConfig::default());
+    }
+    let cfg: WebSearchConfig = serde_json::from_str(&raw)?;
+    cfg.normalized()
+}
+
+pub fn save_web_search_config(
+    paths: &LiliaDataPaths,
+    config: WebSearchConfig,
+) -> Result<WebSearchConfig, WebError> {
+    let normalized = config.normalized()?;
+    let path = web_config_file_path(paths);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let encoded = serde_json::to_string_pretty(&normalized)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, format!("{encoded}\n"))?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(normalized)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSearchRequest {
+    pub query: String,
+    #[serde(default)]
+    pub max_results: Option<usize>,
+    #[serde(default)]
+    pub provider: Option<WebSearchProviderKind>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WebSearchHit {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WebSearchResponse {
+    pub query: String,
+    pub provider: String,
+    pub results: Vec<WebSearchHit>,
+}
+
+/// Executes a web search against the configured backend or keyless fallback.
+pub fn search_web(
+    request: &WebSearchRequest,
+    config: &WebSearchConfig,
+    credentials: &dyn WebCredentialResolver,
+    ssrf_policy: SsrfPolicy,
+) -> Result<WebSearchResponse, WebError> {
+    let query = request.query.trim();
+    if query.is_empty() {
+        return Err(WebError::InvalidInput(
+            "web_search `query` must not be empty".into(),
+        ));
+    }
+    let max_results = request
+        .max_results
+        .unwrap_or(config.max_results)
+        .clamp(1, MAX_SEARCH_RESULTS);
+    let timeout = Duration::from_millis(config.timeout_ms.max(1_000));
+    let requested_provider = request.provider.unwrap_or(config.provider);
+
+    match requested_provider {
+        WebSearchProviderKind::Auto => search_auto(
+            query,
+            max_results,
+            timeout,
+            config,
+            credentials,
+            ssrf_policy,
+        ),
+        WebSearchProviderKind::Tavily => {
+            let api_key = require_provider_key(WebSearchProviderKind::Tavily, config, credentials)?;
+            let endpoint = config
+                .endpoint_override
+                .as_deref()
+                .unwrap_or(TAVILY_DEFAULT_ENDPOINT);
+            search_tavily(query, max_results, timeout, endpoint, &api_key, ssrf_policy)
+        }
+        WebSearchProviderKind::Brave => {
+            let api_key = require_provider_key(WebSearchProviderKind::Brave, config, credentials)?;
+            let endpoint = config
+                .endpoint_override
+                .as_deref()
+                .unwrap_or(BRAVE_DEFAULT_ENDPOINT);
+            search_brave(query, max_results, timeout, endpoint, &api_key, ssrf_policy)
+        }
+        WebSearchProviderKind::Exa => {
+            let api_key = require_provider_key(WebSearchProviderKind::Exa, config, credentials)?;
+            let endpoint = config
+                .endpoint_override
+                .as_deref()
+                .unwrap_or(EXA_DEFAULT_ENDPOINT);
+            search_exa(query, max_results, timeout, endpoint, &api_key, ssrf_policy)
+        }
+        WebSearchProviderKind::Searxng => {
+            let endpoint =
+                config
+                    .endpoint_override
+                    .as_deref()
+                    .ok_or_else(|| WebError::ProviderError {
+                        provider: "searxng".into(),
+                        message: "SearXNG requires `endpoint_override` to be configured".into(),
+                    })?;
+            let api_key =
+                optional_provider_key(WebSearchProviderKind::Searxng, config, credentials)?;
+            search_searxng(
+                query,
+                max_results,
+                timeout,
+                endpoint,
+                api_key.as_deref(),
+                ssrf_policy,
+            )
+        }
+        WebSearchProviderKind::DuckDuckGo => {
+            let endpoint = config
+                .endpoint_override
+                .as_deref()
+                .unwrap_or(DUCKDUCKGO_HTML_ENDPOINT);
+            search_duckduckgo(query, max_results, timeout, endpoint, ssrf_policy)
+        }
+        WebSearchProviderKind::Wikipedia => {
+            let endpoint = config
+                .endpoint_override
+                .as_deref()
+                .unwrap_or(WIKIPEDIA_API_ENDPOINT);
+            search_wikipedia(query, max_results, timeout, endpoint, ssrf_policy)
+        }
+    }
+}
+
+fn search_auto(
+    query: &str,
+    max_results: usize,
+    timeout: Duration,
+    config: &WebSearchConfig,
+    credentials: &dyn WebCredentialResolver,
+    ssrf_policy: SsrfPolicy,
+) -> Result<WebSearchResponse, WebError> {
+    // Try paid/configured providers in priority order if their OS keyring key is present.
+    for candidate in [
+        WebSearchProviderKind::Tavily,
+        WebSearchProviderKind::Brave,
+        WebSearchProviderKind::Exa,
+    ] {
+        if let Ok(Some(key)) = optional_provider_key(candidate, config, credentials) {
+            return match candidate {
+                WebSearchProviderKind::Tavily => search_tavily(
+                    query,
+                    max_results,
+                    timeout,
+                    TAVILY_DEFAULT_ENDPOINT,
+                    &key,
+                    ssrf_policy,
+                ),
+                WebSearchProviderKind::Brave => search_brave(
+                    query,
+                    max_results,
+                    timeout,
+                    BRAVE_DEFAULT_ENDPOINT,
+                    &key,
+                    ssrf_policy,
+                ),
+                WebSearchProviderKind::Exa => search_exa(
+                    query,
+                    max_results,
+                    timeout,
+                    EXA_DEFAULT_ENDPOINT,
+                    &key,
+                    ssrf_policy,
+                ),
+                _ => unreachable!(),
+            };
+        }
+    }
+
+    if let Some(searxng_url) = config.endpoint_override.as_deref() {
+        let key = optional_provider_key(WebSearchProviderKind::Searxng, config, credentials)?;
+        return search_searxng(
+            query,
+            max_results,
+            timeout,
+            searxng_url,
+            key.as_deref(),
+            ssrf_policy,
+        );
+    }
+
+    // Keyless fallback chain: DuckDuckGo HTML -> Wikipedia search API.
+    let ddg_endpoint = {
+        #[cfg(test)]
+        {
+            config
+                .test_fallback_ddg_endpoint
+                .as_deref()
+                .unwrap_or(DUCKDUCKGO_HTML_ENDPOINT)
+        }
+        #[cfg(not(test))]
+        {
+            DUCKDUCKGO_HTML_ENDPOINT
+        }
+    };
+    let wiki_endpoint = {
+        #[cfg(test)]
+        {
+            config
+                .test_fallback_wiki_endpoint
+                .as_deref()
+                .unwrap_or(WIKIPEDIA_API_ENDPOINT)
+        }
+        #[cfg(not(test))]
+        {
+            WIKIPEDIA_API_ENDPOINT
+        }
+    };
+
+    match search_duckduckgo(query, max_results, timeout, ddg_endpoint, ssrf_policy) {
+        Ok(resp) if !resp.results.is_empty() => Ok(resp),
+        _ => search_wikipedia(query, max_results, timeout, wiki_endpoint, ssrf_policy),
+    }
+}
+
+fn search_tavily(
+    query: &str,
+    max_results: usize,
+    timeout: Duration,
+    endpoint: &str,
+    api_key: &str,
+    ssrf_policy: SsrfPolicy,
+) -> Result<WebSearchResponse, WebError> {
+    let url = validate_public_url(endpoint, ssrf_policy)?;
+    let client = build_client(timeout)?;
+    let body = json!({
+        "api_key": api_key,
+        "query": query,
+        "max_results": max_results,
+        "search_depth": "basic",
+    });
+    let resp = client
+        .post(url)
+        .header(USER_AGENT, SEARCH_USER_AGENT)
+        .json(&body)
+        .send()
+        .map_err(|err| map_search_error("tavily", err, timeout))?;
+    let status = resp.status();
+    let payload: Value = resp.json().map_err(|err| WebError::ProviderError {
+        provider: "tavily".into(),
+        message: format!(
+            "invalid JSON from Tavily (status={}): {err}",
+            status.as_u16()
+        ),
+    })?;
+    if !status.is_success() {
+        return Err(WebError::ProviderError {
+            provider: "tavily".into(),
+            message: format!("HTTP {}: {}", status.as_u16(), payload),
+        });
+    }
+    let results = payload
+        .get("results")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(max_results)
+                .filter_map(|item| {
+                    let url = item.get("url")?.as_str()?.trim().to_owned();
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&url)
+                        .trim()
+                        .to_owned();
+                    let snippet = item
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    Some(WebSearchHit {
+                        title,
+                        url,
+                        snippet,
+                        published_date: item
+                            .get("published_date")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        score: item.get("score").and_then(Value::as_f64),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(WebSearchResponse {
+        query: query.to_owned(),
+        provider: "tavily".to_owned(),
+        results,
+    })
+}
+
+fn search_brave(
+    query: &str,
+    max_results: usize,
+    timeout: Duration,
+    endpoint: &str,
+    api_key: &str,
+    ssrf_policy: SsrfPolicy,
+) -> Result<WebSearchResponse, WebError> {
+    let mut url = validate_public_url(endpoint, ssrf_policy)?;
+    url.query_pairs_mut()
+        .append_pair("q", query)
+        .append_pair("count", &max_results.to_string());
+    let client = build_client(timeout)?;
+    let resp = client
+        .get(url)
+        .header(USER_AGENT, SEARCH_USER_AGENT)
+        .header(ACCEPT, "application/json")
+        .header("X-Subscription-Token", api_key)
+        .send()
+        .map_err(|err| map_search_error("brave", err, timeout))?;
+    let status = resp.status();
+    let payload: Value = resp.json().map_err(|err| WebError::ProviderError {
+        provider: "brave".into(),
+        message: format!(
+            "invalid JSON from Brave (status={}): {err}",
+            status.as_u16()
+        ),
+    })?;
+    if !status.is_success() {
+        return Err(WebError::ProviderError {
+            provider: "brave".into(),
+            message: format!("HTTP {}: {}", status.as_u16(), payload),
+        });
+    }
+    let results = payload
+        .pointer("/web/results")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(max_results)
+                .filter_map(|item| {
+                    let url = item.get("url")?.as_str()?.trim().to_owned();
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&url)
+                        .trim()
+                        .to_owned();
+                    let snippet = item
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(html_fragment_to_plain_text)
+                        .unwrap_or_default();
+                    Some(WebSearchHit {
+                        title,
+                        url,
+                        snippet,
+                        published_date: item.get("age").and_then(Value::as_str).map(str::to_owned),
+                        score: None,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(WebSearchResponse {
+        query: query.to_owned(),
+        provider: "brave".to_owned(),
+        results,
+    })
+}
+
+fn search_exa(
+    query: &str,
+    max_results: usize,
+    timeout: Duration,
+    endpoint: &str,
+    api_key: &str,
+    ssrf_policy: SsrfPolicy,
+) -> Result<WebSearchResponse, WebError> {
+    let url = validate_public_url(endpoint, ssrf_policy)?;
+    let client = build_client(timeout)?;
+    let body = json!({
+        "query": query,
+        "numResults": max_results,
+        "contents": { "text": { "maxCharacters": 400 } }
+    });
+    let resp = client
+        .post(url)
+        .header(USER_AGENT, SEARCH_USER_AGENT)
+        .header("x-api-key", api_key)
+        .json(&body)
+        .send()
+        .map_err(|err| map_search_error("exa", err, timeout))?;
+    let status = resp.status();
+    let payload: Value = resp.json().map_err(|err| WebError::ProviderError {
+        provider: "exa".into(),
+        message: format!("invalid JSON from Exa (status={}): {err}", status.as_u16()),
+    })?;
+    if !status.is_success() {
+        return Err(WebError::ProviderError {
+            provider: "exa".into(),
+            message: format!("HTTP {}: {}", status.as_u16(), payload),
+        });
+    }
+    let results = payload
+        .get("results")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(max_results)
+                .filter_map(|item| {
+                    let url = item.get("url")?.as_str()?.trim().to_owned();
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&url)
+                        .trim()
+                        .to_owned();
+                    let snippet = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_owned())
+                        .or_else(|| {
+                            item.get("highlights").and_then(Value::as_array).map(|h| {
+                                h.iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(" … ")
+                            })
+                        })
+                        .unwrap_or_default();
+                    Some(WebSearchHit {
+                        title,
+                        url,
+                        snippet,
+                        published_date: item
+                            .get("publishedDate")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        score: item.get("score").and_then(Value::as_f64),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(WebSearchResponse {
+        query: query.to_owned(),
+        provider: "exa".to_owned(),
+        results,
+    })
+}
+
+fn search_searxng(
+    query: &str,
+    max_results: usize,
+    timeout: Duration,
+    endpoint: &str,
+    api_key: Option<&str>,
+    ssrf_policy: SsrfPolicy,
+) -> Result<WebSearchResponse, WebError> {
+    let mut url = validate_public_url(endpoint, ssrf_policy)?;
+    if !url.path().ends_with("/search") {
+        let base_path = url.path().trim_end_matches('/');
+        url.set_path(&format!("{base_path}/search"));
+    }
+    url.query_pairs_mut()
+        .append_pair("q", query)
+        .append_pair("format", "json");
+
+    let client = build_client(timeout)?;
+    let mut req = client
+        .get(url)
+        .header(USER_AGENT, SEARCH_USER_AGENT)
+        .header(ACCEPT, "application/json");
+    if let Some(token) = api_key {
+        req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let resp = req
+        .send()
+        .map_err(|err| map_search_error("searxng", err, timeout))?;
+    let status = resp.status();
+    let payload: Value = resp.json().map_err(|err| WebError::ProviderError {
+        provider: "searxng".into(),
+        message: format!(
+            "invalid JSON from SearXNG (status={}): {err}",
+            status.as_u16()
+        ),
+    })?;
+    if !status.is_success() {
+        return Err(WebError::ProviderError {
+            provider: "searxng".into(),
+            message: format!("HTTP {}: {}", status.as_u16(), payload),
+        });
+    }
+    let results = payload
+        .get("results")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(max_results)
+                .filter_map(|item| {
+                    let url = item.get("url")?.as_str()?.trim().to_owned();
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&url)
+                        .trim()
+                        .to_owned();
+                    let snippet = item
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(html_fragment_to_plain_text)
+                        .unwrap_or_default();
+                    Some(WebSearchHit {
+                        title,
+                        url,
+                        snippet,
+                        published_date: item
+                            .get("publishedDate")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        score: item.get("score").and_then(Value::as_f64),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(WebSearchResponse {
+        query: query.to_owned(),
+        provider: "searxng".to_owned(),
+        results,
+    })
+}
+
+fn search_duckduckgo(
+    query: &str,
+    max_results: usize,
+    timeout: Duration,
+    endpoint: &str,
+    ssrf_policy: SsrfPolicy,
+) -> Result<WebSearchResponse, WebError> {
+    let mut url = validate_public_url(endpoint, ssrf_policy)?;
+    url.query_pairs_mut().append_pair("q", query);
+    let client = build_client(timeout)?;
+    let resp = client
+        .get(url)
+        .header(USER_AGENT, SEARCH_USER_AGENT)
+        .header(ACCEPT, "text/html,application/xhtml+xml")
+        .send()
+        .map_err(|err| map_search_error("duckduckgo", err, timeout))?;
+    let status = resp.status();
+    let html = resp.text().map_err(|err| WebError::ProviderError {
+        provider: "duckduckgo".into(),
+        message: format!("failed reading DuckDuckGo response: {err}"),
+    })?;
+    if !status.is_success() {
+        return Err(WebError::ProviderError {
+            provider: "duckduckgo".into(),
+            message: format!("HTTP {}", status.as_u16()),
+        });
+    }
+    let results = parse_duckduckgo_html(&html, max_results);
+    Ok(WebSearchResponse {
+        query: query.to_owned(),
+        provider: "duckduckgo".to_owned(),
+        results,
+    })
+}
+
+/// Parses DuckDuckGo HTML search result blocks (`result__a` and `result__snippet`).
+pub fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<WebSearchHit> {
+    let mut results = Vec::new();
+    let mut cursor = 0usize;
+
+    while results.len() < max_results && cursor < html.len() {
+        let Some(rel_anchor) = html[cursor..].find("result__a") else {
+            break;
+        };
+        let marker_pos = cursor + rel_anchor;
+        // Walk backwards to find `<a` opening tag
+        let Some(tag_start) = html[..marker_pos].rfind("<a") else {
+            cursor = marker_pos + "result__a".len();
+            continue;
+        };
+        let Some(open_end_rel) = html[tag_start..].find('>') else {
+            break;
+        };
+        let open_end = tag_start + open_end_rel;
+        let open_tag = &html[tag_start..=open_end];
+        let Some(close_rel) = html[open_end + 1..].find("</a>") else {
+            break;
+        };
+        let close_pos = open_end + 1 + close_rel;
+        let title_raw = &html[open_end + 1..close_pos];
+        cursor = close_pos + 4;
+
+        let Some(raw_href) = extract_html_attr(open_tag, "href") else {
+            continue;
+        };
+        let resolved_url = unwrap_ddg_redirect_url(&decode_html_entities(&raw_href));
+        if resolved_url.is_empty() {
+            continue;
+        }
+        let title = html_fragment_to_plain_text(title_raw);
+        if title.is_empty() {
+            continue;
+        }
+
+        // Look ahead (bounded to next result__a) for `result__snippet`
+        let next_boundary = html[cursor..]
+            .find("result__a")
+            .map(|r| cursor + r)
+            .unwrap_or(html.len());
+        let region = &html[cursor..next_boundary];
+        let snippet = extract_ddg_snippet(region).unwrap_or_default();
+
+        results.push(WebSearchHit {
+            title,
+            url: resolved_url,
+            snippet,
+            published_date: None,
+            score: None,
+        });
+    }
+
+    results
+}
+
+fn extract_ddg_snippet(region: &str) -> Option<String> {
+    let pos = region.find("result__snippet")?;
+    let after_marker = &region[pos..];
+    let gt = after_marker.find('>')?;
+    let body = &after_marker[gt + 1..];
+    let end = body
+        .find("</a>")
+        .or_else(|| body.find("</div>"))
+        .or_else(|| body.find("</span>"))
+        .unwrap_or(body.len());
+    let text = html_fragment_to_plain_text(&body[..end]);
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn unwrap_ddg_redirect_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let normalized = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else if trimmed.starts_with('/') {
+        format!("https://duckduckgo.com{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    if let Ok(parsed) = Url::parse(&normalized) {
+        for (key, value) in parsed.query_pairs() {
+            if key == "uddg" && !value.trim().is_empty() {
+                return value.into_owned();
+            }
+        }
+        if matches!(parsed.scheme(), "http" | "https") {
+            return parsed.to_string();
+        }
+    }
+    String::new()
+}
+
+fn extract_html_attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{name}=");
+    let pos = lower.find(&needle)? + needle.len();
+    let rest = tag[pos..].trim_start();
+    if let Some(stripped) = rest.strip_prefix('"') {
+        let end = stripped.find('"')?;
+        Some(stripped[..end].to_owned())
+    } else if let Some(stripped) = rest.strip_prefix('\'') {
+        let end = stripped.find('\'')?;
+        Some(stripped[..end].to_owned())
+    } else {
+        let end = rest
+            .find(|c: char| c.is_ascii_whitespace() || c == '>')
+            .unwrap_or(rest.len());
+        Some(rest[..end].to_owned())
+    }
+}
+
+fn search_wikipedia(
+    query: &str,
+    max_results: usize,
+    timeout: Duration,
+    endpoint: &str,
+    ssrf_policy: SsrfPolicy,
+) -> Result<WebSearchResponse, WebError> {
+    let mut url = validate_public_url(endpoint, ssrf_policy)?;
+    url.query_pairs_mut()
+        .append_pair("action", "query")
+        .append_pair("list", "search")
+        .append_pair("srsearch", query)
+        .append_pair("srlimit", &max_results.to_string())
+        .append_pair("utf8", "1")
+        .append_pair("format", "json");
+    let client = build_client(timeout)?;
+    let resp = client
+        .get(url)
+        .header(USER_AGENT, SEARCH_USER_AGENT)
+        .header(ACCEPT, "application/json")
+        .send()
+        .map_err(|err| map_search_error("wikipedia", err, timeout))?;
+    let status = resp.status();
+    let payload: Value = resp.json().map_err(|err| WebError::ProviderError {
+        provider: "wikipedia".into(),
+        message: format!(
+            "invalid JSON from Wikipedia (status={}): {err}",
+            status.as_u16()
+        ),
+    })?;
+    if !status.is_success() {
+        return Err(WebError::ProviderError {
+            provider: "wikipedia".into(),
+            message: format!("HTTP {}: {}", status.as_u16(), payload),
+        });
+    }
+    let results = payload
+        .pointer("/query/search")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(max_results)
+                .filter_map(|item| {
+                    let title = item.get("title")?.as_str()?.trim().to_owned();
+                    let slug = title.replace(' ', "_");
+                    let page_url = format!("https://en.wikipedia.org/wiki/{slug}");
+                    let snippet = item
+                        .get("snippet")
+                        .and_then(Value::as_str)
+                        .map(html_fragment_to_plain_text)
+                        .unwrap_or_default();
+                    Some(WebSearchHit {
+                        title,
+                        url: page_url,
+                        snippet,
+                        published_date: item
+                            .get("timestamp")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        score: None,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(WebSearchResponse {
+        query: query.to_owned(),
+        provider: "wikipedia".to_owned(),
+        results,
+    })
+}
+
+fn require_provider_key(
+    provider: WebSearchProviderKind,
+    config: &WebSearchConfig,
+    credentials: &dyn WebCredentialResolver,
+) -> Result<String, WebError> {
+    optional_provider_key(provider, config, credentials)?.ok_or_else(|| {
+        WebError::Credential(format!(
+            "search provider `{}` requires an API key in OS keyring",
+            provider.as_str()
+        ))
+    })
+}
+
+fn optional_provider_key(
+    provider: WebSearchProviderKind,
+    config: &WebSearchConfig,
+    credentials: &dyn WebCredentialResolver,
+) -> Result<Option<String>, WebError> {
+    let key_name = if config.provider == provider {
+        config
+            .credential_key
+            .as_deref()
+            .or_else(|| provider.default_credential_key())
+    } else {
+        provider.default_credential_key()
+    };
+    let Some(key_name) = key_name else {
+        return Ok(None);
+    };
+    credentials.read_secret(key_name)
+}
+
+fn build_client(timeout: Duration) -> Result<reqwest::blocking::Client, WebError> {
+    reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|err| WebError::Http {
+            status: None,
+            message: format!("failed to build HTTP client: {err}"),
+        })
+}
+
+fn map_search_error(provider: &str, err: reqwest::Error, timeout: Duration) -> WebError {
+    if err.is_timeout() {
+        return WebError::Timeout {
+            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        };
+    }
+    WebError::ProviderError {
+        provider: provider.to_owned(),
+        message: err.to_string(),
+    }
+}
+
+fn validate_credential_key(key: &str) -> Result<(), WebError> {
+    if key.trim().is_empty() {
+        return Err(WebError::Credential(
+            "credential key must not be empty".into(),
+        ));
+    }
+    let lower = key.to_ascii_lowercase();
+    if lower.starts_with("sk-")
+        || lower.starts_with("tvly-")
+        || lower.starts_with("bsa")
+        || lower.starts_with("bearer ")
+        || key.chars().any(char::is_whitespace)
+    {
+        return Err(WebError::Credential(
+            "credential_key must be a keychain reference name, never a raw API secret".into(),
+        ));
+    }
+    Ok(())
+}
+
+const fn default_max_results() -> usize {
+    DEFAULT_SEARCH_MAX_RESULTS
+}
+
+const fn default_search_timeout_ms() -> u64 {
+    DEFAULT_SEARCH_TIMEOUT_MS
+}

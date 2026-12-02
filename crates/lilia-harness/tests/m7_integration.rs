@@ -5,8 +5,10 @@ use std::thread;
 use std::time::Duration;
 
 use lilia_harness::{
-    LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaProviderConfig, LiliaProviderProfile,
-    ModelStreamEvent, delete_provider_secret, is_local_keyless_endpoint, test_provider_connection,
+    AgentContentPart, HarnessError, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode,
+    LiliaProviderConfig, LiliaProviderProfile, ModelStreamEvent, ResourceAccess, ResourceId,
+    ResourceLifetime, ResourceRef, ResourceSealState, ResourceSemantic, delete_provider_secret,
+    is_local_keyless_endpoint, test_provider_connection,
 };
 use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
@@ -382,6 +384,8 @@ fn streaming_sse_delivers_live_deltas_and_supports_interrupt_and_edit_regenerate
 
     let seen_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_prompts_server = Arc::clone(&seen_prompts);
+    let slow_req_received = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let slow_req_received_srv = Arc::clone(&slow_req_received);
 
     let server = thread::spawn(move || {
         // Request 1: chunked SSE with reasoning + 2 content chunks
@@ -482,6 +486,7 @@ fn streaming_sse_delivers_live_deltas_and_supports_interrupt_and_edit_regenerate
         {
             let (mut stream, _) = listener.accept().expect("accept slow 4");
             let _ = read_http_request(&mut stream);
+            slow_req_received_srv.store(true, std::sync::atomic::Ordering::Release);
             thread::sleep(Duration::from_secs(2));
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
         }
@@ -587,16 +592,24 @@ fn streaming_sse_delivers_live_deltas_and_supports_interrupt_and_edit_regenerate
         .expect("rename task");
     assert_eq!(renamed_t.title, "Renamed Task");
 
-    // Interrupt slow turn
+    // Interrupt slow turn deterministically once the server receives the in-flight HTTP request
     let executor = runtime.turn_executor();
     let tid_bg = task.id.clone();
     let bg_turn = thread::spawn(move || executor.run_task_prompt(&tid_bg, "Slow prompt"));
-    thread::sleep(Duration::from_millis(80));
-    let _ = runtime.interrupt_task(&task.id).expect("interrupt task");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !slow_req_received.load(std::sync::atomic::Ordering::Acquire) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for slow request to reach server"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let interrupted = runtime.interrupt_task(&task.id).expect("interrupt task");
+    assert!(interrupted, "in-flight slow turn must be interrupted");
     let bg_res = bg_turn.join().expect("join slow turn");
     assert!(
-        bg_res.is_err(),
-        "interrupted turn must fail/cancel, got: {bg_res:?}"
+        matches!(bg_res, Err(HarnessError::Cancelled { .. })),
+        "interrupted turn must return HarnessError::Cancelled, got: {bg_res:?}"
     );
 
     runtime.delete_task(&task.id).expect("delete task");
@@ -608,4 +621,459 @@ fn streaming_sse_delivers_live_deltas_and_supports_interrupt_and_edit_regenerate
     assert_eq!(prompts[2], "Edited prompt");
 
     let _ = server.join();
+}
+
+#[test]
+fn multi_turn_edit_and_resend_and_regenerate_specific_turn_preserve_prior_history_and_stream_live()
+{
+    let home = tempfile::tempdir().expect("temp home");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+
+    let seen_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_requests_server = Arc::clone(&seen_requests);
+
+    let server = thread::spawn(move || {
+        // 1) Turn 0
+        {
+            let (mut s, _) = listener.accept().expect("accept turn 0");
+            let (_, body) = read_http_request(&mut s);
+            seen_requests_server.lock().unwrap().push(body);
+            write_http_json_response(
+                &mut s,
+                "HTTP/1.1 200 OK",
+                &json!({
+                    "id": "chatcmpl-t0",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "Reply zero" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13 }
+                }),
+            );
+        }
+        // 2) Turn 1
+        {
+            let (mut s, _) = listener.accept().expect("accept turn 1");
+            let (_, body) = read_http_request(&mut s);
+            seen_requests_server.lock().unwrap().push(body);
+            write_http_json_response(
+                &mut s,
+                "HTTP/1.1 200 OK",
+                &json!({
+                    "id": "chatcmpl-t1",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "Reply one original" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24 }
+                }),
+            );
+        }
+        // 3) Turn 2
+        {
+            let (mut s, _) = listener.accept().expect("accept turn 2");
+            let (_, body) = read_http_request(&mut s);
+            seen_requests_server.lock().unwrap().push(body);
+            write_http_json_response(
+                &mut s,
+                "HTTP/1.1 200 OK",
+                &json!({
+                    "id": "chatcmpl-t2",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "Reply two original" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 30, "completion_tokens": 4, "total_tokens": 34 }
+                }),
+            );
+        }
+        // 4) Edit Turn 1 (user_turn_index = 1) with live SSE streaming
+        {
+            let (mut s, _) = listener.accept().expect("accept edit turn 1");
+            let (_, body) = read_http_request(&mut s);
+            seen_requests_server.lock().unwrap().push(body);
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            for chunk in [
+                json!({"choices":[{"index":0,"delta":{"reasoning_content":"Edit think."},"finish_reason":null}]}),
+                json!({"choices":[{"index":0,"delta":{"content":"Edited "},"finish_reason":null}]}),
+                json!({"choices":[{"index":0,"delta":{"content":"turn one!"},"finish_reason":"stop"}], "usage":{"prompt_tokens":18,"completion_tokens":4,"total_tokens":22}}),
+            ] {
+                write!(s, "data: {chunk}\n\n").unwrap();
+                s.flush().unwrap();
+                thread::sleep(Duration::from_millis(10));
+            }
+            write!(s, "data: [DONE]\n\n").unwrap();
+            s.flush().unwrap();
+        }
+        // 5) Regenerate specific Turn 1 (user_turn_index = 1) with live SSE streaming
+        {
+            let (mut s, _) = listener.accept().expect("accept regen turn 1");
+            let (_, body) = read_http_request(&mut s);
+            seen_requests_server.lock().unwrap().push(body);
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            for chunk in [
+                json!({"choices":[{"index":0,"delta":{"reasoning_content":"Regen think."},"finish_reason":null}]}),
+                json!({"choices":[{"index":0,"delta":{"content":"Regen "},"finish_reason":null}]}),
+                json!({"choices":[{"index":0,"delta":{"content":"turn one!"},"finish_reason":"stop"}], "usage":{"prompt_tokens":18,"completion_tokens":4,"total_tokens":22}}),
+            ] {
+                write!(s, "data: {chunk}\n\n").unwrap();
+                s.flush().unwrap();
+                thread::sleep(Duration::from_millis(10));
+            }
+            write!(s, "data: [DONE]\n\n").unwrap();
+            s.flush().unwrap();
+        }
+    });
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Standard,
+        LiliaHarnessOptions {
+            providers: vec![openai_provider(
+                "stream-multi",
+                endpoint,
+                "gpt-4o-mini",
+                true,
+            )],
+            default_provider_id: Some("stream-multi".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let task = runtime
+        .create_task(None, "Multi-turn stream test")
+        .expect("create task");
+    let orig_session = runtime.ensure_task_session(&task.id).expect("session");
+    let part = AgentContentPart::Document {
+        resource: ResourceRef {
+            ref_id: "res-doc-1".into(),
+            resource_id: ResourceId {
+                kind_id: "attachment".into(),
+                slot_id: "doc-1".into(),
+                generation: 1,
+                version: 1,
+            },
+            semantic: ResourceSemantic::FrozenValue,
+            provider_id: "lilia.desktop".into(),
+            resource_kind: "attachment".into(),
+            schema: "attachment@1".into(),
+            version: 1,
+            generation: 1,
+            access: ResourceAccess::Inline,
+            size_hint: Some(42),
+            content_hash: None,
+            lifetime: ResourceLifetime::Persistent,
+            lease: None,
+            seal_state: ResourceSealState::Sealed,
+        },
+        mime_type: "text/plain".into(),
+        filename: Some("notes.txt".into()),
+        size_bytes: Some(42),
+        provenance: Some("composer".into()),
+    };
+
+    runtime
+        .run_task_prompt_with_parts(&task.id, "Prompt zero", vec![part.clone()])
+        .expect("turn 0");
+    runtime
+        .run_task_prompt(&task.id, "Prompt one original")
+        .expect("turn 1");
+    runtime
+        .run_task_prompt(&task.id, "Prompt two original")
+        .expect("turn 2");
+
+    // Verify multimodal attachment persisted on turn 0 user message.
+    let initial_msgs = runtime.task_messages(&task.id).expect("msgs");
+    assert_eq!(initial_msgs[0].parts, vec![part]);
+
+    // Phase 1 + Subscribe + Phase 2 for edit-and-resend at user_turn_index = 1 (>= 1!).
+    let executor = runtime.turn_executor();
+    let prepared_edit = executor
+        .prepare_edit_session(&task.id, 1, "Prompt one edited")
+        .expect("prepare edit");
+    assert_ne!(prepared_edit.session_id, orig_session.session_id);
+    assert_eq!(prepared_edit.user_turn_index, 1);
+    let edit_stream = executor
+        .subscribe_session_stream(&prepared_edit.session_id)
+        .expect("subscribe edit stream");
+
+    let edit_reasoning = Arc::new(Mutex::new(String::new()));
+    let edit_text = Arc::new(Mutex::new(String::new()));
+    let stop_edit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let r_buf = Arc::clone(&edit_reasoning);
+    let t_buf = Arc::clone(&edit_text);
+    let s_flag = Arc::clone(&stop_edit);
+    let reader = thread::spawn(move || {
+        while !s_flag.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(ev) = edit_stream.live.recv_timeout(Duration::from_millis(10)) {
+                match ev.event {
+                    ModelStreamEvent::ReasoningDelta { text, .. } => {
+                        r_buf.lock().unwrap().push_str(&text);
+                    }
+                    ModelStreamEvent::MessageDelta { text, .. } => {
+                        t_buf.lock().unwrap().push_str(&text);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        while let Some(ev) = edit_stream.live.try_recv() {
+            match ev.event {
+                ModelStreamEvent::ReasoningDelta { text, .. } => {
+                    r_buf.lock().unwrap().push_str(&text);
+                }
+                ModelStreamEvent::MessageDelta { text, .. } => {
+                    t_buf.lock().unwrap().push_str(&text);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let edit_res = executor
+        .run_prepared_turn(&prepared_edit)
+        .expect("run prepared edit");
+    stop_edit.store(true, std::sync::atomic::Ordering::Release);
+    reader.join().expect("join edit reader");
+    assert_eq!(edit_res.status, AgentRunStatus::Completed);
+    assert_eq!(edit_reasoning.lock().unwrap().as_str(), "Edit think.");
+    assert_eq!(edit_text.lock().unwrap().as_str(), "Edited turn one!");
+
+    // Phase 1 + Subscribe + Phase 2 for regenerate at specific user_turn_index = 1.
+    let prepared_regen = executor
+        .prepare_regenerate_session(&task.id, Some(1))
+        .expect("prepare regen");
+    assert_ne!(prepared_regen.session_id, prepared_edit.session_id);
+    assert_eq!(prepared_regen.prompt, "Prompt one edited");
+    let regen_stream = executor
+        .subscribe_session_stream(&prepared_regen.session_id)
+        .expect("subscribe regen stream");
+
+    let regen_reasoning = Arc::new(Mutex::new(String::new()));
+    let regen_text = Arc::new(Mutex::new(String::new()));
+    let stop_regen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let r2 = Arc::clone(&regen_reasoning);
+    let t2 = Arc::clone(&regen_text);
+    let s2 = Arc::clone(&stop_regen);
+    let reader2 = thread::spawn(move || {
+        while !s2.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(ev) = regen_stream.live.recv_timeout(Duration::from_millis(10)) {
+                match ev.event {
+                    ModelStreamEvent::ReasoningDelta { text, .. } => {
+                        r2.lock().unwrap().push_str(&text);
+                    }
+                    ModelStreamEvent::MessageDelta { text, .. } => {
+                        t2.lock().unwrap().push_str(&text);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        while let Some(ev) = regen_stream.live.try_recv() {
+            match ev.event {
+                ModelStreamEvent::ReasoningDelta { text, .. } => {
+                    r2.lock().unwrap().push_str(&text);
+                }
+                ModelStreamEvent::MessageDelta { text, .. } => {
+                    t2.lock().unwrap().push_str(&text);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let regen_res = executor
+        .run_prepared_turn(&prepared_regen)
+        .expect("run prepared regen");
+    stop_regen.store(true, std::sync::atomic::Ordering::Release);
+    reader2.join().expect("join regen reader");
+    assert_eq!(regen_res.status, AgentRunStatus::Completed);
+    assert_eq!(regen_reasoning.lock().unwrap().as_str(), "Regen think.");
+    assert_eq!(regen_text.lock().unwrap().as_str(), "Regen turn one!");
+
+    server.join().expect("server thread");
+
+    // Verify HTTP requests proved turn 0 survived (including multimodal part) while original turn 1 & turn 2 were forked away!
+    let reqs = seen_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 5);
+    let edit_msgs_json = reqs[3]["messages"].to_string();
+    assert!(
+        edit_msgs_json.contains("Prompt zero"),
+        "expected turn 0 prompt preserved, got: {edit_msgs_json}"
+    );
+    assert!(
+        edit_msgs_json.contains("notes.txt"),
+        "expected turn 0 multimodal attachment preserved across fork, got: {edit_msgs_json}"
+    );
+    assert!(edit_msgs_json.contains("Reply zero"));
+    assert!(edit_msgs_json.contains("Prompt one edited"));
+    assert!(!edit_msgs_json.contains("Prompt one original"));
+    assert!(!edit_msgs_json.contains("Prompt two original"));
+
+    let regen_msgs_json = reqs[4]["messages"].to_string();
+    assert!(regen_msgs_json.contains("Prompt zero"));
+    assert!(regen_msgs_json.contains("Reply zero"));
+    assert!(regen_msgs_json.contains("Prompt one edited"));
+    assert!(!regen_msgs_json.contains("Edited turn one!"));
+}
+
+#[test]
+fn mode_switch_on_existing_task_updates_tools_sent_in_http_requests_including_browser_from_minimal()
+{
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp ws");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+
+    let captured_tools: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_messages: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let tools_srv = Arc::clone(&captured_tools);
+    let msgs_srv = Arc::clone(&captured_messages);
+
+    let server = thread::spawn(move || {
+        for reply in ["Minimal reply", "Code reply after switch"] {
+            let (mut s, _) = listener.accept().expect("accept");
+            let (_, body) = read_http_request(&mut s);
+            let tool_names: Vec<String> = body["tools"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let msg_contents: Vec<String> = body["messages"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m["content"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            tools_srv.lock().unwrap().push(tool_names);
+            msgs_srv.lock().unwrap().push(msg_contents);
+            write_http_json_response(
+                &mut s,
+                "HTTP/1.1 200 OK",
+                &json!({
+                    "id": "chatcmpl-mode",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": reply },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17 }
+                }),
+            );
+        }
+    });
+
+    // Boot in Minimal mode (previously skipped browser tools at boot and froze session.profile_id).
+    let mut runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Minimal,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![openai_provider(
+                "mode-provider",
+                endpoint,
+                "gpt-4o-mini",
+                true,
+            )],
+            default_provider_id: Some("mode-provider".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open minimal runtime");
+
+    let task = runtime
+        .create_task(None, "Mode switch existing task")
+        .expect("create task");
+    let run1 = runtime
+        .run_task_prompt(&task.id, "First turn in minimal mode")
+        .expect("run minimal turn");
+    assert_eq!(run1.status, AgentRunStatus::Completed);
+
+    // Switch mode on the SAME runtime, then continue the SAME existing task!
+    runtime
+        .switch_mode(LiliaMode::Code)
+        .expect("switch to code mode");
+    let run2 = runtime
+        .run_task_prompt(&task.id, "Second turn in code mode")
+        .expect("run code turn on existing task");
+    assert_eq!(run2.status, AgentRunStatus::Completed);
+
+    server.join().expect("server thread");
+
+    let tool_lists = captured_tools.lock().unwrap().clone();
+    assert_eq!(tool_lists.len(), 2);
+
+    // Turn 1 (Minimal): only workspace.list_dir and workspace.read_file, no browser/coding/terminal/ptc.
+    let minimal_tools = &tool_lists[0];
+    assert!(minimal_tools.iter().any(|t| t == "workspace.read_file"));
+    assert!(minimal_tools.iter().any(|t| t == "workspace.list_dir"));
+    assert!(!minimal_tools.iter().any(|t| t.starts_with("browser.")));
+    assert!(!minimal_tools.iter().any(|t| t.starts_with("coding.")));
+    assert!(!minimal_tools.iter().any(|t| t == "terminal.exec"));
+    assert!(!minimal_tools.iter().any(|t| t == "run_tool_program"));
+    assert!(!minimal_tools.iter().any(|t| t == "workspace.write_file"));
+    // Verify LiliaContextPrefixOrder deterministic sorted tool order in HTTP payload.
+    let mut sorted_minimal = minimal_tools.clone();
+    sorted_minimal.sort();
+    assert_eq!(minimal_tools, &sorted_minimal);
+
+    // Turn 2 (Code): existing task now receives Code + Browser + PTC + Terminal + Interaction tools!
+    let code_tools = &tool_lists[1];
+    for expected in [
+        "ask_user",
+        "browser.act",
+        "browser.navigate",
+        "browser.observe",
+        "coding.apply_patch",
+        "coding.git_status",
+        "run_tool_program",
+        "submit_plan",
+        "terminal.exec",
+        "workspace.write_file",
+    ] {
+        assert!(
+            code_tools.iter().any(|t| t == expected),
+            "expected `{expected}` after switching Minimal -> Code on existing task, got: {code_tools:?}"
+        );
+    }
+    let mut sorted_code = code_tools.clone();
+    sorted_code.sort();
+    assert_eq!(code_tools, &sorted_code);
+
+    // Verify Turn 1 transcript survived across the mode-switch profile rebind!
+    let msgs2 = &captured_messages.lock().unwrap()[1];
+    assert!(
+        msgs2.iter().any(|c| c == "First turn in minimal mode"),
+        "expected turn 1 user prompt preserved after mode switch, got: {msgs2:?}"
+    );
+    assert!(
+        msgs2.iter().any(|c| c == "Minimal reply"),
+        "expected turn 1 assistant reply preserved after mode switch, got: {msgs2:?}"
+    );
 }

@@ -22,6 +22,13 @@ data class SavedPc(
     val pairingUri: String,
     val bridgeUrl: String,
     val lastActiveAt: Long,
+    val authToken: String = "",
+)
+
+data class RemoteSseEvent(
+    val id: String?,
+    val eventType: String,
+    val data: String,
 )
 
 data class RemoteTaskSummary(
@@ -125,6 +132,7 @@ data class RemoteCapabilities(
     val supportsAgentWire: Boolean = false,
     val supportsSessionFork: Boolean = false,
     val supportsProcessSession: Boolean = false,
+    val supportsSseEvents: Boolean = false,
 )
 
 data class RemoteProviderStatus(

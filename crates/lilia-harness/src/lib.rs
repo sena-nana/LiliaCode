@@ -1,7 +1,12 @@
+pub mod ask_user;
+pub mod automation_service;
+pub mod compact;
 pub mod context_cache;
 pub mod domain_views;
 pub mod engine;
+pub mod memory_service;
 pub mod mode;
+pub mod plan_mode;
 pub mod profile_store;
 pub mod provider_config;
 pub mod remote_bridge;
@@ -11,48 +16,109 @@ pub mod subagent;
 pub mod task_bridge;
 pub mod trajectory;
 
+pub use ask_user::{
+    ASK_USER_TOOL_NAME, AskUserAnswer, AskUserForm, AskUserOption, AskUserQuestion,
+    AskUserResponsePayload, ask_user_tool_descriptor, build_ask_user_resolution,
+    cancel_interaction_resolution, parse_ask_user_form, pending_interactions_from_events,
+};
+pub use automation_service::{
+    AutomationExecutionOutput, AutomationRunRecord, AutomationService, AutomationSpec,
+    SaveAutomationInput,
+};
+pub use compact::{
+    COMPACTION_MESSAGE_NAME, COMPACTION_PROVIDER_ID, ContextCompactionOptions,
+    ContextCompactionReport, build_deterministic_summary, build_model_compaction_prompt,
+    estimate_messages_tokens,
+};
 pub use context_cache::{ContextSegment, ContextSegmentTier, LiliaContextPrefixOrder};
 pub use domain_views::{DomainItemSummary, DomainSummary, read_domain_summary};
 pub use engine::{
     DEFAULT_MAX_WORKSPACE_READ_BYTES, LiliaAgentEngine, LiliaAgentEngineConfig,
-    LiliaProviderConfig, SessionStreamHandle,
+    LiliaProviderConfig, LiveTerminalChunk, SessionStreamHandle, TerminalStreamSubscription,
 };
 pub use lilia_contracts::{
     BrowserControl, BrowserHostDecision, BrowserHostRequest, BrowserHostRequestKind,
     BrowserOperation, BrowserPage, BrowserRequest, BrowserScope, BrowserState,
-    BrowserTabRestoration, BrowserTarget, ProductTask, ProductTaskStatus, Project, ProjectId,
-    TaskId, is_opaque_browser_resource_ref,
+    BrowserTabRestoration, BrowserTarget, ProductTask, ProductTaskStatus, ProductWorkflowRunStatus,
+    Project, ProjectId, TaskId, is_opaque_browser_resource_ref,
 };
 pub use lilia_plugin_browser::{
     BrowserArtifactStore, BrowserBackend, BrowserBackendOutcome, BrowserError,
-    BrowserHostDecisionReceipt, BrowserSessionManager, UnavailableBrowserBackend, redact_url,
+    BrowserHostDecisionReceipt, BrowserSessionManager, CdpBrowserBackend, CdpBrowserConfig,
+    UnavailableBrowserBackend, discover_chromium_executable, redact_url,
 };
 pub use lilia_plugin_coding::{
-    DiffFile, DiffHunk, DiffLine, GitDiffResult, GitStatusSnapshot, WorktreeInfo,
+    DiffFile, DiffHunk, DiffLine, GitCommitResult, GitDiffResult, GitStatusSnapshot, LspDiagnostic,
+    LspFileDiagnostics, LspHoverResult, LspLocation, LspManager, LspPosition, LspRange,
+    LspServerConfig, SymbolEntry, SymbolKind, WorktreeInfo,
 };
 pub use lilia_plugin_creator::{
-    PluginReloadReceipt, PluginValidationReport, RuntimeIntrospection, RuntimeScopeSummary,
-    ScaffoldPluginRequest, ScaffoldPluginResult, UserPluginManifest, UserPluginSummary,
+    CreatorPluginRuntime, LoadedPluginSnapshot, PluginReloadReceipt, PluginValidationReport,
+    ProcessConformanceReport, ProcessHandshakeResult, ReloadOptions, RuntimeIntrospection,
+    RuntimeScopeSummary, ScaffoldPluginRequest, ScaffoldPluginResult, UserPluginEntrypoint,
+    UserPluginKind, UserPluginManifest, UserPluginSummary, UserPluginToolSpec, ValidationOptions,
 };
-pub use lilia_plugin_ptc::{PtcCallSpec, PtcExecutionResult, PtcProgram, PtcStep};
+pub use lilia_plugin_extensions::{
+    DEFAULT_HOOK_TIMEOUT_MS, ExtensionsError, HookCommandDecision, HookConfigStore,
+    HookDecisionKind, HookEngine, HookEvent, HookExecutionOutcome, HookMatcherKind, HookPayload,
+    HookRule, HookScope, SKILLS_CONTEXT_PROVIDER_ID, SkillDescriptor, SkillRegistry, SkillScope,
+    SlashSkillInvocation, create_global_skill, delete_global_skill,
+};
+pub use lilia_plugin_mcp::{
+    McpConfigScope, McpConfigStore, McpCredentialResolver, McpError, McpManager, McpServerConfig,
+    McpServerStatus, McpTransportConfig, delete_server_auth_token, read_server_auth_token,
+    store_server_auth_token,
+};
+pub use lilia_plugin_ptc::{
+    PtcCallSpec, PtcExecutionInput, PtcExecutionResult, PtcHookDecision, PtcProgram,
+    PtcScriptProgram, PtcStep, PtcToolHook,
+};
 pub use lilia_plugin_remote::{
     ActivePairingView, AndroidEndpoint, BridgePublicStatus, PROTOCOL_VERSION, PairDeviceInput,
     PairedDeviceRecord, PairedDeviceSummary, PairingTicket, RemoteBridgeHandle, RemoteCapabilities,
     RemoteCommandHandler, RemoteControlManager, RemoteControlStatus, RemoteDispatchEnvelope,
     RemoteError, RemoteErrorEnvelope,
 };
+pub use lilia_plugin_terminal::{
+    DEFAULT_PTY_SCROLLBACK_BYTES, PtyOutputChunk, PtyOutputSubscription, PtySessionInfo,
+    PtySessionManager, TerminalCancelToken, TerminalError, TerminalExecOutput,
+    TerminalExecutionTracker, TerminalStreamChunk, TerminalStreamKind, TerminalStreamListener,
+};
+pub use lilia_plugin_web::{
+    WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME, WebError, WebPluginConfig, WebSearchConfig,
+    WebSearchHit, WebSearchProviderKind, delete_search_api_key, load_web_search_config,
+    read_search_api_key, save_web_search_config, store_search_api_key,
+};
+pub use lilia_storage::{
+    LegacyImportCounts, LegacyImportPreview, LegacyImportReport, MigrationRunRecord,
+};
+pub use memory_service::{
+    ExtractedMemoryCandidate, MEMORY_CONTEXT_PLUGIN_ID, MEMORY_CONTEXT_PROVIDER_ID, MemoryRecord,
+    MemoryScope, MemoryService, MemorySource, SaveMemoryInput, extract_memories_from_turn,
+};
 pub use mode::{LiliaMode, LiliaModeCapabilities, LiliaProfileSpec};
 pub use mutsuki_agent_bundle::{
     LiveModelStreamEvent, ModelStreamSubscription, SessionEventSubscription,
 };
 pub use mutsuki_agent_contracts::{
-    AgentEvent, AgentEventEnvelope, AgentMessage, AgentRole, AgentRunResult, AgentRunStatus,
-    AgentSession, DelegationBudget, DelegationScope, ModelStreamEvent, PermissionDecision,
-    PermissionDecisionKind, PermissionRequest, SubAgentRunStatus, TrajectoryMetrics,
+    AgentContentPart, AgentEvent, AgentEventEnvelope, AgentMessage, AgentRole, AgentRunResult,
+    AgentRunStatus, AgentSession, DelegationBudget, DelegationScope, InteractionKind,
+    InteractionRequest, InteractionResolution, ModelStreamEvent, PermissionDecision,
+    PermissionDecisionKind, PermissionRequest, ResourceRef, SubAgentRunStatus, TrajectoryMetrics,
+};
+pub use mutsuki_runtime_contracts::{
+    ResourceAccess, ResourceId, ResourceLifetime, ResourceSealState, ResourceSemantic,
+};
+pub use plan_mode::{
+    PLAN_MODE_SYSTEM_RULE, PLAN_PROFILE_SUFFIX, PlanModeRegistry, PlanSubmission,
+    PlanSubmissionStep, SUBMIT_PLAN_TOOL_NAME, approve_plan_resolution, base_profile_id_for,
+    parse_plan_submission, plan_profile_id_for, reject_plan_with_feedback_resolution,
+    resolution_approves_plan, submit_plan_tool_descriptor,
 };
 pub use profile_store::{
-    load_all_profile_specs, load_profile_spec, profile_override_path, profiles_dir,
-    save_profile_spec,
+    NamedCustomProfile, custom_profile_path, delete_custom_profile, list_custom_profiles,
+    load_all_profile_specs, load_custom_profile, load_profile_spec, profile_override_path,
+    profiles_dir, save_custom_profile, save_profile_spec, validate_custom_profile_name,
 };
 pub use provider_config::{
     CREDENTIAL_SERVICE, DetectedEnvProvider, KeychainCredentialBroker, LiliaProviderProfile,
@@ -67,8 +133,13 @@ pub use runtime::{
     HarnessError, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaHarnessStatus, LiliaTurnExecutor,
 };
 pub use session_store::SqliteSessionPersistence;
-pub use subagent::{SubagentNode, intersect_delegation_policy, project_subagent_tree};
-pub use task_bridge::LiliaTaskBridge;
+pub use subagent::{
+    SUBAGENT_CANCEL_TOOL_NAME, SUBAGENT_LIST_TOOL_NAME, SUBAGENT_PLUGIN_ID,
+    SUBAGENT_SPAWN_TOOL_NAME, SUBAGENT_TOOL_PROTOCOL, SubagentExecutionMode,
+    SubagentExecutionResult, SubagentManager, SubagentNode, SubagentRecord, SubagentRunOutcome,
+    SubagentSpawnRequest, SubagentTaskSpec, intersect_delegation_policy, project_subagent_tree,
+};
+pub use task_bridge::{LiliaTaskBridge, PreparedTaskTurn};
 pub use trajectory::{LiliaTrajectoryView, pending_approvals_from_events};
 
 #[cfg(test)]

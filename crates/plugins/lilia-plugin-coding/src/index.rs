@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use lilia_plugin_workspace::{WorkspaceError, WorkspaceSandbox};
 use serde::{Deserialize, Serialize};
+use tree_sitter::{Language as TsLanguage, Node, Parser};
 
 use crate::CodingError;
 
@@ -17,10 +18,14 @@ pub const DEFAULT_MAX_INDEX_FILE_BYTES: usize = 512 * 1024;
 #[serde(rename_all = "snake_case")]
 pub enum SymbolKind {
     Function,
+    Method,
     Struct,
+    Class,
+    Interface,
     Enum,
     Trait,
     Impl,
+    TypeAlias,
     Heading,
     Section,
 }
@@ -43,8 +48,9 @@ pub struct CodeIndexResult {
     pub truncated: bool,
 }
 
-/// Indexes Rust (`fn`/`struct`/`enum`/`trait`/`impl`), Markdown (`#`), and TOML (`[...]`)
-/// symbols inside `sandbox` in deterministic lexicographical path order.
+/// Indexes multi-language symbols (Rust, TypeScript/TSX, JavaScript/JSX, Python, Go via
+/// `tree-sitter` AST parsing, plus Markdown headings and TOML sections) inside `sandbox`
+/// in deterministic lexicographical path order.
 pub fn index_symbols(
     sandbox: &WorkspaceSandbox,
     query: Option<&str>,
@@ -118,7 +124,42 @@ pub fn index_symbols_bounded(
         };
 
         let extracted = match file_language(&rel_path) {
-            Some(Language::Rust) => extract_rust_symbols(&rel_path, text),
+            Some(Language::Rust) => extract_tree_sitter_symbols(
+                &rel_path,
+                text,
+                tree_sitter_rust::LANGUAGE.into(),
+                Language::Rust,
+            ),
+            Some(Language::TypeScript) => extract_tree_sitter_symbols(
+                &rel_path,
+                text,
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                Language::TypeScript,
+            ),
+            Some(Language::Tsx) => extract_tree_sitter_symbols(
+                &rel_path,
+                text,
+                tree_sitter_typescript::LANGUAGE_TSX.into(),
+                Language::Tsx,
+            ),
+            Some(Language::JavaScript) => extract_tree_sitter_symbols(
+                &rel_path,
+                text,
+                tree_sitter_javascript::LANGUAGE.into(),
+                Language::JavaScript,
+            ),
+            Some(Language::Python) => extract_tree_sitter_symbols(
+                &rel_path,
+                text,
+                tree_sitter_python::LANGUAGE.into(),
+                Language::Python,
+            ),
+            Some(Language::Go) => extract_tree_sitter_symbols(
+                &rel_path,
+                text,
+                tree_sitter_go::LANGUAGE.into(),
+                Language::Go,
+            ),
             Some(Language::Markdown) => extract_markdown_headings(&rel_path, text),
             Some(Language::Toml) => extract_toml_sections(&rel_path, text),
             None => continue,
@@ -151,9 +192,14 @@ pub fn index_symbols_bounded(
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Language {
     Rust,
+    TypeScript,
+    Tsx,
+    JavaScript,
+    Python,
+    Go,
     Markdown,
     Toml,
 }
@@ -162,6 +208,20 @@ fn file_language(rel_path: &str) -> Option<Language> {
     let lower = rel_path.to_ascii_lowercase();
     if lower.ends_with(".rs") {
         Some(Language::Rust)
+    } else if lower.ends_with(".tsx") {
+        Some(Language::Tsx)
+    } else if lower.ends_with(".ts") || lower.ends_with(".mts") || lower.ends_with(".cts") {
+        Some(Language::TypeScript)
+    } else if lower.ends_with(".js")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
+    {
+        Some(Language::JavaScript)
+    } else if lower.ends_with(".py") || lower.ends_with(".pyi") {
+        Some(Language::Python)
+    } else if lower.ends_with(".go") {
+        Some(Language::Go)
     } else if lower.ends_with(".md") || lower.ends_with(".markdown") {
         Some(Language::Markdown)
     } else if lower.ends_with(".toml") {
@@ -169,6 +229,210 @@ fn file_language(rel_path: &str) -> Option<Language> {
     } else {
         None
     }
+}
+
+fn extract_tree_sitter_symbols(
+    path: &str,
+    source: &str,
+    ts_language: TsLanguage,
+    lang: Language,
+) -> Vec<SymbolEntry> {
+    let mut parser = Parser::new();
+    if parser.set_language(&ts_language).is_err() {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let root = tree.root_node();
+    walk_ast_node(path, source.as_bytes(), root, lang, false, &mut out);
+    out
+}
+
+fn walk_ast_node(
+    path: &str,
+    src: &[u8],
+    node: Node<'_>,
+    lang: Language,
+    inside_container: bool,
+    out: &mut Vec<SymbolEntry>,
+) {
+    let kind = node.kind();
+    let line = node.start_position().row + 1;
+    let mut child_inside_container = inside_container;
+
+    match lang {
+        Language::Rust => match kind {
+            "struct_item" => {
+                if let Some(name) = field_text(node, "name", src) {
+                    push_symbol(out, path, line, SymbolKind::Struct, name);
+                }
+            }
+            "enum_item" => {
+                if let Some(name) = field_text(node, "name", src) {
+                    push_symbol(out, path, line, SymbolKind::Enum, name);
+                }
+            }
+            "trait_item" => {
+                if let Some(name) = field_text(node, "name", src) {
+                    push_symbol(out, path, line, SymbolKind::Trait, name);
+                }
+                child_inside_container = true;
+            }
+            "impl_item" => {
+                let trait_part = field_text(node, "trait", src);
+                let type_part = field_text(node, "type", src);
+                let label = match (trait_part, type_part) {
+                    (Some(tr), Some(ty)) => format!("{tr} for {ty}"),
+                    (None, Some(ty)) => ty,
+                    (Some(tr), None) => tr,
+                    (None, None) => String::new(),
+                };
+                if !label.is_empty() {
+                    push_symbol(out, path, line, SymbolKind::Impl, label);
+                }
+                child_inside_container = true;
+            }
+            "type_item" => {
+                if let Some(name) = field_text(node, "name", src) {
+                    push_symbol(out, path, line, SymbolKind::TypeAlias, name);
+                }
+            }
+            "function_item" | "function_signature_item" => {
+                if let Some(name) = field_text(node, "name", src) {
+                    let sym_kind = if inside_container {
+                        SymbolKind::Method
+                    } else {
+                        SymbolKind::Function
+                    };
+                    push_symbol(out, path, line, sym_kind, name);
+                }
+            }
+            _ => {}
+        },
+        Language::TypeScript | Language::Tsx | Language::JavaScript => match kind {
+            "function_declaration" | "generator_function_declaration" => {
+                if let Some(name) = field_text(node, "name", src) {
+                    push_symbol(out, path, line, SymbolKind::Function, name);
+                }
+            }
+            "method_definition" | "method_signature" => {
+                if let Some(name) = field_text(node, "name", src) {
+                    push_symbol(out, path, line, SymbolKind::Method, name);
+                }
+            }
+            "class_declaration" | "abstract_class_declaration" => {
+                if let Some(name) = field_text(node, "name", src) {
+                    push_symbol(out, path, line, SymbolKind::Class, name);
+                }
+                child_inside_container = true;
+            }
+            "interface_declaration" => {
+                if let Some(name) = field_text(node, "name", src) {
+                    push_symbol(out, path, line, SymbolKind::Interface, name);
+                }
+                child_inside_container = true;
+            }
+            "enum_declaration" => {
+                if let Some(name) = field_text(node, "name", src) {
+                    push_symbol(out, path, line, SymbolKind::Enum, name);
+                }
+            }
+            "type_alias_declaration" => {
+                if let Some(name) = field_text(node, "name", src) {
+                    push_symbol(out, path, line, SymbolKind::TypeAlias, name);
+                }
+            }
+            "variable_declarator" => {
+                if let Some(val) = node.child_by_field_name("value")
+                    && matches!(
+                        val.kind(),
+                        "arrow_function" | "function_expression" | "function"
+                    )
+                    && let Some(name) = field_text(node, "name", src)
+                {
+                    push_symbol(out, path, line, SymbolKind::Function, name);
+                }
+            }
+            _ => {}
+        },
+        Language::Python => match kind {
+            "class_definition" => {
+                if let Some(name) = field_text(node, "name", src) {
+                    push_symbol(out, path, line, SymbolKind::Class, name);
+                }
+                child_inside_container = true;
+            }
+            "function_definition" => {
+                if let Some(name) = field_text(node, "name", src) {
+                    let sym_kind = if inside_container {
+                        SymbolKind::Method
+                    } else {
+                        SymbolKind::Function
+                    };
+                    push_symbol(out, path, line, sym_kind, name);
+                }
+            }
+            _ => {}
+        },
+        Language::Go => match kind {
+            "function_declaration" => {
+                if let Some(name) = field_text(node, "name", src) {
+                    push_symbol(out, path, line, SymbolKind::Function, name);
+                }
+            }
+            "method_declaration" => {
+                if let Some(name) = field_text(node, "name", src) {
+                    push_symbol(out, path, line, SymbolKind::Method, name);
+                }
+            }
+            "type_spec" => {
+                if let Some(name) = field_text(node, "name", src) {
+                    let sym_kind = match node.child_by_field_name("type").map(|t| t.kind()) {
+                        Some("struct_type") => SymbolKind::Struct,
+                        Some("interface_type") => SymbolKind::Interface,
+                        _ => SymbolKind::TypeAlias,
+                    };
+                    push_symbol(out, path, line, sym_kind, name);
+                }
+            }
+            _ => {}
+        },
+        Language::Markdown | Language::Toml => {}
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.is_named() {
+            walk_ast_node(path, src, child, lang, child_inside_container, out);
+        }
+    }
+}
+
+fn field_text(node: Node<'_>, field: &str, src: &[u8]) -> Option<String> {
+    let child = node.child_by_field_name(field)?;
+    let text = child.utf8_text(src).ok()?.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+fn push_symbol(
+    out: &mut Vec<SymbolEntry>,
+    path: &str,
+    line: usize,
+    kind: SymbolKind,
+    name: String,
+) {
+    out.push(SymbolEntry {
+        path: path.to_owned(),
+        line,
+        kind,
+        name,
+    });
 }
 
 fn normalize_path_prefix(
@@ -259,168 +523,6 @@ fn collect_indexable_files(
     }
 
     Ok(())
-}
-
-fn extract_rust_symbols(path: &str, text: &str) -> Vec<SymbolEntry> {
-    let mut entries = Vec::new();
-    let mut in_block_comment = false;
-
-    for (idx, raw_line) in text.lines().enumerate() {
-        let trimmed = raw_line.trim();
-        if in_block_comment {
-            if let Some(end) = trimmed.find("*/") {
-                in_block_comment = false;
-                let rest = trimmed[end + 2..].trim();
-                if let Some((kind, name)) = parse_rust_symbol_line(rest) {
-                    entries.push(SymbolEntry {
-                        path: path.to_owned(),
-                        line: idx + 1,
-                        kind,
-                        name,
-                    });
-                }
-            }
-            continue;
-        }
-
-        if trimmed.is_empty() || trimmed.starts_with("//") {
-            continue;
-        }
-        if let Some(comment_start) = trimmed.find("/*") {
-            if let Some(comment_end) = trimmed[comment_start + 2..].find("*/") {
-                let before = trimmed[..comment_start].trim();
-                let after = trimmed[comment_start + 2 + comment_end + 2..].trim();
-                let candidate = if before.is_empty() { after } else { before };
-                if let Some((kind, name)) = parse_rust_symbol_line(candidate) {
-                    entries.push(SymbolEntry {
-                        path: path.to_owned(),
-                        line: idx + 1,
-                        kind,
-                        name,
-                    });
-                }
-            } else {
-                in_block_comment = true;
-            }
-            continue;
-        }
-
-        if let Some((kind, name)) = parse_rust_symbol_line(trimmed) {
-            entries.push(SymbolEntry {
-                path: path.to_owned(),
-                line: idx + 1,
-                kind,
-                name,
-            });
-        }
-    }
-
-    entries
-}
-
-fn parse_rust_symbol_line(line: &str) -> Option<(SymbolKind, String)> {
-    let mut rest = strip_rust_prefixes(line);
-    if let Some(after_fn) = strip_keyword(rest, "fn") {
-        let name = extract_rust_ident(after_fn)?;
-        return Some((SymbolKind::Function, name.to_owned()));
-    }
-    if let Some(after_struct) = strip_keyword(rest, "struct") {
-        let name = extract_rust_ident(after_struct)?;
-        return Some((SymbolKind::Struct, name.to_owned()));
-    }
-    if let Some(after_enum) = strip_keyword(rest, "enum") {
-        let name = extract_rust_ident(after_enum)?;
-        return Some((SymbolKind::Enum, name.to_owned()));
-    }
-    if let Some(after_trait) = strip_keyword(rest, "trait") {
-        let name = extract_rust_ident(after_trait)?;
-        return Some((SymbolKind::Trait, name.to_owned()));
-    }
-    rest = rest.trim_start();
-    if let Some(after_impl) = rest.strip_prefix("impl")
-        && (after_impl.is_empty()
-            || after_impl.starts_with(char::is_whitespace)
-            || after_impl.starts_with('<'))
-    {
-        let header = after_impl
-            .split("//")
-            .next()
-            .unwrap_or(after_impl)
-            .split('{')
-            .next()
-            .unwrap_or(after_impl)
-            .trim();
-        let header = header.split(" where ").next().unwrap_or(header).trim();
-        if !header.is_empty() {
-            return Some((SymbolKind::Impl, header.to_owned()));
-        }
-    }
-    None
-}
-
-fn strip_rust_prefixes(mut line: &str) -> &str {
-    loop {
-        let trimmed = line.trim_start();
-        if let Some(after_pub) = trimmed.strip_prefix("pub") {
-            let after_ws = after_pub.trim_start();
-            if after_pub.starts_with('(') {
-                if let Some(close) = after_pub.find(')') {
-                    line = &after_pub[close + 1..];
-                    continue;
-                }
-            } else if after_pub.starts_with(char::is_whitespace) {
-                line = after_ws;
-                continue;
-            }
-        }
-        let mut matched = false;
-        for kw in ["default", "async", "unsafe", "const"] {
-            if let Some(after) = strip_keyword(trimmed, kw) {
-                line = after;
-                matched = true;
-                break;
-            }
-        }
-        if matched {
-            continue;
-        }
-        if let Some(after_extern) = strip_keyword(trimmed, "extern") {
-            let after_ws = after_extern.trim_start();
-            if let Some(after_quote) = after_ws.strip_prefix('"')
-                && let Some(end_quote) = after_quote.find('"')
-            {
-                line = &after_quote[end_quote + 1..];
-                continue;
-            }
-            line = after_ws;
-            continue;
-        }
-        return trimmed;
-    }
-}
-
-fn strip_keyword<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(keyword)?;
-    if rest.starts_with(char::is_whitespace) {
-        Some(rest.trim_start())
-    } else {
-        None
-    }
-}
-
-fn extract_rust_ident(raw: &str) -> Option<&str> {
-    let ident_len = raw
-        .char_indices()
-        .take_while(|(idx, ch)| {
-            if *idx == 0 {
-                ch.is_ascii_alphabetic() || *ch == '_'
-            } else {
-                ch.is_ascii_alphanumeric() || *ch == '_'
-            }
-        })
-        .last()
-        .map(|(idx, ch)| idx + ch.len_utf8())?;
-    Some(&raw[..ident_len])
 }
 
 fn extract_markdown_headings(path: &str, text: &str) -> Vec<SymbolEntry> {

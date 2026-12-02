@@ -1,0 +1,1161 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::TerminalError;
+
+/// Default bounded scrollback buffer capacity per interactive PTY session (256 KiB).
+pub const DEFAULT_PTY_SCROLLBACK_BYTES: usize = 256 * 1024;
+const PTY_READ_CHUNK_BYTES: usize = 4 * 1024;
+
+/// Metadata snapshot of a persistent interactive user PTY session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtySessionInfo {
+    pub session_id: String,
+    pub cwd: PathBuf,
+    pub shell: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub pid: u32,
+    pub alive: bool,
+    pub exit_code: Option<i32>,
+}
+
+/// Incremental output chunk broadcast by a live PTY session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyOutputChunk {
+    pub session_id: String,
+    pub seq: u64,
+    pub data: Vec<u8>,
+    pub text: String,
+}
+
+/// Live subscription to a PTY session's stdout/stderr stream.
+#[derive(Debug)]
+pub struct PtyOutputSubscription {
+    rx: mpsc::Receiver<PtyOutputChunk>,
+}
+
+impl PtyOutputSubscription {
+    /// Blocks until the next PTY output chunk arrives or the session closes.
+    pub fn recv(&self) -> Result<PtyOutputChunk, mpsc::RecvError> {
+        self.rx.recv()
+    }
+
+    /// Waits up to `timeout` for the next PTY output chunk.
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<PtyOutputChunk, mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+
+    /// Attempts to read the next PTY output chunk without blocking.
+    pub fn try_recv(&self) -> Result<PtyOutputChunk, mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+struct SharedPtyState {
+    info: PtySessionInfo,
+    scrollback: VecDeque<u8>,
+    max_scrollback_bytes: usize,
+    next_seq: u64,
+    subscribers: Vec<mpsc::Sender<PtyOutputChunk>>,
+}
+
+impl SharedPtyState {
+    fn push_output(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let max_cap = self.max_scrollback_bytes;
+        if max_cap > 0 {
+            if bytes.len() >= max_cap {
+                self.scrollback.clear();
+                self.scrollback
+                    .extend(bytes[bytes.len() - max_cap..].iter().copied());
+            } else {
+                let overflow = (self.scrollback.len() + bytes.len()).saturating_sub(max_cap);
+                if overflow > 0 {
+                    self.scrollback.drain(..overflow);
+                }
+                self.scrollback.extend(bytes.iter().copied());
+            }
+        }
+        self.next_seq = self.next_seq.saturating_add(1);
+        let chunk = PtyOutputChunk {
+            session_id: self.info.session_id.clone(),
+            seq: self.next_seq,
+            data: bytes.to_vec(),
+            text: String::from_utf8_lossy(bytes).into_owned(),
+        };
+        self.subscribers.retain(|tx| tx.send(chunk.clone()).is_ok());
+    }
+
+    fn mark_exited(&mut self, exit_code: Option<i32>) {
+        self.info.alive = false;
+        self.info.exit_code = exit_code;
+        self.subscribers.clear();
+    }
+}
+
+struct LivePtySession {
+    state: Arc<Mutex<SharedPtyState>>,
+    backend: Mutex<PlatformPtyBackend>,
+    reader_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl LivePtySession {
+    fn close(&self) {
+        if let Ok(mut backend) = self.backend.lock() {
+            backend.close_and_terminate();
+        }
+        if let Ok(mut thread_slot) = self.reader_thread.lock()
+            && let Some(handle) = thread_slot.take()
+        {
+            let _ = handle.join();
+        }
+        if let Ok(mut state) = self.state.lock() {
+            state.info.alive = false;
+            state.subscribers.clear();
+        }
+    }
+}
+
+impl Drop for LivePtySession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Manager for persistent interactive user PTY sessions (Win32 ConPTY on Windows,
+/// POSIX PTY on Unix) with live output subscriptions, bounded scrollback, resizing,
+/// and clean process-tree teardown.
+#[derive(Debug)]
+pub struct PtySessionManager {
+    max_scrollback_bytes: usize,
+    next_id: AtomicU64,
+    sessions: Mutex<BTreeMap<String, Arc<LivePtySession>>>,
+}
+
+impl Default for PtySessionManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PtySessionManager {
+    /// Creates a manager with [`DEFAULT_PTY_SCROLLBACK_BYTES`] (256 KiB) per session.
+    pub fn new() -> Self {
+        Self::with_max_scrollback_bytes(DEFAULT_PTY_SCROLLBACK_BYTES)
+    }
+
+    /// Creates a manager with an explicit bounded scrollback size in bytes per session.
+    pub fn with_max_scrollback_bytes(max_scrollback_bytes: usize) -> Self {
+        Self {
+            max_scrollback_bytes: max_scrollback_bytes.max(1024),
+            next_id: AtomicU64::new(1),
+            sessions: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Spawns a new interactive shell inside an OS PTY rooted at `cwd`.
+    pub fn spawn_session(
+        &self,
+        cwd: &Path,
+        shell: Option<&str>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<PtySessionInfo, TerminalError> {
+        if cols == 0 || rows == 0 {
+            return Err(TerminalError::InvalidInput(
+                "PTY cols and rows must be greater than zero".into(),
+            ));
+        }
+        let canonical_cwd = cwd.canonicalize().map_err(|err| {
+            TerminalError::InvalidInput(format!(
+                "invalid PTY working directory `{}`: {err}",
+                cwd.display()
+            ))
+        })?;
+        let resolved_cwd = strip_windows_verbatim_prefix(canonical_cwd);
+        if !resolved_cwd.is_dir() {
+            return Err(TerminalError::InvalidInput(format!(
+                "PTY working directory `{}` is not a directory",
+                resolved_cwd.display()
+            )));
+        }
+
+        let resolved_shell = resolve_shell(shell);
+        let id_num = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("pty-{id_num}");
+
+        let spawned = PlatformPtyBackend::spawn(&resolved_cwd, &resolved_shell, cols, rows)?;
+        let info = PtySessionInfo {
+            session_id: session_id.clone(),
+            cwd: resolved_cwd,
+            shell: resolved_shell,
+            cols,
+            rows,
+            pid: spawned.pid,
+            alive: true,
+            exit_code: None,
+        };
+
+        let state = Arc::new(Mutex::new(SharedPtyState {
+            info: info.clone(),
+            scrollback: VecDeque::with_capacity(self.max_scrollback_bytes.min(64 * 1024)),
+            max_scrollback_bytes: self.max_scrollback_bytes,
+            next_seq: 0,
+            subscribers: Vec::new(),
+        }));
+
+        let reader_state = Arc::clone(&state);
+        let reader_handle = spawned.reader;
+        let reader_thread = std::thread::Builder::new()
+            .name(format!("lilia-pty-read-{session_id}"))
+            .spawn(move || {
+                reader_handle.run_read_loop(reader_state);
+            })
+            .map_err(TerminalError::Io)?;
+
+        let session = Arc::new(LivePtySession {
+            state,
+            backend: Mutex::new(spawned.backend),
+            reader_thread: Mutex::new(Some(reader_thread)),
+        });
+
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| TerminalError::Pty("PTY session table lock poisoned".into()))?;
+        sessions.insert(session_id, session);
+        Ok(info)
+    }
+
+    /// Writes raw input bytes (keystrokes, commands, control sequences) to the PTY session.
+    pub fn write_input(&self, session_id: &str, data: &[u8]) -> Result<(), TerminalError> {
+        let session = self.lookup_session(session_id)?;
+        let mut backend = session
+            .backend
+            .lock()
+            .map_err(|_| TerminalError::Pty("PTY backend lock poisoned".into()))?;
+        backend.write_input(data)
+    }
+
+    /// Resizes the PTY grid dimensions and notifies the child process (`ResizePseudoConsole` / `SIGWINCH`).
+    pub fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<(), TerminalError> {
+        if cols == 0 || rows == 0 {
+            return Err(TerminalError::InvalidInput(
+                "PTY cols and rows must be greater than zero".into(),
+            ));
+        }
+        let session = self.lookup_session(session_id)?;
+        {
+            let mut backend = session
+                .backend
+                .lock()
+                .map_err(|_| TerminalError::Pty("PTY backend lock poisoned".into()))?;
+            backend.resize(cols, rows)?;
+        }
+        if let Ok(mut state) = session.state.lock() {
+            state.info.cols = cols;
+            state.info.rows = rows;
+        }
+        Ok(())
+    }
+
+    /// Subscribes to live output chunks from the PTY session.
+    pub fn subscribe_output(
+        &self,
+        session_id: &str,
+    ) -> Result<PtyOutputSubscription, TerminalError> {
+        let session = self.lookup_session(session_id)?;
+        let (tx, rx) = mpsc::channel();
+        let mut state = session
+            .state
+            .lock()
+            .map_err(|_| TerminalError::Pty("PTY state lock poisoned".into()))?;
+        if state.info.alive {
+            state.subscribers.push(tx);
+        }
+        Ok(PtyOutputSubscription { rx })
+    }
+
+    /// Returns a UTF-8 snapshot of the bounded scrollback ring buffer for `session_id`.
+    pub fn read_buffer(&self, session_id: &str) -> Result<String, TerminalError> {
+        let bytes = self.read_buffer_bytes(session_id)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Returns a raw byte snapshot of the bounded scrollback ring buffer for `session_id`.
+    pub fn read_buffer_bytes(&self, session_id: &str) -> Result<Vec<u8>, TerminalError> {
+        let session = self.lookup_session(session_id)?;
+        let state = session
+            .state
+            .lock()
+            .map_err(|_| TerminalError::Pty("PTY state lock poisoned".into()))?;
+        let (a, b) = state.scrollback.as_slices();
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        Ok(out)
+    }
+
+    /// Returns snapshots for all tracked PTY sessions.
+    pub fn list_sessions(&self) -> Vec<PtySessionInfo> {
+        let sessions: Vec<Arc<LivePtySession>> = self
+            .sessions
+            .lock()
+            .map(|map| map.values().cloned().collect())
+            .unwrap_or_default();
+        sessions
+            .into_iter()
+            .filter_map(|s| s.state.lock().ok().map(|st| st.info.clone()))
+            .collect()
+    }
+
+    /// Returns the current metadata snapshot for a single PTY session, if present.
+    pub fn get_session(&self, session_id: &str) -> Option<PtySessionInfo> {
+        let session = self.lookup_session(session_id).ok()?;
+        session.state.lock().ok().map(|st| st.info.clone())
+    }
+
+    /// Terminates the PTY shell process tree and removes the session cleanly.
+    pub fn close_session(&self, session_id: &str) -> Result<(), TerminalError> {
+        let removed = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| TerminalError::Pty("PTY session table lock poisoned".into()))?;
+            sessions.remove(session_id)
+        };
+        let Some(session) = removed else {
+            return Err(TerminalError::SessionNotFound(session_id.to_owned()));
+        };
+        session.close();
+        Ok(())
+    }
+
+    /// Terminates and closes all active PTY sessions.
+    pub fn close_all(&self) {
+        let drained: Vec<Arc<LivePtySession>> = self
+            .sessions
+            .lock()
+            .map(|mut map| {
+                let values: Vec<_> = map.values().cloned().collect();
+                map.clear();
+                values
+            })
+            .unwrap_or_default();
+        for session in drained {
+            session.close();
+        }
+    }
+
+    fn lookup_session(&self, session_id: &str) -> Result<Arc<LivePtySession>, TerminalError> {
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| TerminalError::Pty("PTY session table lock poisoned".into()))?;
+        sessions
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| TerminalError::SessionNotFound(session_id.to_owned()))
+    }
+}
+
+impl Drop for PtySessionManager {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
+impl std::fmt::Debug for LivePtySession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LivePtySession").finish_non_exhaustive()
+    }
+}
+
+fn resolve_shell(requested: Option<&str>) -> String {
+    if let Some(shell) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        return shell.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("COMSPEC")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "cmd.exe".to_owned())
+    }
+    #[cfg(unix)]
+    {
+        std::env::var("SHELL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_owned())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        "sh".to_owned()
+    }
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+struct SpawnedPlatformPty {
+    pid: u32,
+    backend: PlatformPtyBackend,
+    reader: PlatformPtyReader,
+}
+
+// ============================================================================
+// Windows Native ConPTY Backend (CreatePseudoConsole + Win32 JobObject)
+// ============================================================================
+#[cfg(windows)]
+mod platform {
+    use core::ffi::c_void;
+    use std::io;
+    use std::mem::{size_of, zeroed};
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+    use std::sync::{Arc, Mutex};
+
+    use super::{PTY_READ_CHUNK_BYTES, SharedPtyState, SpawnedPlatformPty};
+    use crate::TerminalError;
+    use crate::runner::win_job;
+
+    const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    const STILL_ACTIVE: u32 = 259;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Coord {
+        x: i16,
+        y: i16,
+    }
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: *mut c_void,
+        h_std_output: *mut c_void,
+        h_std_error: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct StartupInfoExW {
+        startup_info: StartupInfoW,
+        lp_attribute_list: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: *mut c_void,
+        h_thread: *mut c_void,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreatePipe(
+            h_read_pipe: *mut *mut c_void,
+            h_write_pipe: *mut *mut c_void,
+            lp_pipe_attributes: *mut c_void,
+            n_size: u32,
+        ) -> i32;
+        fn CreatePseudoConsole(
+            size: Coord,
+            h_input: *mut c_void,
+            h_output: *mut c_void,
+            dw_flags: u32,
+            ph_pc: *mut *mut c_void,
+        ) -> i32;
+        fn ResizePseudoConsole(h_pc: *mut c_void, size: Coord) -> i32;
+        fn ClosePseudoConsole(h_pc: *mut c_void);
+        fn InitializeProcThreadAttributeList(
+            lp_attribute_list: *mut c_void,
+            dw_attribute_count: u32,
+            dw_flags: u32,
+            lp_size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            lp_attribute_list: *mut c_void,
+            dw_flags: u32,
+            attribute: usize,
+            lp_value: *mut c_void,
+            cb_size: usize,
+            lp_previous_value: *mut c_void,
+            lp_return_size: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *mut c_void,
+            lp_thread_attributes: *mut c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *mut c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *mut StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn WriteFile(
+            h_file: *mut c_void,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn ReadFile(
+            h_file: *mut c_void,
+            lp_buffer: *mut u8,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        fn DuplicateHandle(
+            h_source_process_handle: *mut c_void,
+            h_source_handle: *mut c_void,
+            h_target_process_handle: *mut c_void,
+            lp_target_handle: *mut *mut c_void,
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_options: u32,
+        ) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub(super) struct PlatformPtyBackend {
+        hpc: *mut c_void,
+        input_write: *mut c_void,
+        job_handle: *mut c_void,
+        process_handle: *mut c_void,
+        thread_handle: *mut c_void,
+        closed: bool,
+    }
+
+    unsafe impl Send for PlatformPtyBackend {}
+
+    pub(super) struct PlatformPtyReader {
+        output_read: *mut c_void,
+        process_handle_dup: *mut c_void,
+    }
+
+    unsafe impl Send for PlatformPtyReader {}
+
+    impl PlatformPtyReader {
+        pub(super) fn run_read_loop(self, state: Arc<Mutex<SharedPtyState>>) {
+            let mut buf = [0u8; PTY_READ_CHUNK_BYTES];
+            loop {
+                let mut bytes_read: u32 = 0;
+                let ok = unsafe {
+                    ReadFile(
+                        self.output_read,
+                        buf.as_mut_ptr(),
+                        buf.len() as u32,
+                        &mut bytes_read,
+                        null_mut(),
+                    )
+                };
+                if ok == 0 || bytes_read == 0 {
+                    break;
+                }
+                if let Ok(mut guard) = state.lock() {
+                    guard.push_output(&buf[..bytes_read as usize]);
+                }
+            }
+
+            let mut exit_code: Option<i32> = None;
+            if !self.process_handle_dup.is_null() {
+                unsafe {
+                    WaitForSingleObject(self.process_handle_dup, 500);
+                    let mut raw_code: u32 = STILL_ACTIVE;
+                    if GetExitCodeProcess(self.process_handle_dup, &mut raw_code) != 0
+                        && raw_code != STILL_ACTIVE
+                    {
+                        exit_code = Some(raw_code as i32);
+                    }
+                    CloseHandle(self.process_handle_dup);
+                }
+            }
+            if !self.output_read.is_null() {
+                unsafe {
+                    CloseHandle(self.output_read);
+                }
+            }
+            if let Ok(mut guard) = state.lock() {
+                guard.mark_exited(exit_code);
+            }
+        }
+    }
+
+    impl PlatformPtyBackend {
+        pub(super) fn spawn(
+            cwd: &Path,
+            shell: &str,
+            cols: u16,
+            rows: u16,
+        ) -> Result<SpawnedPlatformPty, TerminalError> {
+            let mut pty_in_read: *mut c_void = null_mut();
+            let mut pty_in_write: *mut c_void = null_mut();
+            let mut pty_out_read: *mut c_void = null_mut();
+            let mut pty_out_write: *mut c_void = null_mut();
+
+            if unsafe { CreatePipe(&mut pty_in_read, &mut pty_in_write, null_mut(), 0) } == 0 {
+                return Err(TerminalError::Io(io::Error::last_os_error()));
+            }
+            if unsafe { CreatePipe(&mut pty_out_read, &mut pty_out_write, null_mut(), 0) } == 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    CloseHandle(pty_in_read);
+                    CloseHandle(pty_in_write);
+                }
+                return Err(TerminalError::Io(err));
+            }
+
+            let size = Coord {
+                x: cols.min(i16::MAX as u16) as i16,
+                y: rows.min(i16::MAX as u16) as i16,
+            };
+            let mut hpc: *mut c_void = null_mut();
+            let hr = unsafe { CreatePseudoConsole(size, pty_in_read, pty_out_write, 0, &mut hpc) };
+            // Per ConPTY docs, close the pseudoconsole-side pipe endpoints after CreatePseudoConsole.
+            unsafe {
+                CloseHandle(pty_in_read);
+                CloseHandle(pty_out_write);
+            }
+            if hr != 0 || hpc.is_null() {
+                unsafe {
+                    CloseHandle(pty_in_write);
+                    CloseHandle(pty_out_read);
+                }
+                return Err(TerminalError::Pty(format!(
+                    "CreatePseudoConsole failed with HRESULT 0x{:08x}",
+                    hr as u32
+                )));
+            }
+
+            let mut attr_size: usize = 0;
+            unsafe {
+                InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attr_size);
+            }
+            let mut attr_buf = vec![0u8; attr_size.max(64)];
+            let attr_list = attr_buf.as_mut_ptr().cast::<c_void>();
+            if unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) } == 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    ClosePseudoConsole(hpc);
+                    CloseHandle(pty_in_write);
+                    CloseHandle(pty_out_read);
+                }
+                return Err(TerminalError::Io(err));
+            }
+
+            if unsafe {
+                UpdateProcThreadAttribute(
+                    attr_list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                    hpc,
+                    size_of::<*mut c_void>(),
+                    null_mut(),
+                    null_mut(),
+                )
+            } == 0
+            {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    DeleteProcThreadAttributeList(attr_list);
+                    ClosePseudoConsole(hpc);
+                    CloseHandle(pty_in_write);
+                    CloseHandle(pty_out_read);
+                }
+                return Err(TerminalError::Io(err));
+            }
+
+            let mut si: StartupInfoExW = unsafe { zeroed() };
+            si.startup_info.cb = size_of::<StartupInfoExW>() as u32;
+            // Clear inherited redirected stdio handles so the child attaches its stdin/stdout/stderr
+            // to the PseudoConsole's CONIN$/CONOUT$ instead of the parent process's pipes.
+            si.startup_info.dw_flags = STARTF_USESTDHANDLES;
+            si.startup_info.h_std_input = null_mut();
+            si.startup_info.h_std_output = null_mut();
+            si.startup_info.h_std_error = null_mut();
+            si.lp_attribute_list = attr_list;
+
+            let mut cmd_utf16: Vec<u16> = shell.encode_utf16().chain(std::iter::once(0)).collect();
+            let cwd_utf16: Vec<u16> = cwd
+                .as_os_str()
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+
+            let mut pi: ProcessInformation = unsafe { zeroed() };
+            let created = unsafe {
+                CreateProcessW(
+                    null(),
+                    cmd_utf16.as_mut_ptr(),
+                    null_mut(),
+                    null_mut(),
+                    0,
+                    EXTENDED_STARTUPINFO_PRESENT,
+                    null_mut(),
+                    cwd_utf16.as_ptr(),
+                    &mut si.startup_info,
+                    &mut pi,
+                )
+            };
+            unsafe {
+                DeleteProcThreadAttributeList(attr_list);
+            }
+            if created == 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    ClosePseudoConsole(hpc);
+                    CloseHandle(pty_in_write);
+                    CloseHandle(pty_out_read);
+                }
+                return Err(TerminalError::Spawn {
+                    program: shell.to_owned(),
+                    source: err,
+                });
+            }
+
+            // Attach the ConPTY shell process to a kill-on-close Win32 JobObject so
+            // closing/dropping the session kills the entire shell process tree.
+            let job_handle = match win_job::create_kill_on_close_job() {
+                Ok(job) => {
+                    if win_job::assign_process(job, pi.h_process).is_ok() {
+                        job
+                    } else {
+                        win_job::close_only(job);
+                        null_mut()
+                    }
+                }
+                Err(_) => null_mut(),
+            };
+
+            let mut dup_proc: *mut c_void = null_mut();
+            const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
+            unsafe {
+                let cur = GetCurrentProcess();
+                let _ = DuplicateHandle(
+                    cur,
+                    pi.h_process,
+                    cur,
+                    &mut dup_proc,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                );
+            }
+
+            Ok(SpawnedPlatformPty {
+                pid: pi.dw_process_id,
+                backend: Self {
+                    hpc,
+                    input_write: pty_in_write,
+                    job_handle,
+                    process_handle: pi.h_process,
+                    thread_handle: pi.h_thread,
+                    closed: false,
+                },
+                reader: PlatformPtyReader {
+                    output_read: pty_out_read,
+                    process_handle_dup: dup_proc,
+                },
+            })
+        }
+
+        pub(super) fn write_input(&mut self, data: &[u8]) -> Result<(), TerminalError> {
+            if self.closed || self.input_write.is_null() {
+                return Err(TerminalError::Pty("PTY session is closed".into()));
+            }
+            let mut offset = 0;
+            while offset < data.len() {
+                let remaining = &data[offset..];
+                let to_write = remaining.len().min(u32::MAX as usize) as u32;
+                let mut written: u32 = 0;
+                let ok = unsafe {
+                    WriteFile(
+                        self.input_write,
+                        remaining.as_ptr(),
+                        to_write,
+                        &mut written,
+                        null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    return Err(TerminalError::Io(io::Error::last_os_error()));
+                }
+                if written == 0 {
+                    return Err(TerminalError::Pty(
+                        "short write (0 bytes) to ConPTY input pipe".into(),
+                    ));
+                }
+                offset += written as usize;
+            }
+            Ok(())
+        }
+
+        pub(super) fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError> {
+            if self.closed || self.hpc.is_null() {
+                return Err(TerminalError::Pty("PTY session is closed".into()));
+            }
+            let size = Coord {
+                x: cols.min(i16::MAX as u16) as i16,
+                y: rows.min(i16::MAX as u16) as i16,
+            };
+            let hr = unsafe { ResizePseudoConsole(self.hpc, size) };
+            if hr != 0 {
+                return Err(TerminalError::Pty(format!(
+                    "ResizePseudoConsole failed with HRESULT 0x{:08x}",
+                    hr as u32
+                )));
+            }
+            Ok(())
+        }
+
+        pub(super) fn close_and_terminate(&mut self) {
+            if self.closed {
+                return;
+            }
+            self.closed = true;
+
+            if !self.job_handle.is_null() {
+                win_job::terminate_and_close(self.job_handle);
+                self.job_handle = null_mut();
+            }
+            if !self.input_write.is_null() {
+                unsafe {
+                    CloseHandle(self.input_write);
+                }
+                self.input_write = null_mut();
+            }
+            if !self.hpc.is_null() {
+                unsafe {
+                    ClosePseudoConsole(self.hpc);
+                }
+                self.hpc = null_mut();
+            }
+            if !self.thread_handle.is_null() {
+                unsafe {
+                    CloseHandle(self.thread_handle);
+                }
+                self.thread_handle = null_mut();
+            }
+            if !self.process_handle.is_null() {
+                unsafe {
+                    CloseHandle(self.process_handle);
+                }
+                self.process_handle = null_mut();
+            }
+        }
+    }
+
+    impl Drop for PlatformPtyBackend {
+        fn drop(&mut self) {
+            self.close_and_terminate();
+        }
+    }
+}
+
+// ============================================================================
+// Unix POSIX PTY Backend (posix_openpt + setsid/TIOCSCTTY + killpg)
+// ============================================================================
+#[cfg(unix)]
+mod platform {
+    use std::ffi::CStr;
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    use super::{PTY_READ_CHUNK_BYTES, SharedPtyState, SpawnedPlatformPty};
+    use crate::TerminalError;
+
+    const O_RDWR: i32 = 2;
+    #[cfg(target_os = "macos")]
+    const O_NOCTTY: i32 = 0x20000;
+    #[cfg(not(target_os = "macos"))]
+    const O_NOCTTY: i32 = 0x100;
+
+    #[cfg(target_os = "macos")]
+    const TIOCSWINSZ: u64 = 0x8008_7467;
+    #[cfg(not(target_os = "macos"))]
+    const TIOCSWINSZ: u64 = 0x5414;
+
+    #[cfg(target_os = "macos")]
+    const TIOCSCTTY: u64 = 0x2000_7461;
+    #[cfg(not(target_os = "macos"))]
+    const TIOCSCTTY: u64 = 0x540E;
+
+    #[repr(C)]
+    struct Winsize {
+        ws_row: u16,
+        ws_col: u16,
+        ws_xpixel: u16,
+        ws_ypixel: u16,
+    }
+
+    unsafe extern "C" {
+        fn posix_openpt(flags: i32) -> i32;
+        fn grantpt(fd: i32) -> i32;
+        fn unlockpt(fd: i32) -> i32;
+        fn ptsname(fd: i32) -> *const core::ffi::c_char;
+        fn open(path: *const core::ffi::c_char, oflag: i32) -> i32;
+        fn dup(fd: i32) -> i32;
+        fn close(fd: i32) -> i32;
+        fn setsid() -> i32;
+        fn ioctl(fd: i32, request: u64, ...) -> i32;
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    pub(super) struct PlatformPtyBackend {
+        master_write: Option<File>,
+        child: Option<Child>,
+        pgid: i32,
+        closed: bool,
+    }
+
+    pub(super) struct PlatformPtyReader {
+        master_read: File,
+    }
+
+    impl PlatformPtyReader {
+        pub(super) fn run_read_loop(mut self, state: Arc<Mutex<SharedPtyState>>) {
+            let mut buf = [0u8; PTY_READ_CHUNK_BYTES];
+            loop {
+                match self.master_read.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = state.lock() {
+                            guard.push_output(&buf[..n]);
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if let Ok(mut guard) = state.lock() {
+                guard.mark_exited(None);
+            }
+        }
+    }
+
+    impl PlatformPtyBackend {
+        pub(super) fn spawn(
+            cwd: &Path,
+            shell: &str,
+            cols: u16,
+            rows: u16,
+        ) -> Result<SpawnedPlatformPty, TerminalError> {
+            let master_fd = unsafe { posix_openpt(O_RDWR | O_NOCTTY) };
+            if master_fd < 0 {
+                return Err(TerminalError::Io(io::Error::last_os_error()));
+            }
+            if unsafe { grantpt(master_fd) } != 0 || unsafe { unlockpt(master_fd) } != 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    close(master_fd);
+                }
+                return Err(TerminalError::Io(err));
+            }
+            let slave_name_ptr = unsafe { ptsname(master_fd) };
+            if slave_name_ptr.is_null() {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    close(master_fd);
+                }
+                return Err(TerminalError::Io(err));
+            }
+            let slave_fd = unsafe { open(slave_name_ptr, O_RDWR | O_NOCTTY) };
+            if slave_fd < 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    close(master_fd);
+                }
+                return Err(TerminalError::Io(err));
+            }
+            let _ = unsafe { CStr::from_ptr(slave_name_ptr) };
+
+            let ws = Winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            unsafe {
+                ioctl(master_fd, TIOCSWINSZ, &ws);
+            }
+
+            let stdin_fd = unsafe { dup(slave_fd) };
+            let stdout_fd = unsafe { dup(slave_fd) };
+            let stderr_fd = unsafe { dup(slave_fd) };
+            unsafe {
+                close(slave_fd);
+            }
+            if stdin_fd < 0 || stdout_fd < 0 || stderr_fd < 0 {
+                let err = io::Error::last_os_error();
+                for fd in [stdin_fd, stdout_fd, stderr_fd, master_fd] {
+                    if fd >= 0 {
+                        unsafe {
+                            close(fd);
+                        }
+                    }
+                }
+                return Err(TerminalError::Io(err));
+            }
+
+            let mut cmd = Command::new(shell);
+            cmd.current_dir(cwd)
+                .env("TERM", "xterm-256color")
+                .stdin(unsafe { Stdio::from_raw_fd(stdin_fd) })
+                .stdout(unsafe { Stdio::from_raw_fd(stdout_fd) })
+                .stderr(unsafe { Stdio::from_raw_fd(stderr_fd) });
+            unsafe {
+                cmd.pre_exec(|| {
+                    if setsid() == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let _ = ioctl(0, TIOCSCTTY, 0);
+                    Ok(())
+                });
+            }
+
+            let child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(source) => {
+                    unsafe {
+                        close(master_fd);
+                    }
+                    return Err(TerminalError::Spawn {
+                        program: shell.to_owned(),
+                        source,
+                    });
+                }
+            };
+
+            let read_fd: RawFd = unsafe { dup(master_fd) };
+            if read_fd < 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    close(master_fd);
+                }
+                return Err(TerminalError::Io(err));
+            }
+
+            let pid = child.id();
+            let master_write = unsafe { File::from_raw_fd(master_fd) };
+            let master_read = unsafe { File::from_raw_fd(read_fd) };
+
+            Ok(SpawnedPlatformPty {
+                pid,
+                backend: Self {
+                    master_write: Some(master_write),
+                    child: Some(child),
+                    pgid: i32::try_from(pid).unwrap_or(0),
+                    closed: false,
+                },
+                reader: PlatformPtyReader { master_read },
+            })
+        }
+
+        pub(super) fn write_input(&mut self, data: &[u8]) -> Result<(), TerminalError> {
+            let Some(file) = self.master_write.as_mut() else {
+                return Err(TerminalError::Pty("PTY session is closed".into()));
+            };
+            file.write_all(data)?;
+            file.flush()?;
+            Ok(())
+        }
+
+        pub(super) fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError> {
+            let Some(file) = self.master_write.as_ref() else {
+                return Err(TerminalError::Pty("PTY session is closed".into()));
+            };
+            let ws = Winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            if unsafe { ioctl(file.as_raw_fd(), TIOCSWINSZ, &ws) } != 0 {
+                return Err(TerminalError::Io(io::Error::last_os_error()));
+            }
+            Ok(())
+        }
+
+        pub(super) fn close_and_terminate(&mut self) {
+            if self.closed {
+                return;
+            }
+            self.closed = true;
+            const SIGKILL: i32 = 9;
+            if self.pgid > 0 {
+                unsafe {
+                    kill(-self.pgid, SIGKILL);
+                }
+            }
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            self.master_write = None;
+        }
+    }
+
+    impl Drop for PlatformPtyBackend {
+        fn drop(&mut self) {
+            self.close_and_terminate();
+        }
+    }
+}
+
+use platform::{PlatformPtyBackend, PlatformPtyReader};

@@ -672,6 +672,53 @@ impl SqliteProductStore {
             Ok(out)
         })
     }
+
+    /// Reads all recorded `migration_runs` audit entries from `product.db`, newest first.
+    pub fn list_migration_runs(
+        &self,
+    ) -> ProductResult<Vec<crate::legacy_import::MigrationRunRecord>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    r#"SELECT id, mode, legacy_db, product_db, status, started_at, finished_at, backup_path, report_json
+                       FROM migration_runs
+                       ORDER BY rowid DESC"#,
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let report_json: String = row.get(8)?;
+                    let parsed = serde_json::from_str::<crate::legacy_import::LegacyImportReport>(
+                        &report_json,
+                    )
+                    .ok();
+                    let counts = parsed
+                        .as_ref()
+                        .map(|r| r.imported.clone())
+                        .unwrap_or_default();
+                    let error_summary = parsed.and_then(|r| r.error_summary);
+                    Ok(crate::legacy_import::MigrationRunRecord {
+                        run_id: row.get(0)?,
+                        mode: row.get(1)?,
+                        source_path: row.get(2)?,
+                        product_db: row.get(3)?,
+                        status: row.get(4)?,
+                        started_at: row.get(5)?,
+                        finished_at: row.get(6)?,
+                        backup_path: row.get(7)?,
+                        counts,
+                        error_summary,
+                        report_json,
+                    })
+                })
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_err)?);
+            }
+            Ok(out)
+        })
+    }
 }
 
 impl ProductRepository for SqliteProductStore {

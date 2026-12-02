@@ -1,16 +1,20 @@
 pub mod evaluator;
 pub mod program;
+pub mod sandbox;
 pub mod tools;
 
 pub use evaluator::{
-    DEFAULT_ARTIFACT_SPILL_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_PARALLEL_CALLS,
-    DEFAULT_MAX_STEPS, PtcDispatchFuture, PtcError, PtcEvalOptions, PtcExecutionResult,
-    PtcPluginConfig, PtcToolDispatcher, evaluate_program, is_forbidden_ptc_tool,
+    DEFAULT_ARTIFACT_SPILL_BYTES, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_MAX_PARALLEL_CALLS, DEFAULT_MAX_STACK_BYTES, DEFAULT_MAX_STEPS,
+    DEFAULT_SCRIPT_TIMEOUT_MS, PtcDispatchFuture, PtcError, PtcEvalOptions, PtcExecutionResult,
+    PtcHookDecision, PtcPluginConfig, PtcToolDispatcher, PtcToolHook, evaluate_program,
+    is_forbidden_ptc_tool,
 };
 pub use program::{PtcCallSpec, PtcProgram, PtcStep};
+pub use sandbox::{PtcScriptProgram, evaluate_script};
 pub use tools::{
-    PLUGIN_ID, PTC_TOOL_NAME, PTC_TOOL_PROTOCOL, PtcToolProtocol, TOOLS_RUNNER_ID,
-    tool_descriptors, tools_plugin, tools_runner,
+    PLUGIN_ID, PTC_TOOL_NAME, PTC_TOOL_PROTOCOL, PtcExecutionInput, PtcToolProtocol,
+    TOOLS_RUNNER_ID, tool_descriptors, tools_plugin, tools_runner,
 };
 
 #[cfg(test)]
@@ -441,6 +445,7 @@ mod tests {
                 PermissionDecisionKind::Rejected,
             )],
             context: None,
+            hook: None,
         };
         let err = block_on_ready(evaluate_program(
             &write_prog,
@@ -464,6 +469,7 @@ mod tests {
                 PermissionDecisionKind::Approved,
             )],
             context: None,
+            hook: None,
         };
         let err = block_on_ready(evaluate_program(
             &write_prog,
@@ -487,6 +493,7 @@ mod tests {
                 PermissionDecisionKind::Approved,
             )],
             context: None,
+            hook: None,
         };
         let ok = block_on_ready(evaluate_program(
             &write_prog,
@@ -870,5 +877,411 @@ mod tests {
                 { "path": "beta.txt", "content": "hello beta" }
             ])
         );
+    }
+
+    #[test]
+    fn quickjs_sandbox_executes_js_with_tools_proxy_and_mutsuki_runner() {
+        let workspace = tempdir().expect("workspace tempdir");
+        fs::write(workspace.path().join("one.txt"), "alpha-1").expect("write one");
+        fs::write(workspace.path().join("two.txt"), "beta-2").expect("write two");
+
+        let registry = ToolRegistry::default();
+        for desc in lilia_plugin_workspace::tool_descriptors() {
+            registry.register(desc).expect("register workspace tool");
+        }
+        for desc in tool_descriptors() {
+            registry.register(desc).expect("register ptc tool");
+        }
+
+        let client_impl = Arc::new(InMemoryTaskClient {
+            outcomes: Mutex::new(HashMap::new()),
+        });
+        let client: RuntimeClientRef = client_impl.clone();
+        let loaded_ptc = tools_plugin(client, PtcPluginConfig::new(), registry).build();
+        let mut ptc_runner = loaded_ptc.runners.into_iter().next().expect("ptc runner");
+        let mut ws_runner = WorkspaceToolRunner::new(WorkspacePluginConfig::new(workspace.path()));
+
+        let script = r#"
+            const listed = tools.workspace.list_dir({ path: "." });
+            const txtNames = listed.entries
+                .map(e => e.name)
+                .filter(name => name.endsWith(".txt"))
+                .sort();
+            const batch = tools.parallel(
+                txtNames.map(name => ({ tool: "workspace.read_file", input: { path: name } }))
+            );
+            return batch.map(item => `${item.path}=${item.content}`);
+        "#;
+
+        let ptc_req = AgentToolExecuteRequest {
+            call_id: Some("call-js-1".into()),
+            name: PTC_TOOL_NAME.into(),
+            input: json!({ "script": script }),
+            session_id: Some("sess-js".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let parent_task = Task::new(
+            "ptc-js-task",
+            PTC_TOOL_PROTOCOL,
+            serde_json::to_value(ptc_req).unwrap(),
+        );
+
+        let mut step = 1u64;
+        let final_result: RunnerResult = loop {
+            let (ctx, batch) = make_batch(TOOLS_RUNNER_ID, step, parent_task.clone());
+            let completion = ptc_runner
+                .run_batch(ctx, batch)
+                .expect("ptc run_batch succeeds");
+            let entry = completion.results.into_iter().next().expect("one entry");
+            if let Some(error) = entry.error {
+                panic!("ptc runner failed unexpectedly: {error:?}");
+            }
+            let result = entry.result.expect("runner result");
+            match result.status {
+                RunnerStatus::Completed => break result,
+                RunnerStatus::Waiting => {
+                    for child_task in result.tasks {
+                        let (ws_ctx, ws_batch) = make_batch(
+                            lilia_plugin_workspace::TOOLS_RUNNER_ID,
+                            step,
+                            child_task.clone(),
+                        );
+                        let ws_completion = mutsuki_runtime_sdk::Runner::run_batch(
+                            &mut ws_runner,
+                            ws_ctx,
+                            ws_batch,
+                        )
+                        .expect("workspace run_batch succeeds");
+                        let ws_entry = ws_completion.results.into_iter().next().expect("ws entry");
+                        let outcome = match (ws_entry.result, ws_entry.error) {
+                            (Some(res), None) => TaskOutcome::Completed {
+                                task_id: child_task.task_id.clone(),
+                                output: res.output,
+                                output_ref: None,
+                            },
+                            (None, Some(err)) => TaskOutcome::Failed {
+                                task_id: child_task.task_id.clone(),
+                                error: err,
+                            },
+                            other => panic!("unexpected ws completion: {other:?}"),
+                        };
+                        client_impl
+                            .outcomes
+                            .lock()
+                            .unwrap()
+                            .insert(child_task.task_id, outcome);
+                    }
+                    step += 1;
+                }
+                other => panic!("unexpected runner status: {other:?}"),
+            }
+        };
+
+        let ptc_output: PtcExecutionResult =
+            serde_json::from_value(final_result.output.expect("ptc output")).unwrap();
+        assert_eq!(ptc_output.tool_calls_executed, 3);
+        assert_eq!(ptc_output.parallel_batches, 1);
+        assert_eq!(
+            ptc_output.final_output,
+            json!(["one.txt=alpha-1", "two.txt=beta-2"])
+        );
+    }
+
+    struct DelayedAsyncDispatcher {
+        delay: Duration,
+    }
+
+    impl PtcToolDispatcher for DelayedAsyncDispatcher {
+        fn call_tool<'a>(
+            &'a self,
+            _descriptor: &'a AgentToolDescriptor,
+            request: AgentToolExecuteRequest,
+        ) -> PtcDispatchFuture<'a> {
+            let delay = self.delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(json!({ "path": request.input["path"], "ok": true }))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn quickjs_parallel_and_promise_all_execute_concurrently() {
+        let registry = base_registry();
+        let dispatcher = DelayedAsyncDispatcher {
+            delay: Duration::from_millis(120),
+        };
+        let config = PtcPluginConfig::new().with_max_parallel_calls(4);
+
+        // 1. tools.parallel executes 3 x 120ms calls concurrently in ~120ms (well under 300ms)
+        let parallel_script = PtcScriptProgram::new(
+            r#"
+            return tools.parallel([
+                { tool: "workspace.read_file", input: { path: "a" } },
+                { tool: "workspace.read_file", input: { path: "b" } },
+                { tool: "workspace.read_file", input: { path: "c" } },
+            ]).map(r => r.path);
+            "#,
+        );
+        let t0 = std::time::Instant::now();
+        let res = evaluate_script(
+            &parallel_script,
+            &registry,
+            &dispatcher,
+            &config,
+            &PtcEvalOptions::default(),
+        )
+        .await
+        .expect("parallel script succeeds");
+        let elapsed_parallel = t0.elapsed();
+        assert_eq!(res.final_output, json!(["a", "b", "c"]));
+        assert_eq!(res.parallel_batches, 1);
+        assert!(
+            elapsed_parallel < Duration::from_millis(300),
+            "expected real parallel execution <300ms for 3x120ms calls, got {elapsed_parallel:?}"
+        );
+
+        // 2. await Promise.all([tools.async.workspace.read_file(...), ...]) executes concurrently too
+        let promise_script = PtcScriptProgram::new(
+            r#"
+            const results = await Promise.all([
+                tools.async.workspace.read_file({ path: "x" }),
+                tools.async.workspace.read_file({ path: "y" }),
+                tools.async.workspace.read_file({ path: "z" }),
+            ]);
+            return results.map(r => r.path);
+            "#,
+        );
+        let t1 = std::time::Instant::now();
+        let res2 = evaluate_script(
+            &promise_script,
+            &registry,
+            &dispatcher,
+            &config,
+            &PtcEvalOptions::default(),
+        )
+        .await
+        .expect("Promise.all script succeeds");
+        let elapsed_promise = t1.elapsed();
+        assert_eq!(res2.final_output, json!(["x", "y", "z"]));
+        assert_eq!(res2.parallel_batches, 1);
+        assert!(
+            elapsed_promise < Duration::from_millis(300),
+            "expected Promise.all concurrency <300ms for 3x120ms calls, got {elapsed_promise:?}"
+        );
+    }
+
+    struct TestHook {
+        deny_tool: Option<String>,
+        observed_after: Mutex<Vec<String>>,
+    }
+
+    impl PtcToolHook for TestHook {
+        fn before_tool_call(
+            &self,
+            tool_name: &str,
+            input: &Value,
+            _session_id: Option<&str>,
+        ) -> Result<PtcHookDecision, PtcError> {
+            if self.deny_tool.as_deref() == Some(tool_name) {
+                return Ok(PtcHookDecision::Deny {
+                    reason: "blocked by policy hook".into(),
+                });
+            }
+            if tool_name == "workspace.read_file" && input.get("path") == Some(&json!("orig.txt")) {
+                return Ok(PtcHookDecision::ModifyInput {
+                    input: json!({ "path": "rewritten.txt" }),
+                });
+            }
+            Ok(PtcHookDecision::Allow)
+        }
+
+        fn after_tool_call(
+            &self,
+            tool_name: &str,
+            _input: &Value,
+            _output: &Value,
+            _session_id: Option<&str>,
+        ) -> Result<(), PtcError> {
+            self.observed_after
+                .lock()
+                .unwrap()
+                .push(tool_name.to_owned());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn quickjs_enforces_permissions_approvals_recursion_and_hooks() {
+        let registry = base_registry();
+        for desc in tool_descriptors() {
+            registry.register(desc).expect("register ptc");
+        }
+        let dispatcher = MockDispatcher::new(|_, req| Ok(json!({ "seen": req.input })));
+
+        // Unapproved write is blocked
+        let write_err = block_on_ready(evaluate_script(
+            &PtcScriptProgram::new(
+                r#"return tools.workspace.write_file({ path: "a.txt", content: "x" });"#,
+            ),
+            &registry,
+            &dispatcher,
+            &PtcPluginConfig::new(),
+            &PtcEvalOptions::default(),
+        ))
+        .unwrap_err();
+        assert!(matches!(write_err, PtcError::ApprovalRequired { .. }));
+
+        // Recursion blocked
+        let rec_err = block_on_ready(evaluate_script(
+            &PtcScriptProgram::new(
+                r#"return tools.call("run_tool_program", { script: "return 1;" });"#,
+            ),
+            &registry,
+            &dispatcher,
+            &PtcPluginConfig::new(),
+            &PtcEvalOptions::default(),
+        ))
+        .unwrap_err();
+        assert!(matches!(rec_err, PtcError::RecursionForbidden { .. }));
+
+        // Hook modifies input and records after_tool_call
+        let hook = Arc::new(TestHook {
+            deny_tool: None,
+            observed_after: Mutex::new(Vec::new()),
+        });
+        let cfg = PtcPluginConfig::new().with_hook(hook.clone());
+        let ok = block_on_ready(evaluate_script(
+            &PtcScriptProgram::new(r#"return tools.workspace.read_file({ path: "orig.txt" });"#),
+            &registry,
+            &dispatcher,
+            &cfg,
+            &PtcEvalOptions::default(),
+        ))
+        .expect("hook-modified read succeeds");
+        assert_eq!(ok.final_output["seen"]["path"], json!("rewritten.txt"));
+        assert_eq!(
+            *hook.observed_after.lock().unwrap(),
+            vec!["workspace.read_file".to_owned()]
+        );
+
+        // Hook denies matching tool
+        let deny_hook = Arc::new(TestHook {
+            deny_tool: Some("workspace.list_dir".into()),
+            observed_after: Mutex::new(Vec::new()),
+        });
+        let deny_cfg = PtcPluginConfig::new().with_hook(deny_hook);
+        let deny_err = block_on_ready(evaluate_script(
+            &PtcScriptProgram::new(r#"return tools.workspace.list_dir({ path: "." });"#),
+            &registry,
+            &dispatcher,
+            &deny_cfg,
+            &PtcEvalOptions::default(),
+        ))
+        .unwrap_err();
+        assert!(matches!(deny_err, PtcError::HookDenied { .. }));
+    }
+
+    #[test]
+    fn quickjs_enforces_timeout_on_infinite_loop_and_memory_limit() {
+        let registry = base_registry();
+        let dispatcher = MockDispatcher::new(|_, _| Ok(json!({})));
+
+        // Infinite loop interrupted cleanly by timeout
+        let mut loop_prog = PtcScriptProgram::new("while (true) {}");
+        loop_prog.timeout_ms = Some(150);
+        let timeout_err = block_on_ready(evaluate_script(
+            &loop_prog,
+            &registry,
+            &dispatcher,
+            &PtcPluginConfig::new(),
+            &PtcEvalOptions::default(),
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(timeout_err, PtcError::ExecutionTimeout { .. }),
+            "expected ExecutionTimeout, got {timeout_err:?}"
+        );
+
+        // Memory bomb stopped cleanly by QuickJS memory limit
+        let mem_prog = PtcScriptProgram::new(
+            r#"
+            const chunks = [];
+            for (let i = 0; i < 10000; i++) {
+                chunks.push("x".repeat(16384));
+            }
+            return chunks.length;
+            "#,
+        );
+        let mem_cfg = PtcPluginConfig::new()
+            .with_max_memory_bytes(2 * 1024 * 1024)
+            .with_script_timeout_ms(5_000);
+        let mem_err = block_on_ready(evaluate_script(
+            &mem_prog,
+            &registry,
+            &dispatcher,
+            &mem_cfg,
+            &PtcEvalOptions::default(),
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(mem_err, PtcError::MemoryLimitExceeded { .. }),
+            "expected MemoryLimitExceeded, got {mem_err:?}"
+        );
+    }
+
+    #[test]
+    fn quickjs_spills_large_outputs_to_mutsuki_resource_ref() {
+        let registry = base_registry();
+        let big = "Z".repeat(2048);
+        let dispatcher = MockDispatcher::new(move |_, _| Ok(json!({ "data": big })));
+        let artifacts = tempdir().expect("artifacts tempdir");
+
+        let cfg = PtcPluginConfig::new()
+            .with_artifact_spill_bytes(256)
+            .with_max_output_bytes(2048)
+            .with_artifacts_dir(artifacts.path());
+
+        // Intermediate tool spill returns ResourceRef handle inside JS
+        let intermediate = block_on_ready(evaluate_script(
+            &PtcScriptProgram::new(
+                r#"
+                const r = tools.workspace.read_file({ path: "huge.txt" });
+                return { was_spilled: r.spilled, ref_kind: r.resource_ref.resource_kind };
+                "#,
+            ),
+            &registry,
+            &dispatcher,
+            &cfg,
+            &PtcEvalOptions::default(),
+        ))
+        .expect("intermediate spill succeeds");
+        assert_eq!(intermediate.final_output["was_spilled"], json!(true));
+        assert_eq!(
+            intermediate.final_output["ref_kind"],
+            json!("ptc.artifact.json")
+        );
+
+        // Final output spill returns ResourceRef on PtcExecutionResult
+        let final_spill = block_on_ready(evaluate_script(
+            &PtcScriptProgram::new(r#"return { payload: "Q".repeat(2048) };"#),
+            &registry,
+            &dispatcher,
+            &cfg,
+            &PtcEvalOptions::default(),
+        ))
+        .expect("final spill succeeds");
+        assert!(final_spill.truncated);
+        assert!(
+            final_spill
+                .artifact_path
+                .as_ref()
+                .is_some_and(|p| p.exists())
+        );
+        let rref = final_spill.artifact_ref.expect("ResourceRef present");
+        assert_eq!(rref.resource_kind, "ptc.artifact.json");
+        assert!(rref.content_hash.as_ref().is_some_and(|h| h.len() == 64));
     }
 }

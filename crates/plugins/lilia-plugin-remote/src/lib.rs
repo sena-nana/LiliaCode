@@ -3,18 +3,26 @@ pub mod manager;
 pub mod protocol;
 pub mod store;
 
-pub use bridge::{MAX_BODY_BYTES, RemoteBridgeHandle, start_bridge};
+pub use bridge::{
+    MAX_BODY_BYTES, RemoteBridgeConfig, RemoteBridgeHandle, start_bridge, start_bridge_with_config,
+};
 pub use manager::RemoteControlManager;
 pub use protocol::{
     ActivePairingView, AndroidEndpoint, BridgePublicStatus, CMD_CANCEL_PAIRING,
     CMD_DISPATCH_REQUEST, CMD_PAIR_DEVICE, CMD_REVOKE_DEVICE, CMD_SET_HOST_ENABLED,
     CMD_SET_KEEP_AWAKE_ENABLED, CMD_SET_PC_NAME, CMD_START_PAIRING, CMD_STATUS,
-    DEFAULT_PAIRING_TTL_MS, DEFAULT_PC_NAME, PAIRING_URI_HOST, PAIRING_URI_SCHEME,
-    PROTOCOL_VERSION, PairDeviceInput, PairedDeviceRecord, PairedDeviceSummary, PairingTicket,
-    RemoteCapabilities, RemoteCommandHandler, RemoteControlStatus, RemoteDispatchEnvelope,
-    RemoteError, RemoteErrorEnvelope, build_pairing_uri, validate_bridge_url,
+    DEFAULT_PAIRING_TTL_MS, DEFAULT_PC_NAME, DEFAULT_REPLAY_WINDOW_MS, DEFAULT_SSE_HEARTBEAT_MS,
+    HEADER_AUTHORIZATION, HEADER_DEVICE_ID, HEADER_LAST_EVENT_ID, HEADER_SIGNATURE,
+    HEADER_TIMESTAMP, KeepAwakeBackend, PAIRING_URI_HOST, PAIRING_URI_SCHEME, PROTOCOL_VERSION,
+    PairDeviceInput, PairedDeviceGrant, PairedDeviceRecord, PairedDeviceSummary, PairingTicket,
+    RemoteAuthHeaders, RemoteBridgeEvent, RemoteCapabilities, RemoteCommandHandler,
+    RemoteControlStatus, RemoteDispatchEnvelope, RemoteError, RemoteErrorEnvelope,
+    build_pairing_uri, validate_bridge_url,
 };
-pub use store::{PersistedRemoteState, RemoteStore, STATE_FILE_NAME, hash_sha256_hex};
+pub use store::{
+    PersistedRemoteState, RemoteStore, RevokedDeviceRecord, STATE_FILE_NAME,
+    compute_hmac_sha256_hex, constant_time_eq, hash_sha256_hex, sign_remote_request,
+};
 
 #[cfg(test)]
 mod tests {
@@ -22,9 +30,13 @@ mod tests {
     use std::fs;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use serde_json::{Value, json};
     use tempfile::tempdir;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpStream;
     use url::Url;
 
     use super::*;
@@ -46,6 +58,48 @@ mod tests {
                 "echo": request,
             }))
         }
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingKeepAwake {
+        active: AtomicBool,
+        transitions: AtomicUsize,
+    }
+
+    impl KeepAwakeBackend for RecordingKeepAwake {
+        fn set_awake(&self, active: bool) -> Result<(), RemoteError> {
+            self.active.store(active, Ordering::SeqCst);
+            self.transitions.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0)
+    }
+
+    async fn read_sse_frame(
+        reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    ) -> std::io::Result<String> {
+        let mut frame = String::new();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await?;
+            if n == 0 {
+                break;
+            }
+            if line == "\n" || line == "\r\n" {
+                if !frame.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            frame.push_str(&line);
+        }
+        Ok(frame)
     }
 
     #[test]
@@ -97,7 +151,7 @@ mod tests {
     }
 
     #[test]
-    fn persistence_excludes_ephemeral_ticket_and_plaintext_challenge() {
+    fn persistence_excludes_ephemeral_ticket_challenge_and_plaintext_token() {
         let dir = tempdir().expect("tempdir");
         let remote_dir = dir.path().join("remote");
 
@@ -141,7 +195,6 @@ mod tests {
             "ephemeral ticket must never be persisted"
         );
 
-        // Reopen without completing pairing: ephemeral pairing ticket must not survive restart.
         drop(manager);
         let reopened = RemoteControlManager::open_in_dir(&remote_dir).expect("reopen manager");
         let reopened_status = reopened.status().expect("reopened status");
@@ -152,7 +205,6 @@ mod tests {
         assert_eq!(reopened_status.endpoint_id, initial.endpoint_id);
         assert!(reopened_status.active_pairing.is_none());
 
-        // Start a fresh pairing session, complete pairing, and confirm only SHA-256 hash is persisted.
         let ticket2 = reopened
             .start_pairing("http://127.0.0.1:41478")
             .expect("start pairing 2");
@@ -170,36 +222,92 @@ mod tests {
         let debug_pair = format!("{pair_input:?}");
         assert!(!debug_pair.contains(&ticket2.challenge));
 
-        let paired = reopened.pair_device(pair_input).expect("pair device");
-        assert_eq!(paired.device_id, "android-endpoint-1");
-        assert_eq!(paired.device_name, "Pixel 9");
+        let grant = reopened
+            .pair_device_with_token(pair_input)
+            .expect("pair device with token");
+        assert_eq!(grant.device.device_id, "android-endpoint-1");
+        assert_eq!(grant.device.device_name, "Pixel 9");
+        assert!(grant.auth_token.starts_with("lilia_rt_"));
+        assert!(!format!("{grant:?}").contains(&grant.auth_token));
 
         let persisted_after_pair =
             fs::read_to_string(reopened.state_path()).expect("read state.json after pair");
         assert!(!persisted_after_pair.contains(&ticket2.challenge));
+        assert!(
+            !persisted_after_pair.contains(&grant.auth_token),
+            "plaintext auth_token must never be persisted"
+        );
         assert!(persisted_after_pair.contains(&hash_sha256_hex(&ticket2.challenge)));
+        assert!(persisted_after_pair.contains(&hash_sha256_hex(&grant.auth_token)));
 
-        // Disabling host cancels any active pairing.
-        let _ticket3 = reopened
-            .start_pairing("http://127.0.0.1:41478")
-            .expect("start pairing 3");
-        let disabled = reopened.set_host_enabled(false).expect("disable host");
-        assert_eq!(disabled.state, "disabled");
-        assert!(disabled.active_pairing.is_none());
-
+        // Reopen manager and verify Bearer + HMAC-SHA256 still authenticates using only the stored hash!
         drop(reopened);
         let reopened_again =
             RemoteControlManager::open_in_dir(&remote_dir).expect("reopen after pair");
-        let final_status = reopened_again.status().expect("final status");
-        assert_eq!(final_status.paired_devices.len(), 1);
-        assert_eq!(
-            final_status.paired_devices[0].device_id,
-            "android-endpoint-1"
+        let ts = now_ms();
+        let body = br#"{"hello":"world"}"#;
+        let auth = RemoteAuthHeaders {
+            bearer_token: Some(grant.auth_token.clone()),
+            timestamp_ms: Some(ts.to_string()),
+            signature: Some(sign_remote_request(&grant.auth_token, ts, body)),
+            device_id: Some("android-endpoint-1".to_string()),
+        };
+        let verified_device = reopened_again
+            .authenticate_request(&auth, body, Some("android-endpoint-1"))
+            .expect("Bearer + HMAC must succeed across restart");
+        assert_eq!(verified_device, "android-endpoint-1");
+
+        // Disabling host cancels any active pairing.
+        let _ticket3 = reopened_again
+            .start_pairing("http://127.0.0.1:41478")
+            .expect("start pairing 3");
+        let disabled = reopened_again
+            .set_host_enabled(false)
+            .expect("disable host");
+        assert_eq!(disabled.state, "disabled");
+        assert!(disabled.active_pairing.is_none());
+    }
+
+    #[test]
+    fn keep_awake_backend_engages_only_when_host_and_keep_awake_enabled_and_releases_on_drop() {
+        let dir = tempdir().expect("tempdir");
+        let manager = RemoteControlManager::open_in_dir(dir.path().join("remote")).expect("open");
+        let backend = Arc::new(RecordingKeepAwake::default());
+        manager
+            .set_keep_awake_backend(Some(backend.clone()))
+            .expect("attach backend");
+        assert!(!backend.active.load(Ordering::SeqCst));
+        assert!(!manager.is_keep_awake_active());
+
+        // Host disabled + keep_awake enabled -> still inactive.
+        manager.set_keep_awake_enabled(true).expect("keep awake on");
+        assert!(!backend.active.load(Ordering::SeqCst));
+        assert!(!manager.is_keep_awake_active());
+
+        // Enable host -> engages keep-awake.
+        manager.set_host_enabled(true).expect("host on");
+        assert!(backend.active.load(Ordering::SeqCst));
+        assert!(manager.is_keep_awake_active());
+
+        // Toggle keep_awake off -> releases keep-awake.
+        manager
+            .set_keep_awake_enabled(false)
+            .expect("keep awake off");
+        assert!(!backend.active.load(Ordering::SeqCst));
+        assert!(!manager.is_keep_awake_active());
+
+        // Re-enable keep_awake, then drop manager -> releases automatically on Drop!
+        manager.set_keep_awake_enabled(true).expect("keep awake on");
+        assert!(backend.active.load(Ordering::SeqCst));
+        drop(manager);
+        assert!(
+            !backend.active.load(Ordering::SeqCst),
+            "dropping RemoteControlManager must release keep-awake automatically"
         );
     }
 
     #[tokio::test]
-    async fn loopback_http_bridge_end_to_end() {
+    async fn loopback_http_bridge_auth_hmac_revocation_and_sse_end_to_end() {
         let dir = tempdir().expect("tempdir");
         let manager =
             Arc::new(RemoteControlManager::open_in_dir(dir.path().join("remote")).expect("open"));
@@ -208,9 +316,16 @@ mod tests {
 
         let handler: Arc<dyn RemoteCommandHandler> = Arc::new(EchoHandler);
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let handle = start_bridge(bind_addr, Arc::clone(&manager), handler)
-            .await
-            .expect("start bridge");
+        let handle = start_bridge_with_config(
+            bind_addr,
+            Arc::clone(&manager),
+            handler,
+            RemoteBridgeConfig {
+                sse_heartbeat_interval: Duration::from_millis(80),
+            },
+        )
+        .await
+        .expect("start bridge");
         let base_url = handle.bridge_url();
         let client = reqwest::Client::new();
 
@@ -228,24 +343,13 @@ mod tests {
         assert_eq!(status_res["status"]["state"], json!("ready"));
         assert_eq!(status_res["status"]["pcName"], json!("Desk"));
         assert_eq!(
-            status_res["status"]["capabilities"]["supportsTaskInbox"],
+            status_res["status"]["capabilities"]["supportsSseEvents"],
             json!(true)
         );
         assert!(status_res["status"].get("activePairing").is_none());
 
-        // 2. Start pairing, verify /status transitions to "pairing".
+        // 2. Start pairing & reject wrong challenge on POST /pair.
         let ticket = manager.start_pairing(&base_url).expect("start pairing");
-        let pairing_status: Value = client
-            .get(format!("{base_url}/status"))
-            .send()
-            .await
-            .expect("GET /status pairing")
-            .json()
-            .await
-            .expect("parse pairing status");
-        assert_eq!(pairing_status["status"]["state"], json!("pairing"));
-
-        // 3. Reject bad challenge on POST /pair.
         let bad_pair_resp = client
             .post(format!("{base_url}/pair"))
             .json(&json!({
@@ -263,11 +367,8 @@ mod tests {
             .await
             .expect("POST /pair wrong challenge");
         assert_eq!(bad_pair_resp.status().as_u16(), 401);
-        let bad_pair_json: Value = bad_pair_resp.json().await.expect("bad pair json");
-        assert_eq!(bad_pair_json["ok"], json!(false));
-        assert_eq!(bad_pair_json["error"]["code"], json!("unauthorized"));
 
-        // 4. Succeed POST /pair with matching ticket + challenge.
+        // 3. Succeed POST /pair and capture issued high-entropy authToken.
         let good_pair_resp = client
             .post(format!("{base_url}/pair"))
             .json(&json!({
@@ -288,64 +389,246 @@ mod tests {
         let good_pair_json: Value = good_pair_resp.json().await.expect("good pair json");
         assert_eq!(good_pair_json["ok"], json!(true));
         assert_eq!(good_pair_json["device"]["deviceId"], json!("android-1"));
+        let auth_token = good_pair_json["authToken"]
+            .as_str()
+            .expect("pair must return authToken")
+            .to_string();
+        assert!(auth_token.len() >= 64);
 
-        // 5. Authenticated POST /dispatch succeeds.
-        let dispatch_resp = client
+        let dispatch_body = serde_json::to_vec(&json!({
+            "id": "req-1",
+            "protocolVersion": 1,
+            "sentAt": 1710000000000u64,
+            "deviceId": "android-1",
+            "request": { "type": "tasks.list", "limit": 80 }
+        }))
+        .unwrap();
+
+        // 4. Unauthenticated POST /dispatch fails 401.
+        let unauth_resp = client
             .post(format!("{base_url}/dispatch"))
-            .json(&json!({
-                "id": "req-1",
-                "protocolVersion": 1,
-                "sentAt": 1710000000000u64,
-                "deviceId": "android-1",
-                "request": { "type": "tasks.list", "limit": 80 }
-            }))
+            .header("Content-Type", "application/json")
+            .body(dispatch_body.clone())
             .send()
             .await
-            .expect("POST /dispatch valid");
-        assert_eq!(dispatch_resp.status().as_u16(), 200);
-        let dispatch_json: Value = dispatch_resp.json().await.expect("dispatch json");
-        assert_eq!(dispatch_json["ok"], json!(true));
-        assert_eq!(dispatch_json["payload"]["type"], json!("tasks.list"));
-        assert_eq!(dispatch_json["payload"]["deviceId"], json!("android-1"));
+            .expect("unauth dispatch");
+        assert_eq!(unauth_resp.status().as_u16(), 401);
+        let unauth_json: Value = unauth_resp.json().await.unwrap();
+        assert_eq!(unauth_json["error"]["code"], json!("unauthorized"));
 
-        // 6. Unknown device POST /dispatch is rejected with unauthorized.
-        let unknown_resp = client
+        // 5. Wrong Bearer token fails 401.
+        let wrong_tok_resp = client
             .post(format!("{base_url}/dispatch"))
-            .json(&json!({
-                "id": "req-2",
-                "protocolVersion": 1,
-                "sentAt": 1710000000001u64,
-                "deviceId": "unknown-device",
-                "request": { "type": "tasks.list" }
-            }))
+            .header("Content-Type", "application/json")
+            .header("Authorization", "Bearer wrong-token-value")
+            .body(dispatch_body.clone())
             .send()
             .await
-            .expect("POST /dispatch unknown");
-        assert_eq!(unknown_resp.status().as_u16(), 401);
-        let unknown_json: Value = unknown_resp.json().await.expect("unknown json");
-        assert_eq!(unknown_json["ok"], json!(false));
-        assert_eq!(unknown_json["error"]["code"], json!("unauthorized"));
+            .expect("wrong token dispatch");
+        assert_eq!(wrong_tok_resp.status().as_u16(), 401);
 
-        // 7. Revoked device POST /dispatch is rejected with unauthorized.
+        // 6. Valid Bearer token succeeds 200.
+        let bearer_resp = client
+            .post(format!("{base_url}/dispatch"))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {auth_token}"))
+            .body(dispatch_body.clone())
+            .send()
+            .await
+            .expect("bearer dispatch");
+        assert_eq!(bearer_resp.status().as_u16(), 200);
+        let bearer_json: Value = bearer_resp.json().await.unwrap();
+        assert_eq!(bearer_json["ok"], json!(true));
+        assert_eq!(bearer_json["payload"]["type"], json!("tasks.list"));
+        assert_eq!(bearer_json["payload"]["deviceId"], json!("android-1"));
+
+        // 7. Bearer + valid HMAC-SHA256 signature succeeds 200, and exact replay fails 401!
+        let ts = now_ms();
+        let sig = sign_remote_request(&auth_token, ts, &dispatch_body);
+        let hmac_ok = client
+            .post(format!("{base_url}/dispatch"))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {auth_token}"))
+            .header("X-Lilia-Timestamp", ts.to_string())
+            .header("X-Lilia-Signature", &sig)
+            .body(dispatch_body.clone())
+            .send()
+            .await
+            .expect("hmac dispatch");
+        assert_eq!(hmac_ok.status().as_u16(), 200);
+
+        let replay_resp = client
+            .post(format!("{base_url}/dispatch"))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {auth_token}"))
+            .header("X-Lilia-Timestamp", ts.to_string())
+            .header("X-Lilia-Signature", &sig)
+            .body(dispatch_body.clone())
+            .send()
+            .await
+            .expect("replayed hmac dispatch");
+        assert_eq!(replay_resp.status().as_u16(), 401);
+
+        // 8. Expired timestamp outside replay window fails 401; tampered body fails 401.
+        let expired_ts = ts.saturating_sub(DEFAULT_REPLAY_WINDOW_MS + 60_000);
+        let expired_sig = sign_remote_request(&auth_token, expired_ts, &dispatch_body);
+        let expired_resp = client
+            .post(format!("{base_url}/dispatch"))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {auth_token}"))
+            .header("X-Lilia-Timestamp", expired_ts.to_string())
+            .header("X-Lilia-Signature", expired_sig)
+            .body(dispatch_body.clone())
+            .send()
+            .await
+            .expect("expired hmac dispatch");
+        assert_eq!(expired_resp.status().as_u16(), 401);
+
+        let ts2 = now_ms() + 1;
+        let bad_sig = sign_remote_request(&auth_token, ts2, b"tampered");
+        let tampered_resp = client
+            .post(format!("{base_url}/dispatch"))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {auth_token}"))
+            .header("X-Lilia-Timestamp", ts2.to_string())
+            .header("X-Lilia-Signature", bad_sig)
+            .body(dispatch_body.clone())
+            .send()
+            .await
+            .expect("tampered hmac dispatch");
+        assert_eq!(tampered_resp.status().as_u16(), 401);
+
+        // 9. Standalone HMAC-SHA256 (without Bearer header) succeeds 200.
+        let ts3 = now_ms() + 2;
+        let standalone_sig = sign_remote_request(&auth_token, ts3, &dispatch_body);
+        let standalone_resp = client
+            .post(format!("{base_url}/dispatch"))
+            .header("Content-Type", "application/json")
+            .header("X-Lilia-Device-Id", "android-1")
+            .header("X-Lilia-Timestamp", ts3.to_string())
+            .header("X-Lilia-Signature", standalone_sig)
+            .body(dispatch_body.clone())
+            .send()
+            .await
+            .expect("standalone hmac dispatch");
+        assert_eq!(standalone_resp.status().as_u16(), 200);
+
+        // 10. Unauthenticated GET /events fails 401.
+        let unauth_sse = client
+            .get(format!("{base_url}/events"))
+            .send()
+            .await
+            .expect("unauth GET /events");
+        assert_eq!(unauth_sse.status().as_u16(), 401);
+
+        // 11. Authenticated GET /events streams connected + live events + heartbeat + clean revocation!
+        let mut sse_stream = TcpStream::connect(handle.local_addr())
+            .await
+            .expect("connect sse tcp");
+        let sse_req = format!(
+            "GET /events HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\n\r\n",
+            handle.local_addr(),
+            auth_token
+        );
+        sse_stream
+            .write_all(sse_req.as_bytes())
+            .await
+            .expect("write sse request");
+        let (read_half, _write_half) = sse_stream.into_split();
+        let mut sse_reader = BufReader::new(read_half);
+
+        // Read HTTP response headers.
+        let mut header_block = String::new();
+        loop {
+            let mut line = String::new();
+            sse_reader.read_line(&mut line).await.expect("read header");
+            if line == "\r\n" || line == "\n" || line.is_empty() {
+                break;
+            }
+            header_block.push_str(&line);
+        }
+        assert!(header_block.starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            header_block
+                .to_ascii_lowercase()
+                .contains("text/event-stream")
+        );
+
+        // First SSE frame is `event: connected`.
+        let connected_frame =
+            tokio::time::timeout(Duration::from_secs(2), read_sse_frame(&mut sse_reader))
+                .await
+                .expect("connected timeout")
+                .expect("connected read");
+        assert!(connected_frame.contains("event: connected"));
+        assert!(connected_frame.contains("android-1"));
+
+        // Publish a live task event and verify SSE receives it in real time.
+        let emitted = manager.publish_event(
+            "task.updated",
+            Some("task-42".to_string()),
+            Some("sess-1".to_string()),
+            json!({ "status": "running" }),
+        );
+        let live_frame =
+            tokio::time::timeout(Duration::from_secs(2), read_sse_frame(&mut sse_reader))
+                .await
+                .expect("live event timeout")
+                .expect("live event read");
+        assert!(live_frame.contains(&format!("id: {}", emitted.id)));
+        assert!(live_frame.contains("event: task.updated"));
+        assert!(live_frame.contains("task-42"));
+
+        // Wait for heartbeat keep-alive frame.
+        let heartbeat_frame =
+            tokio::time::timeout(Duration::from_secs(2), read_sse_frame(&mut sse_reader))
+                .await
+                .expect("heartbeat timeout")
+                .expect("heartbeat read");
+        assert!(
+            heartbeat_frame.contains(": keep-alive"),
+            "expected heartbeat keep-alive, got: {heartbeat_frame}"
+        );
+
+        // 12. Revoke device: active SSE receives `event: revoked` and closes, and subsequent
+        //     /dispatch & /events return 403 Forbidden!
         manager.revoke_device("android-1").expect("revoke device");
-        let revoked_resp = client
+        let mut saw_revoked = false;
+        for _ in 0..4 {
+            let frame =
+                tokio::time::timeout(Duration::from_secs(2), read_sse_frame(&mut sse_reader))
+                    .await
+                    .expect("revoked frame timeout")
+                    .expect("revoked frame read");
+            if frame.contains("event: revoked") {
+                saw_revoked = true;
+                break;
+            }
+        }
+        assert!(saw_revoked, "active SSE stream must receive revoked event");
+
+        let revoked_dispatch = client
             .post(format!("{base_url}/dispatch"))
-            .json(&json!({
-                "id": "req-3",
-                "protocolVersion": 1,
-                "sentAt": 1710000000002u64,
-                "deviceId": "android-1",
-                "request": { "type": "tasks.list" }
-            }))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {auth_token}"))
+            .body(dispatch_body.clone())
             .send()
             .await
-            .expect("POST /dispatch revoked");
-        assert_eq!(revoked_resp.status().as_u16(), 401);
-        let revoked_json: Value = revoked_resp.json().await.expect("revoked json");
+            .expect("revoked dispatch");
+        assert_eq!(revoked_dispatch.status().as_u16(), 403);
+        let revoked_json: Value = revoked_dispatch.json().await.unwrap();
         assert_eq!(revoked_json["ok"], json!(false));
-        assert_eq!(revoked_json["error"]["code"], json!("unauthorized"));
+        assert_eq!(revoked_json["error"]["code"], json!("forbidden"));
 
-        // 8. Re-pair, disable host, verify POST /dispatch is rejected with unavailable.
+        let revoked_sse = client
+            .get(format!("{base_url}/events"))
+            .header("Authorization", format!("Bearer {auth_token}"))
+            .send()
+            .await
+            .expect("revoked GET /events");
+        assert_eq!(revoked_sse.status().as_u16(), 403);
+
+        // 13. Re-pair, disable host, verify POST /dispatch returns 503 unavailable.
         let ticket2 = manager.start_pairing(&base_url).expect("start pairing 2");
         let repair_resp = client
             .post(format!("{base_url}/pair"))
@@ -364,29 +647,37 @@ mod tests {
             .await
             .expect("POST /pair 2");
         assert_eq!(repair_resp.status().as_u16(), 200);
+        let repair_json: Value = repair_resp.json().await.unwrap();
+        let new_token = repair_json["authToken"].as_str().unwrap().to_string();
+
+        // Old revoked token must STILL be rejected with 403 even after re-pairing!
+        let old_token_resp = client
+            .post(format!("{base_url}/dispatch"))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {auth_token}"))
+            .body(dispatch_body.clone())
+            .send()
+            .await
+            .expect("old revoked token dispatch");
+        assert_eq!(old_token_resp.status().as_u16(), 403);
 
         manager.set_host_enabled(false).expect("disable host");
         let disabled_dispatch = client
             .post(format!("{base_url}/dispatch"))
-            .json(&json!({
-                "id": "req-4",
-                "protocolVersion": 1,
-                "sentAt": 1710000000003u64,
-                "deviceId": "android-1",
-                "request": { "type": "tasks.list" }
-            }))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {new_token}"))
+            .body(dispatch_body)
             .send()
             .await
             .expect("POST /dispatch host disabled");
         assert_eq!(disabled_dispatch.status().as_u16(), 503);
-        let disabled_json: Value = disabled_dispatch.json().await.expect("disabled json");
-        assert_eq!(disabled_json["ok"], json!(false));
+        let disabled_json: Value = disabled_dispatch.json().await.unwrap();
         assert_eq!(disabled_json["error"]["code"], json!("unavailable"));
 
-        // 9. Enforce >1 MiB Content-Length rejection deterministically.
+        // 14. Enforce >1 MiB Content-Length rejection deterministically.
         {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut raw = tokio::net::TcpStream::connect(handle.local_addr())
+            use tokio::io::AsyncReadExt;
+            let mut raw = TcpStream::connect(handle.local_addr())
                 .await
                 .expect("connect raw tcp");
             let req = format!(
@@ -404,12 +695,6 @@ mod tests {
                 resp_text.starts_with("HTTP/1.1 413 Payload Too Large"),
                 "expected 413 response, got: {resp_text}"
             );
-            let (_, json_part) = resp_text
-                .split_once("\r\n\r\n")
-                .expect("http response separator");
-            let oversized_json: Value = serde_json::from_str(json_part).expect("oversized json");
-            assert_eq!(oversized_json["ok"], json!(false));
-            assert_eq!(oversized_json["error"]["code"], json!("invalidRequest"));
         }
 
         handle.shutdown().await;

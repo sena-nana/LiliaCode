@@ -1,0 +1,1187 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use lilia_harness::{
+    AgentEvent, AskUserAnswer, HarnessError, InteractionRequest, LiveTerminalChunk,
+    ModelStreamEvent, PermissionDecision, PermissionDecisionKind, TaskId, TerminalStreamKind,
+    approve_plan_resolution, build_ask_user_resolution, cancel_interaction_resolution,
+    parse_ask_user_form, parse_plan_submission, reject_plan_with_feedback_resolution,
+};
+use nana_ui::RuntimeProgramContext;
+use nana_ui::runtime::AppContext;
+use nana_ui::runtime::view::StorePath;
+use nana_ui_platform::WindowId;
+
+use crate::composer::{attachments_to_content_parts, format_prompt_with_attachments};
+use crate::store::{
+    AskUserCardRow, AskUserOptionRow, AskUserQuestionRow, PlanReviewCardRow, PlanStepRow,
+    WorkbenchStoreStoreFields,
+};
+use crate::view::DesktopMessage;
+
+use super::{ApprovalResolution, DesktopError, LiliaDesktopApp};
+
+impl LiliaDesktopApp {
+    pub fn submit_prompt(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let prompt = store.draft_prompt().get_untracked();
+        if prompt.trim().is_empty() {
+            store
+                .status_text()
+                .set(String::from("Enter a prompt before sending"));
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+
+        if !self.harness.has_registered_provider() {
+            store.provider_ready().set(false);
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "No model provider configured (provider_unavailable)",
+            ))));
+        }
+
+        let current_project = store.active_project_id().get_untracked();
+        let current_task = store.active_task_id().get_untracked();
+        let (project_id, task_id) = if current_task.is_empty() {
+            let (pid, tid, _) = self.create_bound_task(&current_project)?;
+            (pid, tid)
+        } else {
+            (current_project, current_task)
+        };
+
+        let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        let result = self.harness.run_task_prompt(&parsed_task, prompt.trim())?;
+        store.draft_prompt().set(String::new());
+        let status = format!("Turn completed ({:?})", result.status);
+        self.sync_store_from_harness(
+            store,
+            (!project_id.is_empty()).then_some(project_id.as_str()),
+            Some(&task_id),
+            Some(status),
+        )?;
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn toggle_plan_mode(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let current_project = store.active_project_id().get_untracked();
+        let current_task = store.active_task_id().get_untracked();
+        let (project_id, task_id) = if current_task.is_empty() {
+            let (pid, tid, _) = self.create_bound_task(&current_project)?;
+            (pid, tid)
+        } else {
+            (current_project, current_task)
+        };
+        let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        let next = !self.harness.is_task_plan_mode(&parsed_task);
+        self.harness.set_task_plan_mode(&parsed_task, next)?;
+        store.plan_mode_enabled().set(next);
+        let msg = if next {
+            "已开启计划模式（只读规划，批准后执行）"
+        } else {
+            "已关闭计划模式"
+        };
+        self.sync_store_from_harness(
+            store,
+            (!project_id.is_empty()).then_some(project_id.as_str()),
+            Some(&task_id),
+            Some(msg.to_owned()),
+        )?;
+        self.show_toast(store, "info", msg);
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn fork_task_at_turn(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        at_user_turn_index: Option<usize>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let current_task = store.active_task_id().get_untracked();
+        if current_task.is_empty() {
+            self.show_toast(store, "warning", "当前没有可分叉的会话");
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let parsed_task = TaskId::new(&current_task).map_err(HarnessError::from)?;
+        let forked = self.harness.fork_task(&parsed_task, at_user_turn_index)?;
+        let project_id = forked
+            .project_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned())
+            .unwrap_or_else(|| store.active_project_id().get_untracked());
+        let msg = format!("已分叉新会话：{}", forked.title);
+        self.sync_store_from_harness(
+            store,
+            (!project_id.is_empty()).then_some(project_id.as_str()),
+            Some(forked.id.as_str()),
+            Some(msg.clone()),
+        )?;
+        self.show_toast(store, "success", msg);
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn timeline_fork(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        row_id: &str,
+    ) -> Result<(), DesktopError> {
+        let at_turn = self.windows.get(&window_id).and_then(|session| {
+            session
+                .store
+                .timeline_entries()
+                .get_untracked()
+                .into_iter()
+                .find(|entry| entry.id == row_id)
+                .and_then(|entry| entry.user_turn_index)
+        });
+        self.fork_task_at_turn(window_id, cx, at_turn)
+    }
+
+    pub fn compact_active_session(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let current_project = store.active_project_id().get_untracked();
+        let current_task = store.active_task_id().get_untracked();
+        if current_task.is_empty() {
+            self.show_toast(store, "warning", "当前没有可压缩的会话");
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let parsed_task = TaskId::new(&current_task).map_err(HarnessError::from)?;
+        let report = self.harness.compact_task_session(&parsed_task)?;
+        let msg = if report.compacted {
+            format!(
+                "已压缩上下文：合并 {} 轮历史，保留最近 {} 轮",
+                report.summarized_turns, report.preserved_turns
+            )
+        } else {
+            String::from("当前会话上下文较短，暂无需压缩")
+        };
+        self.sync_store_from_harness(
+            store,
+            (!current_project.is_empty()).then_some(current_project.as_str()),
+            Some(&current_task),
+            Some(msg.clone()),
+        )?;
+        self.show_toast(store, "info", msg);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn toggle_ask_user_option(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        interaction_id: &str,
+        question_id: &str,
+        value: &str,
+        multi_select: bool,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let prefix = format!("{interaction_id}::{question_id}::");
+        let key = format!("{prefix}{value}");
+        let mut selected = store.ask_user_selected().get_untracked();
+        if multi_select {
+            if let Some(pos) = selected.iter().position(|item| item == &key) {
+                selected.remove(pos);
+            } else {
+                selected.push(key);
+            }
+        } else {
+            selected.retain(|item| !item.starts_with(&prefix));
+            selected.push(key);
+        }
+        store.ask_user_selected().set(selected);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn timeline_start_edit(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        row_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let Some(entry) = store
+            .timeline_entries()
+            .get_untracked()
+            .into_iter()
+            .find(|item| item.id == row_id)
+        else {
+            return Ok(());
+        };
+        let Some(turn_idx) = entry.user_turn_index else {
+            return Ok(());
+        };
+        store.editing_user_turn_index().set(Some(turn_idx));
+        store.draft_prompt().set(entry.markdown);
+        store.status_text().set(String::from("正在编辑历史消息"));
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn cancel_edit_user_message(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        store.editing_user_turn_index().set(None);
+        store.draft_prompt().set(String::new());
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn stop_generation(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if !store.is_generating().get_untracked() {
+            return Ok(());
+        }
+        let task_id = store.generating_task_id().get_untracked();
+        if !task_id.is_empty()
+            && let Ok(parsed) = TaskId::new(&task_id)
+        {
+            let _ = self.harness.interrupt_task(&parsed);
+        }
+        store
+            .streaming_status_label()
+            .set(String::from("正在停止..."));
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn resolve_approval(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        resolution: ApprovalResolution,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let current_project = store.active_project_id().get_untracked();
+        let current_task = store.active_task_id().get_untracked();
+        if current_task.is_empty() {
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "No active task selected for approval",
+            ))));
+        }
+
+        let parsed_task = TaskId::new(&current_task).map_err(HarnessError::from)?;
+        let kind = if resolution.approved {
+            PermissionDecisionKind::Approved
+        } else {
+            PermissionDecisionKind::Rejected
+        };
+        let decision = PermissionDecision {
+            session_id: resolution.session_id,
+            turn_id: resolution.turn_id.clone(),
+            action_id: resolution.action_id,
+            version: resolution.version,
+            decision: kind,
+        };
+        let result =
+            self.harness
+                .submit_task_approval(&parsed_task, &resolution.turn_id, vec![decision])?;
+        let verb = if resolution.approved {
+            "Approved"
+        } else {
+            "Rejected"
+        };
+        self.sync_store_from_harness(
+            store,
+            (!current_project.is_empty()).then_some(current_project.as_str()),
+            Some(&current_task),
+            Some(format!("{verb} action ({:?})", result.status)),
+        )?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    fn spawn_turn_worker<F>(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        task_id: String,
+        initial_status: &str,
+        run_fn: F,
+    ) -> Result<(), DesktopError>
+    where
+        F: FnOnce(
+                &lilia_harness::LiliaTurnExecutor,
+                &TaskId,
+            ) -> Result<lilia_harness::AgentRunResult, HarnessError>
+            + Send
+            + 'static,
+    {
+        self.spawn_turn_worker_with_prepare(
+            window_id,
+            cx,
+            context,
+            task_id,
+            initial_status,
+            |exec, tid| {
+                let session = exec.ensure_task_session(tid)?;
+                Ok((session.session_id, ()))
+            },
+            move |exec, tid, ()| run_fn(exec, tid),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_turn_worker_with_prepare<T, P, R>(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        task_id: String,
+        initial_status: &str,
+        prepare_fn: P,
+        run_fn: R,
+    ) -> Result<(), DesktopError>
+    where
+        T: Send + 'static,
+        P: FnOnce(&lilia_harness::LiliaTurnExecutor, &TaskId) -> Result<(String, T), HarnessError>
+            + Send
+            + 'static,
+        R: FnOnce(
+                &lilia_harness::LiliaTurnExecutor,
+                &TaskId,
+                T,
+            ) -> Result<lilia_harness::AgentRunResult, HarnessError>
+            + Send
+            + 'static,
+    {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.is_generating().get_untracked() {
+            return Ok(());
+        }
+
+        let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        store.is_generating().set(true);
+        store.generating_task_id().set(task_id.clone());
+        store.streaming_reply_text().set(String::new());
+        store.streaming_reasoning_text().set(String::new());
+        store
+            .streaming_status_label()
+            .set(initial_status.to_owned());
+        store.live_terminal_call_id().set(String::new());
+        store.live_terminal_stdout().set(String::new());
+        store.live_terminal_stderr().set(String::new());
+        store.live_terminal_elapsed_ms().set(0);
+        cx.flush_reactive()?;
+
+        let turn_executor = self.harness.turn_executor();
+        let dispatch_ctx = context.clone();
+        std::thread::spawn(move || {
+            let prepared = match prepare_fn(&turn_executor, &parsed_task) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let cancelled = err.is_cancelled();
+                    dispatch_ctx.dispatch(DesktopMessage::TurnFinished {
+                        task_id,
+                        status_note: cancelled.then(|| String::from("已停止生成")),
+                        error: (!cancelled).then(|| err.to_string()),
+                        cancelled,
+                    });
+                    return;
+                }
+            };
+            let (target_session_id, prepared_payload) = prepared;
+
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let term_sub = turn_executor.subscribe_terminal_stream();
+            let reader_handle = match turn_executor.subscribe_session_stream(&target_session_id) {
+                Ok(stream) => {
+                    let reader_stop = Arc::clone(&stop_flag);
+                    let reader_ctx = dispatch_ctx.clone();
+                    let reader_task_id = task_id.clone();
+                    let reader_session_id = target_session_id.clone();
+                    Some(std::thread::spawn(move || {
+                        let forward_live = |live: lilia_harness::LiveModelStreamEvent| match live
+                            .event
+                        {
+                            ModelStreamEvent::ReasoningDelta { text, .. } if !text.is_empty() => {
+                                reader_ctx.dispatch(DesktopMessage::StreamReasoningDelta {
+                                    task_id: reader_task_id.clone(),
+                                    delta: text,
+                                });
+                            }
+                            ModelStreamEvent::MessageDelta { text, .. } if !text.is_empty() => {
+                                reader_ctx.dispatch(DesktopMessage::StreamTextDelta {
+                                    task_id: reader_task_id.clone(),
+                                    delta: text,
+                                });
+                            }
+                            _ => {}
+                        };
+
+                        let forward_durable =
+                            |envelopes: Vec<lilia_harness::AgentEventEnvelope>| {
+                                for env in envelopes {
+                                    match env.event {
+                                        AgentEvent::ToolCallStarted { name, .. } => {
+                                            reader_ctx.dispatch(DesktopMessage::StreamStatusNote {
+                                                task_id: reader_task_id.clone(),
+                                                note: format!("正在执行 {name}..."),
+                                            });
+                                        }
+                                        AgentEvent::ToolCallCompleted { .. } => {
+                                            reader_ctx.dispatch(DesktopMessage::StreamStatusNote {
+                                                task_id: reader_task_id.clone(),
+                                                note: String::from("正在整理回复..."),
+                                            });
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            };
+
+                        let forward_terminal = |chunk: LiveTerminalChunk| {
+                            if chunk
+                                .session_id
+                                .as_deref()
+                                .is_some_and(|sid| sid != reader_session_id)
+                            {
+                                return;
+                            }
+                            if chunk.text.is_empty() {
+                                return;
+                            }
+                            reader_ctx.dispatch(DesktopMessage::LiveTerminalChunkReceived {
+                                call_id: chunk.call_id.unwrap_or_default(),
+                                is_stderr: matches!(chunk.stream, TerminalStreamKind::Stderr),
+                                text: chunk.text,
+                                elapsed_ms: chunk.elapsed_ms,
+                            });
+                        };
+
+                        while !reader_stop.load(Ordering::Acquire) {
+                            if let Some(ev) = stream.live.recv_timeout(Duration::from_millis(16)) {
+                                forward_live(ev);
+                                while let Some(more) = stream.live.try_recv() {
+                                    forward_live(more);
+                                }
+                            }
+                            while let Ok(Some(envelopes)) =
+                                stream.durable.next_timeout(Duration::ZERO)
+                            {
+                                forward_durable(envelopes);
+                            }
+                            while let Some(chunk) = term_sub.try_recv() {
+                                forward_terminal(chunk);
+                            }
+                        }
+                        while let Some(more) = stream.live.try_recv() {
+                            forward_live(more);
+                        }
+                        while let Ok(Some(envelopes)) = stream.durable.next_timeout(Duration::ZERO)
+                        {
+                            forward_durable(envelopes);
+                        }
+                        while let Some(chunk) = term_sub.try_recv() {
+                            forward_terminal(chunk);
+                        }
+                    }))
+                }
+                Err(_) => None,
+            };
+
+            let outcome = run_fn(&turn_executor, &parsed_task, prepared_payload);
+            stop_flag.store(true, Ordering::Release);
+            if let Some(handle) = reader_handle {
+                let _ = handle.join();
+            }
+
+            let finished = match outcome {
+                Ok(run) => DesktopMessage::TurnFinished {
+                    task_id,
+                    status_note: Some(format!("Turn completed ({:?})", run.status)),
+                    error: None,
+                    cancelled: false,
+                },
+                Err(err) if err.is_cancelled() => DesktopMessage::TurnFinished {
+                    task_id,
+                    status_note: Some(String::from("已停止生成")),
+                    error: None,
+                    cancelled: true,
+                },
+                Err(err) => DesktopMessage::TurnFinished {
+                    task_id,
+                    status_note: None,
+                    error: Some(err.to_string()),
+                    cancelled: false,
+                },
+            };
+            dispatch_ctx.dispatch(finished);
+        });
+
+        Ok(())
+    }
+
+    pub(super) fn start_async_submit_prompt(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        override_prompt: Option<String>,
+        clear_draft: bool,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.is_generating().get_untracked() {
+            let msg = "当前有任务正在生成回复，请等待完成或先点击停止";
+            store.status_text().set(msg.to_owned());
+            self.show_toast(store, "warning", msg);
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let raw_prompt = override_prompt.unwrap_or_else(|| store.draft_prompt().get_untracked());
+        let trimmed_raw = raw_prompt.trim().to_owned();
+        let attachments = if clear_draft {
+            store.composer_attachments().get_untracked()
+        } else {
+            Vec::new()
+        };
+
+        if clear_draft
+            && attachments.is_empty()
+            && self.execute_slash_command(window_id, cx, Some(context), &trimmed_raw)?
+        {
+            return Ok(());
+        }
+
+        let effective_prompt = format_prompt_with_attachments(&trimmed_raw, &attachments);
+        if effective_prompt.trim().is_empty() {
+            store
+                .status_text()
+                .set(String::from("Enter a prompt before sending"));
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        if !self.harness.has_registered_provider() {
+            store.provider_ready().set(false);
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "No model provider configured (provider_unavailable)",
+            ))));
+        }
+
+        let current_project = store.active_project_id().get_untracked();
+        let current_task = store.active_task_id().get_untracked();
+        let (project_id, task_id) = if current_task.is_empty() {
+            let (pid, tid, _) = self.create_bound_task(&current_project)?;
+            (pid, tid)
+        } else {
+            (current_project, current_task)
+        };
+
+        let editing_turn = store.editing_user_turn_index().get_untracked();
+        if clear_draft {
+            store.draft_prompt().set(String::new());
+            store.composer_attachments().set(Vec::new());
+            store.composer_popup_dismissed().set(false);
+            store.editing_user_turn_index().set(None);
+        }
+
+        let title_seed = if trimmed_raw.is_empty() {
+            attachments
+                .first()
+                .map(|a| a.filename.clone())
+                .unwrap_or_else(|| String::from("附件任务"))
+        } else {
+            trimmed_raw.clone()
+        };
+        if editing_turn.is_none()
+            && let Ok(parsed_task) = TaskId::new(&task_id)
+        {
+            let _ = self
+                .harness
+                .auto_title_task_if_default(&parsed_task, &title_seed);
+        }
+        self.sync_store_from_harness(
+            store,
+            (!project_id.is_empty()).then_some(project_id.as_str()),
+            Some(&task_id),
+            Some(String::from("正在生成回复...")),
+        )?;
+        self.sync_breadcrumb(window_id, cx)?;
+
+        let parts = attachments_to_content_parts(&attachments);
+        if let Some(user_turn_index) = editing_turn {
+            self.spawn_turn_worker_with_prepare(
+                window_id,
+                cx,
+                context,
+                task_id,
+                "正在重新生成...",
+                move |exec, tid| {
+                    let prepared = exec.prepare_edit_session_with_parts(
+                        tid,
+                        user_turn_index,
+                        &effective_prompt,
+                        parts,
+                    )?;
+                    Ok((prepared.session_id.clone(), prepared))
+                },
+                |exec, _tid, prepared| exec.run_prepared_turn(&prepared),
+            )
+        } else {
+            self.spawn_turn_worker(
+                window_id,
+                cx,
+                context,
+                task_id,
+                "正在连接模型...",
+                move |exec, tid| exec.run_task_prompt_with_parts(tid, &effective_prompt, parts),
+            )
+        }
+    }
+
+    pub(super) fn start_async_regenerate(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        row_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.is_generating().get_untracked() {
+            let msg = "当前有任务正在生成回复，请等待完成或先点击停止";
+            store.status_text().set(msg.to_owned());
+            self.show_toast(store, "warning", msg);
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        if !self.harness.has_registered_provider() {
+            store.provider_ready().set(false);
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "No model provider configured (provider_unavailable)",
+            ))));
+        }
+        let task_id = store.active_task_id().get_untracked();
+        if task_id.is_empty() {
+            return Ok(());
+        }
+        let entries = store.timeline_entries().get_untracked();
+        let Some(target_entry) = entries.iter().find(|item| item.id == row_id) else {
+            return Ok(());
+        };
+        let Some(target_turn) = target_entry.user_turn_index else {
+            return Ok(());
+        };
+        self.spawn_turn_worker_with_prepare(
+            window_id,
+            cx,
+            context,
+            task_id,
+            "正在重新生成...",
+            move |exec, tid| {
+                let prepared = exec.prepare_regenerate_session(tid, Some(target_turn))?;
+                Ok((prepared.session_id.clone(), prepared))
+            },
+            |exec, _tid, prepared| exec.run_prepared_turn(&prepared),
+        )
+    }
+
+    pub(super) fn start_async_submit_ask_user(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        interaction_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.is_generating().get_untracked() {
+            let msg = "当前有任务正在生成回复，请等待完成或先点击停止";
+            store.status_text().set(msg.to_owned());
+            self.show_toast(store, "warning", msg);
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let task_id = store.active_task_id().get_untracked();
+        if task_id.is_empty() {
+            return Ok(());
+        }
+        let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        let pending = self.harness.task_pending_interactions(&parsed_task)?;
+        let Some(req) = pending
+            .into_iter()
+            .find(|item| item.interaction_id == interaction_id)
+        else {
+            return Ok(());
+        };
+        let Some(form) = parse_ask_user_form(&req) else {
+            return Ok(());
+        };
+        let selected_keys = store.ask_user_selected().get_untracked();
+        let free_text_raw = store.ask_user_free_text().get_untracked();
+        let answers = build_ask_user_answers(interaction_id, &form, &selected_keys, &free_text_raw);
+        let turn_id = req.turn_id.clone();
+        let resolution = build_ask_user_resolution(&req, answers);
+        store.ask_user_free_text().set(String::new());
+        store.ask_user_selected().set(Vec::new());
+        self.spawn_turn_worker(
+            window_id,
+            cx,
+            context,
+            task_id,
+            "正在提交回答并继续执行...",
+            move |exec, tid| exec.submit_task_interaction(tid, &turn_id, vec![resolution]),
+        )
+    }
+
+    pub(super) fn start_async_approve_plan(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        interaction_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.is_generating().get_untracked() {
+            let msg = "当前有任务正在生成回复，请等待完成或先点击停止";
+            store.status_text().set(msg.to_owned());
+            self.show_toast(store, "warning", msg);
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let task_id = store.active_task_id().get_untracked();
+        if task_id.is_empty() {
+            return Ok(());
+        }
+        let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        let pending = self.harness.task_pending_interactions(&parsed_task)?;
+        let Some(req) = pending
+            .into_iter()
+            .find(|item| item.interaction_id == interaction_id)
+        else {
+            return Ok(());
+        };
+        let note_raw = store.plan_revision_feedback().get_untracked();
+        let note = (!note_raw.trim().is_empty()).then(|| note_raw.trim().to_owned());
+        let turn_id = req.turn_id.clone();
+        let resolution = approve_plan_resolution(&req, note);
+        store.plan_revision_feedback().set(String::new());
+        self.spawn_turn_worker(
+            window_id,
+            cx,
+            context,
+            task_id,
+            "已批准计划，正在执行...",
+            move |exec, tid| exec.submit_task_interaction(tid, &turn_id, vec![resolution]),
+        )
+    }
+
+    pub(super) fn start_async_revise_plan(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        interaction_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.is_generating().get_untracked() {
+            let msg = "当前有任务正在生成回复，请等待完成或先点击停止";
+            store.status_text().set(msg.to_owned());
+            self.show_toast(store, "warning", msg);
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let feedback = store.plan_revision_feedback().get_untracked();
+        let trimmed = feedback.trim().to_owned();
+        if trimmed.is_empty() {
+            self.show_toast(store, "warning", "请先输入计划修改意见");
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let task_id = store.active_task_id().get_untracked();
+        if task_id.is_empty() {
+            return Ok(());
+        }
+        let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        let pending = self.harness.task_pending_interactions(&parsed_task)?;
+        let Some(req) = pending
+            .into_iter()
+            .find(|item| item.interaction_id == interaction_id)
+        else {
+            return Ok(());
+        };
+        let turn_id = req.turn_id.clone();
+        let resolution = reject_plan_with_feedback_resolution(&req, trimmed);
+        store.plan_revision_feedback().set(String::new());
+        self.spawn_turn_worker(
+            window_id,
+            cx,
+            context,
+            task_id,
+            "正在按修改意见修订计划...",
+            move |exec, tid| exec.submit_task_interaction(tid, &turn_id, vec![resolution]),
+        )
+    }
+
+    pub(super) fn start_async_cancel_interaction(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        interaction_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.is_generating().get_untracked() {
+            let msg = "当前有任务正在生成回复，请等待完成或先点击停止";
+            store.status_text().set(msg.to_owned());
+            self.show_toast(store, "warning", msg);
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let task_id = store.active_task_id().get_untracked();
+        if task_id.is_empty() {
+            return Ok(());
+        }
+        let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        let pending = self.harness.task_pending_interactions(&parsed_task)?;
+        let Some(req) = pending
+            .into_iter()
+            .find(|item| item.interaction_id == interaction_id)
+        else {
+            return Ok(());
+        };
+        let turn_id = req.turn_id.clone();
+        let resolution = cancel_interaction_resolution(&req, Some(String::from("用户取消了交互")));
+        store.ask_user_free_text().set(String::new());
+        store.ask_user_selected().set(Vec::new());
+        store.plan_revision_feedback().set(String::new());
+        self.spawn_turn_worker(
+            window_id,
+            cx,
+            context,
+            task_id,
+            "正在取消当前交互...",
+            move |exec, tid| exec.submit_task_interaction(tid, &turn_id, vec![resolution]),
+        )
+    }
+
+    pub(super) fn start_async_approval(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        resolution: ApprovalResolution,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.is_generating().get_untracked() {
+            let msg = "当前有任务正在生成回复，请等待完成或先点击停止";
+            store.status_text().set(msg.to_owned());
+            self.show_toast(store, "warning", msg);
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let task_id = store.active_task_id().get_untracked();
+        if task_id.is_empty() {
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "No active task selected for approval",
+            ))));
+        }
+        let kind = if resolution.approved {
+            PermissionDecisionKind::Approved
+        } else {
+            PermissionDecisionKind::Rejected
+        };
+        let turn_id = resolution.turn_id.clone();
+        let decision = PermissionDecision {
+            session_id: resolution.session_id,
+            turn_id: resolution.turn_id,
+            action_id: resolution.action_id,
+            version: resolution.version,
+            decision: kind,
+        };
+        self.spawn_turn_worker(
+            window_id,
+            cx,
+            context,
+            task_id,
+            "正在继续执行...",
+            move |exec, tid| exec.submit_task_approval(tid, &turn_id, vec![decision]),
+        )
+    }
+
+    pub(super) fn handle_stream_reasoning_delta(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+        delta: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.generating_task_id().get_untracked() != task_id {
+            return Ok(());
+        }
+        let mut buf = store.streaming_reasoning_text().get_untracked();
+        buf.push_str(delta);
+        store.streaming_reasoning_text().set(buf);
+        if store.streaming_reply_text().get_untracked().is_empty() {
+            store
+                .streaming_status_label()
+                .set(String::from("正在思考..."));
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(super) fn handle_stream_text_delta(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+        delta: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.generating_task_id().get_untracked() != task_id {
+            return Ok(());
+        }
+        let mut buf = store.streaming_reply_text().get_untracked();
+        buf.push_str(delta);
+        store.streaming_reply_text().set(buf);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(super) fn handle_stream_status_note(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+        note: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.generating_task_id().get_untracked() != task_id {
+            return Ok(());
+        }
+        store.streaming_status_label().set(note.to_owned());
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(super) fn handle_turn_finished(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+        status_note: Option<String>,
+        error: Option<String>,
+        cancelled: bool,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        store.is_generating().set(false);
+        store.generating_task_id().set(String::new());
+        store.streaming_reply_text().set(String::new());
+        store.streaming_reasoning_text().set(String::new());
+        store.streaming_status_label().set(String::new());
+        store.agent_terminal_running().set(false);
+        store.live_terminal_call_id().set(String::new());
+        store.live_terminal_stdout().set(String::new());
+        store.live_terminal_stderr().set(String::new());
+        store.live_terminal_elapsed_ms().set(0);
+
+        let active_project = store.active_project_id().get_untracked();
+        let active_task = store.active_task_id().get_untracked();
+        let sync_task = if active_task.is_empty() {
+            task_id
+        } else {
+            active_task.as_str()
+        };
+        let status_override = error.clone().or(status_note);
+        self.sync_store_from_harness(
+            store,
+            (!active_project.is_empty()).then_some(active_project.as_str()),
+            Some(sync_task),
+            status_override,
+        )?;
+        if cancelled {
+            self.show_toast(store, "info", "已停止生成");
+        } else if let Some(err_msg) = error {
+            self.show_toast(store, "danger", err_msg);
+        }
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+}
+
+pub(crate) fn build_ask_user_answers(
+    interaction_id: &str,
+    form: &lilia_harness::AskUserForm,
+    selected_keys: &[String],
+    free_text_raw: &str,
+) -> Vec<AskUserAnswer> {
+    let free_text = (!free_text_raw.trim().is_empty()).then(|| free_text_raw.trim().to_owned());
+    let first_free_text_idx = form.questions.iter().position(|q| q.allow_free_text);
+    form.questions
+        .iter()
+        .enumerate()
+        .map(|(idx, q)| {
+            let prefix = format!("{interaction_id}::{}::", q.id);
+            let chosen: Vec<String> = selected_keys
+                .iter()
+                .filter_map(|k| k.strip_prefix(&prefix).map(str::to_owned))
+                .collect();
+            let q_free_text = if Some(idx) == first_free_text_idx {
+                free_text.clone()
+            } else {
+                None
+            };
+            AskUserAnswer {
+                question_id: q.id.clone(),
+                selected_options: chosen,
+                free_text: q_free_text,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn interaction_rows_from_requests(
+    requests: &[InteractionRequest],
+) -> (Vec<AskUserCardRow>, Vec<PlanReviewCardRow>) {
+    let mut ask_rows = Vec::new();
+    let mut plan_rows = Vec::new();
+    for req in requests {
+        if let Some(plan) = parse_plan_submission(req) {
+            plan_rows.push(PlanReviewCardRow {
+                session_id: req.session_id.clone(),
+                turn_id: req.turn_id.clone(),
+                version: req.version,
+                interaction_id: req.interaction_id.clone(),
+                title: plan.title,
+                summary: plan.summary.unwrap_or_default(),
+                plan_markdown: plan.plan,
+                steps: plan
+                    .steps
+                    .into_iter()
+                    .map(|step| PlanStepRow {
+                        title: step.title,
+                        detail: step.detail.unwrap_or_default(),
+                    })
+                    .collect(),
+                risks: plan.risks,
+            });
+        } else if let Some(form) = parse_ask_user_form(req) {
+            ask_rows.push(AskUserCardRow {
+                session_id: req.session_id.clone(),
+                turn_id: req.turn_id.clone(),
+                version: req.version,
+                interaction_id: req.interaction_id.clone(),
+                prompt: form.prompt.unwrap_or_default(),
+                questions: form
+                    .questions
+                    .into_iter()
+                    .map(|q| AskUserQuestionRow {
+                        id: q.id,
+                        question: q.question,
+                        options: q
+                            .options
+                            .into_iter()
+                            .map(|opt| {
+                                let value = opt.effective_value().to_owned();
+                                AskUserOptionRow {
+                                    label: opt.label,
+                                    description: opt.description.unwrap_or_default(),
+                                    value,
+                                }
+                            })
+                            .collect(),
+                        multi_select: q.multi_select,
+                        allow_free_text: q.allow_free_text,
+                    })
+                    .collect(),
+            });
+        }
+    }
+    (ask_rows, plan_rows)
+}

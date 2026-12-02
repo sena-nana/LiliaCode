@@ -75,9 +75,14 @@ fn build_settings_top() -> impl IntoView {
 }
 
 fn build_settings_body(store: Store<WorkbenchStore>) -> impl IntoView {
-    const SECTIONS: [(SettingsSection, Icon); 4] = [
+    const SECTIONS: [(SettingsSection, Icon); 9] = [
         (SettingsSection::Appearance, tabler::PALETTE),
         (SettingsSection::Providers, tabler::PLUG),
+        (SettingsSection::Profiles, tabler::ADJUSTMENTS),
+        (SettingsSection::WebSearch, tabler::WORLD),
+        (SettingsSection::Memories, tabler::BOOKMARK),
+        (SettingsSection::Automations, tabler::CLOCK),
+        (SettingsSection::DataImport, tabler::DATABASE_IMPORT),
         (SettingsSection::Remote, tabler::DEVICES),
         (SettingsSection::Telemetry, tabler::ACTIVITY),
     ];

@@ -1,23 +1,42 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
+use url::form_urlencoded;
 
 use crate::manager::RemoteControlManager;
 use crate::protocol::{
-    BridgePublicStatus, PairDeviceInput, PairedDeviceSummary, RemoteCommandHandler,
-    RemoteDispatchEnvelope, RemoteError,
+    BridgePublicStatus, DEFAULT_SSE_HEARTBEAT_MS, HEADER_AUTHORIZATION, HEADER_DEVICE_ID,
+    HEADER_LAST_EVENT_ID, HEADER_SIGNATURE, HEADER_TIMESTAMP, PairDeviceInput, PairedDeviceSummary,
+    RemoteAuthHeaders, RemoteBridgeEvent, RemoteCommandHandler, RemoteDispatchEnvelope,
+    RemoteError,
 };
 
 /// Maximum HTTP request body size accepted by the local bridge (1 MiB).
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 
-/// Running local HTTP/1.1 JSON bridge handle.
+/// Configuration options for the local remote-control HTTP/SSE bridge.
+#[derive(Clone, Debug)]
+pub struct RemoteBridgeConfig {
+    pub sse_heartbeat_interval: Duration,
+}
+
+impl Default for RemoteBridgeConfig {
+    fn default() -> Self {
+        Self {
+            sse_heartbeat_interval: Duration::from_millis(DEFAULT_SSE_HEARTBEAT_MS),
+        }
+    }
+}
+
+/// Running local HTTP/1.1 JSON + SSE bridge handle.
 pub struct RemoteBridgeHandle {
     local_addr: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
@@ -35,7 +54,7 @@ impl RemoteBridgeHandle {
         format!("http://{}", self.local_addr)
     }
 
-    /// Signals the accept loop to stop and waits for the server task to finish.
+    /// Signals the accept loop and active SSE streams to stop and waits for shutdown.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.task.take() {
@@ -53,12 +72,24 @@ impl Drop for RemoteBridgeHandle {
     }
 }
 
-/// Starts the lightweight async HTTP/1.1 JSON bridge on `addr`.
+/// Starts the lightweight async HTTP/1.1 JSON + SSE bridge on `addr` with default configuration.
 pub async fn start_bridge(
     addr: SocketAddr,
     manager: Arc<RemoteControlManager>,
     handler: Arc<dyn RemoteCommandHandler>,
 ) -> Result<RemoteBridgeHandle, RemoteError> {
+    start_bridge_with_config(addr, manager, handler, RemoteBridgeConfig::default()).await
+}
+
+/// Starts the lightweight async HTTP/1.1 JSON + SSE bridge on `addr` with explicit configuration.
+pub async fn start_bridge_with_config(
+    addr: SocketAddr,
+    manager: Arc<RemoteControlManager>,
+    handler: Arc<dyn RemoteCommandHandler>,
+    config: RemoteBridgeConfig,
+) -> Result<RemoteBridgeHandle, RemoteError> {
+    handler.on_bridge_attached(&manager);
+
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|err| RemoteError::internal(format!("failed to bind bridge on {addr}: {err}")))?;
@@ -80,8 +111,17 @@ pub async fn start_bridge(
                         Ok((stream, _peer)) => {
                             let mgr = Arc::clone(&manager);
                             let cmd_handler = Arc::clone(&handler);
+                            let conn_shutdown = shutdown_rx.clone();
+                            let conn_config = config.clone();
                             tokio::spawn(async move {
-                                handle_connection(stream, mgr, cmd_handler).await;
+                                handle_connection(
+                                    stream,
+                                    mgr,
+                                    cmd_handler,
+                                    conn_config,
+                                    conn_shutdown,
+                                )
+                                .await;
                             });
                         }
                         Err(_) => {
@@ -106,6 +146,8 @@ async fn handle_connection(
     mut stream: TcpStream,
     manager: Arc<RemoteControlManager>,
     handler: Arc<dyn RemoteCommandHandler>,
+    config: RemoteBridgeConfig,
+    shutdown_rx: watch::Receiver<bool>,
 ) {
     let req = match read_http_request(&mut stream).await {
         Ok(req) => req,
@@ -115,6 +157,11 @@ async fn handle_connection(
         }
     };
 
+    if req.method == "GET" && req.path == "/events" {
+        handle_sse_events(stream, req, manager, config, shutdown_rx).await;
+        return;
+    }
+
     let (status, reason, body) = route_request(req, manager, handler).await;
     let _ = write_json_response(&mut stream, status, reason, &body).await;
 }
@@ -122,7 +169,48 @@ async fn handle_connection(
 struct ParsedHttpRequest {
     method: String,
     path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
     body: Vec<u8>,
+}
+
+impl ParsedHttpRequest {
+    fn auth_headers(&self) -> RemoteAuthHeaders {
+        let bearer_token = self
+            .headers
+            .get(HEADER_AUTHORIZATION)
+            .and_then(|value| parse_bearer_token(value));
+        RemoteAuthHeaders {
+            bearer_token,
+            timestamp_ms: self.headers.get(HEADER_TIMESTAMP).cloned(),
+            signature: self.headers.get(HEADER_SIGNATURE).cloned(),
+            device_id: self.headers.get(HEADER_DEVICE_ID).cloned(),
+        }
+    }
+
+    fn last_event_id(&self) -> Option<u64> {
+        self.headers
+            .get(HEADER_LAST_EVENT_ID)
+            .or_else(|| self.query.get("lastEventId"))
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+    }
+}
+
+fn parse_bearer_token(header_value: &str) -> Option<String> {
+    let trimmed = header_value.trim();
+    if trimmed.len() < 7 {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_at(7);
+    if !scheme.eq_ignore_ascii_case("bearer ") {
+        return None;
+    }
+    let token = rest.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
 }
 
 async fn read_http_request(
@@ -196,12 +284,16 @@ async fn read_http_request(
             RemoteError::invalid_request("missing HTTP target"),
         )
     })?;
-    let path = raw_target
-        .split('?')
-        .next()
-        .unwrap_or(raw_target)
-        .to_string();
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => {
+            let parsed_query: HashMap<String, String> =
+                form_urlencoded::parse(q.as_bytes()).into_owned().collect();
+            (p.to_string(), parsed_query)
+        }
+        None => (raw_target.to_string(), HashMap::new()),
+    };
 
+    let mut headers = HashMap::new();
     let mut content_length: usize = 0;
     let mut is_chunked = false;
     for line in lines {
@@ -209,9 +301,9 @@ async fn read_http_request(
             continue;
         }
         if let Some((name, value)) = line.split_once(':') {
-            let name = name.trim();
+            let lower = name.trim().to_ascii_lowercase();
             let value = value.trim();
-            if name.eq_ignore_ascii_case("content-length") {
+            if lower == "content-length" {
                 content_length = value.parse::<usize>().map_err(|_| {
                     (
                         400,
@@ -219,11 +311,11 @@ async fn read_http_request(
                         RemoteError::invalid_request("invalid Content-Length header"),
                     )
                 })?;
-            } else if name.eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
+            } else if lower == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked")
             {
                 is_chunked = true;
             }
+            headers.insert(lower, value.to_string());
         }
     }
 
@@ -248,9 +340,14 @@ async fn read_http_request(
     let body_start = header_end + 4;
     let already_read = buf.len().saturating_sub(body_start);
     if already_read > content_length {
-        // Keep exact content_length bytes; ignore trailing bytes if any.
         let body = buf[body_start..body_start + content_length].to_vec();
-        return Ok(ParsedHttpRequest { method, path, body });
+        return Ok(ParsedHttpRequest {
+            method,
+            path,
+            query,
+            headers,
+            body,
+        });
     }
 
     let mut body = Vec::with_capacity(content_length);
@@ -268,7 +365,189 @@ async fn read_http_request(
         body.extend_from_slice(&tail);
     }
 
-    Ok(ParsedHttpRequest { method, path, body })
+    Ok(ParsedHttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+
+async fn handle_sse_events(
+    mut stream: TcpStream,
+    req: ParsedHttpRequest,
+    manager: Arc<RemoteControlManager>,
+    config: RemoteBridgeConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let auth = req.auth_headers();
+    let query_device_id = req.query.get("deviceId").cloned();
+    let task_filter = req
+        .query
+        .get("taskId")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let last_event_id = req.last_event_id();
+
+    let auth_mgr = Arc::clone(&manager);
+    let auth_result = tokio::task::spawn_blocking(move || {
+        auth_mgr.authenticate_request(&auth, &[], query_device_id.as_deref())
+    })
+    .await;
+
+    let device_id = match auth_result {
+        Ok(Ok(device_id)) => device_id,
+        Ok(Err(err)) => {
+            let (status, reason, body) = error_response(err);
+            let _ = write_json_response(&mut stream, status, reason, &body).await;
+            return;
+        }
+        Err(err) => {
+            let (status, reason, body) = error_response(RemoteError::internal(format!(
+                "bridge SSE auth task failed: {err}"
+            )));
+            let _ = write_json_response(&mut stream, status, reason, &body).await;
+            return;
+        }
+    };
+
+    // Subscribe BEFORE fetching missed events and sending headers so no live events are lost.
+    let mut event_rx = manager.subscribe_events();
+    let mut revocation_rx = manager.subscribe_revocations();
+    let endpoint_id = manager.status().map(|s| s.endpoint_id).unwrap_or_default();
+    let heartbeat_ms = u64::try_from(config.sse_heartbeat_interval.as_millis())
+        .unwrap_or(DEFAULT_SSE_HEARTBEAT_MS);
+
+    let sse_header = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream; charset=utf-8\r\n",
+        "Cache-Control: no-cache, no-transform\r\n",
+        "Connection: keep-alive\r\n",
+        "X-Accel-Buffering: no\r\n",
+        "\r\n"
+    );
+    if stream.write_all(sse_header.as_bytes()).await.is_err() {
+        return;
+    }
+
+    let connected_payload = serde_json::json!({
+        "deviceId": device_id,
+        "endpointId": endpoint_id,
+        "heartbeatMs": heartbeat_ms,
+    });
+    let connected_frame = format!("event: connected\ndata: {connected_payload}\n\n");
+    if stream.write_all(connected_frame.as_bytes()).await.is_err() {
+        return;
+    }
+
+    let mut highest_sent_id: u64 = last_event_id.unwrap_or(0);
+    if let Some(after_id) = last_event_id {
+        for missed in manager.events_since(after_id) {
+            if event_matches_task_filter(&missed, task_filter.as_deref()) {
+                let frame = format_sse_event_frame(&missed);
+                if stream.write_all(frame.as_bytes()).await.is_err() {
+                    return;
+                }
+                highest_sent_id = highest_sent_id.max(missed.id);
+            }
+        }
+    }
+    if stream.flush().await.is_err() {
+        return;
+    }
+
+    let (mut read_half, mut write_half) = stream.into_split();
+    let mut read_buf = [0u8; 64];
+    let mut heartbeat =
+        tokio::time::interval(config.sse_heartbeat_interval.max(Duration::from_millis(20)));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate first tick so we only emit keep-alives after one interval elapses.
+    heartbeat.tick().await;
+
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            read_res = read_half.read(&mut read_buf) => {
+                match read_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            revoked = revocation_rx.recv() => {
+                match revoked {
+                    Ok(revoked_id) if revoked_id == device_id => {
+                        let frame = format!(
+                            "event: revoked\ndata: {}\n\n",
+                            serde_json::json!({ "deviceId": device_id })
+                        );
+                        let _ = write_half.write_all(frame.as_bytes()).await;
+                        let _ = write_half.flush().await;
+                        break;
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            event = event_rx.recv() => {
+                match event {
+                    Ok(ev) => {
+                        if ev.id <= highest_sent_id {
+                            continue;
+                        }
+                        if !event_matches_task_filter(&ev, task_filter.as_deref()) {
+                            continue;
+                        }
+                        let frame = format_sse_event_frame(&ev);
+                        if write_half.write_all(frame.as_bytes()).await.is_err()
+                            || write_half.flush().await.is_err()
+                        {
+                            break;
+                        }
+                        highest_sent_id = ev.id;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        let note = format!(": lagged {skipped}\n\n");
+                        if write_half.write_all(note.as_bytes()).await.is_err()
+                            || write_half.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = heartbeat.tick() => {
+                if write_half.write_all(b": keep-alive\n\n").await.is_err()
+                    || write_half.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = write_half.shutdown().await;
+}
+
+fn event_matches_task_filter(event: &RemoteBridgeEvent, task_filter: Option<&str>) -> bool {
+    match (task_filter, event.task_id.as_deref()) {
+        (None, _) => true,
+        (Some(_), None) => true,
+        (Some(target), Some(ev_task)) => target == ev_task,
+    }
+}
+
+fn format_sse_event_frame(event: &RemoteBridgeEvent) -> String {
+    let data = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string());
+    format!(
+        "id: {}\nevent: {}\ndata: {}\n\n",
+        event.id, event.event_type, data
+    )
 }
 
 async fn route_request(
@@ -303,19 +582,42 @@ async fn route_request(
                     )));
                 }
             };
-            let res = tokio::task::spawn_blocking(move || manager.pair_device(input)).await;
+            let res =
+                tokio::task::spawn_blocking(move || manager.pair_device_with_token(input)).await;
             match res {
-                Ok(Ok(device)) => {
+                Ok(Ok(grant)) => {
                     #[derive(Serialize)]
-                    struct PairOk {
+                    #[serde(rename_all = "camelCase")]
+                    struct PairAuthDescriptor<'a> {
+                        scheme: &'static str,
+                        token: &'a str,
+                        signature_header: &'static str,
+                        timestamp_header: &'static str,
+                        signature_algorithm: &'static str,
+                    }
+                    #[derive(Serialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct PairOk<'a> {
                         ok: bool,
                         device: PairedDeviceSummary,
+                        auth_token: &'a str,
+                        auth: PairAuthDescriptor<'a>,
                     }
-                    let body =
-                        serde_json::to_value(PairOk { ok: true, device }).unwrap_or_else(|err| {
-                            RemoteError::internal(format!("serialization error: {err}"))
-                                .to_error_json()
-                        });
+                    let body = serde_json::to_value(PairOk {
+                        ok: true,
+                        device: grant.device,
+                        auth_token: &grant.auth_token,
+                        auth: PairAuthDescriptor {
+                            scheme: "Bearer",
+                            token: &grant.auth_token,
+                            signature_header: "X-Lilia-Signature",
+                            timestamp_header: "X-Lilia-Timestamp",
+                            signature_algorithm: "HMAC-SHA256",
+                        },
+                    })
+                    .unwrap_or_else(|err| {
+                        RemoteError::internal(format!("serialization error: {err}")).to_error_json()
+                    });
                     (200, "OK", body)
                 }
                 Ok(Err(err)) => error_response(err),
@@ -325,7 +627,9 @@ async fn route_request(
             }
         }
         ("POST", "/dispatch") => {
-            let envelope: RemoteDispatchEnvelope = match serde_json::from_slice(&req.body) {
+            let auth = req.auth_headers();
+            let raw_body = req.body;
+            let envelope: RemoteDispatchEnvelope = match serde_json::from_slice(&raw_body) {
                 Ok(parsed) => parsed,
                 Err(err) => {
                     return error_response(RemoteError::invalid_request(format!(
@@ -334,7 +638,12 @@ async fn route_request(
                 }
             };
             let res = tokio::task::spawn_blocking(move || {
-                manager.dispatch_envelope(envelope, handler.as_ref())
+                manager.dispatch_authenticated_envelope(
+                    &auth,
+                    &raw_body,
+                    envelope,
+                    handler.as_ref(),
+                )
             })
             .await;
             match res {
@@ -363,6 +672,7 @@ fn error_response(err: RemoteError) -> (u16, &'static str, serde_json::Value) {
     let (status, reason) = match err.code.as_str() {
         "invalidRequest" => (400, "Bad Request"),
         "unauthorized" => (401, "Unauthorized"),
+        "forbidden" => (403, "Forbidden"),
         "notFound" => (404, "Not Found"),
         "unavailable" => (503, "Service Unavailable"),
         _ => (500, "Internal Server Error"),

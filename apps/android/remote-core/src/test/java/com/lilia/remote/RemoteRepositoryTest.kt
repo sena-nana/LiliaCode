@@ -20,20 +20,23 @@ class RemoteRepositoryTest {
     @Test
     fun savePairingPersistsActivePcWithBridgeUrl() {
         val preferences = InMemoryRemotePreferences()
-        val saved = RemoteRepository(preferences).savePairing(ticket())
+        val saved = RemoteRepository(preferences).savePairing(ticket(), authToken = "tok-abc")
 
         val restored = RemoteRepository(preferences).activePc()
         val savedPcs = RemoteRepository(preferences).savedPcs()
 
         assertNotNull(restored)
         assertEquals("pc-endpoint", saved.endpointId)
+        assertEquals("tok-abc", saved.authToken)
         assertEquals("pc-endpoint", restored?.endpointId)
         assertEquals("Desk", restored?.displayName)
         assertEquals(1, restored?.protocolVersion)
         assertEquals("lilia-remote://pair?v=1", restored?.pairingUri)
         assertEquals("http://192.168.1.12:41478", restored?.bridgeUrl)
+        assertEquals("tok-abc", restored?.authToken)
         assertTrue((restored?.lastActiveAt ?: 0L) > 0L)
         assertEquals(listOf("pc-endpoint"), savedPcs.map { it.endpointId })
+        assertEquals(listOf("tok-abc"), savedPcs.map { it.authToken })
     }
 
     @Test

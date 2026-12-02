@@ -21,6 +21,15 @@ use crate::evaluator::{
     is_forbidden_ptc_tool,
 };
 use crate::program::PtcProgram;
+use crate::sandbox::{PtcScriptProgram, evaluate_script};
+
+/// Input accepted by `run_tool_program`: either a QuickJS ES2020 `script` or structured `steps`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum PtcExecutionInput {
+    Script(PtcScriptProgram),
+    Program(PtcProgram),
+}
 
 /// Mutsuki plugin ID for LiliaCode Programmatic Tool Calling (PTC).
 pub const PLUGIN_ID: &str = "lilia.plugin.ptc";
@@ -45,12 +54,15 @@ impl ProtocolSpec for PtcToolProtocol {}
 pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
     let mut descriptor = ToolBuilder::for_protocol::<PtcToolProtocol>(
         PTC_TOOL_NAME,
-        "Execute a bounded typed Programmatic Tool Calling (PTC) workflow over registered tools in-process",
+        "Execute a sandboxed QuickJS ES2020 script (`script`) with `tools.<name>(args)`, `tools.parallel([...])`, and `Promise.all` (or structured `steps`) over registered tools",
     )
     .input_schema(json!({
         "type": "object",
-        "required": ["steps"],
         "properties": {
+            "script": {
+                "type": "string",
+                "description": "ES2020 JavaScript body executed inside QuickJS sandbox with `tools.<name>(args)`, `tools.call(name, args)`, `tools.parallel([...])`, and `await Promise.all([tools.async.<name>(args), ...])`. Return a JSON-serializable value."
+            },
             "steps": {
                 "type": "array",
                 "minItems": 1,
@@ -68,7 +80,8 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
             },
             "max_steps": { "type": "integer", "minimum": 1 },
             "max_parallel_calls": { "type": "integer", "minimum": 1 },
-            "max_output_bytes": { "type": "integer", "minimum": 1 }
+            "max_output_bytes": { "type": "integer", "minimum": 1 },
+            "timeout_ms": { "type": "integer", "minimum": 1 }
         },
         "additionalProperties": false
     }))
@@ -142,25 +155,35 @@ async fn run_task(
         ));
     }
 
-    let program: PtcProgram = serde_json::from_value(request.input).map_err(|err| {
-        runtime_failure(
-            PLUGIN_ID,
-            &task.task_id,
-            AgentError::invalid_input(format!("invalid PTC program payload: {err}")),
-        )
-    })?;
+    let input_payload: PtcExecutionInput =
+        serde_json::from_value(request.input).map_err(|err| {
+            runtime_failure(
+                PLUGIN_ID,
+                &task.task_id,
+                AgentError::invalid_input(format!(
+                    "invalid PTC payload (expected `script` or `steps`): {err}"
+                )),
+            )
+        })?;
 
     let options = PtcEvalOptions {
         session_id: request.session_id,
         permission_mode: request.permission_mode,
         approvals: request.approval.into_iter().collect(),
         context: request.context,
+        hook: config.hook.clone(),
     };
 
     let dispatcher = MutsukiRunnerDispatcher { ctx };
-    let result = evaluate_program(&program, &tools, &dispatcher, &config, &options)
-        .await
-        .map_err(|err| runtime_failure(PLUGIN_ID, &task.task_id, err.into_agent_error()))?;
+    let result = match input_payload {
+        PtcExecutionInput::Script(script_prog) => {
+            evaluate_script(&script_prog, &tools, &dispatcher, &config, &options).await
+        }
+        PtcExecutionInput::Program(program) => {
+            evaluate_program(&program, &tools, &dispatcher, &config, &options).await
+        }
+    }
+    .map_err(|err| runtime_failure(PLUGIN_ID, &task.task_id, err.into_agent_error()))?;
 
     result_event(task.task_id, "lilia.ptc.tool.executed", result)
 }
@@ -185,6 +208,23 @@ impl PtcToolDispatcher for MutsukiRunnerDispatcher {
                 .await
                 .map_err(runtime_failure_to_agent_error)?;
             decode_child_outcome(outcome.into_outcome())
+        })
+    }
+
+    fn call_batch<'a>(
+        &'a self,
+        calls: Vec<(AgentToolDescriptor, AgentToolExecuteRequest)>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AgentResult<Vec<Value>>> + Send + 'a>>
+    {
+        // Mutsuki's AsyncRunnerContext tracks one PendingAwait per poll cycle for dynamic
+        // `call_raw` calls; polling two `CallFuture`s concurrently would overwrite the first
+        // child task before the runtime submits it.
+        Box::pin(async move {
+            let mut results = Vec::with_capacity(calls.len());
+            for (descriptor, request) in calls {
+                results.push(self.call_tool(&descriptor, request).await?);
+            }
+            Ok(results)
         })
     }
 }

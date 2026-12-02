@@ -7,15 +7,38 @@ use lilia_contracts::{
 };
 use lilia_storage::ProductRepository;
 use mutsuki_agent_contracts::{
-    AgentEvent, AgentMessage, AgentPermissionMode, AgentRunRequest, AgentRunResult, AgentRunStatus,
-    AgentSession, PermissionDecision, PermissionRequest,
+    AGENT_MESSAGE_CONTEXT_INJECTIONS_META, AgentContentPart, AgentEvent, AgentMessage,
+    AgentPermissionMode, AgentRole, AgentRunRequest, AgentRunResult, AgentRunStatus, AgentSession,
+    InteractionRequest, InteractionResolution, PermissionDecision, PermissionRequest,
 };
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::HarnessError;
+use crate::compact::{
+    ContextCompactionOptions, ContextCompactionReport, build_compacted_events,
+    build_compaction_summary_message, build_deterministic_summary, build_model_compaction_prompt,
+    estimate_messages_tokens, partition_session_for_compaction,
+};
 use crate::engine::LiliaAgentEngine;
-use crate::subagent::SubagentNode;
+use crate::plan_mode::{plan_profile_id_for, resolution_approves_plan};
+use crate::subagent::{SubagentExecutionResult, SubagentNode, SubagentSpawnRequest};
 use crate::trajectory::LiliaTrajectoryView;
+
+/// Result of phase 1 of a two-phase regenerate or edit-and-resend turn.
+///
+/// The task binding in `product.db` already points to `session_id`, so callers can call
+/// `subscribe_session_stream(&prepared.session_id)` BEFORE executing `run_prepared_turn(&prepared)`
+/// without losing any live `ReasoningDelta`, `MessageDelta`, or tool events.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PreparedTaskTurn {
+    pub task_id: TaskId,
+    pub session_id: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<AgentContentPart>,
+    pub user_turn_index: usize,
+}
 
 /// Task-first bridge over [`ProductRepository`] (`product.db`) and [`LiliaAgentEngine`] (`sessions.sqlite3`).
 pub struct LiliaTaskBridge<'a> {
@@ -37,6 +60,22 @@ impl<'a> LiliaTaskBridge<'a> {
             engine,
             default_profile_id: default_profile_id.into(),
             default_permission_mode,
+        }
+    }
+
+    fn effective_profile_id_for_task(&self, task_id: &TaskId) -> String {
+        if self.is_task_plan_mode(task_id) {
+            plan_profile_id_for(self.default_profile_id.as_ref())
+        } else {
+            self.default_profile_id.as_ref().to_owned()
+        }
+    }
+
+    fn effective_permission_mode_for_task(&self, task_id: &TaskId) -> AgentPermissionMode {
+        if self.is_task_plan_mode(task_id) {
+            AgentPermissionMode::ReadOnly
+        } else {
+            self.default_permission_mode
         }
     }
 
@@ -78,21 +117,49 @@ impl<'a> LiliaTaskBridge<'a> {
         Ok(self.product_store.list_tasks()?)
     }
 
+    pub fn is_task_plan_mode(&self, task_id: &TaskId) -> bool {
+        self.engine.plan_modes().is_enabled(task_id)
+    }
+
+    pub fn set_task_plan_mode(&self, task_id: &TaskId, enabled: bool) -> Result<(), HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        self.engine.plan_modes().set_enabled(task_id, enabled)?;
+        if !self
+            .product_store
+            .list_bindings_for_task(task_id)?
+            .is_empty()
+        {
+            let _ = self.ensure_task_session(task_id)?;
+        }
+        Ok(())
+    }
+
     pub fn ensure_task_session(&self, task_id: &TaskId) -> Result<AgentSession, HarnessError> {
         let task = self.product_store.get_task(task_id)?;
+        let target_profile_id = self.effective_profile_id_for_task(task_id);
         let bindings = self.product_store.list_bindings_for_task(task_id)?;
         if let Some(binding) = bindings.first() {
             if let Ok(session) = self.engine.get_session(binding.agent_session.as_str()) {
-                return Ok(session);
+                if session.profile_id == target_profile_id {
+                    return Ok(session);
+                }
+                let migrated = self
+                    .engine
+                    .rebind_session_profile(&session.session_id, &target_profile_id)?;
+                let replacement = AgentSessionBinding {
+                    binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
+                    task_id: task.id.clone(),
+                    conversation_id: binding.conversation_id.clone(),
+                    agent_session: AgentSessionRef::new(migrated.session_id.clone())?,
+                    profile_id: Some(migrated.profile_id.clone()),
+                    revision: ProductRevision::INITIAL,
+                };
+                self.product_store.replace_binding_for_task(replacement)?;
+                return Ok(migrated);
             }
-            let profile_id = binding
-                .profile_id
-                .as_deref()
-                .or(task.agent_profile_id.as_deref())
-                .unwrap_or(self.default_profile_id.as_ref());
             let session = self
                 .engine
-                .create_session(profile_id, Some(task.title.clone()))?;
+                .create_session(&target_profile_id, Some(task.title.clone()))?;
             let replacement = AgentSessionBinding {
                 binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
                 task_id: task.id.clone(),
@@ -105,13 +172,9 @@ impl<'a> LiliaTaskBridge<'a> {
             return Ok(session);
         }
 
-        let profile_id = task
-            .agent_profile_id
-            .as_deref()
-            .unwrap_or(self.default_profile_id.as_ref());
         let session = self
             .engine
-            .create_session(profile_id, Some(task.title.clone()))?;
+            .create_session(&target_profile_id, Some(task.title.clone()))?;
         let binding = AgentSessionBinding {
             binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
             task_id: task.id.clone(),
@@ -121,7 +184,29 @@ impl<'a> LiliaTaskBridge<'a> {
             revision: ProductRevision::INITIAL,
         };
         self.product_store.record_binding(binding)?;
+        self.fire_session_start_hooks(&session.session_id, task_id);
         Ok(session)
+    }
+
+    fn fire_session_start_hooks(&self, session_id: &str, task_id: &TaskId) {
+        let ws = self.engine.resolve_effective_workspace(Some(session_id));
+        if let Ok(hooks) = self.engine.hook_engine(ws.as_deref()) {
+            let _ = hooks.run_session_start(
+                session_id,
+                serde_json::json!({ "task_id": task_id.as_str() }),
+            );
+        }
+    }
+
+    fn fire_turn_end_hooks(&self, session_id: &str, turn_id: &str, status: &AgentRunStatus) {
+        let ws = self.engine.resolve_effective_workspace(Some(session_id));
+        if let Ok(hooks) = self.engine.hook_engine(ws.as_deref()) {
+            let _ = hooks.run_turn_end(
+                session_id,
+                turn_id,
+                serde_json::json!({ "status": format!("{status:?}") }),
+            );
+        }
     }
 
     pub fn run_task_prompt(
@@ -129,22 +214,63 @@ impl<'a> LiliaTaskBridge<'a> {
         task_id: &TaskId,
         prompt: &str,
     ) -> Result<AgentRunResult, HarnessError> {
-        if prompt.trim().is_empty() {
+        self.run_task_prompt_with_parts(task_id, prompt, Vec::new())
+    }
+
+    pub fn run_task_prompt_with_parts(
+        &self,
+        task_id: &TaskId,
+        prompt: &str,
+        parts: Vec<AgentContentPart>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        if prompt.trim().is_empty() && parts.is_empty() {
             return Err(HarnessError::Agent("task prompt must not be empty".into()));
         }
         let session = self.ensure_task_session(task_id)?;
-        let _ = self.auto_title_task_if_default(task_id, prompt);
-        let mut request =
-            AgentRunRequest::new(session.profile_id, vec![AgentMessage::user(prompt)]);
+        if !prompt.trim().is_empty() {
+            let _ = self.auto_title_task_if_default(task_id, prompt);
+        }
+        let mut user_message = AgentMessage::user(prompt).with_parts(parts);
+        let prefix_injections = self.engine.profile_system_injections(&session.profile_id);
+        if !prefix_injections.is_empty()
+            && let Ok(encoded) = serde_json::to_value(prefix_injections)
+        {
+            user_message.metadata = Some(serde_json::json!({
+                AGENT_MESSAGE_CONTEXT_INJECTIONS_META: encoded,
+            }));
+        }
+        let turn_id = format!("turn-{}", Uuid::new_v4());
+        let session_id = session.session_id.clone();
+        let mut request = AgentRunRequest::new(session.profile_id, vec![user_message]);
         request.session_id = Some(session.session_id);
-        request.turn_id = Some(format!("turn-{}", Uuid::new_v4()));
-        request.permission_mode = self.default_permission_mode;
+        request.turn_id = Some(turn_id.clone());
+        request.permission_mode = self.effective_permission_mode_for_task(task_id);
         request.stream = true;
         request.provider_hint = self.engine.default_provider_id();
         request.model = self.engine.active_default_model();
-        let result = self.engine.run_turn(request)?;
-        self.sync_task_status_from_run(task_id, &result.status)?;
-        Ok(result)
+        match self.engine.run_turn(request) {
+            Ok(result) => {
+                self.sync_task_status_from_run(task_id, &result.status)?;
+                if result.status == AgentRunStatus::Completed {
+                    self.maybe_auto_extract_memories(task_id, prompt, &result);
+                }
+                self.fire_turn_end_hooks(&session_id, &turn_id, &result.status);
+                Ok(result)
+            }
+            Err(err @ HarnessError::Cancelled { .. }) => {
+                let _ = self.sync_task_status_from_run(task_id, &AgentRunStatus::Cancelled);
+                self.fire_turn_end_hooks(&session_id, &turn_id, &AgentRunStatus::Cancelled);
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn run_prepared_turn(
+        &self,
+        prepared: &PreparedTaskTurn,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.run_task_prompt_with_parts(&prepared.task_id, &prepared.prompt, prepared.parts.clone())
     }
 
     pub fn rename_project(
@@ -188,6 +314,7 @@ impl<'a> LiliaTaskBridge<'a> {
                     .interrupt_session(binding.agent_session.as_str());
             }
         }
+        let _ = self.engine.plan_modes().remove_task(task_id);
         Ok(self.product_store.delete_task(task_id)?)
     }
 
@@ -219,7 +346,16 @@ impl<'a> LiliaTaskBridge<'a> {
             .interrupt_session(binding.agent_session.as_str())
     }
 
-    pub fn regenerate_last_reply(&self, task_id: &TaskId) -> Result<AgentRunResult, HarnessError> {
+    /// Phase 1 of streaming regenerate: forks/creates the target session truncated before
+    /// `user_turn_index` (or the last user turn when `None`) and rebinds `task_id` to it.
+    ///
+    /// Callers can subscribe to `prepared.session_id` before running `run_prepared_turn(&prepared)`
+    /// so live streaming events are received without loss.
+    pub fn prepare_regenerate_session(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: Option<usize>,
+    ) -> Result<PreparedTaskTurn, HarnessError> {
         let _ = self.product_store.get_task(task_id)?;
         let bindings = self.product_store.list_bindings_for_task(task_id)?;
         let binding = bindings.first().ok_or_else(|| {
@@ -235,22 +371,52 @@ impl<'a> LiliaTaskBridge<'a> {
             })
             .enumerate()
             .collect();
-        let Some((last_idx, last_prompt)) = user_messages.last() else {
+        if user_messages.is_empty() {
             return Err(HarnessError::Agent(
                 "no user message found to regenerate from".into(),
             ));
+        }
+        let target_idx = match user_turn_index {
+            Some(idx) if idx < user_messages.len() => idx,
+            Some(idx) => {
+                return Err(HarnessError::Agent(format!(
+                    "user turn index {idx} out of bounds ({} user turns)",
+                    user_messages.len()
+                )));
+            }
+            None => user_messages.len() - 1,
         };
-        self.edit_and_resend_user_message(task_id, *last_idx, last_prompt)
+        let prompt = user_messages[target_idx].1.clone();
+        let original_parts = session
+            .messages
+            .iter()
+            .filter(|msg| msg.role == AgentRole::User)
+            .nth(target_idx)
+            .map(|msg| msg.parts.clone())
+            .unwrap_or_default();
+        self.prepare_edit_session_with_parts(task_id, target_idx, &prompt, original_parts)
     }
 
-    pub fn edit_and_resend_user_message(
+    /// Phase 1 of streaming edit-and-resend: forks/creates the target session truncated before
+    /// `user_turn_index` and rebinds `task_id` to it.
+    pub fn prepare_edit_session(
         &self,
         task_id: &TaskId,
         user_turn_index: usize,
         new_prompt: &str,
-    ) -> Result<AgentRunResult, HarnessError> {
+    ) -> Result<PreparedTaskTurn, HarnessError> {
+        self.prepare_edit_session_with_parts(task_id, user_turn_index, new_prompt, Vec::new())
+    }
+
+    pub fn prepare_edit_session_with_parts(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: usize,
+        new_prompt: &str,
+        parts: Vec<AgentContentPart>,
+    ) -> Result<PreparedTaskTurn, HarnessError> {
         let trimmed = new_prompt.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && parts.is_empty() {
             return Err(HarnessError::Agent("task prompt must not be empty".into()));
         }
         let task = self.product_store.get_task(task_id)?;
@@ -259,6 +425,7 @@ impl<'a> LiliaTaskBridge<'a> {
             HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
         })?;
         let source = self.engine.get_session(binding.agent_session.as_str())?;
+        let target_profile_id = self.effective_profile_id_for_task(task_id);
 
         let user_turns: Vec<(u64, &str)> = source
             .events
@@ -298,42 +465,395 @@ impl<'a> LiliaTaskBridge<'a> {
         let replacement_session = match cut_seq {
             Some(seq) => {
                 let target_session_id = format!("sess-{}", Uuid::new_v4());
-                self.engine
-                    .fork_session(&source.session_id, &target_session_id, Some(seq))?
+                self.engine.fork_session_with_profile(
+                    &source.session_id,
+                    &target_session_id,
+                    Some(seq),
+                    Some(&target_profile_id),
+                )?
             }
             None => self
                 .engine
-                .create_session(&source.profile_id, Some(task.title.clone()))?,
+                .create_session(&target_profile_id, Some(task.title.clone()))?,
         };
 
         let replacement = AgentSessionBinding {
             binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
             task_id: task.id.clone(),
             conversation_id: binding.conversation_id.clone(),
-            agent_session: AgentSessionRef::new(replacement_session.session_id)?,
+            agent_session: AgentSessionRef::new(replacement_session.session_id.clone())?,
             profile_id: Some(replacement_session.profile_id),
             revision: ProductRevision::INITIAL,
         };
         self.product_store.replace_binding_for_task(replacement)?;
-        self.run_task_prompt(task_id, trimmed)
+
+        Ok(PreparedTaskTurn {
+            task_id: task.id,
+            session_id: replacement_session.session_id,
+            prompt: trimmed.to_owned(),
+            parts,
+            user_turn_index,
+        })
+    }
+
+    pub fn regenerate_last_reply(&self, task_id: &TaskId) -> Result<AgentRunResult, HarnessError> {
+        let prepared = self.prepare_regenerate_session(task_id, None)?;
+        self.run_prepared_turn(&prepared)
+    }
+
+    pub fn regenerate_from_user_turn(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: usize,
+    ) -> Result<AgentRunResult, HarnessError> {
+        let prepared = self.prepare_regenerate_session(task_id, Some(user_turn_index))?;
+        self.run_prepared_turn(&prepared)
+    }
+
+    pub fn edit_and_resend_user_message(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: usize,
+        new_prompt: &str,
+    ) -> Result<AgentRunResult, HarnessError> {
+        let prepared = self.prepare_edit_session(task_id, user_turn_index, new_prompt)?;
+        self.run_prepared_turn(&prepared)
+    }
+
+    pub fn edit_and_resend_user_message_with_parts(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: usize,
+        new_prompt: &str,
+        parts: Vec<AgentContentPart>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        let prepared =
+            self.prepare_edit_session_with_parts(task_id, user_turn_index, new_prompt, parts)?;
+        self.run_prepared_turn(&prepared)
+    }
+
+    /// Creates a new [`ProductTask`] in `product.db` bound to a forked Mutsuki session.
+    ///
+    /// When `at_user_turn_index` is `Some(idx)`, forks through (inclusive of) user turn `idx`.
+    /// When `None`, forks the full conversation history.
+    pub fn fork_task(
+        &self,
+        task_id: &TaskId,
+        at_user_turn_index: Option<usize>,
+    ) -> Result<ProductTask, HarnessError> {
+        let source_task = self.product_store.get_task(task_id)?;
+        let bindings = self.product_store.list_bindings_for_task(task_id)?;
+        let source_plan_mode = self.is_task_plan_mode(task_id);
+        let fork_title = format!("{} (Fork)", source_task.title);
+
+        let forked_session = if let Some(binding) = bindings.first() {
+            let source = self.engine.get_session(binding.agent_session.as_str())?;
+            let cut_seq = match at_user_turn_index {
+                None => None,
+                Some(idx) => {
+                    let user_turns: Vec<&str> = source
+                        .events
+                        .iter()
+                        .filter_map(|env| match &env.event {
+                            AgentEvent::UserMessage { turn_id, .. } => Some(turn_id.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    if idx >= user_turns.len() {
+                        return Err(HarnessError::Agent(format!(
+                            "user turn index {idx} out of bounds ({} user turns)",
+                            user_turns.len()
+                        )));
+                    }
+                    let target_turn_id = user_turns[idx];
+                    let seq = source
+                        .events
+                        .iter()
+                        .filter(|env| {
+                            env.meta.turn_id.as_deref() == Some(target_turn_id)
+                                || match &env.event {
+                                    AgentEvent::UserMessage { turn_id, .. }
+                                    | AgentEvent::TurnState { turn_id, .. }
+                                    | AgentEvent::FinalResponse { turn_id, .. } => {
+                                        turn_id.as_str() == target_turn_id
+                                    }
+                                    _ => false,
+                                }
+                        })
+                        .map(|env| env.sequence)
+                        .max()
+                        .ok_or_else(|| {
+                            HarnessError::Agent(format!(
+                                "unable to locate turn `{target_turn_id}` boundary for fork"
+                            ))
+                        })?;
+                    Some(seq)
+                }
+            };
+            let target_session_id = format!("sess-fork-{}", Uuid::new_v4());
+            let target_profile_id = if source_plan_mode {
+                plan_profile_id_for(self.default_profile_id.as_ref())
+            } else {
+                self.default_profile_id.as_ref().to_owned()
+            };
+            Some(self.engine.fork_session_with_profile(
+                &source.session_id,
+                &target_session_id,
+                cut_seq,
+                Some(&target_profile_id),
+            )?)
+        } else {
+            if let Some(idx) = at_user_turn_index {
+                return Err(HarnessError::Agent(format!(
+                    "user turn index {idx} out of bounds (task `{task_id}` has no bound session)"
+                )));
+            }
+            None
+        };
+
+        let new_task = self.create_task(source_task.project_id.as_ref(), &fork_title)?;
+        if source_plan_mode {
+            let _ = self.engine.plan_modes().set_enabled(&new_task.id, true);
+        }
+        if let Some(session) = forked_session {
+            let binding = AgentSessionBinding {
+                binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
+                task_id: new_task.id.clone(),
+                conversation_id: None,
+                agent_session: AgentSessionRef::new(session.session_id)?,
+                profile_id: Some(session.profile_id),
+                revision: ProductRevision::INITIAL,
+            };
+            self.product_store.record_binding(binding)?;
+        }
+        Ok(new_task)
+    }
+
+    /// Compacts earlier turns of `task_id`'s session into a concise summary message inside a new
+    /// forked session while preserving recent turns and leaving the original session intact in
+    /// durable storage.
+    pub fn compact_task_session(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<ContextCompactionReport, HarnessError> {
+        self.compact_task_session_with_options(task_id, ContextCompactionOptions::default())
+    }
+
+    pub fn compact_task_session_with_options(
+        &self,
+        task_id: &TaskId,
+        options: ContextCompactionOptions,
+    ) -> Result<ContextCompactionReport, HarnessError> {
+        let task = self.product_store.get_task(task_id)?;
+        let bindings = self.product_store.list_bindings_for_task(task_id)?;
+        let binding = bindings.first().ok_or_else(|| {
+            HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
+        })?;
+        let source = self.engine.get_session(binding.agent_session.as_str())?;
+        let original_message_count = source.messages.len();
+        let original_estimated_tokens = estimate_messages_tokens(&source.messages);
+
+        let Some(split) = partition_session_for_compaction(&source, options.keep_recent_turns)
+        else {
+            let turn_count = source
+                .messages
+                .iter()
+                .filter(|m| m.role == AgentRole::User)
+                .count();
+            return Ok(ContextCompactionReport {
+                task_id: task.id,
+                source_session_id: source.session_id.clone(),
+                compacted_session_id: source.session_id,
+                compacted: false,
+                summarized_turns: 0,
+                preserved_turns: turn_count,
+                original_message_count,
+                compacted_message_count: original_message_count,
+                original_estimated_tokens,
+                compacted_estimated_tokens: original_estimated_tokens,
+                summary: String::new(),
+            });
+        };
+
+        let target_profile_id = self.effective_profile_id_for_task(task_id);
+        let summary = if options.use_model_summary && self.engine.has_registered_provider() {
+            let prompt =
+                build_model_compaction_prompt(&split.earlier_messages, options.max_summary_chars);
+            self.engine
+                .summarize_messages_with_model(&target_profile_id, &prompt)
+                .ok()
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| {
+                    build_deterministic_summary(&split.earlier_messages, options.max_summary_chars)
+                })
+        } else {
+            build_deterministic_summary(&split.earlier_messages, options.max_summary_chars)
+        };
+
+        let summary_msg = build_compaction_summary_message(
+            &source.session_id,
+            split.summarized_turns,
+            split.preserved_turns,
+            original_message_count,
+            &summary,
+        );
+        let mut compacted_messages = Vec::with_capacity(split.recent_messages.len() + 1);
+        compacted_messages.push(summary_msg);
+        compacted_messages.extend(split.recent_messages);
+
+        let compacted_events = build_compacted_events(
+            "pending",
+            &source.session_id,
+            split.summarized_turns,
+            &summary,
+            &split.recent_events,
+        );
+        let compacted_estimated_tokens = estimate_messages_tokens(&compacted_messages);
+        let compacted_message_count = compacted_messages.len();
+
+        let compacted_session = self.engine.create_compacted_session(
+            &target_profile_id,
+            source.title.clone().or_else(|| Some(task.title.clone())),
+            compacted_messages,
+            compacted_events,
+        )?;
+
+        let replacement = AgentSessionBinding {
+            binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
+            task_id: task.id.clone(),
+            conversation_id: binding.conversation_id.clone(),
+            agent_session: AgentSessionRef::new(compacted_session.session_id.clone())?,
+            profile_id: Some(compacted_session.profile_id),
+            revision: ProductRevision::INITIAL,
+        };
+        self.product_store.replace_binding_for_task(replacement)?;
+
+        Ok(ContextCompactionReport {
+            task_id: task.id,
+            source_session_id: source.session_id,
+            compacted_session_id: compacted_session.session_id,
+            compacted: true,
+            summarized_turns: split.summarized_turns,
+            preserved_turns: split.preserved_turns,
+            original_message_count,
+            compacted_message_count,
+            original_estimated_tokens,
+            compacted_estimated_tokens,
+            summary,
+        })
     }
 
     pub fn submit_task_approval(
         &self,
         task_id: &TaskId,
         turn_id: &str,
-        decisions: Vec<PermissionDecision>,
+        mut decisions: Vec<PermissionDecision>,
     ) -> Result<AgentRunResult, HarnessError> {
         let _ = self.product_store.get_task(task_id)?;
         let bindings = self.product_store.list_bindings_for_task(task_id)?;
-        let binding = bindings.first().ok_or_else(|| {
-            HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
-        })?;
-        let result =
-            self.engine
-                .resolve_approval(binding.agent_session.as_str(), turn_id, decisions)?;
-        self.sync_task_status_from_run(task_id, &result.status)?;
-        Ok(result)
+        let old_session_id = bindings
+            .first()
+            .ok_or_else(|| {
+                HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
+            })?
+            .agent_session
+            .as_str()
+            .to_owned();
+        let session = self.ensure_task_session(task_id)?;
+        if session.session_id != old_session_id {
+            for decision in &mut decisions {
+                if decision.session_id == old_session_id {
+                    decision.session_id = session.session_id.clone();
+                }
+            }
+        }
+        let permission_mode = self.effective_permission_mode_for_task(task_id);
+        match self.engine.resolve_approval_with_profile(
+            &session.session_id,
+            &session.profile_id,
+            turn_id,
+            decisions,
+            permission_mode,
+        ) {
+            Ok(result) => {
+                self.sync_task_status_from_run(task_id, &result.status)?;
+                Ok(result)
+            }
+            Err(err @ HarnessError::Cancelled { .. }) => {
+                let _ = self.sync_task_status_from_run(task_id, &AgentRunStatus::Cancelled);
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn task_pending_interactions(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<InteractionRequest>, HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        let bindings = self.product_store.list_bindings_for_task(task_id)?;
+        let Some(binding) = bindings.first() else {
+            return Ok(Vec::new());
+        };
+        self.engine
+            .pending_interactions(binding.agent_session.as_str())
+    }
+
+    pub fn submit_task_interaction(
+        &self,
+        task_id: &TaskId,
+        turn_id: &str,
+        mut resolutions: Vec<InteractionResolution>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        let bindings = self.product_store.list_bindings_for_task(task_id)?;
+        let old_session_id = bindings
+            .first()
+            .ok_or_else(|| {
+                HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
+            })?
+            .agent_session
+            .as_str()
+            .to_owned();
+
+        // If any resolution approves a submitted plan (`PlanConfirm` / `submit_plan`), exit
+        // Plan Mode BEFORE rebinding so the resumed turn immediately switches to the active
+        // execution profile and unlocks mutating tools.
+        let pending = self.engine.pending_interactions(&old_session_id)?;
+        if resolutions
+            .iter()
+            .any(|res| resolution_approves_plan(&pending, res))
+        {
+            self.engine.plan_modes().set_enabled(task_id, false)?;
+        }
+
+        let session = self.ensure_task_session(task_id)?;
+        if session.session_id != old_session_id {
+            for res in &mut resolutions {
+                if res.session_id == old_session_id {
+                    res.session_id = session.session_id.clone();
+                }
+            }
+        }
+        let permission_mode = self.effective_permission_mode_for_task(task_id);
+        match self.engine.resolve_interaction_with_profile(
+            &session.session_id,
+            &session.profile_id,
+            turn_id,
+            resolutions,
+            permission_mode,
+        ) {
+            Ok(result) => {
+                self.sync_task_status_from_run(task_id, &result.status)?;
+                Ok(result)
+            }
+            Err(err @ HarnessError::Cancelled { .. }) => {
+                let _ = self.sync_task_status_from_run(task_id, &AgentRunStatus::Cancelled);
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn has_registered_provider(&self) -> bool {
@@ -378,6 +898,55 @@ impl<'a> LiliaTaskBridge<'a> {
             return Ok(Vec::new());
         };
         self.engine.subagents(binding.agent_session.as_str())
+    }
+
+    pub fn abort_subagent(
+        &self,
+        task_id: &TaskId,
+        subagent_id: &str,
+    ) -> Result<bool, HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        let bindings = self.product_store.list_bindings_for_task(task_id)?;
+        let Some(binding) = bindings.first() else {
+            return Ok(false);
+        };
+        self.engine
+            .abort_subagent(binding.agent_session.as_str(), subagent_id)
+    }
+
+    pub fn spawn_subagent(
+        &self,
+        task_id: &TaskId,
+        request: SubagentSpawnRequest,
+    ) -> Result<SubagentExecutionResult, HarnessError> {
+        let session = self.ensure_task_session(task_id)?;
+        let permission_mode = self.effective_permission_mode_for_task(task_id);
+        self.engine
+            .spawn_subagent(&session.session_id, permission_mode, request)
+    }
+
+    fn maybe_auto_extract_memories(&self, task_id: &TaskId, prompt: &str, result: &AgentRunResult) {
+        let Some(memory_svc) = self.engine.memory_service() else {
+            return;
+        };
+        let project_id = self
+            .product_store
+            .get_task(task_id)
+            .ok()
+            .and_then(|task| task.project_id.map(|pid| pid.as_str().to_owned()));
+        let assistant_reply = result
+            .messages
+            .iter()
+            .rev()
+            .find(|msg| msg.role == AgentRole::Assistant && !msg.content.trim().is_empty())
+            .map(|msg| msg.content.as_str())
+            .unwrap_or("");
+        let _ = memory_svc.extract_and_persist_from_turn(
+            project_id.as_deref(),
+            Some(task_id.as_str()),
+            prompt,
+            assistant_reply,
+        );
     }
 
     fn sync_task_status_from_run(

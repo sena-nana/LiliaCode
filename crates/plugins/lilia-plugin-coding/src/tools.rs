@@ -104,7 +104,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
         ),
         routed_tool(
             "coding.code_index",
-            "Index Rust, Markdown, and TOML symbols inside the workspace with optional query and path prefix",
+            "Index multi-language symbols (Rust, TypeScript/TSX, JavaScript/JSX, Python, Go via tree-sitter AST, plus Markdown and TOML) inside the workspace",
             ToolSideEffect::WorkspaceRead,
             false,
             json!({
@@ -113,6 +113,68 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                     "query": { "type": "string" },
                     "path_prefix": { "type": "string" },
                     "max_results": { "type": "integer", "minimum": 1 }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        routed_tool(
+            "coding.lsp_diagnostics",
+            "Query Language Server Protocol diagnostics for a workspace file (or all open workspace files)",
+            ToolSideEffect::WorkspaceRead,
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        routed_tool(
+            "coding.lsp_definition",
+            "Resolve LSP go-to-definition locations for a symbol at 0-based (line, character)",
+            ToolSideEffect::WorkspaceRead,
+            false,
+            json!({
+                "type": "object",
+                "required": ["path", "line", "character"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "line": { "type": "integer", "minimum": 0 },
+                    "character": { "type": "integer", "minimum": 0 }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        routed_tool(
+            "coding.lsp_references",
+            "Find LSP symbol references at 0-based (line, character)",
+            ToolSideEffect::WorkspaceRead,
+            false,
+            json!({
+                "type": "object",
+                "required": ["path", "line", "character"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "line": { "type": "integer", "minimum": 0 },
+                    "character": { "type": "integer", "minimum": 0 },
+                    "include_declaration": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        routed_tool(
+            "coding.lsp_hover",
+            "Inspect LSP hover documentation and type information at 0-based (line, character)",
+            ToolSideEffect::WorkspaceRead,
+            false,
+            json!({
+                "type": "object",
+                "required": ["path", "line", "character"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "line": { "type": "integer", "minimum": 0 },
+                    "character": { "type": "integer", "minimum": 0 }
                 },
                 "additionalProperties": false
             }),
@@ -293,6 +355,45 @@ pub fn execute_tool_request(
             )
             .map_err(coding_to_agent_error)?;
             serialize_tool_output(indexed)
+        }
+        "coding.lsp_diagnostics" => {
+            let path = optional_string(input, "path")?;
+            let diagnostics = config
+                .lsp_manager()
+                .diagnostics(sandbox, path.as_deref())
+                .map_err(coding_to_agent_error)?;
+            serialize_tool_output(json!({ "files": diagnostics }))
+        }
+        "coding.lsp_definition" => {
+            let path = required_non_empty_string(input, "path")?;
+            let line = required_u32(input, "line")?;
+            let character = required_u32(input, "character")?;
+            let locations = config
+                .lsp_manager()
+                .definition(sandbox, &path, line, character)
+                .map_err(coding_to_agent_error)?;
+            serialize_tool_output(json!({ "locations": locations }))
+        }
+        "coding.lsp_references" => {
+            let path = required_non_empty_string(input, "path")?;
+            let line = required_u32(input, "line")?;
+            let character = required_u32(input, "character")?;
+            let include_declaration = optional_bool(input, "include_declaration")?.unwrap_or(true);
+            let locations = config
+                .lsp_manager()
+                .references(sandbox, &path, line, character, include_declaration)
+                .map_err(coding_to_agent_error)?;
+            serialize_tool_output(json!({ "locations": locations }))
+        }
+        "coding.lsp_hover" => {
+            let path = required_non_empty_string(input, "path")?;
+            let line = required_u32(input, "line")?;
+            let character = required_u32(input, "character")?;
+            let hover = config
+                .lsp_manager()
+                .hover(sandbox, &path, line, character)
+                .map_err(coding_to_agent_error)?;
+            serialize_tool_output(json!({ "hover": hover }))
         }
         "coding.apply_patch" => {
             validate_write_approval(request)?;
@@ -749,6 +850,37 @@ fn optional_positive_usize(input: &Map<String, Value>, field: &str) -> AgentResu
         Some(Value::Null) | None => Ok(None),
         Some(_) => Err(AgentError::invalid_input(format!(
             "tool input `{field}` must be an integer"
+        ))),
+    }
+}
+
+fn required_u32(input: &Map<String, Value>, field: &str) -> AgentResult<u32> {
+    match input.get(field) {
+        Some(Value::Number(value)) => {
+            let parsed = value.as_u64().ok_or_else(|| {
+                AgentError::invalid_input(format!(
+                    "tool input `{field}` must be a non-negative integer"
+                ))
+            })?;
+            u32::try_from(parsed).map_err(|_| {
+                AgentError::invalid_input(format!("tool input `{field}` exceeds u32 range"))
+            })
+        }
+        Some(_) => Err(AgentError::invalid_input(format!(
+            "tool input `{field}` must be a non-negative integer"
+        ))),
+        None => Err(AgentError::invalid_input(format!(
+            "tool input requires `{field}`"
+        ))),
+    }
+}
+
+fn optional_bool(input: &Map<String, Value>, field: &str) -> AgentResult<Option<bool>> {
+    match input.get(field) {
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err(AgentError::invalid_input(format!(
+            "tool input `{field}` must be a boolean"
         ))),
     }
 }

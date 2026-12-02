@@ -1,8 +1,11 @@
 use std::fmt;
+use std::sync::Arc;
 
 use lilia_contracts::ProductError;
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+use crate::manager::RemoteControlManager;
 
 /// Current Lilia remote-control wire protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -18,6 +21,19 @@ pub const DEFAULT_PC_NAME: &str = "Lilia PC";
 
 /// Default pairing ticket lifetime (10 minutes).
 pub const DEFAULT_PAIRING_TTL_MS: u64 = 600_000;
+
+/// Default replay window accepted for HMAC-signed remote requests (5 minutes).
+pub const DEFAULT_REPLAY_WINDOW_MS: u64 = 300_000;
+
+/// Default heartbeat interval for SSE `/events` keep-alive frames (15 seconds).
+pub const DEFAULT_SSE_HEARTBEAT_MS: u64 = 15_000;
+
+/// Lowercase HTTP header names for remote bridge authentication and SSE resume.
+pub const HEADER_AUTHORIZATION: &str = "authorization";
+pub const HEADER_TIMESTAMP: &str = "x-lilia-timestamp";
+pub const HEADER_SIGNATURE: &str = "x-lilia-signature";
+pub const HEADER_DEVICE_ID: &str = "x-lilia-device-id";
+pub const HEADER_LAST_EVENT_ID: &str = "last-event-id";
 
 /// Contract command identifiers matching `remote-control-command-contract.json`.
 pub const CMD_STATUS: &str = "remote_control_status";
@@ -54,9 +70,14 @@ impl RemoteError {
         Self::new("invalidRequest", message, false)
     }
 
-    /// Creates a non-retryable `unauthorized` error.
+    /// Creates a non-retryable `unauthorized` error (HTTP 401).
     pub fn unauthorized(message: impl Into<String>) -> Self {
         Self::new("unauthorized", message, false)
+    }
+
+    /// Creates a non-retryable `forbidden` error (HTTP 403, e.g. revoked device).
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new("forbidden", message, false)
     }
 
     /// Creates an `unavailable` error (e.g. when the PC host is disabled).
@@ -98,7 +119,7 @@ impl From<RemoteError> for ProductError {
                 field: "remote".to_string(),
                 message: err.message,
             },
-            "unauthorized" => Self::PermissionDenied {
+            "unauthorized" | "forbidden" => Self::PermissionDenied {
                 message: err.message,
             },
             "notFound" => Self::NotFound {
@@ -135,6 +156,12 @@ pub struct RemoteCapabilities {
     pub supports_agent_wire: bool,
     pub supports_session_fork: bool,
     pub supports_process_session: bool,
+    #[serde(default = "default_true")]
+    pub supports_sse_events: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for RemoteCapabilities {
@@ -149,11 +176,12 @@ impl Default for RemoteCapabilities {
             supports_agent_wire: true,
             supports_session_fork: false,
             supports_process_session: false,
+            supports_sse_events: true,
         }
     }
 }
 
-/// Persisted record for a trusted paired Android device (stores SHA-256 hash only).
+/// Persisted record for a trusted paired Android device (stores SHA-256 hashes only).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedDeviceRecord {
     pub device_id: String,
@@ -161,6 +189,8 @@ pub struct PairedDeviceRecord {
     pub paired_at_unix_ms: u64,
     pub last_seen_unix_ms: u64,
     pub challenge_hash_sha256: String,
+    #[serde(default)]
+    pub token_hash_sha256: String,
 }
 
 impl PairedDeviceRecord {
@@ -183,6 +213,7 @@ impl fmt::Debug for PairedDeviceRecord {
             .field("paired_at_unix_ms", &self.paired_at_unix_ms)
             .field("last_seen_unix_ms", &self.last_seen_unix_ms)
             .field("challenge_hash_sha256", &"<redacted>")
+            .field("token_hash_sha256", &"<redacted>")
             .finish()
     }
 }
@@ -195,6 +226,65 @@ pub struct PairedDeviceSummary {
     pub device_name: String,
     pub paired_at_unix_ms: u64,
     pub last_seen_unix_ms: u64,
+}
+
+/// One-time credential grant returned on successful pairing (`POST /pair`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedDeviceGrant {
+    pub device: PairedDeviceSummary,
+    pub auth_token: String,
+}
+
+impl fmt::Debug for PairedDeviceGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairedDeviceGrant")
+            .field("device", &self.device)
+            .field("auth_token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Extracted authentication headers for `/dispatch` and `/events` requests.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RemoteAuthHeaders {
+    pub bearer_token: Option<String>,
+    pub timestamp_ms: Option<String>,
+    pub signature: Option<String>,
+    pub device_id: Option<String>,
+}
+
+impl fmt::Debug for RemoteAuthHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteAuthHeaders")
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("timestamp_ms", &self.timestamp_ms)
+            .field("signature", &self.signature.as_ref().map(|_| "<redacted>"))
+            .field("device_id", &self.device_id)
+            .finish()
+    }
+}
+
+/// Live event broadcast over the `GET /events` Server-Sent Events endpoint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteBridgeEvent {
+    pub id: u64,
+    pub event_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub timestamp_unix_ms: u64,
+    pub payload: serde_json::Value,
+}
+
+/// OS keep-awake controller hook attached to [`RemoteControlManager`].
+pub trait KeepAwakeBackend: Send + Sync + fmt::Debug {
+    fn set_awake(&self, active: bool) -> Result<(), RemoteError>;
 }
 
 /// Ephemeral in-memory pairing ticket held only while a pairing window is active.
@@ -325,6 +415,10 @@ pub trait RemoteCommandHandler: Send + Sync {
         device_id: &str,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, RemoteError>;
+
+    /// Optional lifecycle hook invoked when this handler is attached to a live remote bridge,
+    /// allowing the handler to publish live SSE events via `manager.publish_event(...)`.
+    fn on_bridge_attached(&self, _manager: &Arc<RemoteControlManager>) {}
 }
 
 impl<F> RemoteCommandHandler for F

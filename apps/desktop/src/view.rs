@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +12,9 @@ use nana_ui::runtime::{
 use nana_ui::theme::{ThemeAppearance, space};
 use nana_ui::{ButtonKind, Icon, RegionId};
 
-use crate::panels::{build_center_stage, build_left_rail, build_toast_overlay};
+use crate::panels::{
+    build_center_stage, build_command_palette_overlay, build_left_rail, build_toast_overlay,
+};
 use crate::store::{
     SettingsSection, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
     effective_open_right_cards,
@@ -51,6 +54,17 @@ pub enum DesktopMessage {
     RefreshWorkspaceFiles,
     ToggleDiffLayout,
     DismissToast,
+    ToggleCommandPalette,
+    CloseCommandPalette,
+    NavigateCommandPalette(i32),
+    ConfirmCommandPalette,
+    ExecuteCommandPaletteAction(ActionId),
+    PickComposerAttachments,
+    AttachComposerFiles(Vec<PathBuf>),
+    PasteClipboardAttachments,
+    RemoveComposerAttachment(String),
+    SelectMentionFile(String),
+    ExecuteSlashCommand(String),
     SetTheme(ThemeAppearance),
     ToggleSidebar,
     ToggleInspector,
@@ -88,16 +102,40 @@ pub enum DesktopMessage {
         task_id: String,
         status_note: Option<String>,
         error: Option<String>,
+        cancelled: bool,
     },
     StopGeneration,
+    TogglePlanMode,
+    CompactActiveSession,
+    ForkActiveSession,
     TimelineToggleExpand(String),
     TimelineInspect(String),
     TimelineQuote(String),
     TimelineCopy(String),
     TimelineRetry(String),
     TimelineRegenerate(String),
+    TimelineFork(String),
     TimelineStartEdit(String),
     CancelEditUserMessage,
+    ToggleAskUserOption {
+        interaction_id: String,
+        question_id: String,
+        value: String,
+        multi_select: bool,
+    },
+    SubmitAskUser {
+        interaction_id: String,
+    },
+    ApprovePlan {
+        interaction_id: String,
+    },
+    RevisePlan {
+        interaction_id: String,
+    },
+    CancelInteraction {
+        interaction_id: String,
+    },
+    ApplyLaunchRequest(lilia_platform::launcher::LaunchRequest),
     StartRenameProject(String),
     StartRenameTask(String),
     CommitRename,
@@ -119,6 +157,121 @@ pub enum DesktopMessage {
     RemoteStartPairing,
     RemoteCancelPairing,
     RemoteRevokeDevice(String),
+    SetDraftMcpTransport(&'static str),
+    SaveMcpServer,
+    EditMcpServer(String),
+    ToggleMcpServer {
+        name: String,
+        scope: String,
+        enabled: bool,
+    },
+    DeleteMcpServer {
+        name: String,
+        scope: String,
+    },
+    SetDraftHookEvent(&'static str),
+    SaveHookRule,
+    ToggleHookRule {
+        id: String,
+        scope: String,
+        enabled: bool,
+    },
+    DeleteHookRule {
+        id: String,
+        scope: String,
+    },
+    CreateGlobalSkill,
+    DeleteGlobalSkill(String),
+    UseSkillInComposer(String),
+    SelectWebSearchProvider(&'static str),
+    SaveWebSearchConfig,
+    // M9 Files editor
+    MarkWorkspaceFileDirty,
+    SaveWorkspaceFile,
+    ToggleNewFileForm,
+    CreateWorkspaceFile,
+    DeleteWorkspaceFile(String),
+    // M9 Diff review & commit
+    SetDiffViewStaged(bool),
+    GitStageFile(String),
+    GitUnstageFile(String),
+    GitDiscardFile(String),
+    GitStageHunk {
+        path: String,
+        hunk_index: usize,
+    },
+    GitUnstageHunk {
+        path: String,
+        hunk_index: usize,
+    },
+    GitRevertHunk {
+        path: String,
+        hunk_index: usize,
+    },
+    GitCommitChanges,
+    // M9 Dual-Track Terminal
+    SetTerminalSubtab(&'static str),
+    PtySpawnTab,
+    PtySelectTab(String),
+    PtyCloseTab(String),
+    PtySendInput {
+        session_id: String,
+        bytes: Vec<u8>,
+    },
+    PtySendCommandLine,
+    PtySendInterrupt,
+    PtyResize {
+        session_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    PtyOutputUpdated(String),
+    LiveTerminalChunkReceived {
+        call_id: String,
+        is_stderr: bool,
+        text: String,
+        elapsed_ms: u64,
+    },
+    CancelActiveAgentTerminal,
+    // M9 Browser controls & HostRequest approve
+    BrowserNewTab,
+    BrowserSelectTab(String),
+    BrowserHostNavigate,
+    BrowserHostBack(BrowserScope),
+    BrowserHostForward(BrowserScope),
+    BrowserHostReload(BrowserScope),
+    BrowserHostScreenshot(BrowserScope),
+    BrowserApproveHostRequest(u64),
+    BrowserUploadFilesPicked {
+        request_id: u64,
+        paths: Vec<String>,
+    },
+    // M10 Subagent abort, Memories, Automations, Legacy Import, System Tray
+    AbortSubagent(String),
+    SetDraftMemoryScope(&'static str),
+    SaveMemory,
+    DeleteMemory(String),
+    SaveAutomation,
+    ToggleAutomation {
+        id: String,
+        enabled: bool,
+    },
+    RunAutomationNow(String),
+    DeleteAutomation(String),
+    AutomationTickCompleted {
+        runs: Vec<lilia_harness::AutomationRunRecord>,
+        error: Option<String>,
+    },
+    SetDraftProfileBaseMode(&'static str),
+    SaveCustomProfile,
+    EditCustomProfile(String),
+    ActivateCustomProfile(String),
+    DeleteCustomProfile(String),
+    PickLegacyDbFile,
+    LegacyDbPicked(String),
+    PreviewLegacyImport,
+    ExecuteLegacyImport,
+    TrayEventReceived(lilia_platform::tray::TrayEvent),
     #[cfg(debug_assertions)]
     AgentDebug(crate::agent_debug::DebugRequestEnvelope),
 }
@@ -354,13 +507,25 @@ pub fn mount_workbench_view_with_handles(
             cx.dispatch_program_all(DesktopMessage::SetTheme(next));
         });
 
-        let title_trailing =
-            widget(Stack::row(space::SM).align(nana_ui::runtime::AlignSpec::Center))
-                .children((card_toggles, theme_toggle));
+        let palette_toggle = widget(
+            IconButton::new(nana_ui::icons_tabler::SEARCH, "命令面板")
+                .kind(ButtonKind::Text)
+                .size(ControlSize::Small)
+                .with_tooltip("命令面板 (Ctrl+K)"),
+        )
+        .on_cx(|_, _: &Activate, cx| {
+            cx.dispatch_program_all(DesktopMessage::ToggleCommandPalette);
+        });
+
+        let title_trailing = widget(
+            Stack::row(space::SM).align(nana_ui::runtime::AlignSpec::Center),
+        )
+        .children((palette_toggle, card_toggles, theme_toggle));
 
         let left_rail = build_left_rail(store);
         let center_stage = build_center_stage(store);
         let toast_overlay = build_toast_overlay(store);
+        let command_palette_overlay = build_command_palette_overlay(store);
 
         let mut shell_style = NodeStyle::default();
         {
@@ -398,7 +563,7 @@ pub fn mount_workbench_view_with_handles(
                     layout.position = PositionSpec::Relative;
                 }),
         )
-        .children((shell, toast_overlay));
+        .children((shell, command_palette_overlay, toast_overlay));
 
         with_refs(root, breadcrumb_ref)
     })?;

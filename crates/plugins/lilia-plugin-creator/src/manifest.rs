@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use lilia_plugin_workspace::WorkspaceSandbox;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::CreatorError;
 
@@ -13,9 +14,50 @@ pub const MANIFEST_FILE_NAME: &str = "manifest.json";
 pub const MIN_PLUGIN_ID_LEN: usize = 2;
 /// Maximum allowed length of a user plugin identifier.
 pub const MAX_PLUGIN_ID_LEN: usize = 48;
+/// Default timeout for process plugin RPC calls (10s).
+pub const DEFAULT_PLUGIN_RPC_TIMEOUT_MS: u64 = 10_000;
+
+/// Execution kind for a user plugin under `$LILIA_HOME/plugins/<plugin_id>/`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserPluginKind {
+    #[default]
+    RustCrate,
+    Process,
+}
+
+/// Process invocation entrypoint for runnable user plugins (compiled binary or OS script).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserPluginEntrypoint {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_plugin_rpc_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+/// Tool schema advertised by a user plugin (via manifest or runtime `tools/list`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UserPluginToolSpec {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_tool_schema")]
+    pub input_schema: Value,
+    #[serde(default)]
+    pub requires_approval: bool,
+}
+
+fn default_tool_schema() -> Value {
+    json!({ "type": "object", "properties": {}, "additionalProperties": true })
+}
+
+const fn default_plugin_rpc_timeout_ms() -> u64 {
+    DEFAULT_PLUGIN_RPC_TIMEOUT_MS
+}
 
 /// Declarative manifest describing a user plugin stored under `$LILIA_HOME/plugins/<plugin_id>/`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UserPluginManifest {
     pub plugin_id: String,
     pub name: String,
@@ -26,6 +68,12 @@ pub struct UserPluginManifest {
     pub tools: Vec<String>,
     #[serde(default)]
     pub context_providers: Vec<String>,
+    #[serde(default)]
+    pub kind: UserPluginKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<UserPluginEntrypoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_specs: Vec<UserPluginToolSpec>,
 }
 
 /// Summary view of a discovered user plugin directory and its validation status.

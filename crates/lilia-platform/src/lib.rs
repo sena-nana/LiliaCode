@@ -10,10 +10,15 @@ pub mod credential;
 pub mod dialog;
 pub mod launcher;
 pub mod power;
+pub mod tray;
 
 mod error;
 
 pub use clipboard::ClipboardImage;
-pub use credential::CredentialEntry;
+pub use credential::{
+    CredentialEntry, DEFAULT_CREDENTIAL_SERVICE, delete_secret, has_secret, read_secret,
+    store_secret,
+};
 pub use dialog::{FileDialogRequest, FileFilter};
 pub use error::{PlatformError, PlatformResult};
+pub use tray::{SystemTrayConfig, SystemTrayGuard, SystemTrayHandle, SystemTrayStatus, TrayEvent};

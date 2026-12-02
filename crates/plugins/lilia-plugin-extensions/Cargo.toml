@@ -1,0 +1,21 @@
+[package]
+name = "lilia-plugin-extensions"
+description = "LiliaCode Skills (SKILL.md) loader, lilia.context.skills provider, and Lifecycle Hooks engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lilia-plugin-workspace = { workspace = true }
+lilia-storage = { workspace = true }
+mutsuki-agent-contracts = { workspace = true }
+mutsuki-agent-sdk = { workspace = true }
+mutsuki-runtime-contracts = { workspace = true }
+mutsuki-runtime-sdk = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -11,9 +11,12 @@ lilia-platform = { workspace = true }
 lilia-plugin-browser = { workspace = true }
 lilia-plugin-coding = { workspace = true }
 lilia-plugin-creator = { workspace = true }
+lilia-plugin-extensions = { workspace = true }
+lilia-plugin-mcp = { workspace = true }
 lilia-plugin-ptc = { workspace = true }
 lilia-plugin-remote = { workspace = true }
 lilia-plugin-terminal = { workspace = true }
+lilia-plugin-web = { workspace = true }
 lilia-plugin-workspace = { workspace = true }
 lilia-storage = { workspace = true }
 mutsuki-agent-adapter-api = { workspace = true }

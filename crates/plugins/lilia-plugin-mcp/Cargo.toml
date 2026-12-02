@@ -1,0 +1,22 @@
+[package]
+name = "lilia-plugin-mcp"
+description = "LiliaCode MCP JSON-RPC 2.0 client (stdio + Streamable HTTP/SSE) and Mutsuki tools bridge plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lilia-platform = { workspace = true }
+lilia-storage = { workspace = true }
+mutsuki-agent-contracts = { workspace = true }
+mutsuki-agent-sdk = { workspace = true }
+mutsuki-runtime-contracts = { workspace = true }
+mutsuki-runtime-sdk = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

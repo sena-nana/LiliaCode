@@ -17,9 +17,10 @@ use mutsuki_runtime_sdk::{
 use serde_json::{Map, Value, json};
 
 use crate::introspect::{RuntimeIntrospection, inspect_runtime};
-use crate::reload::reload_user_plugin;
+use crate::manifest::UserPluginKind;
+use crate::reload::{ReloadOptions, reload_user_plugin_live};
 use crate::scaffold::{ScaffoldPluginRequest, scaffold_user_plugin};
-use crate::validate::validate_user_plugin;
+use crate::validate::{ValidationOptions, validate_user_plugin_with_options};
 use crate::{CreatorError, CreatorPluginConfig};
 
 /// Mutsuki plugin ID for LiliaCode creator tools.
@@ -59,21 +60,23 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
         ),
         routed_tool(
             "creator.validate_plugin",
-            "Validate a user plugin directory under $LILIA_HOME/plugins/<plugin_id>",
+            "Validate a user plugin directory under $LILIA_HOME/plugins/<plugin_id> with optional real build and live conformance checks",
             ToolSideEffect::WorkspaceRead,
             false,
             json!({
                 "type": "object",
                 "required": ["plugin_id"],
                 "properties": {
-                    "plugin_id": { "type": "string" }
+                    "plugin_id": { "type": "string" },
+                    "run_build_check": { "type": "boolean" },
+                    "run_conformance_check": { "type": "boolean" }
                 },
                 "additionalProperties": false
             }),
         ),
         routed_tool(
             "creator.scaffold_plugin",
-            "Scaffold a minimal Mutsuki Rust user plugin under $LILIA_HOME/plugins/<plugin_id> (requires approval)",
+            "Scaffold a Mutsuki Rust or runnable Process user plugin under $LILIA_HOME/plugins/<plugin_id> (requires approval)",
             ToolSideEffect::WorkspaceWrite,
             true,
             json!({
@@ -83,21 +86,24 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                     "plugin_id": { "type": "string" },
                     "name": { "type": "string" },
                     "description": { "type": "string" },
-                    "tool_name": { "type": "string" }
+                    "tool_name": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["rust_crate", "process"] }
                 },
                 "additionalProperties": false
             }),
         ),
         routed_tool(
             "creator.reload_plan",
-            "Validate and atomically activate/reload a user plugin child scope in Mutsuki PluginScopeManager (requires approval)",
+            "Validate, run conformance checks, register tools, and atomically activate/hot-reload a user plugin with automatic rollback on failure (requires approval)",
             ToolSideEffect::WorkspaceWrite,
             true,
             json!({
                 "type": "object",
                 "required": ["plugin_id"],
                 "properties": {
-                    "plugin_id": { "type": "string" }
+                    "plugin_id": { "type": "string" },
+                    "run_build_check": { "type": "boolean" },
+                    "run_conformance_check": { "type": "boolean" }
                 },
                 "additionalProperties": false
             }),
@@ -202,8 +208,15 @@ pub fn execute_tool_request(
         }
         "creator.validate_plugin" => {
             let plugin_id = required_non_empty_string(input, "plugin_id")?;
-            let report = validate_user_plugin(&config.plugins_root, &plugin_id)
-                .map_err(creator_to_agent_error)?;
+            let options = ValidationOptions {
+                run_build_check: optional_bool(input, "run_build_check")?.unwrap_or(false),
+                run_conformance_check: optional_bool(input, "run_conformance_check")?
+                    .unwrap_or(false),
+                ..ValidationOptions::default()
+            };
+            let report =
+                validate_user_plugin_with_options(&config.plugins_root, &plugin_id, &options)
+                    .map_err(creator_to_agent_error)?;
             serialize_tool_output(report)
         }
         "creator.scaffold_plugin" => {
@@ -212,11 +225,21 @@ pub fn execute_tool_request(
             let name = required_non_empty_string(input, "name")?;
             let description = required_non_empty_string(input, "description")?;
             let tool_name = optional_string(input, "tool_name")?;
+            let kind = match optional_string(input, "kind")?.as_deref() {
+                None | Some("rust_crate") => UserPluginKind::RustCrate,
+                Some("process") => UserPluginKind::Process,
+                Some(other) => {
+                    return Err(AgentError::invalid_input(format!(
+                        "unsupported plugin kind `{other}`; expected `rust_crate` or `process`"
+                    )));
+                }
+            };
             let scaffold_req = ScaffoldPluginRequest {
                 plugin_id,
                 name,
                 description,
                 tool_name,
+                kind,
             };
             let result = scaffold_user_plugin(&config.plugins_root, &scaffold_req)
                 .map_err(creator_to_agent_error)?;
@@ -225,13 +248,13 @@ pub fn execute_tool_request(
         "creator.reload_plan" => {
             validate_write_approval(request)?;
             let plugin_id = required_non_empty_string(input, "plugin_id")?;
-            let receipt = reload_user_plugin(
-                &config.scope_manager,
-                &config.root_scope,
-                &config.plugins_root,
-                &plugin_id,
-            )
-            .map_err(creator_to_agent_error)?;
+            let options = ReloadOptions {
+                run_build_check: optional_bool(input, "run_build_check")?.unwrap_or(false),
+                run_conformance_check: optional_bool(input, "run_conformance_check")?
+                    .unwrap_or(true),
+            };
+            let receipt = reload_user_plugin_live(config, &plugin_id, &options)
+                .map_err(creator_to_agent_error)?;
             serialize_tool_output(receipt)
         }
         other => Err(AgentError::not_found(format!(
@@ -534,6 +557,16 @@ fn optional_string(input: &Map<String, Value>, field: &str) -> AgentResult<Optio
         Some(Value::Null) | None => Ok(None),
         Some(_) => Err(AgentError::invalid_input(format!(
             "tool input `{field}` must be a string"
+        ))),
+    }
+}
+
+fn optional_bool(input: &Map<String, Value>, field: &str) -> AgentResult<Option<bool>> {
+    match input.get(field) {
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err(AgentError::invalid_input(format!(
+            "tool input `{field}` must be a boolean"
         ))),
     }
 }

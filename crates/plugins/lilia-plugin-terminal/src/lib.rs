@@ -1,4 +1,5 @@
 pub mod env;
+pub mod pty;
 pub mod runner;
 pub mod tools;
 
@@ -12,10 +13,19 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use env::{SAFE_ENV_VARS, filter_environment, filtered_environment, is_secret_env_key};
-pub use runner::run_sandboxed_command;
+pub use pty::{
+    DEFAULT_PTY_SCROLLBACK_BYTES, PtyOutputChunk, PtyOutputSubscription, PtySessionInfo,
+    PtySessionManager,
+};
+pub use runner::{
+    TerminalCancelToken, TerminalStreamChunk, TerminalStreamKind, run_sandboxed_command,
+    run_sandboxed_command_streaming,
+};
 pub use tools::{
-    PLUGIN_ID, TERMINAL_EXEC_TOOL_NAME, TERMINAL_TOOL_PROTOCOL, TOOLS_RUNNER_ID,
-    TerminalToolProtocol, TerminalToolRunner, execute_tool_request, tool_descriptors, tools_plugin,
+    ActiveExecutionGuard, PLUGIN_ID, TERMINAL_EXEC_TOOL_NAME, TERMINAL_TOOL_PROTOCOL,
+    TOOLS_RUNNER_ID, TerminalExecutionTracker, TerminalStreamListener, TerminalToolProtocol,
+    TerminalToolRunner, execute_tool_request, execute_tool_request_with_cancel, tool_descriptors,
+    tools_plugin,
 };
 
 /// Default per-command wall-clock timeout (30 seconds).
@@ -36,6 +46,10 @@ pub enum TerminalError {
         #[source]
         source: std::io::Error,
     },
+    #[error("PTY session `{0}` not found")]
+    SessionNotFound(String),
+    #[error("PTY error: {0}")]
+    Pty(String),
     #[error("terminal I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -46,6 +60,8 @@ impl TerminalError {
             Self::InvalidInput(_) => "agent.invalid_input",
             Self::Workspace(err) => err.code(),
             Self::Spawn { .. } => "terminal.spawn_failed",
+            Self::SessionNotFound(_) => "terminal.session_not_found",
+            Self::Pty(_) => "terminal.pty_error",
             Self::Io(_) => "terminal.io",
         }
     }
@@ -59,6 +75,10 @@ pub struct TerminalPluginConfig {
     pub max_output_bytes: usize,
     #[serde(skip)]
     resolver: Option<Arc<dyn WorkspaceResolver>>,
+    #[serde(skip)]
+    execution_tracker: TerminalExecutionTracker,
+    #[serde(skip)]
+    stream_listener: Option<TerminalStreamListener>,
 }
 
 impl std::fmt::Debug for TerminalPluginConfig {
@@ -68,6 +88,7 @@ impl std::fmt::Debug for TerminalPluginConfig {
             .field("max_timeout_ms", &self.max_timeout_ms)
             .field("max_output_bytes", &self.max_output_bytes)
             .field("has_custom_resolver", &self.resolver.is_some())
+            .field("has_stream_listener", &self.stream_listener.is_some())
             .finish()
     }
 }
@@ -90,6 +111,8 @@ impl TerminalPluginConfig {
             max_timeout_ms: DEFAULT_MAX_TIMEOUT_MS,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             resolver: None,
+            execution_tracker: TerminalExecutionTracker::new(),
+            stream_listener: None,
         }
     }
 
@@ -115,6 +138,24 @@ impl TerminalPluginConfig {
     pub fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
         self.max_output_bytes = max_output_bytes;
         self
+    }
+
+    pub fn with_execution_tracker(mut self, tracker: TerminalExecutionTracker) -> Self {
+        self.execution_tracker = tracker;
+        self
+    }
+
+    pub fn execution_tracker(&self) -> TerminalExecutionTracker {
+        self.execution_tracker.clone()
+    }
+
+    pub fn with_stream_listener(mut self, listener: TerminalStreamListener) -> Self {
+        self.stream_listener = Some(listener);
+        self
+    }
+
+    pub fn stream_listener(&self) -> Option<TerminalStreamListener> {
+        self.stream_listener.clone()
     }
 }
 
@@ -146,11 +187,14 @@ impl TerminalExecRequest {
     }
 }
 
-/// Bounded result returned by [`run_sandboxed_command`] and `terminal.exec`.
+/// Bounded result returned by [`run_sandboxed_command`], [`run_sandboxed_command_streaming`],
+/// and `terminal.exec`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalExecOutput {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    #[serde(default)]
+    pub cancelled: bool,
     pub stdout: String,
     pub stderr: String,
     pub truncated: bool,
@@ -160,6 +204,8 @@ pub struct TerminalExecOutput {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use lilia_plugin_workspace::WorkspaceSandbox;
     use mutsuki_agent_contracts::{
@@ -311,6 +357,47 @@ mod tests {
         }
     }
 
+    fn is_pid_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+            const STILL_ACTIVE: u32 = 259;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn OpenProcess(
+                    dw_desired_access: u32,
+                    b_inherit_handle: i32,
+                    dw_process_id: u32,
+                ) -> *mut core::ffi::c_void;
+                fn GetExitCodeProcess(
+                    h_process: *mut core::ffi::c_void,
+                    lp_exit_code: *mut u32,
+                ) -> i32;
+                fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+            }
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if handle.is_null() {
+                return false;
+            }
+            let mut exit_code: u32 = 0;
+            let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+            unsafe {
+                CloseHandle(handle);
+            }
+            ok != 0 && exit_code == STILL_ACTIVE
+        }
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            unsafe { kill(pid as i32, 0) == 0 }
+        }
+    }
+
     #[test]
     fn filtered_environment_strips_secrets_and_preserves_safe_vars() {
         let synthetic = vec![
@@ -393,7 +480,6 @@ mod tests {
 
         let (prog, args) = echo_program_and_args("hello-lilia");
 
-        // 1. Missing approval is rejected even under Full permission mode.
         let unapproved = AgentToolExecuteRequest {
             call_id: Some("call-1".into()),
             name: TERMINAL_EXEC_TOOL_NAME.into(),
@@ -414,7 +500,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.error().code, "agent.approval_required");
 
-        // 2. Rejected approval is denied.
         let rejected = AgentToolExecuteRequest {
             call_id: Some("call-2".into()),
             name: TERMINAL_EXEC_TOOL_NAME.into(),
@@ -441,7 +526,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.error().code, "agent.permission.denied");
 
-        // 3. Mismatched call_id is rejected.
         let mismatched = AgentToolExecuteRequest {
             call_id: Some("call-3".into()),
             name: TERMINAL_EXEC_TOOL_NAME.into(),
@@ -468,7 +552,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.error().code, "agent.approval.invalid_binding");
 
-        // 4. ReadOnly mode blocks execution even with Approved decision.
         let readonly = AgentToolExecuteRequest {
             call_id: Some("call-4".into()),
             name: TERMINAL_EXEC_TOOL_NAME.into(),
@@ -495,7 +578,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.error().code, "agent.permission.read_only");
 
-        // 5. Bound Approved decision executes the command inside sandbox cwd.
         let (pwd_prog, pwd_args) = pwd_program_and_args();
         let approved = AgentToolExecuteRequest {
             call_id: Some("call-5".into()),
@@ -529,6 +611,7 @@ mod tests {
             serde_json::from_value(res.output.expect("tool output")).expect("decode output");
         assert_eq!(output.exit_code, Some(0));
         assert!(!output.timed_out);
+        assert!(!output.cancelled);
         assert!(!output.truncated);
         let reported_cwd =
             fs::canonicalize(output.stdout.trim()).expect("canonicalize reported cwd");
@@ -573,6 +656,7 @@ mod tests {
         let out = run_sandboxed_command(&sandbox, &config, &noisy_req).expect("noisy command runs");
         assert_eq!(out.exit_code, Some(0));
         assert!(!out.timed_out);
+        assert!(!out.cancelled);
         assert!(out.truncated);
         assert!(out.stdout.len() + out.stderr.len() <= 128);
         assert!(!out.stdout.is_empty());
@@ -594,11 +678,281 @@ mod tests {
         };
         let out = run_sandboxed_command(&sandbox, &config, &req).expect("timeout returns output");
         assert!(out.timed_out);
+        assert!(!out.cancelled);
         assert_eq!(out.exit_code, None);
         assert!(
             out.duration_ms < 5_000,
             "expected prompt termination on timeout, took {}ms",
             out.duration_ms
+        );
+    }
+
+    #[test]
+    fn streaming_emits_chunks_before_command_exits() {
+        let root = tempdir().expect("workspace tempdir");
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+        let config = TerminalPluginConfig::new(root.path()).with_max_timeout_ms(10_000);
+
+        let req = if cfg!(windows) {
+            TerminalExecRequest {
+                program: "cmd".into(),
+                args: vec![
+                    "/C".into(),
+                    "echo STREAM_FIRST & ping -n 2 127.0.0.1 >nul & echo STREAM_SECOND".into(),
+                ],
+                cwd: None,
+                timeout_ms: None,
+                max_output_bytes: None,
+            }
+        } else {
+            TerminalExecRequest {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "echo STREAM_FIRST; sleep 0.5; echo STREAM_SECOND".into(),
+                ],
+                cwd: None,
+                timeout_ms: None,
+                max_output_bytes: None,
+            }
+        };
+
+        let first_seen_at = Arc::new(Mutex::new(None::<Instant>));
+        let chunks = Arc::new(Mutex::new(Vec::<TerminalStreamChunk>::new()));
+        let first_seen_cb = Arc::clone(&first_seen_at);
+        let chunks_cb = Arc::clone(&chunks);
+        let cancel = TerminalCancelToken::new();
+
+        let out = run_sandboxed_command_streaming(&sandbox, &config, &req, &cancel, move |chunk| {
+            if chunk.text.contains("STREAM_FIRST") {
+                let mut slot = first_seen_cb.lock().expect("lock");
+                if slot.is_none() {
+                    *slot = Some(Instant::now());
+                }
+            }
+            chunks_cb.lock().expect("lock").push(chunk);
+        })
+        .expect("streaming command succeeds");
+        let finished_at = Instant::now();
+
+        assert_eq!(out.exit_code, Some(0));
+        assert!(out.stdout.contains("STREAM_FIRST"));
+        assert!(out.stdout.contains("STREAM_SECOND"));
+
+        let first_at = first_seen_at
+            .lock()
+            .expect("lock")
+            .expect("STREAM_FIRST chunk must arrive via streaming callback");
+        let lead_time = finished_at.saturating_duration_since(first_at);
+        assert!(
+            lead_time >= Duration::from_millis(150),
+            "expected STREAM_FIRST chunk to arrive before process exit, lead_time={lead_time:?}"
+        );
+        assert!(!chunks.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn cancel_token_and_execution_tracker_stop_sleeping_command_promptly() {
+        let root = tempdir().expect("workspace tempdir");
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+        let config = TerminalPluginConfig::new(root.path()).with_max_timeout_ms(20_000);
+        let tracker = config.execution_tracker();
+
+        let (sleep_prog, sleep_args) = sleep_program_and_args();
+        let req = AgentToolExecuteRequest {
+            call_id: Some("call-cancel-1".into()),
+            name: TERMINAL_EXEC_TOOL_NAME.into(),
+            input: json!({ "program": sleep_prog, "args": sleep_args }),
+            session_id: Some("sess-cancel-1".into()),
+            approval: Some(approval_for_exec(
+                "sess-cancel-1",
+                "turn-1",
+                "call-cancel-1",
+                1,
+                PermissionDecisionKind::Approved,
+            )),
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+
+        let tracker_for_cancel = tracker.clone();
+        let canceller = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while tracker_for_cancel.active_count() == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            std::thread::sleep(Duration::from_millis(80));
+            tracker_for_cancel.cancel_session("sess-cancel-1")
+        });
+
+        let started = Instant::now();
+        let raw = execute_tool_request(&sandbox, &config, &req).expect("cancelled exec returns ok");
+        let elapsed = started.elapsed();
+        let cancelled_count = canceller.join().expect("canceller thread");
+        assert_eq!(cancelled_count, 1);
+
+        let out: TerminalExecOutput = serde_json::from_value(raw).expect("decode output");
+        assert!(out.cancelled, "expected cancelled=true, got {out:?}");
+        assert!(!out.timed_out);
+        assert_eq!(out.exit_code, None);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "expected prompt cancellation, took {elapsed:?}"
+        );
+        assert_eq!(tracker.active_count(), 0);
+    }
+
+    #[test]
+    fn os_process_tree_isolation_terminates_grandchild_on_cancel() {
+        let root = tempdir().expect("workspace tempdir");
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+        let config = TerminalPluginConfig::new(root.path()).with_max_timeout_ms(25_000);
+        let pid_file = root.path().join("grandchild.pid");
+
+        let req = if cfg!(windows) {
+            TerminalExecRequest {
+                program: "powershell.exe".into(),
+                args: vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    format!(
+                        "$p = Start-Process -PassThru -WindowStyle Hidden -FilePath 'ping.exe' -ArgumentList '-n','30','127.0.0.1'; Set-Content -Path '{}' -Value $p.Id -NoNewline; Start-Sleep -Seconds 30",
+                        pid_file.display()
+                    ),
+                ],
+                cwd: None,
+                timeout_ms: None,
+                max_output_bytes: None,
+            }
+        } else {
+            TerminalExecRequest {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!("sleep 30 & echo $! > '{}'; wait", pid_file.display()),
+                ],
+                cwd: None,
+                timeout_ms: None,
+                max_output_bytes: None,
+            }
+        };
+
+        let cancel = TerminalCancelToken::new();
+        let cancel_bg = cancel.clone();
+        let pid_file_bg = pid_file.clone();
+
+        let watcher = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < deadline {
+                if let Ok(raw) = fs::read_to_string(&pid_file_bg)
+                    && let Ok(pid) = raw.trim().parse::<u32>()
+                    && pid > 0
+                {
+                    assert!(
+                        is_pid_alive(pid),
+                        "grandchild pid {pid} should be alive before cancellation"
+                    );
+                    cancel_bg.cancel();
+                    return Some(pid);
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            cancel_bg.cancel();
+            None
+        });
+
+        let out = run_sandboxed_command_streaming(&sandbox, &config, &req, &cancel, |_| {})
+            .expect("process-tree test execution returns output");
+        let grandchild_pid = watcher
+            .join()
+            .expect("watcher thread")
+            .expect("grandchild PID file should have been written");
+
+        assert!(out.cancelled);
+        // Wait briefly for OS kernel cleanup after TerminateJobObject / killpg.
+        let reap_deadline = Instant::now() + Duration::from_secs(3);
+        while is_pid_alive(grandchild_pid) && Instant::now() < reap_deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !is_pid_alive(grandchild_pid),
+            "grandchild process {grandchild_pid} survived JobObject/process-group termination!"
+        );
+    }
+
+    #[test]
+    fn pty_session_manager_spawns_interactive_shell_echoes_resizes_and_closes_cleanly() {
+        let root = tempdir().expect("workspace tempdir");
+        let manager = PtySessionManager::new();
+
+        let info = manager
+            .spawn_session(root.path(), None, 80, 24)
+            .expect("spawn interactive PTY session");
+        assert!(info.alive);
+        assert_eq!(info.cols, 80);
+        assert_eq!(info.rows, 24);
+        assert!(info.pid > 0);
+        assert_eq!(manager.list_sessions().len(), 1);
+
+        let sub = manager
+            .subscribe_output(&info.session_id)
+            .expect("subscribe PTY output");
+
+        // Resize live PTY session and verify updated dimensions.
+        manager
+            .resize(&info.session_id, 120, 40)
+            .expect("resize PTY session");
+        let resized = manager
+            .get_session(&info.session_id)
+            .expect("get resized session");
+        assert_eq!((resized.cols, resized.rows), (120, 40));
+
+        // Send interactive command into the PTY and read back echoed output.
+        let cmd = if cfg!(windows) {
+            b"echo LILIA_PTY_ROUNDTRIP_OK\r\n".as_slice()
+        } else {
+            b"echo LILIA_PTY_ROUNDTRIP_OK\n".as_slice()
+        };
+        manager
+            .write_input(&info.session_id, cmd)
+            .expect("write input to PTY");
+
+        let mut collected = String::new();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline && !collected.contains("LILIA_PTY_ROUNDTRIP_OK") {
+            match sub.recv_timeout(Duration::from_millis(200)) {
+                Ok(chunk) => collected.push_str(&chunk.text),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            collected.contains("LILIA_PTY_ROUNDTRIP_OK"),
+            "expected echoed PTY output, got: {collected:?}"
+        );
+
+        let scrollback = manager
+            .read_buffer(&info.session_id)
+            .expect("read scrollback buffer");
+        assert!(
+            scrollback.contains("LILIA_PTY_ROUNDTRIP_OK"),
+            "scrollback buffer must retain PTY output"
+        );
+
+        let shell_pid = info.pid;
+        manager
+            .close_session(&info.session_id)
+            .expect("close PTY session");
+        assert!(manager.list_sessions().is_empty());
+
+        let reap_deadline = Instant::now() + Duration::from_secs(3);
+        while is_pid_alive(shell_pid) && Instant::now() < reap_deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !is_pid_alive(shell_pid),
+            "PTY shell process {shell_pid} must terminate cleanly on close_session"
         );
     }
 }

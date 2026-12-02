@@ -1,11 +1,17 @@
 pub mod artifacts;
 pub mod backend;
+pub mod cdp_backend;
+mod cdp_ws;
 pub mod session;
 pub mod tools;
 
 pub use artifacts::BrowserArtifactStore;
 pub use backend::{
     BrowserBackend, BrowserBackendOutcome, BrowserError, UnavailableBrowserBackend, redact_url,
+};
+pub use cdp_backend::{
+    CdpBrowserBackend, CdpBrowserConfig, DEFAULT_COMMAND_TIMEOUT_MS, DEFAULT_VIEWPORT_HEIGHT,
+    DEFAULT_VIEWPORT_WIDTH, discover_chromium_executable,
 };
 pub use session::{BrowserHostDecisionReceipt, BrowserSessionManager};
 pub use tools::{
@@ -1067,5 +1073,475 @@ mod tests {
         assert_eq!(items[0].item_id, "browser:capability");
         assert_eq!(items[0].provenance.provider_id, CONTEXT_PROVIDER_ID);
         assert_eq!(items[0].provenance.source_kind, CONTEXT_SOURCE_PROVIDER);
+    }
+
+    struct LoopbackTestServer {
+        base_url: String,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LoopbackTestServer {
+        fn start() -> Self {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::time::Duration;
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+            let addr = listener.local_addr().expect("local_addr");
+            listener.set_nonblocking(true).expect("set_nonblocking");
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop);
+
+            let handle = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 4096];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                continue;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+
+                            let (content_type, body) = match path {
+                                "/page2" => (
+                                    "text/html; charset=utf-8",
+                                    r#"<!doctype html>
+<html>
+<head><title>Second Page</title></head>
+<body>
+  <h1 id="heading">Welcome to Page Two</h1>
+  <a id="home-link" href="/">Back Home</a>
+</body>
+</html>"#,
+                                ),
+                                "/popup" => (
+                                    "text/html; charset=utf-8",
+                                    r#"<!doctype html>
+<html>
+<head><title>Popup Target Page</title></head>
+<body>
+  <p>Popup window content loaded successfully.</p>
+</body>
+</html>"#,
+                                ),
+                                "/download.txt" => {
+                                    ("text/plain; charset=utf-8", "LILIA_DOWNLOAD_PAYLOAD")
+                                }
+                                _ => (
+                                    "text/html; charset=utf-8",
+                                    r#"<!doctype html>
+<html>
+<head>
+  <title>Lilia Browser Test</title>
+  <style>body { height: 2600px; font-family: sans-serif; }</style>
+</head>
+<body>
+  <h1>Lilia Interactive Harness</h1>
+  <label for="name-input">Agent Name</label>
+  <input id="name-input" type="text" placeholder="Enter name" />
+  <button id="submit-btn" onclick="document.title = 'Submitted: ' + document.getElementById('name-input').value; document.getElementById('status').innerText = 'Status: ' + document.getElementById('name-input').value;">Submit Form</button>
+  <div id="status">Idle</div>
+  <div id="key-status">NoKey</div>
+  <div id="scroll-status">ScrollY=0</div>
+  <div id="upload-status">NoFile</div>
+  <a id="next-link" href="/page2">Go to Page 2</a>
+  <a id="dl-link" href="/download.txt" download="hello.txt">Download File</a>
+  <input id="file-input" type="file" onchange="document.getElementById('upload-status').innerText = 'Uploaded:' + Array.from(this.files).map(f => f.name).join(',');" />
+  <a id="popup-link" href="/popup" target="_blank">Open Popup</a>
+  <script>
+    window.addEventListener('keydown', (e) => {
+      document.getElementById('key-status').innerText = 'KeyPressed:' + e.key;
+    });
+    window.addEventListener('scroll', () => {
+      document.getElementById('scroll-status').innerText = 'ScrollY=' + Math.round(window.scrollY);
+    });
+  </script>
+</body>
+</html>"#,
+                                ),
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                base_url: format!("http://127.0.0.1:{}", addr.port()),
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for LoopbackTestServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn cdp_backend_end_to_end_navigation_dom_click_type_key_scroll_back_forward_reload_and_screenshot()
+     {
+        let Some(backend) = CdpBrowserBackend::auto_detect() else {
+            panic!("expected Microsoft Edge / Chrome / Chromium to be available for CDP test");
+        };
+        let backend = Arc::new(backend);
+        let dir = tempdir().expect("artifacts tempdir");
+        let manager = Arc::new(BrowserSessionManager::with_artifacts_root(
+            Arc::clone(&backend) as _,
+            dir.path(),
+        ));
+        assert!(manager.is_available());
+        assert_eq!(manager.backend_name(), "chromium-cdp");
+
+        let server = LoopbackTestServer::start();
+        let scope = test_scope("cdp-main");
+
+        // 1. Open scope & navigate to loopback test page
+        let opened = manager.open_scope(&scope).expect("open scope");
+        assert_eq!(opened.page.url, "about:blank");
+
+        // Reject forbidden schemes (file://, javascript:)
+        assert!(matches!(
+            manager
+                .navigate(&scope, "file:///C:/Windows/win.ini")
+                .unwrap_err(),
+            BrowserError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            manager.navigate(&scope, "javascript:alert(1)").unwrap_err(),
+            BrowserError::InvalidInput(_)
+        ));
+
+        let nav = manager
+            .navigate(&scope, format!("{}/", server.base_url))
+            .expect("navigate to loopback page");
+        assert_eq!(nav.page.title, "Lilia Browser Test");
+        assert!(nav.page.url.starts_with(&server.base_url));
+        assert!(
+            nav.page
+                .targets
+                .iter()
+                .any(|t| t.id == "name-input" && t.role == "textbox"),
+            "expected name-input textbox target, got: {:?}",
+            nav.page.targets
+        );
+        assert!(
+            nav.page
+                .targets
+                .iter()
+                .any(|t| t.id == "submit-btn" && t.role == "button"),
+            "expected submit-btn button target"
+        );
+        assert!(
+            nav.page
+                .targets
+                .iter()
+                .any(|t| t.id == "next-link" && t.role == "link"),
+            "expected next-link anchor target"
+        );
+        let excerpt = manager
+            .page_text_excerpt(&scope)
+            .expect("page_text_excerpt populated");
+        assert!(excerpt.contains("Lilia Interactive Harness"));
+
+        // 2. Type into input & click submit button -> real JS updates title & DOM text
+        manager
+            .act(
+                &scope,
+                BrowserOperation::Type {
+                    target: "name-input".into(),
+                    text: "LiliaAgent".into(),
+                },
+            )
+            .expect("type succeeds");
+        let after_click = manager
+            .act(
+                &scope,
+                BrowserOperation::Click {
+                    target: "submit-btn".into(),
+                },
+            )
+            .expect("click submit succeeds");
+        assert_eq!(after_click.page.title, "Submitted: LiliaAgent");
+        let excerpt_after = manager.page_text_excerpt(&scope).unwrap_or_default();
+        assert!(excerpt_after.contains("Status: LiliaAgent"));
+
+        // 3. Key press via Mutsuki browser.act tool (`action: "key"`) with approval
+        let mut tool_runner = register_plugin(Arc::clone(&manager))
+            .build()
+            .runners
+            .pop()
+            .expect("browser tool runner");
+        let key_req = AgentToolExecuteRequest {
+            call_id: Some("call-key-1".into()),
+            name: "browser.act".into(),
+            input: json!({
+                "scope": scope_json(&scope),
+                "action": "key",
+                "key": "Enter"
+            }),
+            session_id: Some("sess-cdp".into()),
+            approval: Some(approval_for_browser(
+                "browser.act",
+                "sess-cdp",
+                "turn-1",
+                "call-key-1",
+                1,
+                PermissionDecisionKind::Approved,
+            )),
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        run_single_task(
+            &mut tool_runner,
+            Task::new(
+                "task-key-1",
+                BROWSER_TOOL_PROTOCOL,
+                serde_json::to_value(key_req).unwrap(),
+            ),
+        )
+        .expect("browser.act key succeeds");
+        let excerpt_key = manager.page_text_excerpt(&scope).unwrap_or_default();
+        assert!(
+            excerpt_key.contains("KeyPressed:Enter"),
+            "expected Enter key event in DOM, got: {excerpt_key}"
+        );
+
+        // 4. Scroll changes real window.scrollY
+        manager
+            .act(&scope, BrowserOperation::Scroll { x: 0, y: 450 })
+            .expect("scroll succeeds");
+        let excerpt_scroll = manager.page_text_excerpt(&scope).unwrap_or_default();
+        assert!(
+            excerpt_scroll.contains("ScrollY=450") || !excerpt_scroll.contains("ScrollY=0"),
+            "expected scroll position to advance, got: {excerpt_scroll}"
+        );
+
+        // 5. Click link -> /page2, then Back -> /, Forward -> /page2, Reload
+        let page2 = manager
+            .act(
+                &scope,
+                BrowserOperation::Click {
+                    target: "next-link".into(),
+                },
+            )
+            .expect("click next-link");
+        assert_eq!(page2.page.title, "Second Page");
+        assert!(page2.page.url.ends_with("/page2"));
+
+        let back = manager.back(&scope).expect("back succeeds");
+        assert_eq!(back.page.url, format!("{}/", server.base_url));
+        assert!(
+            back.page.title == "Lilia Browser Test" || back.page.title == "Submitted: LiliaAgent",
+            "expected root page title after back(), got: {}",
+            back.page.title
+        );
+
+        let fwd = manager.forward(&scope).expect("forward succeeds");
+        assert_eq!(fwd.page.title, "Second Page");
+
+        let reloaded = manager.reload(&scope).expect("reload succeeds");
+        assert_eq!(reloaded.page.title, "Second Page");
+
+        // 6. Real PNG screenshot materialized to artifacts_dir with opaque resource ref
+        let shot = manager.screenshot(&scope).expect("screenshot succeeds");
+        assert!(shot.page.screenshot_bytes.is_none());
+        let artifact_ref = shot
+            .page
+            .screenshot_artifact
+            .as_deref()
+            .expect("screenshot_artifact present");
+        assert!(is_opaque_browser_resource_ref(artifact_ref));
+        let disk_path = manager
+            .artifacts()
+            .resolve_screenshot_path(artifact_ref)
+            .expect("resolve screenshot");
+        let png_bytes = fs::read(&disk_path).expect("read screenshot png");
+        assert!(
+            png_bytes.len() > 100 && png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "expected real PNG file, got {} bytes",
+            png_bytes.len()
+        );
+
+        manager.close_scope(&scope).expect("close scope");
+        backend.shutdown();
+    }
+
+    #[test]
+    fn cdp_backend_host_requests_approve_and_reject_and_human_controls_have_real_effect() {
+        let Some(backend) = CdpBrowserBackend::auto_detect() else {
+            panic!("expected Microsoft Edge / Chrome / Chromium to be available for CDP test");
+        };
+        let backend = Arc::new(backend);
+        let dir = tempdir().expect("artifacts tempdir");
+        let manager =
+            BrowserSessionManager::with_artifacts_root(Arc::clone(&backend) as _, dir.path());
+        let server = LoopbackTestServer::start();
+        let scope = test_scope("cdp-host");
+
+        manager.open_scope(&scope).expect("open scope");
+        manager
+            .navigate(&scope, format!("{}/", server.base_url))
+            .expect("navigate");
+
+        // 1. Download host request: Reject does NOT write file; Approve writes exact HTTP bytes!
+        manager
+            .act(
+                &scope,
+                BrowserOperation::Click {
+                    target: "dl-link".into(),
+                },
+            )
+            .expect("click download link queues host request");
+        let dl_reqs = manager.pending_host_requests_for_scope(&scope);
+        assert_eq!(dl_reqs.len(), 1);
+        assert!(matches!(
+            &dl_reqs[0].kind,
+            BrowserHostRequestKind::Download { suggested_filename } if suggested_filename == "hello.txt"
+        ));
+        manager
+            .decide_host_request(dl_reqs[0].id, BrowserHostDecision::Reject)
+            .expect("reject download succeeds");
+        assert!(manager.pending_host_requests_for_scope(&scope).is_empty());
+
+        let download_dest = dir.path().join("saved-hello.txt");
+        assert!(!download_dest.exists());
+
+        manager
+            .act(
+                &scope,
+                BrowserOperation::Click {
+                    target: "dl-link".into(),
+                },
+            )
+            .expect("click download link again");
+        let dl_id = manager.pending_host_requests_for_scope(&scope)[0].id;
+        manager
+            .decide_host_request(
+                dl_id,
+                BrowserHostDecision::Download {
+                    path: download_dest.to_string_lossy().into_owned(),
+                },
+            )
+            .expect("approve download succeeds");
+        assert_eq!(
+            fs::read_to_string(&download_dest).expect("read downloaded file"),
+            "LILIA_DOWNLOAD_PAYLOAD"
+        );
+
+        // 2. Upload host request: Approve attaches real file into DOM <input type="file">!
+        let upload_file = dir.path().join("sample-upload.txt");
+        fs::write(&upload_file, "upload-content").expect("write upload fixture");
+        manager
+            .act(
+                &scope,
+                BrowserOperation::Click {
+                    target: "file-input".into(),
+                },
+            )
+            .expect("click file input queues upload request");
+        let up_id = manager.pending_host_requests_for_scope(&scope)[0].id;
+        manager
+            .decide_host_request(
+                up_id,
+                BrowserHostDecision::Upload {
+                    paths: vec![upload_file.to_string_lossy().into_owned()],
+                },
+            )
+            .expect("approve upload succeeds");
+        let after_upload = manager.observe(&scope).expect("observe after upload");
+        let _ = after_upload;
+        let excerpt_upload = manager.page_text_excerpt(&scope).unwrap_or_default();
+        assert!(
+            excerpt_upload.contains("Uploaded:sample-upload.txt"),
+            "expected DOM file input to receive sample-upload.txt, got: {excerpt_upload}"
+        );
+
+        // 3. NewWindow host request: Reject does NOT open popup; Approve opens popup tab at /popup!
+        let popup_scope = test_scope("cdp-popup");
+        manager
+            .act(
+                &scope,
+                BrowserOperation::Click {
+                    target: "popup-link".into(),
+                },
+            )
+            .expect("click popup link");
+        let pop_id_1 = manager.pending_host_requests_for_scope(&scope)[0].id;
+        manager
+            .decide_host_request(pop_id_1, BrowserHostDecision::Reject)
+            .expect("reject popup succeeds");
+        assert!(manager.state(&popup_scope).is_none());
+
+        manager
+            .act(
+                &scope,
+                BrowserOperation::Click {
+                    target: "popup-link".into(),
+                },
+            )
+            .expect("click popup link again");
+        let pop_id_2 = manager.pending_host_requests_for_scope(&scope)[0].id;
+        manager
+            .decide_host_request(
+                pop_id_2,
+                BrowserHostDecision::NewWindow {
+                    target_scope: popup_scope.clone(),
+                },
+            )
+            .expect("approve popup succeeds");
+        let popup_state = manager
+            .state(&popup_scope)
+            .expect("popup tab registered in session manager");
+        assert_eq!(popup_state.page.title, "Popup Target Page");
+        assert!(popup_state.page.url.ends_with("/popup"));
+
+        // 4. Human takeover blocks agent navigation, while host_navigate/host_back work for human UI
+        let taken = manager.human_takeover(&scope).expect("human takeover");
+        assert_eq!(taken.control, BrowserControl::Human);
+        assert!(matches!(
+            manager
+                .navigate(&scope, format!("{}/page2", server.base_url))
+                .unwrap_err(),
+            BrowserError::HumanControlActive { .. }
+        ));
+        let host_nav = manager
+            .host_navigate(&scope, format!("{}/page2", server.base_url))
+            .expect("host_navigate works in Human control");
+        assert_eq!(host_nav.page.title, "Second Page");
+        assert!(host_nav.page.targets.is_empty());
+
+        let resumed = manager.human_resume_agent(&scope).expect("human resume");
+        assert_eq!(resumed.control, BrowserControl::Agent);
+        let back = manager.back(&scope).expect("agent back works after resume");
+        assert_eq!(back.page.title, "Lilia Browser Test");
+
+        manager.close_scope(&popup_scope).expect("close popup");
+        manager.close_scope(&scope).expect("close main");
+        backend.shutdown();
     }
 }

@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -11,9 +12,29 @@ use crate::protocol::{DEFAULT_PC_NAME, PairedDeviceRecord, RemoteError};
 /// Persistence file name inside `$LILIA_HOME/remote/`.
 pub const STATE_FILE_NAME: &str = "state.json";
 
+/// Persisted record of a revoked device so future requests return `403 Forbidden`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokedDeviceRecord {
+    pub device_id: String,
+    #[serde(default)]
+    pub token_hash_sha256: String,
+    pub revoked_at_unix_ms: u64,
+}
+
+impl fmt::Debug for RevokedDeviceRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevokedDeviceRecord")
+            .field("device_id", &self.device_id)
+            .field("token_hash_sha256", &"<redacted>")
+            .field("revoked_at_unix_ms", &self.revoked_at_unix_ms)
+            .finish()
+    }
+}
+
 /// Persistent host configuration and trusted devices stored in `<remote_dir>/state.json`.
 ///
-/// Ephemeral pairing tickets and plaintext pairing challenges are intentionally excluded.
+/// Ephemeral pairing tickets, plaintext pairing challenges, and plaintext device tokens
+/// are intentionally excluded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedRemoteState {
     pub host_enabled: bool,
@@ -22,6 +43,8 @@ pub struct PersistedRemoteState {
     pub endpoint_id: String,
     #[serde(default)]
     pub paired_devices: Vec<PairedDeviceRecord>,
+    #[serde(default)]
+    pub revoked_devices: Vec<RevokedDeviceRecord>,
 }
 
 impl PersistedRemoteState {
@@ -33,6 +56,7 @@ impl PersistedRemoteState {
             keep_awake_enabled: false,
             endpoint_id: format!("pc-{}", Uuid::new_v4()),
             paired_devices: Vec::new(),
+            revoked_devices: Vec::new(),
         }
     }
 }
@@ -147,12 +171,49 @@ impl RemoteStore {
 /// Computes lowercase hex-encoded SHA-256 of a secret/challenge string.
 pub fn hash_sha256_hex(value: &str) -> String {
     let digest: [u8; 32] = Sha256::digest(value.as_bytes()).into();
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        out.push(hex_nibble(byte >> 4));
-        out.push(hex_nibble(byte & 0x0f));
+    encode_hex(&digest)
+}
+
+/// Computes lowercase hex-encoded RFC 2104 HMAC-SHA256 over `data` using `secret`.
+pub fn compute_hmac_sha256_hex(secret: &[u8], data: &[u8]) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if secret.len() > BLOCK_SIZE {
+        let hashed: [u8; 32] = Sha256::digest(secret).into();
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..secret.len()].copy_from_slice(secret);
     }
-    out
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_digest: [u8; 32] = inner.finalize().into();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let outer_digest: [u8; 32] = outer.finalize().into();
+
+    encode_hex(&outer_digest)
+}
+
+/// Signs a remote HTTP request (`"{timestamp_ms}." || body`) with HMAC-SHA256, returning
+/// the canonical `X-Lilia-Signature` header value (`sha256=<hex>`).
+pub fn sign_remote_request(token: &str, timestamp_ms: u64, body: &[u8]) -> String {
+    let prefix = format!("{timestamp_ms}.");
+    let mut message = Vec::with_capacity(prefix.len() + body.len());
+    message.extend_from_slice(prefix.as_bytes());
+    message.extend_from_slice(body);
+    let hex = compute_hmac_sha256_hex(token.as_bytes(), &message);
+    format!("sha256={hex}")
 }
 
 /// Compares two strings in constant time over equal-length inputs.
@@ -167,6 +228,15 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(hex_nibble(byte >> 4));
+        out.push(hex_nibble(byte & 0x0f));
+    }
+    out
 }
 
 fn hex_nibble(n: u8) -> char {
@@ -184,4 +254,36 @@ fn default_pc_name() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_PC_NAME.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_test_vectors() {
+        // RFC 4231 Test Case 1
+        let key1 = [0x0bu8; 20];
+        let data1 = b"Hi There";
+        assert_eq!(
+            compute_hmac_sha256_hex(&key1, data1),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+
+        // RFC 4231 Test Case 2
+        let key2 = b"Jefe";
+        let data2 = b"what do ya want for nothing?";
+        assert_eq!(
+            compute_hmac_sha256_hex(key2, data2),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        // RFC 4231 Test Case 6 (key > 64 bytes block size)
+        let key6 = [0xaau8; 131];
+        let data6 = b"Test Using Larger Than Block-Size Key - Hash Key First";
+        assert_eq!(
+            compute_hmac_sha256_hex(&key6, data6),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
 }

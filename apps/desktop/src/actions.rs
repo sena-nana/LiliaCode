@@ -1,15 +1,24 @@
 use lilia_harness::LiliaMode;
 use nana_ui::runtime::{
-    ActionDescriptor, ActionId, ActionRegistry, CONTEXT_MODAL, ContextPredicate,
+    ActionDescriptor, ActionId, ActionRegistry, CONTEXT_MODAL, ContextPredicate, KeyContext,
 };
 
-use crate::store::WorkbenchTab;
+use crate::store::{CommandPaletteActionRow, WorkbenchTab};
 
+pub const ACTION_COMMAND_PALETTE: &str = "palette.open";
 pub const ACTION_MODE_STANDARD: &str = "mode.standard";
 pub const ACTION_MODE_CODE: &str = "mode.code";
 pub const ACTION_MODE_MINIMAL: &str = "mode.minimal";
 pub const ACTION_MODE_CREATOR: &str = "mode.creator";
 pub const ACTION_NEW_TASK: &str = "task.new";
+pub const ACTION_OPEN_PROJECT: &str = "project.open";
+pub const ACTION_TOGGLE_SIDEBAR: &str = "view.toggle_sidebar";
+pub const ACTION_TOGGLE_INSPECTOR: &str = "view.toggle_inspector";
+pub const ACTION_TOGGLE_THEME: &str = "view.toggle_theme";
+pub const ACTION_STOP_GENERATION: &str = "task.stop";
+pub const ACTION_TOGGLE_PLAN_MODE: &str = "task.plan_mode";
+pub const ACTION_FORK_SESSION: &str = "task.fork";
+pub const ACTION_COMPACT_SESSION: &str = "task.compact";
 pub const ACTION_TAB_CONVERSATION: &str = "tab.conversation";
 pub const ACTION_TAB_DIFF: &str = "tab.diff";
 pub const ACTION_TAB_FILES: &str = "tab.files";
@@ -19,6 +28,8 @@ pub const ACTION_TAB_BROWSER: &str = "tab.browser";
 pub const ACTION_TAB_PLUGINS: &str = "tab.plugins";
 pub const ACTION_TAB_SETTINGS: &str = "tab.settings";
 pub const ACTION_REFRESH_DIFF: &str = "diff.refresh";
+pub const ACTION_REFRESH_FILES: &str = "files.refresh";
+pub const ACTION_REFRESH_RUNTIME: &str = "runtime.refresh";
 
 pub fn action_id_for_mode(mode: LiliaMode) -> &'static str {
     match mode {
@@ -66,17 +77,98 @@ pub fn tab_for_action_id(action: &ActionId) -> Option<WorkbenchTab> {
     }
 }
 
+pub fn shortcut_for_action_id(action_id: &str) -> &'static str {
+    match action_id {
+        ACTION_COMMAND_PALETTE => "Ctrl+K",
+        ACTION_NEW_TASK => "Ctrl+N",
+        ACTION_TOGGLE_SIDEBAR => "Ctrl+B",
+        ACTION_TOGGLE_INSPECTOR => "Ctrl+\\",
+        ACTION_STOP_GENERATION => "Esc",
+        _ => "",
+    }
+}
+
+fn tab_label_zh(tab: WorkbenchTab) -> &'static str {
+    match tab {
+        WorkbenchTab::Conversation => "对话工作区",
+        WorkbenchTab::Diff => "代码变更",
+        WorkbenchTab::Files => "工作区文件",
+        WorkbenchTab::Terminal => "终端记录",
+        WorkbenchTab::Subagents => "子代理",
+        WorkbenchTab::Browser => "浏览器",
+        WorkbenchTab::Plugins => "插件与扩展",
+        WorkbenchTab::Settings => "设置",
+    }
+}
+
+fn mode_label_zh(mode: LiliaMode) -> &'static str {
+    match mode {
+        LiliaMode::Standard => "标准",
+        LiliaMode::Code => "代码",
+        LiliaMode::Minimal => "精简",
+        LiliaMode::Creator => "创造者",
+    }
+}
+
 pub fn build_action_registry() -> ActionRegistry {
     let mut registry = ActionRegistry::new();
+    registry
+        .register(
+            ActionDescriptor::labeled(ACTION_NEW_TASK, "新建会话")
+                .category("会话")
+                .keywords(["task", "new", "chat", "新建", "对话"])
+                .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
+        )
+        .expect("unique task action id");
+    registry
+        .register(
+            ActionDescriptor::labeled(ACTION_OPEN_PROJECT, "打开本地项目")
+                .category("工作区")
+                .keywords(["project", "folder", "open", "workspace", "打开", "项目"])
+                .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
+        )
+        .expect("unique project open action id");
+    registry
+        .register(
+            ActionDescriptor::labeled(ACTION_TOGGLE_SIDEBAR, "切换左侧会话栏")
+                .category("视图")
+                .keywords(["sidebar", "toggle", "panel", "侧边栏"])
+                .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
+        )
+        .expect("unique sidebar toggle action id");
+    registry
+        .register(
+            ActionDescriptor::labeled(ACTION_TOGGLE_INSPECTOR, "切换右侧活动面板")
+                .category("视图")
+                .keywords(["inspector", "right", "activity", "右侧", "面板"])
+                .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
+        )
+        .expect("unique inspector toggle action id");
+    registry
+        .register(
+            ActionDescriptor::labeled(ACTION_TOGGLE_THEME, "切换浅色/深色外观")
+                .category("外观")
+                .keywords([
+                    "theme",
+                    "dark",
+                    "light",
+                    "appearance",
+                    "主题",
+                    "深色",
+                    "浅色",
+                ])
+                .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
+        )
+        .expect("unique theme toggle action id");
     for mode in LiliaMode::ALL {
         registry
             .register(
                 ActionDescriptor::labeled(
                     action_id_for_mode(mode),
-                    format!("Switch Mode: {}", mode.label()),
+                    format!("切换模式：{}", mode_label_zh(mode)),
                 )
-                .category("Harness")
-                .keywords(["mode", mode.as_str()])
+                .category("模式")
+                .keywords(["mode", mode.as_str(), mode.label(), "模式"])
                 .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
             )
             .expect("unique mode action id");
@@ -86,29 +178,103 @@ pub fn build_action_registry() -> ActionRegistry {
             .register(
                 ActionDescriptor::labeled(
                     action_id_for_tab(tab),
-                    format!("Show Tab: {}", tab.label()),
+                    format!("打开视图：{}", tab_label_zh(tab)),
                 )
-                .category("Navigation")
-                .keywords(["tab", tab.label()])
+                .category("导航")
+                .keywords(["tab", tab.as_str(), tab.label(), tab_label_zh(tab)])
                 .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
             )
             .expect("unique tab action id");
     }
     registry
         .register(
-            ActionDescriptor::labeled(ACTION_NEW_TASK, "New Task")
-                .category("Tasks")
-                .keywords(["task", "new"])
-                .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
-        )
-        .expect("unique task action id");
-    registry
-        .register(
-            ActionDescriptor::labeled(ACTION_REFRESH_DIFF, "Refresh Diff")
-                .category("Workspace")
-                .keywords(["git", "diff", "refresh"])
+            ActionDescriptor::labeled(ACTION_REFRESH_DIFF, "刷新代码变更")
+                .category("工作区")
+                .keywords(["git", "diff", "refresh", "刷新", "变更"])
                 .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
         )
         .expect("unique diff refresh action id");
     registry
+        .register(
+            ActionDescriptor::labeled(ACTION_REFRESH_FILES, "刷新工作区文件")
+                .category("工作区")
+                .keywords(["files", "refresh", "workspace", "文件", "刷新"])
+                .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
+        )
+        .expect("unique files refresh action id");
+    registry
+        .register(
+            ActionDescriptor::labeled(ACTION_REFRESH_RUNTIME, "刷新插件与运行状态")
+                .category("扩展")
+                .keywords(["plugins", "runtime", "refresh", "插件", "刷新"])
+                .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
+        )
+        .expect("unique runtime refresh action id");
+    registry
+        .register(
+            ActionDescriptor::labeled(ACTION_STOP_GENERATION, "停止当前生成")
+                .category("会话")
+                .keywords(["stop", "cancel", "abort", "停止"])
+                .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
+        )
+        .expect("unique stop action id");
+    registry
+        .register(
+            ActionDescriptor::labeled(ACTION_TOGGLE_PLAN_MODE, "切换计划模式")
+                .category("会话")
+                .keywords(["plan", "readonly", "计划", "规划"])
+                .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
+        )
+        .expect("unique plan mode action id");
+    registry
+        .register(
+            ActionDescriptor::labeled(ACTION_FORK_SESSION, "分叉当前会话")
+                .category("会话")
+                .keywords(["fork", "branch", "分叉", "分支"])
+                .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
+        )
+        .expect("unique fork action id");
+    registry
+        .register(
+            ActionDescriptor::labeled(ACTION_COMPACT_SESSION, "压缩会话上下文")
+                .category("会话")
+                .keywords(["compact", "summarize", "context", "压缩", "上下文"])
+                .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
+        )
+        .expect("unique compact action id");
+    registry
+}
+
+pub fn search_palette_actions(
+    registry: &ActionRegistry,
+    query: &str,
+) -> Vec<CommandPaletteActionRow> {
+    let ctx = KeyContext::new(["workbench"]);
+    if query.trim().is_empty() {
+        registry
+            .available(&ctx)
+            .into_iter()
+            .map(action_row_from_descriptor)
+            .collect()
+    } else {
+        registry
+            .search(query, &ctx)
+            .into_iter()
+            .map(|matched| action_row_from_descriptor(matched.action))
+            .collect()
+    }
+}
+
+fn action_row_from_descriptor(descriptor: &ActionDescriptor) -> CommandPaletteActionRow {
+    let id = descriptor.id.as_str().to_owned();
+    let shortcut = shortcut_for_action_id(&id).to_owned();
+    CommandPaletteActionRow {
+        id,
+        label: descriptor.label.clone(),
+        category: descriptor
+            .category
+            .clone()
+            .unwrap_or_else(|| String::from("通用")),
+        shortcut,
+    }
 }

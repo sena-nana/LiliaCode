@@ -16,7 +16,7 @@ fun shouldIgnorePcResult(current: SavedPc?, candidate: SavedPc): Boolean =
     current == null || !savedPcConnectionMatches(current, candidate)
 
 fun shouldClearActivePcForFailure(err: Throwable): Boolean =
-    err is RemoteBridgeException && err.code == "unauthorized"
+    err is RemoteBridgeException && (err.code == "unauthorized" || err.code == "forbidden")
 
 fun activePcSwitcherItems(
     activePc: SavedPc?,

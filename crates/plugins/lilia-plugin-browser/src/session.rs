@@ -11,6 +11,7 @@ use lilia_contracts::{
 
 use crate::artifacts::BrowserArtifactStore;
 use crate::backend::{BrowserBackend, BrowserError, UnavailableBrowserBackend, redact_url};
+use crate::cdp_backend::CdpBrowserBackend;
 
 /// Receipt returned to the trusted host UI after deciding a pending [`BrowserHostRequest`].
 #[derive(Clone, PartialEq, Eq)]
@@ -114,6 +115,15 @@ impl BrowserSessionManager {
         Self::unavailable(BrowserArtifactStore::new(artifacts_root))
     }
 
+    /// Creates a session manager using auto-detected local Chromium/Edge CDP when available,
+    /// falling back to [`UnavailableBrowserBackend`] if no browser binary is installed.
+    pub fn native_or_unavailable(artifacts_root: impl Into<PathBuf>) -> Self {
+        match CdpBrowserBackend::auto_detect() {
+            Some(backend) => Self::with_artifacts_root(Arc::new(backend), artifacts_root),
+            None => Self::unavailable_in_dir(artifacts_root),
+        }
+    }
+
     pub fn backend_name(&self) -> &'static str {
         self.backend.backend_name()
     }
@@ -124,6 +134,11 @@ impl BrowserSessionManager {
 
     pub fn artifacts(&self) -> &BrowserArtifactStore {
         &self.artifacts
+    }
+
+    /// Returns the latest plain-text body excerpt captured for `scope`, if available.
+    pub fn page_text_excerpt(&self, scope: &BrowserScope) -> Option<String> {
+        self.backend.page_text_excerpt(scope)
     }
 
     pub fn state(&self, scope: &BrowserScope) -> Option<BrowserState> {
@@ -361,6 +376,178 @@ impl BrowserSessionManager {
         })
     }
 
+    pub fn back(&self, scope: &BrowserScope) -> Result<BrowserState, BrowserError> {
+        self.act(scope, BrowserOperation::Back)
+    }
+
+    pub fn forward(&self, scope: &BrowserScope) -> Result<BrowserState, BrowserError> {
+        self.act(scope, BrowserOperation::Forward)
+    }
+
+    pub fn reload(&self, scope: &BrowserScope) -> Result<BrowserState, BrowserError> {
+        self.act(scope, BrowserOperation::Reload)
+    }
+
+    pub fn screenshot(&self, scope: &BrowserScope) -> Result<BrowserState, BrowserError> {
+        self.act(scope, BrowserOperation::Screenshot)
+    }
+
+    /// Dispatches a keyboard key press on an open Agent-controlled `scope`.
+    pub fn press_key(
+        &self,
+        scope: &BrowserScope,
+        key: impl AsRef<str>,
+    ) -> Result<BrowserState, BrowserError> {
+        validate_scope(scope)?;
+        let key = key.as_ref().trim();
+        if key.is_empty() {
+            return Err(BrowserError::InvalidInput(
+                "browser key must not be empty".to_owned(),
+            ));
+        }
+        let mut reg = self.inner.lock().expect("browser session mutex poisoned");
+        let Some(existing) = reg.states.get(scope).cloned() else {
+            if !self.backend.is_available() {
+                return self
+                    .backend
+                    .press_key(scope, key)
+                    .map(|_| unreachable!("unavailable backend always fails"));
+            }
+            return Err(BrowserError::ScopeNotFound {
+                scope: scope.clone(),
+            });
+        };
+        execute_key_locked(
+            &mut reg,
+            self.backend.as_ref(),
+            &self.artifacts,
+            scope,
+            existing.lifecycle,
+            existing.page_version,
+            key,
+        )
+    }
+
+    /// Dispatches a keyboard key press with explicit `lifecycle` and `page_version` check.
+    pub fn press_key_versioned(
+        &self,
+        scope: &BrowserScope,
+        lifecycle: u64,
+        page_version: u64,
+        key: impl AsRef<str>,
+    ) -> Result<BrowserState, BrowserError> {
+        validate_scope(scope)?;
+        let key = key.as_ref().trim();
+        if key.is_empty() {
+            return Err(BrowserError::InvalidInput(
+                "browser key must not be empty".to_owned(),
+            ));
+        }
+        let mut reg = self.inner.lock().expect("browser session mutex poisoned");
+        if !reg.states.contains_key(scope) {
+            if !self.backend.is_available() {
+                return self
+                    .backend
+                    .press_key(scope, key)
+                    .map(|_| unreachable!("unavailable backend always fails"));
+            }
+            return Err(BrowserError::ScopeNotFound {
+                scope: scope.clone(),
+            });
+        }
+        execute_key_locked(
+            &mut reg,
+            self.backend.as_ref(),
+            &self.artifacts,
+            scope,
+            lifecycle,
+            page_version,
+            key,
+        )
+    }
+
+    /// Trusted host UI operation (works in both Human and Agent control modes) for the desktop
+    /// address bar and navigation toolbar.
+    pub fn host_execute(
+        &self,
+        scope: &BrowserScope,
+        operation: BrowserOperation,
+    ) -> Result<BrowserState, BrowserError> {
+        validate_scope(scope)?;
+        validate_operation(&operation)?;
+        let mut reg = self.inner.lock().expect("browser session mutex poisoned");
+        if !reg.states.contains_key(scope) {
+            let mut page = self.backend.open_scope(scope)?;
+            self.artifacts.materialize_page(&mut page)?;
+            let lifecycle = reg
+                .last_lifecycle
+                .get(scope)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            reg.last_lifecycle.insert(scope.clone(), lifecycle);
+            reg.states.insert(
+                scope.clone(),
+                BrowserState {
+                    scope: scope.clone(),
+                    lifecycle,
+                    page_version: 1,
+                    control: BrowserControl::Agent,
+                    page,
+                },
+            );
+        }
+
+        let prev_page = reg
+            .states
+            .get(scope)
+            .expect("scope ensured above")
+            .page
+            .clone();
+        let mut outcome = self.backend.execute(scope, &operation)?;
+        self.artifacts.materialize_page(&mut outcome.page)?;
+
+        let state_changed = !matches!(operation, BrowserOperation::Observe)
+            || page_structure_changed(&prev_page, &outcome.page);
+        let updated = {
+            let state = reg.states.get_mut(scope).expect("scope ensured above");
+            if state_changed {
+                state.page_version = state.page_version.saturating_add(1);
+            }
+            if state.control == BrowserControl::Human {
+                outcome.page.targets.clear();
+            }
+            state.page = outcome.page;
+            state.clone()
+        };
+        enqueue_host_requests(&mut reg, &updated, outcome.host_requests);
+        Ok(updated)
+    }
+
+    pub fn host_navigate(
+        &self,
+        scope: &BrowserScope,
+        url: impl Into<String>,
+    ) -> Result<BrowserState, BrowserError> {
+        self.host_execute(scope, BrowserOperation::Navigate { url: url.into() })
+    }
+
+    pub fn host_back(&self, scope: &BrowserScope) -> Result<BrowserState, BrowserError> {
+        self.host_execute(scope, BrowserOperation::Back)
+    }
+
+    pub fn host_forward(&self, scope: &BrowserScope) -> Result<BrowserState, BrowserError> {
+        self.host_execute(scope, BrowserOperation::Forward)
+    }
+
+    pub fn host_reload(&self, scope: &BrowserScope) -> Result<BrowserState, BrowserError> {
+        self.host_execute(scope, BrowserOperation::Reload)
+    }
+
+    pub fn host_screenshot(&self, scope: &BrowserScope) -> Result<BrowserState, BrowserError> {
+        self.host_execute(scope, BrowserOperation::Screenshot)
+    }
+
     /// Switches `scope` to [`BrowserControl::Human`], bumps `lifecycle`, and clears pending
     /// host requests and cached targets for that scope.
     pub fn human_takeover(&self, scope: &BrowserScope) -> Result<BrowserState, BrowserError> {
@@ -468,7 +655,97 @@ impl BrowserSessionManager {
         }
 
         validate_host_decision(&request.kind, &decision)?;
+        if let Some(mut new_page) = self.backend.apply_host_decision(&request, &decision)?
+            && let BrowserHostDecision::NewWindow { target_scope } = &decision
+        {
+            self.artifacts.materialize_page(&mut new_page)?;
+            let lifecycle = reg
+                .last_lifecycle
+                .get(target_scope)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            reg.last_lifecycle.insert(target_scope.clone(), lifecycle);
+            reg.states.insert(
+                target_scope.clone(),
+                BrowserState {
+                    scope: target_scope.clone(),
+                    lifecycle,
+                    page_version: 1,
+                    control: BrowserControl::Agent,
+                    page: new_page,
+                },
+            );
+        }
         Ok(BrowserHostDecisionReceipt { request, decision })
+    }
+}
+
+fn execute_key_locked(
+    reg: &mut SessionRegistry,
+    backend: &dyn BrowserBackend,
+    artifacts: &BrowserArtifactStore,
+    scope: &BrowserScope,
+    lifecycle: u64,
+    page_version: u64,
+    key: &str,
+) -> Result<BrowserState, BrowserError> {
+    let (current_lifecycle, current_page_version, current_control) = {
+        let state = reg
+            .states
+            .get(scope)
+            .ok_or_else(|| BrowserError::ScopeNotFound {
+                scope: scope.clone(),
+            })?;
+        (state.lifecycle, state.page_version, state.control)
+    };
+    if current_control != BrowserControl::Agent {
+        return Err(BrowserError::HumanControlActive {
+            scope: scope.clone(),
+        });
+    }
+    if lifecycle != current_lifecycle || page_version != current_page_version {
+        return Err(BrowserError::StaleRequest {
+            expected_lifecycle: current_lifecycle,
+            expected_page_version: current_page_version,
+            actual_lifecycle: lifecycle,
+            actual_page_version: page_version,
+        });
+    }
+
+    let mut outcome = backend.press_key(scope, key)?;
+    artifacts.materialize_page(&mut outcome.page)?;
+    let updated_state = {
+        let state = reg
+            .states
+            .get_mut(scope)
+            .expect("scope exists while session mutex is held");
+        state.page_version = current_page_version.saturating_add(1);
+        state.page = outcome.page;
+        state.clone()
+    };
+    enqueue_host_requests(reg, &updated_state, outcome.host_requests);
+    Ok(updated_state)
+}
+
+fn enqueue_host_requests(
+    reg: &mut SessionRegistry,
+    updated_state: &BrowserState,
+    host_requests: Vec<BrowserHostRequestKind>,
+) {
+    for kind in host_requests {
+        reg.next_host_request_id = reg.next_host_request_id.saturating_add(1);
+        let id = reg.next_host_request_id;
+        reg.pending_host_requests.insert(
+            id,
+            BrowserHostRequest {
+                id,
+                scope: updated_state.scope.clone(),
+                lifecycle: updated_state.lifecycle,
+                page_version: updated_state.page_version,
+                kind,
+            },
+        );
     }
 }
 
@@ -542,20 +819,7 @@ fn execute_agent_request_locked(
         state.clone()
     };
 
-    for kind in outcome.host_requests {
-        reg.next_host_request_id = reg.next_host_request_id.saturating_add(1);
-        let id = reg.next_host_request_id;
-        reg.pending_host_requests.insert(
-            id,
-            BrowserHostRequest {
-                id,
-                scope: updated_state.scope.clone(),
-                lifecycle: updated_state.lifecycle,
-                page_version: updated_state.page_version,
-                kind,
-            },
-        );
-    }
+    enqueue_host_requests(reg, &updated_state, outcome.host_requests);
 
     Ok(updated_state)
 }

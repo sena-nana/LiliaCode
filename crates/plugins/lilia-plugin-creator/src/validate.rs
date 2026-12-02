@@ -1,14 +1,17 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::CreatorError;
 use crate::manifest::{
-    MANIFEST_FILE_NAME, UserPluginManifest, contain_plugin_dir, read_manifest_from_sandbox,
-    validate_plugin_id,
+    MANIFEST_FILE_NAME, UserPluginKind, UserPluginManifest, UserPluginToolSpec, contain_plugin_dir,
+    read_manifest_from_sandbox, validate_plugin_id,
 };
+use crate::process_runtime::run_process_conformance_check;
 
 const FORBIDDEN_WEB_EXTENSIONS: &[&str] = &[
     "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "html", "htm", "css", "scss", "sass",
@@ -38,28 +41,64 @@ const FORBIDDEN_ACL_PATTERNS: &[&str] = &[
     "createappcontainerprofile",
 ];
 
-/// Validation report for a single user plugin under `$LILIA_HOME/plugins/<plugin_id>/`.
+const DEFAULT_BUILD_TIMEOUT_MS: u64 = 120_000;
+
+/// Options controlling deeper build and live conformance verification during validation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationOptions {
+    #[serde(default)]
+    pub run_build_check: bool,
+    #[serde(default)]
+    pub run_conformance_check: bool,
+    #[serde(default = "default_build_timeout_ms")]
+    pub build_timeout_ms: u64,
+}
+
+impl Default for ValidationOptions {
+    fn default() -> Self {
+        Self {
+            run_build_check: false,
+            run_conformance_check: false,
+            build_timeout_ms: DEFAULT_BUILD_TIMEOUT_MS,
+        }
+    }
+}
+
+/// Validation report for a single user plugin under `$LILIA_HOME/plugins/<plugin_id>/`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PluginValidationReport {
     pub plugin_id: String,
     pub valid: bool,
     pub checks: Vec<String>,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub conformance_passed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discovered_tools: Vec<UserPluginToolSpec>,
 }
 
-/// Validates a user plugin directory inside `plugins_root`.
-///
-/// Verifies canonical containment, `manifest.json` schema and `@1` protocol id,
-/// `Cargo.toml` and `src/lib.rs` presence, absence of JS/TS/web assets or
-/// `tauri`/`vue`/`vite`/`node` dependencies, and absence of OS ACL / `unsafe` patterns.
+/// Performs fast static validation on a user plugin directory inside `plugins_root`.
 pub fn validate_user_plugin(
     plugins_root: &Path,
     plugin_id: &str,
+) -> Result<PluginValidationReport, CreatorError> {
+    validate_user_plugin_with_options(plugins_root, plugin_id, &ValidationOptions::default())
+}
+
+/// Validates a user plugin directory inside `plugins_root`, optionally running real
+/// `cargo check`/`cargo build` verification for Rust plugins and real spawn + handshake +
+/// `tools/list` + sample `tools/call` conformance verification for runnable process plugins.
+pub fn validate_user_plugin_with_options(
+    plugins_root: &Path,
+    plugin_id: &str,
+    options: &ValidationOptions,
 ) -> Result<PluginValidationReport, CreatorError> {
     validate_plugin_id(plugin_id)?;
 
     let mut checks = Vec::new();
     let mut errors = Vec::new();
+    let mut conformance_passed = false;
+    let mut discovered_tools = Vec::new();
 
     if !plugins_root.exists() {
         errors.push(format!(
@@ -71,6 +110,8 @@ pub fn validate_user_plugin(
             valid: false,
             checks,
             errors,
+            conformance_passed,
+            discovered_tools,
         });
     }
 
@@ -86,6 +127,8 @@ pub fn validate_user_plugin(
                 valid: false,
                 checks,
                 errors,
+                conformance_passed,
+                discovered_tools,
             });
         }
         Err(err) => return Err(err),
@@ -98,6 +141,8 @@ pub fn validate_user_plugin(
             valid: false,
             checks,
             errors,
+            conformance_passed,
+            discovered_tools,
         });
     }
     if !plugin_dir.is_dir() {
@@ -107,60 +152,240 @@ pub fn validate_user_plugin(
             valid: false,
             checks,
             errors,
+            conformance_passed,
+            discovered_tools,
         });
     }
 
-    for required in [MANIFEST_FILE_NAME, "Cargo.toml", "src/lib.rs"] {
-        let rel = format!("{plugin_id}/{required}");
-        match sandbox.resolve_existing(&rel) {
-            Ok(resolved) if resolved.is_file() => {
-                checks.push(format!("required_file:{required}:ok"));
-            }
-            Ok(_) => {
-                errors.push(format!("required path `{required}` is not a regular file"));
-            }
-            Err(_) => {
-                errors.push(format!("missing required file `{required}`"));
-            }
-        }
-    }
-
-    if sandbox
+    let parsed_manifest = if sandbox
         .resolve_existing(&format!("{plugin_id}/{MANIFEST_FILE_NAME}"))
         .is_ok()
     {
+        checks.push(format!("required_file:{MANIFEST_FILE_NAME}:ok"));
         match read_manifest_from_sandbox(&sandbox, plugin_id) {
             Ok(manifest) => {
                 validate_manifest(plugin_id, &manifest, &mut checks, &mut errors);
+                Some(manifest)
             }
             Err(err) => {
                 errors.push(format!("invalid `{MANIFEST_FILE_NAME}`: {err}"));
+                None
             }
         }
-    }
+    } else {
+        errors.push(format!("missing required file `{MANIFEST_FILE_NAME}`"));
+        None
+    };
 
-    if sandbox
-        .resolve_existing(&format!("{plugin_id}/Cargo.toml"))
-        .is_ok()
-    {
-        match sandbox.read_text_bounded(&format!("{plugin_id}/Cargo.toml"), None) {
-            Ok(read) => {
-                validate_cargo_toml(&read.content, &mut checks, &mut errors);
+    let plugin_kind = parsed_manifest
+        .as_ref()
+        .map(|m| m.kind)
+        .unwrap_or(UserPluginKind::RustCrate);
+
+    match plugin_kind {
+        UserPluginKind::RustCrate => {
+            let has_cargo =
+                check_required_file(&sandbox, plugin_id, "Cargo.toml", &mut checks, &mut errors);
+            let has_lib = sandbox
+                .resolve_existing(&format!("{plugin_id}/src/lib.rs"))
+                .is_ok_and(|p| p.is_file());
+            let has_main = sandbox
+                .resolve_existing(&format!("{plugin_id}/src/main.rs"))
+                .is_ok_and(|p| p.is_file());
+            if has_lib {
+                checks.push("required_file:src/lib.rs:ok".to_owned());
+            } else if has_main {
+                checks.push("required_file:src/main.rs:ok".to_owned());
+            } else {
+                errors.push("missing required file `src/lib.rs` (or `src/main.rs`)".to_owned());
             }
-            Err(err) => {
-                errors.push(format!("failed to read `Cargo.toml`: {err}"));
+            if has_cargo {
+                match sandbox.read_text_bounded(&format!("{plugin_id}/Cargo.toml"), None) {
+                    Ok(read) => validate_cargo_toml(&read.content, &mut checks, &mut errors),
+                    Err(err) => errors.push(format!("failed to read `Cargo.toml`: {err}")),
+                }
+            }
+        }
+        UserPluginKind::Process => {
+            if let Some(manifest) = &parsed_manifest {
+                validate_process_entrypoint(&plugin_dir, manifest, &mut checks, &mut errors);
             }
         }
     }
 
     scan_plugin_tree(&plugin_dir, &mut checks, &mut errors)?;
 
+    // Run real build verification for Rust plugins if static checks passed and build check requested.
+    if errors.is_empty() && options.run_build_check && plugin_kind == UserPluginKind::RustCrate {
+        let build_bin = plugin_dir.join("src/main.rs").is_file();
+        match run_cargo_build_check(&plugin_dir, build_bin, options.build_timeout_ms) {
+            Ok(()) => checks.push(if build_bin {
+                "build:cargo_build:ok".to_owned()
+            } else {
+                "build:cargo_check:ok".to_owned()
+            }),
+            Err(err) => errors.push(err),
+        }
+    }
+
+    // Run real live process conformance probe (spawn + handshake + tools/list + sample tools/call).
+    if errors.is_empty()
+        && options.run_conformance_check
+        && let Some(manifest) = &parsed_manifest
+        && manifest.entrypoint.is_some()
+    {
+        match run_process_conformance_check(&plugin_dir, manifest) {
+            Ok(report) => {
+                conformance_passed = true;
+                discovered_tools = report.listed_tools;
+                checks.push("conformance:handshake:ok".to_owned());
+                checks.push("conformance:tools_list:ok".to_owned());
+                if let Some(probe) = report.probe_tool {
+                    checks.push(format!("conformance:tool_probe:{probe}:ok"));
+                }
+            }
+            Err(CreatorError::ValidationFailed {
+                errors: conf_errs, ..
+            }) => {
+                errors.extend(conf_errs);
+            }
+            Err(err) => {
+                errors.push(format!("conformance probe failed: {err}"));
+            }
+        }
+    }
+
     Ok(PluginValidationReport {
         plugin_id: plugin_id.to_owned(),
         valid: errors.is_empty(),
         checks,
         errors,
+        conformance_passed,
+        discovered_tools,
     })
+}
+
+fn check_required_file(
+    sandbox: &lilia_plugin_workspace::WorkspaceSandbox,
+    plugin_id: &str,
+    required: &str,
+    checks: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) -> bool {
+    let rel = format!("{plugin_id}/{required}");
+    match sandbox.resolve_existing(&rel) {
+        Ok(resolved) if resolved.is_file() => {
+            checks.push(format!("required_file:{required}:ok"));
+            true
+        }
+        Ok(_) => {
+            errors.push(format!("required path `{required}` is not a regular file"));
+            false
+        }
+        Err(_) => {
+            errors.push(format!("missing required file `{required}`"));
+            false
+        }
+    }
+}
+
+fn validate_process_entrypoint(
+    plugin_dir: &Path,
+    manifest: &UserPluginManifest,
+    checks: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    let Some(entry) = manifest.entrypoint.as_ref() else {
+        errors.push("process plugin manifest requires `entrypoint`".to_owned());
+        return;
+    };
+    if entry.command.trim().is_empty() || entry.command.contains('\0') {
+        errors.push("process plugin entrypoint `command` must not be empty".to_owned());
+        return;
+    }
+    if entry.command.contains("..") {
+        errors.push("process plugin entrypoint `command` must not contain `..`".to_owned());
+        return;
+    }
+    for arg in &entry.args {
+        if arg.contains("..") {
+            errors.push(format!(
+                "process plugin entrypoint arg `{arg}` must not contain `..`"
+            ));
+            return;
+        }
+        if let Some(rel) = arg.strip_prefix("./").or_else(|| arg.strip_prefix(".\\")) {
+            let target = plugin_dir.join(rel);
+            if !target.is_file() {
+                errors.push(format!(
+                    "process plugin entrypoint script `{arg}` does not exist inside plugin directory"
+                ));
+                return;
+            }
+            if let Ok(canon) = fs::canonicalize(&target)
+                && !canon.starts_with(plugin_dir)
+            {
+                errors.push(format!(
+                    "process plugin entrypoint script `{arg}` escapes plugin directory"
+                ));
+                return;
+            }
+        }
+    }
+    if let Some(rel) = entry
+        .command
+        .strip_prefix("./")
+        .or_else(|| entry.command.strip_prefix(".\\"))
+    {
+        let target = plugin_dir.join(rel);
+        if !target.is_file() {
+            errors.push(format!(
+                "process plugin executable `{}` does not exist inside plugin directory",
+                entry.command
+            ));
+            return;
+        }
+    }
+    checks.push("entrypoint:process:ok".to_owned());
+}
+
+fn run_cargo_build_check(
+    plugin_dir: &Path,
+    build_binary: bool,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let subcmd = if build_binary { "build" } else { "check" };
+    let mut cmd = Command::new("cargo");
+    cmd.arg(subcmd)
+        .current_dir(plugin_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("failed spawning `cargo {subcmd}`: {err}"))?;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1_000));
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let output = child.wait_with_output().map_err(|e| e.to_string())?;
+                if status.success() {
+                    return Ok(());
+                }
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                return Err(format!("`cargo {subcmd}` failed: {stderr}"));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("`cargo {subcmd}` timed out after {timeout_ms}ms"));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => return Err(format!("failed waiting on `cargo {subcmd}`: {err}")),
+        }
+    }
 }
 
 fn validate_manifest(
@@ -328,6 +553,10 @@ fn collect_files_contained(
     entries.sort_by_key(|entry| entry.file_name());
 
     for entry in entries {
+        let file_name = entry.file_name();
+        if file_name == "target" || file_name == ".git" {
+            continue;
+        }
         let entry_path = entry.path();
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
@@ -411,4 +640,8 @@ fn contains_unsafe_block(text: &str) -> bool {
 
 fn is_ident_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+const fn default_build_timeout_ms() -> u64 {
+    DEFAULT_BUILD_TIMEOUT_MS
 }

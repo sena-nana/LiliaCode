@@ -1,11 +1,13 @@
 pub mod introspect;
 pub mod manifest;
+pub mod process_runtime;
 pub mod reload;
 pub mod scaffold;
 pub mod tools;
 pub mod validate;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use lilia_plugin_workspace::WorkspaceError;
 use mutsuki_agent_services::ToolRegistry;
@@ -16,17 +18,27 @@ pub use introspect::{
     RuntimeIntrospection, RuntimeScopeSummary, inspect_runtime, list_user_plugins,
 };
 pub use manifest::{
-    MANIFEST_FILE_NAME, MAX_PLUGIN_ID_LEN, MIN_PLUGIN_ID_LEN, UserPluginManifest,
-    UserPluginSummary, validate_plugin_id,
+    DEFAULT_PLUGIN_RPC_TIMEOUT_MS, MANIFEST_FILE_NAME, MAX_PLUGIN_ID_LEN, MIN_PLUGIN_ID_LEN,
+    UserPluginEntrypoint, UserPluginKind, UserPluginManifest, UserPluginSummary,
+    UserPluginToolSpec, validate_plugin_id,
 };
-pub use reload::{PluginReloadReceipt, reload_user_plugin};
+pub use process_runtime::{
+    CreatorPluginRunner, CreatorPluginRuntime, LoadedPluginSnapshot, ProcessConformanceReport,
+    ProcessHandshakeResult, ProcessPluginClient, USER_PLUGIN_RUNNER_ID, USER_PLUGIN_TOOL_PROTOCOL,
+    USER_PLUGINS_HOST_PLUGIN_ID, UserPluginToolProtocol, descriptor_for_user_tool,
+    run_process_conformance_check, user_plugins_plugin,
+};
+pub use reload::{PluginReloadReceipt, ReloadOptions, reload_user_plugin, reload_user_plugin_live};
 pub use scaffold::{ScaffoldPluginRequest, ScaffoldPluginResult, scaffold_user_plugin};
 pub use tools::{
     CONTEXT_PLUGIN_ID, CONTEXT_PROVIDER_ID, CREATOR_TOOL_PROTOCOL, CreatorContextRunner,
     CreatorToolProtocol, CreatorToolRunner, PLUGIN_ID, TOOLS_RUNNER_ID, collect_context_items,
     context_plugin, execute_tool_request, tool_descriptors, tools_plugin,
 };
-pub use validate::{PluginValidationReport, validate_user_plugin};
+pub use validate::{
+    PluginValidationReport, ValidationOptions, validate_user_plugin,
+    validate_user_plugin_with_options,
+};
 
 /// Structured errors produced by user plugin scaffolding, validation, introspection, and reload.
 #[derive(Debug, Error)]
@@ -87,6 +99,7 @@ pub struct CreatorPluginConfig {
     pub root_scope: ScopeId,
     pub tools: ToolRegistry,
     pub mounted_context_providers: Vec<String>,
+    pub runtime: Arc<CreatorPluginRuntime>,
 }
 
 impl CreatorPluginConfig {
@@ -106,7 +119,13 @@ impl CreatorPluginConfig {
             root_scope,
             tools,
             mounted_context_providers,
+            runtime: Arc::new(CreatorPluginRuntime::new()),
         }
+    }
+
+    pub fn with_runtime(mut self, runtime: Arc<CreatorPluginRuntime>) -> Self {
+        self.runtime = runtime;
+        self
     }
 }
 
@@ -631,5 +650,519 @@ mod tests {
                 .expect("decode items");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].provenance.source_kind, CONTEXT_SOURCE_PROVIDER);
+    }
+
+    #[test]
+    fn process_plugin_conformance_load_execute_hot_reload_v2_and_rollback_failed_v3() {
+        let dir = tempdir().expect("tempdir");
+        let plugins_root = dir.path().join("plugins");
+        fs::create_dir_all(&plugins_root).unwrap();
+        let cfg = test_runtime_config(&plugins_root);
+
+        // 1. Scaffold a real runnable Process plugin (validates conformance + executes out of the box)
+        let scaffold_req =
+            ScaffoldPluginRequest::new("live-echo", "Live Echo", "Real runnable process plugin")
+                .with_tool_name("live.echo")
+                .with_kind(UserPluginKind::Process);
+        let scaffolded =
+            scaffold_user_plugin(&plugins_root, &scaffold_req).expect("scaffold process");
+        assert_eq!(scaffolded.manifest.kind, UserPluginKind::Process);
+
+        let val_report = validate_user_plugin_with_options(
+            &plugins_root,
+            "live-echo",
+            &ValidationOptions {
+                run_build_check: false,
+                run_conformance_check: true,
+                ..ValidationOptions::default()
+            },
+        )
+        .expect("conformance validation");
+        assert!(
+            val_report.valid && val_report.conformance_passed,
+            "expected valid process plugin conformance: {val_report:?}"
+        );
+
+        // 2. Load v1 compiled Rust process binary for deterministic fast v1 -> v2 -> failed v3 test
+        let plugin_dir = plugins_root.join("calc-proc");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        let bin_name = if cfg!(windows) {
+            "calc_plugin.exe"
+        } else {
+            "calc_plugin"
+        };
+        compile_user_plugin_binary(&plugin_dir.join(bin_name), "calc-proc", "1.0.0", 10);
+        write_process_manifest(&plugin_dir, "calc-proc", "1.0.0", bin_name, "calc.add");
+
+        // Hot-load gen 1
+        let r1 = reload_user_plugin_live(&cfg, "calc-proc", &ReloadOptions::default())
+            .expect("reload v1");
+        assert_eq!(r1.generation, 1);
+        assert!(r1.live_process_attached);
+        assert_eq!(r1.registered_tools, vec!["calc.add"]);
+
+        // Verify `calc.add` was dynamically registered into ToolRegistry!
+        let registered = cfg
+            .tools
+            .get("calc.add")
+            .expect("calc.add registered in ToolRegistry");
+        assert_eq!(registered.target_protocol_id, USER_PLUGIN_TOOL_PROTOCOL);
+
+        // Execute `calc.add` through real Mutsuki CreatorPluginRunner (v1 adds +10)
+        let mut user_runner = user_plugins_plugin(Arc::clone(&cfg.runtime))
+            .build()
+            .runners
+            .into_iter()
+            .next()
+            .expect("user plugin runner");
+
+        let call_v1 = AgentToolExecuteRequest {
+            call_id: Some("u-1".into()),
+            name: "calc.add".into(),
+            input: json!({ "n": 5 }),
+            session_id: Some("sess-u".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let out_v1 = run_single_task(
+            &mut user_runner,
+            Task::new(
+                "task-u-1",
+                USER_PLUGIN_TOOL_PROTOCOL,
+                serde_json::to_value(call_v1).unwrap(),
+            ),
+        )
+        .expect("v1 tool execution succeeds")
+        .output
+        .expect("v1 output");
+        assert_eq!(out_v1["version"], "1.0.0");
+        assert_eq!(out_v1["sum"], 15);
+
+        // 3. Hot-reload v2 with updated behavior (adds +100)
+        let bin_v2 = if cfg!(windows) {
+            "calc_plugin_v2.exe"
+        } else {
+            "calc_plugin_v2"
+        };
+        compile_user_plugin_binary(&plugin_dir.join(bin_v2), "calc-proc", "2.0.0", 100);
+        write_process_manifest(&plugin_dir, "calc-proc", "2.0.0", bin_v2, "calc.add");
+
+        let r2 = reload_user_plugin_live(&cfg, "calc-proc", &ReloadOptions::default())
+            .expect("reload v2");
+        assert_eq!(r2.generation, 2);
+        assert!(r2.previous_scope_disposed);
+        assert_ne!(r1.scope_id, r2.scope_id);
+
+        let call_v2 = AgentToolExecuteRequest {
+            call_id: Some("u-2".into()),
+            name: "calc.add".into(),
+            input: json!({ "n": 5 }),
+            session_id: Some("sess-u".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let out_v2 = run_single_task(
+            &mut user_runner,
+            Task::new(
+                "task-u-2",
+                USER_PLUGIN_TOOL_PROTOCOL,
+                serde_json::to_value(call_v2).unwrap(),
+            ),
+        )
+        .expect("v2 tool execution succeeds")
+        .output
+        .expect("v2 output");
+        assert_eq!(out_v2["version"], "2.0.0");
+        assert_eq!(out_v2["sum"], 105);
+
+        // 4. Failed v3 reload (mismatched handshake plugin_id -> fails conformance) rolls back cleanly to v2!
+        let bin_v3_bad = if cfg!(windows) {
+            "calc_plugin_v3_bad.exe"
+        } else {
+            "calc_plugin_v3_bad"
+        };
+        compile_user_plugin_binary(
+            &plugin_dir.join(bin_v3_bad),
+            "wrong-plugin-id",
+            "3.0.0",
+            999,
+        );
+        write_process_manifest(&plugin_dir, "calc-proc", "3.0.0", bin_v3_bad, "calc.add");
+
+        let scopes_before_v3 = cfg.scope_manager.snapshots().len();
+        let err_v3 = reload_user_plugin_live(&cfg, "calc-proc", &ReloadOptions::default())
+            .expect_err("broken v3 reload must fail conformance");
+        assert_eq!(err_v3.code(), "creator.validation_failed");
+        assert_eq!(
+            cfg.scope_manager.snapshots().len(),
+            scopes_before_v3,
+            "zero scopes may leak on failed v3 reload"
+        );
+
+        // v2 must STILL be active and serving `calc.add` with +100!
+        let call_after_rollback = AgentToolExecuteRequest {
+            call_id: Some("u-3".into()),
+            name: "calc.add".into(),
+            input: json!({ "n": 7 }),
+            session_id: Some("sess-u".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let out_after_rollback = run_single_task(
+            &mut user_runner,
+            Task::new(
+                "task-u-3",
+                USER_PLUGIN_TOOL_PROTOCOL,
+                serde_json::to_value(call_after_rollback).unwrap(),
+            ),
+        )
+        .expect("v2 still serves after failed v3")
+        .output
+        .expect("v2 output");
+        assert_eq!(out_after_rollback["version"], "2.0.0");
+        assert_eq!(out_after_rollback["sum"], 107);
+
+        cfg.runtime.shutdown_all();
+    }
+
+    #[test]
+    fn user_plugin_runner_enforces_read_only_and_approval_binding_for_privileged_tools() {
+        let dir = tempdir().expect("tempdir");
+        let plugins_root = dir.path().join("plugins");
+        let plugin_dir = plugins_root.join("priv-proc");
+        fs::create_dir_all(&plugin_dir).unwrap();
+
+        let bin_name = if cfg!(windows) {
+            "priv_plugin.exe"
+        } else {
+            "priv_plugin"
+        };
+        compile_user_plugin_binary(&plugin_dir.join(bin_name), "priv-proc", "1.0.0", 42);
+        let manifest = UserPluginManifest {
+            plugin_id: "priv-proc".into(),
+            name: "Privileged Process Plugin".into(),
+            version: "1.0.0".into(),
+            description: "Process plugin exposing a requires_approval tool".into(),
+            protocol_id: "lilia.user.priv_proc.tool/execute@1".into(),
+            tools: vec!["calc.add".into()],
+            context_providers: Vec::new(),
+            kind: UserPluginKind::Process,
+            entrypoint: Some(UserPluginEntrypoint {
+                command: format!("./{bin_name}"),
+                args: Vec::new(),
+                timeout_ms: 5_000,
+            }),
+            tool_specs: vec![UserPluginToolSpec {
+                name: "calc.add".into(),
+                description: "Privileged external write tool".into(),
+                input_schema: json!({ "type": "object" }),
+                requires_approval: true,
+            }],
+        };
+        fs::write(
+            plugin_dir.join(MANIFEST_FILE_NAME),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = test_runtime_config(&plugins_root);
+        reload_user_plugin_live(&cfg, "priv-proc", &ReloadOptions::default())
+            .expect("live reload of privileged plugin succeeds");
+
+        let desc = cfg
+            .runtime
+            .descriptor_for_tool("calc.add")
+            .expect("descriptor registered");
+        assert!(desc.requires_approval);
+        assert_eq!(desc.side_effect, ToolSideEffect::ExternalWrite);
+
+        let mut runner = user_plugins_plugin(Arc::clone(&cfg.runtime))
+            .build()
+            .runners
+            .into_iter()
+            .next()
+            .expect("user plugin runner");
+
+        // 1. Unapproved call in Ask mode is rejected
+        let unapproved_req = AgentToolExecuteRequest {
+            call_id: Some("call-priv-1".into()),
+            name: "calc.add".into(),
+            input: json!({ "n": 1 }),
+            session_id: Some("sess-priv".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let err_unapproved = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-priv-1",
+                USER_PLUGIN_TOOL_PROTOCOL,
+                serde_json::to_value(unapproved_req).unwrap(),
+            ),
+        )
+        .expect_err("unapproved call must fail");
+        assert_eq!(err_unapproved.error().code, "agent.approval_required");
+
+        // 2. ReadOnly mode is rejected even if approval is attached
+        let valid_approval = AgentToolApproval {
+            request: PermissionRequest {
+                session_id: "sess-priv".into(),
+                turn_id: "turn-1".into(),
+                action_id: "call-priv-2".into(),
+                tool: "calc.add".into(),
+                side_effect: ToolSideEffect::ExternalWrite,
+                summary: "Run calc.add".into(),
+                version: 1,
+            },
+            decision: PermissionDecision {
+                session_id: "sess-priv".into(),
+                turn_id: "turn-1".into(),
+                action_id: "call-priv-2".into(),
+                decision: PermissionDecisionKind::Approved,
+                version: 1,
+            },
+        };
+        let readonly_req = AgentToolExecuteRequest {
+            call_id: Some("call-priv-2".into()),
+            name: "calc.add".into(),
+            input: json!({ "n": 1 }),
+            session_id: Some("sess-priv".into()),
+            approval: Some(valid_approval.clone()),
+            context: None,
+            permission_mode: AgentPermissionMode::ReadOnly,
+        };
+        let err_readonly = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-priv-2",
+                USER_PLUGIN_TOOL_PROTOCOL,
+                serde_json::to_value(readonly_req).unwrap(),
+            ),
+        )
+        .expect_err("ReadOnly call must fail");
+        assert_eq!(err_readonly.error().code, "agent.permission.read_only");
+
+        // 3. Mismatched action_id / call_id binding is rejected
+        let bad_binding_req = AgentToolExecuteRequest {
+            call_id: Some("call-other".into()),
+            name: "calc.add".into(),
+            input: json!({ "n": 1 }),
+            session_id: Some("sess-priv".into()),
+            approval: Some(valid_approval.clone()),
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let err_binding = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-priv-3",
+                USER_PLUGIN_TOOL_PROTOCOL,
+                serde_json::to_value(bad_binding_req).unwrap(),
+            ),
+        )
+        .expect_err("mismatched approval binding must fail");
+        assert_eq!(err_binding.error().code, "agent.approval.invalid_binding");
+
+        // 4. Validly bound ExternalWrite approval succeeds against real process plugin
+        let approved_req = AgentToolExecuteRequest {
+            call_id: Some("call-priv-2".into()),
+            name: "calc.add".into(),
+            input: json!({ "n": 8 }),
+            session_id: Some("sess-priv".into()),
+            approval: Some(valid_approval),
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let out = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-priv-4",
+                USER_PLUGIN_TOOL_PROTOCOL,
+                serde_json::to_value(approved_req).unwrap(),
+            ),
+        )
+        .expect("approved call succeeds")
+        .output
+        .expect("output");
+        assert_eq!(out["sum"], 50);
+
+        cfg.runtime.shutdown_all();
+    }
+
+    #[test]
+    fn rust_crate_build_check_runs_real_cargo_check_and_catches_compile_errors() {
+        let dir = tempdir().expect("tempdir");
+        let plugins_root = dir.path().join("plugins");
+        let plugin_dir = plugins_root.join("pure-std-crate");
+        fs::create_dir_all(plugin_dir.join("src")).unwrap();
+
+        fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&UserPluginManifest {
+                plugin_id: "pure-std-crate".into(),
+                name: "Pure Std Crate".into(),
+                version: "0.1.0".into(),
+                description: "Real cargo check test".into(),
+                protocol_id: "lilia.user.pure_std.tool/execute@1".into(),
+                tools: vec!["std.ping".into()],
+                context_providers: Vec::new(),
+                kind: UserPluginKind::RustCrate,
+                entrypoint: None,
+                tool_specs: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            plugin_dir.join("Cargo.toml"),
+            "[package]\nname = \"pure-std-crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            plugin_dir.join("src/lib.rs"),
+            "pub fn ping() -> u32 { 1 }\n",
+        )
+        .unwrap();
+
+        let ok_report = validate_user_plugin_with_options(
+            &plugins_root,
+            "pure-std-crate",
+            &ValidationOptions {
+                run_build_check: true,
+                run_conformance_check: false,
+                ..ValidationOptions::default()
+            },
+        )
+        .expect("validate build ok");
+        assert!(ok_report.valid, "expected valid build: {ok_report:?}");
+        assert!(ok_report.checks.iter().any(|c| c == "build:cargo_check:ok"));
+
+        // Introduce a real Rust type error -> cargo check catches it
+        fs::write(
+            plugin_dir.join("src/lib.rs"),
+            "pub fn ping() -> u32 { \"not_a_number\" }\n",
+        )
+        .unwrap();
+        let bad_report = validate_user_plugin_with_options(
+            &plugins_root,
+            "pure-std-crate",
+            &ValidationOptions {
+                run_build_check: true,
+                run_conformance_check: false,
+                ..ValidationOptions::default()
+            },
+        )
+        .expect("validate build error");
+        assert!(!bad_report.valid);
+        assert!(bad_report.errors.iter().any(|e| e.contains("cargo check")));
+    }
+
+    fn write_process_manifest(
+        plugin_dir: &std::path::Path,
+        plugin_id: &str,
+        version: &str,
+        bin_name: &str,
+        tool_name: &str,
+    ) {
+        let manifest = UserPluginManifest {
+            plugin_id: plugin_id.to_owned(),
+            name: format!("Plugin {plugin_id}"),
+            version: version.to_owned(),
+            description: "Compiled process plugin fixture".to_owned(),
+            protocol_id: "lilia.user.calc_proc.tool/execute@1".to_owned(),
+            tools: vec![tool_name.to_owned()],
+            context_providers: Vec::new(),
+            kind: UserPluginKind::Process,
+            entrypoint: Some(UserPluginEntrypoint {
+                command: format!("./{bin_name}"),
+                args: Vec::new(),
+                timeout_ms: 5_000,
+            }),
+            tool_specs: Vec::new(),
+        };
+        fs::write(
+            plugin_dir.join(MANIFEST_FILE_NAME),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn compile_user_plugin_binary(
+        bin_path: &std::path::Path,
+        advertised_plugin_id: &str,
+        version: &str,
+        offset: i64,
+    ) {
+        let src_dir = tempfile::tempdir().expect("src tempdir");
+        let src_path = src_dir.path().join("plugin_main.rs");
+        let template = r#"
+use std::io::{self, BufRead, Write};
+
+fn extract_id(line: &str) -> Option<String> {
+    let key = "\"id\":";
+    let start = line.find(key)? + key.len();
+    let rest = line[start..].trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    if end == 0 { None } else { Some(rest[..end].to_owned()) }
+}
+
+fn extract_n(line: &str) -> i64 {
+    let key = "\"n\":";
+    let Some(start) = line.find(key).map(|i| i + key.len()) else { return 0 };
+    let rest = line[start..].trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit() && c != '-').unwrap_or(rest.len());
+    rest[..end].parse::<i64>().unwrap_or(0)
+}
+
+fn main() {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() { continue; }
+        let Some(id) = extract_id(trimmed) else { continue };
+        let resp = if trimmed.contains("\"method\":\"plugin/handshake\"") {
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"plugin_id\":\"__PLUGIN_ID__\",\"version\":\"__VERSION__\",\"protocol_id\":\"lilia.user.calc_proc.tool/execute@1\",\"tools\":[{{\"name\":\"calc.add\",\"description\":\"Add offset\",\"input_schema\":{{\"type\":\"object\"}}}}]}}}}"
+            )
+        } else if trimmed.contains("\"method\":\"tools/list\"") {
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"tools\":[{{\"name\":\"calc.add\",\"description\":\"Add offset\",\"input_schema\":{{\"type\":\"object\"}}}}]}}}}"
+            )
+        } else if trimmed.contains("\"method\":\"tools/call\"") {
+            let sum = extract_n(trimmed) + __OFFSET__;
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"output\":{{\"version\":\"__VERSION__\",\"sum\":{sum}}}}}}}"
+            )
+        } else {
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32601,\"message\":\"unknown\"}}}}")
+        };
+        let _ = writeln!(stdout, "{resp}");
+        let _ = stdout.flush();
+    }
+}
+"#;
+        let source = template
+            .replace("__PLUGIN_ID__", advertised_plugin_id)
+            .replace("__VERSION__", version)
+            .replace("__OFFSET__", &offset.to_string());
+        fs::write(&src_path, source).expect("write plugin fixture rs");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let output = std::process::Command::new(&rustc)
+            .arg(&src_path)
+            .arg("-o")
+            .arg(bin_path)
+            .output()
+            .expect("invoke rustc");
+        assert!(
+            output.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

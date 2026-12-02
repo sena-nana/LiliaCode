@@ -3,13 +3,15 @@ use std::path::Path;
 
 use lilia_plugin_workspace::WorkspaceSandbox;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::CreatorError;
 use crate::manifest::{
-    MANIFEST_FILE_NAME, UserPluginManifest, contain_plugin_dir, validate_plugin_id,
+    DEFAULT_PLUGIN_RPC_TIMEOUT_MS, MANIFEST_FILE_NAME, UserPluginEntrypoint, UserPluginKind,
+    UserPluginManifest, UserPluginToolSpec, contain_plugin_dir, validate_plugin_id,
 };
 
-/// Request payload to scaffold a new Mutsuki-compatible Rust user plugin.
+/// Request payload to scaffold a new Mutsuki-compatible Rust or Process user plugin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScaffoldPluginRequest {
     pub plugin_id: String,
@@ -17,10 +19,12 @@ pub struct ScaffoldPluginRequest {
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    #[serde(default)]
+    pub kind: UserPluginKind,
 }
 
 impl ScaffoldPluginRequest {
-    /// Creates a scaffold request using the default derived tool name.
+    /// Creates a scaffold request using the default derived tool name (`RustCrate` kind).
     pub fn new(
         plugin_id: impl Into<String>,
         name: impl Into<String>,
@@ -31,6 +35,7 @@ impl ScaffoldPluginRequest {
             name: name.into(),
             description: description.into(),
             tool_name: None,
+            kind: UserPluginKind::RustCrate,
         }
     }
 
@@ -39,10 +44,16 @@ impl ScaffoldPluginRequest {
         self.tool_name = Some(tool_name.into());
         self
     }
+
+    /// Selects the plugin execution kind (`RustCrate` or runnable `Process`).
+    pub fn with_kind(mut self, kind: UserPluginKind) -> Self {
+        self.kind = kind;
+        self
+    }
 }
 
 /// Result returned after scaffolding a user plugin under `<plugins_root>/<plugin_id>/`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScaffoldPluginResult {
     pub plugin_id: String,
     pub plugin_dir: String,
@@ -50,8 +61,8 @@ pub struct ScaffoldPluginResult {
     pub manifest: UserPluginManifest,
 }
 
-/// Scaffolds `manifest.json`, `Cargo.toml`, and `src/lib.rs` strictly inside canonical
-/// `<plugins_root>/<plugin_id>/` using standard user-space `std::fs` operations.
+/// Scaffolds a user plugin strictly inside canonical `<plugins_root>/<plugin_id>/` using
+/// standard user-space `std::fs` operations.
 ///
 /// Rejects overwriting an existing plugin directory.
 pub fn scaffold_user_plugin(
@@ -86,25 +97,71 @@ pub fn scaffold_user_plugin(
 
     let normalized_ident = normalize_rust_ident(&request.plugin_id);
     let protocol_id = format!("lilia.user.{normalized_ident}.tool/execute@1");
-    let manifest = UserPluginManifest {
-        plugin_id: request.plugin_id.clone(),
-        name: name.to_owned(),
-        version: "0.1.0".to_owned(),
-        description: description.to_owned(),
-        protocol_id: protocol_id.clone(),
-        tools: vec![tool_name.clone()],
-        context_providers: Vec::new(),
+
+    let (manifest, files): (UserPluginManifest, Vec<(&str, String)>) = match request.kind {
+        UserPluginKind::RustCrate => {
+            let manifest = UserPluginManifest {
+                plugin_id: request.plugin_id.clone(),
+                name: name.to_owned(),
+                version: "0.1.0".to_owned(),
+                description: description.to_owned(),
+                protocol_id: protocol_id.clone(),
+                tools: vec![tool_name.clone()],
+                context_providers: Vec::new(),
+                kind: UserPluginKind::RustCrate,
+                entrypoint: None,
+                tool_specs: Vec::new(),
+            };
+            let manifest_json = format!("{}\n", serde_json::to_string_pretty(&manifest)?);
+            let cargo_toml = render_cargo_toml(&request.plugin_id, &normalized_ident, description);
+            let lib_rs = render_lib_rs(&manifest, &normalized_ident, &tool_name);
+            (
+                manifest,
+                vec![
+                    (MANIFEST_FILE_NAME, manifest_json),
+                    ("Cargo.toml", cargo_toml),
+                    ("src/lib.rs", lib_rs),
+                ],
+            )
+        }
+        UserPluginKind::Process => {
+            let (script_name, entrypoint, script_body) = render_process_plugin_script(
+                &request.plugin_id,
+                &protocol_id,
+                &tool_name,
+                description,
+            );
+            let manifest = UserPluginManifest {
+                plugin_id: request.plugin_id.clone(),
+                name: name.to_owned(),
+                version: "0.1.0".to_owned(),
+                description: description.to_owned(),
+                protocol_id: protocol_id.clone(),
+                tools: vec![tool_name.clone()],
+                context_providers: Vec::new(),
+                kind: UserPluginKind::Process,
+                entrypoint: Some(entrypoint),
+                tool_specs: vec![UserPluginToolSpec {
+                    name: tool_name.clone(),
+                    description: description.to_owned(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": { "input": { "type": "string" } },
+                        "additionalProperties": true
+                    }),
+                    requires_approval: false,
+                }],
+            };
+            let manifest_json = format!("{}\n", serde_json::to_string_pretty(&manifest)?);
+            (
+                manifest,
+                vec![
+                    (MANIFEST_FILE_NAME, manifest_json),
+                    (script_name, script_body),
+                ],
+            )
+        }
     };
-
-    let manifest_json = format!("{}\n", serde_json::to_string_pretty(&manifest)?);
-    let cargo_toml = render_cargo_toml(&request.plugin_id, &normalized_ident, description);
-    let lib_rs = render_lib_rs(&manifest, &normalized_ident, &tool_name);
-
-    let files = [
-        (MANIFEST_FILE_NAME, manifest_json),
-        ("Cargo.toml", cargo_toml),
-        ("src/lib.rs", lib_rs),
-    ];
 
     let mut files_created = Vec::with_capacity(files.len());
     for (rel_file, content) in files {
@@ -130,6 +187,133 @@ pub fn scaffold_user_plugin(
         files_created,
         manifest,
     })
+}
+
+#[cfg(windows)]
+fn render_process_plugin_script(
+    plugin_id: &str,
+    protocol_id: &str,
+    tool_name: &str,
+    description: &str,
+) -> (&'static str, UserPluginEntrypoint, String) {
+    let escaped_desc = description.replace('\'', "''");
+    let body = format!(
+        r#"$ErrorActionPreference = 'Stop'
+while ($true) {{
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) {{ break }}
+  if ([string]::IsNullOrWhiteSpace($line)) {{ continue }}
+  $req = $line | ConvertFrom-Json
+  $id = $req.id
+  $method = $req.method
+  if ($method -eq 'plugin/handshake') {{
+    $resp = @{{
+      jsonrpc = '2.0'
+      id = $id
+      result = @{{
+        plugin_id = '{plugin_id}'
+        version = '0.1.0'
+        protocol_id = '{protocol_id}'
+        tools = @(@{{
+          name = '{tool_name}'
+          description = '{escaped_desc}'
+          input_schema = @{{ type = 'object'; additionalProperties = $true }}
+        }})
+      }}
+    }} | ConvertTo-Json -Depth 10 -Compress
+    [Console]::Out.WriteLine($resp)
+    [Console]::Out.Flush()
+  }} elseif ($method -eq 'tools/list') {{
+    $resp = @{{
+      jsonrpc = '2.0'
+      id = $id
+      result = @{{
+        tools = @(@{{
+          name = '{tool_name}'
+          description = '{escaped_desc}'
+          input_schema = @{{ type = 'object'; additionalProperties = $true }}
+        }})
+      }}
+    }} | ConvertTo-Json -Depth 10 -Compress
+    [Console]::Out.WriteLine($resp)
+    [Console]::Out.Flush()
+  }} elseif ($method -eq 'tools/call') {{
+    $resp = @{{
+      jsonrpc = '2.0'
+      id = $id
+      result = @{{
+        output = @{{
+          plugin_id = '{plugin_id}'
+          version = '0.1.0'
+          tool = $req.params.name
+          arguments = $req.params.arguments
+        }}
+      }}
+    }} | ConvertTo-Json -Depth 10 -Compress
+    [Console]::Out.WriteLine($resp)
+    [Console]::Out.Flush()
+  }} else {{
+    $resp = @{{
+      jsonrpc = '2.0'
+      id = $id
+      error = @{{ code = -32601; message = "unknown method $method" }}
+    }} | ConvertTo-Json -Depth 10 -Compress
+    [Console]::Out.WriteLine($resp)
+    [Console]::Out.Flush()
+  }}
+}}
+"#
+    );
+    let entrypoint = UserPluginEntrypoint {
+        command: "powershell".to_owned(),
+        args: vec![
+            "-NoProfile".to_owned(),
+            "-ExecutionPolicy".to_owned(),
+            "Bypass".to_owned(),
+            "-File".to_owned(),
+            "./run_plugin.ps1".to_owned(),
+        ],
+        timeout_ms: DEFAULT_PLUGIN_RPC_TIMEOUT_MS,
+    };
+    ("run_plugin.ps1", entrypoint, body)
+}
+
+#[cfg(not(windows))]
+fn render_process_plugin_script(
+    plugin_id: &str,
+    protocol_id: &str,
+    tool_name: &str,
+    description: &str,
+) -> (&'static str, UserPluginEntrypoint, String) {
+    let escaped_desc = description.replace('"', "\\\"");
+    let body = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"plugin/handshake"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"plugin_id":"{plugin_id}","version":"0.1.0","protocol_id":"{protocol_id}","tools":[{{"name":"{tool_name}","description":"{escaped_desc}","input_schema":{{"type":"object"}}}}]}}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"{tool_name}","description":"{escaped_desc}","input_schema":{{"type":"object"}}}}]}}}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"output":{{"plugin_id":"{plugin_id}","version":"0.1.0","tool":"{tool_name}"}}}}}}\n' "$id"
+      ;;
+    *)
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"unknown method"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#
+    );
+    let entrypoint = UserPluginEntrypoint {
+        command: "sh".to_owned(),
+        args: vec!["./run_plugin.sh".to_owned()],
+        timeout_ms: DEFAULT_PLUGIN_RPC_TIMEOUT_MS,
+    };
+    ("run_plugin.sh", entrypoint, body)
 }
 
 fn write_scaffold_file(

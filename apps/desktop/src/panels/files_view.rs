@@ -4,13 +4,14 @@ use std::sync::Arc;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Signal, Store, StoreList, StorePath, divider, dynamic, empty_state, signal,
-    status_badge, tree_view, when, widget,
+    IntoView, Signal, Store, StoreList, StorePath, button, divider, dynamic, empty_state, signal,
+    status_badge, text_input, tree_view, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, LengthSpec, PathText, ScrollAxes, ScrollView,
-    SelectionGesture, SelectionState, SemanticColorRole, Stack, StatusTone, Text, TreeNode,
-    TreeSelectionRequested, TreeViewEvent, WhiteSpaceSpec,
+    Activate, AlignSpec, Button, ControlSize, HighlightRequest, LengthSpec, PathText, ScrollAxes,
+    ScrollView, SelectionGesture, SelectionState, SemanticColorRole, Stack, StatusTone, Text,
+    TextArea, TextChanged, TextSubmitted, TreeNode, TreeSelectionRequested, TreeViewEvent,
+    WhiteSpaceSpec,
 };
 use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
 
@@ -21,6 +22,34 @@ use crate::view::DesktopMessage;
 const WIDE_FILES_THRESHOLD_PX: u32 = 520;
 const WIDE_TREE_WIDTH_PX: f32 = 224.0;
 const COMPACT_TREE_HEIGHT_PX: f32 = 210.0;
+
+pub fn language_for_path(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => Some("rust"),
+        "ts" | "mts" | "cts" => Some("typescript"),
+        "tsx" => Some("tsx"),
+        "js" | "mjs" | "cjs" => Some("javascript"),
+        "jsx" => Some("jsx"),
+        "py" | "pyi" => Some("python"),
+        "go" => Some("go"),
+        "json" => Some("json"),
+        "toml" => Some("toml"),
+        "yaml" | "yml" => Some("yaml"),
+        "md" | "markdown" => Some("markdown"),
+        "html" | "htm" => Some("html"),
+        "css" => Some("css"),
+        "sh" | "bash" | "zsh" => Some("bash"),
+        "ps1" => Some("powershell"),
+        "sql" => Some("sql"),
+        "xml" => Some("xml"),
+        "c" | "h" => Some("c"),
+        "cpp" | "cc" | "cxx" | "hpp" => Some("cpp"),
+        "java" => Some("java"),
+        "kt" | "kts" => Some("kotlin"),
+        _ => None,
+    }
+}
 
 pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let expanded_dirs = signal(HashSet::<String>::new());
@@ -60,6 +89,16 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
         .compact(true),
         widget(Stack::spacer()),
         widget(
+            Button::new("新建文件")
+                .kind(ButtonKind::Subtle)
+                .size(ControlSize::Small)
+                .icon(tabler::FILE_PLUS),
+        )
+        .disabled(move || store.active_project_id().get().is_empty())
+        .on_cx(|_, _: &Activate, cx| {
+            cx.dispatch_program_all(DesktopMessage::ToggleNewFileForm);
+        }),
+        widget(
             Button::new("刷新文件")
                 .kind(ButtonKind::Subtle)
                 .size(ControlSize::Small)
@@ -70,6 +109,46 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
             cx.dispatch_program_all(DesktopMessage::RefreshWorkspaceFiles);
         }),
     ));
+
+    let new_file_bar = when(
+        move || store.new_file_form_open().get(),
+        move || {
+            widget(
+                Stack::bar(space::SM)
+                    .align(AlignSpec::Center)
+                    .padding_xy(space::XXXL, space::SM)
+                    .surface(SemanticColorRole::Subtle)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                widget(
+                    Stack::fill_row(0.0)
+                        .grow(1.0)
+                        .shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children(
+                    text_input()
+                        .placeholder("输入工作区相对路径（如 src/helper.rs）")
+                        .model(store.draft_new_file_path())
+                        .on_cx(|_, _: &TextSubmitted, cx| {
+                            cx.dispatch_program_all(DesktopMessage::CreateWorkspaceFile);
+                        }),
+                ),
+                button("创建")
+                    .kind(ButtonKind::Primary)
+                    .disabled(move || store.draft_new_file_path().get().trim().is_empty())
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::CreateWorkspaceFile);
+                    }),
+                button("取消")
+                    .kind(ButtonKind::Text)
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::ToggleNewFileForm);
+                    }),
+            ))
+        },
+    );
 
     let content = dynamic(
         move || {
@@ -83,7 +162,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 let message = if store.active_project_id().get_untracked().is_empty() {
                     "请先在左侧选择或打开一个项目工作区。"
                 } else {
-                    "未扫描到可展示的工作区文件，可点击右上角“刷新文件”重试。"
+                    "未扫描到可展示的工作区文件，可点击右上角“新建文件”或“刷新文件”。"
                 };
                 return widget(
                     Stack::fill_column(space::SM)
@@ -99,7 +178,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
             }
 
             let tree_el = build_file_tree(store, expanded_dirs, selection);
-            let preview_el = build_file_preview(store);
+            let editor_el = build_file_editor(store);
 
             if *is_wide {
                 let tree_pane = widget(
@@ -124,7 +203,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         .min_width(LengthSpec::Px(0.0))
                         .min_height(LengthSpec::Px(0.0)),
                 )
-                .children((tree_pane, v_divider, preview_el))
+                .children((tree_pane, v_divider, editor_el))
                 .into_any()
             } else {
                 let tree_pane = widget(
@@ -142,7 +221,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         .min_width(LengthSpec::Px(0.0))
                         .min_height(LengthSpec::Px(0.0)),
                 )
-                .children((tree_pane, divider(), preview_el))
+                .children((tree_pane, divider(), editor_el))
                 .into_any()
             }
         },
@@ -150,6 +229,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
 
     widget(Stack::fill_column(0.0).min_width(LengthSpec::Px(0.0))).children((
         toolbar,
+        new_file_bar,
         divider(),
         content,
     ))
@@ -204,102 +284,176 @@ fn build_file_tree(
         })
 }
 
-fn build_file_preview(store: Store<WorkbenchStore>) -> impl IntoView {
+fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
     let body = dynamic(
-        move || store.selected_file_path().get().is_empty(),
-        move |no_file| {
-            if *no_file {
+        move || {
+            (
+                store.selected_file_path().get(),
+                store.selected_file_readonly().get(),
+                store.selected_file_truncated().get(),
+                store.selected_file_language().get(),
+            )
+        },
+        move |(selected_path, readonly, truncated, language)| {
+            if selected_path.is_empty() {
                 return widget(
                     Stack::fill_column(space::SM)
                         .padding(space::XXXL)
                         .min_width(LengthSpec::Px(0.0)),
                 )
                 .children(
-                    empty_state("选择左侧/上方文件查看内容")
+                    empty_state("选择左侧/上方文件开始查看或编辑")
                         .message(Some(Arc::from(
-                            "点击项目文件树中的文件即可预览源码或文本内容。",
+                            "点击项目文件树中的文件即可高亮查看、编辑并使用 Ctrl+S 保存。",
                         )))
                         .compact(true),
                 )
                 .into_any();
             }
 
-            let preview_header = widget(
+            let delete_target = selected_path.clone();
+            let lang_label = language.clone();
+            let editor_header = widget(
                 Stack::bar(space::XS)
+                    .wrap(true)
                     .align(AlignSpec::Center)
                     .padding_xy(space::XXXL, space::LG)
                     .min_width(LengthSpec::Px(0.0)),
             )
             .children((
                 widget(
-                    Text::new("")
+                    Text::new(selected_path.clone())
                         .role(TypeRole::Meta)
                         .weight(TextWeight::Medium)
                         .color(SemanticColorRole::Text)
                         .truncating(),
-                )
-                .value(move || store.selected_file_path().get()),
-                widget(Stack::spacer()),
+                ),
+                (!lang_label.is_empty()).then(|| {
+                    status_badge(Arc::<str>::from(lang_label))
+                        .tone(StatusTone::Neutral)
+                        .compact(true)
+                }),
                 when(
-                    move || store.selected_file_truncated().get(),
+                    move || store.selected_file_dirty().get(),
                     || {
-                        status_badge("已截断显示 (64 KiB)")
+                        status_badge("未保存")
                             .tone(StatusTone::Warning)
                             .compact(true)
                     },
                 ),
+                when(
+                    move || store.selected_file_truncated().get(),
+                    || {
+                        status_badge("只读（文件过大已截断）")
+                            .tone(StatusTone::Warning)
+                            .compact(true)
+                    },
+                ),
+                widget(Stack::spacer()),
+                (!*readonly && !*truncated).then(|| {
+                    widget(
+                        Button::new("保存")
+                            .kind(ButtonKind::Primary)
+                            .size(ControlSize::Small)
+                            .icon(tabler::DEVICE_FLOPPY),
+                    )
+                    .disabled(move || !store.selected_file_dirty().get())
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::SaveWorkspaceFile);
+                    })
+                }),
+                widget(
+                    Button::new("删除")
+                        .kind(ButtonKind::Danger)
+                        .size(ControlSize::Small)
+                        .icon(tabler::TRASH),
+                )
+                .on_cx(move |_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::DeleteWorkspaceFile(
+                        delete_target.clone(),
+                    ));
+                }),
             ));
 
-            let mut code_text = Text::new("")
-                .role(TypeRole::Meta)
-                .color(SemanticColorRole::Text);
-            {
-                let layout = Arc::make_mut(&mut code_text.style.layout);
-                layout.white_space = WhiteSpaceSpec::Pre;
-                layout.text_ext.font_family = Some(String::from("Cascadia Mono"));
-            }
+            let content_body = if *readonly || *truncated {
+                let mut code_text = Text::new("")
+                    .role(TypeRole::Meta)
+                    .color(SemanticColorRole::Text);
+                {
+                    let layout = Arc::make_mut(&mut code_text.style.layout);
+                    layout.white_space = WhiteSpaceSpec::Pre;
+                    layout.text_ext.font_family = Some(String::from("Cascadia Mono"));
+                }
+                let code_card = widget(
+                    Stack::column(0.0)
+                        .width(LengthSpec::Fill)
+                        .padding_xy(space::XXXL, space::XL)
+                        .surface(SemanticColorRole::Surface)
+                        .border(SemanticColorRole::BorderSoft, 1.0)
+                        .radius(RadiusTier::Md)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children(widget(code_text).value(move || store.selected_file_content().get()));
 
-            let code_card = widget(
-                Stack::column(0.0)
-                    .width(LengthSpec::Fill)
-                    .padding_xy(space::XXXL, space::XL)
-                    .surface(SemanticColorRole::Surface)
-                    .border(SemanticColorRole::BorderSoft, 1.0)
-                    .radius(RadiusTier::Md)
-                    .min_width(LengthSpec::Px(0.0)),
-            )
-            .children(widget(code_text).value(move || store.selected_file_content().get()));
+                let scroll_inner = widget(
+                    Stack::column(0.0)
+                        .width(LengthSpec::Shrink)
+                        .min_width(LengthSpec::Percent(100.0))
+                        .padding(space::XXXL),
+                )
+                .children(code_card);
 
-            let scroll_inner = widget(
-                Stack::column(0.0)
-                    .width(LengthSpec::Shrink)
-                    .min_width(LengthSpec::Percent(100.0))
-                    .padding(space::XXXL),
-            )
-            .children(code_card);
-
-            let preview_scroll = ScrollView::new(ScrollAxes::Both)
-                .label("文件内容预览")
-                .with_layout(|layout| {
+                let preview_scroll = ScrollView::new(ScrollAxes::Both)
+                    .label("文件内容只读预览")
+                    .with_layout(|layout| {
+                        layout.width = Some(LengthSpec::Fill);
+                        layout.height = Some(LengthSpec::Fill);
+                        layout.min_width = Some(LengthSpec::Px(0.0));
+                        layout.min_height = Some(LengthSpec::Px(0.0));
+                        layout.flex_grow = Some(1.0);
+                        layout.flex_shrink = Some(1.0);
+                        layout.allow_shrink = true;
+                    });
+                widget(preview_scroll).children(scroll_inner).into_any()
+            } else {
+                let mut editor = TextArea::new("")
+                    .line_numbers(true)
+                    .code_editor(true)
+                    .occurrence_highlight(true);
+                if !language.is_empty() {
+                    editor.highlight = Some(HighlightRequest::highlight(language.as_str()));
+                }
+                {
+                    let layout = Arc::make_mut(&mut editor.style.layout);
                     layout.width = Some(LengthSpec::Fill);
                     layout.height = Some(LengthSpec::Fill);
                     layout.min_width = Some(LengthSpec::Px(0.0));
-                    layout.min_height = Some(LengthSpec::Px(0.0));
+                    layout.min_height = Some(LengthSpec::Px(220.0));
                     layout.flex_grow = Some(1.0);
                     layout.flex_shrink = Some(1.0);
-                    layout.allow_shrink = true;
-                });
+                    layout.text_ext.font_family = Some(String::from("Cascadia Mono"));
+                }
+
+                widget(
+                    Stack::fill_column(0.0)
+                        .padding_xy(space::XL, space::LG)
+                        .min_width(LengthSpec::Px(0.0))
+                        .min_height(LengthSpec::Px(0.0)),
+                )
+                .children(widget(editor).model(store.selected_file_content()).on_cx(
+                    |_, _: &TextChanged, cx| {
+                        cx.dispatch_program_all(DesktopMessage::MarkWorkspaceFileDirty);
+                    },
+                ))
+                .into_any()
+            };
 
             widget(
                 Stack::fill_column(0.0)
                     .min_width(LengthSpec::Px(0.0))
                     .min_height(LengthSpec::Px(0.0)),
             )
-            .children((
-                preview_header,
-                divider(),
-                widget(preview_scroll).children(scroll_inner),
-            ))
+            .children((editor_header, divider(), content_body))
             .into_any()
         },
     );
@@ -393,6 +547,7 @@ fn file_icon_for_name(name: &str) -> nana_ui::Icon {
         || lower.ends_with(".jsx")
         || lower.ends_with(".json")
         || lower.ends_with(".py")
+        || lower.ends_with(".go")
         || lower.ends_with(".sh")
         || lower.ends_with(".yml")
         || lower.ends_with(".yaml")

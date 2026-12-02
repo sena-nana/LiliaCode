@@ -1,9 +1,134 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use lilia_plugin_terminal::TerminalExecutionTracker;
+use mutsuki_agent_bundle::{AgentLoop, ModelGateway, SessionStore, ToolRegistry};
 use mutsuki_agent_contracts::{
-    AgentEvent, AgentEventEnvelope, DelegationBudget, DelegationScope, SubAgentRunStatus,
+    AgentError, AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentMessage,
+    AgentModelGenerateRequest, AgentPermissionMode, AgentRole, AgentRuntimeProfile,
+    AgentSessionAppendRequest, AgentSessionCreateRequest, AgentSessionGetRequest,
+    AgentToolDescriptor, AgentToolExecuteRequest, AgentToolListRequest, AgentToolResultMetadata,
+    AgentUsage, DelegationBudget, DelegationScope, SubAgentRunStatus, SubAgentStatusUpdate,
+    ToolSideEffect, ToolTargetPayloadMode,
+};
+use mutsuki_agent_sdk::{
+    ToolBuilder, orchestration_runner, result_event, runtime_failure, task_payload,
+    unsupported_protocol,
+};
+use mutsuki_runtime_contracts::{
+    CompletionBatch, RunnerContext, RunnerDescriptor, RunnerResult, Task, TaskBatch, TaskHandle,
+    TaskOutcome, WorkBatch,
+};
+use mutsuki_runtime_sdk::{
+    PluginBuilder, ProtocolSpec, Runner, RuntimeClientRef, RuntimeResult, SdkProtocol,
+    map_work_batch_entries,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+use crate::HarnessError;
+use crate::context_cache::LiliaContextPrefixOrder;
+use crate::plan_mode::PLAN_PROFILE_SUFFIX;
+
+pub const SUBAGENT_PLUGIN_ID: &str = "lilia.plugin.subagent";
+pub const SUBAGENT_RUNNER_ID: &str = "lilia.plugin.subagent.runner";
+pub const SUBAGENT_TOOL_PROTOCOL: &str = "lilia.subagent.tool/execute@1";
+pub const SUBAGENT_SPAWN_TOOL_NAME: &str = "subagent.spawn";
+pub const SUBAGENT_LIST_TOOL_NAME: &str = "subagent.list";
+pub const SUBAGENT_CANCEL_TOOL_NAME: &str = "subagent.cancel";
+
+const DEFAULT_SUBAGENT_MAX_STEPS: u32 = 6;
+const MAX_SUBAGENT_STEPS: u32 = 12;
+const MAX_PARALLEL_SUBAGENTS: usize = 8;
+const CHILD_SESSION_PREFIX: &str = "sess-subagent-";
+
+#[derive(Clone, Debug)]
+pub struct SubagentToolProtocol;
+
+impl SdkProtocol for SubagentToolProtocol {
+    const PROTOCOL_ID: &'static str = SUBAGENT_TOOL_PROTOCOL;
+}
+
+impl ProtocolSpec for SubagentToolProtocol {}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentExecutionMode {
+    #[default]
+    AgentAsTool,
+    Parallel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentTaskSpec {
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_tokens: Option<u64>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub inherit_conversation: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentSpawnRequest {
+    #[serde(default)]
+    pub mode: SubagentExecutionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub tasks: Vec<SubagentTaskSpec>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_tokens: Option<u64>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub inherit_conversation: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentRunOutcome {
+    pub subagent_id: String,
+    pub child_session_id: String,
+    pub role: String,
+    pub status: SubAgentRunStatus,
+    pub summary: String,
+    pub output: String,
+    pub effective_budget: DelegationBudget,
+    pub effective_scope: DelegationScope,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentExecutionResult {
+    pub mode: SubagentExecutionMode,
+    pub runs: Vec<SubagentRunOutcome>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentRecord {
+    pub subagent_id: String,
+    pub parent_session_id: String,
+    pub child_session_id: String,
+    pub role: String,
+    pub status: SubAgentRunStatus,
+    pub summary: String,
+}
 
 /// UI-friendly projection of a delegated child agent run observed in session events.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +200,1422 @@ pub fn intersect_delegation_policy(
         parent_budget.intersect(child_budget),
         parent_scope.intersect(requested_scope),
     )
+}
+
+pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
+    vec![
+        routed_tool(
+            SUBAGENT_SPAWN_TOOL_NAME,
+            "Spawn one or more isolated child subagents with intersected budget and tool scope (supports agent_as_tool and parallel execution modes)",
+            json!({
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["agent_as_tool", "parallel"],
+                        "description": "Execution mode: single agent_as_tool or concurrent parallel fan-out"
+                    },
+                    "prompt": { "type": "string", "description": "Task prompt for single child subagent" },
+                    "role": { "type": "string", "description": "Optional specialist role label (e.g. reviewer, researcher)" },
+                    "tasks": {
+                        "type": "array",
+                        "description": "List of child tasks to execute concurrently in parallel mode",
+                        "items": {
+                            "type": "object",
+                            "required": ["prompt"],
+                            "properties": {
+                                "prompt": { "type": "string" },
+                                "role": { "type": "string" },
+                                "allowed_tools": { "type": "array", "items": { "type": "string" } },
+                                "max_steps": { "type": "integer", "minimum": 1, "maximum": 12 },
+                                "max_total_tokens": { "type": "integer", "minimum": 1 },
+                                "read_only": { "type": "boolean" },
+                                "inherit_conversation": { "type": "boolean" }
+                            }
+                        }
+                    },
+                    "allowed_tools": { "type": "array", "items": { "type": "string" } },
+                    "max_steps": { "type": "integer", "minimum": 1, "maximum": 12 },
+                    "max_total_tokens": { "type": "integer", "minimum": 1 },
+                    "read_only": { "type": "boolean" },
+                    "inherit_conversation": { "type": "boolean" }
+                }
+            }),
+        ),
+        routed_tool(
+            SUBAGENT_LIST_TOOL_NAME,
+            "List active and completed subagents spawned from the current session",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+        ),
+        routed_tool(
+            SUBAGENT_CANCEL_TOOL_NAME,
+            "Cancel a running subagent by its subagent_id",
+            json!({
+                "type": "object",
+                "required": ["subagent_id"],
+                "properties": {
+                    "subagent_id": { "type": "string", "description": "Subagent run ID to cancel" }
+                }
+            }),
+        ),
+    ]
+}
+
+fn routed_tool(name: &str, description: &str, input_schema: Value) -> AgentToolDescriptor {
+    let mut descriptor = ToolBuilder::for_protocol::<SubagentToolProtocol>(name, description)
+        .input_schema(input_schema)
+        .side_effect(ToolSideEffect::None)
+        .requires_approval(false)
+        .build();
+    descriptor.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
+    descriptor
+}
+
+struct ActiveSubagentEntry {
+    record: SubagentRecord,
+    parent_event_id: Option<String>,
+    event_count: usize,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    active_tool_handle: Option<TaskHandle>,
+}
+
+#[derive(Clone)]
+struct PendingParentStatus {
+    parent_turn_id: Option<String>,
+    parent_event_id: Option<String>,
+    child_run_id: String,
+    status: SubAgentRunStatus,
+    summary: String,
+}
+
+/// Real in-process subagent execution engine orchestrating isolated child `AgentSession` turns
+/// over Mutsuki's `ModelGateway`, `ToolRegistry`, and `SessionStore` with delegation policy
+/// intersection, `AgentEvent::SubAgentStatus` projection, and instant abort.
+pub struct SubagentManager {
+    client: RuntimeClientRef,
+    sessions: SessionStore,
+    agent_loop: AgentLoop,
+    tools: ToolRegistry,
+    model: ModelGateway,
+    provider_models: Arc<Mutex<BTreeMap<String, String>>>,
+    terminal_execution_tracker: Arc<TerminalExecutionTracker>,
+    turn_timeout: Duration,
+    next_seq: AtomicU64,
+    entries: Mutex<BTreeMap<String, ActiveSubagentEntry>>,
+    pending_parent_events: Mutex<BTreeMap<String, Vec<PendingParentStatus>>>,
+}
+
+impl SubagentManager {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        client: RuntimeClientRef,
+        sessions: SessionStore,
+        agent_loop: AgentLoop,
+        tools: ToolRegistry,
+        model: ModelGateway,
+        provider_models: Arc<Mutex<BTreeMap<String, String>>>,
+        terminal_execution_tracker: Arc<TerminalExecutionTracker>,
+        turn_timeout: Duration,
+    ) -> Self {
+        Self {
+            client,
+            sessions,
+            agent_loop,
+            tools,
+            model,
+            provider_models,
+            terminal_execution_tracker,
+            turn_timeout,
+            next_seq: AtomicU64::new(0),
+            entries: Mutex::new(BTreeMap::new()),
+            pending_parent_events: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn list_for_parent(&self, parent_session_id: &str) -> Vec<SubagentRecord> {
+        let Ok(guard) = self.entries.lock() else {
+            return Vec::new();
+        };
+        guard
+            .values()
+            .filter(|entry| entry.record.parent_session_id == parent_session_id)
+            .map(|entry| entry.record.clone())
+            .collect()
+    }
+
+    /// Merges durable `SubagentNode`s projected from `SessionStore` events with live in-flight
+    /// subagents tracked by this manager (so UI sees live running/queued/cancelled children even
+    /// while the parent turn is still in flight).
+    pub fn merge_live_nodes(
+        &self,
+        parent_session_id: &str,
+        mut persisted: Vec<SubagentNode>,
+    ) -> Vec<SubagentNode> {
+        let Ok(guard) = self.entries.lock() else {
+            return persisted;
+        };
+        let mut index_by_id: BTreeMap<String, usize> = persisted
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.subagent_id.clone(), i))
+            .collect();
+        for entry in guard.values() {
+            if entry.record.parent_session_id != parent_session_id {
+                continue;
+            }
+            if let Some(&idx) = index_by_id.get(&entry.record.subagent_id) {
+                let node = &mut persisted[idx];
+                node.status = entry.record.status.clone();
+                if !entry.record.summary.trim().is_empty() {
+                    node.summary = entry.record.summary.clone();
+                }
+                node.event_count = node.event_count.max(entry.event_count);
+            } else {
+                let idx = persisted.len();
+                index_by_id.insert(entry.record.subagent_id.clone(), idx);
+                persisted.push(SubagentNode {
+                    subagent_id: entry.record.subagent_id.clone(),
+                    parent_event_id: entry.parent_event_id.clone(),
+                    status: entry.record.status.clone(),
+                    summary: entry.record.summary.clone(),
+                    event_count: entry.event_count.max(1),
+                });
+            }
+        }
+        persisted
+    }
+
+    /// Flushes any `SubAgentStatus` updates buffered during an active parent `AgentLoop` turn
+    /// into `parent_session_id` in `SessionStore` without racing the parent turn's event sequence.
+    pub fn flush_pending_parent_events(&self, parent_session_id: &str) {
+        let pending = self
+            .pending_parent_events
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(parent_session_id))
+            .unwrap_or_default();
+        if pending.is_empty() {
+            return;
+        }
+        self.append_parent_statuses_now(parent_session_id, pending);
+    }
+
+    /// Aborts a running subagent by ID, immediately waking its in-flight model call, cancelling
+    /// any active tool `TaskHandle` and child terminal process trees, and recording `Cancelled`.
+    pub fn abort_subagent(
+        &self,
+        parent_session_id: &str,
+        subagent_id: &str,
+    ) -> Result<bool, HarnessError> {
+        let target = subagent_id.trim();
+        let (child_session_id, handle_opt, notify, was_active) = {
+            let mut guard = self
+                .entries
+                .lock()
+                .map_err(|_| HarnessError::Runtime("subagent registry mutex poisoned".into()))?;
+            let Some(entry) = guard.get_mut(target) else {
+                return Ok(false);
+            };
+            if entry.record.parent_session_id != parent_session_id {
+                return Ok(false);
+            }
+            let active = matches!(
+                entry.record.status,
+                SubAgentRunStatus::Queued | SubAgentRunStatus::Running
+            );
+            entry.cancel_flag.store(true, Ordering::SeqCst);
+            if active {
+                entry.record.status = SubAgentRunStatus::Cancelled;
+                entry.record.summary = "Cancelled by request".into();
+                entry.event_count += 1;
+            }
+            (
+                entry.record.child_session_id.clone(),
+                entry.active_tool_handle.clone(),
+                Arc::clone(&entry.cancel_notify),
+                active,
+            )
+        };
+
+        if !was_active {
+            return Ok(false);
+        }
+
+        notify.notify_waiters();
+        let _ = self
+            .terminal_execution_tracker
+            .cancel_session(&child_session_id);
+        if let Some(handle) = handle_opt {
+            let _ = self.client.cancel_task(&handle);
+        }
+        self.record_parent_status(
+            parent_session_id,
+            None,
+            None,
+            target,
+            SubAgentRunStatus::Cancelled,
+            "Cancelled by request",
+            false,
+        );
+        Ok(true)
+    }
+
+    /// Aborts all active subagents belonging to `parent_session_id`.
+    pub fn abort_all_for_parent(&self, parent_session_id: &str) -> usize {
+        let ids: Vec<String> = self
+            .list_for_parent(parent_session_id)
+            .into_iter()
+            .filter(|rec| {
+                matches!(
+                    rec.status,
+                    SubAgentRunStatus::Queued | SubAgentRunStatus::Running
+                )
+            })
+            .map(|rec| rec.subagent_id)
+            .collect();
+        let mut count = 0;
+        for id in ids {
+            if self.abort_subagent(parent_session_id, &id).unwrap_or(false) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Executes one or more isolated child subagent sessions (`AgentAsTool` or `Parallel`)
+    /// under intersected [`DelegationBudget`] and [`DelegationScope`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_for_session(
+        &self,
+        parent_session_id: &str,
+        parent_turn_id: Option<&str>,
+        parent_call_id: Option<&str>,
+        parent_permission_mode: AgentPermissionMode,
+        defer_parent_persist: bool,
+        request: SubagentSpawnRequest,
+    ) -> Result<SubagentExecutionResult, HarnessError> {
+        if parent_session_id.starts_with(CHILD_SESSION_PREFIX) {
+            return Err(HarnessError::Agent(
+                "nested subagent spawning from inside a child subagent is forbidden".into(),
+            ));
+        }
+
+        let parent_session = self
+            .sessions
+            .get(AgentSessionGetRequest {
+                session_id: parent_session_id.to_owned(),
+            })
+            .map_err(|err| HarnessError::Agent(err.to_string()))?;
+
+        let parent_profile = self
+            .agent_loop
+            .profile(&parent_session.profile_id)
+            .map_err(|err| HarnessError::Agent(err.to_string()))?
+            .ok_or_else(|| {
+                HarnessError::Profile(format!(
+                    "parent session profile `{}` is not configured",
+                    parent_session.profile_id
+                ))
+            })?;
+
+        let parent_plan_mode = parent_session.profile_id.ends_with(PLAN_PROFILE_SUFFIX)
+            || parent_permission_mode == AgentPermissionMode::ReadOnly;
+
+        let task_specs = normalize_spawn_tasks(&request)?;
+        if task_specs.len() > MAX_PARALLEL_SUBAGENTS {
+            return Err(HarnessError::Agent(format!(
+                "subagent batch size {} exceeds maximum {}",
+                task_specs.len(),
+                MAX_PARALLEL_SUBAGENTS
+            )));
+        }
+
+        let parent_budget = DelegationBudget {
+            max_context_tokens: Some(32_000),
+            max_total_tokens: Some(64_000),
+            max_cost_microunits: None,
+            deadline_unix_ms: None,
+            max_child_steps: Some(MAX_SUBAGENT_STEPS),
+        };
+        let parent_tools = collect_profile_tools(&parent_profile);
+        let parent_permissions = if parent_plan_mode {
+            vec!["read".to_owned()]
+        } else {
+            vec!["read".to_owned(), "write".to_owned()]
+        };
+        let parent_scope = DelegationScope {
+            allowed_tools: parent_tools,
+            allowed_permissions: parent_permissions,
+            inherit_conversation: true,
+            inherit_knowledge: true,
+        };
+
+        let inherited_summary = if task_specs.iter().any(|t| t.inherit_conversation) {
+            Some(summarize_parent_messages(&parent_session.messages))
+        } else {
+            None
+        };
+
+        let effective_mode = if task_specs.len() > 1 {
+            SubagentExecutionMode::Parallel
+        } else {
+            request.mode
+        };
+
+        if effective_mode == SubagentExecutionMode::Parallel && task_specs.len() > 1 {
+            let results: Vec<Result<SubagentRunOutcome, HarnessError>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(task_specs.len());
+                for spec in &task_specs {
+                    let parent_profile_ref = &parent_profile;
+                    let parent_budget_ref = &parent_budget;
+                    let parent_scope_ref = &parent_scope;
+                    let inherited_ref = inherited_summary.as_deref();
+                    handles.push(s.spawn(move || {
+                        self.run_single_child(
+                            parent_session_id,
+                            parent_turn_id,
+                            parent_call_id,
+                            parent_profile_ref,
+                            parent_plan_mode,
+                            parent_permission_mode,
+                            parent_budget_ref,
+                            parent_scope_ref,
+                            inherited_ref,
+                            defer_parent_persist,
+                            spec,
+                        )
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(HarnessError::Runtime(
+                                "subagent worker thread panicked".into(),
+                            ))
+                        })
+                    })
+                    .collect()
+            });
+            let mut runs = Vec::with_capacity(results.len());
+            for item in results {
+                runs.push(item?);
+            }
+            Ok(SubagentExecutionResult {
+                mode: SubagentExecutionMode::Parallel,
+                runs,
+            })
+        } else {
+            let mut runs = Vec::with_capacity(task_specs.len());
+            for spec in &task_specs {
+                runs.push(self.run_single_child(
+                    parent_session_id,
+                    parent_turn_id,
+                    parent_call_id,
+                    &parent_profile,
+                    parent_plan_mode,
+                    parent_permission_mode,
+                    &parent_budget,
+                    &parent_scope,
+                    inherited_summary.as_deref(),
+                    defer_parent_persist,
+                    spec,
+                )?);
+            }
+            Ok(SubagentExecutionResult {
+                mode: effective_mode,
+                runs,
+            })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_single_child(
+        &self,
+        parent_session_id: &str,
+        parent_turn_id: Option<&str>,
+        parent_call_id: Option<&str>,
+        parent_profile: &AgentRuntimeProfile,
+        parent_plan_mode: bool,
+        parent_permission_mode: AgentPermissionMode,
+        parent_budget: &DelegationBudget,
+        parent_scope: &DelegationScope,
+        inherited_summary: Option<&str>,
+        defer_parent_persist: bool,
+        spec: &SubagentTaskSpec,
+    ) -> Result<SubagentRunOutcome, HarnessError> {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let subagent_id = format!("sub-{seq}-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let child_session_id = format!("{CHILD_SESSION_PREFIX}{subagent_id}");
+        let role = spec
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .unwrap_or("worker")
+            .to_owned();
+
+        let requested_tools = if spec.allowed_tools.is_empty() {
+            parent_scope.allowed_tools.clone()
+        } else {
+            spec.allowed_tools.clone()
+        };
+        let requested_permissions = if spec.read_only || parent_plan_mode {
+            vec!["read".to_owned()]
+        } else {
+            vec!["read".to_owned(), "write".to_owned()]
+        };
+        let child_budget = DelegationBudget {
+            max_context_tokens: None,
+            max_total_tokens: spec.max_total_tokens,
+            max_cost_microunits: None,
+            deadline_unix_ms: None,
+            max_child_steps: Some(spec.max_steps.unwrap_or(DEFAULT_SUBAGENT_MAX_STEPS)),
+        };
+        let requested_scope = DelegationScope {
+            allowed_tools: requested_tools,
+            allowed_permissions: requested_permissions,
+            inherit_conversation: spec.inherit_conversation,
+            inherit_knowledge: true,
+        };
+
+        let (effective_budget, mut effective_scope) = intersect_delegation_policy(
+            parent_budget,
+            &child_budget,
+            parent_scope,
+            &requested_scope,
+        );
+        // Never allow child subagents to recursively spawn subagents.
+        effective_scope.allowed_tools.retain(|tool| {
+            tool != SUBAGENT_SPAWN_TOOL_NAME
+                && tool != SUBAGENT_LIST_TOOL_NAME
+                && tool != SUBAGENT_CANCEL_TOOL_NAME
+        });
+
+        let child_profile =
+            derive_child_profile(parent_profile, &subagent_id, &role, &effective_scope);
+        self.agent_loop
+            .configure_profile(&child_profile)
+            .map_err(|err| HarnessError::Profile(err.message))?;
+        self.tools.configure_profile(&child_profile);
+
+        let _ = self
+            .sessions
+            .create(AgentSessionCreateRequest {
+                session_id: Some(child_session_id.clone()),
+                profile_id: child_profile.profile_id.clone(),
+                title: Some(format!("Subagent ({role})")),
+            })
+            .map_err(|err| HarnessError::Agent(err.to_string()))?;
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.insert(
+                subagent_id.clone(),
+                ActiveSubagentEntry {
+                    record: SubagentRecord {
+                        subagent_id: subagent_id.clone(),
+                        parent_session_id: parent_session_id.to_owned(),
+                        child_session_id: child_session_id.clone(),
+                        role: role.clone(),
+                        status: SubAgentRunStatus::Queued,
+                        summary: format!("Queued {role} subagent"),
+                    },
+                    parent_event_id: parent_call_id.map(str::to_owned),
+                    event_count: 1,
+                    cancel_flag: Arc::clone(&cancel_flag),
+                    cancel_notify: Arc::clone(&cancel_notify),
+                    active_tool_handle: None,
+                },
+            );
+        }
+
+        self.record_parent_status(
+            parent_session_id,
+            parent_turn_id,
+            parent_call_id,
+            &subagent_id,
+            SubAgentRunStatus::Queued,
+            &format!("Queued {role} subagent"),
+            defer_parent_persist,
+        );
+
+        let child_prompt = if spec.inherit_conversation
+            && let Some(summary) = inherited_summary
+            && !summary.is_empty()
+        {
+            format!(
+                "Parent context summary:\n{summary}\n\nAssigned subtask:\n{}",
+                spec.prompt
+            )
+        } else {
+            spec.prompt.clone()
+        };
+
+        let child_permission_mode = if spec.read_only
+            || parent_plan_mode
+            || !effective_scope
+                .allowed_permissions
+                .iter()
+                .any(|p| p == "write")
+        {
+            AgentPermissionMode::ReadOnly
+        } else {
+            parent_permission_mode
+        };
+
+        let child_tools = LiliaContextPrefixOrder::order_tool_descriptors(
+            &self
+                .tools
+                .list(AgentToolListRequest {
+                    profile_id: Some(child_profile.profile_id.clone()),
+                })
+                .tools,
+        );
+        let child_tool_map: BTreeMap<String, AgentToolDescriptor> = child_tools
+            .iter()
+            .map(|d| (d.name.clone(), d.clone()))
+            .collect();
+
+        let default_provider = self.model.default_provider();
+        let provider_hint = (!default_provider.trim().is_empty()).then_some(default_provider);
+        let model_name = provider_hint
+            .as_deref()
+            .and_then(|pid| {
+                self.provider_models
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.get(pid).cloned())
+            })
+            .or_else(|| {
+                child_profile
+                    .adapters
+                    .first()
+                    .map(|adapter| adapter.model.clone())
+            })
+            .unwrap_or_else(|| "deepseek-chat".to_owned());
+
+        let max_steps = effective_budget
+            .max_child_steps
+            .unwrap_or(DEFAULT_SUBAGENT_MAX_STEPS)
+            .clamp(1, MAX_SUBAGENT_STEPS);
+
+        if let Ok(mut guard) = self.entries.lock()
+            && let Some(entry) = guard.get_mut(&subagent_id)
+            && !cancel_flag.load(Ordering::SeqCst)
+        {
+            entry.record.status = SubAgentRunStatus::Running;
+            entry.record.summary = format!("Running {role} subagent");
+            entry.event_count += 1;
+        }
+        if !cancel_flag.load(Ordering::SeqCst) {
+            self.record_parent_status(
+                parent_session_id,
+                parent_turn_id,
+                parent_call_id,
+                &subagent_id,
+                SubAgentRunStatus::Running,
+                &format!("Running {role} subagent"),
+                defer_parent_persist,
+            );
+        }
+
+        let (status, summary, output) = self.execute_child_loop(
+            &subagent_id,
+            &child_session_id,
+            &role,
+            &child_profile,
+            &child_prompt,
+            &child_tools,
+            &child_tool_map,
+            child_permission_mode,
+            &effective_budget,
+            max_steps,
+            &model_name,
+            provider_hint.as_deref(),
+            &cancel_flag,
+            &cancel_notify,
+        );
+
+        let already_cancelled = cancel_flag.load(Ordering::SeqCst);
+        let final_status = if already_cancelled {
+            SubAgentRunStatus::Cancelled
+        } else {
+            status
+        };
+
+        if let Ok(mut guard) = self.entries.lock()
+            && let Some(entry) = guard.get_mut(&subagent_id)
+        {
+            entry.record.status = final_status.clone();
+            entry.record.summary = summary.clone();
+            entry.active_tool_handle = None;
+            if !already_cancelled {
+                entry.event_count += 1;
+            }
+        }
+
+        if !already_cancelled {
+            self.record_parent_status(
+                parent_session_id,
+                parent_turn_id,
+                parent_call_id,
+                &subagent_id,
+                final_status.clone(),
+                &summary,
+                defer_parent_persist,
+            );
+        }
+
+        Ok(SubagentRunOutcome {
+            subagent_id,
+            child_session_id,
+            role,
+            status: final_status,
+            summary,
+            output,
+            effective_budget,
+            effective_scope,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_child_loop(
+        &self,
+        subagent_id: &str,
+        child_session_id: &str,
+        role: &str,
+        child_profile: &AgentRuntimeProfile,
+        child_prompt: &str,
+        child_tools: &[AgentToolDescriptor],
+        child_tool_map: &BTreeMap<String, AgentToolDescriptor>,
+        child_permission_mode: AgentPermissionMode,
+        effective_budget: &DelegationBudget,
+        max_steps: u32,
+        model_name: &str,
+        provider_hint: Option<&str>,
+        cancel_flag: &Arc<AtomicBool>,
+        cancel_notify: &Arc<Notify>,
+    ) -> (SubAgentRunStatus, String, String) {
+        let turn_id = format!("turn-sub-{}", Uuid::new_v4());
+        let mut messages: Vec<AgentMessage> = child_profile
+            .system_instructions
+            .iter()
+            .map(|inst| AgentMessage::system(inst.clone()))
+            .collect();
+        let user_msg = AgentMessage::user(child_prompt.to_owned());
+        messages.push(user_msg.clone());
+
+        let mut child_seq: u64 = 1;
+        let mut persisted_events = vec![AgentEventEnvelope {
+            session_id: child_session_id.to_owned(),
+            sequence: child_seq,
+            meta: AgentEventMeta::new(format!("{turn_id}:{child_seq}"), SUBAGENT_PLUGIN_ID)
+                .with_turn(turn_id.clone()),
+            event: AgentEvent::UserMessage {
+                turn_id: turn_id.clone(),
+                content: child_prompt.to_owned(),
+                metadata: None,
+            },
+        }];
+        let mut persisted_messages = vec![user_msg];
+
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return (
+                SubAgentRunStatus::Failed,
+                "failed to create async runtime for subagent".into(),
+                String::new(),
+            );
+        };
+
+        let mut total_usage = AgentUsage::default();
+        let mut total_cost: u64 = 0;
+
+        for _step in 0..max_steps {
+            if cancel_flag.load(Ordering::SeqCst) {
+                self.persist_child_transcript(
+                    child_session_id,
+                    persisted_messages,
+                    persisted_events,
+                );
+                return (
+                    SubAgentRunStatus::Cancelled,
+                    "Cancelled by request".into(),
+                    String::new(),
+                );
+            }
+
+            let mut gen_req = AgentModelGenerateRequest::new(model_name, messages.clone());
+            gen_req.provider_hint = provider_hint.map(str::to_owned);
+            gen_req.session_id = Some(child_session_id.to_owned());
+            gen_req.turn_id = Some(turn_id.clone());
+            gen_req.tools = child_tools.to_vec();
+            gen_req.cache_policy = Some(child_profile.context.cache_policy.clone());
+
+            let gen_outcome = rt.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = cancel_notify.notified() => Err(AgentError::new("agent.cancelled", "subagent cancelled")),
+                    timed = tokio::time::timeout(self.turn_timeout, self.model.generate_async(gen_req)) => {
+                        match timed {
+                            Ok(inner) => inner,
+                            Err(_) => Err(AgentError::new("agent.timeout", "subagent model step timed out")),
+                        }
+                    }
+                }
+            });
+
+            if cancel_flag.load(Ordering::SeqCst) {
+                self.persist_child_transcript(
+                    child_session_id,
+                    persisted_messages,
+                    persisted_events,
+                );
+                return (
+                    SubAgentRunStatus::Cancelled,
+                    "Cancelled by request".into(),
+                    String::new(),
+                );
+            }
+
+            let generated = match gen_outcome {
+                Ok(res) => res,
+                Err(err) => {
+                    self.persist_child_transcript(
+                        child_session_id,
+                        persisted_messages,
+                        persisted_events,
+                    );
+                    return (
+                        SubAgentRunStatus::Failed,
+                        format!(
+                            "{role} subagent model error ({}): {}",
+                            err.code, err.message
+                        ),
+                        String::new(),
+                    );
+                }
+            };
+
+            total_usage.input_tokens = total_usage
+                .input_tokens
+                .saturating_add(generated.usage.input_tokens);
+            total_usage.output_tokens = total_usage
+                .output_tokens
+                .saturating_add(generated.usage.output_tokens);
+            total_usage.total_tokens = total_usage
+                .total_tokens
+                .saturating_add(generated.usage.total_tokens);
+            total_cost = total_cost.saturating_add(generated.cost_microunits);
+
+            child_seq += 1;
+            persisted_events.push(AgentEventEnvelope {
+                session_id: child_session_id.to_owned(),
+                sequence: child_seq,
+                meta: AgentEventMeta::new(format!("{turn_id}:{child_seq}"), SUBAGENT_PLUGIN_ID)
+                    .with_turn(turn_id.clone()),
+                event: AgentEvent::Usage {
+                    turn_id: turn_id.clone(),
+                    usage: generated.usage.clone(),
+                },
+            });
+
+            messages.push(generated.message.clone());
+            persisted_messages.push(generated.message.clone());
+
+            if effective_budget
+                .max_total_tokens
+                .is_some_and(|limit| total_usage.total_tokens > limit)
+                || effective_budget
+                    .max_cost_microunits
+                    .is_some_and(|limit| total_cost > limit)
+            {
+                self.persist_child_transcript(
+                    child_session_id,
+                    persisted_messages,
+                    persisted_events,
+                );
+                return (
+                    SubAgentRunStatus::Failed,
+                    format!("{role} subagent exceeded delegation token/cost budget"),
+                    generated.message.content,
+                );
+            }
+
+            if generated.tool_calls.is_empty() {
+                let output = generated.message.content.trim().to_owned();
+                let summary = if output.is_empty() {
+                    format!("{role} subagent completed")
+                } else {
+                    truncate_summary(&output, 200)
+                };
+                child_seq += 1;
+                persisted_events.push(AgentEventEnvelope {
+                    session_id: child_session_id.to_owned(),
+                    sequence: child_seq,
+                    meta: AgentEventMeta::new(format!("{turn_id}:{child_seq}"), SUBAGENT_PLUGIN_ID)
+                        .with_turn(turn_id.clone()),
+                    event: AgentEvent::FinalResponse {
+                        turn_id: turn_id.clone(),
+                        summary: summary.clone(),
+                        result: None,
+                    },
+                });
+                self.persist_child_transcript(
+                    child_session_id,
+                    persisted_messages,
+                    persisted_events,
+                );
+                return (SubAgentRunStatus::Completed, summary, output);
+            }
+
+            // Execute child tool calls directly against their target protocol runner so the
+            // parent's occupied ToolRouter slot never blocks child tool calls.
+            for tool_call in generated.tool_calls {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    self.persist_child_transcript(
+                        child_session_id,
+                        persisted_messages,
+                        persisted_events,
+                    );
+                    return (
+                        SubAgentRunStatus::Cancelled,
+                        "Cancelled by request".into(),
+                        String::new(),
+                    );
+                }
+
+                child_seq += 1;
+                persisted_events.push(AgentEventEnvelope {
+                    session_id: child_session_id.to_owned(),
+                    sequence: child_seq,
+                    meta: AgentEventMeta::new(format!("{turn_id}:{child_seq}"), SUBAGENT_PLUGIN_ID)
+                        .with_turn(turn_id.clone()),
+                    event: AgentEvent::ToolCallStarted {
+                        turn_id: turn_id.clone(),
+                        call_id: tool_call.call_id.clone(),
+                        name: tool_call.name.clone(),
+                        input: tool_call.input.clone(),
+                    },
+                });
+
+                let (tool_content, is_error, err_opt) = match child_tool_map.get(&tool_call.name) {
+                    None => {
+                        let err = AgentError::new(
+                            "agent.permission.denied",
+                            format!(
+                                "tool `{}` is not allowed in subagent delegation scope",
+                                tool_call.name
+                            ),
+                        );
+                        (
+                            serde_json::to_string(&err).unwrap_or_else(|_| err.message.clone()),
+                            true,
+                            Some(err),
+                        )
+                    }
+                    Some(descriptor)
+                        if descriptor.requires_approval
+                            || matches!(
+                                descriptor.side_effect,
+                                ToolSideEffect::WorkspaceWrite | ToolSideEffect::ExternalWrite
+                            )
+                            || child_permission_mode == AgentPermissionMode::ReadOnly
+                                && descriptor.side_effect != ToolSideEffect::None
+                                && descriptor.side_effect != ToolSideEffect::WorkspaceRead =>
+                    {
+                        let err = AgentError::new(
+                            "agent.permission.read_only",
+                            format!(
+                                "tool `{}` requires interactive approval and cannot run unattended in subagent",
+                                tool_call.name
+                            ),
+                        );
+                        (
+                            serde_json::to_string(&err).unwrap_or_else(|_| err.message.clone()),
+                            true,
+                            Some(err),
+                        )
+                    }
+                    Some(descriptor) => {
+                        let exec_req = AgentToolExecuteRequest {
+                            call_id: Some(tool_call.call_id.clone()),
+                            name: tool_call.name.clone(),
+                            input: tool_call.input.clone(),
+                            session_id: Some(child_session_id.to_owned()),
+                            approval: None,
+                            context: None,
+                            permission_mode: child_permission_mode,
+                        };
+                        let payload = match descriptor.target_payload_mode {
+                            ToolTargetPayloadMode::ExecutionRequest => {
+                                serde_json::to_value(&exec_req).unwrap_or(Value::Null)
+                            }
+                            ToolTargetPayloadMode::RawInput => tool_call.input.clone(),
+                        };
+                        let task = Task::new(
+                            format!("sub-tool:{subagent_id}:{}", tool_call.call_id),
+                            descriptor.target_protocol_id.clone(),
+                            payload,
+                        );
+                        match self.client.submit_batch(TaskBatch::one(
+                            format!("sub-tool-batch:{subagent_id}:{}", tool_call.call_id),
+                            task,
+                        )) {
+                            Ok(handles) if !handles.is_empty() => {
+                                let handle = handles[0].clone();
+                                if let Ok(mut guard) = self.entries.lock()
+                                    && let Some(entry) = guard.get_mut(subagent_id)
+                                {
+                                    entry.active_tool_handle = Some(handle.clone());
+                                }
+                                let outcome =
+                                    self.client.wait_outcome(&handle, Some(self.turn_timeout));
+                                if let Ok(mut guard) = self.entries.lock()
+                                    && let Some(entry) = guard.get_mut(subagent_id)
+                                {
+                                    entry.active_tool_handle = None;
+                                }
+                                match outcome {
+                                    Ok(Some(TaskOutcome::Completed {
+                                        output: Some(val), ..
+                                    })) => (val.to_string(), false, None),
+                                    Ok(Some(TaskOutcome::Completed { output: None, .. })) => {
+                                        ("{}".into(), false, None)
+                                    }
+                                    Ok(Some(TaskOutcome::Failed { error, .. })) => {
+                                        let err = AgentError::new(
+                                            error.code,
+                                            format!("{:?}", error.evidence),
+                                        );
+                                        (
+                                            serde_json::to_string(&err)
+                                                .unwrap_or_else(|_| err.message.clone()),
+                                            true,
+                                            Some(err),
+                                        )
+                                    }
+                                    Ok(Some(TaskOutcome::Cancelled { .. })) => {
+                                        let err = AgentError::new(
+                                            "agent.cancelled",
+                                            "subagent tool call cancelled",
+                                        );
+                                        (
+                                            serde_json::to_string(&err)
+                                                .unwrap_or_else(|_| err.message.clone()),
+                                            true,
+                                            Some(err),
+                                        )
+                                    }
+                                    Ok(other) => {
+                                        let err = AgentError::new(
+                                            "agent.tool_failed",
+                                            format!("unexpected child tool outcome: {other:?}"),
+                                        );
+                                        (
+                                            serde_json::to_string(&err)
+                                                .unwrap_or_else(|_| err.message.clone()),
+                                            true,
+                                            Some(err),
+                                        )
+                                    }
+                                    Err(err) => {
+                                        let aerr =
+                                            AgentError::new("agent.tool_failed", err.to_string());
+                                        (
+                                            serde_json::to_string(&aerr)
+                                                .unwrap_or_else(|_| aerr.message.clone()),
+                                            true,
+                                            Some(aerr),
+                                        )
+                                    }
+                                }
+                            }
+                            Ok(_) => {
+                                let err = AgentError::new(
+                                    "agent.tool_failed",
+                                    "submit_batch returned no task handle",
+                                );
+                                (
+                                    serde_json::to_string(&err)
+                                        .unwrap_or_else(|_| err.message.clone()),
+                                    true,
+                                    Some(err),
+                                )
+                            }
+                            Err(err) => {
+                                let aerr = AgentError::new("agent.tool_failed", err.to_string());
+                                (
+                                    serde_json::to_string(&aerr)
+                                        .unwrap_or_else(|_| aerr.message.clone()),
+                                    true,
+                                    Some(aerr),
+                                )
+                            }
+                        }
+                    }
+                };
+
+                child_seq += 1;
+                persisted_events.push(AgentEventEnvelope {
+                    session_id: child_session_id.to_owned(),
+                    sequence: child_seq,
+                    meta: AgentEventMeta::new(format!("{turn_id}:{child_seq}"), SUBAGENT_PLUGIN_ID)
+                        .with_turn(turn_id.clone()),
+                    event: AgentEvent::ToolCallCompleted {
+                        turn_id: turn_id.clone(),
+                        call_id: tool_call.call_id.clone(),
+                        summary: tool_call.name.clone(),
+                        details: None,
+                    },
+                });
+
+                let tool_msg = AgentMessage {
+                    role: AgentRole::Tool,
+                    content: tool_content,
+                    name: Some(tool_call.name),
+                    metadata: serde_json::to_value(AgentToolResultMetadata {
+                        call_id: tool_call.call_id,
+                        output_ref: None,
+                        is_error,
+                        error: err_opt,
+                    })
+                    .ok(),
+                    parts: Vec::new(),
+                };
+                messages.push(tool_msg.clone());
+                persisted_messages.push(tool_msg);
+            }
+        }
+
+        self.persist_child_transcript(child_session_id, persisted_messages, persisted_events);
+        (
+            SubAgentRunStatus::Failed,
+            format!("{role} subagent exceeded max_steps ({max_steps})"),
+            String::new(),
+        )
+    }
+
+    fn persist_child_transcript(
+        &self,
+        child_session_id: &str,
+        messages: Vec<AgentMessage>,
+        events: Vec<AgentEventEnvelope>,
+    ) {
+        let _ = self.sessions.append(AgentSessionAppendRequest {
+            session_id: child_session_id.to_owned(),
+            messages,
+            events,
+            advance_turn: true,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_parent_status(
+        &self,
+        parent_session_id: &str,
+        parent_turn_id: Option<&str>,
+        parent_event_id: Option<&str>,
+        child_run_id: &str,
+        status: SubAgentRunStatus,
+        summary: &str,
+        defer_parent_persist: bool,
+    ) {
+        let pending = PendingParentStatus {
+            parent_turn_id: parent_turn_id.map(str::to_owned),
+            parent_event_id: parent_event_id.map(str::to_owned),
+            child_run_id: child_run_id.to_owned(),
+            status,
+            summary: summary.to_owned(),
+        };
+        if defer_parent_persist {
+            if let Ok(mut guard) = self.pending_parent_events.lock() {
+                guard
+                    .entry(parent_session_id.to_owned())
+                    .or_default()
+                    .push(pending);
+            }
+        } else {
+            self.append_parent_statuses_now(parent_session_id, vec![pending]);
+        }
+    }
+
+    fn append_parent_statuses_now(
+        &self,
+        parent_session_id: &str,
+        statuses: Vec<PendingParentStatus>,
+    ) {
+        if statuses.is_empty() {
+            return;
+        }
+        let Ok(session) = self.sessions.get(AgentSessionGetRequest {
+            session_id: parent_session_id.to_owned(),
+        }) else {
+            return;
+        };
+        let fallback_turn = session
+            .events
+            .iter()
+            .rev()
+            .find_map(|env| env.meta.turn_id.clone())
+            .unwrap_or_else(|| "subagent".to_owned());
+        let mut next_seq = session.next_event_sequence;
+        let mut envelopes = Vec::with_capacity(statuses.len());
+        for item in statuses {
+            next_seq = next_seq.saturating_add(1);
+            let turn_id = item.parent_turn_id.unwrap_or_else(|| fallback_turn.clone());
+            let mut meta = AgentEventMeta::new(format!("subagent-{next_seq}"), SUBAGENT_PLUGIN_ID)
+                .with_turn(turn_id.clone());
+            if let Some(parent_ev) = item.parent_event_id {
+                meta.parent_event_id = Some(parent_ev);
+            }
+            envelopes.push(AgentEventEnvelope {
+                session_id: parent_session_id.to_owned(),
+                sequence: next_seq,
+                meta,
+                event: AgentEvent::SubAgentStatus {
+                    turn_id,
+                    status: SubAgentStatusUpdate {
+                        child_run_id: item.child_run_id,
+                        status: item.status,
+                        summary: item.summary,
+                        details: None,
+                    },
+                },
+            });
+        }
+        let _ = self.sessions.append(AgentSessionAppendRequest {
+            session_id: parent_session_id.to_owned(),
+            messages: Vec::new(),
+            events: envelopes,
+            advance_turn: false,
+        });
+    }
+}
+
+pub fn tools_plugin(manager: Arc<SubagentManager>) -> PluginBuilder {
+    PluginBuilder::new(SUBAGENT_PLUGIN_ID)
+        .protocol::<SubagentToolProtocol>()
+        .runner(Box::new(SubagentToolRunner::new(manager)))
+}
+
+pub struct SubagentToolRunner {
+    descriptor: RunnerDescriptor,
+    manager: Arc<SubagentManager>,
+}
+
+impl SubagentToolRunner {
+    pub fn new(manager: Arc<SubagentManager>) -> Self {
+        let descriptor = orchestration_runner(SUBAGENT_RUNNER_ID, SUBAGENT_PLUGIN_ID)
+            .accepts::<SubagentToolProtocol>()
+            .build();
+        Self {
+            descriptor,
+            manager,
+        }
+    }
+
+    fn run_task(&self, task: &Task) -> RuntimeResult<RunnerResult> {
+        if task.protocol_id != SUBAGENT_TOOL_PROTOCOL {
+            return Err(unsupported_protocol(SUBAGENT_PLUGIN_ID, task));
+        }
+        let request: AgentToolExecuteRequest = task_payload(SUBAGENT_PLUGIN_ID, task)?;
+        let output = self
+            .execute_tool(&request)
+            .map_err(|err| runtime_failure(SUBAGENT_PLUGIN_ID, &task.task_id, err))?;
+        result_event(task.task_id.clone(), "lilia.subagent.tool.executed", output)
+    }
+
+    fn execute_tool(&self, request: &AgentToolExecuteRequest) -> Result<Value, AgentError> {
+        let parent_session_id = request.session_id.as_deref().ok_or_else(|| {
+            AgentError::invalid_input("subagent tools require an active session_id")
+        })?;
+
+        match request.name.as_str() {
+            SUBAGENT_SPAWN_TOOL_NAME => {
+                let spawn_req: SubagentSpawnRequest = serde_json::from_value(request.input.clone())
+                    .map_err(|err| {
+                        AgentError::invalid_input(format!("invalid subagent.spawn input: {err}"))
+                    })?;
+                let result = self
+                    .manager
+                    .spawn_for_session(
+                        parent_session_id,
+                        None,
+                        request.call_id.as_deref(),
+                        request.permission_mode,
+                        true,
+                        spawn_req,
+                    )
+                    .map_err(|err| AgentError::new("subagent.spawn_failed", err.to_string()))?;
+                serde_json::to_value(result)
+                    .map_err(|err| AgentError::invalid_input(err.to_string()))
+            }
+            SUBAGENT_LIST_TOOL_NAME => {
+                let records = self.manager.list_for_parent(parent_session_id);
+                Ok(json!({ "subagents": records }))
+            }
+            SUBAGENT_CANCEL_TOOL_NAME => {
+                let subagent_id = request
+                    .input
+                    .get("subagent_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        AgentError::invalid_input(
+                            "subagent.cancel requires non-empty `subagent_id`",
+                        )
+                    })?;
+                let cancelled = self
+                    .manager
+                    .abort_subagent(parent_session_id, subagent_id)
+                    .map_err(|err| AgentError::new("subagent.cancel_failed", err.to_string()))?;
+                Ok(json!({ "subagent_id": subagent_id, "cancelled": cancelled }))
+            }
+            other => Err(AgentError::not_found(format!(
+                "unknown subagent tool `{other}`"
+            ))),
+        }
+    }
+}
+
+impl Runner for SubagentToolRunner {
+    fn descriptor(&self) -> &RunnerDescriptor {
+        &self.descriptor
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn run_batch(
+        &mut self,
+        _ctx: RunnerContext,
+        batch: WorkBatch,
+    ) -> RuntimeResult<CompletionBatch> {
+        map_work_batch_entries(&batch, |task| {
+            self.run_task(task).map_err(|failure| *failure.0)
+        })
+    }
+}
+
+fn normalize_spawn_tasks(
+    request: &SubagentSpawnRequest,
+) -> Result<Vec<SubagentTaskSpec>, HarnessError> {
+    if !request.tasks.is_empty() {
+        let mut out = Vec::with_capacity(request.tasks.len());
+        for mut task in request.tasks.clone() {
+            task.prompt = task.prompt.trim().to_owned();
+            if task.prompt.is_empty() {
+                return Err(HarnessError::Agent(
+                    "subagent task prompt must not be empty".into(),
+                ));
+            }
+            if task.allowed_tools.is_empty() && !request.allowed_tools.is_empty() {
+                task.allowed_tools = request.allowed_tools.clone();
+            }
+            if task.max_steps.is_none() {
+                task.max_steps = request.max_steps;
+            }
+            if task.max_total_tokens.is_none() {
+                task.max_total_tokens = request.max_total_tokens;
+            }
+            task.read_only = task.read_only || request.read_only;
+            task.inherit_conversation = task.inherit_conversation || request.inherit_conversation;
+            out.push(task);
+        }
+        return Ok(out);
+    }
+
+    let prompt = request
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            HarnessError::Agent(
+                "subagent.spawn requires either non-empty `prompt` or non-empty `tasks`".into(),
+            )
+        })?;
+
+    Ok(vec![SubagentTaskSpec {
+        prompt: prompt.to_owned(),
+        role: request.role.clone(),
+        allowed_tools: request.allowed_tools.clone(),
+        max_steps: request.max_steps,
+        max_total_tokens: request.max_total_tokens,
+        read_only: request.read_only,
+        inherit_conversation: request.inherit_conversation,
+    }])
+}
+
+fn collect_profile_tools(profile: &AgentRuntimeProfile) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for plugin in &profile.plugins {
+        for tool in &plugin.tools {
+            set.insert(tool.clone());
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn derive_child_profile(
+    parent: &AgentRuntimeProfile,
+    subagent_id: &str,
+    role: &str,
+    effective_scope: &DelegationScope,
+) -> AgentRuntimeProfile {
+    let allowed: BTreeSet<&str> = effective_scope
+        .allowed_tools
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut child = parent.clone();
+    child.profile_id = format!("lilia.profile.subagent.{subagent_id}");
+    child.system_instructions.push(format!(
+        "You are an isolated child subagent (`{role}`). Focus strictly on the assigned subtask and return a concise, verified answer."
+    ));
+    for plugin in &mut child.plugins {
+        plugin.tools.retain(|tool| allowed.contains(tool.as_str()));
+    }
+    child.plugins.retain(|plugin| !plugin.tools.is_empty());
+    child
+}
+
+fn summarize_parent_messages(messages: &[AgentMessage]) -> String {
+    messages
+        .iter()
+        .rev()
+        .filter(|m| matches!(m.role, AgentRole::User | AgentRole::Assistant))
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|m| {
+            let role = match m.role {
+                AgentRole::User => "User",
+                AgentRole::Assistant => "Assistant",
+                _ => "Context",
+            };
+            format!("- {role}: {}", truncate_summary(&m.content, 160))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn truncate_summary(text: &str, max_chars: usize) -> String {
+    let single: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.chars().count() <= max_chars {
+        return single;
+    }
+    let prefix: String = single.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
 }
 
 #[cfg(test)]

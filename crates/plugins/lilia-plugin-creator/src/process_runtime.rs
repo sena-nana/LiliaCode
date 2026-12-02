@@ -1,0 +1,801 @@
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use mutsuki_agent_contracts::{
+    AgentError, AgentPermissionMode, AgentResult, AgentToolDescriptor, AgentToolExecuteRequest,
+    PermissionDecisionKind, ToolSideEffect, ToolTargetPayloadMode,
+};
+use mutsuki_agent_sdk::{
+    ToolBuilder, orchestration_runner, result_event, runtime_failure, task_payload,
+    unsupported_protocol,
+};
+use mutsuki_runtime_contracts::{
+    CompletionBatch, RunnerContext, RunnerDescriptor, RunnerResult, Task, WorkBatch,
+};
+use mutsuki_runtime_sdk::{
+    PluginBuilder, ProtocolSpec, Runner, RuntimeResult, SdkProtocol, map_work_batch_entries,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::CreatorError;
+use crate::manifest::{UserPluginEntrypoint, UserPluginManifest, UserPluginToolSpec};
+
+/// Mutsuki plugin ID hosting dynamically reloaded user plugins.
+pub const USER_PLUGINS_HOST_PLUGIN_ID: &str = "lilia.plugin.creator.user_plugins";
+/// Mutsuki runner ID dispatching dynamically loaded user plugin tools.
+pub const USER_PLUGIN_RUNNER_ID: &str = "lilia.plugin.creator.user_plugins.runner";
+/// Mutsuki task protocol handled by [`CreatorPluginRunner`] for dynamically loaded user tools.
+pub const USER_PLUGIN_TOOL_PROTOCOL: &str = "lilia.creator.user_plugin/execute@1";
+
+const STDERR_BUFFER_LIMIT: usize = 16 * 1024;
+const SHUTDOWN_GRACE_MS: u64 = 300;
+const SECRET_SUBSTRINGS: &[&str] = &["API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL"];
+const SECRET_PREFIXES: &[&str] = &[
+    "AWS_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "DEEPSEEK_",
+    "GH_",
+    "GITHUB_",
+];
+
+/// Protocol marker for executing tools belonging to dynamically loaded user plugins.
+#[derive(Clone, Debug)]
+pub struct UserPluginToolProtocol;
+
+impl SdkProtocol for UserPluginToolProtocol {
+    const PROTOCOL_ID: &'static str = USER_PLUGIN_TOOL_PROTOCOL;
+}
+
+impl ProtocolSpec for UserPluginToolProtocol {}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProcessHandshakeResult {
+    pub plugin_id: String,
+    pub version: String,
+    #[serde(default)]
+    pub protocol_id: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<UserPluginToolSpec>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProcessConformanceReport {
+    pub handshake: ProcessHandshakeResult,
+    pub listed_tools: Vec<UserPluginToolSpec>,
+    pub probe_tool: Option<String>,
+    pub probe_output: Option<Value>,
+}
+
+/// Snapshot of a live user plugin loaded inside [`CreatorPluginRuntime`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadedPluginSnapshot {
+    pub plugin_id: String,
+    pub version: String,
+    pub generation: u64,
+    pub scope_id: String,
+    pub tools: Vec<String>,
+    pub live_process: bool,
+}
+
+type PendingRpcMap = HashMap<u64, mpsc::Sender<Result<Value, CreatorError>>>;
+
+/// Real newline-delimited JSON-RPC 2.0 stdio client for a process-isolated user plugin.
+pub struct ProcessPluginClient {
+    plugin_id: String,
+    default_timeout: Duration,
+    next_id: AtomicU64,
+    stdin: Mutex<Option<ChildStdin>>,
+    child: Mutex<Option<Child>>,
+    pending: Arc<Mutex<PendingRpcMap>>,
+    stderr_buf: Arc<Mutex<String>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl ProcessPluginClient {
+    pub fn spawn(
+        plugin_id: &str,
+        plugin_dir: &Path,
+        entrypoint: &UserPluginEntrypoint,
+    ) -> Result<Self, CreatorError> {
+        let resolved_command = resolve_entrypoint_command(plugin_dir, &entrypoint.command);
+        let resolved_args: Vec<String> = entrypoint
+            .args
+            .iter()
+            .map(|arg| resolve_entrypoint_arg(plugin_dir, arg))
+            .collect();
+
+        let mut cmd = Command::new(&resolved_command);
+        cmd.args(&resolved_args)
+            .current_dir(plugin_dir)
+            .env_clear()
+            .envs(filtered_plugin_env())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|err| {
+            CreatorError::Runtime(format!(
+                "failed to spawn user plugin `{plugin_id}` (`{resolved_command}`): {err}"
+            ))
+        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| CreatorError::Runtime("failed to capture plugin stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| CreatorError::Runtime("failed to capture plugin stdout".into()))?;
+        let stderr = child.stderr.take();
+
+        let pending: Arc<Mutex<PendingRpcMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+
+        if let Some(mut err_pipe) = stderr {
+            let stderr_ref = Arc::clone(&stderr_buf);
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match err_pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&chunk[..n]);
+                            if let Ok(mut guard) = stderr_ref.lock() {
+                                guard.push_str(&text);
+                                if guard.len() > STDERR_BUFFER_LIMIT {
+                                    let drain_to = guard.len() - STDERR_BUFFER_LIMIT;
+                                    let mut safe = drain_to;
+                                    while safe > 0 && !guard.is_char_boundary(safe) {
+                                        safe -= 1;
+                                    }
+                                    guard.drain(..safe);
+                                }
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+
+        {
+            let pending_ref = Arc::clone(&pending);
+            let stderr_ref = Arc::clone(&stderr_buf);
+            let closed_ref = Arc::clone(&closed);
+            let plugin_id_owned = plugin_id.to_owned();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                                continue;
+                            };
+                            let Some(id) = val.get("id").and_then(Value::as_u64) else {
+                                continue;
+                            };
+                            let sender =
+                                pending_ref.lock().ok().and_then(|mut map| map.remove(&id));
+                            if let Some(tx) = sender {
+                                if let Some(err) = val.get("error") {
+                                    let code =
+                                        err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
+                                    let msg = err
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("plugin error");
+                                    let _ = tx.send(Err(CreatorError::Runtime(format!(
+                                        "plugin `{plugin_id_owned}` RPC error {code}: {msg}"
+                                    ))));
+                                } else {
+                                    let res = val.get("result").cloned().unwrap_or(Value::Null);
+                                    let _ = tx.send(Ok(res));
+                                }
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                closed_ref.store(true, Ordering::Release);
+                let stderr_snapshot = stderr_ref
+                    .lock()
+                    .map(|g| g.trim().to_owned())
+                    .unwrap_or_default();
+                if let Ok(mut map) = pending_ref.lock() {
+                    for (_, tx) in map.drain() {
+                        let _ = tx.send(Err(CreatorError::Runtime(format!(
+                            "plugin `{plugin_id_owned}` process exited: {stderr_snapshot}"
+                        ))));
+                    }
+                }
+            });
+        }
+
+        Ok(Self {
+            plugin_id: plugin_id.to_owned(),
+            default_timeout: Duration::from_millis(entrypoint.timeout_ms.max(500)),
+            next_id: AtomicU64::new(1),
+            stdin: Mutex::new(Some(stdin)),
+            child: Mutex::new(Some(child)),
+            pending,
+            stderr_buf,
+            closed,
+        })
+    }
+
+    pub fn handshake(&self) -> Result<ProcessHandshakeResult, CreatorError> {
+        let result = self.send_request("plugin/handshake", json!({}))?;
+        serde_json::from_value(result).map_err(|err| {
+            CreatorError::Runtime(format!(
+                "invalid `plugin/handshake` response from `{}`: {err}",
+                self.plugin_id
+            ))
+        })
+    }
+
+    pub fn list_tools(&self) -> Result<Vec<UserPluginToolSpec>, CreatorError> {
+        let result = self.send_request("tools/list", json!({}))?;
+        let tools_val = result.get("tools").cloned().unwrap_or_else(|| json!([]));
+        serde_json::from_value(tools_val).map_err(|err| {
+            CreatorError::Runtime(format!(
+                "invalid `tools/list` response from `{}`: {err}",
+                self.plugin_id
+            ))
+        })
+    }
+
+    pub fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, CreatorError> {
+        let result = self.send_request(
+            "tools/call",
+            json!({
+                "name": name,
+                "arguments": arguments,
+            }),
+        )?;
+        Ok(result.get("output").cloned().unwrap_or(result))
+    }
+
+    pub fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.stdin.lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut child) = guard.take()
+        {
+            let deadline = Instant::now() + Duration::from_millis(SHUTDOWN_GRACE_MS);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn send_request(&self, method: &str, params: Value) -> Result<Value, CreatorError> {
+        if self.closed.load(Ordering::Acquire) {
+            let stderr = self
+                .stderr_buf
+                .lock()
+                .map(|g| g.trim().to_owned())
+                .unwrap_or_default();
+            return Err(CreatorError::Runtime(format!(
+                "plugin `{}` process is closed: {stderr}",
+                self.plugin_id
+            )));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut map = self
+                .pending
+                .lock()
+                .map_err(|_| CreatorError::Runtime("plugin pending map poisoned".into()))?;
+            map.insert(id, tx);
+        }
+        let mut encoded = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))?;
+        encoded.push('\n');
+
+        {
+            let mut guard = self
+                .stdin
+                .lock()
+                .map_err(|_| CreatorError::Runtime("plugin stdin mutex poisoned".into()))?;
+            let Some(stdin) = guard.as_mut() else {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&id);
+                }
+                return Err(CreatorError::Runtime(format!(
+                    "plugin `{}` stdin closed",
+                    self.plugin_id
+                )));
+            };
+            if let Err(err) = stdin
+                .write_all(encoded.as_bytes())
+                .and_then(|_| stdin.flush())
+            {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&id);
+                }
+                return Err(CreatorError::Runtime(format!(
+                    "failed writing `{method}` to plugin `{}`: {err}",
+                    self.plugin_id
+                )));
+            }
+        }
+
+        match rx.recv_timeout(self.default_timeout) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&id);
+                }
+                Err(CreatorError::Runtime(format!(
+                    "plugin `{}` timed out on `{method}` after {}ms",
+                    self.plugin_id,
+                    self.default_timeout.as_millis()
+                )))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(CreatorError::Runtime(format!(
+                "plugin `{}` disconnected during `{method}`",
+                self.plugin_id
+            ))),
+        }
+    }
+}
+
+impl Drop for ProcessPluginClient {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Runs a real spawn + handshake + `tools/list` + sample `tools/call` conformance check against
+/// an executable user plugin.
+pub fn run_process_conformance_check(
+    plugin_dir: &Path,
+    manifest: &UserPluginManifest,
+) -> Result<ProcessConformanceReport, CreatorError> {
+    let entrypoint =
+        manifest
+            .entrypoint
+            .as_ref()
+            .ok_or_else(|| CreatorError::ValidationFailed {
+                plugin_id: manifest.plugin_id.clone(),
+                errors: vec!["process plugin manifest is missing `entrypoint`".into()],
+            })?;
+
+    let client = ProcessPluginClient::spawn(&manifest.plugin_id, plugin_dir, entrypoint)?;
+    let handshake = client.handshake()?;
+    if handshake.plugin_id != manifest.plugin_id {
+        client.shutdown();
+        return Err(CreatorError::ValidationFailed {
+            plugin_id: manifest.plugin_id.clone(),
+            errors: vec![format!(
+                "handshake plugin_id `{}` does not match manifest `{}`",
+                handshake.plugin_id, manifest.plugin_id
+            )],
+        });
+    }
+
+    let listed_tools = client.list_tools()?;
+    for expected in &manifest.tools {
+        if !listed_tools.iter().any(|t| &t.name == expected) {
+            client.shutdown();
+            return Err(CreatorError::ValidationFailed {
+                plugin_id: manifest.plugin_id.clone(),
+                errors: vec![format!(
+                    "conformance failure: manifest tool `{expected}` missing from `tools/list`"
+                )],
+            });
+        }
+    }
+
+    let (probe_tool, probe_output) = if let Some(first) = listed_tools.first() {
+        let output = client.call_tool(&first.name, json!({ "conformance_probe": true }))?;
+        (Some(first.name.clone()), Some(output))
+    } else {
+        (None, None)
+    };
+
+    client.shutdown();
+    Ok(ProcessConformanceReport {
+        handshake,
+        listed_tools,
+        probe_tool,
+        probe_output,
+    })
+}
+
+/// Builds a Mutsuki [`AgentToolDescriptor`] routed to [`USER_PLUGIN_TOOL_PROTOCOL`].
+pub fn descriptor_for_user_tool(plugin_id: &str, spec: &UserPluginToolSpec) -> AgentToolDescriptor {
+    let desc = if spec.description.trim().is_empty() {
+        format!("User plugin `{plugin_id}` tool `{}`", spec.name)
+    } else {
+        spec.description.clone()
+    };
+    let schema = if spec.input_schema.is_object() {
+        spec.input_schema.clone()
+    } else {
+        json!({ "type": "object", "properties": {}, "additionalProperties": true })
+    };
+    let mut descriptor = ToolBuilder::for_protocol::<UserPluginToolProtocol>(&spec.name, &desc)
+        .input_schema(schema)
+        .side_effect(if spec.requires_approval {
+            ToolSideEffect::ExternalWrite
+        } else {
+            ToolSideEffect::None
+        })
+        .requires_approval(spec.requires_approval)
+        .build();
+    descriptor.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
+    descriptor
+}
+
+pub(crate) struct LoadedUserPlugin {
+    pub plugin_id: String,
+    pub version: String,
+    pub generation: u64,
+    pub scope_id: String,
+    pub client: Option<Arc<ProcessPluginClient>>,
+    pub descriptors: Vec<AgentToolDescriptor>,
+}
+
+/// Thread-safe runtime registry of live loaded user plugins and their tool routing table.
+#[derive(Default)]
+pub struct CreatorPluginRuntime {
+    plugins: Mutex<BTreeMap<String, LoadedUserPlugin>>,
+    tool_routes: Mutex<BTreeMap<String, String>>,
+}
+
+impl CreatorPluginRuntime {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn swap_plugin(&self, loaded: LoadedUserPlugin) -> Option<LoadedUserPlugin> {
+        let plugin_id = loaded.plugin_id.clone();
+        let new_tool_names: Vec<String> =
+            loaded.descriptors.iter().map(|d| d.name.clone()).collect();
+
+        let previous = {
+            let mut plugins = self
+                .plugins
+                .lock()
+                .expect("creator runtime plugins mutex poisoned");
+            plugins.insert(plugin_id.clone(), loaded)
+        };
+
+        let mut routes = self
+            .tool_routes
+            .lock()
+            .expect("creator runtime tool_routes mutex poisoned");
+        if let Some(prev) = &previous {
+            for desc in &prev.descriptors {
+                if routes.get(&desc.name).is_some_and(|p| p == &plugin_id) {
+                    routes.remove(&desc.name);
+                }
+            }
+        }
+        for name in new_tool_names {
+            routes.insert(name, plugin_id.clone());
+        }
+        previous
+    }
+
+    /// Returns the loaded Mutsuki tool descriptor for a dynamically registered user plugin tool.
+    pub fn descriptor_for_tool(&self, tool_name: &str) -> Option<AgentToolDescriptor> {
+        let plugin_id = self.tool_routes.lock().ok()?.get(tool_name).cloned()?;
+        let plugins = self.plugins.lock().ok()?;
+        plugins
+            .get(&plugin_id)?
+            .descriptors
+            .iter()
+            .find(|desc| desc.name == tool_name)
+            .cloned()
+    }
+
+    /// Executes a tool exposed by a dynamically loaded user plugin.
+    pub fn execute_user_tool(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+    ) -> Result<Value, CreatorError> {
+        let plugin_id = {
+            let routes = self
+                .tool_routes
+                .lock()
+                .map_err(|_| CreatorError::Runtime("tool_routes mutex poisoned".into()))?;
+            routes.get(tool_name).cloned().ok_or_else(|| {
+                CreatorError::InvalidInput(format!(
+                    "no loaded user plugin provides tool `{tool_name}`"
+                ))
+            })?
+        };
+        let client = {
+            let plugins = self
+                .plugins
+                .lock()
+                .map_err(|_| CreatorError::Runtime("plugins mutex poisoned".into()))?;
+            let entry = plugins.get(&plugin_id).ok_or_else(|| {
+                CreatorError::Runtime(format!("user plugin `{plugin_id}` is not loaded"))
+            })?;
+            entry.client.clone().ok_or_else(|| {
+                CreatorError::Runtime(format!(
+                    "user plugin `{plugin_id}` has no runnable process backend"
+                ))
+            })?
+        };
+        client.call_tool(tool_name, arguments)
+    }
+
+    pub fn loaded_plugins(&self) -> Vec<LoadedPluginSnapshot> {
+        let Ok(plugins) = self.plugins.lock() else {
+            return Vec::new();
+        };
+        plugins
+            .values()
+            .map(|p| LoadedPluginSnapshot {
+                plugin_id: p.plugin_id.clone(),
+                version: p.version.clone(),
+                generation: p.generation,
+                scope_id: p.scope_id.clone(),
+                tools: p.descriptors.iter().map(|d| d.name.clone()).collect(),
+                live_process: p.client.is_some(),
+            })
+            .collect()
+    }
+
+    pub fn shutdown_all(&self) {
+        if let Ok(mut plugins) = self.plugins.lock() {
+            for (_, entry) in std::mem::take(&mut *plugins) {
+                if let Some(client) = entry.client {
+                    client.shutdown();
+                }
+            }
+        }
+        if let Ok(mut routes) = self.tool_routes.lock() {
+            routes.clear();
+        }
+    }
+}
+
+impl Drop for CreatorPluginRuntime {
+    fn drop(&mut self) {
+        self.shutdown_all();
+    }
+}
+
+/// Builds the Mutsuki `PluginBuilder` hosting [`CreatorPluginRunner`] for dynamically loaded user tools.
+pub fn user_plugins_plugin(runtime: Arc<CreatorPluginRuntime>) -> PluginBuilder {
+    PluginBuilder::new(USER_PLUGINS_HOST_PLUGIN_ID)
+        .protocol::<UserPluginToolProtocol>()
+        .runner(Box::new(CreatorPluginRunner::new(runtime)))
+}
+
+/// Mutsuki [`Runner`] executing dynamically loaded user plugin tools via [`CreatorPluginRuntime`].
+pub struct CreatorPluginRunner {
+    descriptor: RunnerDescriptor,
+    runtime: Arc<CreatorPluginRuntime>,
+}
+
+impl CreatorPluginRunner {
+    pub fn new(runtime: Arc<CreatorPluginRuntime>) -> Self {
+        let descriptor = orchestration_runner(USER_PLUGIN_RUNNER_ID, USER_PLUGINS_HOST_PLUGIN_ID)
+            .accepts::<UserPluginToolProtocol>()
+            .build();
+        Self {
+            descriptor,
+            runtime,
+        }
+    }
+
+    fn run_task(&self, task: &Task) -> RuntimeResult<RunnerResult> {
+        if task.protocol_id != USER_PLUGIN_TOOL_PROTOCOL {
+            return Err(unsupported_protocol(USER_PLUGINS_HOST_PLUGIN_ID, task));
+        }
+        let request: AgentToolExecuteRequest = task_payload(USER_PLUGINS_HOST_PLUGIN_ID, task)?;
+        let descriptor = self
+            .runtime
+            .descriptor_for_tool(&request.name)
+            .ok_or_else(|| {
+                runtime_failure(
+                    USER_PLUGINS_HOST_PLUGIN_ID,
+                    &task.task_id,
+                    AgentError::not_found(format!(
+                        "no loaded user plugin provides tool `{}`",
+                        request.name
+                    )),
+                )
+            })?;
+        validate_user_tool_authorization(&descriptor, &request)
+            .map_err(|err| runtime_failure(USER_PLUGINS_HOST_PLUGIN_ID, &task.task_id, err))?;
+        let output = self
+            .runtime
+            .execute_user_tool(&request.name, request.input)
+            .map_err(|err| {
+                runtime_failure(
+                    USER_PLUGINS_HOST_PLUGIN_ID,
+                    &task.task_id,
+                    AgentError::new(err.code(), err.to_string()),
+                )
+            })?;
+        result_event(
+            task.task_id.clone(),
+            "lilia.creator.user_plugin.executed",
+            output,
+        )
+    }
+}
+
+fn validate_user_tool_authorization(
+    descriptor: &AgentToolDescriptor,
+    execution: &AgentToolExecuteRequest,
+) -> AgentResult<()> {
+    let mutates_state = matches!(
+        descriptor.side_effect,
+        ToolSideEffect::WorkspaceWrite | ToolSideEffect::ExternalWrite
+    );
+    if !descriptor.requires_approval && !mutates_state {
+        return Ok(());
+    }
+    if execution.permission_mode == AgentPermissionMode::ReadOnly {
+        return Err(AgentError::new(
+            "agent.permission.read_only",
+            format!(
+                "user plugin tool `{}` is blocked by read-only policy",
+                execution.name
+            ),
+        ));
+    }
+    let approval = execution.approval.as_ref().ok_or_else(|| {
+        AgentError::new(
+            "agent.approval_required",
+            format!(
+                "user plugin tool `{}` requires explicit approval",
+                execution.name
+            ),
+        )
+    })?;
+    let req = &approval.request;
+    let dec = &approval.decision;
+    if dec.decision != PermissionDecisionKind::Approved {
+        return Err(AgentError::new(
+            "agent.permission.denied",
+            format!(
+                "user plugin tool `{}` approval decision is `{:?}`, expected Approved",
+                execution.name, dec.decision
+            ),
+        ));
+    }
+    if req.session_id.trim().is_empty() || req.action_id.trim().is_empty() {
+        return Err(AgentError::new(
+            "agent.approval.invalid_binding",
+            "approval request must specify non-empty session_id and action_id",
+        ));
+    }
+    if req.tool != execution.name || req.side_effect != descriptor.side_effect {
+        return Err(AgentError::new(
+            "agent.approval.invalid_binding",
+            format!(
+                "approval request does not match tool `{}` and side effect `{:?}`",
+                execution.name, descriptor.side_effect
+            ),
+        ));
+    }
+    let Some(call_id) = execution.call_id.as_deref() else {
+        return Err(AgentError::new(
+            "agent.approval.invalid_binding",
+            "tool call_id is required to bind approval decision",
+        ));
+    };
+    if call_id.trim().is_empty() || req.action_id != call_id {
+        return Err(AgentError::new(
+            "agent.approval.invalid_binding",
+            "approval action_id does not match tool call_id",
+        ));
+    }
+    if let Some(session_id) = execution.session_id.as_deref()
+        && (session_id.trim().is_empty() || req.session_id != session_id)
+    {
+        return Err(AgentError::new(
+            "agent.approval.invalid_binding",
+            "approval session_id does not match tool session_id",
+        ));
+    }
+    if dec.session_id != req.session_id
+        || dec.turn_id != req.turn_id
+        || dec.action_id != req.action_id
+        || dec.version != req.version
+    {
+        return Err(AgentError::new(
+            "agent.approval.invalid_binding",
+            "approval decision must bind session, turn, action, and version",
+        ));
+    }
+    Ok(())
+}
+
+impl Runner for CreatorPluginRunner {
+    fn descriptor(&self) -> &RunnerDescriptor {
+        &self.descriptor
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn run_batch(
+        &mut self,
+        _ctx: RunnerContext,
+        batch: WorkBatch,
+    ) -> RuntimeResult<CompletionBatch> {
+        map_work_batch_entries(&batch, |task| {
+            self.run_task(task).map_err(|failure| *failure.0)
+        })
+    }
+}
+
+fn resolve_entrypoint_command(plugin_dir: &Path, command: &str) -> String {
+    let trimmed = command.trim();
+    if trimmed.starts_with("./") || trimmed.starts_with(".\\") {
+        let rel = trimmed.trim_start_matches("./").trim_start_matches(".\\");
+        return plugin_dir.join(rel).to_string_lossy().into_owned();
+    }
+    let candidate = plugin_dir.join(trimmed);
+    if candidate.is_file() {
+        return candidate.to_string_lossy().into_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn resolve_entrypoint_arg(plugin_dir: &Path, arg: &str) -> String {
+    if let Some(rel) = arg.strip_prefix("./").or_else(|| arg.strip_prefix(".\\")) {
+        let joined: PathBuf = plugin_dir.join(rel);
+        return joined.to_string_lossy().into_owned();
+    }
+    arg.to_owned()
+}
+
+fn filtered_plugin_env() -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for (k, v) in std::env::vars() {
+        let upper = k.to_ascii_uppercase();
+        if k.is_empty()
+            || k.contains('=')
+            || SECRET_SUBSTRINGS.iter().any(|s| upper.contains(s))
+            || SECRET_PREFIXES.iter().any(|p| upper.starts_with(p))
+        {
+            continue;
+        }
+        env.insert(k, v);
+    }
+    env
+}

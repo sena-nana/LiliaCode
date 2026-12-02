@@ -1,49 +1,203 @@
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::protocol::{
-    ActivePairingView, DEFAULT_PAIRING_TTL_MS, PROTOCOL_VERSION, PairDeviceInput,
-    PairedDeviceRecord, PairedDeviceSummary, PairingTicket, RemoteCapabilities,
-    RemoteCommandHandler, RemoteControlStatus, RemoteDispatchEnvelope, RemoteError,
-    build_pairing_uri, validate_bridge_url,
+    ActivePairingView, DEFAULT_PAIRING_TTL_MS, DEFAULT_REPLAY_WINDOW_MS, KeepAwakeBackend,
+    PROTOCOL_VERSION, PairDeviceInput, PairedDeviceGrant, PairedDeviceRecord, PairedDeviceSummary,
+    PairingTicket, RemoteAuthHeaders, RemoteBridgeEvent, RemoteCapabilities, RemoteCommandHandler,
+    RemoteControlStatus, RemoteDispatchEnvelope, RemoteError, build_pairing_uri,
+    validate_bridge_url,
 };
-use crate::store::{PersistedRemoteState, RemoteStore, constant_time_eq, hash_sha256_hex};
+use crate::store::{
+    PersistedRemoteState, RemoteStore, RevokedDeviceRecord, compute_hmac_sha256_hex,
+    constant_time_eq, hash_sha256_hex,
+};
 
-#[derive(Debug)]
+const MAX_RECENT_EVENTS: usize = 256;
+const EVENT_CHANNEL_CAPACITY: usize = 256;
+const REVOCATION_CHANNEL_CAPACITY: usize = 64;
+
 struct RuntimeState {
     persisted: PersistedRemoteState,
     active_pairing: Option<PairingTicket>,
+    ephemeral_device_secrets: HashMap<String, String>,
+    replay_cache: HashMap<String, u64>,
+    recent_events: VecDeque<RemoteBridgeEvent>,
+    keep_awake_active: bool,
 }
 
-/// PC-authoritative manager for LiliaCode Remote Control state, pairing, and dispatch.
+impl std::fmt::Debug for RuntimeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeState")
+            .field("persisted", &self.persisted)
+            .field("active_pairing", &self.active_pairing)
+            .field(
+                "ephemeral_device_secrets_count",
+                &self.ephemeral_device_secrets.len(),
+            )
+            .field("replay_cache_count", &self.replay_cache.len())
+            .field("recent_events_count", &self.recent_events.len())
+            .field("keep_awake_active", &self.keep_awake_active)
+            .finish()
+    }
+}
+
+/// PC-authoritative manager for LiliaCode Remote Control state, pairing, authentication,
+/// SSE event broadcast, and keep-awake lifecycle.
 #[derive(Debug)]
 pub struct RemoteControlManager {
     store: RemoteStore,
     state: Mutex<RuntimeState>,
+    keep_awake_backend: Mutex<Option<Arc<dyn KeepAwakeBackend>>>,
+    next_event_id: AtomicU64,
+    replay_window_ms: AtomicU64,
+    event_tx: broadcast::Sender<RemoteBridgeEvent>,
+    revocation_tx: broadcast::Sender<String>,
 }
 
 impl RemoteControlManager {
     /// Opens or initializes remote-control state in `dir` (`$LILIA_HOME/remote`).
     ///
-    /// Ephemeral pairing tickets are never loaded from disk.
+    /// Ephemeral pairing tickets and plaintext device tokens are never loaded from disk.
     pub fn open_in_dir(dir: impl Into<PathBuf>) -> Result<Self, RemoteError> {
         let store = RemoteStore::new(dir);
         let persisted = store.load_or_init()?;
+        let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (revocation_tx, _) = broadcast::channel(REVOCATION_CHANNEL_CAPACITY);
         Ok(Self {
             store,
             state: Mutex::new(RuntimeState {
                 persisted,
                 active_pairing: None,
+                ephemeral_device_secrets: HashMap::new(),
+                replay_cache: HashMap::new(),
+                recent_events: VecDeque::with_capacity(MAX_RECENT_EVENTS),
+                keep_awake_active: false,
             }),
+            keep_awake_backend: Mutex::new(None),
+            next_event_id: AtomicU64::new(1),
+            replay_window_ms: AtomicU64::new(DEFAULT_REPLAY_WINDOW_MS),
+            event_tx,
+            revocation_tx,
         })
     }
 
     /// Returns the path to the persisted `state.json` file.
     pub fn state_path(&self) -> &Path {
         self.store.state_path()
+    }
+
+    /// Overrides the HMAC timestamp replay window (defaults to [`DEFAULT_REPLAY_WINDOW_MS`]).
+    pub fn set_replay_window_ms(&self, window_ms: u64) {
+        self.replay_window_ms
+            .store(window_ms.max(1_000), Ordering::Relaxed);
+    }
+
+    /// Installs or clears the OS keep-awake backend, immediately reconciling the active
+    /// wake lock with `host_enabled && keep_awake_enabled`.
+    pub fn set_keep_awake_backend(
+        &self,
+        backend: Option<Arc<dyn KeepAwakeBackend>>,
+    ) -> Result<(), RemoteError> {
+        let previous = {
+            let mut slot = self
+                .keep_awake_backend
+                .lock()
+                .map_err(|_| RemoteError::internal("keep-awake backend lock poisoned"))?;
+            let prev = slot.take();
+            *slot = backend.clone();
+            prev
+        };
+
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| RemoteError::internal("remote control state lock poisoned"))?;
+
+        if guard.keep_awake_active
+            && let Some(prev) = previous
+        {
+            let _ = prev.set_awake(false);
+            guard.keep_awake_active = false;
+        }
+
+        let want = guard.persisted.host_enabled && guard.persisted.keep_awake_enabled;
+        if let Some(next) = backend {
+            if want {
+                next.set_awake(true)?;
+                guard.keep_awake_active = true;
+            }
+        } else {
+            guard.keep_awake_active = false;
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when the keep-awake wake lock is currently engaged.
+    pub fn is_keep_awake_active(&self) -> bool {
+        self.state
+            .lock()
+            .map(|guard| guard.keep_awake_active)
+            .unwrap_or(false)
+    }
+
+    /// Publishes a live event to all connected `GET /events` SSE subscribers and retains it in
+    /// the bounded replay buffer for `Last-Event-ID` reconnects.
+    pub fn publish_event(
+        &self,
+        event_type: impl Into<String>,
+        task_id: Option<String>,
+        session_id: Option<String>,
+        payload: Value,
+    ) -> RemoteBridgeEvent {
+        let event = RemoteBridgeEvent {
+            id: self.next_event_id.fetch_add(1, Ordering::Relaxed),
+            event_type: event_type.into(),
+            task_id,
+            session_id,
+            timestamp_unix_ms: now_unix_ms(),
+            payload,
+        };
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.recent_events.len() >= MAX_RECENT_EVENTS {
+                guard.recent_events.pop_front();
+            }
+            guard.recent_events.push_back(event.clone());
+        }
+        let _ = self.event_tx.send(event.clone());
+        event
+    }
+
+    /// Subscribes to live [`RemoteBridgeEvent`] broadcasts.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<RemoteBridgeEvent> {
+        self.event_tx.subscribe()
+    }
+
+    /// Subscribes to revoked `device_id` notifications so active SSE streams close immediately.
+    pub fn subscribe_revocations(&self) -> broadcast::Receiver<String> {
+        self.revocation_tx.subscribe()
+    }
+
+    /// Returns buffered events with `id > after_event_id` for `Last-Event-ID` SSE resume.
+    pub fn events_since(&self, after_event_id: u64) -> Vec<RemoteBridgeEvent> {
+        self.state
+            .lock()
+            .map(|guard| {
+                guard
+                    .recent_events
+                    .iter()
+                    .filter(|ev| ev.id > after_event_id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Returns the current authoritative host status snapshot (`remote_control_status`).
@@ -58,19 +212,33 @@ impl RemoteControlManager {
 
     /// Enables or disables the remote-control host (`remote_control_set_host_enabled`).
     ///
-    /// Disabling the host also cancels any active pairing session.
+    /// Disabling the host also cancels any active pairing session and releases keep-awake.
     pub fn set_host_enabled(&self, enabled: bool) -> Result<RemoteControlStatus, RemoteError> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| RemoteError::internal("remote control state lock poisoned"))?;
-        guard.persisted.host_enabled = enabled;
-        if !enabled {
-            guard.active_pairing = None;
-        }
-        self.store.save(&guard.persisted)?;
-        expire_stale_pairing(&mut guard, now_unix_ms());
-        Ok(build_status(&guard))
+        let status = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| RemoteError::internal("remote control state lock poisoned"))?;
+            guard.persisted.host_enabled = enabled;
+            if !enabled {
+                guard.active_pairing = None;
+            }
+            self.store.save(&guard.persisted)?;
+            self.reconcile_keep_awake_locked(&mut guard)?;
+            expire_stale_pairing(&mut guard, now_unix_ms());
+            build_status(&guard)
+        };
+        self.publish_event(
+            "host.status",
+            None,
+            None,
+            json!({
+                "hostEnabled": status.host_enabled,
+                "state": status.state,
+                "keepAwakeEnabled": status.keep_awake_enabled,
+            }),
+        );
+        Ok(status)
     }
 
     /// Updates the PC display name (`remote_control_set_pc_name`).
@@ -105,14 +273,28 @@ impl RemoteControlManager {
         &self,
         enabled: bool,
     ) -> Result<RemoteControlStatus, RemoteError> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| RemoteError::internal("remote control state lock poisoned"))?;
-        guard.persisted.keep_awake_enabled = enabled;
-        self.store.save(&guard.persisted)?;
-        expire_stale_pairing(&mut guard, now_unix_ms());
-        Ok(build_status(&guard))
+        let status = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| RemoteError::internal("remote control state lock poisoned"))?;
+            guard.persisted.keep_awake_enabled = enabled;
+            self.store.save(&guard.persisted)?;
+            self.reconcile_keep_awake_locked(&mut guard)?;
+            expire_stale_pairing(&mut guard, now_unix_ms());
+            build_status(&guard)
+        };
+        self.publish_event(
+            "host.status",
+            None,
+            None,
+            json!({
+                "hostEnabled": status.host_enabled,
+                "state": status.state,
+                "keepAwakeEnabled": status.keep_awake_enabled,
+            }),
+        );
+        Ok(status)
     }
 
     /// Starts an ephemeral in-memory pairing session (`remote_control_start_pairing`).
@@ -166,8 +348,19 @@ impl RemoteControlManager {
         Ok(build_status(&guard))
     }
 
-    /// Validates a pairing request and registers the trusted Android device (`remote_control_pair_device`).
+    /// Validates a pairing request, registers the trusted Android device, and returns its
+    /// summary (`remote_control_pair_device`).
     pub fn pair_device(&self, input: PairDeviceInput) -> Result<PairedDeviceSummary, RemoteError> {
+        self.pair_device_with_token(input).map(|grant| grant.device)
+    }
+
+    /// Validates a pairing request, registers the trusted Android device, persists ONLY the
+    /// SHA-256 hash of the newly issued high-entropy device secret, and returns the one-time
+    /// [`PairedDeviceGrant`] containing `auth_token`.
+    pub fn pair_device_with_token(
+        &self,
+        input: PairDeviceInput,
+    ) -> Result<PairedDeviceGrant, RemoteError> {
         if input.protocol_version != PROTOCOL_VERSION {
             return Err(RemoteError::invalid_request(format!(
                 "unsupported remote protocol version: {}",
@@ -197,6 +390,163 @@ impl RemoteControlManager {
         };
 
         let now = now_unix_ms();
+        let grant = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| RemoteError::internal("remote control state lock poisoned"))?;
+            if !guard.persisted.host_enabled {
+                return Err(RemoteError::unavailable("remote control host is disabled"));
+            }
+
+            let Some(active) = guard.active_pairing.as_ref() else {
+                return Err(RemoteError::invalid_request("no active pairing session"));
+            };
+            if now >= active.expires_at_unix_ms {
+                guard.active_pairing = None;
+                return Err(RemoteError::invalid_request("pairing ticket expired"));
+            }
+
+            let expected_ticket_hash = hash_sha256_hex(&active.ticket_id);
+            let actual_ticket_hash = hash_sha256_hex(ticket_id);
+            let expected_challenge_hash = hash_sha256_hex(&active.challenge);
+            let actual_challenge_hash = hash_sha256_hex(challenge);
+
+            if !constant_time_eq(&expected_ticket_hash, &actual_ticket_hash)
+                || !constant_time_eq(&expected_challenge_hash, &actual_challenge_hash)
+            {
+                return Err(RemoteError::unauthorized(
+                    "invalid pairing ticket or challenge",
+                ));
+            }
+
+            guard.active_pairing = None;
+
+            // 256-bit OS-CSPRNG device token (only its SHA-256 hash is persisted to disk).
+            let auth_token = format!(
+                "lilia_rt_{}{}",
+                Uuid::new_v4().simple(),
+                Uuid::new_v4().simple()
+            );
+            let token_hash_sha256 = hash_sha256_hex(&auth_token);
+
+            let record = PairedDeviceRecord {
+                device_id: device_id.clone(),
+                device_name: device_name.clone(),
+                paired_at_unix_ms: now,
+                last_seen_unix_ms: now,
+                challenge_hash_sha256: actual_challenge_hash,
+                token_hash_sha256,
+            };
+            let summary = record.summary();
+
+            if let Some(existing) = guard
+                .persisted
+                .paired_devices
+                .iter_mut()
+                .find(|dev| dev.device_id == device_id)
+            {
+                *existing = record;
+            } else {
+                guard.persisted.paired_devices.push(record);
+            }
+            guard
+                .ephemeral_device_secrets
+                .insert(device_id.clone(), auth_token.clone());
+
+            self.store.save(&guard.persisted)?;
+            PairedDeviceGrant {
+                device: summary,
+                auth_token,
+            }
+        };
+
+        self.publish_event(
+            "device.paired",
+            None,
+            None,
+            json!({
+                "deviceId": grant.device.device_id,
+                "deviceName": grant.device.device_name,
+            }),
+        );
+
+        Ok(grant)
+    }
+
+    /// Revokes a paired Android device (`remote_control_revoke_device`).
+    ///
+    /// Subsequent HTTP requests using the revoked device or token are rejected with `403 Forbidden`,
+    /// and any open SSE `/events` streams for that device are terminated.
+    pub fn revoke_device(&self, device_id: &str) -> Result<RemoteControlStatus, RemoteError> {
+        let target = device_id.trim();
+        if target.is_empty() {
+            return Err(RemoteError::invalid_request("device_id cannot be empty"));
+        }
+
+        let now = now_unix_ms();
+        let status = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| RemoteError::internal("remote control state lock poisoned"))?;
+            let Some(pos) = guard
+                .persisted
+                .paired_devices
+                .iter()
+                .position(|dev| dev.device_id == target)
+            else {
+                return Err(RemoteError::not_found(format!(
+                    "paired device `{target}` not found"
+                )));
+            };
+
+            let removed = guard.persisted.paired_devices.remove(pos);
+            guard.ephemeral_device_secrets.remove(target);
+            guard.persisted.revoked_devices.push(RevokedDeviceRecord {
+                device_id: removed.device_id,
+                token_hash_sha256: removed.token_hash_sha256,
+                revoked_at_unix_ms: now,
+            });
+
+            self.store.save(&guard.persisted)?;
+            expire_stale_pairing(&mut guard, now);
+            build_status(&guard)
+        };
+
+        let _ = self.revocation_tx.send(target.to_string());
+        self.publish_event("device.revoked", None, None, json!({ "deviceId": target }));
+        Ok(status)
+    }
+
+    /// Authenticates HTTP headers (`Authorization: Bearer <token>` and/or `X-Lilia-Signature`
+    /// HMAC-SHA256 over `"{timestamp}.{body}"` with constant-time compare and replay window).
+    ///
+    /// Returns the authenticated `device_id`, or `401 unauthorized` / `403 forbidden` / `503 unavailable`.
+    pub fn authenticate_request(
+        &self,
+        auth: &RemoteAuthHeaders,
+        raw_body: &[u8],
+        expected_device_id: Option<&str>,
+    ) -> Result<String, RemoteError> {
+        let now = now_unix_ms();
+        let replay_window = self.replay_window_ms.load(Ordering::Relaxed);
+        let expected_device = expected_device_id.map(str::trim).filter(|s| !s.is_empty());
+        let header_device = auth
+            .device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let (Some(exp), Some(hdr)) = (expected_device, header_device)
+            && exp != hdr
+        {
+            return Err(RemoteError::forbidden(
+                "X-Lilia-Device-Id header does not match request deviceId",
+            ));
+        }
+        let claimed_device = expected_device.or(header_device);
+
         let mut guard = self
             .state
             .lock()
@@ -205,102 +555,183 @@ impl RemoteControlManager {
             return Err(RemoteError::unavailable("remote control host is disabled"));
         }
 
-        let Some(active) = guard.active_pairing.as_ref() else {
-            return Err(RemoteError::invalid_request("no active pairing session"));
-        };
-        if now >= active.expires_at_unix_ms {
-            guard.active_pairing = None;
-            return Err(RemoteError::invalid_request("pairing ticket expired"));
-        }
+        let bearer = auth
+            .bearer_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let signature = auth
+            .signature
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-        let expected_ticket_hash = hash_sha256_hex(&active.ticket_id);
-        let actual_ticket_hash = hash_sha256_hex(ticket_id);
-        let expected_challenge_hash = hash_sha256_hex(&active.challenge);
-        let actual_challenge_hash = hash_sha256_hex(challenge);
-
-        if !constant_time_eq(&expected_ticket_hash, &actual_ticket_hash)
-            || !constant_time_eq(&expected_challenge_hash, &actual_challenge_hash)
-        {
+        if bearer.is_none() && signature.is_none() {
             return Err(RemoteError::unauthorized(
-                "invalid pairing ticket or challenge",
+                "missing Authorization Bearer token or X-Lilia-Signature header",
             ));
         }
 
-        guard.active_pairing = None;
+        let (authenticated_device_id, signing_secret) = if let Some(token) = bearer {
+            let token_hash = hash_sha256_hex(token);
+            let matched = guard
+                .persisted
+                .paired_devices
+                .iter()
+                .find(|dev| {
+                    !dev.token_hash_sha256.is_empty()
+                        && constant_time_eq(&dev.token_hash_sha256, &token_hash)
+                })
+                .map(|dev| dev.device_id.clone());
 
-        let record = PairedDeviceRecord {
-            device_id: device_id.clone(),
-            device_name,
-            paired_at_unix_ms: now,
-            last_seen_unix_ms: now,
-            challenge_hash_sha256: actual_challenge_hash,
+            if let Some(dev_id) = matched {
+                if let Some(claimed) = claimed_device
+                    && claimed != dev_id
+                {
+                    return Err(RemoteError::forbidden(
+                        "authentication token does not match deviceId",
+                    ));
+                }
+                (dev_id, token.to_string())
+            } else {
+                let token_is_revoked = guard.persisted.revoked_devices.iter().any(|rev| {
+                    !rev.token_hash_sha256.is_empty()
+                        && constant_time_eq(&rev.token_hash_sha256, &token_hash)
+                });
+                let claimed_is_revoked = claimed_device.is_some_and(|claimed| {
+                    !guard
+                        .persisted
+                        .paired_devices
+                        .iter()
+                        .any(|dev| dev.device_id == claimed)
+                        && guard
+                            .persisted
+                            .revoked_devices
+                            .iter()
+                            .any(|rev| rev.device_id == claimed)
+                });
+                if token_is_revoked || claimed_is_revoked {
+                    return Err(RemoteError::forbidden("remote device has been revoked"));
+                }
+                return Err(RemoteError::unauthorized("invalid authentication token"));
+            }
+        } else {
+            // Standalone HMAC-SHA256 authentication using device_id + in-memory device secret.
+            let Some(dev_id) = claimed_device else {
+                return Err(RemoteError::unauthorized(
+                    "HMAC signature authentication requires X-Lilia-Device-Id or envelope deviceId",
+                ));
+            };
+            let is_active = guard
+                .persisted
+                .paired_devices
+                .iter()
+                .any(|dev| dev.device_id == dev_id);
+            if !is_active {
+                let is_revoked = guard
+                    .persisted
+                    .revoked_devices
+                    .iter()
+                    .any(|rev| rev.device_id == dev_id);
+                if is_revoked {
+                    return Err(RemoteError::forbidden("remote device has been revoked"));
+                }
+                return Err(RemoteError::unauthorized("unknown remote device"));
+            }
+            let Some(secret) = guard.ephemeral_device_secrets.get(dev_id).cloned() else {
+                return Err(RemoteError::unauthorized(
+                    "Bearer authentication required after host restart",
+                ));
+            };
+            (dev_id.to_string(), secret)
         };
-        let summary = record.summary();
 
-        if let Some(existing) = guard
+        if let Some(sig_header) = signature {
+            let raw_ts = auth
+                .timestamp_ms
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    RemoteError::unauthorized(
+                        "X-Lilia-Timestamp header is required with X-Lilia-Signature",
+                    )
+                })?;
+            let ts_ms = raw_ts
+                .parse::<u64>()
+                .map_err(|_| RemoteError::unauthorized("invalid X-Lilia-Timestamp header value"))?;
+            if now.abs_diff(ts_ms) > replay_window {
+                return Err(RemoteError::unauthorized(
+                    "request timestamp is outside the allowed replay window",
+                ));
+            }
+
+            let provided_hex = sig_header
+                .strip_prefix("sha256=")
+                .or_else(|| sig_header.strip_prefix("SHA256="))
+                .unwrap_or(sig_header)
+                .trim()
+                .to_ascii_lowercase();
+
+            let prefix = format!("{raw_ts}.");
+            let mut signing_input = Vec::with_capacity(prefix.len() + raw_body.len());
+            signing_input.extend_from_slice(prefix.as_bytes());
+            signing_input.extend_from_slice(raw_body);
+            let expected_hex = compute_hmac_sha256_hex(signing_secret.as_bytes(), &signing_input);
+
+            if !constant_time_eq(&expected_hex, &provided_hex) {
+                return Err(RemoteError::unauthorized("invalid X-Lilia-Signature"));
+            }
+
+            // Prune expired replay cache entries and reject exact signature replays.
+            guard
+                .replay_cache
+                .retain(|_, seen_ts| now.abs_diff(*seen_ts) <= replay_window);
+            let replay_key = format!("{authenticated_device_id}:{raw_ts}:{provided_hex}");
+            if guard.replay_cache.contains_key(&replay_key) {
+                return Err(RemoteError::unauthorized(
+                    "replayed signed request rejected",
+                ));
+            }
+            guard.replay_cache.insert(replay_key, ts_ms);
+        }
+
+        if let Some(dev) = guard
             .persisted
             .paired_devices
             .iter_mut()
-            .find(|dev| dev.device_id == device_id)
+            .find(|dev| dev.device_id == authenticated_device_id)
         {
-            *existing = record;
-        } else {
-            guard.persisted.paired_devices.push(record);
+            dev.last_seen_unix_ms = now;
+            self.store.save(&guard.persisted)?;
         }
 
-        self.store.save(&guard.persisted)?;
-        Ok(summary)
+        Ok(authenticated_device_id)
     }
 
-    /// Revokes a paired Android device (`remote_control_revoke_device`).
-    pub fn revoke_device(&self, device_id: &str) -> Result<RemoteControlStatus, RemoteError> {
-        let target = device_id.trim();
-        if target.is_empty() {
-            return Err(RemoteError::invalid_request("device_id cannot be empty"));
-        }
-
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| RemoteError::internal("remote control state lock poisoned"))?;
-        let before = guard.persisted.paired_devices.len();
-        guard
-            .persisted
-            .paired_devices
-            .retain(|dev| dev.device_id != target);
-        if guard.persisted.paired_devices.len() == before {
-            return Err(RemoteError::not_found(format!(
-                "paired device `{target}` not found"
-            )));
-        }
-
-        self.store.save(&guard.persisted)?;
-        expire_stale_pairing(&mut guard, now_unix_ms());
-        Ok(build_status(&guard))
+    /// Authenticates an HTTP `/dispatch` request (Bearer token and/or HMAC-SHA256 signature)
+    /// and executes the validated envelope via `handler`.
+    pub fn dispatch_authenticated_envelope(
+        &self,
+        auth: &RemoteAuthHeaders,
+        raw_body: &[u8],
+        envelope: RemoteDispatchEnvelope,
+        handler: &dyn RemoteCommandHandler,
+    ) -> Result<Value, RemoteError> {
+        validate_dispatch_envelope(&envelope)?;
+        let device_id =
+            self.authenticate_request(auth, raw_body, Some(envelope.device_id.trim()))?;
+        handler.handle(&device_id, envelope.request)
     }
 
-    /// Authenticates an incoming dispatch envelope and delegates to `handler`
-    /// (`remote_control_dispatch_request`).
+    /// Direct in-process dispatch for local runtime callers (`remote_control_dispatch_request`).
     pub fn dispatch_envelope(
         &self,
         envelope: RemoteDispatchEnvelope,
         handler: &dyn RemoteCommandHandler,
-    ) -> Result<serde_json::Value, RemoteError> {
-        if envelope.protocol_version != PROTOCOL_VERSION {
-            return Err(RemoteError::invalid_request(format!(
-                "unsupported remote protocol version: {}",
-                envelope.protocol_version
-            )));
-        }
-        if envelope.id.trim().is_empty() {
-            return Err(RemoteError::invalid_request("envelope id cannot be empty"));
-        }
+    ) -> Result<Value, RemoteError> {
+        validate_dispatch_envelope(&envelope)?;
         let device_id = envelope.device_id.trim().to_string();
-        if device_id.is_empty() {
-            return Err(RemoteError::invalid_request(
-                "envelope deviceId cannot be empty",
-            ));
-        }
 
         let now = now_unix_ms();
         {
@@ -312,22 +743,86 @@ impl RemoteControlManager {
                 return Err(RemoteError::unavailable("remote control host is disabled"));
             }
 
-            let Some(device) = guard
+            if let Some(device) = guard
                 .persisted
                 .paired_devices
                 .iter_mut()
                 .find(|dev| dev.device_id == device_id)
-            else {
+            {
+                device.last_seen_unix_ms = now;
+                self.store.save(&guard.persisted)?;
+            } else if guard
+                .persisted
+                .revoked_devices
+                .iter()
+                .any(|rev| rev.device_id == device_id)
+            {
+                return Err(RemoteError::forbidden("remote device has been revoked"));
+            } else {
                 return Err(RemoteError::unauthorized(
                     "Android device is not paired or has been revoked",
                 ));
-            };
-            device.last_seen_unix_ms = now;
-            self.store.save(&guard.persisted)?;
+            }
         }
 
         handler.handle(&device_id, envelope.request)
     }
+
+    fn reconcile_keep_awake_locked(&self, guard: &mut RuntimeState) -> Result<(), RemoteError> {
+        let backend = self
+            .keep_awake_backend
+            .lock()
+            .map_err(|_| RemoteError::internal("keep-awake backend lock poisoned"))?
+            .clone();
+        let want = guard.persisted.host_enabled && guard.persisted.keep_awake_enabled;
+        if let Some(backend) = backend {
+            if want != guard.keep_awake_active {
+                backend.set_awake(want)?;
+                guard.keep_awake_active = want;
+            }
+        } else {
+            guard.keep_awake_active = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RemoteControlManager {
+    fn drop(&mut self) {
+        let was_active = self
+            .state
+            .lock()
+            .map(|mut guard| {
+                let prev = guard.keep_awake_active;
+                guard.keep_awake_active = false;
+                prev
+            })
+            .unwrap_or(false);
+        if was_active
+            && let Ok(slot) = self.keep_awake_backend.lock()
+            && let Some(backend) = slot.as_ref()
+        {
+            let _ = backend.set_awake(false);
+        }
+    }
+}
+
+fn validate_dispatch_envelope(envelope: &RemoteDispatchEnvelope) -> Result<(), RemoteError> {
+    if envelope.protocol_version != PROTOCOL_VERSION {
+        return Err(RemoteError::invalid_request(format!(
+            "unsupported remote protocol version: {}",
+            envelope.protocol_version
+        )));
+    }
+    if envelope.id.trim().is_empty() {
+        return Err(RemoteError::invalid_request("envelope id cannot be empty"));
+    }
+    if envelope.device_id.trim().is_empty() {
+        return Err(RemoteError::invalid_request(
+            "envelope deviceId cannot be empty",
+        ));
+    }
+    Ok(())
 }
 
 fn expire_stale_pairing(state: &mut RuntimeState, now: u64) {

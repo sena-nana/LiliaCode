@@ -102,7 +102,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
         ),
         routed_tool(
             "browser.act",
-            "Execute an interactive action (click, type, scroll, back, forward, reload, screenshot) on an Agent-controlled browser tab (requires approval)",
+            "Execute an interactive action (click, type, key, scroll, back, forward, reload, screenshot) on an Agent-controlled browser tab (requires approval)",
             ToolSideEffect::ExternalWrite,
             true,
             json!({
@@ -117,10 +117,11 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                     "pageVersion": { "type": "integer", "minimum": 1 },
                     "action": {
                         "type": "string",
-                        "enum": ["click", "type", "scroll", "back", "forward", "reload", "screenshot"]
+                        "enum": ["click", "type", "key", "scroll", "back", "forward", "reload", "screenshot"]
                     },
                     "target": { "type": "string" },
                     "text": { "type": "string" },
+                    "key": { "type": "string" },
                     "x": { "type": "integer" },
                     "y": { "type": "integer" }
                 },
@@ -289,8 +290,21 @@ pub fn execute_tool_request(
         "browser.act" => {
             validate_external_write_approval(request)?;
             let (scope, versions) = parse_scope_and_versions(input, request.context.as_ref())?;
-            let operation = parse_act_operation(input)?;
-            let state = execute_mutating_op(session_manager, scope, versions, operation)?;
+            let action = required_non_empty_string(input, "action")?;
+            let state = if action == "key" {
+                let key = required_non_empty_string(input, "key")?;
+                match versions {
+                    Some((lifecycle, page_version)) => session_manager
+                        .press_key_versioned(&scope, lifecycle, page_version, &key)
+                        .map_err(browser_to_agent_error)?,
+                    None => session_manager
+                        .press_key(&scope, &key)
+                        .map_err(browser_to_agent_error)?,
+                }
+            } else {
+                let operation = parse_act_operation(input)?;
+                execute_mutating_op(session_manager, scope, versions, operation)?
+            };
             serialize_tool_output(state)
         }
         other => Err(AgentError::not_found(format!(

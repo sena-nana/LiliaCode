@@ -10,9 +10,12 @@ name = "lilia-service"
 path = "src/main.rs"
 
 [dependencies]
+lilia-contracts = { workspace = true }
 lilia-harness = { workspace = true }
+lilia-platform = { workspace = true }
 lilia-storage = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+rusqlite = { workspace = true }
 tempfile = { workspace = true }

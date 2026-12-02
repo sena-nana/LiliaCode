@@ -12,6 +12,9 @@ members = [
     "crates/plugins/lilia-plugin-creator",
     "crates/plugins/lilia-plugin-browser",
     "crates/plugins/lilia-plugin-remote",
+    "crates/plugins/lilia-plugin-mcp",
+    "crates/plugins/lilia-plugin-web",
+    "crates/plugins/lilia-plugin-extensions",
     "apps/desktop",
     "apps/service",
     "xtask",
@@ -25,11 +28,23 @@ license = "MIT"
 version = "0.1.0"
 
 [workspace.dependencies]
+arboard = "3.6.1"
+base64 = "0.22"
+keyring = "4.1.2"
+regex = "1.13.1"
+rfd = "0.17.2"
+rquickjs = "0.15"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
 tempfile = "3.27.0"
 thiserror = "2.0"
+tree-sitter = "0.25"
+tree-sitter-go = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
 uuid = { version = "1.26", features = ["v4", "serde"] }
 url = "2.5.8"
 tokio = { version = "1.53", features = ["rt", "rt-multi-thread", "macros", "net", "time", "io-util", "sync", "fs"] }
@@ -44,9 +59,12 @@ lilia-harness = { path = "crates/lilia-harness" }
 lilia-plugin-browser = { path = "crates/plugins/lilia-plugin-browser" }
 lilia-plugin-coding = { path = "crates/plugins/lilia-plugin-coding" }
 lilia-plugin-creator = { path = "crates/plugins/lilia-plugin-creator" }
+lilia-plugin-extensions = { path = "crates/plugins/lilia-plugin-extensions" }
+lilia-plugin-mcp = { path = "crates/plugins/lilia-plugin-mcp" }
 lilia-plugin-ptc = { path = "crates/plugins/lilia-plugin-ptc" }
 lilia-plugin-remote = { path = "crates/plugins/lilia-plugin-remote" }
 lilia-plugin-terminal = { path = "crates/plugins/lilia-plugin-terminal" }
+lilia-plugin-web = { path = "crates/plugins/lilia-plugin-web" }
 lilia-plugin-workspace = { path = "crates/plugins/lilia-plugin-workspace" }
 
 # Mutsuki (pinned immutable Git revision)

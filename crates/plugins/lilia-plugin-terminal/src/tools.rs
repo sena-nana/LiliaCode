@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use lilia_plugin_workspace::{StaticWorkspaceResolver, WorkspaceResolver, WorkspaceSandbox};
 use mutsuki_agent_contracts::{
@@ -17,7 +18,7 @@ use mutsuki_runtime_sdk::{
 };
 use serde_json::{Value, json};
 
-use crate::runner::run_sandboxed_command;
+use crate::runner::{TerminalCancelToken, TerminalStreamChunk, run_sandboxed_command_streaming};
 use crate::{TerminalError, TerminalExecRequest, TerminalPluginConfig};
 
 /// Mutsuki plugin ID for LiliaCode terminal execution tools.
@@ -28,6 +29,135 @@ pub const TOOLS_RUNNER_ID: &str = "lilia.plugin.terminal.tools.runner";
 pub const TERMINAL_TOOL_PROTOCOL: &str = "lilia.terminal.tool/execute@1";
 /// Tool name exposed by `lilia-plugin-terminal`.
 pub const TERMINAL_EXEC_TOOL_NAME: &str = "terminal.exec";
+
+/// Callback invoked for each incremental stdout/stderr chunk emitted by an executing
+/// `terminal.exec` call: `(session_id, call_id, chunk)`.
+pub type TerminalStreamListener =
+    Arc<dyn Fn(Option<&str>, Option<&str>, TerminalStreamChunk) + Send + Sync>;
+
+#[derive(Clone, Debug)]
+struct TrackedExecution {
+    id: u64,
+    session_id: Option<String>,
+    call_id: Option<String>,
+    token: TerminalCancelToken,
+}
+
+/// Shared registry of in-flight `terminal.exec` invocations allowing immediate cancellation
+/// by `session_id` or `call_id` from harness/UI callers.
+#[derive(Clone, Debug, Default)]
+pub struct TerminalExecutionTracker {
+    next_id: Arc<AtomicU64>,
+    active: Arc<Mutex<Vec<TrackedExecution>>>,
+}
+
+impl TerminalExecutionTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers an in-flight execution and returns an RAII guard that unregisters it on drop.
+    pub fn register(
+        &self,
+        session_id: Option<&str>,
+        call_id: Option<&str>,
+        token: TerminalCancelToken,
+    ) -> ActiveExecutionGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut list) = self.active.lock() {
+            list.push(TrackedExecution {
+                id,
+                session_id: session_id.map(str::to_owned),
+                call_id: call_id.map(str::to_owned),
+                token,
+            });
+        }
+        ActiveExecutionGuard {
+            id,
+            active: Arc::clone(&self.active),
+        }
+    }
+
+    /// Cancels any active `terminal.exec` invocation matching `call_id`.
+    pub fn cancel_call(&self, call_id: &str) -> bool {
+        let target = call_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let tokens: Vec<TerminalCancelToken> = self
+            .active
+            .lock()
+            .map(|list| {
+                list.iter()
+                    .filter(|entry| entry.call_id.as_deref() == Some(target))
+                    .map(|entry| entry.token.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let matched = !tokens.is_empty();
+        for token in tokens {
+            token.cancel();
+        }
+        matched
+    }
+
+    /// Cancels all active `terminal.exec` invocations belonging to `session_id`.
+    pub fn cancel_session(&self, session_id: &str) -> usize {
+        let target = session_id.trim();
+        if target.is_empty() {
+            return 0;
+        }
+        let tokens: Vec<TerminalCancelToken> = self
+            .active
+            .lock()
+            .map(|list| {
+                list.iter()
+                    .filter(|entry| entry.session_id.as_deref() == Some(target))
+                    .map(|entry| entry.token.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let count = tokens.len();
+        for token in tokens {
+            token.cancel();
+        }
+        count
+    }
+
+    /// Cancels all currently running `terminal.exec` invocations.
+    pub fn cancel_all(&self) -> usize {
+        let tokens: Vec<TerminalCancelToken> = self
+            .active
+            .lock()
+            .map(|list| list.iter().map(|entry| entry.token.clone()).collect())
+            .unwrap_or_default();
+        let count = tokens.len();
+        for token in tokens {
+            token.cancel();
+        }
+        count
+    }
+
+    /// Returns the number of currently tracked active executions.
+    pub fn active_count(&self) -> usize {
+        self.active.lock().map(|list| list.len()).unwrap_or(0)
+    }
+}
+
+/// RAII guard removing a tracked execution entry when a `terminal.exec` call finishes.
+#[derive(Debug)]
+pub struct ActiveExecutionGuard {
+    id: u64,
+    active: Arc<Mutex<Vec<TrackedExecution>>>,
+}
+
+impl Drop for ActiveExecutionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut list) = self.active.lock() {
+            list.retain(|entry| entry.id != self.id);
+        }
+    }
+}
 
 /// Protocol marker for executing sandboxed terminal commands.
 #[derive(Clone, Debug)]
@@ -43,7 +173,7 @@ impl ProtocolSpec for TerminalToolProtocol {}
 pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
     let mut descriptor = ToolBuilder::for_protocol::<TerminalToolProtocol>(
         TERMINAL_EXEC_TOOL_NAME,
-        "Execute a direct program and arguments inside the workspace sandbox with filtered environment, timeout, and bounded output (requires approval)",
+        "Execute a direct program and arguments inside the workspace sandbox with filtered environment, OS process-tree isolation, timeout, and bounded streaming output (requires approval)",
     )
     .input_schema(json!({
         "type": "object",
@@ -98,6 +228,21 @@ impl TerminalToolRunner {
         Self::from_parts(config, resolver)
     }
 
+    /// Returns the shared execution tracker for cancelling in-flight commands by `session_id` or `call_id`.
+    pub fn execution_tracker(&self) -> TerminalExecutionTracker {
+        self.config.execution_tracker()
+    }
+
+    /// Cancels all in-flight `terminal.exec` commands for `session_id`.
+    pub fn cancel_session(&self, session_id: &str) -> usize {
+        self.config.execution_tracker().cancel_session(session_id)
+    }
+
+    /// Cancels an in-flight `terminal.exec` command matching `call_id`.
+    pub fn cancel_call(&self, call_id: &str) -> bool {
+        self.config.execution_tracker().cancel_call(call_id)
+    }
+
     fn from_parts(config: TerminalPluginConfig, resolver: Arc<dyn WorkspaceResolver>) -> Self {
         let descriptor = orchestration_runner(TOOLS_RUNNER_ID, PLUGIN_ID)
             .accepts::<TerminalToolProtocol>()
@@ -147,12 +292,37 @@ impl Runner for TerminalToolRunner {
     }
 }
 
-/// Executes a single [`AgentToolExecuteRequest`] against `sandbox` and `config`.
+/// Executes a single [`AgentToolExecuteRequest`] against `sandbox` and `config`, registering
+/// an active cancellation token in `config.execution_tracker()` and forwarding live chunks to
+/// `config.stream_listener()` if configured.
 pub fn execute_tool_request(
     sandbox: &WorkspaceSandbox,
     config: &TerminalPluginConfig,
     request: &AgentToolExecuteRequest,
 ) -> AgentResult<Value> {
+    let cancel = TerminalCancelToken::new();
+    let listener = config.stream_listener();
+    let session_id = request.session_id.clone();
+    let call_id = request.call_id.clone();
+    execute_tool_request_with_cancel(sandbox, config, request, &cancel, move |chunk| {
+        if let Some(cb) = &listener {
+            cb(session_id.as_deref(), call_id.as_deref(), chunk);
+        }
+    })
+}
+
+/// Executes a single [`AgentToolExecuteRequest`] with an explicit [`TerminalCancelToken`] and
+/// live chunk callback, while also registering the token in `config.execution_tracker()`.
+pub fn execute_tool_request_with_cancel<F>(
+    sandbox: &WorkspaceSandbox,
+    config: &TerminalPluginConfig,
+    request: &AgentToolExecuteRequest,
+    cancel: &TerminalCancelToken,
+    on_chunk: F,
+) -> AgentResult<Value>
+where
+    F: FnMut(TerminalStreamChunk) + Send + 'static,
+{
     if request.name != TERMINAL_EXEC_TOOL_NAME {
         return Err(AgentError::not_found(format!(
             "unknown terminal tool `{}`",
@@ -169,8 +339,14 @@ pub fn execute_tool_request(
     let exec_request: TerminalExecRequest = serde_json::from_value(request.input.clone())
         .map_err(|err| AgentError::invalid_input(format!("invalid terminal.exec input: {err}")))?;
 
-    let output =
-        run_sandboxed_command(sandbox, config, &exec_request).map_err(terminal_to_agent_error)?;
+    let _guard = config.execution_tracker().register(
+        request.session_id.as_deref(),
+        request.call_id.as_deref(),
+        cancel.clone(),
+    );
+
+    let output = run_sandboxed_command_streaming(sandbox, config, &exec_request, cancel, on_chunk)
+        .map_err(terminal_to_agent_error)?;
     serde_json::to_value(output).map_err(|err| AgentError::invalid_input(err.to_string()))
 }
 

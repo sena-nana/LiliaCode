@@ -1,6 +1,7 @@
 pub mod diff;
 pub mod git;
 pub mod index;
+pub mod lsp;
 pub mod tools;
 
 use std::path::PathBuf;
@@ -12,14 +13,25 @@ use lilia_plugin_workspace::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use diff::{DiffFile, DiffHunk, DiffLine, parse_unified_diff};
+pub use diff::{
+    DiffFile, DiffHunk, DiffLine, extract_single_hunk_patch_from_raw, parse_unified_diff,
+    render_single_hunk_patch,
+};
 pub use git::{
-    DEFAULT_MAX_DIFF_BYTES, DEFAULT_MAX_GIT_OUTPUT_BYTES, GitDiffResult, GitStatusSnapshot,
-    WorktreeInfo, git_diff, git_diff_bounded, git_status, git_worktree_list,
+    DEFAULT_MAX_DIFF_BYTES, DEFAULT_MAX_GIT_OUTPUT_BYTES, GitCommitResult, GitDiffResult,
+    GitStatusSnapshot, WorktreeInfo, git_commit, git_diff, git_diff_bounded, git_diff_staged,
+    git_diff_unstaged, git_discard_file, git_revert_hunk, git_stage_file, git_stage_hunk,
+    git_status, git_unstage_file, git_unstage_hunk, git_worktree_list,
 };
 pub use index::{
     CodeIndexResult, DEFAULT_MAX_INDEX_FILE_BYTES, DEFAULT_MAX_INDEX_RESULTS, SymbolEntry,
     SymbolKind, index_symbols, index_symbols_bounded,
+};
+pub use lsp::{
+    DEFAULT_LSP_TIMEOUT_MS, LSP_CONFIG_FILE_NAME, LspClient, LspConfigStore, LspDiagnostic,
+    LspFileDiagnostics, LspHoverResult, LspLocation, LspManager, LspPosition, LspRange,
+    LspServerConfig, default_lsp_server_configs, file_uri_to_path, path_to_file_uri,
+    read_lsp_message, write_lsp_message,
 };
 pub use tools::{
     CODING_TOOL_PROTOCOL, CONTEXT_PLUGIN_ID, CONTEXT_PROVIDER_ID, CodingContextRunner,
@@ -28,7 +40,7 @@ pub use tools::{
     tool_descriptors, tools_plugin,
 };
 
-/// Structured errors produced by coding, git, diff, indexing, and patch operations.
+/// Structured errors produced by coding, git, diff, indexing, LSP, and patch operations.
 #[derive(Debug, Error)]
 pub enum CodingError {
     #[error(transparent)]
@@ -45,6 +57,8 @@ pub enum CodingError {
     OutputTooLarge { limit: usize },
     #[error("invalid patch for `{path}`: {reason}")]
     InvalidPatch { path: String, reason: String },
+    #[error("LSP error: {0}")]
+    Lsp(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("coding I/O error: {0}")]
@@ -59,10 +73,15 @@ impl CodingError {
             Self::GitFailed { .. } => "coding.git_failed",
             Self::OutputTooLarge { .. } => "coding.output_too_large",
             Self::InvalidPatch { .. } => "coding.invalid_patch",
+            Self::Lsp(_) => "coding.lsp_error",
             Self::InvalidInput(_) => "agent.invalid_input",
             Self::Io(_) => "coding.io",
         }
     }
+}
+
+fn default_lsp_manager() -> Arc<LspManager> {
+    Arc::new(LspManager::with_defaults())
 }
 
 /// Configuration for LiliaCode coding tools and git context provider plugins.
@@ -75,6 +94,8 @@ pub struct CodingPluginConfig {
     pub max_index_file_bytes: usize,
     #[serde(skip)]
     resolver: Option<Arc<dyn WorkspaceResolver>>,
+    #[serde(skip, default = "default_lsp_manager")]
+    lsp_manager: Arc<LspManager>,
 }
 
 impl std::fmt::Debug for CodingPluginConfig {
@@ -112,12 +133,22 @@ impl CodingPluginConfig {
             max_index_results: DEFAULT_MAX_INDEX_RESULTS,
             max_index_file_bytes: DEFAULT_MAX_INDEX_FILE_BYTES,
             resolver: None,
+            lsp_manager: default_lsp_manager(),
         }
     }
 
     pub fn with_resolver(mut self, resolver: Arc<dyn WorkspaceResolver>) -> Self {
         self.resolver = Some(resolver);
         self
+    }
+
+    pub fn with_lsp_manager(mut self, lsp_manager: Arc<LspManager>) -> Self {
+        self.lsp_manager = lsp_manager;
+        self
+    }
+
+    pub fn lsp_manager(&self) -> Arc<LspManager> {
+        Arc::clone(&self.lsp_manager)
     }
 
     pub fn resolver(&self) -> Arc<dyn WorkspaceResolver> {
@@ -486,7 +517,7 @@ pub async fn start_engine() {}
     #[test]
     fn tool_descriptors_declare_side_effects_and_approval_requirements() {
         let descriptors = tool_descriptors();
-        assert_eq!(descriptors.len(), 5);
+        assert_eq!(descriptors.len(), 9);
         let by_name: std::collections::BTreeMap<_, _> = descriptors
             .into_iter()
             .map(|tool| (tool.name.clone(), tool))
@@ -497,6 +528,10 @@ pub async fn start_engine() {}
             "coding.git_diff",
             "coding.git_worktree_list",
             "coding.code_index",
+            "coding.lsp_diagnostics",
+            "coding.lsp_definition",
+            "coding.lsp_references",
+            "coding.lsp_hover",
         ] {
             let tool = by_name.get(read_tool).expect("read tool registered");
             assert_eq!(tool.side_effect, ToolSideEffect::WorkspaceRead);
@@ -808,5 +843,465 @@ pub async fn start_engine() {}
         assert_eq!(items[0].provenance.provider_id, CONTEXT_PROVIDER_ID);
         assert_eq!(items[0].provenance.source_kind, CONTEXT_SOURCE_PROVIDER);
         assert_eq!(items[0].provenance.source_id, "coding:git_status");
+    }
+
+    #[test]
+    fn git_hunk_and_file_review_operations_stage_unstage_revert_and_commit() {
+        let repo = tempdir().expect("git tempdir");
+        init_temp_git_repo(repo.path());
+
+        let original_lines: Vec<String> =
+            (1..=30).map(|i| format!("line_{i:02}_original")).collect();
+        let original = format!("{}\n", original_lines.join("\n"));
+        fs::write(repo.path().join("src/multi.txt"), &original).expect("write multi.txt");
+        run_git(repo.path(), &["add", "src/multi.txt"]);
+        run_git(repo.path(), &["commit", "-m", "add multi.txt"]);
+
+        let sandbox = WorkspaceSandbox::new(repo.path()).expect("sandbox");
+
+        // Modify line 2 (hunk 0) and line 29 (hunk 1) so git produces 2 distinct hunks.
+        let mut modified_lines = original_lines.clone();
+        modified_lines[1] = "line_02_edited_top".to_owned();
+        modified_lines[28] = "line_29_edited_bottom".to_owned();
+        let modified = format!("{}\n", modified_lines.join("\n"));
+        fs::write(repo.path().join("src/multi.txt"), &modified).expect("edit multi.txt");
+
+        let unstaged_before =
+            git_diff_unstaged(&sandbox, DEFAULT_MAX_DIFF_BYTES).expect("unstaged");
+        assert_eq!(unstaged_before.files.len(), 1);
+        assert_eq!(unstaged_before.files[0].hunks.len(), 2);
+
+        // 1. Stage ONLY hunk 0 (top change)
+        let status = git_stage_hunk(&sandbox, "src/multi.txt", 0).expect("stage hunk 0");
+        assert!(status.staged.contains(&"src/multi.txt".to_owned()));
+        assert!(status.unstaged.contains(&"src/multi.txt".to_owned()));
+
+        let staged_after = git_diff_staged(&sandbox, DEFAULT_MAX_DIFF_BYTES).expect("staged");
+        assert_eq!(staged_after.files.len(), 1);
+        assert_eq!(staged_after.files[0].hunks.len(), 1);
+        assert!(staged_after.raw_diff.contains("+line_02_edited_top"));
+        assert!(!staged_after.raw_diff.contains("line_29_edited_bottom"));
+
+        let unstaged_after = git_diff_unstaged(&sandbox, DEFAULT_MAX_DIFF_BYTES).expect("unstaged");
+        assert_eq!(unstaged_after.files.len(), 1);
+        assert_eq!(unstaged_after.files[0].hunks.len(), 1);
+        assert!(unstaged_after.raw_diff.contains("+line_29_edited_bottom"));
+
+        // 2. Unstage ONLY hunk 0 -> staged becomes empty, both hunks back in unstaged
+        let status = git_unstage_hunk(&sandbox, "src/multi.txt", 0).expect("unstage hunk 0");
+        assert!(status.staged.is_empty());
+        assert_eq!(status.unstaged, vec!["src/multi.txt"]);
+        let unstaged_both = git_diff_unstaged(&sandbox, DEFAULT_MAX_DIFF_BYTES).expect("both");
+        assert_eq!(unstaged_both.files[0].hunks.len(), 2);
+
+        // 3. Revert ONLY hunk 1 (bottom change) -> top change remains, bottom restored
+        git_revert_hunk(&sandbox, "src/multi.txt", 1).expect("revert hunk 1");
+        let after_revert = fs::read_to_string(repo.path().join("src/multi.txt")).unwrap();
+        assert!(after_revert.contains("line_02_edited_top"));
+        assert!(after_revert.contains("line_29_original"));
+        assert!(!after_revert.contains("line_29_edited_bottom"));
+
+        // 4. Stage file, unstage file, discard tracked & untracked files, then stage & commit
+        let st = git_stage_file(&sandbox, "src/multi.txt").expect("stage file");
+        assert_eq!(st.staged, vec!["src/multi.txt"]);
+        assert!(st.unstaged.is_empty());
+
+        let st = git_unstage_file(&sandbox, "src/multi.txt").expect("unstage file");
+        assert!(st.staged.is_empty());
+        assert_eq!(st.unstaged, vec!["src/multi.txt"]);
+
+        fs::write(repo.path().join("scratch.tmp"), "temp\n").expect("write untracked");
+        let st = git_discard_file(&sandbox, "scratch.tmp").expect("discard untracked");
+        assert!(!repo.path().join("scratch.tmp").exists());
+        assert!(st.untracked.is_empty());
+
+        fs::write(repo.path().join("README.md"), "# Throwaway\n").expect("edit README");
+        git_discard_file(&sandbox, "README.md").expect("discard tracked README");
+        assert_eq!(
+            fs::read_to_string(repo.path().join("README.md"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "# Demo Repo\n"
+        );
+
+        git_stage_file(&sandbox, "src/multi.txt").expect("stage multi for commit");
+        let commit = git_commit(&sandbox, "feat: update line 2").expect("commit");
+        assert_eq!(commit.commit_hash.len(), 40);
+        let clean = git_status(&sandbox).expect("clean status");
+        assert!(clean.staged.is_empty());
+        assert!(clean.unstaged.is_empty());
+
+        // Reject path escape on git review ops
+        let escape = git_stage_file(&sandbox, "../outside.txt").unwrap_err();
+        assert!(matches!(
+            escape,
+            CodingError::Workspace(WorkspaceError::PathEscape { .. })
+        ));
+    }
+
+    #[test]
+    fn tree_sitter_code_index_extracts_symbols_across_rust_ts_tsx_js_python_go() {
+        let root = tempdir().expect("multilang tempdir");
+        fs::create_dir_all(root.path().join("src")).unwrap();
+
+        fs::write(
+            root.path().join("src/engine.rs"),
+            "pub type EngineId = u64;\npub struct Engine;\npub enum State { Idle }\npub trait Runnable {\n    fn run(&self);\n}\nimpl Runnable for Engine {\n    fn run(&self) {}\n}\npub fn boot_engine() {}\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.path().join("src/client.ts"),
+            "export interface ApiClient {\n  fetchData(id: string): Promise<void>;\n}\nexport enum Role { Admin, User }\nexport type UserId = string;\nexport class HttpClient {\n  sendRequest(): void {}\n}\nexport function createClient() {}\nexport const parsePayload = (raw: string) => raw;\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.path().join("src/widget.tsx"),
+            "export function AppWidget() {\n  return <div />;\n}\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.path().join("src/util.js"),
+            "class CacheStore {\n  getItem(k) { return k; }\n}\nfunction formatLabel(x) { return x; }\nconst computeHash = (s) => s.length;\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.path().join("src/worker.py"),
+            "class JobWorker:\n    def execute(self, job):\n        return job\n\ndef start_worker():\n    pass\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.path().join("src/server.go"),
+            "package main\n\ntype Handler interface {\n\tServe()\n}\n\ntype Server struct {\n\tPort int\n}\n\nfunc (s *Server) Start() {}\n\nfunc main() {}\n",
+        )
+        .unwrap();
+
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+        let symbols = index_symbols(&sandbox, None, None, 200).expect("index all langs");
+
+        let assert_sym = |path: &str, kind: SymbolKind, name: &str, expected_line: usize| {
+            let found = symbols
+                .iter()
+                .find(|s| s.path == path && s.kind == kind && s.name == name);
+            assert!(
+                found.is_some(),
+                "missing ({path}, {kind:?}, {name}); all={symbols:?}"
+            );
+            assert_eq!(
+                found.unwrap().line,
+                expected_line,
+                "wrong line for ({path}, {kind:?}, {name})"
+            );
+        };
+
+        // Rust
+        assert_sym("src/engine.rs", SymbolKind::TypeAlias, "EngineId", 1);
+        assert_sym("src/engine.rs", SymbolKind::Struct, "Engine", 2);
+        assert_sym("src/engine.rs", SymbolKind::Enum, "State", 3);
+        assert_sym("src/engine.rs", SymbolKind::Trait, "Runnable", 4);
+        assert_sym("src/engine.rs", SymbolKind::Method, "run", 5);
+        assert_sym("src/engine.rs", SymbolKind::Impl, "Runnable for Engine", 7);
+        assert_sym("src/engine.rs", SymbolKind::Function, "boot_engine", 10);
+
+        // TypeScript + TSX
+        assert_sym("src/client.ts", SymbolKind::Interface, "ApiClient", 1);
+        assert_sym("src/client.ts", SymbolKind::Method, "fetchData", 2);
+        assert_sym("src/client.ts", SymbolKind::Enum, "Role", 4);
+        assert_sym("src/client.ts", SymbolKind::TypeAlias, "UserId", 5);
+        assert_sym("src/client.ts", SymbolKind::Class, "HttpClient", 6);
+        assert_sym("src/client.ts", SymbolKind::Method, "sendRequest", 7);
+        assert_sym("src/client.ts", SymbolKind::Function, "createClient", 9);
+        assert_sym("src/client.ts", SymbolKind::Function, "parsePayload", 10);
+        assert_sym("src/widget.tsx", SymbolKind::Function, "AppWidget", 1);
+
+        // JavaScript
+        assert_sym("src/util.js", SymbolKind::Class, "CacheStore", 1);
+        assert_sym("src/util.js", SymbolKind::Method, "getItem", 2);
+        assert_sym("src/util.js", SymbolKind::Function, "formatLabel", 4);
+        assert_sym("src/util.js", SymbolKind::Function, "computeHash", 5);
+
+        // Python
+        assert_sym("src/worker.py", SymbolKind::Class, "JobWorker", 1);
+        assert_sym("src/worker.py", SymbolKind::Method, "execute", 2);
+        assert_sym("src/worker.py", SymbolKind::Function, "start_worker", 5);
+
+        // Go
+        assert_sym("src/server.go", SymbolKind::Interface, "Handler", 3);
+        assert_sym("src/server.go", SymbolKind::Struct, "Server", 7);
+        assert_sym("src/server.go", SymbolKind::Method, "Start", 11);
+        assert_sym("src/server.go", SymbolKind::Function, "main", 13);
+    }
+
+    #[test]
+    fn real_stdio_lsp_client_and_mutsuki_tools_end_to_end() {
+        let fixture_dir = tempdir().expect("lsp fixture dir");
+        let server_bin = compile_stdio_lsp_fixture(fixture_dir.path());
+
+        let home = tempdir().expect("lilia home");
+        let workspace = tempdir().expect("workspace");
+        fs::create_dir_all(workspace.path().join("src")).unwrap();
+        fs::write(
+            workspace.path().join("src/main.rs"),
+            "fn helper() -> i32 { 42 }\nfn main() { let _ = helper(); }\n",
+        )
+        .unwrap();
+
+        let store = LspConfigStore::new(home.path());
+        store
+            .upsert_server(LspServerConfig {
+                language_id: "rust".into(),
+                command: server_bin.to_string_lossy().into_owned(),
+                args: Vec::new(),
+                extensions: vec!["rs".into()],
+                enabled: true,
+                timeout_ms: 5_000,
+                initialization_options: None,
+            })
+            .expect("save lsp.json");
+        assert!(store.config_path().exists());
+
+        let lsp_manager = Arc::new(LspManager::from_lilia_home(home.path()).expect("load lsp mgr"));
+        let config =
+            CodingPluginConfig::new(workspace.path()).with_lsp_manager(Arc::clone(&lsp_manager));
+        let mut loaded = tools_plugin(config).build();
+        let mut runner = loaded.runners.pop().expect("coding runner");
+
+        // 1. coding.lsp_diagnostics triggers didOpen and captures publishDiagnostics
+        let diag_req = AgentToolExecuteRequest {
+            call_id: Some("lsp-diag-1".into()),
+            name: "coding.lsp_diagnostics".into(),
+            input: json!({ "path": "src/main.rs" }),
+            session_id: Some("sess-lsp".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let diag_res = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-lsp-diag",
+                CODING_TOOL_PROTOCOL,
+                serde_json::to_value(diag_req).unwrap(),
+            ),
+        )
+        .expect("lsp_diagnostics succeeds");
+        let diag_out = diag_res.output.expect("diag output");
+        assert_eq!(diag_out["files"][0]["path"], "src/main.rs");
+        assert_eq!(
+            diag_out["files"][0]["diagnostics"][0]["message"],
+            "unused binding detected by fixture LSP"
+        );
+        assert_eq!(diag_out["files"][0]["diagnostics"][0]["severity"], 2);
+
+        // 2. coding.lsp_definition
+        let def_req = AgentToolExecuteRequest {
+            call_id: Some("lsp-def-1".into()),
+            name: "coding.lsp_definition".into(),
+            input: json!({ "path": "src/main.rs", "line": 1, "character": 20 }),
+            session_id: Some("sess-lsp".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let def_res = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-lsp-def",
+                CODING_TOOL_PROTOCOL,
+                serde_json::to_value(def_req).unwrap(),
+            ),
+        )
+        .expect("lsp_definition succeeds");
+        let def_out = def_res.output.expect("def output");
+        assert_eq!(def_out["locations"][0]["path"], "src/main.rs");
+        assert_eq!(def_out["locations"][0]["range"]["start"]["line"], 0);
+        assert_eq!(def_out["locations"][0]["range"]["start"]["character"], 3);
+
+        // 3. coding.lsp_references
+        let refs_req = AgentToolExecuteRequest {
+            call_id: Some("lsp-refs-1".into()),
+            name: "coding.lsp_references".into(),
+            input: json!({ "path": "src/main.rs", "line": 0, "character": 3, "include_declaration": true }),
+            session_id: Some("sess-lsp".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let refs_res = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-lsp-refs",
+                CODING_TOOL_PROTOCOL,
+                serde_json::to_value(refs_req).unwrap(),
+            ),
+        )
+        .expect("lsp_references succeeds");
+        let refs_out = refs_res.output.expect("refs output");
+        assert_eq!(refs_out["locations"].as_array().unwrap().len(), 2);
+
+        // 4. coding.lsp_hover
+        let hover_req = AgentToolExecuteRequest {
+            call_id: Some("lsp-hover-1".into()),
+            name: "coding.lsp_hover".into(),
+            input: json!({ "path": "src/main.rs", "line": 0, "character": 3 }),
+            session_id: Some("sess-lsp".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let hover_res = run_single_task(
+            &mut runner,
+            Task::new(
+                "task-lsp-hover",
+                CODING_TOOL_PROTOCOL,
+                serde_json::to_value(hover_req).unwrap(),
+            ),
+        )
+        .expect("lsp_hover succeeds");
+        let hover_out = hover_res.output.expect("hover output");
+        assert_eq!(
+            hover_out["hover"]["contents"],
+            "```rust\nfn helper() -> i32\n```"
+        );
+
+        // 5. Modify file + didSave lifecycle + clean shutdown
+        let sandbox = WorkspaceSandbox::new(workspace.path()).expect("sandbox");
+        fs::write(
+            workspace.path().join("src/main.rs"),
+            "fn helper() -> i32 { 99 }\nfn main() { let _ = helper(); }\n",
+        )
+        .unwrap();
+        lsp_manager
+            .notify_document_saved(&sandbox, "src/main.rs")
+            .expect("didSave succeeds");
+        lsp_manager.shutdown_all();
+    }
+
+    fn compile_stdio_lsp_fixture(dir: &Path) -> PathBuf {
+        let src_path = dir.join("lsp_stdio_fixture.rs");
+        let bin_name = if cfg!(windows) {
+            "lsp_stdio_fixture.exe"
+        } else {
+            "lsp_stdio_fixture"
+        };
+        let bin_path = dir.join(bin_name);
+        let source = r#"
+use std::io::{self, BufRead, BufReader, Read, Write};
+
+fn write_frame(stdout: &mut impl Write, body: &str) {
+    let header = format!("Content-Length: {}\r\n\r\n", body.len());
+    let _ = stdout.write_all(header.as_bytes());
+    let _ = stdout.write_all(body.as_bytes());
+    let _ = stdout.flush();
+}
+
+fn read_frame(reader: &mut impl BufRead) -> Option<String> {
+    let mut len: Option<usize> = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() {
+            if len.is_some() { break; }
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().ok();
+            }
+        }
+    }
+    let mut buf = vec![0u8; len?];
+    reader.read_exact(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+fn extract_id(msg: &str) -> Option<String> {
+    let key = "\"id\":";
+    let start = msg.find(key)? + key.len();
+    let rest = msg[start..].trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    if end == 0 { None } else { Some(rest[..end].to_owned()) }
+}
+
+fn extract_str(msg: &str, field: &str) -> Option<String> {
+    let key = format!("\"{field}\":\"");
+    let start = msg.find(&key)? + key.len();
+    let rest = &msg[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+fn main() {
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut stdout = io::stdout();
+    let mut last_uri = String::new();
+
+    while let Some(msg) = read_frame(&mut reader) {
+        if msg.contains("\"method\":\"initialize\"") {
+            if let Some(id) = extract_id(&msg) {
+                write_frame(&mut stdout, &format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"definitionProvider\":true,\"referencesProvider\":true,\"hoverProvider\":true}}}}}}"
+                ));
+            }
+        } else if msg.contains("\"method\":\"textDocument/didOpen\"") || msg.contains("\"method\":\"textDocument/didChange\"") {
+            if let Some(uri) = extract_str(&msg, "uri") {
+                last_uri = uri.clone();
+                write_frame(&mut stdout, &format!(
+                    "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{uri}\",\"diagnostics\":[{{\"range\":{{\"start\":{{\"line\":1,\"character\":16}},\"end\":{{\"line\":1,\"character\":17}}}},\"severity\":2,\"source\":\"fixture-lsp\",\"code\":\"unused\",\"message\":\"unused binding detected by fixture LSP\"}}]}}}}"
+                ));
+            }
+        } else if msg.contains("\"method\":\"textDocument/definition\"") {
+            if let Some(id) = extract_id(&msg) {
+                let uri = extract_str(&msg, "uri").unwrap_or_else(|| last_uri.clone());
+                write_frame(&mut stdout, &format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"uri\":\"{uri}\",\"range\":{{\"start\":{{\"line\":0,\"character\":3}},\"end\":{{\"line\":0,\"character\":9}}}}}}]}}"
+                ));
+            }
+        } else if msg.contains("\"method\":\"textDocument/references\"") {
+            if let Some(id) = extract_id(&msg) {
+                let uri = extract_str(&msg, "uri").unwrap_or_else(|| last_uri.clone());
+                write_frame(&mut stdout, &format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"uri\":\"{uri}\",\"range\":{{\"start\":{{\"line\":0,\"character\":3}},\"end\":{{\"line\":0,\"character\":9}}}}}},{{\"uri\":\"{uri}\",\"range\":{{\"start\":{{\"line\":1,\"character\":20}},\"end\":{{\"line\":1,\"character\":26}}}}}}]}}"
+                ));
+            }
+        } else if msg.contains("\"method\":\"textDocument/hover\"") {
+            if let Some(id) = extract_id(&msg) {
+                write_frame(&mut stdout, &format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"```rust\\nfn helper() -> i32\\n```\"}}}}}}"
+                ));
+            }
+        } else if msg.contains("\"method\":\"shutdown\"") {
+            if let Some(id) = extract_id(&msg) {
+                write_frame(&mut stdout, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}"));
+            }
+        } else if msg.contains("\"method\":\"exit\"") {
+            break;
+        }
+    }
+}
+"#;
+        fs::write(&src_path, source).expect("write lsp fixture rs");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let output = Command::new(&rustc)
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .expect("compile lsp fixture");
+        assert!(
+            output.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        bin_path
     }
 }

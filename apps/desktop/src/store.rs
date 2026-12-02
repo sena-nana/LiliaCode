@@ -80,6 +80,11 @@ pub enum SettingsSection {
     #[default]
     Appearance,
     Providers,
+    Profiles,
+    WebSearch,
+    Memories,
+    Automations,
+    DataImport,
     Remote,
     Telemetry,
 }
@@ -89,6 +94,11 @@ impl SettingsSection {
         match self {
             Self::Appearance => "appearance",
             Self::Providers => "providers",
+            Self::Profiles => "profiles",
+            Self::WebSearch => "web_search",
+            Self::Memories => "memories",
+            Self::Automations => "automations",
+            Self::DataImport => "data_import",
             Self::Remote => "remote",
             Self::Telemetry => "telemetry",
         }
@@ -98,10 +108,24 @@ impl SettingsSection {
         match self {
             Self::Appearance => "外观",
             Self::Providers => "模型服务",
+            Self::Profiles => "自定义配置",
+            Self::WebSearch => "联网搜索",
+            Self::Memories => "长期记忆",
+            Self::Automations => "定时自动化",
+            Self::DataImport => "旧数据导入",
             Self::Remote => "远程控制",
             Self::Telemetry => "运行概览",
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct CustomProfileRow {
+    pub name: String,
+    pub base_mode: String,
+    pub model_id: String,
+    pub instruction_preview: String,
+    pub is_active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -111,6 +135,159 @@ pub struct WorkspaceFileEntryRow {
     pub parent_path: String,
     pub is_dir: bool,
     pub depth: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct CommandPaletteActionRow {
+    pub id: String,
+    pub label: String,
+    pub category: String,
+    pub shortcut: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct ComposerAttachmentRow {
+    pub id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub stored_path: String,
+    pub size_bytes: u64,
+    pub is_image: bool,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct ComposerSkillRow {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct AskUserOptionRow {
+    pub label: String,
+    pub description: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct AskUserQuestionRow {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<AskUserOptionRow>,
+    pub multi_select: bool,
+    pub allow_free_text: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct AskUserCardRow {
+    pub session_id: String,
+    pub turn_id: String,
+    pub version: u64,
+    pub interaction_id: String,
+    pub prompt: String,
+    pub questions: Vec<AskUserQuestionRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct PlanStepRow {
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct PlanReviewCardRow {
+    pub session_id: String,
+    pub turn_id: String,
+    pub version: u64,
+    pub interaction_id: String,
+    pub title: String,
+    pub summary: String,
+    pub plan_markdown: String,
+    pub steps: Vec<PlanStepRow>,
+    pub risks: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct McpServerRow {
+    pub name: String,
+    pub transport: String,
+    pub command: String,
+    pub args_text: String,
+    pub url: String,
+    pub target_summary: String,
+    pub enabled: bool,
+    pub requires_approval: bool,
+    pub scope: String,
+    pub has_auth_token: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct HookRuleRow {
+    pub id: String,
+    pub event: String,
+    pub matcher: String,
+    pub command: String,
+    pub args_text: String,
+    pub enabled: bool,
+    pub scope: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebSearchSettingsState {
+    pub provider: String,
+    pub endpoint_override: String,
+    pub max_results: usize,
+    pub has_api_key: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct PtyTabRow {
+    pub session_id: String,
+    pub title: String,
+    pub cwd: String,
+    pub shell: String,
+    pub alive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct MemoryItemRow {
+    pub id: String,
+    pub scope: String,
+    pub title: String,
+    pub content: String,
+    pub tags_text: String,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct AutomationItemRow {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    pub interval_secs: u64,
+    pub enabled: bool,
+    pub last_run_label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct AutomationRunRow {
+    pub run_id: String,
+    pub automation_id: String,
+    pub status: String,
+    pub summary: String,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct MigrationRunRow {
+    pub run_id: String,
+    pub source_path: String,
+    pub status: String,
+    pub summary: String,
+    pub error: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -546,7 +723,20 @@ pub struct WorkbenchStore {
     pub toast_message: String,
     pub toast_tone: String,
     pub toast_visible: bool,
+    pub command_palette_open: bool,
+    pub command_palette_query: String,
+    pub command_palette_selected: usize,
     pub draft_prompt: String,
+    pub composer_attachments: Vec<ComposerAttachmentRow>,
+    pub file_drag_hovering: bool,
+    pub composer_popup_dismissed: bool,
+    pub discovered_skills: Vec<ComposerSkillRow>,
+    pub plan_mode_enabled: bool,
+    pub pending_ask_users: Vec<AskUserCardRow>,
+    pub ask_user_selected: Vec<String>,
+    pub ask_user_free_text: String,
+    pub pending_plan_reviews: Vec<PlanReviewCardRow>,
+    pub plan_revision_feedback: String,
     pub provider_ready: bool,
     pub total_tokens: u64,
     pub cache_read_tokens: u64,
@@ -613,6 +803,80 @@ pub struct WorkbenchStore {
     pub remote_pc_name: String,
     pub remote_pairing_uri: String,
     pub remote_devices: Vec<RemoteDeviceRow>,
+    pub mcp_servers: Vec<McpServerRow>,
+    pub draft_mcp_name: String,
+    pub draft_mcp_transport: String,
+    pub draft_mcp_command: String,
+    pub draft_mcp_args: String,
+    pub draft_mcp_url: String,
+    pub draft_mcp_auth_token: String,
+    pub draft_mcp_requires_approval: bool,
+    pub hook_rules: Vec<HookRuleRow>,
+    pub draft_hook_id: String,
+    pub draft_hook_event: String,
+    pub draft_hook_matcher: String,
+    pub draft_hook_command: String,
+    pub draft_hook_args: String,
+    pub draft_skill_name: String,
+    pub draft_skill_description: String,
+    pub draft_skill_body: String,
+    pub web_search_provider: String,
+    pub web_search_endpoint: String,
+    pub web_search_max_results: String,
+    pub web_search_api_key: String,
+    pub web_search_has_key: bool,
+    // M9 Files editor state
+    pub selected_file_dirty: bool,
+    pub selected_file_readonly: bool,
+    pub selected_file_language: String,
+    pub new_file_form_open: bool,
+    pub draft_new_file_path: String,
+    // M9 Diff review & commit state
+    pub diff_view_staged: bool,
+    pub staged_diff_files: Vec<DiffFileRow>,
+    pub draft_commit_message: String,
+    // M9 Dual-Track Terminal state
+    pub terminal_subtab: String,
+    pub pty_tabs: Vec<PtyTabRow>,
+    pub active_pty_id: String,
+    pub pty_output_text: String,
+    pub pty_cols: u16,
+    pub pty_rows: u16,
+    pub draft_pty_command: String,
+    pub agent_terminal_running: bool,
+    pub live_terminal_call_id: String,
+    pub live_terminal_stdout: String,
+    pub live_terminal_stderr: String,
+    pub live_terminal_elapsed_ms: u64,
+    // M9 Browser interactive controls
+    pub browser_address_input: String,
+    pub active_browser_tab_key: String,
+    pub browser_page_excerpt: String,
+    pub browser_viewport_screenshot: String,
+    // M10 Memories, Automations, Legacy Import, Custom Profiles & System Tray
+    pub custom_profiles: Vec<CustomProfileRow>,
+    pub active_profile_name: String,
+    pub draft_profile_name: String,
+    pub draft_profile_base_mode: String,
+    pub draft_profile_model_id: String,
+    pub draft_profile_instructions: String,
+    pub memories: Vec<MemoryItemRow>,
+    pub draft_memory_scope: String,
+    pub draft_memory_title: String,
+    pub draft_memory_content: String,
+    pub draft_memory_tags: String,
+    pub automations: Vec<AutomationItemRow>,
+    pub automation_runs: Vec<AutomationRunRow>,
+    pub draft_automation_name: String,
+    pub draft_automation_prompt: String,
+    pub draft_automation_interval_secs: String,
+    pub draft_legacy_db_path: String,
+    pub legacy_preview_ready: bool,
+    pub legacy_preview_summary: String,
+    pub legacy_preview_warnings: String,
+    pub migration_runs: Vec<MigrationRunRow>,
+    pub tray_active: bool,
+    pub tray_keep_awake: bool,
 }
 
 impl WorkbenchStore {
@@ -643,7 +907,20 @@ impl WorkbenchStore {
             toast_message: String::new(),
             toast_tone: String::from("info"),
             toast_visible: false,
+            command_palette_open: false,
+            command_palette_query: String::new(),
+            command_palette_selected: 0,
             draft_prompt: String::new(),
+            composer_attachments: Vec::new(),
+            file_drag_hovering: false,
+            composer_popup_dismissed: false,
+            discovered_skills: Vec::new(),
+            plan_mode_enabled: false,
+            pending_ask_users: Vec::new(),
+            ask_user_selected: Vec::new(),
+            ask_user_free_text: String::new(),
+            pending_plan_reviews: Vec::new(),
+            plan_revision_feedback: String::new(),
             provider_ready: false,
             total_tokens: 0,
             cache_read_tokens: 0,
@@ -710,6 +987,75 @@ impl WorkbenchStore {
             remote_pc_name: String::from("Lilia PC"),
             remote_pairing_uri: String::new(),
             remote_devices: Vec::new(),
+            mcp_servers: Vec::new(),
+            draft_mcp_name: String::new(),
+            draft_mcp_transport: String::from("stdio"),
+            draft_mcp_command: String::new(),
+            draft_mcp_args: String::new(),
+            draft_mcp_url: String::new(),
+            draft_mcp_auth_token: String::new(),
+            draft_mcp_requires_approval: true,
+            hook_rules: Vec::new(),
+            draft_hook_id: String::new(),
+            draft_hook_event: String::from("PreToolUse"),
+            draft_hook_matcher: String::from("*"),
+            draft_hook_command: String::new(),
+            draft_hook_args: String::new(),
+            draft_skill_name: String::new(),
+            draft_skill_description: String::new(),
+            draft_skill_body: String::new(),
+            web_search_provider: String::from("auto"),
+            web_search_endpoint: String::new(),
+            web_search_max_results: String::from("5"),
+            web_search_api_key: String::new(),
+            web_search_has_key: false,
+            selected_file_dirty: false,
+            selected_file_readonly: false,
+            selected_file_language: String::new(),
+            new_file_form_open: false,
+            draft_new_file_path: String::new(),
+            diff_view_staged: false,
+            staged_diff_files: Vec::new(),
+            draft_commit_message: String::new(),
+            terminal_subtab: String::from("interactive"),
+            pty_tabs: Vec::new(),
+            active_pty_id: String::new(),
+            pty_output_text: String::new(),
+            pty_cols: 96,
+            pty_rows: 24,
+            draft_pty_command: String::new(),
+            agent_terminal_running: false,
+            live_terminal_call_id: String::new(),
+            live_terminal_stdout: String::new(),
+            live_terminal_stderr: String::new(),
+            live_terminal_elapsed_ms: 0,
+            browser_address_input: String::from("https://"),
+            active_browser_tab_key: String::new(),
+            browser_page_excerpt: String::new(),
+            browser_viewport_screenshot: String::new(),
+            custom_profiles: Vec::new(),
+            active_profile_name: String::new(),
+            draft_profile_name: String::new(),
+            draft_profile_base_mode: String::from("standard"),
+            draft_profile_model_id: String::new(),
+            draft_profile_instructions: String::new(),
+            memories: Vec::new(),
+            draft_memory_scope: String::from("global"),
+            draft_memory_title: String::new(),
+            draft_memory_content: String::new(),
+            draft_memory_tags: String::new(),
+            automations: Vec::new(),
+            automation_runs: Vec::new(),
+            draft_automation_name: String::new(),
+            draft_automation_prompt: String::new(),
+            draft_automation_interval_secs: String::from("3600"),
+            draft_legacy_db_path: String::new(),
+            legacy_preview_ready: false,
+            legacy_preview_summary: String::new(),
+            legacy_preview_warnings: String::new(),
+            migration_runs: Vec::new(),
+            tray_active: false,
+            tray_keep_awake: false,
         }
     }
 
@@ -770,7 +1116,20 @@ impl WorkbenchStore {
             toast_message: String::new(),
             toast_tone: String::from("info"),
             toast_visible: false,
+            command_palette_open: false,
+            command_palette_query: String::new(),
+            command_palette_selected: 0,
             draft_prompt: String::new(),
+            composer_attachments: Vec::new(),
+            file_drag_hovering: false,
+            composer_popup_dismissed: false,
+            discovered_skills: Vec::new(),
+            plan_mode_enabled: false,
+            pending_ask_users: Vec::new(),
+            ask_user_selected: Vec::new(),
+            ask_user_free_text: String::new(),
+            pending_plan_reviews: Vec::new(),
+            plan_revision_feedback: String::new(),
             provider_ready,
             total_tokens: telemetry.total_tokens,
             cache_read_tokens: telemetry.cache_read_tokens,
@@ -839,6 +1198,75 @@ impl WorkbenchStore {
             remote_pc_name: String::from("Lilia PC"),
             remote_pairing_uri: String::new(),
             remote_devices: Vec::new(),
+            mcp_servers: Vec::new(),
+            draft_mcp_name: String::new(),
+            draft_mcp_transport: String::from("stdio"),
+            draft_mcp_command: String::new(),
+            draft_mcp_args: String::new(),
+            draft_mcp_url: String::new(),
+            draft_mcp_auth_token: String::new(),
+            draft_mcp_requires_approval: true,
+            hook_rules: Vec::new(),
+            draft_hook_id: String::new(),
+            draft_hook_event: String::from("PreToolUse"),
+            draft_hook_matcher: String::from("*"),
+            draft_hook_command: String::new(),
+            draft_hook_args: String::new(),
+            draft_skill_name: String::new(),
+            draft_skill_description: String::new(),
+            draft_skill_body: String::new(),
+            web_search_provider: String::from("auto"),
+            web_search_endpoint: String::new(),
+            web_search_max_results: String::from("5"),
+            web_search_api_key: String::new(),
+            web_search_has_key: false,
+            selected_file_dirty: false,
+            selected_file_readonly: false,
+            selected_file_language: String::new(),
+            new_file_form_open: false,
+            draft_new_file_path: String::new(),
+            diff_view_staged: false,
+            staged_diff_files: Vec::new(),
+            draft_commit_message: String::new(),
+            terminal_subtab: String::from("interactive"),
+            pty_tabs: Vec::new(),
+            active_pty_id: String::new(),
+            pty_output_text: String::new(),
+            pty_cols: 96,
+            pty_rows: 24,
+            draft_pty_command: String::new(),
+            agent_terminal_running: false,
+            live_terminal_call_id: String::new(),
+            live_terminal_stdout: String::new(),
+            live_terminal_stderr: String::new(),
+            live_terminal_elapsed_ms: 0,
+            browser_address_input: String::from("https://"),
+            active_browser_tab_key: String::new(),
+            browser_page_excerpt: String::new(),
+            browser_viewport_screenshot: String::new(),
+            custom_profiles: Vec::new(),
+            active_profile_name: String::new(),
+            draft_profile_name: String::new(),
+            draft_profile_base_mode: String::from("standard"),
+            draft_profile_model_id: String::new(),
+            draft_profile_instructions: String::new(),
+            memories: Vec::new(),
+            draft_memory_scope: String::from("global"),
+            draft_memory_title: String::new(),
+            draft_memory_content: String::new(),
+            draft_memory_tags: String::new(),
+            automations: Vec::new(),
+            automation_runs: Vec::new(),
+            draft_automation_name: String::new(),
+            draft_automation_prompt: String::new(),
+            draft_automation_interval_secs: String::from("3600"),
+            draft_legacy_db_path: String::new(),
+            legacy_preview_ready: false,
+            legacy_preview_summary: String::new(),
+            legacy_preview_warnings: String::new(),
+            migration_runs: Vec::new(),
+            tray_active: false,
+            tray_keep_awake: false,
         }
     }
 }

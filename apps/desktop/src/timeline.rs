@@ -312,7 +312,9 @@ impl TimelineEntryRow {
     }
 
     pub fn can_regenerate(&self) -> bool {
-        self.role() == TimelineRole::Reply && !self.markdown.trim().is_empty()
+        self.role() == TimelineRole::Reply
+            && !self.markdown.trim().is_empty()
+            && self.user_turn_index.is_some()
     }
 
     pub fn can_edit(&self) -> bool {
@@ -592,10 +594,20 @@ pub fn timeline_entries_from_harness(
 
     let mut folded = fold_consecutive_steps(raw_entries, expanded_ids);
     let mut user_turn = 0usize;
+    let mut last_user_turn: Option<usize> = None;
     for entry in &mut folded {
-        if entry.role() == TimelineRole::User {
-            entry.user_turn_index = Some(user_turn);
-            user_turn += 1;
+        match entry.role() {
+            TimelineRole::User => {
+                entry.user_turn_index = Some(user_turn);
+                entry.can_branch = true;
+                last_user_turn = Some(user_turn);
+                user_turn += 1;
+            }
+            TimelineRole::Reply => {
+                entry.user_turn_index = last_user_turn;
+                entry.can_branch = last_user_turn.is_some();
+            }
+            TimelineRole::Step(_) | TimelineRole::Group => {}
         }
     }
     folded

@@ -31,6 +31,7 @@ object RemotePayloadParser {
             supportsAgentWire = capabilities.optBoolean("supportsAgentWire", false),
             supportsSessionFork = capabilities.optBoolean("supportsSessionFork", false),
             supportsProcessSession = capabilities.optBoolean("supportsProcessSession", false),
+            supportsSseEvents = capabilities.optBoolean("supportsSseEvents", false),
         )
     }
 

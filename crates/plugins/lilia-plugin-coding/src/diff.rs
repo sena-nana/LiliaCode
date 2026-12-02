@@ -217,6 +217,125 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
     files
 }
 
+/// Renders a single hunk from a structured [`DiffFile`] as a valid unified diff patch.
+pub fn render_single_hunk_patch(file: &DiffFile, hunk_index: usize) -> Option<String> {
+    let hunk = file.hunks.get(hunk_index)?;
+    let old_header = match &file.old_path {
+        Some(path) => format!("--- a/{path}"),
+        None => "--- /dev/null".to_owned(),
+    };
+    let new_header = match &file.new_path {
+        Some(path) => format!("+++ b/{path}"),
+        None => "+++ /dev/null".to_owned(),
+    };
+
+    let mut old_count = 0usize;
+    let mut new_count = 0usize;
+    for line in &hunk.lines {
+        match line {
+            DiffLine::Context(_) => {
+                old_count += 1;
+                new_count += 1;
+            }
+            DiffLine::Removed(_) => old_count += 1,
+            DiffLine::Added(_) => new_count += 1,
+        }
+    }
+
+    let mut patch = String::new();
+    patch.push_str(&old_header);
+    patch.push('\n');
+    patch.push_str(&new_header);
+    patch.push('\n');
+    patch.push_str(&format!(
+        "@@ -{},{} +{},{} @@\n",
+        hunk.old_start, old_count, hunk.new_start, new_count
+    ));
+    for line in &hunk.lines {
+        patch.push(line.prefix());
+        patch.push_str(line.as_str());
+        patch.push('\n');
+    }
+    Some(patch)
+}
+
+/// Extracts exact raw unified patch text for hunk `hunk_index` from a single-file `git diff` output,
+/// preserving git file headers and `\ No newline at end of file` markers for `git apply`.
+pub fn extract_single_hunk_patch_from_raw(raw_diff: &str, hunk_index: usize) -> Option<String> {
+    let mut header_lines: Vec<&str> = Vec::new();
+    let mut hunks: Vec<Vec<&str>> = Vec::new();
+    let mut current_hunk: Option<Vec<&str>> = None;
+    let mut rem_old: usize = 0;
+    let mut rem_new: usize = 0;
+
+    for raw_line in raw_diff.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let in_active_hunk = current_hunk.is_some() && (rem_old > 0 || rem_new > 0);
+        if in_active_hunk {
+            if let Some(hunk) = current_hunk.as_mut() {
+                hunk.push(line);
+            }
+            if line == r"\ No newline at end of file" {
+                continue;
+            }
+            if line.starts_with('+') {
+                rem_new = rem_new.saturating_sub(1);
+            } else if line.starts_with('-') {
+                rem_old = rem_old.saturating_sub(1);
+            } else {
+                rem_old = rem_old.saturating_sub(1);
+                rem_new = rem_new.saturating_sub(1);
+            }
+            continue;
+        }
+
+        if line == r"\ No newline at end of file" {
+            if let Some(hunk) = current_hunk.as_mut() {
+                hunk.push(line);
+            }
+            continue;
+        }
+
+        if let Some((_, old_lines, _, new_lines)) = parse_hunk_header(line) {
+            if let Some(finished) = current_hunk.take() {
+                hunks.push(finished);
+            }
+            rem_old = old_lines;
+            rem_new = new_lines;
+            current_hunk = Some(vec![line]);
+            continue;
+        }
+
+        if current_hunk.is_none() {
+            if !line.is_empty() {
+                header_lines.push(line);
+            }
+        } else if line.starts_with("diff --git ") {
+            break;
+        }
+    }
+
+    if let Some(finished) = current_hunk.take() {
+        hunks.push(finished);
+    }
+
+    let selected = hunks.get(hunk_index)?;
+    if header_lines.is_empty() {
+        return None;
+    }
+
+    let mut out = String::new();
+    for line in &header_lines {
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in selected {
+        out.push_str(line);
+        out.push('\n');
+    }
+    Some(out)
+}
+
 fn parse_diff_git_header(line: &str) -> Option<(Option<String>, Option<String>)> {
     let rest = line.strip_prefix("diff --git ")?;
     let mut parts = split_git_diff_paths(rest)?;

@@ -7,6 +7,19 @@ use mutsuki_agent_contracts::{
 use mutsuki_agent_services::AgentRuntimeProfileBuilder;
 use serde::{Deserialize, Serialize};
 
+use crate::ask_user::ASK_USER_TOOL_NAME;
+use crate::context_cache::{ContextSegment, ContextSegmentTier, LiliaContextPrefixOrder};
+use crate::memory_service::MEMORY_CONTEXT_PROVIDER_ID;
+use crate::plan_mode::{PLAN_MODE_SYSTEM_RULE, SUBMIT_PLAN_TOOL_NAME, plan_profile_id_for};
+use crate::subagent::{
+    SUBAGENT_CANCEL_TOOL_NAME, SUBAGENT_LIST_TOOL_NAME, SUBAGENT_PLUGIN_ID,
+    SUBAGENT_SPAWN_TOOL_NAME,
+};
+use lilia_plugin_creator::USER_PLUGINS_HOST_PLUGIN_ID;
+use lilia_plugin_extensions::SKILLS_CONTEXT_PROVIDER_ID;
+use lilia_plugin_mcp::PLUGIN_ID as MCP_PLUGIN_ID;
+use lilia_plugin_web::{PLUGIN_ID as WEB_PLUGIN_ID, WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME};
+
 /// DeepSeek-Harness-aligned operational presets for LiliaCode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -134,17 +147,23 @@ impl LiliaProfileSpec {
             LiliaMode::Standard => vec![
                 "lilia.context.workspace".to_owned(),
                 "lilia.context.browser".to_owned(),
+                SKILLS_CONTEXT_PROVIDER_ID.to_owned(),
+                MEMORY_CONTEXT_PROVIDER_ID.to_owned(),
             ],
             LiliaMode::Code => vec![
                 "lilia.context.workspace".to_owned(),
                 "lilia.context.coding".to_owned(),
                 "lilia.context.browser".to_owned(),
+                SKILLS_CONTEXT_PROVIDER_ID.to_owned(),
+                MEMORY_CONTEXT_PROVIDER_ID.to_owned(),
             ],
             LiliaMode::Creator => vec![
                 "lilia.context.workspace".to_owned(),
                 "lilia.context.coding".to_owned(),
                 "lilia.context.plugins".to_owned(),
                 "lilia.context.browser".to_owned(),
+                SKILLS_CONTEXT_PROVIDER_ID.to_owned(),
+                MEMORY_CONTEXT_PROVIDER_ID.to_owned(),
             ],
         };
         Self {
@@ -163,9 +182,94 @@ impl LiliaProfileSpec {
         }
     }
 
+    /// Builds the cache-stable [`LiliaContextPrefixOrder`] for this profile (optionally in
+    /// read-only Plan Mode), ordering system persona segments, static rules, and enabled tool IDs.
+    pub fn build_context_prefix_order(&self, plan_mode: bool) -> LiliaContextPrefixOrder {
+        self.build_context_prefix_order_with_mcp(plan_mode, &[])
+    }
+
+    pub fn build_context_prefix_order_with_mcp(
+        &self,
+        plan_mode: bool,
+        mcp_tools: &[String],
+    ) -> LiliaContextPrefixOrder {
+        self.build_context_prefix_order_with_dynamic_tools(plan_mode, mcp_tools, &[])
+    }
+
+    pub fn build_context_prefix_order_with_dynamic_tools(
+        &self,
+        plan_mode: bool,
+        mcp_tools: &[String],
+        user_plugin_tools: &[String],
+    ) -> LiliaContextPrefixOrder {
+        let mut prefix_order = LiliaContextPrefixOrder::new();
+        for (idx, instruction) in self.system_instructions.iter().enumerate() {
+            prefix_order.push_segment(ContextSegment::new(
+                format!("persona.{idx:03}"),
+                ContextSegmentTier::SystemPersona,
+                instruction.clone(),
+            ));
+        }
+        if plan_mode {
+            prefix_order.push_segment(ContextSegment::new(
+                "rules.plan_mode",
+                ContextSegmentTier::StaticWorkspaceRules,
+                PLAN_MODE_SYSTEM_RULE,
+            ));
+        }
+        for plugin in self.profile_plugins(plan_mode, mcp_tools, user_plugin_tools) {
+            for tool_id in &plugin.tools {
+                prefix_order.register_tool_id(tool_id);
+            }
+        }
+        prefix_order
+    }
+
     pub fn compile_agent_profile(&self) -> Result<AgentRuntimeProfile, AgentError> {
-        let caps = self.mode.capabilities();
-        let mut builder = AgentRuntimeProfileBuilder::new(&self.profile_id)
+        self.compile_agent_profile_with_dynamic_tools(false, &[], &[])
+    }
+
+    /// Compiles the read-only Plan Mode counterpart profile (`<profile_id>.plan`) restricting
+    /// mutating tools while exposing read-only inspection plus `ask_user` and `submit_plan`.
+    pub fn compile_plan_agent_profile(&self) -> Result<AgentRuntimeProfile, AgentError> {
+        self.compile_agent_profile_with_dynamic_tools(true, &[], &[])
+    }
+
+    /// Compiles this profile including dynamically discovered MCP tools (`mcp.<server>.<tool>`)
+    /// whenever the mode's `enable_mcp` capability is true and `plan_mode` is false.
+    pub fn compile_agent_profile_with_mcp(
+        &self,
+        plan_mode: bool,
+        mcp_tools: &[String],
+    ) -> Result<AgentRuntimeProfile, AgentError> {
+        self.compile_agent_profile_with_dynamic_tools(plan_mode, mcp_tools, &[])
+    }
+
+    /// Compiles this profile including dynamically discovered MCP tools and live-reloaded
+    /// Creator user plugin tools (`plugin.<plugin_id>.<tool>`).
+    pub fn compile_agent_profile_with_dynamic_tools(
+        &self,
+        plan_mode: bool,
+        mcp_tools: &[String],
+        user_plugin_tools: &[String],
+    ) -> Result<AgentRuntimeProfile, AgentError> {
+        let profile_id = if plan_mode {
+            plan_profile_id_for(&self.profile_id)
+        } else {
+            self.profile_id.clone()
+        };
+        let cache_key_prefix = if plan_mode {
+            Some(format!("lilia:{}:plan", self.mode.as_str()))
+        } else {
+            Some(format!("lilia:{}", self.mode.as_str()))
+        };
+        let prefix_order = self.build_context_prefix_order_with_dynamic_tools(
+            plan_mode,
+            mcp_tools,
+            user_plugin_tools,
+        );
+
+        let mut builder = AgentRuntimeProfileBuilder::new(&profile_id)
             .mode(self.runtime_mode)
             .runtime_policy(AgentRuntimePolicy::default())
             .provider(AgentProviderInstance {
@@ -186,7 +290,7 @@ impl LiliaProfileSpec {
             .context_policy(AgentContextPolicy {
                 provider_ids: self.enabled_context_providers.clone(),
                 cache_policy: ContextCachePolicy {
-                    cache_key_prefix: Some(format!("lilia:{}", self.mode.as_str())),
+                    cache_key_prefix,
                     ..ContextCachePolicy::harness_default()
                 },
                 ..AgentContextPolicy::default()
@@ -208,53 +312,92 @@ impl LiliaProfileSpec {
                 remote_subagents: false,
             });
 
-        for instruction in &self.system_instructions {
-            builder = builder.system_instruction(instruction.clone());
+        for instruction in prefix_order.ordered_system_instructions() {
+            builder = builder.system_instruction(instruction);
         }
 
-        let workspace_tools = match self.mode {
-            LiliaMode::Minimal => vec![
-                "workspace.read_file".to_owned(),
+        for plugin in self.profile_plugins(plan_mode, mcp_tools, user_plugin_tools) {
+            builder = builder.plugin(plugin);
+        }
+
+        builder.build()
+    }
+
+    fn profile_plugins(
+        &self,
+        plan_mode: bool,
+        mcp_tools: &[String],
+        user_plugin_tools: &[String],
+    ) -> Vec<AgentProfilePlugin> {
+        let caps = self.mode.capabilities();
+        let mut plugins = Vec::new();
+
+        let workspace_tools = match (self.mode, plan_mode) {
+            (LiliaMode::Minimal, _) => vec![
                 "workspace.list_dir".to_owned(),
+                "workspace.read_file".to_owned(),
             ],
-            LiliaMode::Standard | LiliaMode::Code | LiliaMode::Creator => vec![
-                "workspace.read_file".to_owned(),
+            (_, true) => vec![
                 "workspace.list_dir".to_owned(),
+                "workspace.read_file".to_owned(),
+                "workspace.search_text".to_owned(),
+            ],
+            (_, false) => vec![
+                "workspace.list_dir".to_owned(),
+                "workspace.read_file".to_owned(),
                 "workspace.search_text".to_owned(),
                 "workspace.write_file".to_owned(),
             ],
         };
-        builder = builder.plugin(AgentProfilePlugin {
+        plugins.push(AgentProfilePlugin {
             plugin_id: "lilia.plugin.workspace".to_owned(),
             generation: 1,
-            tools: workspace_tools,
+            tools: sort_tool_ids(workspace_tools),
             services: vec!["lilia.service.workspace".to_owned()],
         });
 
         if caps.enable_coding {
-            builder = builder.plugin(AgentProfilePlugin {
+            let coding_tools = if plan_mode {
+                vec![
+                    "coding.code_index".to_owned(),
+                    "coding.git_diff".to_owned(),
+                    "coding.git_status".to_owned(),
+                    "coding.git_worktree_list".to_owned(),
+                    "coding.lsp_definition".to_owned(),
+                    "coding.lsp_diagnostics".to_owned(),
+                    "coding.lsp_hover".to_owned(),
+                    "coding.lsp_references".to_owned(),
+                ]
+            } else {
+                vec![
+                    "coding.apply_patch".to_owned(),
+                    "coding.code_index".to_owned(),
+                    "coding.git_diff".to_owned(),
+                    "coding.git_status".to_owned(),
+                    "coding.git_worktree_list".to_owned(),
+                    "coding.lsp_definition".to_owned(),
+                    "coding.lsp_diagnostics".to_owned(),
+                    "coding.lsp_hover".to_owned(),
+                    "coding.lsp_references".to_owned(),
+                ]
+            };
+            plugins.push(AgentProfilePlugin {
                 plugin_id: "lilia.plugin.coding".to_owned(),
                 generation: 1,
-                tools: vec![
-                    "coding.git_status".to_owned(),
-                    "coding.git_diff".to_owned(),
-                    "coding.git_worktree_list".to_owned(),
-                    "coding.code_index".to_owned(),
-                    "coding.apply_patch".to_owned(),
-                ],
+                tools: sort_tool_ids(coding_tools),
                 services: vec!["lilia.service.coding".to_owned()],
             });
         }
-        if self.mode != LiliaMode::Minimal {
-            builder = builder.plugin(AgentProfilePlugin {
+        if !plan_mode && self.mode != LiliaMode::Minimal {
+            plugins.push(AgentProfilePlugin {
                 plugin_id: "lilia.plugin.terminal".to_owned(),
                 generation: 1,
                 tools: vec!["terminal.exec".to_owned()],
                 services: vec!["lilia.service.terminal".to_owned()],
             });
         }
-        if caps.enable_ptc {
-            builder = builder.plugin(AgentProfilePlugin {
+        if !plan_mode && caps.enable_ptc {
+            plugins.push(AgentProfilePlugin {
                 plugin_id: "lilia.plugin.ptc".to_owned(),
                 generation: 1,
                 tools: vec!["run_tool_program".to_owned()],
@@ -262,31 +405,100 @@ impl LiliaProfileSpec {
             });
         }
         if caps.enable_creator {
-            builder = builder.plugin(AgentProfilePlugin {
-                plugin_id: "lilia.plugin.creator".to_owned(),
-                generation: 1,
-                tools: vec![
+            let creator_tools = if plan_mode {
+                vec![
                     "creator.inspect_runtime".to_owned(),
                     "creator.validate_plugin".to_owned(),
-                    "creator.scaffold_plugin".to_owned(),
+                ]
+            } else {
+                vec![
+                    "creator.inspect_runtime".to_owned(),
                     "creator.reload_plan".to_owned(),
-                ],
+                    "creator.scaffold_plugin".to_owned(),
+                    "creator.validate_plugin".to_owned(),
+                ]
+            };
+            plugins.push(AgentProfilePlugin {
+                plugin_id: "lilia.plugin.creator".to_owned(),
+                generation: 1,
+                tools: sort_tool_ids(creator_tools),
                 services: vec!["lilia.service.creator".to_owned()],
             });
         }
         if caps.enable_browser {
-            builder = builder.plugin(AgentProfilePlugin {
+            let browser_tools = if plan_mode {
+                vec!["browser.observe".to_owned()]
+            } else {
+                vec![
+                    "browser.act".to_owned(),
+                    "browser.navigate".to_owned(),
+                    "browser.observe".to_owned(),
+                ]
+            };
+            plugins.push(AgentProfilePlugin {
                 plugin_id: "lilia.plugin.browser".to_owned(),
                 generation: 1,
-                tools: vec![
-                    "browser.observe".to_owned(),
-                    "browser.navigate".to_owned(),
-                    "browser.act".to_owned(),
-                ],
+                tools: sort_tool_ids(browser_tools),
                 services: vec!["lilia.service.browser".to_owned()],
             });
         }
+        if caps.enable_web_search {
+            plugins.push(AgentProfilePlugin {
+                plugin_id: WEB_PLUGIN_ID.to_owned(),
+                generation: 1,
+                tools: sort_tool_ids(vec![
+                    WEB_FETCH_TOOL_NAME.to_owned(),
+                    WEB_SEARCH_TOOL_NAME.to_owned(),
+                ]),
+                services: vec!["lilia.service.web".to_owned()],
+            });
+        }
+        if !plan_mode && caps.enable_mcp && !mcp_tools.is_empty() {
+            plugins.push(AgentProfilePlugin {
+                plugin_id: MCP_PLUGIN_ID.to_owned(),
+                generation: 1,
+                tools: sort_tool_ids(mcp_tools.to_vec()),
+                services: vec!["lilia.service.mcp".to_owned()],
+            });
+        }
+        if !plan_mode && caps.enable_creator && !user_plugin_tools.is_empty() {
+            plugins.push(AgentProfilePlugin {
+                plugin_id: USER_PLUGINS_HOST_PLUGIN_ID.to_owned(),
+                generation: 1,
+                tools: sort_tool_ids(user_plugin_tools.to_vec()),
+                services: vec!["lilia.service.user_plugins".to_owned()],
+            });
+        }
+        if plan_mode || self.mode != LiliaMode::Minimal {
+            plugins.push(AgentProfilePlugin {
+                plugin_id: "lilia.plugin.interaction".to_owned(),
+                generation: 1,
+                tools: sort_tool_ids(vec![
+                    ASK_USER_TOOL_NAME.to_owned(),
+                    SUBMIT_PLAN_TOOL_NAME.to_owned(),
+                ]),
+                services: Vec::new(),
+            });
+            plugins.push(AgentProfilePlugin {
+                plugin_id: SUBAGENT_PLUGIN_ID.to_owned(),
+                generation: 1,
+                tools: sort_tool_ids(vec![
+                    SUBAGENT_SPAWN_TOOL_NAME.to_owned(),
+                    SUBAGENT_LIST_TOOL_NAME.to_owned(),
+                    SUBAGENT_CANCEL_TOOL_NAME.to_owned(),
+                ]),
+                services: vec!["lilia.service.subagent".to_owned()],
+            });
+        }
 
-        builder.build()
+        plugins
     }
+}
+
+fn sort_tool_ids(ids: Vec<String>) -> Vec<String> {
+    let mut order = LiliaContextPrefixOrder::new();
+    for id in ids {
+        order.register_tool_id(id);
+    }
+    order.stable_tool_ids()
 }

@@ -1,54 +1,149 @@
-use std::sync::Arc;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use lilia_harness::{BrowserScope, ProjectId, TaskId};
+use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, button, divider, empty_state, status_badge, text, when,
-    widget,
+    IntoView, Store, StoreList, StorePath, button, divider, dynamic, empty_state, status_badge,
+    text, text_input, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, LengthSpec, SemanticColorRole, Stack, StatusTone,
-    Text,
+    Activate, AlignSpec, Button, Card, ControlSize, IconButton, ImageFit, LayoutBox, LengthSpec,
+    NodePainter, NodeStyle, PaintContext, Painter, SemanticColorRole, Stack, StatusTone, Text,
+    TextSubmitted, WhiteSpaceSpec,
 };
 use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
-use nana_ui::{
-    BrowserPolicy, ButtonKind, WebFrameSink, WebSurfaceCommand, WebSurfaceDesc, WebSurfaceRequest,
-};
+use nana_ui::{ButtonKind, CardKind};
 
 use crate::panels::vertical_fill_scroll;
 use crate::store::{
-    BrowserHostRequestRowStoreFields, BrowserTabRow, BrowserTabRowStoreFields, WorkbenchStore,
+    BrowserHostRequestRowStoreFields, BrowserTabRowStoreFields, WorkbenchStore,
     WorkbenchStoreStoreFields, WorkbenchTab,
 };
 use crate::view::DesktopMessage;
 
-/// Builds a pure NanaUI `WebSurfaceRequest` for an open browser tab when a host `WebFrameSink`
-/// is attached, preserving single-device ownership in the NanaUI host.
-pub fn web_surface_request_for_scope(
-    tab: &BrowserTabRow,
-    revision: u64,
-    command: Option<WebSurfaceCommand>,
-    frames: WebFrameSink,
-) -> WebSurfaceRequest {
-    let restore_url = if tab.safe_url.trim().is_empty() {
-        String::from("about:blank")
-    } else {
-        tab.safe_url.clone()
-    };
-    WebSurfaceRequest {
-        id: tab.key.clone(),
-        policy: BrowserPolicy { allow_web: true },
-        desc: WebSurfaceDesc {
-            size: [1280, 720],
-            scale: 1.0,
-            transparent: false,
-            max_fps: 30,
+const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+struct CachedSnapshot {
+    path: String,
+    modified_nanos: u128,
+    len: u64,
+    data_uri: Arc<str>,
+    paint_key: u64,
+}
+
+static SNAPSHOT_CACHE: OnceLock<Mutex<Option<CachedSnapshot>>> = OnceLock::new();
+
+struct SnapshotImagePainter {
+    data_uri: Arc<str>,
+    paint_key: u64,
+}
+
+impl Painter for SnapshotImagePainter {
+    fn paint(&self, cx: &mut PaintContext<'_>) {
+        cx.draw_default();
+        let rect = cx.bounds();
+        if rect.width > 2.0 && rect.height > 2.0 {
+            let inset = LayoutBox {
+                x: 1.0,
+                y: 1.0,
+                width: rect.width - 2.0,
+                height: rect.height - 2.0,
+            };
+            cx.image(
+                inset,
+                Arc::clone(&self.data_uri),
+                ImageFit::Contain,
+                RadiusTier::Sm,
+            );
         }
-        .clamped(),
-        restore_url,
-        revision,
-        command,
-        frames,
     }
+
+    fn paint_key(&self) -> u64 {
+        self.paint_key
+    }
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub(crate) fn load_snapshot_data_uri(path: &str) -> Option<(Arc<str>, u64)> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let fs_path = Path::new(trimmed);
+    let meta = std::fs::metadata(fs_path).ok()?;
+    if !meta.is_file() || meta.len() < PNG_SIGNATURE.len() as u64 || meta.len() > MAX_SNAPSHOT_BYTES
+    {
+        return None;
+    }
+    let modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let len = meta.len();
+
+    let cache = SNAPSHOT_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.as_ref()
+        && entry.path == trimmed
+        && entry.modified_nanos == modified_nanos
+        && entry.len == len
+    {
+        return Some((Arc::clone(&entry.data_uri), entry.paint_key));
+    }
+
+    let bytes = std::fs::read(fs_path).ok()?;
+    if !bytes.starts_with(PNG_SIGNATURE) {
+        return None;
+    }
+    let mut uri = String::from("data:image/png;base64,");
+    uri.push_str(&encode_base64(&bytes));
+    let data_uri: Arc<str> = Arc::from(uri);
+    let mut hasher = DefaultHasher::new();
+    trimmed.hash(&mut hasher);
+    modified_nanos.hash(&mut hasher);
+    len.hash(&mut hasher);
+    let paint_key = hasher.finish();
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedSnapshot {
+            path: trimmed.to_owned(),
+            modified_nanos,
+            len,
+            data_uri: Arc::clone(&data_uri),
+            paint_key,
+        });
+    }
+    Some((data_uri, paint_key))
 }
 
 pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -77,12 +172,22 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         .compact(true),
         widget(Text::new("").color(SemanticColorRole::Muted).truncating()).value(move || {
             if store.browser_available().get() {
-                String::from("原生网页视图已就绪")
+                String::from("原生浏览器引擎已连接")
             } else {
-                String::from("当前未挂载原生网页渲染能力")
+                String::from("当前未检测到可用浏览器引擎")
             }
         }),
         widget(Stack::spacer()),
+        widget(
+            Button::new("新建标签页")
+                .kind(ButtonKind::Subtle)
+                .size(ControlSize::Small)
+                .icon(tabler::PLUS),
+        )
+        .disabled(move || !store.browser_available().get())
+        .on_cx(|_, _: &Activate, cx| {
+            cx.dispatch_program_all(DesktopMessage::BrowserNewTab);
+        }),
         status_badge(move || {
             let tabs = store.browser_tabs().len();
             let reqs = store.browser_host_requests().len();
@@ -90,6 +195,90 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         })
         .tone(StatusTone::Neutral)
         .compact(true),
+    ));
+
+    let nav_bar = widget(
+        Stack::bar(space::XS)
+            .align(AlignSpec::Center)
+            .padding_xy(space::XXXL, space::SM)
+            .surface(SemanticColorRole::Subtle)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            IconButton::new(tabler::ARROW_LEFT, "后退")
+                .kind(ButtonKind::Ghost)
+                .size(ControlSize::Small)
+                .with_tooltip("后退"),
+        )
+        .disabled(move || active_browser_scope(store).is_none())
+        .on_cx(move |_, _: &Activate, cx| {
+            if let Some(scope) = active_browser_scope(store) {
+                cx.dispatch_program_all(DesktopMessage::BrowserHostBack(scope));
+            }
+        }),
+        widget(
+            IconButton::new(tabler::ARROW_RIGHT, "前进")
+                .kind(ButtonKind::Ghost)
+                .size(ControlSize::Small)
+                .with_tooltip("前进"),
+        )
+        .disabled(move || active_browser_scope(store).is_none())
+        .on_cx(move |_, _: &Activate, cx| {
+            if let Some(scope) = active_browser_scope(store) {
+                cx.dispatch_program_all(DesktopMessage::BrowserHostForward(scope));
+            }
+        }),
+        widget(
+            IconButton::new(tabler::REFRESH, "刷新")
+                .kind(ButtonKind::Ghost)
+                .size(ControlSize::Small)
+                .with_tooltip("刷新页面"),
+        )
+        .disabled(move || active_browser_scope(store).is_none())
+        .on_cx(move |_, _: &Activate, cx| {
+            if let Some(scope) = active_browser_scope(store) {
+                cx.dispatch_program_all(DesktopMessage::BrowserHostReload(scope));
+            }
+        }),
+        widget(
+            Stack::fill_row(0.0)
+                .grow(1.0)
+                .shrink(1.0)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children(
+            text_input()
+                .placeholder("输入网页地址（https://...）按 Enter 访问")
+                .model(store.browser_address_input())
+                .on_cx(|_, _: &TextSubmitted, cx| {
+                    cx.dispatch_program_all(DesktopMessage::BrowserHostNavigate);
+                }),
+        ),
+        widget(
+            Button::new("访问")
+                .kind(ButtonKind::Primary)
+                .size(ControlSize::Small),
+        )
+        .disabled(move || {
+            !store.browser_available().get()
+                || store.browser_address_input().get().trim().is_empty()
+        })
+        .on_cx(|_, _: &Activate, cx| {
+            cx.dispatch_program_all(DesktopMessage::BrowserHostNavigate);
+        }),
+        widget(
+            IconButton::new(tabler::CAMERA, "截取页面快照")
+                .kind(ButtonKind::Subtle)
+                .size(ControlSize::Small)
+                .with_tooltip("截取当前页面快照"),
+        )
+        .disabled(move || active_browser_scope(store).is_none())
+        .on_cx(move |_, _: &Activate, cx| {
+            if let Some(scope) = active_browser_scope(store) {
+                cx.dispatch_program_all(DesktopMessage::BrowserHostScreenshot(scope));
+            }
+        }),
     ));
 
     let focus_banner = when(
@@ -130,10 +319,11 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         when(
             move || !store.browser_available().get(),
             move || {
-                text("当前未挂载原生网页渲染能力，浏览器操作将保持离线待命状态。")
+                text("当前环境未找到可用的 Chromium/Edge 浏览器引擎，页面控制保持离线待命状态。")
                     .foreground(Some(SemanticColorRole::Warning))
             },
         ),
+        build_active_viewport_section(store),
         build_tabs_section(store),
         divider(),
         build_host_requests_section(store),
@@ -141,10 +331,135 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
 
     widget(Stack::fill_column(0.0).min_width(LengthSpec::Px(0.0))).children((
         toolbar,
+        divider(),
+        nav_bar,
         focus_banner,
         divider(),
         widget(vertical_fill_scroll("浏览器状态")).children(body),
     ))
+}
+
+fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView {
+    dynamic(
+        move || {
+            (
+                store.active_browser_tab_key().get(),
+                store.browser_tabs().get(),
+                store.browser_page_excerpt().get(),
+                store.browser_viewport_screenshot().get(),
+            )
+        },
+        move |(active_key, tabs, excerpt, screenshot)| {
+            let active = tabs
+                .iter()
+                .find(|t| t.key == *active_key)
+                .or_else(|| tabs.first());
+            let Some(tab) = active else {
+                return widget(Stack::column(0.0)).into_any();
+            };
+
+            let snapshot_path = if !screenshot.trim().is_empty() {
+                screenshot.as_str()
+            } else {
+                tab.screenshot_artifact.as_str()
+            };
+            let snapshot_image = load_snapshot_data_uri(snapshot_path);
+            let has_snapshot = snapshot_image.is_some();
+
+            let display_url = if tab.safe_url.trim().is_empty() {
+                String::from("about:blank")
+            } else {
+                tab.safe_url.clone()
+            };
+
+            let mut excerpt_text = Text::new(if excerpt.trim().is_empty() {
+                String::from("页面已就绪，可通过上方地址栏导航、刷新或点击截屏查看页面预览。")
+            } else {
+                excerpt.clone()
+            })
+            .role(TypeRole::Hint)
+            .color(SemanticColorRole::Muted);
+            {
+                let layout = Arc::make_mut(&mut excerpt_text.style.layout);
+                layout.white_space = WhiteSpaceSpec::PreWrap;
+            }
+
+            let snapshot_frame = snapshot_image.map(|(data_uri, paint_key)| {
+                let mut frame_style = NodeStyle::default()
+                    .surface(SemanticColorRole::Subtle)
+                    .border(SemanticColorRole::BorderSoft, 1.0)
+                    .radius(RadiusTier::Sm);
+                {
+                    let layout = frame_style.layout_mut();
+                    layout.width = Some(LengthSpec::Fill);
+                    layout.height = Some(LengthSpec::Px(220.0));
+                    layout.min_width = Some(LengthSpec::Px(0.0));
+                }
+                let frame = Card::new()
+                    .kind(CardKind::Outlined)
+                    .padding(0.0)
+                    .style(frame_style)
+                    .painter(NodePainter::new(SnapshotImagePainter {
+                        data_uri,
+                        paint_key,
+                    }));
+                widget(frame)
+            });
+
+            let excerpt_block = if has_snapshot {
+                (!excerpt.trim().is_empty()).then(|| widget(excerpt_text))
+            } else {
+                Some(widget(excerpt_text))
+            };
+
+            widget(
+                Stack::column(space::SM)
+                    .padding_xy(space::XXL, space::LG)
+                    .surface(SemanticColorRole::Surface)
+                    .border(SemanticColorRole::BorderSoft, 1.0)
+                    .radius(RadiusTier::Md)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                widget(
+                    Stack::bar(space::XS)
+                        .align(AlignSpec::Center)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    widget(
+                        Text::new(if tab.title.trim().is_empty() {
+                            String::from("当前页面")
+                        } else {
+                            tab.title.clone()
+                        })
+                        .role(TypeRole::Body)
+                        .weight(TextWeight::Semibold)
+                        .color(SemanticColorRole::Text)
+                        .truncating(),
+                    ),
+                    widget(Stack::spacer()),
+                    has_snapshot.then(|| {
+                        status_badge(Arc::<str>::from("实时快照"))
+                            .tone(StatusTone::Success)
+                            .compact(true)
+                    }),
+                    status_badge(Arc::<str>::from(format!("{} 个交互元素", tab.target_count)))
+                        .tone(StatusTone::Info)
+                        .compact(true),
+                )),
+                widget(
+                    Text::new(display_url)
+                        .role(TypeRole::Hint)
+                        .color(SemanticColorRole::Muted)
+                        .truncating(),
+                ),
+                snapshot_frame,
+                excerpt_block,
+            ))
+            .into_any()
+        },
+    )
 }
 
 fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -174,7 +489,7 @@ fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView {
             || {
                 empty_state("暂无已打开页面")
                     .message(Some(Arc::from(
-                        "代理打开的网页标签页或恢复的会话页面将显示在此处。",
+                        "在上方地址栏输入网址访问，或等待代理打开网页标签页。",
                     )))
                     .compact(true)
             },
@@ -186,6 +501,8 @@ fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView {
                 let project_id = tab.project_id().get_untracked();
                 let task_id = tab.task_id().get_untracked();
                 let tab_id = tab.tab_id().get_untracked();
+                let tab_key = tab.key().get_untracked();
+                let select_key = tab_key.clone();
                 let visible_tab_id = tab_id.clone();
                 let scope = parse_scope(&project_id, &task_id, &tab_id);
                 let takeover_scope = scope.clone();
@@ -212,17 +529,29 @@ fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView {
                     )
                     .children((
                         widget(
-                            Text::new("")
-                                .weight(TextWeight::Medium)
-                                .color(SemanticColorRole::Text)
-                                .truncating(),
+                            Button::new(tab.title().get_untracked())
+                                .kind(ButtonKind::Text)
+                                .size(ControlSize::Small),
                         )
-                        .value(tab.title()),
+                        .label(tab.title())
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::BrowserSelectTab(
+                                select_key.clone(),
+                            ));
+                        }),
                         widget(Stack::spacer()),
                         text(move || {
                             format!("v{}.{}", tab.lifecycle().get(), tab.page_version().get())
                         })
                         .foreground(Some(SemanticColorRole::Muted)),
+                        when(
+                            move || !tab.screenshot_artifact().get().is_empty(),
+                            || {
+                                status_badge(Arc::<str>::from("已捕获快照"))
+                                    .tone(StatusTone::Success)
+                                    .compact(true)
+                            },
+                        ),
                         status_badge(move || {
                             if tab.is_human_control().get() {
                                 Arc::from("人工接管")
@@ -249,20 +578,6 @@ fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView {
                             }
                         },
                     ),
-                    widget(Text::new("").color(SemanticColorRole::Muted).truncating()).value(
-                        move || {
-                            format!(
-                                "作用域: {}:{} ({}) · {} 个目标",
-                                tab.project_id().get(),
-                                tab.task_id().get(),
-                                tab.tab_id().get(),
-                                tab.target_count().get()
-                            )
-                        },
-                    ),
-                    widget(Text::new("").color(SemanticColorRole::Muted).truncating())
-                        .value(move || format!("截图产物: {}", tab.screenshot_artifact().get()))
-                        .visible(move || !tab.screenshot_artifact().get().is_empty()),
                     widget(
                         Stack::row(space::SM)
                             .wrap(true)
@@ -334,7 +649,7 @@ fn build_host_requests_section(store: Store<WorkbenchStore>) -> impl IntoView {
             || {
                 empty_state("暂无待处理网页请求")
                     .message(Some(Arc::from(
-                        "等待处理的下载、上传或弹窗请求将显示在此处。",
+                        "等待处理的下载、上传或新窗口请求将显示在此处，可批准或拒绝。",
                     )))
                     .compact(true)
             },
@@ -376,7 +691,14 @@ fn build_host_requests_section(store: Store<WorkbenchStore>) -> impl IntoView {
                         .foreground(Some(SemanticColorRole::Muted)),
                     )),
                     text(req.detail()).foreground(Some(SemanticColorRole::Muted)),
-                    widget(Stack::row(space::SM).min_width(LengthSpec::Px(0.0))).children(
+                    widget(Stack::row(space::SM).min_width(LengthSpec::Px(0.0))).children((
+                        button("批准").kind(ButtonKind::Primary).on_cx(
+                            move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::BrowserApproveHostRequest(
+                                    req_id,
+                                ));
+                            },
+                        ),
                         button("拒绝").kind(ButtonKind::Danger).on_cx(
                             move |_, _: &Activate, cx| {
                                 cx.dispatch_program_all(DesktopMessage::BrowserRejectHostRequest(
@@ -384,10 +706,20 @@ fn build_host_requests_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                 ));
                             },
                         ),
-                    ),
+                    )),
                 ))
             }),
     ))
+}
+
+fn active_browser_scope(store: Store<WorkbenchStore>) -> Option<BrowserScope> {
+    let tabs = store.browser_tabs().get();
+    let active_key = store.active_browser_tab_key().get();
+    let tab = tabs
+        .iter()
+        .find(|t| t.key == active_key)
+        .or_else(|| tabs.first())?;
+    parse_scope(&tab.project_id, &tab.task_id, &tab.tab_id)
 }
 
 fn parse_scope(project_id: &str, task_id: &str, tab_id: &str) -> Option<BrowserScope> {

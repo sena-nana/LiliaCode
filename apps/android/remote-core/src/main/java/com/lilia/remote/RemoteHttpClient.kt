@@ -8,8 +8,11 @@ import java.io.BufferedReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 internal const val REMOTE_TIMELINE_PAGE_SIZE = 80
 
@@ -42,7 +45,9 @@ class RemoteHttpClient(
                 )
             val response = postJson("${bridgeUrl(ticket)}/pair", body)
             RemoteEnvelopeAdapter.throwIfError(response, "配对失败")
-            repository.savePairing(ticket)
+            val authToken = response.optString("authToken")
+                .ifBlank { response.optJSONObject("auth")?.optString("token").orEmpty() }
+            repository.savePairing(ticket, authToken)
         }
     }
 
@@ -199,9 +204,85 @@ class RemoteHttpClient(
         }
     }
 
+    suspend fun streamEvents(
+        pc: SavedPc,
+        taskId: String? = null,
+        lastEventId: String? = null,
+        readTimeoutMs: Int = 30_000,
+        onEvent: (RemoteSseEvent) -> Boolean,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val query = buildList {
+                if (!taskId.isNullOrBlank()) {
+                    add("taskId=${URLEncoder.encode(taskId, "UTF-8")}")
+                }
+            }.joinToString("&")
+            val url = if (query.isEmpty()) {
+                "${bridgeUrl(pc)}/events"
+            } else {
+                "${bridgeUrl(pc)}/events?$query"
+            }
+            val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5_000
+                readTimeout = readTimeoutMs
+                setRequestProperty("Accept", "text/event-stream")
+                if (!lastEventId.isNullOrBlank()) {
+                    setRequestProperty("Last-Event-ID", lastEventId)
+                }
+                applyAuthHeaders(this, pc, "")
+            }
+            try {
+                val statusCode = connection.responseCode
+                if (statusCode !in 200..299) {
+                    val errorText = connection.errorStream?.let {
+                        BufferedReader(it.reader(Charsets.UTF_8)).use { reader -> reader.readText() }
+                    }.orEmpty()
+                    val errorJson = RemoteHttpResponseAdapter.parseJson(statusCode, errorText)
+                    RemoteEnvelopeAdapter.throwIfError(errorJson, "事件流连接失败")
+                    error("事件流连接失败（HTTP $statusCode）")
+                }
+                BufferedReader(connection.inputStream.reader(Charsets.UTF_8)).use { reader ->
+                    var currentId: String? = null
+                    var currentEvent = "message"
+                    val dataLines = mutableListOf<String>()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) {
+                            if (dataLines.isNotEmpty()) {
+                                val event = RemoteSseEvent(
+                                    id = currentId,
+                                    eventType = currentEvent,
+                                    data = dataLines.joinToString("\n"),
+                                )
+                                currentId = null
+                                currentEvent = "message"
+                                dataLines.clear()
+                                if (!onEvent(event)) {
+                                    break
+                                }
+                            }
+                            continue
+                        }
+                        if (line.startsWith(":")) {
+                            continue
+                        }
+                        when {
+                            line.startsWith("id:") -> currentId = line.substring(3).trim()
+                            line.startsWith("event:") -> currentEvent = line.substring(6).trim().ifBlank { "message" }
+                            line.startsWith("data:") -> dataLines.add(line.substring(5).trimStart())
+                        }
+                    }
+                }
+            } finally {
+                connection.disconnect()
+            }
+        }
+    }
+
     private fun dispatch(pc: SavedPc, request: JSONObject): JSONObject {
         val envelope = RemoteEnvelopeAdapter.requestEnvelope(pc, repository.deviceEndpointId(), request)
-        val response = postJson("${bridgeUrl(pc)}/dispatch", envelope)
+        val response = postJson("${bridgeUrl(pc)}/dispatch", envelope, pc)
         val payload = RemoteEnvelopeAdapter.payloadOrThrow(response)
         if (shouldMarkActivePcSeen(request, payload)) {
             repository.markActivePcSeen(pc)
@@ -317,22 +398,55 @@ class RemoteHttpClient(
         return payload.optBoolean("accepted")
     }
 
-    private fun postJson(url: String, body: JSONObject): JSONObject {
+    private fun postJson(url: String, body: JSONObject, authPc: SavedPc? = null): JSONObject {
+        val bodyText = body.toString()
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 5_000
             readTimeout = 30_000
             doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            if (authPc != null) {
+                applyAuthHeaders(this, authPc, bodyText)
+            }
         }
         OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
-            writer.write(body.toString())
+            writer.write(bodyText)
         }
         return try {
             readJsonResponse(connection)
         } finally {
             connection.disconnect()
         }
+    }
+
+    private fun applyAuthHeaders(
+        connection: HttpURLConnection,
+        pc: SavedPc,
+        bodyText: String,
+    ) {
+        val token = pc.authToken.trim()
+        if (token.isEmpty()) return
+        val timestampMs = System.currentTimeMillis().toString()
+        val signature = signRemoteRequest(token, timestampMs, bodyText)
+        connection.setRequestProperty("Authorization", "Bearer $token")
+        connection.setRequestProperty("X-Lilia-Timestamp", timestampMs)
+        connection.setRequestProperty("X-Lilia-Signature", signature)
+        connection.setRequestProperty("X-Lilia-Device-Id", repository.deviceEndpointId())
+    }
+
+    private fun signRemoteRequest(token: String, timestampMs: String, bodyText: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(token.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        val digest = mac.doFinal("$timestampMs.$bodyText".toByteArray(Charsets.UTF_8))
+        val hex = buildString(digest.size * 2) {
+            for (byte in digest) {
+                val value = byte.toInt() and 0xff
+                append("0123456789abcdef"[value ushr 4])
+                append("0123456789abcdef"[value and 0x0f])
+            }
+        }
+        return "sha256=$hex"
     }
 
     private fun getJson(url: String): JSONObject {

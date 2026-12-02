@@ -1,14 +1,39 @@
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
+use mutsuki_agent_contracts::AgentToolDescriptor;
 use mutsuki_runtime_host::{PluginLifetime, PluginScopeManager, ScopeId, ScopeState};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-use crate::CreatorError;
-use crate::manifest::validate_plugin_id;
-use crate::validate::validate_user_plugin;
+use crate::manifest::{
+    UserPluginManifest, UserPluginToolSpec, contain_plugin_dir, read_manifest_from_sandbox,
+    validate_plugin_id,
+};
+use crate::process_runtime::{LoadedUserPlugin, ProcessPluginClient, descriptor_for_user_tool};
+use crate::validate::{ValidationOptions, validate_user_plugin_with_options};
+use crate::{CreatorError, CreatorPluginConfig};
 
 const DEFAULT_SCOPE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Options controlling staged build, conformance, and activation during live plugin reload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadOptions {
+    #[serde(default)]
+    pub run_build_check: bool,
+    #[serde(default = "default_true")]
+    pub run_conformance_check: bool,
+}
+
+impl Default for ReloadOptions {
+    fn default() -> Self {
+        Self {
+            run_build_check: false,
+            run_conformance_check: true,
+        }
+    }
+}
 
 /// Receipt returned when a validated user plugin is activated or reloaded in `PluginScopeManager`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,13 +42,17 @@ pub struct PluginReloadReceipt {
     pub scope_id: String,
     pub generation: u64,
     pub previous_scope_disposed: bool,
+    #[serde(default)]
+    pub registered_tools: Vec<String>,
+    #[serde(default)]
+    pub live_process_attached: bool,
 }
 
 /// Validates `plugin_id` under `plugins_root` and atomically activates a child scope under
 /// `root_scope` via Mutsuki `PluginScopeManager::scope_builder` with generation `prev + 1`,
 /// disposing any older non-disposed scopes for `plugin_id`.
 ///
-/// Fails before creating any scope if validation fails, leaving zero leaked scopes.
+/// Fails before creating any scope if validation/conformance fails, leaving zero leaked scopes.
 pub fn reload_user_plugin(
     scope_manager: &PluginScopeManager,
     root_scope: &ScopeId,
@@ -31,7 +60,15 @@ pub fn reload_user_plugin(
     plugin_id: &str,
 ) -> Result<PluginReloadReceipt, CreatorError> {
     validate_plugin_id(plugin_id)?;
-    let report = validate_user_plugin(plugins_root, plugin_id)?;
+    let report = validate_user_plugin_with_options(
+        plugins_root,
+        plugin_id,
+        &ValidationOptions {
+            run_build_check: false,
+            run_conformance_check: true,
+            ..ValidationOptions::default()
+        },
+    )?;
     if !report.valid {
         return Err(CreatorError::ValidationFailed {
             plugin_id: plugin_id.to_owned(),
@@ -39,6 +76,231 @@ pub fn reload_user_plugin(
         });
     }
 
+    let (next_generation, previous_active_scopes) =
+        inspect_existing_scopes(scope_manager, plugin_id);
+    let new_scope_id = activate_child_scope(scope_manager, root_scope, plugin_id, next_generation)?;
+    let previous_scope_disposed =
+        dispose_previous_scopes(scope_manager, &new_scope_id, &previous_active_scopes)?;
+
+    Ok(PluginReloadReceipt {
+        plugin_id: plugin_id.to_owned(),
+        scope_id: new_scope_id.as_str().to_owned(),
+        generation: next_generation,
+        previous_scope_disposed,
+        registered_tools: report
+            .discovered_tools
+            .into_iter()
+            .map(|t| t.name)
+            .collect(),
+        live_process_attached: report.conformance_passed,
+    })
+}
+
+/// Performs full staged hot-reload with build/conformance verification, live process activation,
+/// dynamic tool registration into `config.tools`, and **automatic rollback** on any failure
+/// (preserving the previous active generation, scope, and registered tools cleanly).
+pub fn reload_user_plugin_live(
+    config: &CreatorPluginConfig,
+    plugin_id: &str,
+    options: &ReloadOptions,
+) -> Result<PluginReloadReceipt, CreatorError> {
+    validate_plugin_id(plugin_id)?;
+
+    // Stage 1: Static + optional build + live conformance probe BEFORE touching active generation.
+    let val_opts = ValidationOptions {
+        run_build_check: options.run_build_check,
+        run_conformance_check: options.run_conformance_check,
+        ..ValidationOptions::default()
+    };
+    let report = validate_user_plugin_with_options(&config.plugins_root, plugin_id, &val_opts)?;
+    if !report.valid {
+        return Err(CreatorError::ValidationFailed {
+            plugin_id: plugin_id.to_owned(),
+            errors: report.errors,
+        });
+    }
+
+    let (sandbox, plugin_dir) = contain_plugin_dir(&config.plugins_root, plugin_id)?;
+    let manifest = read_manifest_from_sandbox(&sandbox, plugin_id)?;
+
+    // Stage 2: Start candidate live process (if runnable) and verify handshake + tools/list
+    // before touching any Mutsuki scope or ToolRegistry entry.
+    let (candidate_client, tool_specs) =
+        prepare_candidate_runtime(&plugin_dir, &manifest, &report.discovered_tools)?;
+    let descriptors: Vec<AgentToolDescriptor> = tool_specs
+        .iter()
+        .map(|spec| descriptor_for_user_tool(plugin_id, spec))
+        .collect();
+    let registered_tool_names: Vec<String> = descriptors.iter().map(|d| d.name.clone()).collect();
+
+    // Stage 3: Activate new child scope in Mutsuki PluginScopeManager.
+    let (next_generation, previous_active_scopes) =
+        inspect_existing_scopes(&config.scope_manager, plugin_id);
+    let new_scope_id = match activate_child_scope(
+        &config.scope_manager,
+        &config.root_scope,
+        plugin_id,
+        next_generation,
+    ) {
+        Ok(id) => id,
+        Err(err) => {
+            if let Some(client) = candidate_client {
+                client.shutdown();
+            }
+            return Err(err);
+        }
+    };
+
+    // Stage 4: Register candidate tools into ToolRegistry; rollback on failure.
+    for descriptor in &descriptors {
+        if let Err(err) = config.tools.register(descriptor.clone()) {
+            // Automatic rollback: stop candidate process & dispose newly activated scope.
+            if let Some(client) = candidate_client {
+                client.shutdown();
+            }
+            let _ = config
+                .scope_manager
+                .dispose_scope_blocking(&new_scope_id, DEFAULT_SCOPE_TIMEOUT);
+            return Err(CreatorError::Runtime(format!(
+                "failed registering user plugin tool `{}` (rolled back gen {next_generation}): {}",
+                descriptor.name, err.message
+            )));
+        }
+    }
+
+    // Stage 5: Atomically swap live plugin into CreatorPluginRuntime.
+    let live_process_attached = candidate_client.is_some();
+    let loaded = LoadedUserPlugin {
+        plugin_id: plugin_id.to_owned(),
+        version: manifest.version.clone(),
+        generation: next_generation,
+        scope_id: new_scope_id.as_str().to_owned(),
+        client: candidate_client,
+        descriptors,
+    };
+    let previous_loaded = config.runtime.swap_plugin(loaded);
+
+    // Stage 6: Dispose prior generation's Mutsuki scopes and shut down prior process cleanly.
+    let previous_scope_disposed = match dispose_previous_scopes(
+        &config.scope_manager,
+        &new_scope_id,
+        &previous_active_scopes,
+    ) {
+        Ok(disposed) => {
+            if let Some(prev) = previous_loaded
+                && let Some(prev_client) = prev.client
+            {
+                prev_client.shutdown();
+            }
+            disposed
+        }
+        Err(err) => {
+            // Rollback runtime swap to previous generation if disposing prior scope failed.
+            if let Some(prev) = previous_loaded {
+                for desc in &prev.descriptors {
+                    let _ = config.tools.register(desc.clone());
+                }
+                if let Some(failed_new) = config.runtime.swap_plugin(prev)
+                    && let Some(c) = failed_new.client
+                {
+                    c.shutdown();
+                }
+            }
+            let _ = config
+                .scope_manager
+                .dispose_scope_blocking(&new_scope_id, DEFAULT_SCOPE_TIMEOUT);
+            return Err(err);
+        }
+    };
+
+    Ok(PluginReloadReceipt {
+        plugin_id: plugin_id.to_owned(),
+        scope_id: new_scope_id.as_str().to_owned(),
+        generation: next_generation,
+        previous_scope_disposed,
+        registered_tools: registered_tool_names,
+        live_process_attached,
+    })
+}
+
+fn prepare_candidate_runtime(
+    plugin_dir: &Path,
+    manifest: &UserPluginManifest,
+    discovered: &[UserPluginToolSpec],
+) -> Result<(Option<Arc<ProcessPluginClient>>, Vec<UserPluginToolSpec>), CreatorError> {
+    if let Some(entrypoint) = &manifest.entrypoint {
+        let client = Arc::new(ProcessPluginClient::spawn(
+            &manifest.plugin_id,
+            plugin_dir,
+            entrypoint,
+        )?);
+        let handshake = match client.handshake() {
+            Ok(h) => h,
+            Err(err) => {
+                client.shutdown();
+                return Err(err);
+            }
+        };
+        if handshake.plugin_id != manifest.plugin_id {
+            client.shutdown();
+            return Err(CreatorError::ValidationFailed {
+                plugin_id: manifest.plugin_id.clone(),
+                errors: vec![format!(
+                    "handshake plugin_id `{}` != manifest `{}`",
+                    handshake.plugin_id, manifest.plugin_id
+                )],
+            });
+        }
+        let mut listed = match client.list_tools() {
+            Ok(tools) => tools,
+            Err(err) => {
+                client.shutdown();
+                return Err(err);
+            }
+        };
+        for spec in &mut listed {
+            if let Some(manifest_spec) = manifest.tool_specs.iter().find(|s| s.name == spec.name) {
+                spec.requires_approval |= manifest_spec.requires_approval;
+            }
+        }
+        for expected in &manifest.tools {
+            if !listed.iter().any(|t| &t.name == expected) {
+                client.shutdown();
+                return Err(CreatorError::ValidationFailed {
+                    plugin_id: manifest.plugin_id.clone(),
+                    errors: vec![format!(
+                        "runtime `tools/list` missing manifest tool `{expected}`"
+                    )],
+                });
+            }
+        }
+        return Ok((Some(client), listed));
+    }
+
+    // Non-process Rust crate metadata-only descriptors (if declared)
+    let specs = if !discovered.is_empty() {
+        discovered.to_vec()
+    } else if !manifest.tool_specs.is_empty() {
+        manifest.tool_specs.clone()
+    } else {
+        manifest
+            .tools
+            .iter()
+            .map(|name| UserPluginToolSpec {
+                name: name.clone(),
+                description: manifest.description.clone(),
+                input_schema: json!({ "type": "object", "additionalProperties": true }),
+                requires_approval: false,
+            })
+            .collect()
+    };
+    Ok((None, specs))
+}
+
+fn inspect_existing_scopes(
+    scope_manager: &PluginScopeManager,
+    plugin_id: &str,
+) -> (u64, Vec<ScopeId>) {
     let snapshots = scope_manager.snapshots();
     let max_prev_generation = snapshots
         .iter()
@@ -47,44 +309,55 @@ pub fn reload_user_plugin(
         .max()
         .unwrap_or(0);
     let next_generation = max_prev_generation.saturating_add(1);
-
     let previous_active_scopes: Vec<ScopeId> = snapshots
         .into_iter()
         .filter(|snap| snap.plugin_id == plugin_id && snap.state != ScopeState::Disposed)
         .map(|snap| snap.scope_id)
         .collect();
+    (next_generation, previous_active_scopes)
+}
 
-    let new_scope_id = scope_manager
-        .scope_builder(plugin_id, next_generation, PluginLifetime::DrainRequired)
+fn activate_child_scope(
+    scope_manager: &PluginScopeManager,
+    root_scope: &ScopeId,
+    plugin_id: &str,
+    generation: u64,
+) -> Result<ScopeId, CreatorError> {
+    scope_manager
+        .scope_builder(plugin_id, generation, PluginLifetime::DrainRequired)
         .parent(root_scope.clone())
         .activate_blocking(DEFAULT_SCOPE_TIMEOUT)
         .map_err(|err| {
             CreatorError::Runtime(format!(
-                "failed to activate scope for `{plugin_id}` gen {next_generation}: {err:?}"
+                "failed to activate scope for `{plugin_id}` gen {generation}: {err:?}"
             ))
-        })?;
+        })
+}
 
-    let mut previous_scope_disposed = false;
+fn dispose_previous_scopes(
+    scope_manager: &PluginScopeManager,
+    new_scope_id: &ScopeId,
+    previous_active_scopes: &[ScopeId],
+) -> Result<bool, CreatorError> {
+    let mut disposed = false;
     for old_scope_id in previous_active_scopes {
         if old_scope_id == new_scope_id {
             continue;
         }
         scope_manager
-            .dispose_scope_blocking(&old_scope_id, DEFAULT_SCOPE_TIMEOUT)
+            .dispose_scope_blocking(old_scope_id, DEFAULT_SCOPE_TIMEOUT)
             .map_err(|err| {
                 CreatorError::Runtime(format!(
-                    "activated `{}` gen {next_generation}, but failed disposing prior scope `{}`: {err:?}",
+                    "activated `{}`, but failed disposing prior scope `{}`: {err:?}",
                     new_scope_id.as_str(),
                     old_scope_id.as_str()
                 ))
             })?;
-        previous_scope_disposed = true;
+        disposed = true;
     }
+    Ok(disposed)
+}
 
-    Ok(PluginReloadReceipt {
-        plugin_id: plugin_id.to_owned(),
-        scope_id: new_scope_id.as_str().to_owned(),
-        generation: next_generation,
-        previous_scope_disposed,
-    })
+const fn default_true() -> bool {
+    true
 }

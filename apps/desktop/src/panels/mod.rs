@@ -1,5 +1,6 @@
 pub mod browser_view;
 pub mod center_stage;
+pub mod command_palette;
 pub mod diff_view;
 pub mod files_view;
 pub mod left_rail;
@@ -11,8 +12,9 @@ pub mod subagents_view;
 pub mod terminal_view;
 pub mod timeline_row;
 
-pub use browser_view::{build_browser_view, web_surface_request_for_scope};
+pub use browser_view::build_browser_view;
 pub use center_stage::build_center_stage;
+pub use command_palette::build_command_palette_overlay;
 pub use diff_view::build_diff_view;
 pub use files_view::build_files_view;
 pub use left_rail::build_left_rail;

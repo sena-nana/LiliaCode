@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use lilia_contracts::{ProductError, ProductTask, ProductTaskStatus, TaskId};
+use lilia_platform::power::KeepAwakeGuard;
 use lilia_plugin_remote::{
-    RemoteBridgeHandle, RemoteCommandHandler, RemoteControlManager, RemoteError, start_bridge,
+    KeepAwakeBackend, RemoteBridgeEvent, RemoteBridgeHandle, RemoteCommandHandler,
+    RemoteControlManager, RemoteError, start_bridge,
 };
 use lilia_storage::{LiliaDataPaths, SqliteProductStore};
 use mutsuki_agent_contracts::{
@@ -37,6 +41,7 @@ pub struct HarnessRemoteCommandHandler {
     engine: Arc<LiliaAgentEngine>,
     scope_manager: PluginScopeManager,
     shared_mode: Arc<Mutex<SharedHarnessMode>>,
+    remote_manager: Mutex<Option<Arc<RemoteControlManager>>>,
 }
 
 impl HarnessRemoteCommandHandler {
@@ -53,7 +58,177 @@ impl HarnessRemoteCommandHandler {
             engine,
             scope_manager,
             shared_mode,
+            remote_manager: Mutex::new(None),
         }
+    }
+
+    /// Attaches a [`RemoteControlManager`] so executed remote commands broadcast live SSE events.
+    pub fn attach_remote_manager(&self, manager: Arc<RemoteControlManager>) {
+        if let Ok(mut slot) = self.remote_manager.lock() {
+            *slot = Some(manager);
+        }
+    }
+
+    fn attached_manager(&self) -> Option<Arc<RemoteControlManager>> {
+        self.remote_manager
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn emit_event(
+        &self,
+        event_type: &str,
+        task_id: Option<&str>,
+        session_id: Option<&str>,
+        payload: Value,
+    ) {
+        if let Some(manager) = self.attached_manager() {
+            manager.publish_event(
+                event_type,
+                task_id.map(str::to_owned),
+                session_id.map(str::to_owned),
+                payload,
+            );
+        }
+    }
+
+    fn spawn_session_sse_relay(
+        &self,
+        task_id: &TaskId,
+        session_id: &str,
+    ) -> Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> {
+        let manager = self.attached_manager()?;
+        let stream = self.engine.subscribe_session_stream(session_id).ok()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let task_id_str = task_id.as_str().to_owned();
+        let session_id_str = session_id.to_owned();
+
+        let join = std::thread::Builder::new()
+            .name("lilia-remote-sse-relay".to_string())
+            .spawn(move || {
+                let relay_batch = |envelopes: Vec<AgentEventEnvelope>| {
+                    for projected in project_remote_timeline_events(&envelopes) {
+                        manager.publish_event(
+                            "turn.event",
+                            Some(task_id_str.clone()),
+                            Some(session_id_str.clone()),
+                            projected.json,
+                        );
+                    }
+                };
+                while !stop_flag.load(Ordering::Acquire) {
+                    match stream.durable.next_timeout(Duration::from_millis(25)) {
+                        Ok(Some(envelopes)) if !envelopes.is_empty() => relay_batch(envelopes),
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+                while let Ok(Some(envelopes)) = stream.durable.next_timeout(Duration::ZERO) {
+                    if envelopes.is_empty() {
+                        break;
+                    }
+                    relay_batch(envelopes);
+                }
+            })
+            .ok()?;
+
+        Some((stop, join))
+    }
+
+    fn emit_run_outcome_events(&self, task_id: &TaskId, session_id: &str, status: &AgentRunStatus) {
+        let status_label = run_status_str(status);
+        match status {
+            AgentRunStatus::WaitingApproval => {
+                let interactions = self
+                    .bound_session_events(task_id)
+                    .ok()
+                    .flatten()
+                    .map(|(_, events)| {
+                        pending_approvals_from_events(&events)
+                            .into_iter()
+                            .map(|req| {
+                                json!({
+                                    "taskId": task_id.as_str(),
+                                    "requestId": req.action_id,
+                                    "toolName": req.tool,
+                                    "summary": req.summary,
+                                    "turnId": req.turn_id,
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                self.emit_event(
+                    "approval.requested",
+                    Some(task_id.as_str()),
+                    Some(session_id),
+                    json!({
+                        "taskId": task_id.as_str(),
+                        "sessionId": session_id,
+                        "interactions": interactions,
+                    }),
+                );
+            }
+            AgentRunStatus::WaitingInteraction => {
+                self.emit_event(
+                    "interaction.requested",
+                    Some(task_id.as_str()),
+                    Some(session_id),
+                    json!({
+                        "taskId": task_id.as_str(),
+                        "sessionId": session_id,
+                    }),
+                );
+            }
+            AgentRunStatus::Completed => {
+                self.emit_event(
+                    "turn.completed",
+                    Some(task_id.as_str()),
+                    Some(session_id),
+                    json!({
+                        "taskId": task_id.as_str(),
+                        "sessionId": session_id,
+                        "status": status_label,
+                    }),
+                );
+            }
+            AgentRunStatus::Cancelled => {
+                self.emit_event(
+                    "turn.cancelled",
+                    Some(task_id.as_str()),
+                    Some(session_id),
+                    json!({
+                        "taskId": task_id.as_str(),
+                        "sessionId": session_id,
+                        "status": status_label,
+                    }),
+                );
+            }
+            AgentRunStatus::Failed | AgentRunStatus::BudgetExceeded => {
+                self.emit_event(
+                    "turn.failed",
+                    Some(task_id.as_str()),
+                    Some(session_id),
+                    json!({
+                        "taskId": task_id.as_str(),
+                        "sessionId": session_id,
+                        "status": status_label,
+                    }),
+                );
+            }
+        }
+        self.emit_event(
+            "task.updated",
+            Some(task_id.as_str()),
+            Some(session_id),
+            json!({
+                "taskId": task_id.as_str(),
+                "sessionId": session_id,
+                "status": status_label,
+            }),
+        );
     }
 
     fn current_mode(&self) -> Result<SharedHarnessMode, RemoteError> {
@@ -380,6 +555,7 @@ impl HarnessRemoteCommandHandler {
                 ))
             })?;
 
+        let session_id_for_relay = approval_req.session_id.clone();
         let decision = PermissionDecision {
             session_id: approval_req.session_id,
             turn_id: approval_req.turn_id.clone(),
@@ -392,17 +568,37 @@ impl HarnessRemoteCommandHandler {
             },
         };
         let mode = self.current_mode()?;
+        let relay = self.spawn_session_sse_relay(&task_id, &session_id_for_relay);
         let result = self
             .task_bridge(&mode)
             .submit_task_approval(&task_id, &approval_req.turn_id, vec![decision])
-            .map_err(harness_to_remote_error)?;
+            .map_err(harness_to_remote_error);
+        if let Some((stop, join)) = relay {
+            stop.store(true, Ordering::Release);
+            let _ = join.join();
+        }
+        let result = result?;
+
+        let status_label = run_status_str(&result.status);
+        self.emit_event(
+            "approval.resolved",
+            Some(task_id.as_str()),
+            Some(&session_id_for_relay),
+            json!({
+                "taskId": task_id.as_str(),
+                "requestId": request_id,
+                "approved": approve,
+                "status": status_label,
+            }),
+        );
+        self.emit_run_outcome_events(&task_id, &session_id_for_relay, &result.status);
 
         Ok(json!({
             "type": "interaction.respond",
             "accepted": true,
             "taskId": task_id.as_str(),
             "requestId": request_id,
-            "status": run_status_str(&result.status),
+            "status": status_label,
         }))
     }
 
@@ -414,9 +610,39 @@ impl HarnessRemoteCommandHandler {
         let session = bridge
             .ensure_task_session(&task_id)
             .map_err(harness_to_remote_error)?;
+        self.emit_event(
+            "turn.started",
+            Some(task_id.as_str()),
+            Some(&session.session_id),
+            json!({
+                "taskId": task_id.as_str(),
+                "sessionId": session.session_id,
+                "status": "running",
+            }),
+        );
+        self.emit_event(
+            "task.updated",
+            Some(task_id.as_str()),
+            Some(&session.session_id),
+            json!({
+                "taskId": task_id.as_str(),
+                "sessionId": session.session_id,
+                "status": "running",
+            }),
+        );
+
+        let relay = self.spawn_session_sse_relay(&task_id, &session.session_id);
         let result = bridge
             .run_task_prompt(&task_id, &content)
-            .map_err(harness_to_remote_error)?;
+            .map_err(harness_to_remote_error);
+        if let Some((stop, join)) = relay {
+            stop.store(true, Ordering::Release);
+            let _ = join.join();
+        }
+        let result = result?;
+
+        self.emit_run_outcome_events(&task_id, &session.session_id, &result.status);
+
         Ok(json!({
             "type": "chat.send",
             "accepted": true,
@@ -436,6 +662,9 @@ impl HarnessRemoteCommandHandler {
             .product_store
             .list_bindings_for_task(&task_id)
             .map_err(product_to_remote_error)?;
+        let session_id = bindings
+            .first()
+            .map(|binding| binding.agent_session.as_str().to_owned());
         let interrupted = if let Some(binding) = bindings.first() {
             self.engine
                 .interrupt_session(binding.agent_session.as_str())
@@ -443,6 +672,24 @@ impl HarnessRemoteCommandHandler {
         } else {
             false
         };
+        self.emit_event(
+            "turn.cancelled",
+            Some(task_id.as_str()),
+            session_id.as_deref(),
+            json!({
+                "taskId": task_id.as_str(),
+                "interrupted": interrupted,
+            }),
+        );
+        self.emit_event(
+            "task.updated",
+            Some(task_id.as_str()),
+            session_id.as_deref(),
+            json!({
+                "taskId": task_id.as_str(),
+                "status": if interrupted { "cancelled" } else { "idle" },
+            }),
+        );
         Ok(json!({
             "type": "chat.interrupt",
             "accepted": true,
@@ -496,13 +743,26 @@ impl HarnessRemoteCommandHandler {
             .configure_profile(&compiled)
             .map_err(harness_to_remote_error)?;
 
-        let mut guard = self
-            .shared_mode
-            .lock()
-            .map_err(|_| RemoteError::internal("shared harness mode lock poisoned"))?;
-        guard.active_mode = mode;
-        guard.profile_id = compiled.profile_id.clone();
-        guard.default_permission_mode = mode.capabilities().default_permission_mode;
+        {
+            let mut guard = self
+                .shared_mode
+                .lock()
+                .map_err(|_| RemoteError::internal("shared harness mode lock poisoned"))?;
+            guard.active_mode = mode;
+            guard.profile_id = compiled.profile_id.clone();
+            guard.default_permission_mode = mode.capabilities().default_permission_mode;
+        }
+
+        self.emit_event(
+            "mode.changed",
+            None,
+            None,
+            json!({
+                "activeMode": mode.as_str(),
+                "profileId": compiled.profile_id,
+                "capabilities": mode.capabilities(),
+            }),
+        );
 
         Ok(json!({
             "type": "harness.mode.switch",
@@ -582,50 +842,99 @@ impl RemoteCommandHandler for HarnessRemoteCommandHandler {
             ))),
         }
     }
+
+    fn on_bridge_attached(&self, manager: &Arc<RemoteControlManager>) {
+        self.attach_remote_manager(Arc::clone(manager));
+    }
 }
 
-/// Sync-friendly local HTTP bridge host wrapping `lilia-plugin-remote`'s [`RemoteBridgeHandle`].
+#[derive(Debug, Default)]
+struct PlatformKeepAwakeBackend {
+    guard: Mutex<Option<KeepAwakeGuard>>,
+}
+
+impl KeepAwakeBackend for PlatformKeepAwakeBackend {
+    fn set_awake(&self, active: bool) -> Result<(), RemoteError> {
+        let mut slot = self
+            .guard
+            .lock()
+            .map_err(|_| RemoteError::internal("keep-awake guard lock poisoned"))?;
+        if active {
+            if slot.is_none() {
+                let acquired = KeepAwakeGuard::acquire()
+                    .map_err(|err| RemoteError::internal(err.to_string()))?;
+                *slot = Some(acquired);
+            }
+        } else {
+            *slot = None;
+        }
+        Ok(())
+    }
+}
+
+/// Sync-friendly local HTTP + SSE bridge host wrapping `lilia-plugin-remote`'s
+/// [`RemoteBridgeHandle`] and `lilia_platform::power::KeepAwakeGuard`.
 pub struct RemoteBridgeServer {
     rt: Option<tokio::runtime::Runtime>,
     handle: Option<RemoteBridgeHandle>,
+    manager: Arc<RemoteControlManager>,
+    keep_awake_backend: Arc<PlatformKeepAwakeBackend>,
     local_addr: SocketAddr,
     bridge_url: String,
 }
 
 impl RemoteBridgeServer {
-    /// Starts the local HTTP/1.1 JSON remote bridge on `addr` using `manager` and `handler`.
+    /// Starts the local HTTP/1.1 JSON + SSE remote bridge on `addr` using `manager` and `handler`.
+    ///
+    /// Automatically wires `lilia_platform::power::KeepAwakeGuard` into `manager` when
+    /// `host_enabled && keep_awake_enabled` and releases it on disable or drop.
     pub fn start(
         addr: SocketAddr,
         manager: Arc<RemoteControlManager>,
         handler: Arc<dyn RemoteCommandHandler>,
     ) -> Result<Self, HarnessError> {
+        let keep_awake_backend = Arc::new(PlatformKeepAwakeBackend::default());
+        manager.set_keep_awake_backend(Some(keep_awake_backend.clone()))?;
+
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
-            .build()?;
+            .build()
+            .inspect_err(|_| {
+                let _ = manager.set_keep_awake_backend(None);
+            })?;
 
+        let bridge_manager = Arc::clone(&manager);
         let handle = if tokio::runtime::Handle::try_current().is_ok() {
             let rt_handle = rt.handle().clone();
-            std::thread::spawn(move || rt_handle.block_on(start_bridge(addr, manager, handler)))
-                .join()
-                .map_err(|_| {
-                    HarnessError::Runtime("remote bridge startup thread panicked".into())
-                })?
+            std::thread::spawn(move || {
+                rt_handle.block_on(start_bridge(addr, bridge_manager, handler))
+            })
+            .join()
+            .map_err(|_| {
+                let _ = manager.set_keep_awake_backend(None);
+                HarnessError::Runtime("remote bridge startup thread panicked".into())
+            })?
         } else {
-            rt.block_on(start_bridge(addr, manager, handler))
-        }?;
+            rt.block_on(start_bridge(addr, bridge_manager, handler))
+        }
+        .inspect_err(|_| {
+            let _ = manager.set_keep_awake_backend(None);
+        })?;
 
         let local_addr = handle.local_addr();
         let bridge_url = handle.bridge_url();
         Ok(Self {
             rt: Some(rt),
             handle: Some(handle),
+            manager,
+            keep_awake_backend,
             local_addr,
             bridge_url,
         })
     }
 
-    /// Starts the local HTTP/1.1 JSON remote bridge bound to `127.0.0.1:0`.
+    /// Starts the local HTTP/1.1 JSON + SSE remote bridge bound to `127.0.0.1:0`.
     pub fn start_loopback(
         manager: Arc<RemoteControlManager>,
         handler: Arc<dyn RemoteCommandHandler>,
@@ -645,11 +954,31 @@ impl RemoteBridgeServer {
         self.bridge_url.clone()
     }
 
+    /// Returns the attached [`RemoteControlManager`] for event publishing and status queries.
+    pub fn manager(&self) -> &Arc<RemoteControlManager> {
+        &self.manager
+    }
+
+    /// Broadcasts a live SSE event (`task.updated`, `approval.requested`, `mode.changed`,
+    /// `turn.completed`, etc.) to all authenticated `GET /events` clients.
+    pub fn publish_event(
+        &self,
+        event_type: impl Into<String>,
+        task_id: Option<String>,
+        session_id: Option<String>,
+        payload: Value,
+    ) -> RemoteBridgeEvent {
+        self.manager
+            .publish_event(event_type, task_id, session_id, payload)
+    }
+
     pub fn shutdown(mut self) {
         self.shutdown_inner();
     }
 
     fn shutdown_inner(&mut self) {
+        let _ = self.manager.set_keep_awake_backend(None);
+        let _ = self.keep_awake_backend.set_awake(false);
         let Some(handle) = self.handle.take() else {
             return;
         };
@@ -960,5 +1289,258 @@ fn harness_to_remote_error(err: HarnessError) -> RemoteError {
         }
         HarnessError::Agent(msg) if msg.contains("not found") => RemoteError::not_found(msg),
         other => RemoteError::internal(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use lilia_platform::power::active_keep_awake_count;
+    use lilia_plugin_remote::{
+        AndroidEndpoint, PROTOCOL_VERSION, PairDeviceInput, RemoteDispatchEnvelope,
+        sign_remote_request,
+    };
+    use serde_json::{Value, json};
+    use tempfile::tempdir;
+
+    use crate::{LiliaHarnessRuntime, LiliaMode};
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0)
+    }
+
+    fn read_sse_frame(reader: &mut BufReader<TcpStream>) -> std::io::Result<String> {
+        let mut frame = String::new();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            if line == "\n" || line == "\r\n" {
+                if !frame.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            frame.push_str(&line);
+        }
+        Ok(frame)
+    }
+
+    #[test]
+    fn remote_bridge_server_wires_platform_keep_awake_guard_and_releases_on_disable_and_drop() {
+        let home = tempdir().expect("tempdir");
+        let runtime =
+            LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+
+        let baseline = active_keep_awake_count();
+        runtime.remote_set_host_enabled(true).expect("host on");
+        runtime
+            .remote_set_keep_awake_enabled(true)
+            .expect("keep awake on");
+
+        let bridge = runtime
+            .start_local_remote_bridge()
+            .expect("start remote bridge");
+        assert!(
+            runtime.remote_manager().is_keep_awake_active(),
+            "keep-awake must be active when host_enabled && keep_awake_enabled"
+        );
+        assert!(active_keep_awake_count() > baseline);
+
+        // Disabling keep_awake releases the guard immediately.
+        runtime
+            .remote_set_keep_awake_enabled(false)
+            .expect("keep awake off");
+        assert!(!runtime.remote_manager().is_keep_awake_active());
+        assert_eq!(active_keep_awake_count(), baseline);
+
+        // Re-enabling engages it again; disabling host releases it.
+        runtime
+            .remote_set_keep_awake_enabled(true)
+            .expect("keep awake back on");
+        assert!(runtime.remote_manager().is_keep_awake_active());
+        assert!(active_keep_awake_count() > baseline);
+
+        runtime.remote_set_host_enabled(false).expect("host off");
+        assert!(!runtime.remote_manager().is_keep_awake_active());
+        assert_eq!(active_keep_awake_count(), baseline);
+
+        // Re-enable host, then drop RemoteBridgeServer -> guard releases automatically.
+        runtime.remote_set_host_enabled(true).expect("host back on");
+        assert!(runtime.remote_manager().is_keep_awake_active());
+        assert!(active_keep_awake_count() > baseline);
+
+        drop(bridge);
+        assert!(!runtime.remote_manager().is_keep_awake_active());
+        assert_eq!(active_keep_awake_count(), baseline);
+    }
+
+    #[test]
+    fn remote_bridge_enforces_token_auth_revocation_and_streams_harness_sse_events() {
+        let home = tempdir().expect("tempdir");
+        let runtime =
+            LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+        let project = runtime.create_project("SseProj", None).expect("project");
+        let task = runtime
+            .create_task(Some(&project.id), "SSE Live Task")
+            .expect("task");
+
+        runtime.remote_set_host_enabled(true).expect("host on");
+        let bridge = runtime
+            .start_local_remote_bridge()
+            .expect("start loopback bridge");
+        let base_url = bridge.bridge_url();
+        let client = reqwest::blocking::Client::new();
+
+        // Pair via POST /pair to obtain high-entropy device token.
+        let ticket = runtime
+            .remote_start_pairing(&base_url)
+            .expect("start pairing");
+        let pair_resp = client
+            .post(format!("{base_url}/pair"))
+            .json(&PairDeviceInput {
+                ticket_id: ticket.ticket_id,
+                challenge: ticket.challenge,
+                device_name: "Pixel SSE".into(),
+                protocol_version: PROTOCOL_VERSION,
+                android_endpoint: AndroidEndpoint {
+                    endpoint_id: "android-sse-1".into(),
+                    relay_url: None,
+                    direct_addresses: Vec::new(),
+                },
+            })
+            .send()
+            .expect("POST /pair");
+        assert_eq!(pair_resp.status().as_u16(), 200);
+        let pair_json: Value = pair_resp.json().expect("pair json");
+        let token = pair_json["authToken"]
+            .as_str()
+            .expect("authToken")
+            .to_string();
+
+        let make_envelope = |id: &str, request: Value| {
+            serde_json::to_vec(&RemoteDispatchEnvelope {
+                id: id.to_owned(),
+                protocol_version: PROTOCOL_VERSION,
+                sent_at: now_ms(),
+                device_id: "android-sse-1".into(),
+                request,
+            })
+            .unwrap()
+        };
+
+        // 1. Unauthenticated /dispatch fails 401.
+        let unauth = client
+            .post(format!("{base_url}/dispatch"))
+            .header("Content-Type", "application/json")
+            .body(make_envelope("u-1", json!({ "type": "tasks.list" })))
+            .send()
+            .expect("unauth dispatch");
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // 2. Wrong token fails 401.
+        let wrong = client
+            .post(format!("{base_url}/dispatch"))
+            .header("Content-Type", "application/json")
+            .header("Authorization", "Bearer bogus-token")
+            .body(make_envelope("u-2", json!({ "type": "tasks.list" })))
+            .send()
+            .expect("wrong token dispatch");
+        assert_eq!(wrong.status().as_u16(), 401);
+
+        // 3. Connect authenticated GET /events SSE stream.
+        let mut sse_tcp = TcpStream::connect(bridge.local_addr()).expect("connect sse");
+        sse_tcp
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        let sse_req = format!(
+            "GET /events HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\n\r\n",
+            bridge.local_addr(),
+            token
+        );
+        sse_tcp.write_all(sse_req.as_bytes()).expect("write sse");
+        let mut sse_reader = BufReader::new(sse_tcp);
+        let mut status_line = String::new();
+        sse_reader.read_line(&mut status_line).expect("status line");
+        assert!(status_line.starts_with("HTTP/1.1 200 OK"));
+        loop {
+            let mut hdr = String::new();
+            sse_reader.read_line(&mut hdr).expect("hdr");
+            if hdr == "\r\n" || hdr == "\n" || hdr.is_empty() {
+                break;
+            }
+        }
+        let connected = read_sse_frame(&mut sse_reader).expect("connected frame");
+        assert!(connected.contains("event: connected"));
+
+        // 4. Send signed harness.mode.switch and chat.interrupt via /dispatch -> live SSE frames arrive!
+        let mode_body = make_envelope(
+            "m-1",
+            json!({ "type": "harness.mode.switch", "mode": "code" }),
+        );
+        let ts1 = now_ms();
+        let sig1 = sign_remote_request(&token, ts1, &mode_body);
+        let mode_resp = client
+            .post(format!("{base_url}/dispatch"))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("X-Lilia-Timestamp", ts1.to_string())
+            .header("X-Lilia-Signature", sig1)
+            .body(mode_body)
+            .send()
+            .expect("mode switch dispatch");
+        assert_eq!(mode_resp.status().as_u16(), 200);
+
+        let mode_frame = read_sse_frame(&mut sse_reader).expect("mode.changed sse frame");
+        assert!(mode_frame.contains("event: mode.changed"));
+        assert!(mode_frame.contains("\"activeMode\":\"code\""));
+
+        let intr_body = make_envelope(
+            "i-1",
+            json!({ "type": "chat.interrupt", "taskId": task.id.as_str() }),
+        );
+        let ts2 = now_ms() + 1;
+        let sig2 = sign_remote_request(&token, ts2, &intr_body);
+        let intr_resp = client
+            .post(format!("{base_url}/dispatch"))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("X-Lilia-Timestamp", ts2.to_string())
+            .header("X-Lilia-Signature", sig2)
+            .body(intr_body)
+            .send()
+            .expect("interrupt dispatch");
+        assert_eq!(intr_resp.status().as_u16(), 200);
+
+        let cancel_frame = read_sse_frame(&mut sse_reader).expect("turn.cancelled sse frame");
+        assert!(cancel_frame.contains("event: turn.cancelled"));
+        assert!(cancel_frame.contains(task.id.as_str()));
+
+        let task_frame = read_sse_frame(&mut sse_reader).expect("task.updated sse frame");
+        assert!(task_frame.contains("event: task.updated"));
+        assert!(task_frame.contains(task.id.as_str()));
+
+        // 5. Revoke device -> /dispatch returns 403 Forbidden.
+        runtime
+            .remote_revoke_device("android-sse-1")
+            .expect("revoke device");
+        let revoked = client
+            .post(format!("{base_url}/dispatch"))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {token}"))
+            .body(make_envelope("r-1", json!({ "type": "tasks.list" })))
+            .send()
+            .expect("revoked dispatch");
+        assert_eq!(revoked.status().as_u16(), 403);
+
+        bridge.shutdown();
     }
 }

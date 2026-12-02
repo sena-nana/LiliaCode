@@ -1,4 +1,7 @@
-use lilia_contracts::{BrowserHostRequestKind, BrowserOperation, BrowserPage, BrowserScope};
+use lilia_contracts::{
+    BrowserHostDecision, BrowserHostRequest, BrowserHostRequestKind, BrowserOperation, BrowserPage,
+    BrowserScope,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -132,6 +135,34 @@ pub trait BrowserBackend: Send + Sync {
         op: &BrowserOperation,
     ) -> Result<BrowserBackendOutcome, BrowserError>;
 
+    /// Dispatches a keyboard key press (e.g. `Enter`, `Tab`, `Escape`, `ArrowDown`) to the active
+    /// element in `scope`. Backends that do not support keyboard synthesis return an error.
+    fn press_key(
+        &self,
+        _scope: &BrowserScope,
+        _key: &str,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        Err(BrowserError::InvalidInput(
+            "keyboard press is not supported by this browser backend".to_owned(),
+        ))
+    }
+
+    /// Returns the latest plain-text body excerpt observed in `scope`, if captured by the backend.
+    fn page_text_excerpt(&self, _scope: &BrowserScope) -> Option<String> {
+        None
+    }
+
+    /// Applies a trusted host UI decision (Approve Download/Upload/NewWindow or Reject) inside
+    /// the browser engine. Returns `Ok(Some(BrowserPage))` if a `NewWindow` decision opened and
+    /// navigated a new tab for `target_scope`.
+    fn apply_host_decision(
+        &self,
+        _request: &BrowserHostRequest,
+        _decision: &BrowserHostDecision,
+    ) -> Result<Option<BrowserPage>, BrowserError> {
+        Ok(None)
+    }
+
     fn close_scope(&self, scope: &BrowserScope) -> Result<(), BrowserError>;
 }
 
@@ -162,6 +193,14 @@ impl BrowserBackend for UnavailableBrowserBackend {
         &self,
         _scope: &BrowserScope,
         _op: &BrowserOperation,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        Err(Self::unavailable_error())
+    }
+
+    fn press_key(
+        &self,
+        _scope: &BrowserScope,
+        _key: &str,
     ) -> Result<BrowserBackendOutcome, BrowserError> {
         Err(Self::unavailable_error())
     }

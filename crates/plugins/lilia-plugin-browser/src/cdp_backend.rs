@@ -1,0 +1,1355 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use lilia_contracts::{
+    BrowserHostDecision, BrowserHostRequest, BrowserHostRequestKind, BrowserOperation, BrowserPage,
+    BrowserScope, BrowserTarget,
+};
+use serde_json::{Value, json};
+
+use crate::backend::{BrowserBackend, BrowserBackendOutcome, BrowserError, redact_url};
+use crate::cdp_ws::CdpConnection;
+
+/// Default viewport width (CSS pixels) for headless Chromium/Edge sessions.
+pub const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
+/// Default viewport height (CSS pixels) for headless Chromium/Edge sessions.
+pub const DEFAULT_VIEWPORT_HEIGHT: u32 = 800;
+/// Default per-command CDP timeout.
+pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 15_000;
+/// Maximum startup wait for `DevToolsActivePort`.
+const STARTUP_TIMEOUT_MS: u64 = 12_000;
+/// Maximum extracted text excerpt length stored per page.
+const MAX_TEXT_EXCERPT_CHARS: usize = 4_000;
+
+static PROFILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Configuration for [`CdpBrowserBackend`].
+#[derive(Clone, Debug)]
+pub struct CdpBrowserConfig {
+    pub executable_path: Option<PathBuf>,
+    pub headless: bool,
+    pub user_data_dir: Option<PathBuf>,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub command_timeout: Duration,
+}
+
+impl Default for CdpBrowserConfig {
+    fn default() -> Self {
+        Self {
+            executable_path: discover_chromium_executable(),
+            headless: true,
+            user_data_dir: None,
+            viewport_width: DEFAULT_VIEWPORT_WIDTH,
+            viewport_height: DEFAULT_VIEWPORT_HEIGHT,
+            command_timeout: Duration::from_millis(DEFAULT_COMMAND_TIMEOUT_MS),
+        }
+    }
+}
+
+impl CdpBrowserConfig {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_executable_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.executable_path = Some(path.into());
+        self
+    }
+
+    pub fn with_headless(mut self, headless: bool) -> Self {
+        self.headless = headless;
+        self
+    }
+
+    pub fn with_user_data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.user_data_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_viewport(mut self, width: u32, height: u32) -> Self {
+        self.viewport_width = width.clamp(320, 3840);
+        self.viewport_height = height.clamp(240, 2160);
+        self
+    }
+
+    pub fn with_command_timeout(mut self, timeout: Duration) -> Self {
+        self.command_timeout = timeout.max(Duration::from_millis(500));
+        self
+    }
+}
+
+/// Auto-discovers a local Microsoft Edge, Google Chrome, or Chromium executable.
+pub fn discover_chromium_executable() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("LILIA_BROWSER_BIN") {
+        let path = PathBuf::from(explicit.trim());
+        if !explicit.trim().is_empty() && path.is_file() {
+            return Some(path);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates = Vec::new();
+        for env_key in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+            if let Ok(root) = std::env::var(env_key) {
+                let base = PathBuf::from(root);
+                candidates.push(base.join("Microsoft\\Edge\\Application\\msedge.exe"));
+                candidates.push(base.join("Google\\Chrome\\Application\\chrome.exe"));
+                candidates.push(base.join("Chromium\\Application\\chrome.exe"));
+            }
+        }
+        for path in candidates {
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for raw in [
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ] {
+            let path = PathBuf::from(raw);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(path_env) = std::env::var("PATH") {
+            for bin in [
+                "microsoft-edge",
+                "microsoft-edge-stable",
+                "google-chrome",
+                "google-chrome-stable",
+                "chromium",
+                "chromium-browser",
+            ] {
+                for dir in std::env::split_paths(&path_env) {
+                    let candidate = dir.join(bin);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+struct RunningBrowser {
+    child: Child,
+    conn: CdpConnection,
+    owned_profile_dir: Option<PathBuf>,
+}
+
+impl RunningBrowser {
+    fn shutdown(&mut self) {
+        let _ = self
+            .conn
+            .send_command(None, "Browser.close", json!({}), Duration::from_secs(2));
+        let deadline = Instant::now() + Duration::from_millis(800);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    break;
+                }
+            }
+        }
+        if let Some(dir) = self.owned_profile_dir.take() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+impl Drop for RunningBrowser {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[derive(Default)]
+struct PendingHostAction {
+    download_url: Option<String>,
+    upload_target_id: Option<String>,
+    new_window_url: Option<String>,
+}
+
+struct CdpTab {
+    target_id: String,
+    session_id: String,
+    text_excerpt: Option<String>,
+    pending_host: PendingHostAction,
+}
+
+#[derive(Default)]
+struct BackendState {
+    browser: Option<RunningBrowser>,
+    tabs: BTreeMap<BrowserScope, CdpTab>,
+}
+
+/// Real production [`BrowserBackend`] driving local Microsoft Edge / Google Chrome / Chromium
+/// over the Chromium DevTools Protocol (CDP) on loopback.
+///
+/// The browser process is lazily started on first `open_scope` and cleanly shut down on `Drop`.
+pub struct CdpBrowserBackend {
+    config: CdpBrowserConfig,
+    state: Mutex<BackendState>,
+}
+
+impl CdpBrowserBackend {
+    pub fn new(config: CdpBrowserConfig) -> Self {
+        Self {
+            config,
+            state: Mutex::new(BackendState::default()),
+        }
+    }
+
+    /// Creates a [`CdpBrowserBackend`] if a local Edge/Chrome/Chromium executable is found.
+    pub fn auto_detect() -> Option<Self> {
+        let config = CdpBrowserConfig::default();
+        config.executable_path.as_ref()?;
+        Some(Self::new(config))
+    }
+
+    /// Explicitly shuts down the managed headless browser process and all open CDP tabs.
+    pub fn shutdown(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.tabs.clear();
+            if let Some(mut browser) = guard.browser.take() {
+                browser.shutdown();
+            }
+        }
+    }
+
+    fn resolved_executable(&self) -> Result<PathBuf, BrowserError> {
+        let Some(path) = self.config.executable_path.as_ref() else {
+            return Err(BrowserError::Unavailable(
+                "no Microsoft Edge, Google Chrome, or Chromium executable was found".to_owned(),
+            ));
+        };
+        if !path.is_file() {
+            return Err(BrowserError::Unavailable(format!(
+                "configured browser executable does not exist: {}",
+                path.display()
+            )));
+        }
+        Ok(path.clone())
+    }
+
+    fn ensure_browser_locked<'a>(
+        &self,
+        guard: &'a mut BackendState,
+    ) -> Result<&'a mut RunningBrowser, BrowserError> {
+        let needs_restart = match guard.browser.as_mut() {
+            Some(running) => matches!(running.child.try_wait(), Ok(Some(_))),
+            None => true,
+        };
+        if needs_restart {
+            if let Some(mut old) = guard.browser.take() {
+                old.shutdown();
+            }
+            guard.tabs.clear();
+            let exe = self.resolved_executable()?;
+            let running = spawn_cdp_browser(&exe, &self.config)?;
+            guard.browser = Some(running);
+        }
+        Ok(guard.browser.as_mut().expect("browser initialized above"))
+    }
+
+    fn open_tab_locked(
+        &self,
+        guard: &mut BackendState,
+        scope: &BrowserScope,
+        initial_url: &str,
+    ) -> Result<BrowserPage, BrowserError> {
+        let viewport_w = self.config.viewport_width;
+        let viewport_h = self.config.viewport_height;
+        let timeout = self.config.command_timeout;
+
+        let browser = self.ensure_browser_locked(guard)?;
+        let created = browser.conn.send_command(
+            None,
+            "Target.createTarget",
+            json!({ "url": "about:blank" }),
+            timeout,
+        )?;
+        let target_id = created
+            .get("targetId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                BrowserError::BackendFailure("Target.createTarget omitted `targetId`".into())
+            })?
+            .to_owned();
+
+        let attached = browser.conn.send_command(
+            None,
+            "Target.attachToTarget",
+            json!({ "targetId": target_id, "flatten": true }),
+            timeout,
+        )?;
+        let session_id = attached
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                BrowserError::BackendFailure("Target.attachToTarget omitted `sessionId`".into())
+            })?
+            .to_owned();
+
+        let _ = browser
+            .conn
+            .send_command(Some(&session_id), "Page.enable", json!({}), timeout)?;
+        let _ =
+            browser
+                .conn
+                .send_command(Some(&session_id), "Runtime.enable", json!({}), timeout)?;
+        let _ = browser
+            .conn
+            .send_command(Some(&session_id), "DOM.enable", json!({}), timeout)?;
+        let _ = browser.conn.send_command(
+            Some(&session_id),
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": viewport_w,
+                "height": viewport_h,
+                "deviceScaleFactor": 1,
+                "mobile": false
+            }),
+            timeout,
+        );
+
+        if initial_url != "about:blank" {
+            navigate_session(&mut browser.conn, &session_id, initial_url, timeout)?;
+        }
+
+        let (page, excerpt) = inspect_page(&mut browser.conn, &session_id, timeout)?;
+        guard.tabs.insert(
+            scope.clone(),
+            CdpTab {
+                target_id,
+                session_id,
+                text_excerpt: excerpt,
+                pending_host: PendingHostAction::default(),
+            },
+        );
+        Ok(page)
+    }
+}
+
+impl BrowserBackend for CdpBrowserBackend {
+    fn backend_name(&self) -> &'static str {
+        "chromium-cdp"
+    }
+
+    fn is_available(&self) -> bool {
+        self.config
+            .executable_path
+            .as_ref()
+            .is_some_and(|p| p.is_file())
+    }
+
+    fn open_scope(&self, scope: &BrowserScope) -> Result<BrowserPage, BrowserError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
+        if let Some(existing_sid) = guard.tabs.get(scope).map(|t| t.session_id.clone()) {
+            let timeout = self.config.command_timeout;
+            let browser = self.ensure_browser_locked(&mut guard)?;
+            let (page, excerpt) = inspect_page(&mut browser.conn, &existing_sid, timeout)?;
+            if let Some(tab) = guard.tabs.get_mut(scope) {
+                tab.text_excerpt = excerpt;
+            }
+            return Ok(page);
+        }
+        self.open_tab_locked(&mut guard, scope, "about:blank")
+    }
+
+    fn execute(
+        &self,
+        scope: &BrowserScope,
+        op: &BrowserOperation,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
+        let timeout = self.config.command_timeout;
+        let session_id = guard
+            .tabs
+            .get(scope)
+            .map(|t| t.session_id.clone())
+            .ok_or_else(|| BrowserError::ScopeNotFound {
+                scope: scope.clone(),
+            })?;
+
+        let mut host_requests = Vec::new();
+        let mut new_pending = PendingHostAction::default();
+        let mut screenshot_bytes: Option<Vec<u8>> = None;
+
+        {
+            let browser = self.ensure_browser_locked(&mut guard)?;
+            let conn = &mut browser.conn;
+
+            match op {
+                BrowserOperation::Observe => {}
+                BrowserOperation::Navigate { url } => {
+                    validate_navigation_url(url)?;
+                    navigate_session(conn, &session_id, url, timeout)?;
+                }
+                BrowserOperation::Back => {
+                    navigate_history_delta(conn, &session_id, -1, timeout)?;
+                }
+                BrowserOperation::Forward => {
+                    navigate_history_delta(conn, &session_id, 1, timeout)?;
+                }
+                BrowserOperation::Reload => {
+                    let _ = conn.drain_events();
+                    conn.send_command(
+                        Some(&session_id),
+                        "Page.reload",
+                        json!({ "ignoreCache": false }),
+                        timeout,
+                    )?;
+                    wait_for_page_ready(conn, &session_id, timeout)?;
+                }
+                BrowserOperation::Click { target } => {
+                    let info = inspect_click_target(conn, &session_id, target, timeout)?;
+                    if !info.found {
+                        return Err(BrowserError::InvalidInput(format!(
+                            "browser target `{target}` was not found on the current page"
+                        )));
+                    }
+                    if let Some((suggested, dl_url)) = info.download {
+                        host_requests.push(BrowserHostRequestKind::Download {
+                            suggested_filename: suggested,
+                        });
+                        new_pending.download_url = Some(dl_url);
+                    } else if let Some(multiple) = info.upload_multiple {
+                        host_requests.push(BrowserHostRequestKind::Upload { multiple });
+                        new_pending.upload_target_id = Some(target.clone());
+                    } else if let Some(popup_url) = info.new_window_url {
+                        host_requests.push(BrowserHostRequestKind::NewWindow {
+                            url: popup_url.clone(),
+                        });
+                        new_pending.new_window_url = Some(popup_url);
+                    } else {
+                        let _ = conn.drain_events();
+                        let prev_url = eval_json(conn, &session_id, "location.href", timeout)?
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        dispatch_mouse_click(conn, &session_id, info.cx, info.cy, timeout)?;
+                        let _ = conn.wait_for_event(
+                            &session_id,
+                            "Page.loadEventFired",
+                            Duration::from_millis(400),
+                        );
+                        let cur_url = eval_json(conn, &session_id, "location.href", timeout)?
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        if cur_url != prev_url {
+                            wait_for_page_ready(conn, &session_id, timeout)?;
+                        }
+                    }
+                }
+                BrowserOperation::Type { target, text } => {
+                    let focused = focus_target_for_typing(conn, &session_id, target, timeout)?;
+                    if !focused {
+                        return Err(BrowserError::InvalidInput(format!(
+                            "browser input target `{target}` was not found on the current page"
+                        )));
+                    }
+                    conn.send_command(
+                        Some(&session_id),
+                        "Input.insertText",
+                        json!({ "text": text }),
+                        timeout,
+                    )?;
+                    let _ = eval_json(
+                        conn,
+                        &session_id,
+                        r#"(() => {
+                            const el = document.activeElement;
+                            if (el) {
+                                el.dispatchEvent(new Event('input', { bubbles: true }));
+                                el.dispatchEvent(new Event('change', { bubbles: true }));
+                            }
+                            return true;
+                        })()"#,
+                        timeout,
+                    );
+                }
+                BrowserOperation::Scroll { x, y } => {
+                    let expr =
+                        format!("(window.scrollBy({x}, {y}), [window.scrollX, window.scrollY])");
+                    let _ = eval_json(conn, &session_id, &expr, timeout)?;
+                }
+                BrowserOperation::Screenshot => {
+                    let shot = conn.send_command(
+                        Some(&session_id),
+                        "Page.captureScreenshot",
+                        json!({ "format": "png", "fromSurface": true }),
+                        timeout,
+                    )?;
+                    let data_b64 = shot.get("data").and_then(Value::as_str).ok_or_else(|| {
+                        BrowserError::BackendFailure(
+                            "Page.captureScreenshot response omitted `data`".into(),
+                        )
+                    })?;
+                    let bytes = BASE64.decode(data_b64).map_err(|err| {
+                        BrowserError::BackendFailure(format!(
+                            "failed decoding CDP screenshot base64: {err}"
+                        ))
+                    })?;
+                    screenshot_bytes = Some(bytes);
+                }
+            }
+        }
+
+        let (mut page, excerpt) = {
+            let browser = self.ensure_browser_locked(&mut guard)?;
+            inspect_page(&mut browser.conn, &session_id, timeout)?
+        };
+        page.screenshot_bytes = screenshot_bytes;
+
+        if let Some(tab) = guard.tabs.get_mut(scope) {
+            tab.text_excerpt = excerpt;
+            if !host_requests.is_empty() {
+                tab.pending_host = new_pending;
+            }
+        }
+
+        Ok(BrowserBackendOutcome::with_host_requests(
+            page,
+            host_requests,
+        ))
+    }
+
+    fn press_key(
+        &self,
+        scope: &BrowserScope,
+        key: &str,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Err(BrowserError::InvalidInput(
+                "browser key name must not be empty".to_owned(),
+            ));
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
+        let timeout = self.config.command_timeout;
+        let session_id = guard
+            .tabs
+            .get(scope)
+            .map(|t| t.session_id.clone())
+            .ok_or_else(|| BrowserError::ScopeNotFound {
+                scope: scope.clone(),
+            })?;
+
+        let (page, excerpt) = {
+            let browser = self.ensure_browser_locked(&mut guard)?;
+            let conn = &mut browser.conn;
+            let _ = conn.drain_events();
+            dispatch_key_press(conn, &session_id, trimmed, timeout)?;
+            let _ = conn.wait_for_event(
+                &session_id,
+                "Page.loadEventFired",
+                Duration::from_millis(300),
+            );
+            inspect_page(conn, &session_id, timeout)?
+        };
+        if let Some(tab) = guard.tabs.get_mut(scope) {
+            tab.text_excerpt = excerpt;
+        }
+        Ok(BrowserBackendOutcome::new(page))
+    }
+
+    fn page_text_excerpt(&self, scope: &BrowserScope) -> Option<String> {
+        let guard = self.state.lock().ok()?;
+        guard.tabs.get(scope)?.text_excerpt.clone()
+    }
+
+    fn apply_host_decision(
+        &self,
+        request: &BrowserHostRequest,
+        decision: &BrowserHostDecision,
+    ) -> Result<Option<BrowserPage>, BrowserError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
+        let timeout = self.config.command_timeout;
+
+        let (session_id, pending) =
+            {
+                let tab = guard.tabs.get_mut(&request.scope).ok_or_else(|| {
+                    BrowserError::ScopeNotFound {
+                        scope: request.scope.clone(),
+                    }
+                })?;
+                let taken = std::mem::take(&mut tab.pending_host);
+                (tab.session_id.clone(), taken)
+            };
+
+        match decision {
+            BrowserHostDecision::Reject => Ok(None),
+            BrowserHostDecision::Download { path } => {
+                let url = pending.download_url.ok_or_else(|| {
+                    BrowserError::BackendFailure(
+                        "no pending download URL associated with host request".to_owned(),
+                    )
+                })?;
+                validate_navigation_url(&url)?;
+                let browser = self.ensure_browser_locked(&mut guard)?;
+                let bytes = fetch_bytes_in_session(&mut browser.conn, &session_id, &url, timeout)?;
+                let target_path = PathBuf::from(path);
+                if let Some(parent) = target_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&target_path, &bytes)?;
+                Ok(None)
+            }
+            BrowserHostDecision::Upload { paths } => {
+                let target_id = pending.upload_target_id.ok_or_else(|| {
+                    BrowserError::BackendFailure(
+                        "no pending file input target associated with host request".to_owned(),
+                    )
+                })?;
+                let browser = self.ensure_browser_locked(&mut guard)?;
+                set_file_input_files(&mut browser.conn, &session_id, &target_id, paths, timeout)?;
+                Ok(None)
+            }
+            BrowserHostDecision::NewWindow { target_scope } => {
+                let url = pending
+                    .new_window_url
+                    .or_else(|| match &request.kind {
+                        BrowserHostRequestKind::NewWindow { url } => Some(url.clone()),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        BrowserError::BackendFailure(
+                            "no pending new-window URL associated with host request".to_owned(),
+                        )
+                    })?;
+                validate_navigation_url(&url)?;
+                let page = self.open_tab_locked(&mut guard, target_scope, &url)?;
+                Ok(Some(page))
+            }
+        }
+    }
+
+    fn close_scope(&self, scope: &BrowserScope) -> Result<(), BrowserError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
+        let Some(tab) = guard.tabs.remove(scope) else {
+            return Ok(());
+        };
+        if let Some(browser) = guard.browser.as_mut() {
+            let _ = browser.conn.send_command(
+                None,
+                "Target.closeTarget",
+                json!({ "targetId": tab.target_id }),
+                Duration::from_secs(3),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn spawn_cdp_browser(
+    exe: &Path,
+    config: &CdpBrowserConfig,
+) -> Result<RunningBrowser, BrowserError> {
+    let (profile_dir, owned_profile_dir) = match &config.user_data_dir {
+        Some(dir) => {
+            fs::create_dir_all(dir)?;
+            (dir.clone(), None)
+        }
+        None => {
+            let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("lilia-cdp-profile-{}-{seq}", std::process::id()));
+            fs::create_dir_all(&dir)?;
+            (dir.clone(), Some(dir))
+        }
+    };
+
+    let port_file = profile_dir.join("DevToolsActivePort");
+    let _ = fs::remove_file(&port_file);
+
+    let mut cmd = Command::new(exe);
+    if config.headless {
+        cmd.arg("--headless=new");
+    }
+    cmd.arg("--remote-debugging-port=0")
+        .arg("--remote-debugging-address=127.0.0.1")
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-gpu")
+        .arg("--disable-extensions")
+        .arg("--disable-background-networking")
+        .arg("--disable-sync")
+        .arg("--disable-component-update")
+        .arg("--metrics-recording-only")
+        .arg("--mute-audio")
+        .arg("--disable-dev-shm-usage")
+        .arg("about:blank")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().map_err(|err| {
+        if let Some(dir) = &owned_profile_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+        BrowserError::BackendFailure(format!(
+            "failed spawning browser `{}`: {err}",
+            exe.display()
+        ))
+    })?;
+
+    let deadline = Instant::now() + Duration::from_millis(STARTUP_TIMEOUT_MS);
+    let (port, ws_path) = loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            if let Some(dir) = &owned_profile_dir {
+                let _ = fs::remove_dir_all(dir);
+            }
+            return Err(BrowserError::BackendFailure(format!(
+                "browser process exited early during startup with status {status}"
+            )));
+        }
+        if let Ok(content) = fs::read_to_string(&port_file) {
+            let mut lines = content.lines().map(str::trim).filter(|l| !l.is_empty());
+            if let (Some(port_str), Some(path)) = (lines.next(), lines.next())
+                && let Ok(port) = port_str.parse::<u16>()
+            {
+                break (port, path.to_owned());
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(dir) = &owned_profile_dir {
+                let _ = fs::remove_dir_all(dir);
+            }
+            return Err(BrowserError::BackendFailure(
+                "timed out waiting for Chromium DevToolsActivePort".to_owned(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    };
+
+    let conn = match CdpConnection::connect("127.0.0.1", port, &ws_path, config.command_timeout) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(dir) = &owned_profile_dir {
+                let _ = fs::remove_dir_all(dir);
+            }
+            return Err(err);
+        }
+    };
+
+    Ok(RunningBrowser {
+        child,
+        conn,
+        owned_profile_dir,
+    })
+}
+
+fn validate_navigation_url(url: &str) -> Result<(), BrowserError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(BrowserError::InvalidInput(
+            "navigation url must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok(());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(());
+    }
+    Err(BrowserError::InvalidInput(format!(
+        "unsupported navigation URL scheme (only http://, https://, and about:blank are allowed): {}",
+        redact_url(trimmed)
+    )))
+}
+
+fn navigate_session(
+    conn: &mut CdpConnection,
+    session_id: &str,
+    url: &str,
+    timeout: Duration,
+) -> Result<(), BrowserError> {
+    let _ = conn.drain_events();
+    let res = conn.send_command(
+        Some(session_id),
+        "Page.navigate",
+        json!({ "url": url }),
+        timeout,
+    )?;
+    if let Some(err_text) = res.get("errorText").and_then(Value::as_str)
+        && !err_text.is_empty()
+    {
+        return Err(BrowserError::BackendFailure(format!(
+            "navigation to `{}` failed: {err_text}",
+            redact_url(url)
+        )));
+    }
+    wait_for_page_ready(conn, session_id, timeout)
+}
+
+fn navigate_history_delta(
+    conn: &mut CdpConnection,
+    session_id: &str,
+    delta: isize,
+    timeout: Duration,
+) -> Result<(), BrowserError> {
+    let history = conn.send_command(
+        Some(session_id),
+        "Page.getNavigationHistory",
+        json!({}),
+        timeout,
+    )?;
+    let current_index = history
+        .get("currentIndex")
+        .and_then(Value::as_i64)
+        .unwrap_or(0) as isize;
+    let entries = history
+        .get("entries")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let target_index = current_index + delta;
+    if target_index < 0 || (target_index as usize) >= entries.len() {
+        return Ok(());
+    }
+    let Some(entry_id) = entries[target_index as usize]
+        .get("id")
+        .and_then(Value::as_i64)
+    else {
+        return Ok(());
+    };
+    let _ = conn.drain_events();
+    conn.send_command(
+        Some(session_id),
+        "Page.navigateToHistoryEntry",
+        json!({ "entryId": entry_id }),
+        timeout,
+    )?;
+    wait_for_page_ready(conn, session_id, timeout)
+}
+
+fn wait_for_page_ready(
+    conn: &mut CdpConnection,
+    session_id: &str,
+    timeout: Duration,
+) -> Result<(), BrowserError> {
+    let load_wait = timeout.min(Duration::from_secs(5));
+    let _ = conn.wait_for_event(session_id, "Page.loadEventFired", load_wait);
+    let poll_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(state) = eval_json(conn, session_id, "document.readyState", timeout)
+            && matches!(state.as_str(), Some("complete" | "interactive"))
+        {
+            return Ok(());
+        }
+        if Instant::now() >= poll_deadline {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn eval_json(
+    conn: &mut CdpConnection,
+    session_id: &str,
+    expression: &str,
+    timeout: Duration,
+) -> Result<Value, BrowserError> {
+    let res = conn.send_command(
+        Some(session_id),
+        "Runtime.evaluate",
+        json!({
+            "expression": expression,
+            "returnByValue": true,
+            "awaitPromise": false
+        }),
+        timeout,
+    )?;
+    if let Some(exc) = res.get("exceptionDetails") {
+        let msg = exc
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("JavaScript evaluation exception");
+        return Err(BrowserError::BackendFailure(format!(
+            "DOM evaluation error: {msg}"
+        )));
+    }
+    Ok(res
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .cloned()
+        .unwrap_or(Value::Null))
+}
+
+fn inspect_page(
+    conn: &mut CdpConnection,
+    session_id: &str,
+    timeout: Duration,
+) -> Result<(BrowserPage, Option<String>), BrowserError> {
+    const INSPECT_EXPR: &str = r#"(() => {
+        const selector = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="radio"], [role="tab"], [contenteditable="true"], [onclick]';
+        const nodes = Array.from(document.querySelectorAll(selector));
+        const usedIds = new Set();
+        const targets = [];
+        let seq = 1;
+        for (const el of nodes) {
+            if (targets.length >= 120) break;
+            const style = window.getComputedStyle(el);
+            if (style && (style.display === 'none' || style.visibility === 'hidden')) continue;
+            const rect = el.getBoundingClientRect();
+            const isFileInput = el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'file';
+            if (!isFileInput && rect.width <= 0 && rect.height <= 0) continue;
+
+            let tid = el.getAttribute('data-lilia-target-id');
+            if (!tid) {
+                const rawId = (el.id || '').trim();
+                if (rawId && !usedIds.has(rawId) && /^[A-Za-z0-9_.:-]+$/.test(rawId)) {
+                    tid = rawId;
+                } else {
+                    while (usedIds.has('t-' + seq)) seq++;
+                    tid = 't-' + seq++;
+                }
+                el.setAttribute('data-lilia-target-id', tid);
+            }
+            usedIds.add(tid);
+
+            const tag = el.tagName.toLowerCase();
+            let role = (el.getAttribute('role') || '').trim().toLowerCase();
+            if (!role) {
+                if (tag === 'a') role = 'link';
+                else if (tag === 'button') role = 'button';
+                else if (tag === 'textarea') role = 'textbox';
+                else if (tag === 'select') role = 'combobox';
+                else if (tag === 'input') {
+                    const t = (el.type || 'text').toLowerCase();
+                    if (t === 'submit' || t === 'button' || t === 'reset') role = 'button';
+                    else if (t === 'checkbox') role = 'checkbox';
+                    else if (t === 'radio') role = 'radio';
+                    else if (t === 'file') role = 'file_input';
+                    else role = 'textbox';
+                } else {
+                    role = tag;
+                }
+            }
+
+            let labelText = '';
+            if (el.id) {
+                const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+                if (lbl) labelText = (lbl.innerText || lbl.textContent || '').trim();
+            }
+            let name = (
+                el.getAttribute('aria-label') ||
+                labelText ||
+                el.getAttribute('placeholder') ||
+                el.getAttribute('title') ||
+                (tag === 'input' && (el.type === 'submit' || el.type === 'button') ? el.value : '') ||
+                (el.innerText || el.textContent || '')
+            ).replace(/\s+/g, ' ').trim();
+            if (!name && el.getAttribute('name')) name = el.getAttribute('name');
+            if (name.length > 120) name = name.slice(0, 120);
+
+            targets.push({ id: tid, role, name });
+        }
+
+        const rawText = (document.body && (document.body.innerText || document.body.textContent) || '')
+            .replace(/\s+/g, ' ')
+            .trim();
+        return {
+            url: location.href || 'about:blank',
+            title: document.title || '',
+            targets,
+            excerpt: rawText.slice(0, 4000)
+        };
+    })()"#;
+
+    let val = eval_json(conn, session_id, INSPECT_EXPR, timeout)?;
+    let url = val
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("about:blank")
+        .to_owned();
+    let title = val
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let targets = val
+        .get("targets")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    Some(BrowserTarget {
+                        id: item.get("id")?.as_str()?.to_owned(),
+                        role: item.get("role")?.as_str()?.to_owned(),
+                        name: item.get("name")?.as_str()?.to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let excerpt = val
+        .get("excerpt")
+        .and_then(Value::as_str)
+        .map(|s| s.chars().take(MAX_TEXT_EXCERPT_CHARS).collect::<String>())
+        .filter(|s| !s.is_empty());
+
+    Ok((
+        BrowserPage {
+            url,
+            title,
+            targets,
+            screenshot_artifact: None,
+            screenshot_bytes: None,
+        },
+        excerpt,
+    ))
+}
+
+struct ClickTargetInfo {
+    found: bool,
+    cx: f64,
+    cy: f64,
+    download: Option<(String, String)>,
+    upload_multiple: Option<bool>,
+    new_window_url: Option<String>,
+}
+
+fn inspect_click_target(
+    conn: &mut CdpConnection,
+    session_id: &str,
+    target: &str,
+    timeout: Duration,
+) -> Result<ClickTargetInfo, BrowserError> {
+    let target_lit = serde_json::to_string(target)?;
+    let expr = format!(
+        r#"(() => {{
+            const tid = {target_lit};
+            const el = document.querySelector('[data-lilia-target-id="' + CSS.escape(tid) + '"]') || document.getElementById(tid);
+            if (!el) return {{ found: false }};
+            el.scrollIntoView({{ block: 'center', inline: 'center' }});
+            const rect = el.getBoundingClientRect();
+            const tag = el.tagName.toLowerCase();
+            if (tag === 'a' && el.hasAttribute('download') && el.href) {{
+                const suggested = (el.getAttribute('download') || '').trim() || el.href.split('/').pop() || 'download';
+                return {{ found: true, download: [suggested, el.href] }};
+            }}
+            if (tag === 'input' && (el.type || '').toLowerCase() === 'file') {{
+                return {{ found: true, upload_multiple: Boolean(el.multiple) }};
+            }}
+            if (tag === 'a' && (el.getAttribute('target') || '').toLowerCase() === '_blank' && el.href) {{
+                return {{ found: true, new_window_url: el.href }};
+            }}
+            return {{
+                found: true,
+                cx: rect.left + Math.max(rect.width / 2, 1),
+                cy: rect.top + Math.max(rect.height / 2, 1)
+            }};
+        }})()"#
+    );
+    let val = eval_json(conn, session_id, &expr, timeout)?;
+    let found = val.get("found").and_then(Value::as_bool).unwrap_or(false);
+    let cx = val.get("cx").and_then(Value::as_f64).unwrap_or(0.0);
+    let cy = val.get("cy").and_then(Value::as_f64).unwrap_or(0.0);
+    let download = val.get("download").and_then(Value::as_array).and_then(|a| {
+        Some((
+            a.first()?.as_str()?.to_owned(),
+            a.get(1)?.as_str()?.to_owned(),
+        ))
+    });
+    let upload_multiple = val.get("upload_multiple").and_then(Value::as_bool);
+    let new_window_url = val
+        .get("new_window_url")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    Ok(ClickTargetInfo {
+        found,
+        cx,
+        cy,
+        download,
+        upload_multiple,
+        new_window_url,
+    })
+}
+
+fn dispatch_mouse_click(
+    conn: &mut CdpConnection,
+    session_id: &str,
+    x: f64,
+    y: f64,
+    timeout: Duration,
+) -> Result<(), BrowserError> {
+    conn.send_command(
+        Some(session_id),
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseMoved", "x": x, "y": y }),
+        timeout,
+    )?;
+    conn.send_command(
+        Some(session_id),
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+        timeout,
+    )?;
+    conn.send_command(
+        Some(session_id),
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+        timeout,
+    )?;
+    Ok(())
+}
+
+fn focus_target_for_typing(
+    conn: &mut CdpConnection,
+    session_id: &str,
+    target: &str,
+    timeout: Duration,
+) -> Result<bool, BrowserError> {
+    let target_lit = serde_json::to_string(target)?;
+    let expr = format!(
+        r#"(() => {{
+            const tid = {target_lit};
+            const el = document.querySelector('[data-lilia-target-id="' + CSS.escape(tid) + '"]') || document.getElementById(tid);
+            if (!el) return false;
+            el.scrollIntoView({{ block: 'center', inline: 'center' }});
+            el.focus();
+            if ('value' in el && typeof el.value === 'string') {{
+                el.value = '';
+            }}
+            return true;
+        }})()"#
+    );
+    let val = eval_json(conn, session_id, &expr, timeout)?;
+    Ok(val.as_bool().unwrap_or(false))
+}
+
+fn dispatch_key_press(
+    conn: &mut CdpConnection,
+    session_id: &str,
+    key: &str,
+    timeout: Duration,
+) -> Result<(), BrowserError> {
+    let (key_name, code, vk, text) = match key {
+        "Enter" => ("Enter", "Enter", 13, Some("\r")),
+        "Tab" => ("Tab", "Tab", 9, None),
+        "Escape" | "Esc" => ("Escape", "Escape", 27, None),
+        "Backspace" => ("Backspace", "Backspace", 8, None),
+        "Delete" => ("Delete", "Delete", 46, None),
+        "ArrowUp" => ("ArrowUp", "ArrowUp", 38, None),
+        "ArrowDown" => ("ArrowDown", "ArrowDown", 40, None),
+        "ArrowLeft" => ("ArrowLeft", "ArrowLeft", 37, None),
+        "ArrowRight" => ("ArrowRight", "ArrowRight", 39, None),
+        "Space" | " " => (" ", "Space", 32, Some(" ")),
+        other => {
+            let vk = other
+                .chars()
+                .next()
+                .map(|c| c.to_ascii_uppercase() as i32)
+                .unwrap_or(0);
+            let txt = (other.chars().count() == 1).then_some(other);
+            (other, other, vk, txt)
+        }
+    };
+
+    let mut down = json!({
+        "type": "rawKeyDown",
+        "key": key_name,
+        "code": code,
+        "windowsVirtualKeyCode": vk,
+        "nativeVirtualKeyCode": vk,
+    });
+    if let Some(t) = text {
+        down["text"] = Value::String(t.to_owned());
+        down["unmodifiedText"] = Value::String(t.to_owned());
+    }
+    conn.send_command(Some(session_id), "Input.dispatchKeyEvent", down, timeout)?;
+    if let Some(t) = text {
+        conn.send_command(
+            Some(session_id),
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "char",
+                "text": t,
+                "unmodifiedText": t,
+                "key": key_name,
+                "code": code,
+                "windowsVirtualKeyCode": vk,
+            }),
+            timeout,
+        )?;
+    }
+    conn.send_command(
+        Some(session_id),
+        "Input.dispatchKeyEvent",
+        json!({
+            "type": "keyUp",
+            "key": key_name,
+            "code": code,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+        }),
+        timeout,
+    )?;
+    Ok(())
+}
+
+fn fetch_bytes_in_session(
+    conn: &mut CdpConnection,
+    session_id: &str,
+    url: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, BrowserError> {
+    let url_lit = serde_json::to_string(url)?;
+    let expr = format!(
+        r#"(async () => {{
+            const resp = await fetch({url_lit});
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+            const buf = new Uint8Array(await resp.arrayBuffer());
+            let bin = '';
+            const chunk = 0x8000;
+            for (let i = 0; i < buf.length; i += chunk) {{
+                bin += String.fromCharCode.apply(null, buf.subarray(i, i + chunk));
+            }}
+            return btoa(bin);
+        }})()"#
+    );
+    let res = conn.send_command(
+        Some(session_id),
+        "Runtime.evaluate",
+        json!({
+            "expression": expr,
+            "returnByValue": true,
+            "awaitPromise": true
+        }),
+        timeout,
+    )?;
+    if let Some(exc) = res.get("exceptionDetails") {
+        let msg = exc
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("download fetch failed");
+        return Err(BrowserError::BackendFailure(format!(
+            "approved download failed: {msg}"
+        )));
+    }
+    let b64 = res
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            BrowserError::BackendFailure("download fetch returned empty payload".into())
+        })?;
+    BASE64.decode(b64).map_err(|err| {
+        BrowserError::BackendFailure(format!("failed decoding downloaded payload: {err}"))
+    })
+}
+
+fn set_file_input_files(
+    conn: &mut CdpConnection,
+    session_id: &str,
+    target_id: &str,
+    paths: &[String],
+    timeout: Duration,
+) -> Result<(), BrowserError> {
+    let doc = conn.send_command(
+        Some(session_id),
+        "DOM.getDocument",
+        json!({ "depth": 0 }),
+        timeout,
+    )?;
+    let root_node_id = doc
+        .get("root")
+        .and_then(|r| r.get("nodeId"))
+        .and_then(Value::as_i64)
+        .ok_or_else(|| {
+            BrowserError::BackendFailure("DOM.getDocument omitted root.nodeId".into())
+        })?;
+
+    let escaped = target_id.replace('\\', "\\\\").replace('"', "\\\"");
+    let selector = format!("[data-lilia-target-id=\"{escaped}\"]");
+    let q = conn.send_command(
+        Some(session_id),
+        "DOM.querySelector",
+        json!({ "nodeId": root_node_id, "selector": selector }),
+        timeout,
+    )?;
+    let node_id = q.get("nodeId").and_then(Value::as_i64).unwrap_or(0);
+    if node_id == 0 {
+        return Err(BrowserError::BackendFailure(format!(
+            "file input target `{target_id}` is no longer present in DOM"
+        )));
+    }
+    conn.send_command(
+        Some(session_id),
+        "DOM.setFileInputFiles",
+        json!({ "nodeId": node_id, "files": paths }),
+        timeout,
+    )?;
+    let target_lit = serde_json::to_string(target_id)?;
+    let _ = eval_json(
+        conn,
+        session_id,
+        &format!(
+            r#"(() => {{
+                const el = document.querySelector('[data-lilia-target-id="' + CSS.escape({target_lit}) + '"]');
+                if (el) el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                return true;
+            }})()"#
+        ),
+        timeout,
+    );
+    Ok(())
+}

@@ -2,7 +2,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lilia_platform::credential::CredentialEntry;
+use lilia_platform::credential::{
+    DEFAULT_CREDENTIAL_SERVICE, delete_secret, has_secret, read_secret, read_secret_in,
+    store_secret,
+};
 use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
 use mutsuki_agent_contracts::{CredentialRef, ProtocolError, ProtocolErrorClass};
@@ -12,7 +15,7 @@ use crate::HarnessError;
 use crate::engine::LiliaProviderConfig;
 
 pub const PROVIDERS_FILE_NAME: &str = "providers.json";
-pub const CREDENTIAL_SERVICE: &str = "liliacode";
+pub const CREDENTIAL_SERVICE: &str = DEFAULT_CREDENTIAL_SERVICE;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedEnvProvider {
@@ -201,11 +204,7 @@ pub fn store_provider_secret(credential_key: &str, secret: &str) -> Result<(), H
     if trimmed_secret.is_empty() {
         return Err(HarnessError::Agent("API secret must not be empty".into()));
     }
-    let entry = CredentialEntry::open(CREDENTIAL_SERVICE, trimmed_key)
-        .map_err(|err| HarnessError::Agent(err.to_string()))?;
-    entry
-        .write(trimmed_secret.as_bytes())
-        .map_err(|err| HarnessError::Agent(err.to_string()))
+    store_secret(trimmed_key, trimmed_secret).map_err(|err| HarnessError::Agent(err.to_string()))
 }
 
 pub fn delete_provider_secret(credential_key: &str) -> Result<(), HarnessError> {
@@ -214,18 +213,11 @@ pub fn delete_provider_secret(credential_key: &str) -> Result<(), HarnessError> 
         return Ok(());
     }
     validate_credential_key(trimmed_key)?;
-    let entry = CredentialEntry::open(CREDENTIAL_SERVICE, trimmed_key)
-        .map_err(|err| HarnessError::Agent(err.to_string()))?;
-    entry
-        .delete()
-        .map_err(|err| HarnessError::Agent(err.to_string()))
+    delete_secret(trimmed_key).map_err(|err| HarnessError::Agent(err.to_string()))
 }
 
 pub fn has_provider_credential(credential_key: &str) -> bool {
-    resolve_provider_credential(credential_key)
-        .ok()
-        .flatten()
-        .is_some()
+    has_secret(credential_key)
 }
 
 /// Validates and atomically persists a non-secret [`LiliaProviderProfile`] in `$LILIA_HOME/providers.json`.
@@ -297,33 +289,14 @@ pub fn set_default_provider_profile(
     Ok(profiles)
 }
 
-/// Resolves a secret from the OS keychain via [`lilia_platform::credential::CredentialEntry`].
+/// Resolves a secret from the OS keychain via [`lilia_platform::credential`].
 ///
 /// Returns `Ok(None)` when `credential_key` is empty or no entry is stored.
 pub fn resolve_provider_credential(credential_key: &str) -> Result<Option<String>, HarnessError> {
-    let trimmed_key = credential_key.trim();
-    if trimmed_key.is_empty() {
-        return Ok(None);
-    }
-    let entry = CredentialEntry::open(CREDENTIAL_SERVICE, trimmed_key)
-        .map_err(|err| HarnessError::Agent(err.to_string()))?;
-    let Some(bytes) = entry
-        .read()
-        .map_err(|err| HarnessError::Agent(err.to_string()))?
-    else {
-        return Ok(None);
-    };
-    let secret = String::from_utf8(bytes)
-        .map_err(|_| HarnessError::Agent("keychain credential is not valid UTF-8".into()))?;
-    let trimmed_secret = secret.trim();
-    if trimmed_secret.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(trimmed_secret.to_owned()))
-    }
+    read_secret(credential_key).map_err(|err| HarnessError::Agent(err.to_string()))
 }
 
-/// OS keychain-backed [`CredentialBroker`] using `lilia_platform::credential::CredentialEntry`.
+/// OS keychain-backed [`CredentialBroker`] using `lilia_platform::credential`.
 #[derive(Clone, Debug)]
 pub struct KeychainCredentialBroker {
     service: String,
@@ -349,22 +322,24 @@ impl CredentialBroker for KeychainCredentialBroker {
     fn resolve(&self, credential: CredentialRef) -> CredentialFuture {
         let service = self.service.clone();
         Box::pin(async move {
-            let entry =
-                CredentialEntry::open(&service, &credential.credential_id).map_err(|e| {
+            let secret = read_secret_in(&service, &credential.credential_id)
+                .map_err(|err| {
+                    let code = if err.code == "credential_invalid_utf8" {
+                        "agent.credential.invalid"
+                    } else {
+                        "agent.credential.unavailable"
+                    };
+                    let class = if err.retryable {
+                        ProtocolErrorClass::Retryable
+                    } else {
+                        ProtocolErrorClass::NonRetryable
+                    };
                     ProtocolError {
-                        code: "agent.credential.unavailable".into(),
-                        class: ProtocolErrorClass::NonRetryable,
-                        message: e.to_string(),
+                        code: code.into(),
+                        class,
+                        message: err.to_string(),
                         retry_after_ms: None,
                     }
-                })?;
-            let bytes = entry
-                .read()
-                .map_err(|e| ProtocolError {
-                    code: "agent.credential.unavailable".into(),
-                    class: ProtocolErrorClass::Retryable,
-                    message: e.to_string(),
-                    retry_after_ms: None,
                 })?
                 .ok_or_else(|| ProtocolError {
                     code: "agent.credential.unavailable".into(),
@@ -375,13 +350,7 @@ impl CredentialBroker for KeychainCredentialBroker {
                     ),
                     retry_after_ms: None,
                 })?;
-            let secret = String::from_utf8(bytes).map_err(|_| ProtocolError {
-                code: "agent.credential.invalid".into(),
-                class: ProtocolErrorClass::NonRetryable,
-                message: "stored credential is not valid UTF-8".into(),
-                retry_after_ms: None,
-            })?;
-            CredentialValue::new(secret.trim().to_owned())
+            CredentialValue::new(secret)
         })
     }
 }

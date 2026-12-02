@@ -1,0 +1,194 @@
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::config::{McpCredentialResolver, McpServerConfig, McpTransportConfig};
+use crate::error::McpError;
+use crate::protocol::{
+    MCP_PROTOCOL_VERSION, McpImplementation, McpInitializeResult, McpPromptDefinition,
+    McpPromptListPage, McpResourceDefinition, McpResourceListPage, McpToolCallResult,
+    McpToolDefinition, McpToolListPage,
+};
+use crate::transport::{McpTransport, StdioTransport, StreamableHttpTransport};
+
+const MAX_PAGINATION_PAGES: usize = 64;
+
+/// High-level MCP JSON-RPC 2.0 client supporting stdio and Streamable HTTP/SSE transports.
+pub struct McpClient {
+    server_name: String,
+    transport: Box<dyn McpTransport>,
+    default_timeout: Duration,
+    initialize_result: Mutex<Option<McpInitializeResult>>,
+}
+
+impl McpClient {
+    /// Connects to a configured MCP server, performs the `initialize` handshake, and sends
+    /// `notifications/initialized`.
+    pub fn connect(
+        config: &McpServerConfig,
+        credentials: Arc<dyn McpCredentialResolver>,
+    ) -> Result<Self, McpError> {
+        if !config.enabled {
+            return Err(McpError::ServerDisabled(config.name.clone()));
+        }
+        let timeout = Duration::from_millis(config.timeout_ms);
+        let transport: Box<dyn McpTransport> = match &config.transport {
+            McpTransportConfig::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            } => Box::new(StdioTransport::spawn(command, args, env, cwd.as_deref())?),
+            McpTransportConfig::Http {
+                url,
+                headers,
+                auth_credential_key,
+                auth_header,
+                auth_scheme,
+            } => Box::new(StreamableHttpTransport::new(
+                url.clone(),
+                headers.clone(),
+                auth_credential_key.clone(),
+                auth_header.clone(),
+                auth_scheme.clone(),
+                credentials,
+            )),
+        };
+
+        let client = Self::from_transport(config.name.clone(), transport, timeout);
+        client.initialize()?;
+        Ok(client)
+    }
+
+    pub fn from_transport(
+        server_name: impl Into<String>,
+        transport: Box<dyn McpTransport>,
+        default_timeout: Duration,
+    ) -> Self {
+        Self {
+            server_name: server_name.into(),
+            transport,
+            default_timeout,
+            initialize_result: Mutex::new(None),
+        }
+    }
+
+    pub fn server_name(&self) -> &str {
+        &self.server_name
+    }
+
+    pub fn initialize_info(&self) -> Option<McpInitializeResult> {
+        self.initialize_result
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Runs the MCP `initialize` handshake followed by `notifications/initialized`.
+    pub fn initialize(&self) -> Result<McpInitializeResult, McpError> {
+        let params = json!({
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {
+                "roots": { "listChanged": false },
+            },
+            "clientInfo": McpImplementation {
+                name: "LiliaCode".to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+            }
+        });
+        let value =
+            self.transport
+                .send_request("initialize", Some(params), self.default_timeout)?;
+        let parsed: McpInitializeResult = serde_json::from_value(value).map_err(|err| {
+            McpError::Protocol(format!("invalid MCP `initialize` response: {err}"))
+        })?;
+        self.transport
+            .send_notification("notifications/initialized", Some(json!({})))?;
+        if let Ok(mut guard) = self.initialize_result.lock() {
+            *guard = Some(parsed.clone());
+        }
+        Ok(parsed)
+    }
+
+    /// Calls `tools/list` (following `nextCursor` pagination when present).
+    pub fn list_tools(&self) -> Result<Vec<McpToolDefinition>, McpError> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let params = cursor.as_ref().map(|c| json!({ "cursor": c }));
+            let value = self
+                .transport
+                .send_request("tools/list", params, self.default_timeout)?;
+            let page: McpToolListPage = serde_json::from_value(value).map_err(|err| {
+                McpError::Protocol(format!("invalid MCP `tools/list` response: {err}"))
+            })?;
+            all.extend(page.tools);
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => cursor = Some(next),
+                _ => break,
+            }
+        }
+        Ok(all)
+    }
+
+    /// Calls `tools/call` on the MCP server with the given tool name and JSON arguments.
+    pub fn call_tool(&self, name: &str, arguments: Value) -> Result<McpToolCallResult, McpError> {
+        let params = json!({
+            "name": name,
+            "arguments": arguments,
+        });
+        let value =
+            self.transport
+                .send_request("tools/call", Some(params), self.default_timeout)?;
+        serde_json::from_value(value)
+            .map_err(|err| McpError::Protocol(format!("invalid MCP `tools/call` response: {err}")))
+    }
+
+    /// Calls `resources/list` (following `nextCursor` pagination when present).
+    pub fn list_resources(&self) -> Result<Vec<McpResourceDefinition>, McpError> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let params = cursor.as_ref().map(|c| json!({ "cursor": c }));
+            let value =
+                self.transport
+                    .send_request("resources/list", params, self.default_timeout)?;
+            let page: McpResourceListPage = serde_json::from_value(value).map_err(|err| {
+                McpError::Protocol(format!("invalid MCP `resources/list` response: {err}"))
+            })?;
+            all.extend(page.resources);
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => cursor = Some(next),
+                _ => break,
+            }
+        }
+        Ok(all)
+    }
+
+    /// Calls `prompts/list` (following `nextCursor` pagination when present).
+    pub fn list_prompts(&self) -> Result<Vec<McpPromptDefinition>, McpError> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let params = cursor.as_ref().map(|c| json!({ "cursor": c }));
+            let value =
+                self.transport
+                    .send_request("prompts/list", params, self.default_timeout)?;
+            let page: McpPromptListPage = serde_json::from_value(value).map_err(|err| {
+                McpError::Protocol(format!("invalid MCP `prompts/list` response: {err}"))
+            })?;
+            all.extend(page.prompts);
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => cursor = Some(next),
+                _ => break,
+            }
+        }
+        Ok(all)
+    }
+
+    /// Gracefully shuts down the underlying MCP transport.
+    pub fn shutdown(&self) -> Result<(), McpError> {
+        self.transport.shutdown()
+    }
+}

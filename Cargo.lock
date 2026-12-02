@@ -2236,6 +2236,7 @@ dependencies = [
  "nana-ui",
  "nana-ui-devtools",
  "nana-ui-platform",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -2252,9 +2253,12 @@ dependencies = [
  "lilia-plugin-browser",
  "lilia-plugin-coding",
  "lilia-plugin-creator",
+ "lilia-plugin-extensions",
+ "lilia-plugin-mcp",
  "lilia-plugin-ptc",
  "lilia-plugin-remote",
  "lilia-plugin-terminal",
+ "lilia-plugin-web",
  "lilia-plugin-workspace",
  "lilia-storage",
  "mutsuki-agent-adapter-anthropic",
@@ -2295,6 +2299,7 @@ dependencies = [
 name = "lilia-plugin-browser"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "lilia-contracts",
  "mutsuki-agent-contracts",
  "mutsuki-agent-sdk",
@@ -2312,6 +2317,7 @@ name = "lilia-plugin-coding"
 version = "0.1.0"
 dependencies = [
  "lilia-plugin-workspace",
+ "lilia-storage",
  "mutsuki-agent-contracts",
  "mutsuki-agent-sdk",
  "mutsuki-runtime-contracts",
@@ -2320,6 +2326,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.20",
+ "tree-sitter",
+ "tree-sitter-go",
+ "tree-sitter-javascript",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
+ "url",
 ]
 
 [[package]]
@@ -2340,6 +2353,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "lilia-plugin-extensions"
+version = "0.1.0"
+dependencies = [
+ "lilia-plugin-workspace",
+ "lilia-storage",
+ "mutsuki-agent-contracts",
+ "mutsuki-agent-sdk",
+ "mutsuki-runtime-contracts",
+ "mutsuki-runtime-sdk",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "lilia-plugin-mcp"
+version = "0.1.0"
+dependencies = [
+ "lilia-platform",
+ "lilia-storage",
+ "mutsuki-agent-contracts",
+ "mutsuki-agent-sdk",
+ "mutsuki-runtime-contracts",
+ "mutsuki-runtime-sdk",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "url",
+]
+
+[[package]]
 name = "lilia-plugin-ptc"
 version = "0.1.0"
 dependencies = [
@@ -2349,10 +2397,13 @@ dependencies = [
  "mutsuki-agent-services",
  "mutsuki-runtime-contracts",
  "mutsuki-runtime-sdk",
+ "rquickjs",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.20",
+ "tokio",
  "uuid",
 ]
 
@@ -2388,6 +2439,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "lilia-plugin-web"
+version = "0.1.0"
+dependencies = [
+ "lilia-platform",
+ "lilia-storage",
+ "mutsuki-agent-contracts",
+ "mutsuki-agent-sdk",
+ "mutsuki-runtime-contracts",
+ "mutsuki-runtime-sdk",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "url",
+]
+
+[[package]]
 name = "lilia-plugin-workspace"
 version = "0.1.0"
 dependencies = [
@@ -2405,8 +2474,11 @@ dependencies = [
 name = "lilia-service-bin"
 version = "0.1.0"
 dependencies = [
+ "lilia-contracts",
  "lilia-harness",
+ "lilia-platform",
  "lilia-storage",
+ "rusqlite",
  "serde_json",
  "tempfile",
 ]
@@ -4638,6 +4710,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
+name = "relative-path"
+version = "2.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "860463dbb4c1d8d2df5b9938771d671ec6f30a8acea945add969ad74987b2ff0"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4792,6 +4873,35 @@ dependencies = [
  "libc",
  "rtoolbox",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rquickjs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a4dcc7db1e888829a16605ecec1c3a9a77aced8f768f2edd8206aabfeeef5eb"
+dependencies = [
+ "rquickjs-core",
+]
+
+[[package]]
+name = "rquickjs-core"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e1d41096cc0f517c0549e590c4aeca7ddde905b5e8db4a30b184210378f5bc5"
+dependencies = [
+ "hashbrown 0.17.1",
+ "relative-path",
+ "rquickjs-sys",
+]
+
+[[package]]
+name = "rquickjs-sys"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -5121,6 +5231,7 @@ version = "1.0.151"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
 dependencies = [
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -5340,6 +5451,12 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "streaming-iterator"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b2231b7c3057d5e4ad0156fb3dc807d900806020c5ffa3ee6ff2c8c76fb8520"
 
 [[package]]
 name = "strict-num"
@@ -5821,6 +5938,76 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
+]
+
+[[package]]
+name = "tree-sitter"
+version = "0.25.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78f873475d258561b06f1c595d93308a7ed124d9977cb26b148c2084a4a3cc87"
+dependencies = [
+ "cc",
+ "regex",
+ "regex-syntax",
+ "serde_json",
+ "streaming-iterator",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-go"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c8560a4d2f835cc0d4d2c2e03cbd0dde2f6114b43bc491164238d333e28b16ea"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-javascript"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68204f2abc0627a90bdf06e605f5c470aa26fdcb2081ea553a04bdad756693f5"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-language"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
+
+[[package]]
+name = "tree-sitter-python"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6bf85fd39652e740bf60f46f4cda9492c3a9ad75880575bf14960f775cb74a1c"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-rust"
+version = "0.24.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "439e577dbe07423ec2582ac62c7531120dbfccfa6e5f92406f93dd271a120e45"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-typescript"
+version = "0.23.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c5f76ed8d947a75cc446d5fccd8b602ebf0cde64ccf2ffa434d873d7a575eff"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
 ]
 
 [[package]]

@@ -350,9 +350,10 @@ pub(crate) fn row_action(icon: Icon, label: &'static str) -> IconButton {
 fn actions_row(row: &TimelineEntryRow, reveal: Reveal, trailing: bool) -> impl IntoView {
     let quote_id = row.id.clone();
     let copy_id = row.id.clone();
+    let edit_id = row.id.clone();
     let retry_id = row.id.clone();
     let regen_id = row.id.clone();
-    let edit_id = row.id.clone();
+    let fork_id = row.id.clone();
 
     let quote = widget(row_action(tabler::QUOTE, "引用"))
         .visible(row.can_copy)
@@ -379,6 +380,11 @@ fn actions_row(row: &TimelineEntryRow, reveal: Reveal, trailing: bool) -> impl I
         .on_cx(move |_, _: &Activate, cx| {
             cx.dispatch_program_all(DesktopMessage::TimelineRegenerate(regen_id.clone()));
         });
+    let fork = widget(row_action(tabler::GIT_FORK, "从此处分叉会话"))
+        .visible(row.can_branch)
+        .on_cx(move |_, _: &Activate, cx| {
+            cx.dispatch_program_all(DesktopMessage::TimelineFork(fork_id.clone()));
+        });
 
     let mut bar = Stack::row(2.0).align(AlignSpec::Center);
     if trailing {
@@ -392,5 +398,5 @@ fn actions_row(row: &TimelineEntryRow, reveal: Reveal, trailing: bool) -> impl I
                 .clone()
                 .with_layout(|layout| layout.opacity = Some(opacity));
         })
-        .children((quote, copy, edit, retry, regenerate))
+        .children((quote, copy, edit, retry, regenerate, fork))
 }

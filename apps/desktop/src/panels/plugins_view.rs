@@ -2,17 +2,19 @@ use std::sync::Arc;
 
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, button, empty_state, settings_row, status_badge, text,
-    text_input, when, widget,
+    IntoView, Store, StoreList, StorePath, button, empty_state, settings_row, status_badge, switch,
+    text, text_input, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, LengthSpec, SemanticColorRole, SettingsGroup, Stack, StatusTone, Text,
+    Activate, AlignSpec, Button, ControlSize, LengthSpec, SemanticColorRole, SettingsGroup, Stack,
+    StatusTone, Text, TextInput, ToggleChanged,
 };
 use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
 
-use crate::panels::{CHAT_CONTENT_MAX_WIDTH, settings_card, vertical_fill_scroll};
+use crate::panels::{CHAT_CONTENT_MAX_WIDTH, pill_button, settings_card, vertical_fill_scroll};
 use crate::store::{
-    ContextProviderRowStoreFields, RuntimeScopeRowStoreFields, RuntimeToolRowStoreFields,
+    ComposerSkillRowStoreFields, ContextProviderRowStoreFields, HookRuleRowStoreFields,
+    McpServerRowStoreFields, RuntimeScopeRowStoreFields, RuntimeToolRowStoreFields,
     UserPluginRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
     mode_label_zh,
 };
@@ -326,6 +328,10 @@ pub fn build_plugins_view(store: Store<WorkbenchStore>) -> impl IntoView {
         )),
     );
 
+    let mcp_card = build_mcp_management_card(store);
+    let skills_card = build_skills_management_card(store);
+    let hooks_card = build_hooks_management_card(store);
+
     let centered_column = widget(
         Stack::column(space::XXXL)
             .padding_xy(space::PAGE, space::PAGE)
@@ -337,7 +343,15 @@ pub fn build_plugins_view(store: Store<WorkbenchStore>) -> impl IntoView {
             })
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((header, extensions_card, scaffold_card, runtime_card));
+    .children((
+        header,
+        mcp_card,
+        skills_card,
+        hooks_card,
+        extensions_card,
+        scaffold_card,
+        runtime_card,
+    ));
 
     let scroll_content = widget(
         Stack::column(0.0)
@@ -349,4 +363,434 @@ pub fn build_plugins_view(store: Store<WorkbenchStore>) -> impl IntoView {
 
     widget(Stack::fill_column(0.0).min_width(LengthSpec::Px(0.0)))
         .children(widget(vertical_fill_scroll("插件与扩展")).children(scroll_content))
+}
+
+fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
+    let server_list = widget(Stack::column(space::LG).min_width(LengthSpec::Px(0.0))).children((
+        when(
+            move || store.mcp_servers().is_empty(),
+            || {
+                empty_state("暂未配置 MCP 服务器")
+                    .message(Some(Arc::from(
+                        "在下方添加本地命令行或远程 HTTP MCP 服务，即可接入外部工具。",
+                    )))
+                    .compact(true)
+            },
+        ),
+        store
+            .mcp_servers()
+            .keyed(|row| format!("{}:{}", row.scope, row.name))
+            .each(|row| {
+                let toggle_name = row.name().get_untracked();
+                let toggle_scope = row.scope().get_untracked();
+                let edit_name = toggle_name.clone();
+                let del_name = toggle_name.clone();
+                let del_scope = toggle_scope.clone();
+                widget(
+                    Stack::column(space::XS)
+                        .padding_xy(space::XXL, space::XL)
+                        .surface(SemanticColorRole::Subtle)
+                        .border(SemanticColorRole::BorderSoft, 1.0)
+                        .radius(RadiusTier::Md)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    widget(
+                        Stack::bar(space::XS)
+                            .wrap(true)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        text(row.name()).foreground(Some(SemanticColorRole::Text)),
+                        status_badge(move || Arc::<str>::from(row.transport().get()))
+                            .tone(StatusTone::Info)
+                            .compact(true),
+                        status_badge(move || {
+                            if row.scope().get() == "project" {
+                                Arc::from("项目")
+                            } else {
+                                Arc::from("全局")
+                            }
+                        })
+                        .tone(StatusTone::Neutral)
+                        .compact(true),
+                        widget(Stack::spacer()),
+                        switch("").checked(move || row.enabled().get()).on_cx(
+                            move |_, ev: &ToggleChanged, cx| {
+                                cx.dispatch_program_all(DesktopMessage::ToggleMcpServer {
+                                    name: toggle_name.clone(),
+                                    scope: toggle_scope.clone(),
+                                    enabled: ev.checked,
+                                });
+                            },
+                        ),
+                        widget(
+                            Button::new("编辑")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::EditMcpServer(
+                                edit_name.clone(),
+                            ));
+                        }),
+                        widget(
+                            Button::new("删除")
+                                .kind(ButtonKind::Danger)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::DeleteMcpServer {
+                                name: del_name.clone(),
+                                scope: del_scope.clone(),
+                            });
+                        }),
+                    )),
+                    text(row.target_summary()).foreground(Some(SemanticColorRole::Muted)),
+                ))
+            })
+            .gap(space::LG),
+    ));
+
+    let transport_pills = widget(Stack::row(space::XS)).children((
+        widget(pill_button("命令行 (Stdio)", ButtonKind::Subtle))
+            .kind(move || {
+                if store.draft_mcp_transport().get() != "http" {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Subtle
+                }
+            })
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(DesktopMessage::SetDraftMcpTransport("stdio"));
+            }),
+        widget(pill_button("远程 HTTP / SSE", ButtonKind::Subtle))
+            .kind(move || {
+                if store.draft_mcp_transport().get() == "http" {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Subtle
+                }
+            })
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(DesktopMessage::SetDraftMcpTransport("http"));
+            }),
+    ));
+
+    let stdio_fields = when(
+        move || store.draft_mcp_transport().get() != "http",
+        move || {
+            widget(Stack::column(space::SM).min_width(LengthSpec::Px(0.0))).children((
+                text_input()
+                    .placeholder("启动命令（如 npx、uvx 或可执行文件路径）")
+                    .model(store.draft_mcp_command()),
+                text_input()
+                    .placeholder(
+                        "命令参数（空格分隔，如 -y @modelcontextprotocol/server-filesystem .）",
+                    )
+                    .model(store.draft_mcp_args()),
+            ))
+        },
+    );
+
+    let http_fields = when(
+        move || store.draft_mcp_transport().get() == "http",
+        move || {
+            widget(Stack::column(space::SM).min_width(LengthSpec::Px(0.0))).children((
+                text_input()
+                    .placeholder("服务地址（如 https://mcp.example.com/sse）")
+                    .model(store.draft_mcp_url()),
+                widget(TextInput::new("").secure(true))
+                    .placeholder("认证令牌（可选，保存至系统钥匙串）")
+                    .model(store.draft_mcp_auth_token()),
+            ))
+        },
+    );
+
+    widget(settings_card("MCP 外部工具服务")).children(
+        widget(SettingsGroup::new()).children((
+            settings_row("已配置服务")
+                .hint("支持全局与项目级 MCP 工具服务，可随时启停或移除")
+                .divided(true)
+                .stacked(true)
+                .control(server_list),
+            settings_row("新增或编辑服务").stacked(true).control(
+                widget(Stack::column(space::SM).min_width(LengthSpec::Px(0.0))).children((
+                    text_input()
+                        .placeholder("服务名称（如 filesystem、github）")
+                        .model(store.draft_mcp_name()),
+                    transport_pills,
+                    stdio_fields,
+                    http_fields,
+                    widget(
+                        Stack::bar(space::SM)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        switch("调用前需用户审批").model(store.draft_mcp_requires_approval()),
+                        widget(Stack::spacer()),
+                        button("保存 MCP 服务")
+                            .kind(ButtonKind::Primary)
+                            .disabled(move || store.draft_mcp_name().get().trim().is_empty())
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::SaveMcpServer);
+                            }),
+                    )),
+                )),
+            ),
+        )),
+    )
+}
+
+fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
+    let skills_list = widget(Stack::column(space::MD).min_width(LengthSpec::Px(0.0))).children((
+        when(
+            move || store.discovered_skills().is_empty(),
+            || {
+                empty_state("暂未发现技能包")
+                    .message(Some(Arc::from(
+                        "创建全局技能或打开包含技能目录的项目后，可在对话框输入 / 快速调用。",
+                    )))
+                    .compact(true)
+            },
+        ),
+        store
+            .discovered_skills()
+            .keyed(|skill| format!("{}:{}", skill.source, skill.name))
+            .each(|skill| {
+                let use_name = skill.name().get_untracked();
+                let del_name = use_name.clone();
+                let is_global = skill.source().get_untracked() == "全局";
+                widget(
+                    Stack::column(space::XXS)
+                        .padding_xy(space::XXL, space::LG)
+                        .surface(SemanticColorRole::Subtle)
+                        .border(SemanticColorRole::BorderSoft, 1.0)
+                        .radius(RadiusTier::Md)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    widget(
+                        Stack::bar(space::XS)
+                            .wrap(true)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        text(move || format!("/{}", skill.name().get()))
+                            .foreground(Some(SemanticColorRole::Accent)),
+                        status_badge(move || Arc::<str>::from(skill.source().get()))
+                            .tone(StatusTone::Neutral)
+                            .compact(true),
+                        widget(Stack::spacer()),
+                        widget(
+                            Button::new("在对话中使用")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::UseSkillInComposer(
+                                use_name.clone(),
+                            ));
+                        }),
+                        when(
+                            move || is_global,
+                            move || {
+                                let name = del_name.clone();
+                                widget(
+                                    Button::new("删除")
+                                        .kind(ButtonKind::Danger)
+                                        .size(ControlSize::Small),
+                                )
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::DeleteGlobalSkill(
+                                            name.clone(),
+                                        ));
+                                    },
+                                )
+                            },
+                        ),
+                    )),
+                    text(skill.description()).foreground(Some(SemanticColorRole::Muted)),
+                ))
+            })
+            .gap(space::MD),
+    ));
+
+    widget(settings_card("技能管理 (Skills)")).children(
+        widget(SettingsGroup::new()).children((
+            settings_row("已发现技能")
+                .hint("自动扫描全局与当前工作区技能，支持在输入框输入 / 触发")
+                .divided(true)
+                .stacked(true)
+                .control(skills_list),
+            settings_row("新建全局技能").stacked(true).control(
+                widget(Stack::column(space::SM).min_width(LengthSpec::Px(0.0))).children((
+                    text_input()
+                        .placeholder("技能名称（如 code-review）")
+                        .model(store.draft_skill_name()),
+                    text_input()
+                        .placeholder("一句话简介")
+                        .model(store.draft_skill_description()),
+                    text_input()
+                        .placeholder("技能指令正文（调用该技能时注入的说明）")
+                        .model(store.draft_skill_body()),
+                    widget(Stack::bar(space::SM).justify(nana_ui::runtime::JustifySpec::End))
+                        .children(
+                            button("创建全局技能")
+                                .kind(ButtonKind::Primary)
+                                .disabled(move || {
+                                    store.draft_skill_name().get().trim().is_empty()
+                                        || store.draft_skill_body().get().trim().is_empty()
+                                })
+                                .on_cx(|_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::CreateGlobalSkill);
+                                }),
+                        ),
+                )),
+            ),
+        )),
+    )
+}
+
+fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
+    const HOOK_EVENTS: [&str; 4] = ["PreToolUse", "PostToolUse", "SessionStart", "TurnEnd"];
+
+    let hook_list = widget(Stack::column(space::MD).min_width(LengthSpec::Px(0.0))).children((
+        when(
+            move || store.hook_rules().is_empty(),
+            || {
+                empty_state("暂未配置生命周期 Hook")
+                    .message(Some(Arc::from(
+                        "添加 Hook 规则可在工具执行前后或会话节点运行自定义检查脚本。",
+                    )))
+                    .compact(true)
+            },
+        ),
+        store
+            .hook_rules()
+            .keyed(|rule| format!("{}:{}", rule.scope, rule.id))
+            .each(|rule| {
+                let toggle_id = rule.id().get_untracked();
+                let toggle_scope = rule.scope().get_untracked();
+                let del_id = toggle_id.clone();
+                let del_scope = toggle_scope.clone();
+                widget(
+                    Stack::column(space::XXS)
+                        .padding_xy(space::XXL, space::LG)
+                        .surface(SemanticColorRole::Subtle)
+                        .border(SemanticColorRole::BorderSoft, 1.0)
+                        .radius(RadiusTier::Md)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    widget(
+                        Stack::bar(space::XS)
+                            .wrap(true)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        text(rule.id()).foreground(Some(SemanticColorRole::Text)),
+                        status_badge(move || Arc::<str>::from(rule.event().get()))
+                            .tone(StatusTone::Info)
+                            .compact(true),
+                        status_badge(move || Arc::<str>::from(rule.matcher().get()))
+                            .tone(StatusTone::Neutral)
+                            .compact(true),
+                        widget(Stack::spacer()),
+                        switch("").checked(move || rule.enabled().get()).on_cx(
+                            move |_, ev: &ToggleChanged, cx| {
+                                cx.dispatch_program_all(DesktopMessage::ToggleHookRule {
+                                    id: toggle_id.clone(),
+                                    scope: toggle_scope.clone(),
+                                    enabled: ev.checked,
+                                });
+                            },
+                        ),
+                        widget(
+                            Button::new("删除")
+                                .kind(ButtonKind::Danger)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::DeleteHookRule {
+                                id: del_id.clone(),
+                                scope: del_scope.clone(),
+                            });
+                        }),
+                    )),
+                    text(move || {
+                        let args = rule.args_text().get();
+                        if args.is_empty() {
+                            rule.command().get()
+                        } else {
+                            format!("{} {args}", rule.command().get())
+                        }
+                    })
+                    .foreground(Some(SemanticColorRole::Muted)),
+                ))
+            })
+            .gap(space::MD),
+    ));
+
+    let event_pills = widget(Stack::row(space::XS).wrap(true)).with(|row| {
+        for ev in HOOK_EVENTS {
+            row.add(
+                widget(pill_button(ev, ButtonKind::Subtle))
+                    .kind(move || {
+                        if store.draft_hook_event().get() == ev {
+                            ButtonKind::Selected
+                        } else {
+                            ButtonKind::Subtle
+                        }
+                    })
+                    .on_cx(move |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::SetDraftHookEvent(ev));
+                    }),
+            );
+        }
+    });
+
+    widget(settings_card("生命周期 Hooks")).children(
+        widget(SettingsGroup::new()).children((
+            settings_row("已配置规则")
+                .hint("拦截工具调用或监听会话生命周期事件")
+                .divided(true)
+                .stacked(true)
+                .control(hook_list),
+            settings_row("新增 Hook 规则").stacked(true).control(
+                widget(Stack::column(space::SM).min_width(LengthSpec::Px(0.0))).children((
+                    text_input()
+                        .placeholder("规则标识（如 block-force-push）")
+                        .model(store.draft_hook_id()),
+                    event_pills,
+                    text_input()
+                        .placeholder("工具匹配规则（如 terminal.* 或 *）")
+                        .model(store.draft_hook_matcher()),
+                    text_input()
+                        .placeholder("执行命令（如 python 或脚本路径）")
+                        .model(store.draft_hook_command()),
+                    text_input()
+                        .placeholder("命令参数（空格分隔，可选）")
+                        .model(store.draft_hook_args()),
+                    widget(Stack::bar(space::SM).justify(nana_ui::runtime::JustifySpec::End))
+                        .children(
+                            button("添加 Hook 规则")
+                                .kind(ButtonKind::Primary)
+                                .disabled(move || {
+                                    store.draft_hook_id().get().trim().is_empty()
+                                        || store.draft_hook_command().get().trim().is_empty()
+                                })
+                                .on_cx(|_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::SaveHookRule);
+                                }),
+                        ),
+                )),
+            ),
+        )),
+    )
 }

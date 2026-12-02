@@ -983,6 +983,95 @@ class RemoteHttpClientTest {
         assertEquals("second", result.getJSONObject("answers").getJSONObject("choice").getString("value"))
     }
 
+    @Test
+    fun pairPersistsIssuedAuthTokenAndDispatchSendsBearerAndHmacHeaders() = runBlocking {
+        val capturedAuth = AtomicReference<String>()
+        val capturedTs = AtomicReference<String>()
+        val capturedSig = AtomicReference<String>()
+        val capturedDevice = AtomicReference<String>()
+        val capturedBody = AtomicReference<String>()
+        val server = startBridge { exchange ->
+            when (exchange.requestURI.path) {
+                "/pair" -> exchange.respond(
+                    """
+                    {
+                      "ok": true,
+                      "device": { "deviceId": "android-device-1", "deviceName": "Pixel", "pairedAtUnixMs": 1, "lastSeenUnixMs": 1 },
+                      "authToken": "lilia_rt_test_secret_token_0123456789"
+                    }
+                    """.trimIndent(),
+                )
+                "/dispatch" -> {
+                    capturedAuth.set(exchange.requestHeaders.getFirst("Authorization"))
+                    capturedTs.set(exchange.requestHeaders.getFirst("X-Lilia-Timestamp"))
+                    capturedSig.set(exchange.requestHeaders.getFirst("X-Lilia-Signature"))
+                    capturedDevice.set(exchange.requestHeaders.getFirst("X-Lilia-Device-Id"))
+                    capturedBody.set(exchange.requestBody.reader(Charsets.UTF_8).readText())
+                    exchange.respond("""{ "ok": true, "payload": { "type": "tasks.list", "tasks": [] } }""")
+                }
+                else -> exchange.respond("""{ "ok": false, "error": { "code": "notFound", "message": "not found", "retryable": false } }""", 404)
+            }
+        }
+
+        val ticket = RemotePairingTicket(
+            protocolVersion = 1,
+            ticketId = "ticket-1",
+            challenge = "challenge-1",
+            endpointId = "pc-endpoint",
+            pcName = "Desk",
+            bridgeUrl = bridgeUrl(server),
+            rawUri = "lilia-remote://pair?v=1",
+        )
+        val client = RemoteHttpClient(FakeDeviceStore())
+        val paired = client.pair(ticket).getOrThrow()
+        assertEquals("lilia_rt_test_secret_token_0123456789", paired.authToken)
+
+        client.listTasks(paired).getOrThrow()
+        assertEquals("Bearer lilia_rt_test_secret_token_0123456789", capturedAuth.get())
+        assertEquals("android-device-1", capturedDevice.get())
+        assertTrue(capturedTs.get().toLong() > 0L)
+        assertTrue(capturedSig.get().startsWith("sha256="))
+        assertEquals(64 + "sha256=".length, capturedSig.get().length)
+        assertTrue(capturedBody.get().contains("tasks.list"))
+    }
+
+    @Test
+    fun streamEventsAuthenticatesAndParsesSseFrames() = runBlocking {
+        val capturedAuth = AtomicReference<String>()
+        val server = startBridge { exchange ->
+            assertEquals("GET", exchange.requestMethod)
+            assertEquals("/events", exchange.requestURI.path)
+            capturedAuth.set(exchange.requestHeaders.getFirst("Authorization"))
+            val body = (
+                "event: connected\n" +
+                    "data: {\"deviceId\":\"android-device-1\"}\n\n" +
+                    ": keep-alive\n\n" +
+                    "id: 7\n" +
+                    "event: task.updated\n" +
+                    "data: {\"taskId\":\"task-9\",\"status\":\"running\"}\n\n"
+                ).toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+
+        val pc = savedPc(server).copy(authToken = "lilia_rt_sse_token")
+        val received = mutableListOf<RemoteSseEvent>()
+        RemoteHttpClient(FakeDeviceStore())
+            .streamEvents(pc, taskId = "task-9") { ev ->
+                received.add(ev)
+                received.size < 2
+            }
+            .getOrThrow()
+
+        assertEquals("Bearer lilia_rt_sse_token", capturedAuth.get())
+        assertEquals(2, received.size)
+        assertEquals("connected", received[0].eventType)
+        assertEquals("7", received[1].id)
+        assertEquals("task.updated", received[1].eventType)
+        assertTrue(received[1].data.contains("task-9"))
+    }
+
     private fun startBridge(handler: (HttpExchange) -> Unit): HttpServer {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/") { exchange ->
@@ -1033,13 +1122,14 @@ class RemoteHttpClientTest {
 
         override fun deviceEndpointId(): String = "android-device-1"
 
-        override fun savePairing(ticket: RemotePairingTicket): SavedPc = SavedPc(
+        override fun savePairing(ticket: RemotePairingTicket, authToken: String): SavedPc = SavedPc(
             endpointId = ticket.endpointId,
             displayName = ticket.pcName,
             protocolVersion = ticket.protocolVersion,
             pairingUri = ticket.rawUri,
             bridgeUrl = ticket.bridgeUrl,
             lastActiveAt = 1710000000000,
+            authToken = authToken,
         )
 
         override fun markActivePcSeen(pc: SavedPc, now: Long): SavedPc {

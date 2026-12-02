@@ -1,0 +1,837 @@
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use lilia_storage::LiliaDataPaths;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::error::ExtensionsError;
+
+pub const HOOKS_CONFIG_FILE_NAME: &str = "hooks.json";
+pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 10_000;
+pub const MAX_HOOK_OUTPUT_BYTES: usize = 128 * 1024;
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const TIMEOUT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(200);
+
+const SECRET_SUBSTRINGS: &[&str] = &["API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL"];
+const SECRET_PREFIXES: &[&str] = &[
+    "AWS_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "DEEPSEEK_",
+    "GH_",
+    "GITHUB_",
+];
+
+/// Lifecycle events intercepted by the LiliaCode Hooks engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HookEvent {
+    #[serde(alias = "pre_tool_use")]
+    PreToolUse,
+    #[serde(alias = "post_tool_use")]
+    PostToolUse,
+    #[serde(alias = "session_start")]
+    SessionStart,
+    #[serde(alias = "turn_end")]
+    TurnEnd,
+}
+
+impl HookEvent {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreToolUse => "PreToolUse",
+            Self::PostToolUse => "PostToolUse",
+            Self::SessionStart => "SessionStart",
+            Self::TurnEnd => "TurnEnd",
+        }
+    }
+}
+
+/// Origin scope for a lifecycle hook rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookScope {
+    Global,
+    Project,
+}
+
+/// Strategy used to match tool/event target names against a hook rule.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookMatcherKind {
+    Exact,
+    #[default]
+    Glob,
+    Regex,
+}
+
+/// A single configured lifecycle hook rule loaded from `hooks.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookRule {
+    pub id: String,
+    pub event: HookEvent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    #[serde(default)]
+    pub matcher_kind: HookMatcherKind,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_hook_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    #[serde(default = "default_global_scope", skip_serializing)]
+    pub scope: HookScope,
+}
+
+impl HookRule {
+    pub fn normalized(mut self) -> Result<Self, ExtensionsError> {
+        self.id = self.id.trim().to_owned();
+        if self.id.is_empty() {
+            return Err(ExtensionsError::InvalidHookConfig(
+                "hook `id` must not be empty".into(),
+            ));
+        }
+        self.command = self.command.trim().to_owned();
+        if self.command.is_empty() || self.command.contains('\0') {
+            return Err(ExtensionsError::InvalidHookConfig(format!(
+                "hook `{}` requires a non-empty command",
+                self.id
+            )));
+        }
+        if self.timeout_ms == 0 {
+            return Err(ExtensionsError::InvalidHookConfig(format!(
+                "hook `{}` timeout_ms must be greater than zero",
+                self.id
+            )));
+        }
+        if let Some(raw_matcher) = self.matcher.as_mut() {
+            *raw_matcher = raw_matcher.trim().to_owned();
+            if raw_matcher.is_empty() {
+                self.matcher = None;
+            }
+        }
+        // Validate regex syntax eagerly so bad configs fail loud on load.
+        let _ = compile_matcher(self.matcher.as_deref(), self.matcher_kind)?;
+        Ok(self)
+    }
+
+    /// Returns `true` if this hook matches `target` (typically the tool name for tool events).
+    pub fn matches(&self, target: Option<&str>) -> Result<bool, ExtensionsError> {
+        let compiled = compile_matcher(self.matcher.as_deref(), self.matcher_kind)?;
+        Ok(compiled.is_match(target))
+    }
+}
+
+enum CompiledMatcher {
+    Any,
+    Exact(String),
+    Glob(String),
+    Regex(Regex),
+}
+
+impl CompiledMatcher {
+    fn is_match(&self, target: Option<&str>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Exact(expected) => target.is_some_and(|t| t == expected),
+            Self::Glob(pattern) => target.is_some_and(|t| glob_matches(pattern, t)),
+            Self::Regex(regex) => target.is_some_and(|t| regex.is_match(t)),
+        }
+    }
+}
+
+fn compile_matcher(
+    matcher: Option<&str>,
+    kind: HookMatcherKind,
+) -> Result<CompiledMatcher, ExtensionsError> {
+    let Some(raw) = matcher else {
+        return Ok(CompiledMatcher::Any);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return Ok(CompiledMatcher::Any);
+    }
+    if let Some(regex_body) = trimmed.strip_prefix("regex:") {
+        let compiled = Regex::new(regex_body).map_err(|err| ExtensionsError::InvalidMatcher {
+            pattern: trimmed.to_owned(),
+            reason: err.to_string(),
+        })?;
+        return Ok(CompiledMatcher::Regex(compiled));
+    }
+    match kind {
+        HookMatcherKind::Exact => Ok(CompiledMatcher::Exact(trimmed.to_owned())),
+        HookMatcherKind::Glob => Ok(CompiledMatcher::Glob(trimmed.to_owned())),
+        HookMatcherKind::Regex => {
+            let compiled = Regex::new(trimmed).map_err(|err| ExtensionsError::InvalidMatcher {
+                pattern: trimmed.to_owned(),
+                reason: err.to_string(),
+            })?;
+            Ok(CompiledMatcher::Regex(compiled))
+        }
+    }
+}
+
+/// Simple `*` / `?` wildcard glob matching without backtracking blowup.
+pub fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(star) = star_idx {
+            pi = star + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct HooksConfigFile {
+    #[serde(default)]
+    hooks: Vec<HookRule>,
+}
+
+/// Manages `$LILIA_HOME/config/hooks.json` and `<workspace>/.lilia/hooks.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookConfigStore {
+    lilia_home: PathBuf,
+    workspace_root: Option<PathBuf>,
+}
+
+impl HookConfigStore {
+    pub fn new(lilia_home: impl Into<PathBuf>, workspace_root: Option<PathBuf>) -> Self {
+        Self {
+            lilia_home: lilia_home.into(),
+            workspace_root,
+        }
+    }
+
+    pub fn from_data_paths(paths: &LiliaDataPaths, workspace_root: Option<PathBuf>) -> Self {
+        Self::new(paths.home().to_path_buf(), workspace_root)
+    }
+
+    pub fn global_config_path(&self) -> PathBuf {
+        self.lilia_home.join("config").join(HOOKS_CONFIG_FILE_NAME)
+    }
+
+    pub fn project_config_path(&self) -> Option<PathBuf> {
+        self.workspace_root
+            .as_ref()
+            .map(|root| root.join(".lilia").join(HOOKS_CONFIG_FILE_NAME))
+    }
+
+    pub fn path_for_scope(&self, scope: HookScope) -> Result<PathBuf, ExtensionsError> {
+        match scope {
+            HookScope::Global => Ok(self.global_config_path()),
+            HookScope::Project => self.project_config_path().ok_or_else(|| {
+                ExtensionsError::InvalidHookConfig(
+                    "project hooks scope requires an active workspace_root".into(),
+                )
+            }),
+        }
+    }
+
+    pub fn load_scope(&self, scope: HookScope) -> Result<Vec<HookRule>, ExtensionsError> {
+        let path = self.path_for_scope(scope)?;
+        let file = read_hooks_file(&path)?;
+        let mut rules = Vec::with_capacity(file.hooks.len());
+        for mut rule in file.hooks {
+            rule.scope = scope;
+            rules.push(rule.normalized()?);
+        }
+        Ok(rules)
+    }
+
+    /// Merges global and project hooks; project hooks with the same `id` override global hooks.
+    pub fn load_merged(&self) -> Result<Vec<HookRule>, ExtensionsError> {
+        let mut merged = self.load_scope(HookScope::Global)?;
+        if self.project_config_path().is_some() {
+            for project_rule in self.load_scope(HookScope::Project)? {
+                if let Some(existing) = merged.iter_mut().find(|r| r.id == project_rule.id) {
+                    *existing = project_rule;
+                } else {
+                    merged.push(project_rule);
+                }
+            }
+        }
+        Ok(merged)
+    }
+
+    pub fn upsert_hook(
+        &self,
+        scope: HookScope,
+        mut rule: HookRule,
+    ) -> Result<Vec<HookRule>, ExtensionsError> {
+        rule.scope = scope;
+        let rule = rule.normalized()?;
+        let path = self.path_for_scope(scope)?;
+        let mut file = read_hooks_file(&path)?;
+        if let Some(existing) = file.hooks.iter_mut().find(|r| r.id == rule.id) {
+            *existing = rule;
+        } else {
+            file.hooks.push(rule);
+        }
+        write_hooks_file(&path, &file)?;
+        self.load_merged()
+    }
+
+    pub fn remove_hook(&self, scope: HookScope, id: &str) -> Result<bool, ExtensionsError> {
+        let path = self.path_for_scope(scope)?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        let mut file = read_hooks_file(&path)?;
+        let before = file.hooks.len();
+        file.hooks.retain(|r| r.id != id.trim());
+        let removed = file.hooks.len() < before;
+        if removed {
+            write_hooks_file(&path, &file)?;
+        }
+        Ok(removed)
+    }
+
+    pub fn set_hook_enabled(
+        &self,
+        scope: HookScope,
+        id: &str,
+        enabled: bool,
+    ) -> Result<HookRule, ExtensionsError> {
+        let path = self.path_for_scope(scope)?;
+        let mut file = read_hooks_file(&path)?;
+        let target = file
+            .hooks
+            .iter_mut()
+            .find(|r| r.id == id.trim())
+            .ok_or_else(|| {
+                ExtensionsError::InvalidHookConfig(format!("hook `{}` not found", id.trim()))
+            })?;
+        target.enabled = enabled;
+        target.scope = scope;
+        let updated = target.clone().normalized()?;
+        write_hooks_file(&path, &file)?;
+        Ok(updated)
+    }
+}
+
+/// JSON payload written to a hook command's stdin.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HookPayload {
+    pub event: HookEvent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_output: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
+    #[serde(default)]
+    pub metadata: Value,
+}
+
+/// Decision returned by a lifecycle hook script.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookDecisionKind {
+    #[default]
+    Allow,
+    Deny,
+    Ask,
+}
+
+/// Raw JSON output emitted on stdout by a single hook script.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HookCommandDecision {
+    #[serde(default)]
+    pub decision: HookDecisionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injected_message: Option<String>,
+}
+
+/// Execution telemetry and parsed decision for one hook invocation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SingleHookResult {
+    pub hook_id: String,
+    pub decision: HookDecisionKind,
+    pub reason: Option<String>,
+    pub modified_input: Option<Value>,
+    pub injected_message: Option<String>,
+    pub duration_ms: u64,
+    pub stderr: String,
+}
+
+/// Combined outcome across all matching hooks for an event.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HookExecutionOutcome {
+    pub decision: HookDecisionKind,
+    pub reason: Option<String>,
+    pub modified_input: Option<Value>,
+    pub injected_messages: Vec<String>,
+    pub hook_results: Vec<SingleHookResult>,
+}
+
+impl HookExecutionOutcome {
+    pub fn allow_empty() -> Self {
+        Self {
+            decision: HookDecisionKind::Allow,
+            reason: None,
+            modified_input: None,
+            injected_messages: Vec::new(),
+            hook_results: Vec::new(),
+        }
+    }
+}
+
+/// Executes matching lifecycle hook commands with JSON stdin payloads, timeout enforcement,
+/// and structured JSON decision parsing.
+#[derive(Clone, Debug)]
+pub struct HookEngine {
+    rules: Vec<HookRule>,
+    workspace_root: Option<PathBuf>,
+}
+
+impl HookEngine {
+    pub fn from_store(store: &HookConfigStore) -> Result<Self, ExtensionsError> {
+        let rules = store.load_merged()?;
+        Ok(Self {
+            rules,
+            workspace_root: store.workspace_root.clone(),
+        })
+    }
+
+    pub fn from_rules(
+        rules: Vec<HookRule>,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<Self, ExtensionsError> {
+        let normalized = rules
+            .into_iter()
+            .map(HookRule::normalized)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            rules: normalized,
+            workspace_root,
+        })
+    }
+
+    pub fn rules(&self) -> &[HookRule] {
+        &self.rules
+    }
+
+    pub fn run_pre_tool_use(
+        &self,
+        session_id: Option<&str>,
+        turn_id: Option<&str>,
+        tool_name: &str,
+        tool_input: Value,
+    ) -> Result<HookExecutionOutcome, ExtensionsError> {
+        self.run_event(HookPayload {
+            event: HookEvent::PreToolUse,
+            session_id: session_id.map(str::to_owned),
+            turn_id: turn_id.map(str::to_owned),
+            tool_name: Some(tool_name.to_owned()),
+            tool_input: Some(tool_input),
+            tool_output: None,
+            workspace_root: self
+                .workspace_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            metadata: json!({}),
+        })
+    }
+
+    pub fn run_post_tool_use(
+        &self,
+        session_id: Option<&str>,
+        turn_id: Option<&str>,
+        tool_name: &str,
+        tool_input: Value,
+        tool_output: Value,
+    ) -> Result<HookExecutionOutcome, ExtensionsError> {
+        self.run_event(HookPayload {
+            event: HookEvent::PostToolUse,
+            session_id: session_id.map(str::to_owned),
+            turn_id: turn_id.map(str::to_owned),
+            tool_name: Some(tool_name.to_owned()),
+            tool_input: Some(tool_input),
+            tool_output: Some(tool_output),
+            workspace_root: self
+                .workspace_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            metadata: json!({}),
+        })
+    }
+
+    pub fn run_session_start(
+        &self,
+        session_id: &str,
+        metadata: Value,
+    ) -> Result<HookExecutionOutcome, ExtensionsError> {
+        self.run_event(HookPayload {
+            event: HookEvent::SessionStart,
+            session_id: Some(session_id.to_owned()),
+            turn_id: None,
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            workspace_root: self
+                .workspace_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            metadata,
+        })
+    }
+
+    pub fn run_turn_end(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        metadata: Value,
+    ) -> Result<HookExecutionOutcome, ExtensionsError> {
+        self.run_event(HookPayload {
+            event: HookEvent::TurnEnd,
+            session_id: Some(session_id.to_owned()),
+            turn_id: Some(turn_id.to_owned()),
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            workspace_root: self
+                .workspace_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            metadata,
+        })
+    }
+
+    /// Runs all enabled hooks matching `payload.event` and `payload.tool_name` in deterministic order.
+    pub fn run_event(
+        &self,
+        mut payload: HookPayload,
+    ) -> Result<HookExecutionOutcome, ExtensionsError> {
+        let mut outcome = HookExecutionOutcome::allow_empty();
+
+        for rule in &self.rules {
+            if !rule.enabled || rule.event != payload.event {
+                continue;
+            }
+            if !rule.matches(payload.tool_name.as_deref())? {
+                continue;
+            }
+
+            let single = execute_hook_command(rule, &payload, self.workspace_root.as_deref())?;
+            if let Some(msg) = single
+                .injected_message
+                .as_ref()
+                .filter(|m| !m.trim().is_empty())
+            {
+                outcome.injected_messages.push(msg.clone());
+            }
+            if let Some(modified) = single.modified_input.clone() {
+                payload.tool_input = Some(modified.clone());
+                outcome.modified_input = Some(modified);
+            }
+
+            let decision = single.decision;
+            let reason = single.reason.clone();
+            outcome.hook_results.push(single);
+
+            match decision {
+                HookDecisionKind::Deny => {
+                    outcome.decision = HookDecisionKind::Deny;
+                    outcome.reason = reason;
+                    return Ok(outcome);
+                }
+                HookDecisionKind::Ask => {
+                    outcome.decision = HookDecisionKind::Ask;
+                    if reason.is_some() {
+                        outcome.reason = reason;
+                    }
+                }
+                HookDecisionKind::Allow => {}
+            }
+        }
+
+        Ok(outcome)
+    }
+}
+
+fn execute_hook_command(
+    rule: &HookRule,
+    payload: &HookPayload,
+    workspace_root: Option<&Path>,
+) -> Result<SingleHookResult, ExtensionsError> {
+    let payload_bytes = serde_json::to_vec(payload)?;
+    let mut cmd = Command::new(&rule.command);
+    cmd.args(&rule.args)
+        .env_clear()
+        .envs(filtered_hook_env(&rule.env))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if let Some(cwd) = rule.cwd.as_deref().or(workspace_root)
+        && cwd.is_dir()
+    {
+        cmd.current_dir(cwd);
+    }
+
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(rule.timeout_ms);
+
+    let mut child = cmd.spawn().map_err(|err| ExtensionsError::HookExecution {
+        command: rule.command.clone(),
+        message: format!("failed to spawn hook `{}`: {err}", rule.id),
+    })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&payload_bytes);
+        let _ = stdin.flush();
+    }
+
+    let remaining_budget = Arc::new(AtomicUsize::new(MAX_HOOK_OUTPUT_BYTES));
+    let truncated = Arc::new(AtomicBool::new(false));
+    let stdout_rx = spawn_pipe_reader(
+        child.stdout.take(),
+        Arc::clone(&remaining_budget),
+        Arc::clone(&truncated),
+    );
+    let stderr_rx = spawn_pipe_reader(
+        child.stderr.take(),
+        Arc::clone(&remaining_budget),
+        Arc::clone(&truncated),
+    );
+
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break Some(status),
+            None => {
+                let now = Instant::now();
+                if now >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(CHILD_POLL_INTERVAL),
+                );
+            }
+        }
+    };
+
+    if timed_out {
+        let _ = stdout_rx.recv_timeout(TIMEOUT_PIPE_DRAIN_GRACE);
+        let _ = stderr_rx.recv_timeout(TIMEOUT_PIPE_DRAIN_GRACE);
+        return Err(ExtensionsError::HookTimeout {
+            command: rule.command.clone(),
+            timeout_ms: rule.timeout_ms,
+        });
+    }
+
+    let stdout_bytes = stdout_rx.recv().unwrap_or_default();
+    let stderr_bytes = stderr_rx.recv().unwrap_or_default();
+    let stdout_text = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let exit_code = status.and_then(|s| s.code());
+
+    let parsed_decision = match exit_code {
+        Some(0) => {
+            if stdout_text.is_empty() {
+                HookCommandDecision::default()
+            } else {
+                serde_json::from_str::<HookCommandDecision>(&stdout_text).map_err(|err| {
+                    ExtensionsError::HookExecution {
+                        command: rule.command.clone(),
+                        message: format!(
+                            "hook `{}` returned invalid JSON decision: {err} (stdout={stdout_text})",
+                            rule.id
+                        ),
+                    }
+                })?
+            }
+        }
+        Some(2) => {
+            // Standard exit code 2 convention: explicit deny (either JSON or plain message).
+            if let Ok(mut parsed) = serde_json::from_str::<HookCommandDecision>(&stdout_text) {
+                if parsed.decision == HookDecisionKind::Allow {
+                    parsed.decision = HookDecisionKind::Deny;
+                }
+                parsed
+            } else {
+                let reason = if !stderr_text.is_empty() {
+                    stderr_text.clone()
+                } else if !stdout_text.is_empty() {
+                    stdout_text.clone()
+                } else {
+                    format!("hook `{}` blocked operation (exit code 2)", rule.id)
+                };
+                HookCommandDecision {
+                    decision: HookDecisionKind::Deny,
+                    reason: Some(reason),
+                    modified_input: None,
+                    injected_message: None,
+                }
+            }
+        }
+        other => {
+            return Err(ExtensionsError::HookExecution {
+                command: rule.command.clone(),
+                message: format!(
+                    "hook `{}` exited with status {other:?}: {}",
+                    rule.id,
+                    if !stderr_text.is_empty() {
+                        &stderr_text
+                    } else {
+                        &stdout_text
+                    }
+                ),
+            });
+        }
+    };
+
+    Ok(SingleHookResult {
+        hook_id: rule.id.clone(),
+        decision: parsed_decision.decision,
+        reason: parsed_decision.reason,
+        modified_input: parsed_decision.modified_input,
+        injected_message: parsed_decision.injected_message,
+        duration_ms,
+        stderr: stderr_text,
+    })
+}
+
+fn filtered_hook_env(overrides: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for (k, v) in std::env::vars() {
+        let upper = k.to_ascii_uppercase();
+        if k.is_empty()
+            || k.contains('=')
+            || SECRET_SUBSTRINGS.iter().any(|s| upper.contains(s))
+            || SECRET_PREFIXES.iter().any(|p| upper.starts_with(p))
+        {
+            continue;
+        }
+        env.insert(k, v);
+    }
+    for (k, v) in overrides {
+        if !k.is_empty() && !k.contains('=') {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    env
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    remaining_budget: Arc<AtomicUsize>,
+    truncated: Arc<AtomicBool>,
+) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        if let Some(mut reader) = pipe {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut granted = 0;
+                        let _ = remaining_budget.fetch_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |avail| {
+                                let take = avail.min(n);
+                                granted = take;
+                                Some(avail - take)
+                            },
+                        );
+                        if granted > 0 {
+                            captured.extend_from_slice(&chunk[..granted]);
+                        }
+                        if granted < n {
+                            truncated.store(true, Ordering::Release);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = tx.send(captured);
+    });
+    rx
+}
+
+fn read_hooks_file(path: &Path) -> Result<HooksConfigFile, ExtensionsError> {
+    if !path.exists() {
+        return Ok(HooksConfigFile::default());
+    }
+    let raw = std::fs::read_to_string(path)?;
+    if raw.trim().is_empty() {
+        return Ok(HooksConfigFile::default());
+    }
+    Ok(serde_json::from_str(&raw)?)
+}
+
+fn write_hooks_file(path: &Path, file: &HooksConfigFile) -> Result<(), ExtensionsError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let encoded = serde_json::to_string_pretty(file)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, format!("{encoded}\n"))?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+const fn default_hook_timeout_ms() -> u64 {
+    DEFAULT_HOOK_TIMEOUT_MS
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_global_scope() -> HookScope {
+    HookScope::Global
+}

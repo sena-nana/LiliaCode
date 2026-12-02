@@ -8,37 +8,71 @@ use lilia_contracts::{
     ProjectId, TaskId,
 };
 use lilia_plugin_browser::{BrowserBackend, BrowserHostDecisionReceipt, BrowserSessionManager};
-use lilia_plugin_coding::{GitDiffResult, GitStatusSnapshot};
+use lilia_plugin_coding::{
+    DEFAULT_MAX_DIFF_BYTES, GitCommitResult, GitDiffResult, GitStatusSnapshot, LspManager,
+};
 use lilia_plugin_creator::{
-    PluginReloadReceipt, PluginValidationReport, RuntimeIntrospection, ScaffoldPluginRequest,
-    ScaffoldPluginResult, UserPluginSummary, inspect_runtime as creator_inspect_runtime,
+    CreatorPluginConfig, CreatorPluginRuntime, PluginReloadReceipt, PluginValidationReport,
+    ReloadOptions, RuntimeIntrospection, ScaffoldPluginRequest, ScaffoldPluginResult,
+    UserPluginSummary, ValidationOptions, inspect_runtime as creator_inspect_runtime,
     list_user_plugins as creator_list_user_plugins,
     reload_user_plugin as creator_reload_user_plugin,
+    reload_user_plugin_live as creator_reload_user_plugin_live,
     scaffold_user_plugin as creator_scaffold_user_plugin,
     validate_user_plugin as creator_validate_user_plugin,
+    validate_user_plugin_with_options as creator_validate_user_plugin_with_options,
+};
+use lilia_plugin_extensions::{
+    HookConfigStore, HookEngine, HookRule, HookScope, SkillDescriptor, SkillRegistry,
+    SlashSkillInvocation, create_global_skill as write_global_skill,
+    delete_global_skill as remove_global_skill,
+};
+use lilia_plugin_mcp::{
+    McpConfigScope, McpManager, McpServerConfig, McpServerStatus, McpTransportConfig,
+    delete_server_auth_token, read_server_auth_token, store_server_auth_token,
 };
 use lilia_plugin_remote::{
     ActivePairingView, PairDeviceInput, PairedDeviceSummary, RemoteBridgeHandle,
     RemoteCommandHandler, RemoteControlManager, RemoteControlStatus, RemoteDispatchEnvelope,
     start_bridge,
 };
+use lilia_plugin_terminal::{PtySessionManager, TerminalExecutionTracker, TerminalStreamListener};
+use lilia_plugin_web::{
+    WebPluginConfig, WebSearchConfig, load_web_search_config as load_web_search_cfg,
+    read_search_api_key, save_web_search_config as save_web_search_cfg, store_search_api_key,
+};
 use lilia_plugin_workspace::{WorkspaceError, WorkspaceResolver, WorkspaceSandbox};
-use lilia_storage::{LiliaDataPaths, SqliteProductStore};
+use lilia_storage::{
+    LegacyImportPreview, LegacyImportReport, LiliaDataPaths, MigrationRunRecord,
+    SqliteProductStore, execute_legacy_import as run_legacy_import,
+    list_migration_runs as query_migration_runs, preview_legacy_import as inspect_legacy_import,
+};
 use mutsuki_agent_contracts::{
-    AgentMessage, AgentRunResult, AgentRuntimeProfile, AgentSession, PermissionDecision,
-    PermissionRequest,
+    AgentContentPart, AgentMessage, AgentRole, AgentRunResult, AgentRuntimeProfile, AgentSession,
+    InteractionRequest, InteractionResolution, PermissionDecision, PermissionRequest,
 };
 use mutsuki_runtime_host::{PluginLifetime, PluginScopeManager, ScopeId, ScopeSnapshot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::automation_service::{
+    AutomationExecutionOutput, AutomationRunRecord, AutomationService, AutomationSpec,
+    SaveAutomationInput, now_unix_ms as automation_now_unix_ms,
+};
+use crate::compact::{ContextCompactionOptions, ContextCompactionReport};
 use crate::domain_views::{DomainSummary, read_domain_summary};
 use crate::engine::{
     DEFAULT_MAX_WORKSPACE_READ_BYTES, LiliaAgentEngine, LiliaAgentEngineConfig,
-    LiliaProviderConfig, SessionStreamHandle,
+    LiliaProviderConfig, SessionStreamHandle, TerminalStreamSubscription,
 };
+use crate::memory_service::{MemoryRecord, MemoryScope, MemoryService, SaveMemoryInput};
 use crate::mode::{LiliaMode, LiliaModeCapabilities, LiliaProfileSpec};
-use crate::profile_store::{load_all_profile_specs, load_profile_spec, save_profile_spec};
+use crate::profile_store::{
+    NamedCustomProfile, delete_custom_profile as remove_custom_profile,
+    list_custom_profiles as read_custom_profiles, load_all_profile_specs,
+    load_custom_profile as read_custom_profile, load_profile_spec,
+    save_custom_profile as write_custom_profile, save_profile_spec,
+};
 use crate::provider_config::{
     DetectedEnvProvider, LiliaProviderProfile, ProviderConnectionTestResult,
     default_credential_key_for_provider, delete_provider_profile as remove_provider_profile,
@@ -50,8 +84,8 @@ use crate::provider_config::{
 };
 use crate::remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer, SharedHarnessMode};
 use crate::session_store::SqliteSessionPersistence;
-use crate::subagent::SubagentNode;
-use crate::task_bridge::LiliaTaskBridge;
+use crate::subagent::{SubagentExecutionResult, SubagentNode, SubagentSpawnRequest};
+use crate::task_bridge::{LiliaTaskBridge, PreparedTaskTurn};
 use crate::trajectory::LiliaTrajectoryView;
 
 #[derive(Debug, Error)]
@@ -70,12 +104,29 @@ pub enum HarnessError {
     Persistence(String),
     #[error("agent error: {0}")]
     Agent(String),
+    #[error("agent turn cancelled: {reason}")]
+    Cancelled {
+        reason: String,
+        partial_output: Option<String>,
+    },
     #[error("creator plugin error: {0}")]
     Creator(#[from] lilia_plugin_creator::CreatorError),
     #[error("browser plugin error: {0}")]
     Browser(#[from] lilia_plugin_browser::BrowserError),
     #[error("remote plugin error: {0}")]
     Remote(#[from] lilia_plugin_remote::RemoteError),
+    #[error("mcp plugin error: {0}")]
+    Mcp(#[from] lilia_plugin_mcp::McpError),
+    #[error("web plugin error: {0}")]
+    Web(#[from] lilia_plugin_web::WebError),
+    #[error("extensions plugin error: {0}")]
+    Extensions(#[from] lilia_plugin_extensions::ExtensionsError),
+}
+
+impl HarnessError {
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +147,9 @@ pub struct LiliaHarnessOptions {
     pub default_provider_id: Option<String>,
     pub max_read_bytes: usize,
     pub browser_backend: Option<Arc<dyn BrowserBackend>>,
+    pub web_plugin_config: Option<WebPluginConfig>,
+    pub mcp_manager: Option<Arc<McpManager>>,
+    pub terminal_stream_listener: Option<TerminalStreamListener>,
 }
 
 impl Default for LiliaHarnessOptions {
@@ -106,6 +160,9 @@ impl Default for LiliaHarnessOptions {
             default_provider_id: None,
             max_read_bytes: DEFAULT_MAX_WORKSPACE_READ_BYTES,
             browser_backend: None,
+            web_plugin_config: None,
+            mcp_manager: None,
+            terminal_stream_listener: None,
         }
     }
 }
@@ -122,6 +179,8 @@ pub struct LiliaHarnessRuntime {
     shared_mode: Arc<Mutex<SharedHarnessMode>>,
     active_workspace_fallback: Arc<Mutex<Option<PathBuf>>>,
     engine: Arc<LiliaAgentEngine>,
+    memory_service: Arc<MemoryService>,
+    automation_service: Arc<AutomationService>,
     remote_manager: Arc<RemoteControlManager>,
 }
 
@@ -205,13 +264,33 @@ impl LiliaHarnessRuntime {
         let active_profile = active_spec
             .compile_agent_profile()
             .map_err(|err| HarnessError::Profile(err.message))?;
-        let compiled_profiles = all_specs
-            .iter()
-            .map(|spec| {
+        let custom_profiles = read_custom_profiles(&paths)?;
+        let mut compiled_profiles =
+            Vec::with_capacity((all_specs.len() + custom_profiles.len()) * 2);
+        for spec in &all_specs {
+            compiled_profiles.push(
                 spec.compile_agent_profile()
-                    .map_err(|err| HarnessError::Profile(err.message))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+                    .map_err(|err| HarnessError::Profile(err.message))?,
+            );
+            compiled_profiles.push(
+                spec.compile_plan_agent_profile()
+                    .map_err(|err| HarnessError::Profile(err.message))?,
+            );
+        }
+        for custom in &custom_profiles {
+            compiled_profiles.push(
+                custom
+                    .spec
+                    .compile_agent_profile()
+                    .map_err(|err| HarnessError::Profile(err.message))?,
+            );
+            compiled_profiles.push(
+                custom
+                    .spec
+                    .compile_plan_agent_profile()
+                    .map_err(|err| HarnessError::Profile(err.message))?,
+            );
+        }
 
         let mut providers = options.providers;
         if providers.is_empty() {
@@ -230,14 +309,23 @@ impl LiliaHarnessRuntime {
             max_read_bytes: options.max_read_bytes,
         });
 
+        let memory_service = Arc::new(MemoryService::new(Arc::clone(&product_store))?);
+        let automation_service = Arc::new(AutomationService::new(Arc::clone(&product_store))?);
+
         let mut engine_cfg =
             LiliaAgentEngineConfig::new(SqliteSessionPersistence::default_path(&paths));
+        engine_cfg.lilia_home = Some(paths.home().to_path_buf());
         engine_cfg.workspace_root = options.workspace_root;
         engine_cfg.workspace_resolver = Some(workspace_resolver);
         engine_cfg.plugins_root = Some(plugins_dir);
         engine_cfg.ptc_artifacts_dir = Some(ptc_artifacts_dir);
         engine_cfg.browser_artifacts_dir = Some(browser_artifacts_dir);
         engine_cfg.browser_backend = options.browser_backend;
+        engine_cfg.web_plugin_config = options.web_plugin_config;
+        engine_cfg.mcp_manager = options.mcp_manager;
+        engine_cfg.product_store = Some(Arc::clone(&product_store));
+        engine_cfg.memory_service = Some(Arc::clone(&memory_service));
+        engine_cfg.terminal_stream_listener = options.terminal_stream_listener;
         engine_cfg.active_mode = initial_mode;
         engine_cfg.scope_manager = Some(scope_manager.clone());
         engine_cfg.root_scope = Some(root_scope.clone());
@@ -266,14 +354,17 @@ impl LiliaHarnessRuntime {
             shared_mode,
             active_workspace_fallback,
             engine,
+            memory_service,
+            automation_service,
             remote_manager,
         })
     }
 
     pub fn set_active_workspace_root(&self, path: Option<PathBuf>) {
         if let Ok(mut guard) = self.active_workspace_fallback.lock() {
-            *guard = path;
+            *guard = path.clone();
         }
+        self.engine.mcp_manager().set_workspace_root(path);
     }
 
     pub fn open_in_dir(home: &Path, initial_mode: LiliaMode) -> Result<Self, HarnessError> {
@@ -321,10 +412,16 @@ impl LiliaHarnessRuntime {
 
     pub fn switch_mode(&mut self, mode: LiliaMode) -> Result<(), HarnessError> {
         let spec = load_profile_spec(&self.paths, mode)?;
+        let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
+        let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
         let compiled = spec
-            .compile_agent_profile()
+            .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
+            .map_err(|err| HarnessError::Profile(err.message))?;
+        let compiled_plan = spec
+            .compile_plan_agent_profile()
             .map_err(|err| HarnessError::Profile(err.message))?;
         self.engine.configure_profile(&compiled)?;
+        self.engine.configure_profile(&compiled_plan)?;
         self.active_mode = mode;
         self.active_spec = spec;
         if let Ok(mut guard) = self.shared_mode.lock() {
@@ -341,10 +438,16 @@ impl LiliaHarnessRuntime {
         spec: LiliaProfileSpec,
     ) -> Result<PathBuf, HarnessError> {
         let path = save_profile_spec(&self.paths, &spec)?;
+        let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
+        let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
         let compiled = spec
-            .compile_agent_profile()
+            .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
+            .map_err(|err| HarnessError::Profile(err.message))?;
+        let compiled_plan = spec
+            .compile_plan_agent_profile()
             .map_err(|err| HarnessError::Profile(err.message))?;
         self.engine.configure_profile(&compiled)?;
+        self.engine.configure_profile(&compiled_plan)?;
         if spec.mode == self.active_mode() {
             self.active_spec = spec;
             if let Ok(mut guard) = self.shared_mode.lock() {
@@ -353,6 +456,340 @@ impl LiliaHarnessRuntime {
             self.active_profile = compiled;
         }
         Ok(path)
+    }
+
+    // --- Custom Profiles ---
+
+    pub fn list_custom_profiles(&self) -> Result<Vec<NamedCustomProfile>, HarnessError> {
+        read_custom_profiles(&self.paths)
+    }
+
+    pub fn load_custom_profile(&self, name: &str) -> Result<LiliaProfileSpec, HarnessError> {
+        read_custom_profile(&self.paths, name)
+    }
+
+    pub fn save_custom_profile(
+        &self,
+        name: &str,
+        spec: &LiliaProfileSpec,
+    ) -> Result<PathBuf, HarnessError> {
+        let path = write_custom_profile(&self.paths, name, spec)?;
+        let loaded = read_custom_profile(&self.paths, name)?;
+        let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
+        let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
+        let compiled = loaded
+            .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
+            .map_err(|err| HarnessError::Profile(err.message))?;
+        let compiled_plan = loaded
+            .compile_plan_agent_profile()
+            .map_err(|err| HarnessError::Profile(err.message))?;
+        self.engine.configure_profile(&compiled)?;
+        self.engine.configure_profile(&compiled_plan)?;
+        Ok(path)
+    }
+
+    pub fn delete_custom_profile(&self, name: &str) -> Result<bool, HarnessError> {
+        remove_custom_profile(&self.paths, name)
+    }
+
+    /// Loads, compiles, configures, and activates a named custom profile on the live engine.
+    pub fn activate_custom_profile(
+        &mut self,
+        name: &str,
+    ) -> Result<LiliaProfileSpec, HarnessError> {
+        let spec = read_custom_profile(&self.paths, name)?;
+        let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
+        let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
+        let compiled = spec
+            .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
+            .map_err(|err| HarnessError::Profile(err.message))?;
+        let compiled_plan = spec
+            .compile_plan_agent_profile()
+            .map_err(|err| HarnessError::Profile(err.message))?;
+        self.engine.configure_profile(&compiled)?;
+        self.engine.configure_profile(&compiled_plan)?;
+        self.active_mode = spec.mode;
+        self.active_spec = spec.clone();
+        if let Ok(mut guard) = self.shared_mode.lock() {
+            guard.active_mode = spec.mode;
+            guard.profile_id = compiled.profile_id.clone();
+            guard.default_permission_mode = spec.mode.capabilities().default_permission_mode;
+        }
+        self.active_profile = compiled;
+        Ok(spec)
+    }
+
+    fn sync_mcp_tools_into_profiles(&self) -> Result<Vec<String>, HarnessError> {
+        let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
+        let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
+        for spec in load_all_profile_specs(&self.paths)? {
+            let compiled = spec
+                .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
+                .map_err(|err| HarnessError::Profile(err.message))?;
+            self.engine.configure_profile(&compiled)?;
+        }
+        for custom in read_custom_profiles(&self.paths)? {
+            let compiled = custom
+                .spec
+                .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
+                .map_err(|err| HarnessError::Profile(err.message))?;
+            self.engine.configure_profile(&compiled)?;
+        }
+        Ok(mcp_tools)
+    }
+
+    fn active_workspace_dir(&self) -> Option<PathBuf> {
+        self.active_workspace_fallback
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    // --- MCP Servers ---
+
+    pub fn mcp_manager(&self) -> Arc<McpManager> {
+        self.engine.mcp_manager()
+    }
+
+    pub fn list_mcp_servers(&self) -> Result<Vec<McpServerStatus>, HarnessError> {
+        Ok(self.engine.mcp_manager().list_servers()?)
+    }
+
+    pub fn list_mcp_server_configs(&self) -> Result<Vec<McpServerConfig>, HarnessError> {
+        Ok(self.engine.mcp_manager().load_configured_servers()?)
+    }
+
+    pub fn has_mcp_auth_token(&self, credential_key: &str) -> bool {
+        let trimmed = credential_key.trim();
+        !trimmed.is_empty() && read_server_auth_token(trimmed).ok().flatten().is_some()
+    }
+
+    pub fn upsert_mcp_server(
+        &self,
+        scope: McpConfigScope,
+        server: McpServerConfig,
+    ) -> Result<Vec<McpServerConfig>, HarnessError> {
+        let updated = self.engine.mcp_manager().upsert_server(scope, server)?;
+        let _ = self.sync_mcp_tools_into_profiles()?;
+        Ok(updated)
+    }
+
+    /// Stores optional HTTP auth token in OS keyring, persists MCP server config,
+    /// best-effort connects when `cfg.enabled` is true, and syncs discovered tools into profiles.
+    pub fn upsert_mcp_server_with_auth(
+        &self,
+        scope: McpConfigScope,
+        mut cfg: McpServerConfig,
+        auth_token: Option<&str>,
+    ) -> Result<McpServerStatus, HarnessError> {
+        let name = cfg.name.trim().to_owned();
+        if let McpTransportConfig::Http {
+            auth_credential_key,
+            ..
+        } = &mut cfg.transport
+        {
+            if auth_credential_key.is_none()
+                && let Ok(existing_list) =
+                    self.engine.mcp_manager().config_store().load_scope(scope)
+                && let Some(existing) = existing_list.into_iter().find(|s| s.name == name)
+                && let McpTransportConfig::Http {
+                    auth_credential_key: prev_key,
+                    ..
+                } = existing.transport
+            {
+                *auth_credential_key = prev_key;
+            }
+            if let Some(secret) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
+                let key = auth_credential_key
+                    .clone()
+                    .filter(|k| !k.trim().is_empty())
+                    .unwrap_or_else(|| format!("mcp.{name}"));
+                store_server_auth_token(&key, secret)?;
+                *auth_credential_key = Some(key);
+            }
+        }
+        let enabled = cfg.enabled;
+        self.engine.mcp_manager().upsert_server(scope, cfg)?;
+        if enabled {
+            let _ = self.engine.mcp_manager().connect_server(&name);
+        }
+        let _ = self.sync_mcp_tools_into_profiles()?;
+        self.list_mcp_servers()?
+            .into_iter()
+            .find(|status| status.name == name)
+            .ok_or_else(|| {
+                HarnessError::Agent(format!("MCP server `{name}` not found after upsert"))
+            })
+    }
+
+    pub fn remove_mcp_server(
+        &self,
+        scope: McpConfigScope,
+        name: &str,
+    ) -> Result<bool, HarnessError> {
+        if let Ok(list) = self.engine.mcp_manager().config_store().load_scope(scope)
+            && let Some(found) = list.into_iter().find(|s| s.name == name.trim())
+            && let McpTransportConfig::Http {
+                auth_credential_key: Some(key),
+                ..
+            } = found.transport
+        {
+            let _ = delete_server_auth_token(&key);
+        }
+        let removed = self.engine.mcp_manager().remove_server(scope, name)?;
+        let _ = self.sync_mcp_tools_into_profiles()?;
+        Ok(removed)
+    }
+
+    pub fn set_mcp_server_enabled(
+        &self,
+        scope: McpConfigScope,
+        name: &str,
+        enabled: bool,
+    ) -> Result<McpServerConfig, HarnessError> {
+        let updated = self
+            .engine
+            .mcp_manager()
+            .set_server_enabled(scope, name, enabled)?;
+        if enabled {
+            let _ = self.engine.mcp_manager().connect_server(name.trim());
+        }
+        let _ = self.sync_mcp_tools_into_profiles()?;
+        Ok(updated)
+    }
+
+    pub fn connect_mcp_server(&self, name: &str) -> Result<McpServerStatus, HarnessError> {
+        let status = self.engine.mcp_manager().connect_server(name)?;
+        let _ = self.sync_mcp_tools_into_profiles()?;
+        Ok(status)
+    }
+
+    pub fn disconnect_mcp_server(&self, name: &str) -> Result<(), HarnessError> {
+        let _ = self.engine.mcp_manager().disconnect_server(name);
+        let _ = self.sync_mcp_tools_into_profiles()?;
+        Ok(())
+    }
+
+    // --- Web Search ---
+
+    pub fn load_web_search_config(&self) -> Result<WebSearchConfig, HarnessError> {
+        Ok(load_web_search_cfg(&self.paths)?)
+    }
+
+    pub fn has_web_search_api_key(&self, config: &WebSearchConfig) -> bool {
+        config
+            .credential_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .or_else(|| config.provider.default_credential_key())
+            .is_some_and(|key| read_search_api_key(key).ok().flatten().is_some())
+    }
+
+    pub fn save_web_search_config(
+        &self,
+        mut config: WebSearchConfig,
+        api_key: Option<&str>,
+    ) -> Result<WebSearchConfig, HarnessError> {
+        if config
+            .credential_key
+            .as_deref()
+            .is_none_or(|k| k.trim().is_empty())
+        {
+            let existing = load_web_search_cfg(&self.paths).ok();
+            config.credential_key = existing
+                .filter(|prev| prev.provider == config.provider)
+                .and_then(|prev| prev.credential_key)
+                .or_else(|| config.provider.default_credential_key().map(str::to_owned));
+        }
+        if let Some(secret) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+            let key = config
+                .credential_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("web.search.{}", config.provider.as_str()));
+            store_search_api_key(&key, secret)?;
+            config.credential_key = Some(key);
+        }
+        let saved = save_web_search_cfg(&self.paths, config)?;
+        self.engine.update_web_search_config(saved.clone());
+        Ok(saved)
+    }
+
+    // --- Skills ---
+
+    pub fn discover_skills(&self) -> Result<SkillRegistry, HarnessError> {
+        self.engine
+            .discover_skills(self.active_workspace_dir().as_deref())
+    }
+
+    pub fn list_skills(&self) -> Result<Vec<SkillDescriptor>, HarnessError> {
+        Ok(self.discover_skills()?.list().to_vec())
+    }
+
+    pub fn create_global_skill(
+        &self,
+        name: &str,
+        description: &str,
+        body: &str,
+    ) -> Result<SkillDescriptor, HarnessError> {
+        Ok(write_global_skill(
+            self.paths.home(),
+            name,
+            description,
+            body,
+        )?)
+    }
+
+    pub fn delete_global_skill(&self, name: &str) -> Result<bool, HarnessError> {
+        Ok(remove_global_skill(self.paths.home(), name)?)
+    }
+
+    pub fn resolve_slash_skill(
+        &self,
+        input: &str,
+    ) -> Result<Option<SlashSkillInvocation>, HarnessError> {
+        Ok(self.discover_skills()?.resolve_slash_command(input))
+    }
+
+    // --- Lifecycle Hooks ---
+
+    pub fn hook_config_store(&self) -> HookConfigStore {
+        HookConfigStore::from_data_paths(&self.paths, self.active_workspace_dir())
+    }
+
+    pub fn hook_engine(&self) -> Result<HookEngine, HarnessError> {
+        self.engine
+            .hook_engine(self.active_workspace_dir().as_deref())
+    }
+
+    pub fn list_hooks(&self) -> Result<Vec<HookRule>, HarnessError> {
+        Ok(self.hook_config_store().load_merged()?)
+    }
+
+    pub fn upsert_hook(
+        &self,
+        scope: HookScope,
+        rule: HookRule,
+    ) -> Result<Vec<HookRule>, HarnessError> {
+        Ok(self.hook_config_store().upsert_hook(scope, rule)?)
+    }
+
+    pub fn remove_hook(&self, scope: HookScope, id: &str) -> Result<bool, HarnessError> {
+        Ok(self.hook_config_store().remove_hook(scope, id)?)
+    }
+
+    pub fn set_hook_enabled(
+        &self,
+        scope: HookScope,
+        id: &str,
+        enabled: bool,
+    ) -> Result<HookRule, HarnessError> {
+        Ok(self
+            .hook_config_store()
+            .set_hook_enabled(scope, id, enabled)?)
     }
 
     pub fn task_bridge(&self) -> LiliaTaskBridge<'_> {
@@ -379,6 +816,7 @@ impl LiliaHarnessRuntime {
             product_store: Arc::clone(&self.product_store),
             engine: Arc::clone(&self.engine),
             shared_mode: Arc::clone(&self.shared_mode),
+            automation_service: Arc::clone(&self.automation_service),
         }
     }
 
@@ -418,6 +856,23 @@ impl LiliaHarnessRuntime {
         self.task_bridge().run_task_prompt(task_id, prompt)
     }
 
+    pub fn run_task_prompt_with_parts(
+        &self,
+        task_id: &TaskId,
+        prompt: &str,
+        parts: Vec<AgentContentPart>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge()
+            .run_task_prompt_with_parts(task_id, prompt, parts)
+    }
+
+    pub fn run_prepared_turn(
+        &self,
+        prepared: &PreparedTaskTurn,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge().run_prepared_turn(prepared)
+    }
+
     pub fn submit_task_approval(
         &self,
         task_id: &TaskId,
@@ -426,6 +881,31 @@ impl LiliaHarnessRuntime {
     ) -> Result<AgentRunResult, HarnessError> {
         self.task_bridge()
             .submit_task_approval(task_id, turn_id, decisions)
+    }
+
+    pub fn task_pending_interactions(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<InteractionRequest>, HarnessError> {
+        self.task_bridge().task_pending_interactions(task_id)
+    }
+
+    pub fn submit_task_interaction(
+        &self,
+        task_id: &TaskId,
+        turn_id: &str,
+        resolutions: Vec<InteractionResolution>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge()
+            .submit_task_interaction(task_id, turn_id, resolutions)
+    }
+
+    pub fn is_task_plan_mode(&self, task_id: &TaskId) -> bool {
+        self.task_bridge().is_task_plan_mode(task_id)
+    }
+
+    pub fn set_task_plan_mode(&self, task_id: &TaskId, enabled: bool) -> Result<(), HarnessError> {
+        self.task_bridge().set_task_plan_mode(task_id, enabled)
     }
 
     pub fn task_trajectory(&self, task_id: &TaskId) -> Result<LiliaTrajectoryView, HarnessError> {
@@ -484,8 +964,51 @@ impl LiliaHarnessRuntime {
         self.task_bridge().interrupt_task(task_id)
     }
 
+    pub fn prepare_regenerate_session(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: Option<usize>,
+    ) -> Result<PreparedTaskTurn, HarnessError> {
+        self.task_bridge()
+            .prepare_regenerate_session(task_id, user_turn_index)
+    }
+
+    pub fn prepare_edit_session(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: usize,
+        new_prompt: &str,
+    ) -> Result<PreparedTaskTurn, HarnessError> {
+        self.task_bridge()
+            .prepare_edit_session(task_id, user_turn_index, new_prompt)
+    }
+
+    pub fn prepare_edit_session_with_parts(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: usize,
+        new_prompt: &str,
+        parts: Vec<AgentContentPart>,
+    ) -> Result<PreparedTaskTurn, HarnessError> {
+        self.task_bridge().prepare_edit_session_with_parts(
+            task_id,
+            user_turn_index,
+            new_prompt,
+            parts,
+        )
+    }
+
     pub fn regenerate_last_reply(&self, task_id: &TaskId) -> Result<AgentRunResult, HarnessError> {
         self.task_bridge().regenerate_last_reply(task_id)
+    }
+
+    pub fn regenerate_from_user_turn(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: usize,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge()
+            .regenerate_from_user_turn(task_id, user_turn_index)
     }
 
     pub fn edit_and_resend_user_message(
@@ -496,6 +1019,45 @@ impl LiliaHarnessRuntime {
     ) -> Result<AgentRunResult, HarnessError> {
         self.task_bridge()
             .edit_and_resend_user_message(task_id, user_turn_index, new_prompt)
+    }
+
+    pub fn edit_and_resend_user_message_with_parts(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: usize,
+        new_prompt: &str,
+        parts: Vec<AgentContentPart>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge().edit_and_resend_user_message_with_parts(
+            task_id,
+            user_turn_index,
+            new_prompt,
+            parts,
+        )
+    }
+
+    pub fn fork_task(
+        &self,
+        task_id: &TaskId,
+        at_user_turn_index: Option<usize>,
+    ) -> Result<ProductTask, HarnessError> {
+        self.task_bridge().fork_task(task_id, at_user_turn_index)
+    }
+
+    pub fn compact_task_session(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<ContextCompactionReport, HarnessError> {
+        self.task_bridge().compact_task_session(task_id)
+    }
+
+    pub fn compact_task_session_with_options(
+        &self,
+        task_id: &TaskId,
+        options: ContextCompactionOptions,
+    ) -> Result<ContextCompactionReport, HarnessError> {
+        self.task_bridge()
+            .compact_task_session_with_options(task_id, options)
     }
 
     pub fn task_pending_approvals(
@@ -630,8 +1192,250 @@ impl LiliaHarnessRuntime {
         lilia_plugin_coding::git_diff(&sandbox).map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
+    pub fn workspace_git_diff_staged(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<GitDiffResult, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_diff_staged(&sandbox, DEFAULT_MAX_DIFF_BYTES)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_diff_unstaged(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<GitDiffResult, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_diff_unstaged(&sandbox, DEFAULT_MAX_DIFF_BYTES)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_stage_file(
+        &self,
+        project_id: &ProjectId,
+        path: &str,
+    ) -> Result<GitStatusSnapshot, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_stage_file(&sandbox, path)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_unstage_file(
+        &self,
+        project_id: &ProjectId,
+        path: &str,
+    ) -> Result<GitStatusSnapshot, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_unstage_file(&sandbox, path)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_discard_file(
+        &self,
+        project_id: &ProjectId,
+        path: &str,
+    ) -> Result<GitStatusSnapshot, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_discard_file(&sandbox, path)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_stage_hunk(
+        &self,
+        project_id: &ProjectId,
+        path: &str,
+        hunk_index: usize,
+    ) -> Result<GitStatusSnapshot, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_stage_hunk(&sandbox, path, hunk_index)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_unstage_hunk(
+        &self,
+        project_id: &ProjectId,
+        path: &str,
+        hunk_index: usize,
+    ) -> Result<GitStatusSnapshot, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_unstage_hunk(&sandbox, path, hunk_index)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_revert_hunk(
+        &self,
+        project_id: &ProjectId,
+        path: &str,
+        hunk_index: usize,
+    ) -> Result<GitStatusSnapshot, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_revert_hunk(&sandbox, path, hunk_index)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_commit(
+        &self,
+        project_id: &ProjectId,
+        message: &str,
+    ) -> Result<GitCommitResult, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_commit(&sandbox, message)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn lsp_manager(&self) -> Arc<LspManager> {
+        self.engine.lsp_manager()
+    }
+
+    pub fn terminal_execution_tracker(&self) -> Arc<TerminalExecutionTracker> {
+        self.engine.terminal_execution_tracker()
+    }
+
+    pub fn subscribe_terminal_stream(&self) -> TerminalStreamSubscription {
+        self.engine.subscribe_terminal_stream()
+    }
+
+    pub fn pty_sessions(&self) -> Arc<PtySessionManager> {
+        self.engine.pty_sessions()
+    }
+
     pub fn task_subagents(&self, task_id: &TaskId) -> Result<Vec<SubagentNode>, HarnessError> {
         self.task_bridge().task_subagents(task_id)
+    }
+
+    pub fn abort_subagent(
+        &self,
+        task_id: &TaskId,
+        subagent_id: &str,
+    ) -> Result<bool, HarnessError> {
+        self.task_bridge().abort_subagent(task_id, subagent_id)
+    }
+
+    pub fn spawn_subagent(
+        &self,
+        task_id: &TaskId,
+        request: SubagentSpawnRequest,
+    ) -> Result<SubagentExecutionResult, HarnessError> {
+        self.task_bridge().spawn_subagent(task_id, request)
+    }
+
+    // --- Memory ---
+
+    pub fn memory_service(&self) -> Arc<MemoryService> {
+        Arc::clone(&self.memory_service)
+    }
+
+    pub fn list_memories(
+        &self,
+        scope: Option<MemoryScope>,
+        project_id: Option<&str>,
+    ) -> Result<Vec<MemoryRecord>, HarnessError> {
+        self.memory_service.list_memories(scope, project_id)
+    }
+
+    pub fn get_memory(&self, id: &str) -> Result<Option<MemoryRecord>, HarnessError> {
+        self.memory_service.get_memory(id)
+    }
+
+    pub fn save_memory(&self, input: SaveMemoryInput) -> Result<MemoryRecord, HarnessError> {
+        self.memory_service.save_memory(input)
+    }
+
+    pub fn delete_memory(&self, id: &str) -> Result<bool, HarnessError> {
+        self.memory_service.delete_memory(id)
+    }
+
+    pub fn search_relevant_memories(
+        &self,
+        project_id: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>, HarnessError> {
+        self.memory_service
+            .search_relevant_memories(project_id, query, limit)
+    }
+
+    // --- Automations & Proactive Scheduler ---
+
+    pub fn automation_service(&self) -> Arc<AutomationService> {
+        Arc::clone(&self.automation_service)
+    }
+
+    pub fn list_automations(&self) -> Result<Vec<AutomationSpec>, HarnessError> {
+        self.automation_service.list_automations()
+    }
+
+    pub fn get_automation(&self, id: &str) -> Result<Option<AutomationSpec>, HarnessError> {
+        self.automation_service.get_automation(id)
+    }
+
+    pub fn save_automation(
+        &self,
+        input: SaveAutomationInput,
+    ) -> Result<AutomationSpec, HarnessError> {
+        self.automation_service.save_automation(input)
+    }
+
+    pub fn toggle_automation(
+        &self,
+        id: &str,
+        enabled: bool,
+    ) -> Result<AutomationSpec, HarnessError> {
+        self.automation_service.toggle_automation(id, enabled)
+    }
+
+    pub fn delete_automation(&self, id: &str) -> Result<bool, HarnessError> {
+        self.automation_service.delete_automation(id)
+    }
+
+    pub fn list_automation_runs(
+        &self,
+        automation_id: Option<&str>,
+    ) -> Result<Vec<AutomationRunRecord>, HarnessError> {
+        self.automation_service.list_automation_runs(automation_id)
+    }
+
+    pub fn run_automation_now(&self, id: &str) -> Result<AutomationRunRecord, HarnessError> {
+        self.automation_service.run_automation_now_with_executor(
+            id,
+            automation_now_unix_ms(),
+            |spec| self.execute_automation_spec(spec),
+        )
+    }
+
+    pub fn tick_due_automations(&self) -> Result<Vec<AutomationRunRecord>, HarnessError> {
+        self.automation_service
+            .tick_due_automations_with_executor(automation_now_unix_ms(), |spec| {
+                self.execute_automation_spec(spec)
+            })
+    }
+
+    fn execute_automation_spec(
+        &self,
+        spec: &AutomationSpec,
+    ) -> Result<AutomationExecutionOutput, HarnessError> {
+        let bridge = self.task_bridge();
+        execute_automation_spec_with_bridge(self.product_store.as_ref(), &bridge, spec)
+    }
+
+    // --- Legacy Import (Explicit Read-Only) ---
+
+    pub fn preview_legacy_import(
+        &self,
+        source_path: impl AsRef<Path>,
+    ) -> Result<LegacyImportPreview, HarnessError> {
+        Ok(inspect_legacy_import(source_path)?)
+    }
+
+    pub fn execute_legacy_import(
+        &self,
+        source_path: impl AsRef<Path>,
+    ) -> Result<LegacyImportReport, HarnessError> {
+        Ok(run_legacy_import(self.product_store.as_ref(), source_path)?)
+    }
+
+    pub fn list_migration_runs(&self) -> Result<Vec<MigrationRunRecord>, HarnessError> {
+        Ok(query_migration_runs(self.product_store.as_ref())?)
     }
 
     pub fn domain_summary(&self) -> Result<DomainSummary, HarnessError> {
@@ -698,6 +1502,37 @@ impl LiliaHarnessRuntime {
             .engine
             .browser_sessions()
             .decide_host_request(id, decision)?)
+    }
+
+    pub fn browser_host_navigate(
+        &self,
+        scope: &BrowserScope,
+        url: &str,
+    ) -> Result<BrowserState, HarnessError> {
+        Ok(self.engine.browser_sessions().host_navigate(scope, url)?)
+    }
+
+    pub fn browser_host_back(&self, scope: &BrowserScope) -> Result<BrowserState, HarnessError> {
+        Ok(self.engine.browser_sessions().host_back(scope)?)
+    }
+
+    pub fn browser_host_forward(&self, scope: &BrowserScope) -> Result<BrowserState, HarnessError> {
+        Ok(self.engine.browser_sessions().host_forward(scope)?)
+    }
+
+    pub fn browser_host_reload(&self, scope: &BrowserScope) -> Result<BrowserState, HarnessError> {
+        Ok(self.engine.browser_sessions().host_reload(scope)?)
+    }
+
+    pub fn browser_host_screenshot(
+        &self,
+        scope: &BrowserScope,
+    ) -> Result<BrowserState, HarnessError> {
+        Ok(self.engine.browser_sessions().host_screenshot(scope)?)
+    }
+
+    pub fn browser_page_text_excerpt(&self, scope: &BrowserScope) -> Option<String> {
+        self.engine.browser_sessions().page_text_excerpt(scope)
     }
 
     pub fn remote_manager(&self) -> Arc<RemoteControlManager> {
@@ -817,6 +1652,18 @@ impl LiliaHarnessRuntime {
         )?)
     }
 
+    pub fn validate_user_plugin_with_options(
+        &self,
+        plugin_id: &str,
+        options: &ValidationOptions,
+    ) -> Result<PluginValidationReport, HarnessError> {
+        Ok(creator_validate_user_plugin_with_options(
+            &self.plugins_dir(),
+            plugin_id,
+            options,
+        )?)
+    }
+
     pub fn scaffold_user_plugin(
         &self,
         request: ScaffoldPluginRequest,
@@ -831,6 +1678,30 @@ impl LiliaHarnessRuntime {
             &self.plugins_dir(),
             plugin_id,
         )?)
+    }
+
+    pub fn reload_user_plugin_live(
+        &self,
+        plugin_id: &str,
+        options: &ReloadOptions,
+    ) -> Result<PluginReloadReceipt, HarnessError> {
+        let cfg = CreatorPluginConfig::new(
+            self.plugins_dir(),
+            self.active_mode().as_str(),
+            self.scope_manager.clone(),
+            self.root_scope.clone(),
+            self.engine.tool_registry().clone(),
+            self.engine.mounted_context_providers(),
+        )
+        .with_runtime(self.engine.creator_plugin_runtime());
+        let receipt = creator_reload_user_plugin_live(&cfg, plugin_id, options)?;
+        let _ = self.sync_mcp_tools_into_profiles()?;
+        self.engine.sync_context_tools();
+        Ok(receipt)
+    }
+
+    pub fn creator_plugin_runtime(&self) -> Arc<CreatorPluginRuntime> {
+        self.engine.creator_plugin_runtime()
     }
 
     fn project_workspace_sandbox(
@@ -884,6 +1755,46 @@ impl LiliaHarnessRuntime {
     }
 }
 
+fn execute_automation_spec_with_bridge(
+    product_store: &SqliteProductStore,
+    bridge: &LiliaTaskBridge<'_>,
+    spec: &AutomationSpec,
+) -> Result<AutomationExecutionOutput, HarnessError> {
+    let project_id = spec
+        .project_id
+        .as_deref()
+        .and_then(|raw| ProjectId::new(raw.to_owned()).ok());
+    let task_id = match spec
+        .task_id
+        .as_deref()
+        .and_then(|raw| TaskId::new(raw.to_owned()).ok())
+    {
+        Some(existing) if product_store.get_task(&existing).is_ok() => existing,
+        _ => {
+            let created =
+                bridge.create_task(project_id.as_ref(), &format!("Automation: {}", spec.name))?;
+            created.id
+        }
+    };
+    let run = bridge.run_task_prompt(&task_id, &spec.prompt)?;
+    let session_id = product_store
+        .list_bindings_for_task(&task_id)?
+        .first()
+        .map(|b| b.agent_session.as_str().to_owned());
+    let summary = run
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == AgentRole::Assistant && !m.content.trim().is_empty())
+        .map(|m| m.content.trim().to_owned())
+        .unwrap_or_else(|| format!("Completed automation `{}`", spec.name));
+    Ok(AutomationExecutionOutput {
+        task_id: Some(task_id),
+        session_id,
+        summary,
+    })
+}
+
 /// Cloneable, `Send + Sync` turn executor that background UI worker threads can use
 /// to stream and execute turns without holding a borrow on [`LiliaHarnessRuntime`].
 #[derive(Clone)]
@@ -891,6 +1802,7 @@ pub struct LiliaTurnExecutor {
     product_store: Arc<SqliteProductStore>,
     engine: Arc<LiliaAgentEngine>,
     shared_mode: Arc<Mutex<SharedHarnessMode>>,
+    automation_service: Arc<AutomationService>,
 }
 
 impl LiliaTurnExecutor {
@@ -932,6 +1844,23 @@ impl LiliaTurnExecutor {
         self.task_bridge().run_task_prompt(task_id, prompt)
     }
 
+    pub fn run_task_prompt_with_parts(
+        &self,
+        task_id: &TaskId,
+        prompt: &str,
+        parts: Vec<AgentContentPart>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge()
+            .run_task_prompt_with_parts(task_id, prompt, parts)
+    }
+
+    pub fn run_prepared_turn(
+        &self,
+        prepared: &PreparedTaskTurn,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge().run_prepared_turn(prepared)
+    }
+
     pub fn submit_task_approval(
         &self,
         task_id: &TaskId,
@@ -942,12 +1871,80 @@ impl LiliaTurnExecutor {
             .submit_task_approval(task_id, turn_id, decisions)
     }
 
+    pub fn task_pending_interactions(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<InteractionRequest>, HarnessError> {
+        self.task_bridge().task_pending_interactions(task_id)
+    }
+
+    pub fn submit_task_interaction(
+        &self,
+        task_id: &TaskId,
+        turn_id: &str,
+        resolutions: Vec<InteractionResolution>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge()
+            .submit_task_interaction(task_id, turn_id, resolutions)
+    }
+
+    pub fn is_task_plan_mode(&self, task_id: &TaskId) -> bool {
+        self.task_bridge().is_task_plan_mode(task_id)
+    }
+
+    pub fn set_task_plan_mode(&self, task_id: &TaskId, enabled: bool) -> Result<(), HarnessError> {
+        self.task_bridge().set_task_plan_mode(task_id, enabled)
+    }
+
     pub fn interrupt_task(&self, task_id: &TaskId) -> Result<bool, HarnessError> {
         self.task_bridge().interrupt_task(task_id)
     }
 
+    pub fn prepare_regenerate_session(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: Option<usize>,
+    ) -> Result<PreparedTaskTurn, HarnessError> {
+        self.task_bridge()
+            .prepare_regenerate_session(task_id, user_turn_index)
+    }
+
+    pub fn prepare_edit_session(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: usize,
+        new_prompt: &str,
+    ) -> Result<PreparedTaskTurn, HarnessError> {
+        self.task_bridge()
+            .prepare_edit_session(task_id, user_turn_index, new_prompt)
+    }
+
+    pub fn prepare_edit_session_with_parts(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: usize,
+        new_prompt: &str,
+        parts: Vec<AgentContentPart>,
+    ) -> Result<PreparedTaskTurn, HarnessError> {
+        self.task_bridge().prepare_edit_session_with_parts(
+            task_id,
+            user_turn_index,
+            new_prompt,
+            parts,
+        )
+    }
+
     pub fn regenerate_last_reply(&self, task_id: &TaskId) -> Result<AgentRunResult, HarnessError> {
         self.task_bridge().regenerate_last_reply(task_id)
+    }
+
+    pub fn regenerate_from_user_turn(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: usize,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge()
+            .regenerate_from_user_turn(task_id, user_turn_index)
     }
 
     pub fn edit_and_resend_user_message(
@@ -958,5 +1955,91 @@ impl LiliaTurnExecutor {
     ) -> Result<AgentRunResult, HarnessError> {
         self.task_bridge()
             .edit_and_resend_user_message(task_id, user_turn_index, new_prompt)
+    }
+
+    pub fn edit_and_resend_user_message_with_parts(
+        &self,
+        task_id: &TaskId,
+        user_turn_index: usize,
+        new_prompt: &str,
+        parts: Vec<AgentContentPart>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge().edit_and_resend_user_message_with_parts(
+            task_id,
+            user_turn_index,
+            new_prompt,
+            parts,
+        )
+    }
+
+    pub fn fork_task(
+        &self,
+        task_id: &TaskId,
+        at_user_turn_index: Option<usize>,
+    ) -> Result<ProductTask, HarnessError> {
+        self.task_bridge().fork_task(task_id, at_user_turn_index)
+    }
+
+    pub fn compact_task_session(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<ContextCompactionReport, HarnessError> {
+        self.task_bridge().compact_task_session(task_id)
+    }
+
+    pub fn compact_task_session_with_options(
+        &self,
+        task_id: &TaskId,
+        options: ContextCompactionOptions,
+    ) -> Result<ContextCompactionReport, HarnessError> {
+        self.task_bridge()
+            .compact_task_session_with_options(task_id, options)
+    }
+
+    pub fn terminal_execution_tracker(&self) -> Arc<TerminalExecutionTracker> {
+        self.engine.terminal_execution_tracker()
+    }
+
+    pub fn subscribe_terminal_stream(&self) -> TerminalStreamSubscription {
+        self.engine.subscribe_terminal_stream()
+    }
+
+    pub fn pty_sessions(&self) -> Arc<PtySessionManager> {
+        self.engine.pty_sessions()
+    }
+
+    pub fn task_subagents(&self, task_id: &TaskId) -> Result<Vec<SubagentNode>, HarnessError> {
+        self.task_bridge().task_subagents(task_id)
+    }
+
+    pub fn abort_subagent(
+        &self,
+        task_id: &TaskId,
+        subagent_id: &str,
+    ) -> Result<bool, HarnessError> {
+        self.task_bridge().abort_subagent(task_id, subagent_id)
+    }
+
+    pub fn spawn_subagent(
+        &self,
+        task_id: &TaskId,
+        request: SubagentSpawnRequest,
+    ) -> Result<SubagentExecutionResult, HarnessError> {
+        self.task_bridge().spawn_subagent(task_id, request)
+    }
+
+    pub fn tick_due_automations(&self) -> Result<Vec<AutomationRunRecord>, HarnessError> {
+        let bridge = self.task_bridge();
+        self.automation_service
+            .tick_due_automations_with_executor(automation_now_unix_ms(), |spec| {
+                execute_automation_spec_with_bridge(self.product_store.as_ref(), &bridge, spec)
+            })
+    }
+
+    pub fn list_automation_runs(
+        &self,
+        automation_id: Option<&str>,
+    ) -> Result<Vec<AutomationRunRecord>, HarnessError> {
+        self.automation_service.list_automation_runs(automation_id)
     }
 }

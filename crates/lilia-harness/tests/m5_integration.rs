@@ -235,7 +235,7 @@ fn m5_minimal_omits_browser_while_standard_code_and_creator_mount_browser_plugin
     let minimal_home = temp.path().join("minimal-home");
     let minimal_ws = temp.path().join("minimal-ws");
     std::fs::create_dir_all(&minimal_ws).expect("create minimal ws");
-    let minimal_rt = LiliaHarnessRuntime::open_with_options(
+    let mut minimal_rt = LiliaHarnessRuntime::open_with_options(
         LiliaDataPaths::from_home(&minimal_home),
         LiliaMode::Minimal,
         LiliaHarnessOptions {
@@ -254,8 +254,9 @@ fn m5_minimal_omits_browser_while_standard_code_and_creator_mount_browser_plugin
     assert!(!minimal_tools.iter().any(|t| t.starts_with("browser.")));
     assert!(
         !minimal_rt
-            .engine()
-            .mounted_context_providers()
+            .active_profile()
+            .context
+            .provider_ids
             .iter()
             .any(|p| p == "lilia.context.browser")
     );
@@ -266,6 +267,22 @@ fn m5_minimal_omits_browser_while_standard_code_and_creator_mount_browser_plugin
             .iter()
             .any(|p| p.plugin_id == "lilia.plugin.browser")
     );
+    // Switching from Minimal -> Standard must immediately enable browser tools without rebooting.
+    minimal_rt
+        .switch_mode(LiliaMode::Standard)
+        .expect("switch minimal -> standard");
+    let upgraded_tools: Vec<String> = minimal_rt
+        .engine()
+        .tools_for_profile("lilia.profile.standard")
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    for expected in ["browser.observe", "browser.navigate", "browser.act"] {
+        assert!(
+            upgraded_tools.iter().any(|t| t == expected),
+            "switching Minimal -> Standard must expose `{expected}`"
+        );
+    }
 
     // Standard, Code, and Creator all enable browser and mount lilia.plugin.browser + lilia.context.browser.
     for mode in [LiliaMode::Standard, LiliaMode::Code, LiliaMode::Creator] {
@@ -362,7 +379,8 @@ fn m5_production_default_browser_backend_fails_loud_without_fake_pages() {
         }),
     ]);
 
-    // Boot WITHOUT injecting any browser_backend (production default).
+    // Explicitly inject UnavailableBrowserBackend to verify the unavailable fallback fails loud
+    // without fabricating pages. (Production default uses BrowserSessionManager::native_or_unavailable.)
     // Also intentionally omit workspace_root so lilia.context.browser is the primary context provider binding!
     let runtime = LiliaHarnessRuntime::open_with_options(
         LiliaDataPaths::from_home(&home),
@@ -370,6 +388,7 @@ fn m5_production_default_browser_backend_fails_loud_without_fake_pages() {
         LiliaHarnessOptions {
             providers: vec![openai_provider(endpoint)],
             default_provider_id: Some("lilia.provider.default".into()),
+            browser_backend: Some(Arc::new(lilia_harness::UnavailableBrowserBackend)),
             ..Default::default()
         },
     )
@@ -824,10 +843,15 @@ fn m5_remote_control_lifecycle_and_http_bridge_end_to_end() {
     let pair_json: Value = pair_resp.json().expect("pair json");
     assert_eq!(pair_json["ok"], json!(true));
     assert_eq!(pair_json["device"]["deviceId"], json!("android-pixel-9"));
+    let auth_token = pair_json["authToken"]
+        .as_str()
+        .expect("pair authToken")
+        .to_owned();
 
     let dispatch = |req_id: &str, request: Value| -> (u16, Value) {
         let resp = client
             .post(format!("{base_url}/dispatch"))
+            .header("Authorization", format!("Bearer {auth_token}"))
             .json(&RemoteDispatchEnvelope {
                 id: req_id.to_owned(),
                 protocol_version: PROTOCOL_VERSION,
@@ -991,14 +1015,14 @@ fn m5_remote_control_lifecycle_and_http_bridge_end_to_end() {
     assert_eq!(code, 200);
     assert!(subagents_res["payload"]["subagents"].is_array());
 
-    // 8. revoke_device -> subsequent dispatch rejected with 401 unauthorized
+    // 8. revoke_device -> subsequent dispatch rejected with 403 forbidden
     runtime
         .remote_revoke_device("android-pixel-9")
         .expect("revoke device");
     let (code, rejected_res) = dispatch("d-14", json!({ "type": "tasks.list" }));
-    assert_eq!(code, 401);
+    assert_eq!(code, 403);
     assert_eq!(rejected_res["ok"], json!(false));
-    assert_eq!(rejected_res["error"]["code"], json!("unauthorized"));
+    assert_eq!(rejected_res["error"]["code"], json!("forbidden"));
 
     bridge.shutdown();
     let model_requests = model_server.join().expect("model server");

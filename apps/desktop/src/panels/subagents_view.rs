@@ -153,6 +153,7 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                 "completed" => Arc::from("已完成"),
                                 "failed" => Arc::from("失败"),
                                 "running" => Arc::from("运行中"),
+                                "queued" => Arc::from("排队中"),
                                 "cancelled" => Arc::from("已取消"),
                                 _ => Arc::from(status),
                             }
@@ -160,11 +161,34 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         .tone(move || match node.status().get().as_str() {
                             "completed" => StatusTone::Success,
                             "failed" => StatusTone::Danger,
-                            "running" => StatusTone::Info,
+                            "running" | "queued" => StatusTone::Info,
                             "cancelled" => StatusTone::Warning,
                             _ => StatusTone::Neutral,
                         })
                         .compact(true),
+                        {
+                            let abort_id = node.subagent_id().get_untracked();
+                            when(
+                                move || {
+                                    matches!(node.status().get().as_str(), "running" | "queued")
+                                },
+                                move || {
+                                    let abort_id = abort_id.clone();
+                                    widget(
+                                        Button::new("中止")
+                                            .kind(ButtonKind::Danger)
+                                            .size(ControlSize::Small),
+                                    )
+                                    .on_cx(
+                                        move |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(DesktopMessage::AbortSubagent(
+                                                abort_id.clone(),
+                                            ));
+                                        },
+                                    )
+                                },
+                            )
+                        },
                     )),
                     widget(Text::new("").color(SemanticColorRole::Muted).truncating())
                         .value(move || format!("父级事件: {}", node.parent_event_id().get()))

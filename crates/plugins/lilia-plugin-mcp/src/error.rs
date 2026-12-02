@@ -1,0 +1,54 @@
+use serde_json::Value;
+use thiserror::Error;
+
+/// Errors produced by MCP configuration, transport, protocol, or tool bridging.
+#[derive(Debug, Error)]
+pub enum McpError {
+    #[error("invalid MCP configuration: {0}")]
+    InvalidConfig(String),
+    #[error("MCP server `{0}` not found")]
+    ServerNotFound(String),
+    #[error("MCP server `{0}` is disabled")]
+    ServerDisabled(String),
+    #[error("MCP server `{0}` is not connected")]
+    ServerNotConnected(String),
+    #[error("MCP transport error: {0}")]
+    Transport(String),
+    #[error("MCP operation `{operation}` timed out after {timeout_ms}ms")]
+    Timeout { operation: String, timeout_ms: u64 },
+    #[error("MCP JSON-RPC error {code}: {message}")]
+    JsonRpc {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+    },
+    #[error("MCP protocol error: {0}")]
+    Protocol(String),
+    #[error("MCP credential error: {0}")]
+    Credential(String),
+    #[error("MCP child process exited unexpectedly (code={code:?}): {stderr}")]
+    ProcessExited { code: Option<i32>, stderr: String },
+    #[error("MCP I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("MCP JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+impl McpError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidConfig(_) => "mcp.invalid_config",
+            Self::ServerNotFound(_) => "mcp.server_not_found",
+            Self::ServerDisabled(_) => "mcp.server_disabled",
+            Self::ServerNotConnected(_) => "mcp.server_not_connected",
+            Self::Transport(_) => "mcp.transport_error",
+            Self::Timeout { .. } => "mcp.timeout",
+            Self::JsonRpc { .. } => "mcp.jsonrpc_error",
+            Self::Protocol(_) => "mcp.protocol_error",
+            Self::Credential(_) => "mcp.credential_error",
+            Self::ProcessExited { .. } => "mcp.process_exited",
+            Self::Io(_) => "mcp.io_error",
+            Self::Json(_) => "mcp.json_error",
+        }
+    }
+}
