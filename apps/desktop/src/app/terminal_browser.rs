@@ -1,7 +1,11 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, UNIX_EPOCH};
+
+use base64::Engine as _;
 
 use lilia_harness::{
     BrowserHostDecision, BrowserHostRequestKind, BrowserOperation, BrowserScope, BrowserState,
@@ -20,6 +24,73 @@ use crate::store::{
 use crate::view::DesktopMessage;
 
 use super::{DesktopError, LiliaDesktopApp};
+
+const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+struct CachedSnapshot {
+    path: String,
+    modified_nanos: u128,
+    len: u64,
+    data_uri: Arc<str>,
+    paint_key: u64,
+}
+
+static SNAPSHOT_CACHE: OnceLock<Mutex<Option<CachedSnapshot>>> = OnceLock::new();
+
+pub(crate) fn load_snapshot_data_uri(path: &str) -> Option<(Arc<str>, u64)> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let fs_path = Path::new(trimmed);
+    let meta = std::fs::metadata(fs_path).ok()?;
+    if !meta.is_file() || meta.len() < PNG_SIGNATURE.len() as u64 || meta.len() > MAX_SNAPSHOT_BYTES
+    {
+        return None;
+    }
+    let modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let len = meta.len();
+
+    let cache = SNAPSHOT_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.as_ref()
+        && entry.path == trimmed
+        && entry.modified_nanos == modified_nanos
+        && entry.len == len
+    {
+        return Some((Arc::clone(&entry.data_uri), entry.paint_key));
+    }
+
+    let bytes = std::fs::read(fs_path).ok()?;
+    if !bytes.starts_with(PNG_SIGNATURE) {
+        return None;
+    }
+    let mut uri = String::from("data:image/png;base64,");
+    base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut uri);
+    let data_uri: Arc<str> = Arc::from(uri);
+    let mut hasher = DefaultHasher::new();
+    trimmed.hash(&mut hasher);
+    modified_nanos.hash(&mut hasher);
+    len.hash(&mut hasher);
+    let paint_key = hasher.finish();
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedSnapshot {
+            path: trimmed.to_owned(),
+            modified_nanos,
+            len,
+            data_uri: Arc::clone(&data_uri),
+            paint_key,
+        });
+    }
+    Some((data_uri, paint_key))
+}
 
 impl LiliaDesktopApp {
     pub fn browser_take_over(
@@ -460,6 +531,13 @@ impl LiliaDesktopApp {
             store
                 .browser_viewport_screenshot()
                 .set(tab.screenshot_artifact.clone());
+            if let Some((data_uri, paint_key)) = load_snapshot_data_uri(&tab.screenshot_artifact) {
+                store.browser_viewport_data_uri().set(data_uri.to_string());
+                store.browser_viewport_paint_key().set(paint_key);
+            } else {
+                store.browser_viewport_data_uri().set(String::new());
+                store.browser_viewport_paint_key().set(0);
+            }
             if let (Ok(pid), Ok(tid)) = (ProjectId::new(&tab.project_id), TaskId::new(&tab.task_id))
             {
                 let scope = BrowserScope {
@@ -476,6 +554,8 @@ impl LiliaDesktopApp {
         } else {
             store.browser_page_excerpt().set(String::new());
             store.browser_viewport_screenshot().set(String::new());
+            store.browser_viewport_data_uri().set(String::new());
+            store.browser_viewport_paint_key().set(0);
         }
     }
 

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use lilia_harness::{BrowserScope, ProjectId, TaskId};
 use nana_ui::runtime::view::{StoreList, StorePath};
-use nana_ui::runtime::{ActionId, AppContext};
+use nana_ui::runtime::{ActionId, AppContext, StableNodeId, UiWorld};
 use nana_ui::theme::ThemeAppearance;
 use nana_ui::{RuntimeProgramContext, RuntimeProgramUpdate};
 use nana_ui_platform::WindowId;
@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 
 use crate::actions::{ACTION_NEW_TASK, action_id_for_mode};
 use crate::app::{ApprovalResolution, LiliaDesktopApp};
-use crate::store::{WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab};
-use crate::target_ids;
+use crate::store::{WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, effective_right_panel};
+use crate::target_ids::{self, TargetRegistry};
 use crate::view::DesktopMessage;
 
 pub const AGENT_DEBUG_PROTOCOL_V2: &str = "lilia-agent-debug-v2";
@@ -48,6 +48,7 @@ pub struct SnapshotTarget {
     pub kind: &'static str,
     pub visible: bool,
     pub enabled: bool,
+    pub node_id: Option<StableNodeId>,
 }
 
 impl SnapshotTarget {
@@ -57,16 +58,20 @@ impl SnapshotTarget {
             kind,
             visible: true,
             enabled,
+            node_id: None,
         }
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
-            "id": self.id,
-            "kind": self.kind,
-            "visible": self.visible,
-            "enabled": self.enabled,
-        })
+        let mut map = serde_json::Map::new();
+        map.insert(String::from("id"), json!(self.id));
+        map.insert(String::from("kind"), json!(self.kind));
+        map.insert(String::from("visible"), json!(self.visible));
+        map.insert(String::from("enabled"), json!(self.enabled));
+        if let Some(node_id) = self.node_id {
+            map.insert(String::from("nodeId"), json!(format!("{node_id:?}")));
+        }
+        Value::Object(map)
     }
 }
 
@@ -201,20 +206,29 @@ pub fn live_snapshot_targets(
         true,
     ));
 
-    if store.inspector_visible().get_untracked()
-        && !store.active_tab().get_untracked().is_full_page()
-    {
-        targets.push(SnapshotTarget::new(target_ids::INSPECTOR, "panel", true));
-    }
-
-    match store.active_tab().get_untracked() {
-        WorkbenchTab::Conversation => {
-            targets.push(SnapshotTarget::new(target_ids::TIMELINE, "list", true));
+    let active_tab = store.active_tab().get_untracked();
+    if !active_tab.is_full_page() {
+        targets.push(SnapshotTarget::new(target_ids::TIMELINE, "list", true));
+        targets.push(SnapshotTarget::new(
+            target_ids::COMPOSER_INPUT,
+            "text-input",
+            true,
+        ));
+        let active_generating = store.is_generating().get_untracked()
+            && store.generating_task_id().get_untracked()
+                == store.active_task_id().get_untracked();
+        if active_generating {
             targets.push(SnapshotTarget::new(
-                target_ids::COMPOSER_INPUT,
-                "text-input",
+                target_ids::STREAMING_REPLY_ROW,
+                "panel",
                 true,
             ));
+            targets.push(SnapshotTarget::new(
+                target_ids::COMPOSER_STOP,
+                "button",
+                true,
+            ));
+        } else {
             let blocked = crate::store::has_blocking_interaction_untracked(store);
             let has_payload = !store.draft_prompt().get_untracked().trim().is_empty()
                 || !store.composer_attachments().is_empty();
@@ -223,111 +237,116 @@ pub fn live_snapshot_targets(
                 "button",
                 !blocked && has_payload,
             ));
-            for approval in store.approvals().get_untracked() {
-                targets.push(SnapshotTarget::new(
-                    target_ids::approval_approve_target_id(&approval.action_id),
-                    "button",
-                    true,
-                ));
-                targets.push(SnapshotTarget::new(
-                    target_ids::approval_deny_target_id(&approval.action_id),
-                    "button",
-                    true,
-                ));
-            }
         }
-        WorkbenchTab::Diff => {
-            let enabled = !store.active_project_id().get_untracked().is_empty();
+        for approval in store.approvals().get_untracked() {
             targets.push(SnapshotTarget::new(
-                target_ids::DIFF_REFRESH,
-                "button",
-                enabled,
-            ));
-        }
-        WorkbenchTab::Files => {
-            let enabled = !store.active_project_id().get_untracked().is_empty();
-            targets.push(SnapshotTarget::new(
-                target_ids::FILES_REFRESH,
-                "button",
-                enabled,
-            ));
-        }
-        WorkbenchTab::Terminal | WorkbenchTab::Subagents => {}
-        WorkbenchTab::Browser => {
-            for tab in store.browser_tabs().get_untracked() {
-                targets.push(SnapshotTarget::new(
-                    target_ids::browser_takeover_target_id(&tab.tab_id),
-                    "button",
-                    !tab.is_human_control,
-                ));
-                targets.push(SnapshotTarget::new(
-                    target_ids::browser_resume_target_id(&tab.tab_id),
-                    "button",
-                    tab.is_human_control,
-                ));
-                targets.push(SnapshotTarget::new(
-                    target_ids::browser_close_target_id(&tab.tab_id),
-                    "button",
-                    true,
-                ));
-            }
-        }
-        WorkbenchTab::Settings => {
-            let save_enabled = !store.draft_provider_id().get_untracked().trim().is_empty()
-                && !store
-                    .draft_protocol_family()
-                    .get_untracked()
-                    .trim()
-                    .is_empty()
-                && !store.draft_endpoint().get_untracked().trim().is_empty()
-                && !store.draft_model().get_untracked().trim().is_empty();
-            targets.push(SnapshotTarget::new(
-                target_ids::SETTINGS_PROVIDER_SAVE,
-                "button",
-                save_enabled,
-            ));
-            targets.push(SnapshotTarget::new(
-                target_ids::SETTINGS_REMOTE_TOGGLE,
+                target_ids::approval_approve_target_id(&approval.action_id),
                 "button",
                 true,
             ));
-            let host_enabled = store.remote_host_enabled().get_untracked();
-            let pairing_empty = store.remote_pairing_uri().get_untracked().is_empty();
             targets.push(SnapshotTarget::new(
-                target_ids::SETTINGS_REMOTE_START_PAIRING,
-                "button",
-                host_enabled && pairing_empty,
-            ));
-            targets.push(SnapshotTarget::new(
-                target_ids::SETTINGS_REMOTE_CANCEL_PAIRING,
-                "button",
-                !pairing_empty,
-            ));
-            for device in store.remote_devices().get_untracked() {
-                targets.push(SnapshotTarget::new(
-                    target_ids::remote_revoke_target_id(&device.device_id),
-                    "button",
-                    true,
-                ));
-            }
-            targets.push(SnapshotTarget::new(
-                target_ids::PLUGINS_REFRESH,
+                target_ids::approval_deny_target_id(&approval.action_id),
                 "button",
                 true,
             ));
-            let scaffold_enabled = !store.draft_plugin_id().get_untracked().trim().is_empty()
-                && !store.draft_plugin_name().get_untracked().trim().is_empty()
-                && !store
-                    .draft_plugin_description()
-                    .get_untracked()
-                    .trim()
-                    .is_empty();
+        }
+
+        if store.inspector_visible().get_untracked() {
+            targets.push(SnapshotTarget::new(target_ids::INSPECTOR, "panel", true));
+            match effective_right_panel(store) {
+                WorkbenchTab::Diff => {
+                    let enabled = !store.active_project_id().get_untracked().is_empty();
+                    targets.push(SnapshotTarget::new(
+                        target_ids::DIFF_REFRESH,
+                        "button",
+                        enabled,
+                    ));
+                }
+                WorkbenchTab::Files => {
+                    let enabled = !store.active_project_id().get_untracked().is_empty();
+                    targets.push(SnapshotTarget::new(
+                        target_ids::FILES_REFRESH,
+                        "button",
+                        enabled,
+                    ));
+                }
+                WorkbenchTab::Browser => {
+                    for tab in store.browser_tabs().get_untracked() {
+                        targets.push(SnapshotTarget::new(
+                            target_ids::browser_takeover_target_id(&tab.tab_id),
+                            "button",
+                            !tab.is_human_control,
+                        ));
+                        targets.push(SnapshotTarget::new(
+                            target_ids::browser_resume_target_id(&tab.tab_id),
+                            "button",
+                            tab.is_human_control,
+                        ));
+                        targets.push(SnapshotTarget::new(
+                            target_ids::browser_close_target_id(&tab.tab_id),
+                            "button",
+                            true,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else {
+        let save_enabled = !store.draft_provider_id().get_untracked().trim().is_empty()
+            && !store
+                .draft_protocol_family()
+                .get_untracked()
+                .trim()
+                .is_empty()
+            && !store.draft_endpoint().get_untracked().trim().is_empty()
+            && !store.draft_model().get_untracked().trim().is_empty();
+        targets.push(SnapshotTarget::new(
+            target_ids::SETTINGS_PROVIDER_SAVE,
+            "button",
+            save_enabled,
+        ));
+        targets.push(SnapshotTarget::new(
+            target_ids::SETTINGS_REMOTE_TOGGLE,
+            "button",
+            true,
+        ));
+        let host_enabled = store.remote_host_enabled().get_untracked();
+        let pairing_empty = store.remote_pairing_uri().get_untracked().is_empty();
+        targets.push(SnapshotTarget::new(
+            target_ids::SETTINGS_REMOTE_START_PAIRING,
+            "button",
+            host_enabled && pairing_empty,
+        ));
+        targets.push(SnapshotTarget::new(
+            target_ids::SETTINGS_REMOTE_CANCEL_PAIRING,
+            "button",
+            !pairing_empty,
+        ));
+        for device in store.remote_devices().get_untracked() {
             targets.push(SnapshotTarget::new(
-                target_ids::PLUGINS_SCAFFOLD,
+                target_ids::remote_revoke_target_id(&device.device_id),
                 "button",
-                scaffold_enabled,
+                true,
             ));
         }
+        targets.push(SnapshotTarget::new(
+            target_ids::PLUGINS_REFRESH,
+            "button",
+            true,
+        ));
+        let scaffold_enabled = !store.draft_plugin_id().get_untracked().trim().is_empty()
+            && !store.draft_plugin_name().get_untracked().trim().is_empty()
+            && !store
+                .draft_plugin_description()
+                .get_untracked()
+                .trim()
+                .is_empty();
+        targets.push(SnapshotTarget::new(
+            target_ids::PLUGINS_SCAFFOLD,
+            "button",
+            scaffold_enabled,
+        ));
     }
 
     if store.toast_visible().get_untracked() {
@@ -338,6 +357,33 @@ pub fn live_snapshot_targets(
         ));
     }
 
+    if store.confirm_open().get_untracked() {
+        targets.push(SnapshotTarget::new(
+            target_ids::CONFIRM_DIALOG_CONFIRM,
+            "button",
+            true,
+        ));
+        targets.push(SnapshotTarget::new(
+            target_ids::CONFIRM_DIALOG_CANCEL,
+            "button",
+            true,
+        ));
+    }
+
+    targets
+}
+
+pub fn live_snapshot_targets_for_window(
+    store: nana_ui::runtime::view::Store<WorkbenchStore>,
+    registry: &TargetRegistry,
+    world: &UiWorld,
+) -> Vec<SnapshotTarget> {
+    let mut targets = live_snapshot_targets(store);
+    for target in &mut targets {
+        if let Some(node_id) = registry.mounted_node_id(world, &target.id) {
+            target.node_id = Some(node_id);
+        }
+    }
     targets
 }
 
@@ -468,10 +514,14 @@ pub fn handle_sync_request(
             let Some(session) = app.window_session(window_id) else {
                 return json!({ "ok": false, "error": "window session is not mounted" });
             };
-            let targets: Vec<Value> = live_snapshot_targets(session.store)
-                .into_iter()
-                .map(|target| target.to_json())
-                .collect();
+            let targets: Vec<Value> = live_snapshot_targets_for_window(
+                session.store,
+                &session.targets,
+                cx.world(),
+            )
+            .into_iter()
+            .map(|target| target.to_json())
+            .collect();
             json!({
                 "ok": true,
                 "snapshot": {
@@ -645,6 +695,10 @@ fn execute_ui_click(
         app.refresh_diff(window_id, cx)
     } else if target_id == target_ids::FILES_REFRESH {
         app.refresh_workspace_files(window_id, cx)
+    } else if target_id == target_ids::CONFIRM_DIALOG_CONFIRM {
+        app.confirm_pending_action(window_id, cx)
+    } else if target_id == target_ids::CONFIRM_DIALOG_CANCEL {
+        app.cancel_pending_action(window_id, cx)
     } else if target_id == target_ids::TOAST_DISMISS {
         app.dismiss_toast(window_id, cx)
     } else if target_id == target_ids::PLUGINS_REFRESH {

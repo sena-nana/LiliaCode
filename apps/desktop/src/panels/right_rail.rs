@@ -18,6 +18,7 @@ use crate::panels::{
 use crate::store::{
     WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, effective_right_panel,
 };
+use crate::target_ids::{self, bind_target};
 use crate::view::DesktopMessage;
 
 pub fn build_right_rail(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -55,19 +56,19 @@ pub fn build_right_rail(store: Store<WorkbenchStore>) -> impl IntoView {
     )
     .grow();
 
-    widget(
-        Stack::fill_column(0.0)
-            .grow(0.0)
-            .shrink(0.0)
-            .surface(SemanticColorRole::Surface)
-            .min_width(LengthSpec::Px(0.0))
-            .min_height(LengthSpec::Px(0.0))
-            .with_layout(|layout| {
-                layout.overflow_x = OverflowSpec::Hidden;
-                layout.overflow_y = OverflowSpec::Hidden;
-            }),
+    bind_target(
+        widget(
+            Stack::fill_column(0.0)
+                .surface(SemanticColorRole::Surface)
+                .min_width(LengthSpec::Px(0.0))
+                .min_height(LengthSpec::Px(0.0))
+                .with_layout(|layout| {
+                    layout.overflow_x = OverflowSpec::Hidden;
+                    layout.overflow_y = OverflowSpec::Hidden;
+                }),
+        ),
+        target_ids::INSPECTOR,
     )
-    .width(move || Some(LengthSpec::Px(store.inspector_width_px().get() as f32)))
     .children(content)
 }
 
@@ -128,8 +129,9 @@ fn build_panel_header(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> impl I
     let (title, icon) = tab_title_and_icon(tab);
     let icon_view = widget(
         IconGlyph::new(icon)
-            .size(15.0)
-            .role(SemanticColorRole::Accent),
+            .size_role(TypeRole::Body)
+            .role(SemanticColorRole::Accent)
+            .decorative(),
     );
 
     let title_view = widget(
@@ -159,16 +161,19 @@ fn build_panel_header(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> impl I
     );
 
     let refresh_btn = matches!(tab, WorkbenchTab::Diff | WorkbenchTab::Files).then(|| {
-        let tooltip = if tab == WorkbenchTab::Files {
-            "刷新文件"
+        let (tooltip, target_id) = if tab == WorkbenchTab::Files {
+            ("刷新文件", target_ids::FILES_REFRESH)
         } else {
-            "刷新变更"
+            ("刷新变更", target_ids::DIFF_REFRESH)
         };
-        widget(
-            IconButton::new(tabler::REFRESH, tooltip)
-                .kind(ButtonKind::Text)
-                .size(ControlSize::Small)
-                .with_tooltip(tooltip),
+        bind_target(
+            widget(
+                IconButton::new(tabler::REFRESH, tooltip)
+                    .kind(ButtonKind::Text)
+                    .size(ControlSize::Small)
+                    .with_tooltip(tooltip),
+            ),
+            target_id,
         )
         .disabled(move || store.active_project_id().get().is_empty())
         .on_cx(move |_, _: &Activate, cx| {

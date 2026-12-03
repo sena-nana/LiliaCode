@@ -1,24 +1,25 @@
 use std::sync::Arc;
 
-use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, divider, dynamic, empty_state, status_badge, text,
-    text_input, when, widget,
+    IntoView, Store, StoreList, StorePath, StyledComponent, divider, dynamic, empty_state,
+    segmented, segmented_option, status_badge, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, DiffEvent, DiffHunk,
     DiffLayout, DiffLine, DiffView, LengthSpec, PopoverPlacement, ScrollAxes, ScrollView,
-    SemanticColorRole, Stack, StatusTone, Text, TextHorizontalAlignment, TextSubmitted,
+    SegmentedOptionChosen, SemanticColorRole, SplitPane, SplitPaneModel, Stack, StatusTone, Text,
+    TextHorizontalAlignment, TextSubmitted, Toolbar,
 };
 use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
+use nana_ui::{ButtonKind, SplitAxis};
 
 use crate::panels::vertical_fill_scroll;
 use crate::store::{
     DiffFileRow, DiffHunkRow, GitStatusEntryRowStoreFields, WorkbenchStore,
     WorkbenchStoreStoreFields, WorkbenchTab,
 };
-use crate::view::DesktopMessage;
+use crate::view::{DesktopMessage, PendingConfirmAction};
 
 const SPLIT_DIFF_MIN_WIDTH_PX: f32 = 920.0;
 const WIDE_DIFF_THRESHOLD_PX: u32 = 580;
@@ -26,14 +27,7 @@ const WIDE_DIFF_LIST_WIDTH_PX: f32 = 248.0;
 const COMPACT_DIFF_LIST_HEIGHT_PX: f32 = 176.0;
 
 pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
-    let toolbar = widget(
-        Stack::bar(space::SM)
-            .wrap(true)
-            .align(AlignSpec::Center)
-            .padding_xy(space::XXL, space::MD)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((
+    let toolbar = widget(Toolbar::new().label("代码变更工具栏").chrome(false)).children((
         status_badge(move || {
             if store.git_is_repo().get() {
                 let branch = store.git_branch().get();
@@ -72,36 +66,18 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 }
             }),
         widget(Stack::spacer()),
-        widget(
-            Button::new("未暂存")
-                .kind(ButtonKind::Subtle)
-                .size(ControlSize::Small),
-        )
-        .kind(move || {
-            if !store.diff_view_staged().get() {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Subtle
-            }
-        })
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::SetDiffViewStaged(false));
-        }),
-        widget(
-            Button::new("已暂存")
-                .kind(ButtonKind::Subtle)
-                .size(ControlSize::Small),
-        )
-        .kind(move || {
-            if store.diff_view_staged().get() {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Subtle
-            }
-        })
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::SetDiffViewStaged(true));
-        }),
+        segmented().label("代码变更视图").children((
+            segmented_option("未暂存")
+                .selected(move || !store.diff_view_staged().get())
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(DesktopMessage::SetDiffViewStaged(false));
+                }),
+            segmented_option("已暂存")
+                .selected(move || store.diff_view_staged().get())
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(DesktopMessage::SetDiffViewStaged(true));
+                }),
+        )),
     ));
 
     let commit_bar = when(
@@ -123,6 +99,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
                 .children(
                     text_input()
+                        .label("提交说明")
                         .placeholder("输入提交说明（提交已暂存更改）...")
                         .model(store.draft_commit_message())
                         .on_cx(|_, _: &TextSubmitted, cx| {
@@ -149,29 +126,16 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
             let list_el = build_diff_files_list(store);
             let detail_el = build_diff_detail_pane(store);
             if *is_wide {
-                let left_col = widget(
-                    Stack::fill_column(0.0)
-                        .width(LengthSpec::Px(WIDE_DIFF_LIST_WIDTH_PX))
-                        .grow(0.0)
-                        .shrink(0.0)
-                        .min_height(LengthSpec::Px(0.0)),
-                )
-                .children(list_el);
-
-                let v_divider = widget(
-                    Stack::column(0.0)
-                        .width(LengthSpec::Px(1.0))
-                        .height(LengthSpec::Fill)
-                        .surface(SemanticColorRole::BorderSoft),
+                let split_model = SplitPaneModel::new(
+                    SplitAxis::Horizontal,
+                    WIDE_DIFF_LIST_WIDTH_PX,
+                    180.0,
+                    420.0,
                 );
-
-                widget(
-                    Stack::fill_row(0.0)
-                        .min_width(LengthSpec::Px(0.0))
-                        .min_height(LengthSpec::Px(0.0)),
-                )
-                .children((left_col, v_divider, detail_el))
-                .into_any()
+                widget(SplitPane::new(&split_model))
+                    .first(list_el)
+                    .second(detail_el)
+                    .into_any()
             } else {
                 let top_pane = widget(
                     Stack::fill_column(0.0)
@@ -277,7 +241,7 @@ fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
                 .bind(move |row| {
                     let is_focused = store.activity_focus_id().get() == active_path;
-                    *row = row.clone().surface(if is_focused {
+                    row.node_style_mut().background = Some(if is_focused {
                         SemanticColorRole::Selected
                     } else {
                         SemanticColorRole::Surface
@@ -353,8 +317,10 @@ fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
                             ),
                             widget(ActionMenuItem::new("放弃更改").leading(tabler::TRASH)).on_cx(
                                 move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(DesktopMessage::GitDiscardFile(
-                                        discard_path.clone(),
+                                    cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                                        PendingConfirmAction::GitDiscardFile(
+                                            discard_path.clone(),
+                                        ),
                                     ));
                                 },
                             ),
@@ -535,12 +501,12 @@ fn build_diff_file_card(
                     }),
                     widget(
                         Button::new("放弃文件")
-                            .kind(ButtonKind::Danger)
+                            .kind(ButtonKind::Subtle)
                             .size(ControlSize::Small),
                     )
                     .on_cx(move |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(DesktopMessage::GitDiscardFile(
-                            file_discard_path.clone(),
+                        cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                            PendingConfirmAction::GitDiscardFile(file_discard_path.clone()),
                         ));
                     }),
                 ))
@@ -607,10 +573,12 @@ fn build_diff_file_card(
                         hunk_index: *hunk,
                     });
                 } else {
-                    cx.dispatch_program_all(DesktopMessage::GitRevertHunk {
-                        path: diff_file_path.clone(),
-                        hunk_index: *hunk,
-                    });
+                    cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                        PendingConfirmAction::GitRevertHunk {
+                            path: diff_file_path.clone(),
+                            hunk_index: *hunk,
+                        },
+                    ));
                 }
             }
             DiffEvent::LineAccepted { hunk, .. } => {
@@ -628,10 +596,12 @@ fn build_diff_file_card(
                         hunk_index: *hunk,
                     });
                 } else {
-                    cx.dispatch_program_all(DesktopMessage::GitRevertHunk {
-                        path: diff_file_path.clone(),
-                        hunk_index: *hunk,
-                    });
+                    cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                        PendingConfirmAction::GitRevertHunk {
+                            path: diff_file_path.clone(),
+                            hunk_index: *hunk,
+                        },
+                    ));
                 }
             }
         });
@@ -691,14 +661,16 @@ fn build_diff_file_card(
                     row.add(
                         widget(
                             Button::new(format!("还原块 #{}", hunk_idx + 1))
-                                .kind(ButtonKind::Danger)
+                                .kind(ButtonKind::Subtle)
                                 .size(ControlSize::Small),
                         )
                         .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::GitRevertHunk {
-                                path: p2.clone(),
-                                hunk_index: hunk_idx,
-                            });
+                            cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                                PendingConfirmAction::GitRevertHunk {
+                                    path: p2.clone(),
+                                    hunk_index: hunk_idx,
+                                },
+                            ));
                         }),
                     );
                 }

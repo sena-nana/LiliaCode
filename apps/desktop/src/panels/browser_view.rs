@@ -1,19 +1,15 @@
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::sync::Arc;
 
 use lilia_harness::{BrowserScope, ProjectId, TaskId};
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, button, divider, dynamic, empty_state, status_badge,
-    text, text_input, when, widget,
+    IntoView, Store, StoreList, StorePath, button, callout, chip, divider, dynamic, empty_state,
+    status_badge, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, Card, ControlSize, IconButton, ImageFit, LayoutBox, LengthSpec,
     NodePainter, NodeStyle, PaintContext, Painter, SemanticColorRole, Stack, StatusTone, Text,
-    TextSubmitted, WhiteSpaceSpec,
+    TextSubmitted, Toolbar, WhiteSpaceSpec,
 };
 use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
 use nana_ui::{ButtonKind, CardKind};
@@ -24,19 +20,6 @@ use crate::store::{
     WorkbenchStoreStoreFields, WorkbenchTab,
 };
 use crate::view::DesktopMessage;
-
-const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
-const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-
-struct CachedSnapshot {
-    path: String,
-    modified_nanos: u128,
-    len: u64,
-    data_uri: Arc<str>,
-    paint_key: u64,
-}
-
-static SNAPSHOT_CACHE: OnceLock<Mutex<Option<CachedSnapshot>>> = OnceLock::new();
 
 struct SnapshotImagePainter {
     data_uri: Arc<str>,
@@ -68,113 +51,19 @@ impl Painter for SnapshotImagePainter {
     }
 }
 
-fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-pub(crate) fn load_snapshot_data_uri(path: &str) -> Option<(Arc<str>, u64)> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let fs_path = Path::new(trimmed);
-    let meta = std::fs::metadata(fs_path).ok()?;
-    if !meta.is_file() || meta.len() < PNG_SIGNATURE.len() as u64 || meta.len() > MAX_SNAPSHOT_BYTES
-    {
-        return None;
-    }
-    let modified_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let len = meta.len();
-
-    let cache = SNAPSHOT_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock()
-        && let Some(entry) = guard.as_ref()
-        && entry.path == trimmed
-        && entry.modified_nanos == modified_nanos
-        && entry.len == len
-    {
-        return Some((Arc::clone(&entry.data_uri), entry.paint_key));
-    }
-
-    let bytes = std::fs::read(fs_path).ok()?;
-    if !bytes.starts_with(PNG_SIGNATURE) {
-        return None;
-    }
-    let mut uri = String::from("data:image/png;base64,");
-    uri.push_str(&encode_base64(&bytes));
-    let data_uri: Arc<str> = Arc::from(uri);
-    let mut hasher = DefaultHasher::new();
-    trimmed.hash(&mut hasher);
-    modified_nanos.hash(&mut hasher);
-    len.hash(&mut hasher);
-    let paint_key = hasher.finish();
-
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some(CachedSnapshot {
-            path: trimmed.to_owned(),
-            modified_nanos,
-            len,
-            data_uri: Arc::clone(&data_uri),
-            paint_key,
-        });
-    }
-    Some((data_uri, paint_key))
-}
-
 pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let offline_banner = when(
         move || !store.browser_available().get(),
         move || {
-            widget(
-                Stack::bar(space::SM)
-                    .align(AlignSpec::Center)
-                    .padding_xy(space::XXL, space::SM)
-                    .surface(SemanticColorRole::Subtle)
-                    .min_width(LengthSpec::Px(0.0)),
+            callout(
+                tabler::ALERT_CIRCLE,
+                StatusTone::Warning,
+                "当前未检测到可用的 Chromium/Edge 浏览器引擎",
             )
-            .children((
-                status_badge("离线待命")
-                    .tone(StatusTone::Warning)
-                    .compact(true),
-                widget(Text::new("").color(SemanticColorRole::Muted).truncating())
-                    .value(|| String::from("当前未检测到可用的 Chromium/Edge 浏览器引擎")),
-            ))
         },
     );
 
-    let nav_bar = widget(
-        Stack::bar(space::XS)
-            .align(AlignSpec::Center)
-            .padding_xy(space::XXL, space::SM)
-            .surface(SemanticColorRole::Subtle)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((
+    let nav_bar = widget(Toolbar::new().label("浏览器导航栏").chrome(false)).children((
         widget(
             IconButton::new(tabler::ARROW_LEFT, "后退")
                 .kind(ButtonKind::Ghost)
@@ -219,6 +108,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         )
         .children(
             text_input()
+                .label("网页地址输入框")
                 .placeholder("输入网页地址（https://...）按 Enter 访问")
                 .model(store.browser_address_input())
                 .on_cx(|_, _: &TextSubmitted, cx| {
@@ -261,16 +151,9 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         }),
     ));
 
-    let action_bar = widget(
-        Stack::bar(space::XS)
-            .wrap(true)
-            .align(AlignSpec::Center)
-            .padding_xy(space::XXXL, space::XS)
-            .surface(SemanticColorRole::Subtle)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .visible(move || store.browser_available().get() && active_browser_scope(store).is_some())
-    .children((
+    let action_bar = widget(Toolbar::new().label("浏览器页面操作栏").chrome(false))
+        .visible(move || store.browser_available().get() && active_browser_scope(store).is_some())
+        .children((
         widget(
             Stack::fill_row(0.0)
                 .grow(1.0)
@@ -279,6 +162,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         )
         .children(
             text_input()
+                .label("点击目标选择器")
                 .placeholder("点击目标选择器 / 文本")
                 .model(store.browser_click_target()),
         ),
@@ -296,6 +180,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         )
         .children(
             text_input()
+                .label("输入目标选择器")
                 .placeholder("输入框选择器")
                 .model(store.browser_type_target()),
         ),
@@ -307,6 +192,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         )
         .children(
             text_input()
+                .label("浏览器输入文本")
                 .placeholder("输入文本")
                 .model(store.browser_type_text()),
         ),
@@ -382,151 +268,157 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
 }
 
 fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView {
-    dynamic(
+    when(
+        move || !store.browser_tabs().is_empty(),
         move || {
-            (
-                store.active_browser_tab_key().get(),
-                store.browser_tabs().get(),
-                store.browser_page_excerpt().get(),
-                store.browser_viewport_screenshot().get(),
-            )
-        },
-        move |(active_key, tabs, excerpt, screenshot)| {
-            let active = tabs
-                .iter()
-                .find(|t| t.key == *active_key)
-                .or_else(|| tabs.first());
-            let Some(tab) = active else {
-                return widget(Stack::column(0.0)).into_any();
-            };
+            dynamic(
+                move || {
+                    (
+                        store.active_browser_tab_key().get(),
+                        store.browser_tabs().get(),
+                        store.browser_page_excerpt().get(),
+                        store.browser_viewport_data_uri().get(),
+                        store.browser_viewport_paint_key().get(),
+                    )
+                },
+                move |(active_key, tabs, excerpt, data_uri, paint_key)| {
+                    let active = tabs
+                        .iter()
+                        .find(|t| t.key == *active_key)
+                        .or_else(|| tabs.first());
+                    let Some(tab) = active else {
+                        return when(|| false, || widget(Stack::column(0.0))).into_any();
+                    };
 
-            let snapshot_path = if !screenshot.trim().is_empty() {
-                screenshot.as_str()
-            } else {
-                tab.screenshot_artifact.as_str()
-            };
-            let snapshot_image = load_snapshot_data_uri(snapshot_path);
-            let has_snapshot = snapshot_image.is_some();
+                    let snapshot_image = (!data_uri.is_empty() && *paint_key != 0)
+                        .then(|| (Arc::<str>::from(data_uri.as_str()), *paint_key));
+                    let has_snapshot = snapshot_image.is_some();
 
-            let display_url = if tab.safe_url.trim().is_empty() {
-                String::from("about:blank")
-            } else {
-                tab.safe_url.clone()
-            };
+                    let display_url = if tab.safe_url.trim().is_empty() {
+                        String::from("about:blank")
+                    } else {
+                        tab.safe_url.clone()
+                    };
 
-            let mut excerpt_text = Text::new(if excerpt.trim().is_empty() {
-                String::from("页面已就绪，可通过上方地址栏导航、刷新或点击截屏查看页面预览。")
-            } else {
-                excerpt.clone()
-            })
-            .role(TypeRole::Hint)
-            .color(SemanticColorRole::Muted);
-            {
-                let layout = Arc::make_mut(&mut excerpt_text.style.layout);
-                layout.white_space = WhiteSpaceSpec::PreWrap;
-            }
-
-            let snapshot_frame = snapshot_image.map(|(data_uri, paint_key)| {
-                let mut frame_style = NodeStyle::default()
-                    .surface(SemanticColorRole::Subtle)
-                    .border(SemanticColorRole::BorderSoft, 1.0)
-                    .radius(RadiusTier::Sm);
-                {
-                    let layout = frame_style.layout_mut();
-                    layout.width = Some(LengthSpec::Fill);
-                    layout.height = Some(LengthSpec::Px(220.0));
-                    layout.min_width = Some(LengthSpec::Px(0.0));
-                }
-                let frame = Card::new()
-                    .kind(CardKind::Outlined)
-                    .padding(0.0)
-                    .style(frame_style)
-                    .painter(NodePainter::new(SnapshotImagePainter {
-                        data_uri,
-                        paint_key,
-                    }));
-                widget(frame)
-            });
-
-            let excerpt_block = if has_snapshot {
-                (!excerpt.trim().is_empty()).then(|| widget(excerpt_text))
-            } else {
-                Some(widget(excerpt_text))
-            };
-
-            let target_chips = (!tab.targets.is_empty()).then(|| {
-                let targets = tab.targets.clone();
-                widget(
-                    Stack::row(space::XS)
-                        .wrap(true)
-                        .align(AlignSpec::Center)
-                        .min_width(LengthSpec::Px(0.0)),
-                )
-                .with(move |chip_row| {
-                    for target in targets.iter().take(12) {
-                        let target_id = target.id.clone();
-                        let role_prefix = if target.role.trim().is_empty() {
-                            String::new()
-                        } else {
-                            format!("{} · ", target.role.trim())
-                        };
-                        let chip_label = format!("{role_prefix}{}", target.label);
-                        chip_row.add(button(chip_label).kind(ButtonKind::Subtle).on_cx(
-                            move |_, _: &Activate, _| {
-                                store.browser_click_target().set(target_id.clone());
-                            },
-                        ));
+                    let mut excerpt_text = Text::new(if excerpt.trim().is_empty() {
+                        String::from("页面已就绪，可通过上方地址栏导航、刷新或点击截屏查看页面预览。")
+                    } else {
+                        excerpt.clone()
+                    })
+                    .role(TypeRole::Hint)
+                    .color(SemanticColorRole::Muted);
+                    {
+                        let layout = Arc::make_mut(&mut excerpt_text.style.layout);
+                        layout.white_space = WhiteSpaceSpec::PreWrap;
                     }
-                })
-            });
 
-            widget(
-                Stack::column(space::SM)
-                    .padding_xy(space::XXL, space::LG)
-                    .surface(SemanticColorRole::Surface)
-                    .border(SemanticColorRole::BorderSoft, 1.0)
-                    .radius(RadiusTier::Md)
-                    .min_width(LengthSpec::Px(0.0)),
-            )
-            .children((
-                widget(
-                    Stack::bar(space::XS)
-                        .align(AlignSpec::Center)
-                        .min_width(LengthSpec::Px(0.0)),
-                )
-                .children((
-                    widget(
-                        Text::new(if tab.title.trim().is_empty() {
-                            String::from("当前页面")
-                        } else {
-                            tab.title.clone()
+                    let snapshot_frame = snapshot_image.map(|(data_uri, paint_key)| {
+                        let mut frame_style = NodeStyle::default()
+                            .surface(SemanticColorRole::Subtle)
+                            .border(SemanticColorRole::BorderSoft, 1.0)
+                            .radius(RadiusTier::Sm);
+                        {
+                            let layout = frame_style.layout_mut();
+                            layout.width = Some(LengthSpec::Fill);
+                            layout.height = Some(LengthSpec::Px(220.0));
+                            layout.min_width = Some(LengthSpec::Px(0.0));
+                        }
+                        let frame = Card::new()
+                            .kind(CardKind::Outlined)
+                            .padding(0.0)
+                            .style(frame_style)
+                            .painter(NodePainter::new(SnapshotImagePainter {
+                                data_uri,
+                                paint_key,
+                            }));
+                        widget(frame)
+                    });
+
+                    let excerpt_block = if has_snapshot {
+                        (!excerpt.trim().is_empty()).then(|| widget(excerpt_text))
+                    } else {
+                        Some(widget(excerpt_text))
+                    };
+
+                    let target_chips = (!tab.targets.is_empty()).then(|| {
+                        let targets = tab.targets.clone();
+                        widget(
+                            Stack::row(space::XS)
+                                .wrap(true)
+                                .align(AlignSpec::Center)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .with(move |chip_row| {
+                            for target in targets.iter().take(12) {
+                                let target_id = target.id.clone();
+                                let role_prefix = if target.role.trim().is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("{} · ", target.role.trim())
+                                };
+                                let chip_label = format!("{role_prefix}{}", target.label);
+                                chip_row.add(
+                                    chip(Arc::<str>::from(chip_label))
+                                        .on_cx(move |_, _: &Activate, _| {
+                                            store.browser_click_target().set(target_id.clone());
+                                        }),
+                                );
+                            }
                         })
-                        .role(TypeRole::Body)
-                        .weight(TextWeight::Semibold)
-                        .color(SemanticColorRole::Text)
-                        .truncating(),
-                    ),
-                    widget(Stack::spacer()),
-                    has_snapshot.then(|| {
-                        status_badge(Arc::<str>::from("实时快照"))
-                            .tone(StatusTone::Success)
-                            .compact(true)
-                    }),
-                    status_badge(Arc::<str>::from(format!("{} 个交互元素", tab.target_count)))
-                        .tone(StatusTone::Info)
-                        .compact(true),
-                )),
-                widget(
-                    Text::new(display_url)
-                        .role(TypeRole::Hint)
-                        .color(SemanticColorRole::Muted)
-                        .truncating(),
-                ),
-                snapshot_frame,
-                target_chips,
-                excerpt_block,
-            ))
-            .into_any()
+                    });
+
+                    widget(
+                        Stack::column(space::SM)
+                            .padding_xy(space::XXL, space::LG)
+                            .surface(SemanticColorRole::Surface)
+                            .border(SemanticColorRole::BorderSoft, 1.0)
+                            .radius(RadiusTier::Md)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        widget(
+                            Stack::bar(space::XS)
+                                .align(AlignSpec::Center)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .children((
+                            widget(
+                                Text::new(if tab.title.trim().is_empty() {
+                                    String::from("当前页面")
+                                } else {
+                                    tab.title.clone()
+                                })
+                                .role(TypeRole::Body)
+                                .weight(TextWeight::Semibold)
+                                .color(SemanticColorRole::Text)
+                                .truncating(),
+                            ),
+                            widget(Stack::spacer()),
+                            has_snapshot.then(|| {
+                                status_badge(Arc::<str>::from("实时快照"))
+                                    .tone(StatusTone::Success)
+                                    .compact(true)
+                            }),
+                            status_badge(Arc::<str>::from(format!(
+                                "{} 个交互元素",
+                                tab.target_count
+                            )))
+                            .tone(StatusTone::Info)
+                            .compact(true),
+                        )),
+                        widget(
+                            Text::new(display_url)
+                                .role(TypeRole::Hint)
+                                .color(SemanticColorRole::Muted)
+                                .truncating(),
+                        ),
+                        snapshot_frame,
+                        target_chips,
+                        excerpt_block,
+                    ))
+                    .into_any()
+                },
+            )
         },
     )
 }
@@ -671,7 +563,7 @@ fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                     ));
                                 }
                             }),
-                        button("关闭标签页").kind(ButtonKind::Danger).on_cx(
+                        button("关闭标签页").kind(ButtonKind::Subtle).on_cx(
                             move |_, _: &Activate, cx| {
                                 if let Some(scope) = close_scope.clone() {
                                     cx.dispatch_program_all(DesktopMessage::BrowserCloseTab(scope));
@@ -768,7 +660,7 @@ fn build_host_requests_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                 ));
                             },
                         ),
-                        button("拒绝").kind(ButtonKind::Danger).on_cx(
+                        button("拒绝").kind(ButtonKind::Subtle).on_cx(
                             move |_, _: &Activate, cx| {
                                 cx.dispatch_program_all(DesktopMessage::BrowserRejectHostRequest(
                                     req_id,

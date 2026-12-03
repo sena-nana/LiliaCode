@@ -3,12 +3,13 @@ use std::sync::Arc;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, button, divider, dynamic, empty_state, status_badge,
-    text, text_input, when, widget,
+    IntoView, Store, StoreList, StorePath, button, divider, dynamic, empty_state, segmented,
+    segmented_option, status_badge, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, IconButton, LengthSpec, SemanticColorRole, Stack,
-    StatusTone, TerminalEvent, TerminalView, Text, TextSubmitted, WhiteSpaceSpec,
+    Activate, AlignSpec, Button, ControlSize, FileTab, FileTabEvent, LengthSpec,
+    SegmentedOptionChosen, SemanticColorRole, Stack, StatusTone, TerminalEvent, TerminalView, Text,
+    TextSubmitted, Toolbar, WhiteSpaceSpec,
 };
 use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
 
@@ -26,50 +27,24 @@ fn terminal_output_text(role: SemanticColorRole) -> Text {
     layout.width = Some(LengthSpec::Fill);
     layout.min_width = Some(LengthSpec::Px(0.0));
     layout.white_space = WhiteSpaceSpec::PreWrap;
-    layout.text_ext.font_family = Some(String::from("Cascadia Mono"));
+    layout.text_ext.font_family = Some(String::from("monospace"));
     output
 }
 
 pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
-    let subtab_bar = widget(
-        Stack::bar(space::SM)
-            .wrap(true)
-            .align(AlignSpec::Center)
-            .padding_xy(space::XXXL, space::LG)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((
-        widget(
-            Button::new("交互终端")
-                .kind(ButtonKind::Subtle)
-                .size(ControlSize::Small)
-                .icon(tabler::TERMINAL),
-        )
-        .kind(move || {
-            if store.terminal_subtab().get() != "agent" {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Subtle
-            }
-        })
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::SetTerminalSubtab("interactive"));
-        }),
-        widget(
-            Button::new("代理命令记录")
-                .kind(ButtonKind::Subtle)
-                .size(ControlSize::Small),
-        )
-        .kind(move || {
-            if store.terminal_subtab().get() == "agent" {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Subtle
-            }
-        })
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::SetTerminalSubtab("agent"));
-        }),
+    let subtab_bar = widget(Toolbar::new().label("终端工具栏").chrome(false)).children((
+        segmented().label("终端视图").children((
+            segmented_option("交互终端")
+                .selected(move || store.terminal_subtab().get() != "agent")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(DesktopMessage::SetTerminalSubtab("interactive"));
+                }),
+            segmented_option("代理命令记录")
+                .selected(move || store.terminal_subtab().get() == "agent")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(DesktopMessage::SetTerminalSubtab("agent"));
+                }),
+        )),
         widget(Stack::spacer()),
         when(
             move || store.terminal_subtab().get() != "agent" && !store.pty_tabs().is_empty(),
@@ -151,34 +126,26 @@ fn build_interactive_pty_track(store: Store<WorkbenchStore>) -> impl IntoView {
                     let active_check_id = select_id.clone();
                     let close_id = select_id.clone();
                     let title = tab.title().get_untracked();
-                    widget(Stack::row(space::XXS).align(AlignSpec::Center).shrink(0.0)).children((
-                        widget(
-                            Button::new(title)
-                                .kind(ButtonKind::Subtle)
-                                .size(ControlSize::Small)
-                                .icon(tabler::TERMINAL),
-                        )
-                        .kind(move || {
-                            if store.active_pty_id().get() == active_check_id {
-                                ButtonKind::Selected
-                            } else {
-                                ButtonKind::Subtle
-                            }
-                        })
-                        .on_cx(move |_, _: &Activate, cx| {
+                    widget(
+                        FileTab::new(title)
+                            .icon(tabler::TERMINAL)
+                            .close_label("关闭终端"),
+                    )
+                    .bind(move |ft| {
+                        ft.selected = store.active_pty_id().get() == active_check_id;
+                    })
+                    .on_cx(move |_, event: &FileTabEvent, cx| match event {
+                        FileTabEvent::Activate => {
                             cx.dispatch_program_all(DesktopMessage::PtySelectTab(
                                 select_id.clone(),
                             ));
-                        }),
-                        widget(
-                            IconButton::new(tabler::X, "关闭终端")
-                                .kind(ButtonKind::Text)
-                                .size(ControlSize::Small),
-                        )
-                        .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::PtyCloseTab(close_id.clone()));
-                        }),
-                    ))
+                        }
+                        FileTabEvent::Close => {
+                            cx.dispatch_program_all(DesktopMessage::PtyCloseTab(
+                                close_id.clone(),
+                            ));
+                        }
+                    })
                 },
             ))
         },
@@ -268,6 +235,7 @@ fn build_interactive_pty_track(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
                 .children(
                     text_input()
+                        .label("终端命令输入框")
                         .placeholder("输入命令按 Enter 发送到当前终端...")
                         .model(store.draft_pty_command())
                         .on_cx(|_, _: &TextSubmitted, cx| {

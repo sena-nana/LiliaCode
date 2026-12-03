@@ -2,16 +2,18 @@ use std::sync::Arc;
 
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, button, dynamic, empty_state, settings_row,
-    status_badge, switch, text, text_input, when, widget,
+    IntoView, Store, StoreList, StorePath, button, dynamic, empty_state, segmented,
+    segmented_option, settings_row, status_badge, switch, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, JustifySpec, LengthSpec, QrCode, SemanticColorRole,
-    SettingsGroup, Stack, StatusTone, Text, TextInput, ToggleChanged,
+    Activate, AlignSpec, BrowseRequested, Button, ControlSize, JustifySpec, LengthSpec,
+    NumberChanged, NumberInput, PathField, PathText, QrCode, SegmentedOptionChosen,
+    SemanticColorRole, SettingsGroup, Stack, StatusTone, Text, TextChanged, TextInput,
+    ToggleChanged,
 };
 use nana_ui::theme::{RadiusTier, TextWeight, ThemeAppearance, TypeRole, space};
 
-use crate::panels::{CHAT_CONTENT_MAX_WIDTH, pill_button, settings_card, vertical_fill_scroll};
+use crate::panels::{CHAT_CONTENT_MAX_WIDTH, settings_card, vertical_fill_scroll};
 use crate::store::{
     AutomationItemRowStoreFields, AutomationRunRowStoreFields, ComposerSkillRowStoreFields,
     ContextProviderRowStoreFields, CustomProfileRowStoreFields, DetectedEnvProviderRowStoreFields,
@@ -20,7 +22,8 @@ use crate::store::{
     RuntimeScopeRowStoreFields, RuntimeToolRowStoreFields, SettingsSection,
     UserPluginRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, mode_label_zh,
 };
-use crate::view::DesktopMessage;
+use crate::target_ids::{self, bind_target};
+use crate::view::{DesktopMessage, PendingConfirmAction};
 
 pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let header = widget(Stack::bar(space::SM).min_width(LengthSpec::Px(0.0))).children((
@@ -44,11 +47,13 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
             },
             || {
-                button("刷新状态")
-                    .kind(ButtonKind::Subtle)
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(DesktopMessage::RefreshRuntime);
-                    })
+                bind_target(
+                    button("刷新状态").kind(ButtonKind::Subtle),
+                    target_ids::PLUGINS_REFRESH,
+                )
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::RefreshRuntime);
+                })
             },
         ),
     ));
@@ -105,29 +110,17 @@ fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoView {
                 .first_in_group(true)
                 .last_in_group(true)
                 .control(
-                    widget(Stack::row(space::SM)).children((
-                        button("浅色")
-                            .kind(move || {
-                                if store.theme_name().get() == "light" {
-                                    ButtonKind::Selected
-                                } else {
-                                    ButtonKind::Subtle
-                                }
-                            })
-                            .on_cx(|_, _: &Activate, cx| {
+                    segmented().label("界面主题").children((
+                        segmented_option("浅色")
+                            .selected(move || store.theme_name().get() == "light")
+                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                                 cx.dispatch_program_all(DesktopMessage::SetTheme(
                                     ThemeAppearance::Light,
                                 ));
                             }),
-                        button("深色")
-                            .kind(move || {
-                                if store.theme_name().get() == "dark" {
-                                    ButtonKind::Selected
-                                } else {
-                                    ButtonKind::Subtle
-                                }
-                            })
-                            .on_cx(|_, _: &Activate, cx| {
+                        segmented_option("深色")
+                            .selected(move || store.theme_name().get() == "dark")
+                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                                 cx.dispatch_program_all(DesktopMessage::SetTheme(
                                     ThemeAppearance::Dark,
                                 ));
@@ -166,29 +159,17 @@ fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoView {
             settings_row("代码差异视图")
                 .hint("设置“变更”标签页的默认对比布局")
                 .control(
-                    widget(Stack::row(space::SM)).children((
-                        button("统一")
-                            .kind(move || {
-                                if !store.diff_split_layout().get() {
-                                    ButtonKind::Selected
-                                } else {
-                                    ButtonKind::Subtle
-                                }
-                            })
-                            .on_cx(move |_, _: &Activate, cx| {
+                    segmented().label("代码差异视图").children((
+                        segmented_option("统一")
+                            .selected(move || !store.diff_split_layout().get())
+                            .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
                                 if store.diff_split_layout().get_untracked() {
                                     cx.dispatch_program_all(DesktopMessage::ToggleDiffLayout);
                                 }
                             }),
-                        button("分栏")
-                            .kind(move || {
-                                if store.diff_split_layout().get() {
-                                    ButtonKind::Selected
-                                } else {
-                                    ButtonKind::Subtle
-                                }
-                            })
-                            .on_cx(move |_, _: &Activate, cx| {
+                        segmented_option("分栏")
+                            .selected(move || store.diff_split_layout().get())
+                            .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
                                 if !store.diff_split_layout().get_untracked() {
                                     cx.dispatch_program_all(DesktopMessage::ToggleDiffLayout);
                                 }
@@ -211,23 +192,12 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
         ("自定义", "custom", "custom-provider"),
     ];
 
-    let preset_pills = widget(
-        Stack::bar(space::XS)
-            .wrap(true)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .with(|row| {
+    let preset_pills = segmented().label("模型服务预设").with(|ctrl| {
         for (label, preset_key, expected_id) in PRESETS {
-            row.add(
-                widget(pill_button(label, ButtonKind::Subtle))
-                    .kind(move || {
-                        if store.draft_provider_id().get() == expected_id {
-                            ButtonKind::Selected
-                        } else {
-                            ButtonKind::Subtle
-                        }
-                    })
-                    .on_cx(move |_, _: &Activate, cx| {
+            ctrl.add(
+                segmented_option(label)
+                    .selected(move || store.draft_provider_id().get() == expected_id)
+                    .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
                         cx.dispatch_program_all(DesktopMessage::ApplyProviderPreset(preset_key));
                     }),
             );
@@ -299,7 +269,6 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     Stack::column(space::XS)
                         .padding_xy(space::XXL, space::XL)
                         .surface(SemanticColorRole::Subtle)
-                        .border(SemanticColorRole::BorderSoft, 1.0)
                         .radius(RadiusTier::Md)
                         .min_width(LengthSpec::Px(0.0)),
                 )
@@ -391,12 +360,12 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         widget(Stack::spacer()),
                         widget(
                             Button::new("删除")
-                                .kind(ButtonKind::Danger)
+                                .kind(ButtonKind::Subtle)
                                 .size(ControlSize::Small),
                         )
                         .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::DeleteProviderProfile(
-                                delete_id.clone(),
+                            cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                                PendingConfirmAction::DeleteProviderProfile(delete_id.clone()),
                             ));
                         }),
                     )),
@@ -423,7 +392,6 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
                                         Stack::bar(space::SM)
                                             .padding_xy(space::XXL, space::LG)
                                             .surface(SemanticColorRole::Subtle)
-                                            .border(SemanticColorRole::BorderSoft, 1.0)
                                             .radius(RadiusTier::Md)
                                             .min_width(LengthSpec::Px(0.0)),
                                     )
@@ -511,9 +479,12 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
                 .divided(true)
                 .stacked(true)
                 .control(
-                    widget(TextInput::new("").secure(true))
-                        .placeholder("输入 API 密钥（编辑已有配置且无需更换密钥时可留空）")
-                        .model(store.draft_api_key()),
+                    bind_target(
+                        widget(TextInput::new("").secure(true)),
+                        target_ids::SETTINGS_PROVIDER_API_KEY,
+                    )
+                    .placeholder("输入 API 密钥（编辑已有配置且无需更换密钥时可留空）")
+                    .model(store.draft_api_key()),
                 ),
             settings_row("默认与保存").stacked(true).control(
                 widget(Stack::column(space::SM).min_width(LengthSpec::Px(0.0))).children((
@@ -535,28 +506,30 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
                                 )
                             },
                         ),
-                        button("测试连接")
-                            .kind(ButtonKind::Subtle)
-                            .disabled(move || {
-                                store.provider_testing().get()
-                                    || store.draft_endpoint().get().trim().is_empty()
-                            })
-                            .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::TestProviderConnection(
-                                    None,
-                                ));
-                            }),
-                        button("保存配置")
-                            .kind(ButtonKind::Primary)
-                            .disabled(move || {
-                                store.draft_provider_id().get().trim().is_empty()
-                                    || store.draft_protocol_family().get().trim().is_empty()
-                                    || store.draft_endpoint().get().trim().is_empty()
-                                    || store.draft_model().get().trim().is_empty()
-                            })
-                            .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::SaveProviderProfile);
-                            }),
+                        bind_target(
+                            button("测试连接").kind(ButtonKind::Subtle),
+                            target_ids::SETTINGS_PROVIDER_TEST,
+                        )
+                        .disabled(move || {
+                            store.provider_testing().get()
+                                || store.draft_endpoint().get().trim().is_empty()
+                        })
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::TestProviderConnection(None));
+                        }),
+                        bind_target(
+                            button("保存配置").kind(ButtonKind::Primary),
+                            target_ids::SETTINGS_PROVIDER_SAVE,
+                        )
+                        .disabled(move || {
+                            store.draft_provider_id().get().trim().is_empty()
+                                || store.draft_protocol_family().get().trim().is_empty()
+                                || store.draft_endpoint().get().trim().is_empty()
+                                || store.draft_model().get().trim().is_empty()
+                        })
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::SaveProviderProfile);
+                        }),
                     )),
                     when(
                         move || !store.provider_test_status().get().trim().is_empty(),
@@ -589,23 +562,12 @@ fn build_web_search_card(store: Store<WorkbenchStore>) -> impl IntoView {
         ("Wikipedia", "wikipedia"),
     ];
 
-    let provider_pills = widget(
-        Stack::bar(space::XS)
-            .wrap(true)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .with(|row| {
+    let provider_pills = segmented().label("搜索引擎").with(|ctrl| {
         for (label, key) in PROVIDERS {
-            row.add(
-                widget(pill_button(label, ButtonKind::Subtle))
-                    .kind(move || {
-                        if store.web_search_provider().get() == key {
-                            ButtonKind::Selected
-                        } else {
-                            ButtonKind::Subtle
-                        }
-                    })
-                    .on_cx(move |_, _: &Activate, cx| {
+            ctrl.add(
+                segmented_option(label)
+                    .selected(move || store.web_search_provider().get() == key)
+                    .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
                         cx.dispatch_program_all(DesktopMessage::SelectWebSearchProvider(key));
                     }),
             );
@@ -665,9 +627,21 @@ fn build_web_search_card(store: Store<WorkbenchStore>) -> impl IntoView {
                 .divided(true)
                 .stacked(true)
                 .control(
-                    text_input()
+                    widget(NumberInput::new(5.0).range(1.0, 20.0).step(1.0).label("默认返回条数"))
                         .placeholder("5")
-                        .model(store.web_search_max_results()),
+                        .value(move || {
+                            store
+                                .web_search_max_results()
+                                .get()
+                                .trim()
+                                .parse::<f64>()
+                                .unwrap_or(5.0)
+                                .clamp(1.0, 20.0)
+                        })
+                        .on_cx(move |_, ev: &NumberChanged, _| {
+                            let rounded = ev.value.round().clamp(1.0, 20.0) as u32;
+                            store.web_search_max_results().set(rounded.to_string());
+                        }),
                 ),
             settings_row("保存配置").control(
                 button("保存联网搜索配置").kind(ButtonKind::Primary).on_cx(
@@ -705,13 +679,16 @@ fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                             }
                         })
                         .compact(true),
-                        button(move || {
-                            if store.remote_host_enabled().get() {
-                                String::from("停用")
-                            } else {
-                                String::from("启用")
-                            }
-                        })
+                        bind_target(
+                            button(move || {
+                                if store.remote_host_enabled().get() {
+                                    String::from("停用")
+                                } else {
+                                    String::from("启用")
+                                }
+                            }),
+                            target_ids::SETTINGS_REMOTE_TOGGLE,
+                        )
                         .kind(move || {
                             if store.remote_host_enabled().get() {
                                 ButtonKind::Subtle
@@ -743,49 +720,47 @@ fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                 .control(
                     widget(Stack::column(space::SM).min_width(LengthSpec::Px(0.0))).children((
                         widget(Stack::row(space::SM)).children((
-                            button("开始配对")
-                                .kind(ButtonKind::Primary)
-                                .disabled(move || {
-                                    !store.remote_host_enabled().get()
-                                        || !store.remote_pairing_uri().get().is_empty()
-                                })
-                                .on_cx(|_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(DesktopMessage::RemoteStartPairing);
-                                }),
-                            button("取消配对")
-                                .kind(ButtonKind::Subtle)
-                                .disabled(move || store.remote_pairing_uri().get().is_empty())
-                                .on_cx(|_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(DesktopMessage::RemoteCancelPairing);
-                                }),
+                            bind_target(
+                                button("开始配对").kind(ButtonKind::Primary),
+                                target_ids::SETTINGS_REMOTE_START_PAIRING,
+                            )
+                            .disabled(move || {
+                                !store.remote_host_enabled().get()
+                                    || !store.remote_pairing_uri().get().is_empty()
+                            })
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::RemoteStartPairing);
+                            }),
+                            bind_target(
+                                button("取消配对").kind(ButtonKind::Subtle),
+                                target_ids::SETTINGS_REMOTE_CANCEL_PAIRING,
+                            )
+                            .disabled(move || store.remote_pairing_uri().get().is_empty())
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::RemoteCancelPairing);
+                            }),
                         )),
-                        dynamic(
-                            move || store.remote_pairing_uri().get(),
-                            move |uri| {
-                                if uri.is_empty() {
-                                    widget(Stack::column(0.0)).into_any()
-                                } else {
-                                    let qr_view = match QrCode::encode(uri.as_bytes(), 180.0) {
-                                        Ok(qr) => widget(qr.label("远程配对二维码")).into_any(),
-                                        Err(_) => text("无法生成二维码")
-                                            .foreground(Some(SemanticColorRole::Warning))
-                                            .into_any(),
-                                    };
-                                    widget(
-                                        Stack::column(space::SM)
-                                            .padding(space::XXXL)
-                                            .surface(SemanticColorRole::Subtle)
-                                            .border(SemanticColorRole::BorderSoft, 1.0)
-                                            .radius(RadiusTier::Md)
-                                            .min_width(LengthSpec::Px(0.0)),
-                                    )
-                                    .children((
-                                        qr_view,
-                                        text(uri.clone())
-                                            .foreground(Some(SemanticColorRole::Muted)),
-                                    ))
-                                    .into_any()
-                                }
+                        when(
+                            move || !store.remote_pairing_uri().get().is_empty(),
+                            move || {
+                                let uri = store.remote_pairing_uri().get();
+                                let qr_view = match QrCode::encode(uri.as_bytes(), 180.0) {
+                                    Ok(qr) => widget(qr.label("远程配对二维码")).into_any(),
+                                    Err(_) => text("无法生成二维码")
+                                        .foreground(Some(SemanticColorRole::Warning))
+                                        .into_any(),
+                                };
+                                widget(
+                                    Stack::column(space::SM)
+                                        .padding(space::XXXL)
+                                        .surface(SemanticColorRole::Subtle)
+                                        .radius(RadiusTier::Md)
+                                        .min_width(LengthSpec::Px(0.0)),
+                                )
+                                .children((
+                                    qr_view,
+                                    text(uri).foreground(Some(SemanticColorRole::Muted)),
+                                ))
                             },
                         ),
                     )),
@@ -816,7 +791,6 @@ fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                                 Stack::bar(space::SM)
                                     .padding_xy(space::XXL, space::LG)
                                     .surface(SemanticColorRole::Subtle)
-                                    .border(SemanticColorRole::BorderSoft, 1.0)
                                     .radius(RadiusTier::Md),
                             )
                             .children((
@@ -824,11 +798,13 @@ fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                                     .foreground(Some(SemanticColorRole::Text)),
                                 text(device.device_id()).foreground(Some(SemanticColorRole::Muted)),
                                 widget(Stack::spacer()),
-                                button("撤销").kind(ButtonKind::Danger).on_cx(
+                                button("撤销").kind(ButtonKind::Subtle).on_cx(
                                     move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(
-                                            DesktopMessage::RemoteRevokeDevice(device_id.clone()),
-                                        );
+                                        cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                                            PendingConfirmAction::RemoteRevokeDevice(
+                                                device_id.clone(),
+                                            ),
+                                        ));
                                     },
                                 ),
                             ))
@@ -943,7 +919,6 @@ fn build_runtime_capabilities_card(store: Store<WorkbenchStore>) -> impl IntoVie
                         .wrap(true)
                         .padding_xy(space::XXL, space::LG)
                         .surface(SemanticColorRole::Subtle)
-                        .border(SemanticColorRole::BorderSoft, 1.0)
                         .radius(RadiusTier::Md)
                         .min_width(LengthSpec::Px(0.0)),
                 )
@@ -1040,27 +1015,15 @@ fn build_runtime_capabilities_card(store: Store<WorkbenchStore>) -> impl IntoVie
 }
 
 fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView {
-    let scope_pills = widget(Stack::row(space::XS).wrap(true)).children((
-        widget(pill_button("全局记忆", ButtonKind::Subtle))
-            .kind(move || {
-                if store.draft_memory_scope().get() != "project" {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Subtle
-                }
-            })
-            .on_cx(|_, _: &Activate, cx| {
+    let scope_pills = segmented().label("记忆作用域").children((
+        segmented_option("全局记忆")
+            .selected(move || store.draft_memory_scope().get() != "project")
+            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                 cx.dispatch_program_all(DesktopMessage::SetDraftMemoryScope("global"));
             }),
-        widget(pill_button("当前项目", ButtonKind::Subtle))
-            .kind(move || {
-                if store.draft_memory_scope().get() == "project" {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Subtle
-                }
-            })
-            .on_cx(|_, _: &Activate, cx| {
+        segmented_option("当前项目")
+            .selected(move || store.draft_memory_scope().get() == "project")
+            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                 cx.dispatch_program_all(DesktopMessage::SetDraftMemoryScope("project"));
             }),
     ));
@@ -1087,7 +1050,6 @@ fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         Stack::column(space::XS)
                             .padding_xy(space::XXL, space::LG)
                             .surface(SemanticColorRole::Subtle)
-                            .border(SemanticColorRole::BorderSoft, 1.0)
                             .radius(RadiusTier::Md)
                             .min_width(LengthSpec::Px(0.0)),
                     )
@@ -1129,12 +1091,12 @@ fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView {
                             }),
                             widget(
                                 Button::new("删除")
-                                    .kind(ButtonKind::Danger)
+                                    .kind(ButtonKind::Subtle)
                                     .size(ControlSize::Small),
                             )
                             .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::DeleteMemory(
-                                    del_id.clone(),
+                                cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                                    PendingConfirmAction::DeleteMemory(del_id.clone()),
                                 ));
                             }),
                         )),
@@ -1238,7 +1200,6 @@ fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         Stack::column(space::XS)
                             .padding_xy(space::XXL, space::LG)
                             .surface(SemanticColorRole::Subtle)
-                            .border(SemanticColorRole::BorderSoft, 1.0)
                             .radius(RadiusTier::Md)
                             .min_width(LengthSpec::Px(0.0)),
                     )
@@ -1287,12 +1248,12 @@ fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoView {
                             }),
                             widget(
                                 Button::new("删除")
-                                    .kind(ButtonKind::Danger)
+                                    .kind(ButtonKind::Subtle)
                                     .size(ControlSize::Small),
                             )
                             .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::DeleteAutomation(
-                                    del_id.clone(),
+                                cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                                    PendingConfirmAction::DeleteAutomation(del_id.clone()),
                                 ));
                             }),
                         )),
@@ -1388,7 +1349,6 @@ fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         Stack::column(space::XXS)
                             .padding_xy(space::XL, space::MD)
                             .surface(SemanticColorRole::Subtle)
-                            .border(SemanticColorRole::BorderSoft, 1.0)
                             .radius(RadiusTier::Sm)
                             .min_width(LengthSpec::Px(0.0)),
                     )
@@ -1457,14 +1417,23 @@ fn build_legacy_import_card(store: Store<WorkbenchStore>) -> impl IntoView {
                                 .min_width(LengthSpec::Px(0.0)),
                         )
                         .children(
-                            text_input()
-                                .placeholder("选择或输入旧版 lilia.db 完整路径...")
-                                .model(store.draft_legacy_db_path()),
-                        ),
-                        button("选择文件...").kind(ButtonKind::Subtle).on_cx(
-                            |_, _: &Activate, cx| {
+                            widget(
+                                PathField::new("")
+                                    .placeholder("选择或输入旧版 lilia.db 完整路径...")
+                                    .label("旧版数据库路径"),
+                            )
+                            .bind(move |field| {
+                                let next: Arc<str> = Arc::from(store.draft_legacy_db_path().get());
+                                if field.value != next {
+                                    field.value = next;
+                                }
+                            })
+                            .on_cx(move |_, ev: &TextChanged, _| {
+                                store.draft_legacy_db_path().set(ev.value.to_string());
+                            })
+                            .on_cx(|_, _: &BrowseRequested, cx| {
                                 cx.dispatch_program_all(DesktopMessage::PickLegacyDbFile);
-                            },
+                            }),
                         ),
                         button("预览导入")
                             .kind(ButtonKind::Subtle)
@@ -1490,7 +1459,6 @@ fn build_legacy_import_card(store: Store<WorkbenchStore>) -> impl IntoView {
                                 Stack::column(space::SM)
                                     .padding_xy(space::XL, space::LG)
                                     .surface(SemanticColorRole::Subtle)
-                                    .border(SemanticColorRole::BorderSoft, 1.0)
                                     .radius(RadiusTier::Md)
                                     .min_width(LengthSpec::Px(0.0)),
                             )
@@ -1545,7 +1513,6 @@ fn build_legacy_import_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         Stack::column(space::XXS)
                             .padding_xy(space::XL, space::MD)
                             .surface(SemanticColorRole::Subtle)
-                            .border(SemanticColorRole::BorderSoft, 1.0)
                             .radius(RadiusTier::Sm)
                             .min_width(LengthSpec::Px(0.0)),
                     )
@@ -1556,13 +1523,10 @@ fn build_legacy_import_card(store: Store<WorkbenchStore>) -> impl IntoView {
                                 .min_width(LengthSpec::Px(0.0)),
                         )
                         .children((
-                            widget(
-                                Text::new("")
-                                    .role(TypeRole::Body)
-                                    .color(SemanticColorRole::Text)
-                                    .truncating(),
-                            )
-                            .value(run.source_path()),
+                            widget(PathText::new(""))
+                                .value(move || Arc::<str>::from(run.source_path().get()))
+                                .flex_shrink(1.0)
+                                .min_width(LengthSpec::Px(0.0)),
                             widget(Stack::spacer()),
                             status_badge(move || Arc::<str>::from(run.status().get()))
                                 .tone(move || {
@@ -1597,91 +1561,67 @@ fn build_legacy_import_card(store: Store<WorkbenchStore>) -> impl IntoView {
 }
 
 fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl IntoView {
-    let base_mode_pills = widget(
-        Stack::row(space::XS)
-            .wrap(true)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((
-        widget(pill_button("极简", ButtonKind::Subtle))
-            .kind(move || {
-                if store.draft_profile_base_mode().get() == "minimal" {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Subtle
-                }
-            })
-            .on_cx(|_, _: &Activate, cx| {
+    let base_mode_pills = segmented().label("基础模式").children((
+        segmented_option("极简")
+            .selected(move || store.draft_profile_base_mode().get() == "minimal")
+            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                 cx.dispatch_program_all(DesktopMessage::SetDraftProfileBaseMode("minimal"));
             }),
-        widget(pill_button("标准", ButtonKind::Subtle))
-            .kind(move || {
-                if store.draft_profile_base_mode().get() == "standard" {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Subtle
-                }
-            })
-            .on_cx(|_, _: &Activate, cx| {
+        segmented_option("标准")
+            .selected(move || store.draft_profile_base_mode().get() == "standard")
+            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                 cx.dispatch_program_all(DesktopMessage::SetDraftProfileBaseMode("standard"));
             }),
-        widget(pill_button("编码", ButtonKind::Subtle))
-            .kind(move || {
-                if store.draft_profile_base_mode().get() == "code" {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Subtle
-                }
-            })
-            .on_cx(|_, _: &Activate, cx| {
+        segmented_option("编码")
+            .selected(move || store.draft_profile_base_mode().get() == "code")
+            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                 cx.dispatch_program_all(DesktopMessage::SetDraftProfileBaseMode("code"));
             }),
-        widget(pill_button("创作者", ButtonKind::Subtle))
-            .kind(move || {
-                if store.draft_profile_base_mode().get() == "creator" {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Subtle
-                }
-            })
-            .on_cx(|_, _: &Activate, cx| {
+        segmented_option("创作者")
+            .selected(move || store.draft_profile_base_mode().get() == "creator")
+            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                 cx.dispatch_program_all(DesktopMessage::SetDraftProfileBaseMode("creator"));
             }),
     ));
 
     let form_card = widget(settings_card("新建或编辑自定义配置")).children(
-        widget(Stack::column(space::MD).min_width(LengthSpec::Px(0.0))).children((
-            widget(Stack::column(space::XS).min_width(LengthSpec::Px(0.0))).children((
-                text("配置名称（小写字母、数字、- 或 _）")
-                    .foreground(Some(SemanticColorRole::Muted)),
-                text_input()
-                    .placeholder("例如 rust-reviewer")
-                    .model(store.draft_profile_name()),
-            )),
-            widget(Stack::column(space::XS).min_width(LengthSpec::Px(0.0))).children((
-                text("基础模式").foreground(Some(SemanticColorRole::Muted)),
-                base_mode_pills,
-            )),
-            widget(Stack::column(space::XS).min_width(LengthSpec::Px(0.0))).children((
-                text("覆盖模型（可选）").foreground(Some(SemanticColorRole::Muted)),
-                text_input()
-                    .placeholder("留空则沿用当前默认模型")
-                    .model(store.draft_profile_model_id()),
-            )),
-            widget(Stack::column(space::XS).min_width(LengthSpec::Px(0.0))).children((
-                text("系统提示词（每行一条）").foreground(Some(SemanticColorRole::Muted)),
-                text_input()
-                    .placeholder("例如：请始终使用中文总结变更并附上验证命令")
-                    .model(store.draft_profile_instructions()),
-            )),
-            widget(Stack::row(space::SM).min_width(LengthSpec::Px(0.0))).children((button(
-                "保存自定义配置",
-            )
-            .kind(ButtonKind::Primary)
-            .disabled(move || store.draft_profile_name().get().trim().is_empty())
-            .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::SaveCustomProfile);
-            }),)),
+        widget(SettingsGroup::new()).children((
+            settings_row("配置名称")
+                .hint("小写字母、数字、- 或 _")
+                .divided(true)
+                .stacked(true)
+                .control(
+                    text_input()
+                        .placeholder("例如 rust-reviewer")
+                        .model(store.draft_profile_name()),
+                ),
+            settings_row("基础模式")
+                .divided(true)
+                .control(base_mode_pills),
+            settings_row("覆盖模型（可选）")
+                .divided(true)
+                .stacked(true)
+                .control(
+                    text_input()
+                        .placeholder("留空则沿用当前默认模型")
+                        .model(store.draft_profile_model_id()),
+                ),
+            settings_row("系统提示词（每行一条）")
+                .divided(true)
+                .stacked(true)
+                .control(
+                    text_input()
+                        .placeholder("例如：请始终使用中文总结变更并附上验证命令")
+                        .model(store.draft_profile_instructions()),
+                ),
+            settings_row("保存配置").control(
+                button("保存自定义配置")
+                    .kind(ButtonKind::Primary)
+                    .disabled(move || store.draft_profile_name().get().trim().is_empty())
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::SaveCustomProfile);
+                    }),
+            ),
         )),
     );
 
@@ -1730,7 +1670,6 @@ fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         Stack::column(space::SM)
                             .padding_xy(space::XL, space::LG)
                             .surface(SemanticColorRole::Subtle)
-                            .border(SemanticColorRole::BorderSoft, 1.0)
                             .radius(RadiusTier::Md)
                             .min_width(LengthSpec::Px(0.0)),
                     )
@@ -1784,12 +1723,12 @@ fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl IntoView {
                             }),
                             widget(
                                 Button::new("删除")
-                                    .kind(ButtonKind::Danger)
+                                    .kind(ButtonKind::Subtle)
                                     .size(ControlSize::Small),
                             )
                             .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::DeleteCustomProfile(
-                                    delete_name.clone(),
+                                cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                                    PendingConfirmAction::DeleteCustomProfile(delete_name.clone()),
                                 ));
                             }),
                         )),
@@ -1837,7 +1776,6 @@ fn build_extensions_management_view(store: Store<WorkbenchStore>) -> impl IntoVi
                     Stack::column(space::SM)
                         .padding_xy(space::XXL, space::XL)
                         .surface(SemanticColorRole::Subtle)
-                        .border(SemanticColorRole::BorderSoft, 1.0)
                         .radius(RadiusTier::Md)
                         .min_width(LengthSpec::Px(0.0)),
                 )
@@ -1893,7 +1831,10 @@ fn build_extensions_management_view(store: Store<WorkbenchStore>) -> impl IntoVi
                             },
                         ),
                     )),
-                    text(plugin.path()).foreground(Some(SemanticColorRole::Muted)),
+                    widget(PathText::new(""))
+                        .value(move || Arc::<str>::from(plugin.path().get()))
+                        .flex_shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0)),
                     text(plugin.errors_summary())
                         .foreground(Some(SemanticColorRole::Danger))
                         .visible(move || !plugin.errors_summary().get().is_empty()),
@@ -1952,29 +1893,17 @@ fn build_extensions_management_view(store: Store<WorkbenchStore>) -> impl IntoVi
                 .hint("进程扩展可跨语言运行，Rust 扩展直接基于 Cargo 工程编译")
                 .divided(true)
                 .control(
-                    widget(Stack::row(space::XS)).children((
-                        widget(pill_button("进程扩展", ButtonKind::Subtle))
-                            .kind(move || {
-                                if store.draft_plugin_kind().get() != "rust_crate" {
-                                    ButtonKind::Selected
-                                } else {
-                                    ButtonKind::Subtle
-                                }
-                            })
-                            .on_cx(|_, _: &Activate, cx| {
+                    segmented().label("扩展类型").children((
+                        segmented_option("进程扩展")
+                            .selected(move || store.draft_plugin_kind().get() != "rust_crate")
+                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                                 cx.dispatch_program_all(DesktopMessage::SetDraftPluginKind(
                                     "process",
                                 ));
                             }),
-                        widget(pill_button("Rust 扩展", ButtonKind::Subtle))
-                            .kind(move || {
-                                if store.draft_plugin_kind().get() == "rust_crate" {
-                                    ButtonKind::Selected
-                                } else {
-                                    ButtonKind::Subtle
-                                }
-                            })
-                            .on_cx(|_, _: &Activate, cx| {
+                        segmented_option("Rust 扩展")
+                            .selected(move || store.draft_plugin_kind().get() == "rust_crate")
+                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                                 cx.dispatch_program_all(DesktopMessage::SetDraftPluginKind(
                                     "rust_crate",
                                 ));
@@ -1984,9 +1913,11 @@ fn build_extensions_management_view(store: Store<WorkbenchStore>) -> impl IntoVi
             settings_row("脚手架操作")
                 .hint("在本地扩展目录创建新的扩展骨架")
                 .control(
-                    button("生成扩展模板")
-                        .kind(ButtonKind::Primary)
-                        .disabled(move || {
+                    bind_target(
+                        button("生成扩展模板").kind(ButtonKind::Primary),
+                        target_ids::PLUGINS_SCAFFOLD,
+                    )
+                    .disabled(move || {
                             store.draft_plugin_id().get().trim().is_empty()
                                 || store.draft_plugin_name().get().trim().is_empty()
                                 || store.draft_plugin_description().get().trim().is_empty()
@@ -2027,7 +1958,6 @@ fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     Stack::column(space::XS)
                         .padding_xy(space::XXL, space::XL)
                         .surface(SemanticColorRole::Subtle)
-                        .border(SemanticColorRole::BorderSoft, 1.0)
                         .radius(RadiusTier::Md)
                         .min_width(LengthSpec::Px(0.0)),
                 )
@@ -2074,14 +2004,16 @@ fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         }),
                         widget(
                             Button::new("删除")
-                                .kind(ButtonKind::Danger)
+                                .kind(ButtonKind::Subtle)
                                 .size(ControlSize::Small),
                         )
                         .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::DeleteMcpServer {
-                                name: del_name.clone(),
-                                scope: del_scope.clone(),
-                            });
+                            cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                                PendingConfirmAction::DeleteMcpServer {
+                                    name: del_name.clone(),
+                                    scope: del_scope.clone(),
+                                },
+                            ));
                         }),
                     )),
                     text(row.target_summary()).foreground(Some(SemanticColorRole::Muted)),
@@ -2090,27 +2022,15 @@ fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
             .gap(space::LG),
     ));
 
-    let transport_pills = widget(Stack::row(space::XS)).children((
-        widget(pill_button("命令行 (Stdio)", ButtonKind::Subtle))
-            .kind(move || {
-                if store.draft_mcp_transport().get() != "http" {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Subtle
-                }
-            })
-            .on_cx(|_, _: &Activate, cx| {
+    let transport_pills = segmented().label("传输协议").children((
+        segmented_option("命令行 (Stdio)")
+            .selected(move || store.draft_mcp_transport().get() != "http")
+            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                 cx.dispatch_program_all(DesktopMessage::SetDraftMcpTransport("stdio"));
             }),
-        widget(pill_button("远程 HTTP / SSE", ButtonKind::Subtle))
-            .kind(move || {
-                if store.draft_mcp_transport().get() == "http" {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Subtle
-                }
-            })
-            .on_cx(|_, _: &Activate, cx| {
+        segmented_option("远程 HTTP / SSE")
+            .selected(move || store.draft_mcp_transport().get() == "http")
+            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                 cx.dispatch_program_all(DesktopMessage::SetDraftMcpTransport("http"));
             }),
     ));
@@ -2204,7 +2124,6 @@ fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     Stack::column(space::XXS)
                         .padding_xy(space::XXL, space::LG)
                         .surface(SemanticColorRole::Subtle)
-                        .border(SemanticColorRole::BorderSoft, 1.0)
                         .radius(RadiusTier::Md)
                         .min_width(LengthSpec::Px(0.0)),
                 )
@@ -2238,16 +2157,14 @@ fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
                                 let name = del_name.clone();
                                 widget(
                                     Button::new("删除")
-                                        .kind(ButtonKind::Danger)
+                                        .kind(ButtonKind::Subtle)
                                         .size(ControlSize::Small),
                                 )
-                                .on_cx(
-                                    move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::DeleteGlobalSkill(
-                                            name.clone(),
-                                        ));
-                                    },
-                                )
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                                        PendingConfirmAction::DeleteGlobalSkill(name.clone()),
+                                    ));
+                                })
                             },
                         ),
                     )),
@@ -2318,7 +2235,6 @@ fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     Stack::column(space::XXS)
                         .padding_xy(space::XXL, space::LG)
                         .surface(SemanticColorRole::Subtle)
-                        .border(SemanticColorRole::BorderSoft, 1.0)
                         .radius(RadiusTier::Md)
                         .min_width(LengthSpec::Px(0.0)),
                 )
@@ -2349,14 +2265,16 @@ fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         ),
                         widget(
                             Button::new("删除")
-                                .kind(ButtonKind::Danger)
+                                .kind(ButtonKind::Subtle)
                                 .size(ControlSize::Small),
                         )
                         .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::DeleteHookRule {
-                                id: del_id.clone(),
-                                scope: del_scope.clone(),
-                            });
+                            cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                                PendingConfirmAction::DeleteHookRule {
+                                    id: del_id.clone(),
+                                    scope: del_scope.clone(),
+                                },
+                            ));
                         }),
                     )),
                     text(move || {
@@ -2373,18 +2291,12 @@ fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
             .gap(space::MD),
     ));
 
-    let event_pills = widget(Stack::row(space::XS).wrap(true)).with(|row| {
+    let event_pills = segmented().label("触发事件").with(|ctrl| {
         for ev in HOOK_EVENTS {
-            row.add(
-                widget(pill_button(ev, ButtonKind::Subtle))
-                    .kind(move || {
-                        if store.draft_hook_event().get() == ev {
-                            ButtonKind::Selected
-                        } else {
-                            ButtonKind::Subtle
-                        }
-                    })
-                    .on_cx(move |_, _: &Activate, cx| {
+            ctrl.add(
+                segmented_option(ev)
+                    .selected(move || store.draft_hook_event().get() == ev)
+                    .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
                         cx.dispatch_program_all(DesktopMessage::SetDraftHookEvent(ev));
                     }),
             );

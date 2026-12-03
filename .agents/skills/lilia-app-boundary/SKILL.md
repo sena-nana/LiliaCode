@@ -13,7 +13,7 @@ Put cross-boundary data in `crates/lilia-contracts/contracts` first, then the cr
 
 ## Common Decisions
 
-- New product page, panel, or workflow: implement in `apps/desktop` (`src/application/`, `src/module/`, `src/runtime_shell.rs`) and route messages through `DesktopProgram`.
+- New product page, panel, or workflow: implement in `apps/desktop` (`src/app/`, `src/panels/`, `src/view.rs`) and route messages through `DesktopProgram`.
 - New reusable row, dialog, menu, card, or layout preset: implement in NanaUI, then consume it from the app.
 - Titlebar, sidebar, settings, and menus as LiliaCode product chrome: keep in `apps/desktop`. Generic window chrome, control behavior, and tokens: NanaUI.
 - One-off business visualization: keep scoped in the app. A pattern that repeats across surfaces: lift to NanaUI.

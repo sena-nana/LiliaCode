@@ -2,12 +2,12 @@ use std::sync::Arc;
 
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, divider, dynamic, empty_state, status_badge, text, when,
-    widget,
+    IntoView, Store, StoreList, StorePath, divider, dynamic, empty_state, segmented,
+    segmented_option, status_badge, text, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, LengthSpec, SemanticColorRole, Stack, StatusTone,
-    Text,
+    Activate, AlignSpec, Button, ControlSize, LengthSpec, SegmentedOptionChosen,
+    SemanticColorRole, Stack, StatusTone, Text, Toolbar,
 };
 use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
 
@@ -19,44 +19,19 @@ use crate::store::{
 use crate::view::DesktopMessage;
 
 pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
-    let subtab_bar = widget(
-        Stack::bar(space::SM)
-            .wrap(true)
-            .align(AlignSpec::Center)
-            .padding_xy(space::XXXL, space::LG)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((
-        widget(
-            Button::new("子代理")
-                .kind(ButtonKind::Subtle)
-                .size(ControlSize::Small),
-        )
-        .kind(move || {
-            if store.subagents_subtab().get() != "trajectory" {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Subtle
-            }
-        })
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::SetSubagentsSubtab("subagents"));
-        }),
-        widget(
-            Button::new("执行轨迹")
-                .kind(ButtonKind::Subtle)
-                .size(ControlSize::Small),
-        )
-        .kind(move || {
-            if store.subagents_subtab().get() == "trajectory" {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Subtle
-            }
-        })
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::SetSubagentsSubtab("trajectory"));
-        }),
+    let subtab_bar = widget(Toolbar::new().label("子代理与轨迹工具栏").chrome(false)).children((
+        segmented().label("子代理与轨迹视图").children((
+            segmented_option("子代理")
+                .selected(move || store.subagents_subtab().get() != "trajectory")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(DesktopMessage::SetSubagentsSubtab("subagents"));
+                }),
+            segmented_option("执行轨迹")
+                .selected(move || store.subagents_subtab().get() == "trajectory")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(DesktopMessage::SetSubagentsSubtab("trajectory"));
+                }),
+        )),
         widget(Stack::spacer()),
         when(
             move || store.subagents_subtab().get() == "trajectory",

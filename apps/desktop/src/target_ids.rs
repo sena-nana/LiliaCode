@@ -1,4 +1,9 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
 use lilia_harness::LiliaMode;
+use nana_ui::runtime::view::{El, node_ref, on_cleanup, on_mount, use_context};
+use nana_ui::runtime::{ComponentView, StableNodeId, UiWorld};
 use nana_ui::theme::ThemeAppearance;
 
 use crate::store::WorkbenchTab;
@@ -55,6 +60,98 @@ pub const BROWSER_CLOSE_PREFIX: &str = "lilia.browser.close.";
 
 pub const APPROVAL_APPROVE_PREFIX: &str = "lilia.approval.approve.";
 pub const APPROVAL_DENY_PREFIX: &str = "lilia.approval.deny.";
+
+pub const CONFIRM_DIALOG_CONFIRM: &str = "lilia.confirm.confirm";
+pub const CONFIRM_DIALOG_CANCEL: &str = "lilia.confirm.cancel";
+
+/// Maps semantic debug target IDs to currently mounted NanaUI `StableNodeId`s.
+#[derive(Clone, Default)]
+pub struct TargetRegistry {
+    nodes: Arc<Mutex<HashMap<String, StableNodeId>>>,
+}
+
+impl TargetRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&self, id: &str, node: StableNodeId) {
+        if let Ok(mut guard) = self.nodes.lock() {
+            guard.insert(id.to_owned(), node);
+        }
+    }
+
+    pub fn unregister(&self, id: &str, expected: StableNodeId) {
+        if let Ok(mut guard) = self.nodes.lock()
+            && guard.get(id) == Some(&expected)
+        {
+            guard.remove(id);
+        }
+    }
+
+    pub fn node_id(&self, id: &str) -> Option<StableNodeId> {
+        self.nodes.lock().ok()?.get(id).copied()
+    }
+
+    pub fn mounted_node_id(&self, world: &UiWorld, id: &str) -> Option<StableNodeId> {
+        let node = self.node_id(id)?;
+        is_node_visible_in_world(world, node).then_some(node)
+    }
+
+    pub fn mounted_targets(&self, world: &UiWorld) -> HashSet<String> {
+        let Ok(guard) = self.nodes.lock() else {
+            return HashSet::new();
+        };
+        guard
+            .iter()
+            .filter_map(|(id, &node)| is_node_visible_in_world(world, node).then(|| id.clone()))
+            .collect()
+    }
+}
+
+fn is_node_visible_in_world(world: &UiWorld, node: StableNodeId) -> bool {
+    let mut cursor = Some(node);
+    for _ in 0..64 {
+        let Some(current) = cursor else {
+            return true;
+        };
+        if !world.is_mounted(current)
+            || world
+                .node_style(current)
+                .is_some_and(|style| style.layout.omits_box())
+        {
+            return false;
+        }
+        cursor = world.node(current).and_then(|entry| entry.parent);
+    }
+    true
+}
+
+/// Bind a mounted NanaUI element to a stable debug target ID when a `TargetRegistry` is active.
+pub fn bind_target<C: ComponentView>(el: El<C>, target_id: &'static str) -> El<C> {
+    let Some(registry) = use_context::<TargetRegistry>() else {
+        return el;
+    };
+    let ref_node = node_ref();
+    let mounted: Arc<Mutex<Option<StableNodeId>>> = Arc::new(Mutex::new(None));
+    let mount_reg = registry.clone();
+    let mount_slot = Arc::clone(&mounted);
+    on_mount(move |_| {
+        if let Some(id) = ref_node.get_untracked() {
+            if let Ok(mut guard) = mount_slot.lock() {
+                *guard = Some(id);
+            }
+            mount_reg.register(target_id, id);
+        }
+    });
+    on_cleanup(move || {
+        let id = mounted.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(id) = id {
+            registry.unregister(target_id, id);
+        }
+    });
+    el.node_ref(ref_node)
+}
 
 pub const fn tab_target_id(tab: WorkbenchTab) -> &'static str {
     match tab {

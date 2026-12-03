@@ -535,6 +535,7 @@ impl LiliaDesktopApp {
         self.sync_breadcrumb(window_id, cx)?;
         self.show_toast(store, "info", "已删除项目");
         cx.flush_reactive()?;
+        self.sync_window_toast(window_id, cx)?;
         Ok(())
     }
 
@@ -571,6 +572,7 @@ impl LiliaDesktopApp {
         self.sync_breadcrumb(window_id, cx)?;
         self.show_toast(store, "info", "已删除会话");
         cx.flush_reactive()?;
+        self.sync_window_toast(window_id, cx)?;
         Ok(())
     }
 
@@ -715,6 +717,7 @@ impl LiliaDesktopApp {
         self.sync_breadcrumb(window_id, cx)?;
         self.show_toast(store, "success", format!("已打开项目 {}", project.name));
         cx.flush_reactive()?;
+        self.sync_window_toast(window_id, cx)?;
         Ok(())
     }
 
@@ -804,10 +807,15 @@ impl LiliaDesktopApp {
             };
             store.status_text().set(msg.clone());
             self.show_toast(store, "success", msg);
+            cx.flush_reactive()?;
+            self.sync_window_toast(window_id, cx)?;
         } else if let Some(err) = last_error {
             self.show_toast(store, "warning", err);
+            cx.flush_reactive()?;
+            self.sync_window_toast(window_id, cx)?;
+        } else {
+            cx.flush_reactive()?;
         }
-        cx.flush_reactive()?;
         Ok(added)
     }
 
@@ -831,11 +839,13 @@ impl LiliaDesktopApp {
                     store.status_text().set(msg.clone());
                     self.show_toast(store, "success", msg);
                     cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
                     return Ok(true);
                 }
                 Err(err) => {
                     self.show_toast(store, "warning", err);
                     cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
                     return Ok(false);
                 }
             }
@@ -969,6 +979,7 @@ impl LiliaDesktopApp {
         self.show_toast(store, "success", format!("已导出执行轨迹：{display}"));
         store.status_text().set(format!("轨迹已导出到 {display}"));
         cx.flush_reactive()?;
+        self.sync_window_toast(window_id, cx)?;
         Ok(())
     }
 
@@ -1000,6 +1011,7 @@ impl LiliaDesktopApp {
                     self.show_toast(store, "info", "已新建空白会话");
                 }
                 cx.flush_reactive()?;
+                self.sync_window_toast(window_id, cx)?;
                 Ok(true)
             }
             ParsedSlashCommand::Mode(target) => {
@@ -1022,6 +1034,7 @@ impl LiliaDesktopApp {
                         );
                     }
                     cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
                 } else {
                     self.show_toast(
                         store,
@@ -1029,6 +1042,7 @@ impl LiliaDesktopApp {
                         "可用模式：standard、code、minimal、creator",
                     );
                     cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
                 }
                 Ok(true)
             }
@@ -1065,6 +1079,7 @@ impl LiliaDesktopApp {
                     store.draft_prompt().set(prompt);
                     self.show_toast(store, "info", format!("已载入技能 `{name}`"));
                     cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
                 }
                 Ok(true)
             }
@@ -1227,6 +1242,10 @@ impl LiliaDesktopApp {
                 return Ok(false);
             };
             let store = session.store;
+            if store.confirm_open().get_untracked() {
+                self.cancel_pending_action(window_id, cx)?;
+                return Ok(true);
+            }
             let draft = store.draft_prompt().get_untracked();
             let has_popup = !store.composer_popup_dismissed().get_untracked()
                 && (crate::composer::active_slash_query(&draft).is_some()
@@ -1346,6 +1365,7 @@ impl LiliaDesktopApp {
         store.status_text().set(String::from("已引用到输入框"));
         self.show_toast(store, "info", "已引用到输入框");
         cx.flush_reactive()?;
+        self.sync_window_toast(window_id, cx)?;
         Ok(())
     }
 
@@ -1374,6 +1394,7 @@ impl LiliaDesktopApp {
         store.status_text().set(String::from("已复制到剪贴板"));
         self.show_toast(store, "info", "已复制到剪贴板");
         cx.flush_reactive()?;
+        self.sync_window_toast(window_id, cx)?;
         Ok(())
     }
 
@@ -1500,6 +1521,7 @@ impl LiliaDesktopApp {
                 self.show_toast(store, "success", format!("已创建任务：{trimmed}"));
                 self.sync_breadcrumb(window_id, cx)?;
                 cx.flush_reactive()?;
+                self.sync_window_toast(window_id, cx)?;
             }
         }
         if let Some(import_path) = request.import_legacy_path
@@ -1516,6 +1538,7 @@ impl LiliaDesktopApp {
                 store.status_text().set(msg.clone());
                 self.show_toast(store, "warning", msg);
                 cx.flush_reactive()?;
+                self.sync_window_toast(window_id, cx)?;
             }
         }
         Ok(())
@@ -2073,6 +2096,7 @@ impl LiliaDesktopApp {
         )?;
         self.show_toast(store, "info", msg);
         cx.flush_reactive()?;
+        self.sync_window_toast(window_id, cx)?;
         Ok(())
     }
 

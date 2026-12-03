@@ -26,6 +26,7 @@ path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+base64 = { workspace = true }
 lilia-contracts = { workspace = true }
 lilia-harness = { workspace = true }
 lilia-platform = { workspace = true }

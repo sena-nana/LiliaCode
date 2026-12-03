@@ -85,7 +85,7 @@ fn m7_ui_fixes_track_reply_turn_indices_and_debounce_window_state() {
 #[test]
 fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
     use std::borrow::Cow;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use nana_ui_platform::{InputModifiers, KeyInput, KeyState, LogicalKey, PhysicalKey};
 
@@ -160,14 +160,21 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
     }
     app.resize_inspector(WindowId::PRIMARY, document.context_mut(), 9999.0)
         .expect("clamp max inspector");
-    assert_eq!(
-        app.window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store
-            .inspector_width_px()
-            .get_untracked(),
-        crate::view::INSPECTOR_MAX_WIDTH_PX as u32
-    );
+    let inspector_width = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store
+        .inspector_width_px()
+        .get_untracked();
+    assert_eq!(inspector_width, crate::view::INSPECTOR_MAX_WIDTH_PX as u32);
+    let shell_entity = app.window_session(WindowId::PRIMARY).expect("session").shell;
+    let shell_extent = document
+        .context()
+        .read(shell_entity, |shell| {
+            shell.model.region_extent(&nana_ui::RegionId::Inspector)
+        })
+        .expect("read shell");
+    assert_eq!(shell_extent, inspector_width as f32);
 
     // Ctrl+N creates a new task
     assert!(
@@ -189,25 +196,50 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
         1
     );
 
-    // Toast auto-dismiss: info toast expires after ~4s, danger toast does not
+    // Toast auto-dismiss: native NanaUI Toast expires after 4s for info and stays sticky for danger
+    let (toast_entity, status_host_id) = {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let status_host = document
+            .context()
+            .read(session.shell, |shell| shell.status)
+            .expect("read shell")
+            .expect("status overlay host");
+        (session.toast, status_host)
+    };
+    let dismissals = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dismissals_count = std::sync::Arc::clone(&dismissals);
+    document
+        .context_mut()
+        .on(toast_entity, move |_, _: &nana_ui::runtime::ToastDismissed, _| {
+            dismissals_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .expect("subscribe ToastDismissed");
+
     app.execute_slash_command(WindowId::PRIMARY, document.context_mut(), None, "/plan")
         .expect("slash plan");
-    assert!(
-        app.window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store
-            .toast_visible()
-            .get_untracked()
-    );
-    assert!(app.toast_dismiss_deadline().is_some());
-    let dismissed = app
-        .process_timers(
-            Instant::now() + Duration::from_secs(5),
-            WindowId::PRIMARY,
-            document.context_mut(),
-        )
-        .expect("process toast timer");
-    assert!(dismissed);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(session.store.toast_visible().get_untracked());
+        let (tone, timeout) = document
+            .context()
+            .read(toast_entity, |toast| (toast.tone, toast.timeout))
+            .expect("read toast");
+        assert_eq!(tone, nana_ui::runtime::ToastTone::Info);
+        assert_eq!(timeout, Some(Duration::from_secs(4)));
+        let host_state = document
+            .context()
+            .world()
+            .overlay_host(status_host_id)
+            .expect("status overlay host");
+        assert_eq!(host_state.active, Some(toast_entity.stable_id()));
+    }
+    // First frame starts the NanaUI toast timer; 6s later it fires ToastDismissed.
+    document.context_mut().advance_animations(Duration::from_secs(1));
+    assert_eq!(dismissals.load(std::sync::atomic::Ordering::SeqCst), 0);
+    document.context_mut().advance_animations(Duration::from_secs(6));
+    assert_eq!(dismissals.load(std::sync::atomic::Ordering::SeqCst), 1);
+    app.dismiss_toast(WindowId::PRIMARY, document.context_mut())
+        .expect("dismiss toast");
     assert!(
         !app.window_session(WindowId::PRIMARY)
             .expect("session")
@@ -215,28 +247,33 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
             .toast_visible()
             .get_untracked()
     );
+    assert_eq!(
+        document
+            .context()
+            .world()
+            .overlay_host(status_host_id)
+            .expect("status overlay host")
+            .active,
+        None
+    );
 
-    // Danger toast stays visible without auto-dismiss deadline
+    // Danger toast stays sticky with timeout == None
     let err = crate::app::DesktopError::Harness(lilia_harness::HarnessError::Agent(String::from(
         "critical failure",
     )));
     app.record_error_status(WindowId::PRIMARY, document.context_mut(), &err);
-    assert!(
-        app.window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store
-            .toast_visible()
-            .get_untracked()
-    );
-    assert!(app.toast_dismiss_deadline().is_none());
-    let still_visible_dismissed = app
-        .process_timers(
-            Instant::now() + Duration::from_secs(10),
-            WindowId::PRIMARY,
-            document.context_mut(),
-        )
-        .expect("danger timer");
-    assert!(!still_visible_dismissed);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(session.store.toast_visible().get_untracked());
+        let (tone, timeout) = document
+            .context()
+            .read(toast_entity, |toast| (toast.tone, toast.timeout))
+            .expect("read toast");
+        assert_eq!(tone, nana_ui::runtime::ToastTone::Danger);
+        assert_eq!(timeout, None);
+    }
+    document.context_mut().advance_animations(Duration::from_secs(20));
+    assert_eq!(dismissals.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(
         app.window_session(WindowId::PRIMARY)
             .expect("session")
@@ -262,6 +299,122 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
             .toast_visible()
             .get_untracked()
     );
+
+    // Destructive actions go through ConfirmDialog overlay; Escape cancels safely, Confirm deletes
+    let active_project_id = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store
+        .active_project_id()
+        .get_untracked();
+    assert!(!active_project_id.is_empty());
+    let initial_projects = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store
+        .projects()
+        .len();
+    app.request_confirm(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        crate::view::PendingConfirmAction::DeleteProject(active_project_id.clone()),
+    )
+    .expect("request confirm");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(session.store.confirm_open().get_untracked());
+        assert!(session.store.confirm_danger().get_untracked());
+        let dialog_open = document
+            .context()
+            .read(session.confirm_dialog, |dialog| dialog.open)
+            .expect("read confirm dialog");
+        assert!(dialog_open);
+    }
+    assert!(
+        app.handle_key_shortcut(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            None,
+            &make_key("Escape", false),
+            false,
+        )
+        .expect("esc cancels confirm dialog")
+    );
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(!session.store.confirm_open().get_untracked());
+        assert_eq!(session.store.projects().len(), initial_projects);
+        let dialog_open = document
+            .context()
+            .read(session.confirm_dialog, |dialog| dialog.open)
+            .expect("read confirm dialog");
+        assert!(!dialog_open);
+    }
+    app.request_confirm(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        crate::view::PendingConfirmAction::DeleteProject(active_project_id),
+    )
+    .expect("request confirm again");
+    app.confirm_pending_action(WindowId::PRIMARY, document.context_mut())
+        .expect("confirm delete project");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(!session.store.confirm_open().get_untracked());
+        assert_eq!(session.store.projects().len(), initial_projects - 1);
+    }
+}
+
+#[test]
+fn m10_target_registry_and_split_inspector_targets() {
+    use crate::store::WorkbenchTab;
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(1310).expect("valid doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    // Open Diff right panel while staying in split workspace view
+    app.select_tab(WindowId::PRIMARY, document.context_mut(), WorkbenchTab::Diff)
+        .expect("select diff tab");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let session = app.window_session(WindowId::PRIMARY).expect("session");
+    assert!(session.store.inspector_visible().get_untracked());
+
+    let targets = crate::agent_debug::live_snapshot_targets_for_window(
+        session.store,
+        &session.targets,
+        document.context().world(),
+    );
+    let has_target = |id: &str| targets.iter().any(|t| t.id == id);
+    let node_bound = |id: &str| {
+        targets
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.node_id)
+            .is_some()
+    };
+
+    assert!(has_target(crate::target_ids::TIMELINE));
+    assert!(has_target(crate::target_ids::COMPOSER_INPUT));
+    assert!(has_target(crate::target_ids::COMPOSER_SEND));
+    assert!(has_target(crate::target_ids::INSPECTOR));
+    assert!(has_target(crate::target_ids::DIFF_REFRESH));
+
+    assert!(node_bound(crate::target_ids::COMPOSER_INPUT));
+    assert!(node_bound(crate::target_ids::COMPOSER_SEND));
+    assert!(node_bound(crate::target_ids::TIMELINE));
+    assert!(node_bound(crate::target_ids::INSPECTOR));
+    assert!(node_bound(crate::target_ids::DIFF_REFRESH));
 }
 
 #[test]

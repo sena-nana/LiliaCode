@@ -19,21 +19,21 @@ Never show technical implementation notes, roadmap placeholders, or UI that look
 
 ## Layout: use Stack presets, never hand-written layout fields
 
-The desktop is a NanaUI retained tree (`apps/desktop/src/desktop.rs` + `runtime_shell.rs`). There is no CSS. Vertical stacking is the layout engine default; a horizontal row only exists if you ask for it.
+The desktop is a NanaUI retained tree (`apps/desktop/src/view.rs` + `apps/desktop/src/panels/`). There is no CSS. Vertical stacking is the layout engine default; a horizontal row only exists if you ask for it.
 
 - Compose rows with the `Stack` presets from `nana-ui::runtime::Stack`: `row` (toolbar, shrink to content), `fill_row` (span leftover width), `bar` (full-width, no grow: top/bottom bars), `column` (vertical, height from content), `fill_column` (main content area: fill leftover height, grow 1, shrink 1).
 - The most common composition bug: using `column` where `fill_column` is needed — the main pane stops stretching and bottom composers stop hugging the bottom. Main content areas and composer-pane bodies use `fill_column`.
-- `apps/desktop/src/runtime_layout.rs` is the app-shell composition idiom built on these presets; its `reconcile_children` pattern is how ordered children get mounted.
-- Authoritative framework references: NanaUI `docs/rust-layout.md` (layout + border recipes), `docs/components.md`, `docs/look.md` — found in the NanaUI checkout (`~/.cargo/git/checkouts/nanaui-*/<rev>/docs/`) or the sibling workspace checkout.
+- `apps/desktop/src/panels/mod.rs` is the app-shell composition idiom built on these presets (`composer_card`, `settings_card`, `vertical_fill_scroll`, `flatten_composer_textarea`, `composer_send_button`), alongside reactive `when(...)` conditional rendering instead of empty `Stack::column(0.0)` placeholders.
+- Authoritative framework references: NanaUI `docs/reference/rust-layout.md` (layout + border recipes), `docs/reference/components.md`, `docs/reference/look.md` — found in the NanaUI checkout (`~/.cargo/git/checkouts/nanaui-*/<rev>/docs/`) or the sibling workspace checkout.
 - Shrink is opt-in: unwritten `flex_shrink` behaves as 0 (not CSS's 1) and `align_items` defaults to `Start`. The presets already encode this; do not "fix" a preset by hand-editing raw layout fields.
 
 ## Cards And Borders
 
 Border color and border width live in different fields; if either is missing the border silently does not draw. Always write them as one unit:
 
-- Container cards: `Stack::column(gap).padding(x).surface(SemanticColorRole::Surface).outline(SemanticColorRole::Border, 1.0).radius(r)` — see `composer_card()` in `apps/desktop/src/runtime_layout.rs` for the canonical card.
+- Container cards: `Stack::column(gap).padding(x).surface(SemanticColorRole::Surface).border(SemanticColorRole::Border, HAIRLINE).radius(RadiusTier::...)` — see `composer_card()` in `apps/desktop/src/panels/mod.rs` for the canonical card.
 - `Card` control: pick `kind(CardKind::Outlined)` for the 1px outline instead of hand-assembling borders. An explicit `.style(...)` border/background/radius now wins over the kind default.
-- Never set `border` without `border_width`, or the reverse. Colors always come from `SemanticColorRole` tokens, never raw `[f32;4]` values.
+- Never set `border` without `border_width`, or the reverse. Colors come from `SemanticColorRole` tokens and spacing/radii/square sizes come from `SpacingStep` / `RadiusTier` / `SquareSize` (audit with `NanaUI/scripts/audit-theme-hardcoding.py`), never raw `[f32;4]` values.
 
 ## Visual Language
 
@@ -53,8 +53,8 @@ Border color and border width live in different fields; if either is missing the
 
 ## Menus, Dialogs, Overlays
 
-- Use NanaUI overlay controls: `Dialog`, `ActionMenu`/`AnchoredActionMenu`, `Popover`, `Drawer`. Anchor them to the trigger control's slot; do not position overlays with absolute coordinates.
-- Menus and confirm dialogs receive real items and handlers; dangerous actions use error color only for dangerous hover, pending, or confirmation state.
+- Use NanaUI overlay controls and `DesktopShell` native slots: `DesktopShell::overlay` (`ConfirmDialog`), `DesktopShell::status` (`Toast` managed via `OverlayHost` `activate_overlay`/`dismiss_overlay`), `Dialog`, `ActionMenu`/`AnchoredActionMenu`, `Popover`, `Drawer`. Anchor popups to the trigger control's slot (e.g. `PositionSpec::Relative` + `PositionSpec::Absolute`); do not position overlays with detached global coordinates.
+- Menus and confirm dialogs receive real items and handlers; dangerous actions go through `ConfirmDialog` and use error color (`ButtonKind::Danger`) only for active stop/abort actions, hover, pending, or confirmation state.
 
 ## Agent-Friendly UI
 
@@ -68,7 +68,7 @@ Use `$lilia-agent-debug` for detailed Agent debug implementation and validation 
 
 - The UI still feels like a restrained engineering tool.
 - Rows/panels use `Stack` presets with correct fill vs. shrink semantics; nothing stacks vertically by accident.
-- Every border pairs color + width through `outline(...)` or `CardKind`; no silent zero-width or colorless borders.
+- Every border pairs color + width through `border(...)` or `CardKind`; no silent zero-width or colorless borders.
 - Colors come from `SemanticColorRole`; no new private color system.
 - Navigation and actions are real, reachable, and wired.
 - `$lilia-agent-debug` is followed for Agent-operated flows.

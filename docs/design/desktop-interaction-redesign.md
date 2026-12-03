@@ -1,6 +1,6 @@
 # 桌面交互重设计
 
-对照当前 Native 装配（`apps/desktop/src/runtime_shell.rs`、`runtime_windows.rs`、`module/*`）与 NanaUI pin `d3cdc1c63`。场景规则：任务对话走聊天桌面；文件 / 终端 / 架构 / 路线图走 IDE 工作台。
+对照当前 Native 装配（`apps/desktop/src/view.rs`、`apps/desktop/src/app/*`、`apps/desktop/src/panels/*`）与 NanaUI。场景规则：任务对话走聊天桌面；文件 / 终端 / 架构 / 路线图走 IDE 工作台。
 
 本文件覆盖全部表面。**第一批落地**只改主窗口：侧栏、任务聊天、Composer、待处理带、检查器分区。其余表面按批次实施。
 
@@ -56,7 +56,7 @@ conversation (fill_column, 水平居中)
 
 ### 待处理卡
 
-- 容器：NanaUI `Stack::column` + `surface` + `outline` + `radius`（与 Composer 卡同一圆角）。
+- 容器：NanaUI `Stack::column` + `surface` + `border` + `radius`（与 Composer 卡同一圆角）。
 - 内容：标题、说明、该 kind 的字段/选项。
 - 动作：`Stack::row` 右对齐（允许 / 拒绝 / 执行计划 / 提交）。
 - 不引入假按钮。kind 仍走现有 `ShellIntent`。
@@ -89,7 +89,7 @@ conversation (fill_column, 水平居中)
 
 取舍：
 
-- **提示。** 错误和短确认（「已复制」）走 `DesktopShell.status` 的 `Toast`，同一时间只显示一条：错误优先，否则显示最早的通知。错误一直留着，等用户关闭；通知 3 秒后自己消失，计时由 NanaUI `Toast::timeout` 负责。主窗口的对话列不再内嵌错误行，任务弹窗仍内嵌，因为它没有提示层。
+- **提示。** 错误和短确认（「已复制」）走 `DesktopShell.status` 的 `Toast`（通过 `OverlayHost` `activate_overlay`/`dismiss_overlay` 管理），同一时间只显示一条：错误优先，否则显示最早的通知。错误一直留着，等用户关闭；通知由 NanaUI `Toast` 内建超时自动消失。主窗口的对话列不再内嵌错误行，任务弹窗仍内嵌，因为它没有提示层。
 - **消息操作在悬停或键盘焦点进入时露出。** 动作行平时 `opacity: 0`，占位不变，悬停时不改行高，虚拟列表的测量不受影响。不用 `VisibilitySpec::Hidden`，因为隐藏的按钮进不了 Tab 顺序；透明的按钮仍可 Tab 到，焦点一进来整行就显出来。悬停来自 NanaUI `PointerHoverChanged`，焦点来自 `FocusWithinChanged`。
 - **选区工具条。** `NativeMarkdown` 的 `SelectionChanged` 记进时间线模块，复制、引用、在弹窗中提问都作用于这份记录。工具条锚在选区上：位置取 NanaUI `text_selection_bounds`，默认在选区上方居中，选区贴近顶部时翻到下方，并收在对话列内。滚动会触发时间线同步，工具条随之跟着文字走。它和「回到底部」按钮可以同时出现。
 - **补全弹层贴着输入框，不跟随光标。** 聊天输入里的 `/`、`@`、引用补全浮在输入卡正上方，盖住时间线底部而不挤动它，这是聊天产品的通行做法。NanaUI `TextArea` 自带的光标补全是代码编辑器那套：接受时插入文本，接不上提及标签和对话引用这类结构化动作，所以不用。每行显示命令名或文件名，右侧是说明或路径；方向键移动高亮，最多露出 8 行，窗口跟着高亮滚动。
@@ -100,14 +100,14 @@ conversation (fill_column, 水平居中)
 
 - 不把整个壳一次性换成 `DockWorkspace`。`DesktopShell` 已提供 navigation / primary / inspector / bottom，第一批只修正分区内容。
 - 待处理与 Composer 分离是产品「非打断交互」的布局兑现；发送是否锁定仍由 `blocking_pending_count` 决定，不改契约。
-- 壳层装配统一用 NanaUI `Stack` 预设 + `reconcile_children`。
+- 壳层装配统一用 NanaUI `Stack` 预设与响应式视图组合（`DesktopShell` + `panels/*`）。
 - 通用缺口写入 `nanaui-api-gaps.md`，不在 app 里复制 Dock / 终端 / 编辑器。
 
 ## 交互层级与布局统一重构（2026-12，对齐 Claude Desktop × `dsh`）
 
-1. **主壳层与右侧贴边单工作台**：彻底废除多浮动卡片垂直堆叠、`FLOATING_CARD_MARGIN_PX` 外边距与冗余「活动概览」汇总页；右侧改为与主对话区通过 6px 拖拽分隔线衔接的**单一贴边停靠式面板**（同一时刻仅展开 `Diff` / `Files` / `Terminal` / `Subagents` / `Browser` 之一），顶部保留统一单行面板头（图标 + 标题 + 紧凑角标 + 仅在 Diff/Files 显示的唯一刷新按钮 + 关闭按钮）。
+1. **主壳层与右侧贴边单工作台**：彻底废除多浮动卡片垂直堆叠、`FLOATING_CARD_MARGIN_PX` 外边距与冗余「活动概览」汇总页；右侧改为挂载在 `DesktopShell.inspector` 原生可调宽停靠槽位中的**单一贴边停靠式面板**（同一时刻仅展开 `Diff` / `Files` / `Terminal` / `Subagents` / `Browser` 之一），顶部保留统一单行面板头（图标 + 标题 + 紧凑角标 + 仅在 Diff/Files 显示的唯一刷新按钮 + 关闭按钮）。
 2. **顶栏去噪**：移除命令面板（`CommandPalette`、`Ctrl+K`）与冗余 `LiliaCode ›` 面包屑前缀；右上角只保留高频工程入口（`代码变更`、`终端`），将低频面板（`工作区文件`、`子代理与轨迹`、`浏览器`）与外观切换收入「更多 (`...`)」菜单。
 3. **左侧栏与统一 4 分组设置页**：废除独立 `插件与扩展` 全页；左侧底部仅保留单一「设置」入口，进入设置后左栏切换为 **4 大分组二级导航**（基础 / Harness 能力 / 记忆与自动化 / 系统），合并原 `MCP / Skills / Hooks / 本地扩展` 与 `运行概览 -> 运行时能力清单`，只保留左栏顶部唯一「返回工作区」。左侧项目与会话树修复双重高亮（仅当前任务高亮；无活跃任务时才高亮项目）、替换会话加号图标为 `MESSAGE`，并将行内 `+` / `...` 改为悬停/焦点露出。
 4. **空态首页与 Composer 收敛**：移除空态 3 张「快速开始」卡片与发光图标徽章；Composer 左侧收口为 `+`（附件/贴图/压缩/分叉）、统一模式/自定义 Profile 菜单与计划开关，右侧保留模型选择与发送/停止；下方极简上下文条去掉重复「活动面板」按钮，项目·分支改为下拉切换/绑定项目。
 5. **5 大工具面板主从精修、阻断流与 Toast**：`Diff` 改为宽/窄自适应主从布局（左侧/上方可滚动变更文件列表 + 右侧/下方可滚动 `DiffView`），首屏直见代码差异与 hunk 操作；`Files` 去掉重复刷新；`Terminal` 空态去重双主按钮；`Subagents` 去除无关「任务产出统计」；`Browser` 精简状态栏并按需显示待处理请求；流式回复与长 `PlanReview` 改用受限高可滚动容器；存在未处理阻断交互时禁用发送并提示；`Toast` 移至顶部居中并采用克制 `BorderSoft` 描边，避免遮挡右侧工作台底部。
-6. **公共面板构造路径**：当前壳层与面板基础构造器统一收口在 `apps/desktop/src/panels/mod.rs`（`vertical_fill_scroll`、`settings_card`、`composer_card`、`flatten_composer_textarea`、`composer_send_button`、`pill_button`）。
+6. **公共面板构造路径**：当前壳层与面板基础构造器统一收口在 `apps/desktop/src/panels/mod.rs`（`vertical_fill_scroll`、`settings_card`、`composer_card`、`flatten_composer_textarea`、`composer_send_button`），分段切换、标签与状态条复用 NanaUI 原生 `segmented()`、`chip()`、`FileTab`、`Toolbar`、`StatusBar`、`SplitPane`、`ConfirmDialog` 与 `Toast`。

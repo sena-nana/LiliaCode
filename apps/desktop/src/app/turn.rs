@@ -112,6 +112,7 @@ impl LiliaDesktopApp {
             Some(msg.to_owned()),
         )?;
         self.show_toast(store, "info", msg);
+        self.sync_window_toast(window_id, cx)?;
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;
         Ok(())
@@ -204,6 +205,7 @@ impl LiliaDesktopApp {
             Some(msg.clone()),
         )?;
         self.show_toast(store, "info", msg);
+        self.sync_window_toast(window_id, cx)?;
         cx.flush_reactive()?;
         Ok(())
     }

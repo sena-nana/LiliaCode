@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
     IntoView, Signal, Store, StoreList, StorePath, button, divider, dynamic, empty_state, signal,
@@ -9,17 +8,18 @@ use nana_ui::runtime::view::{
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, ControlSize, HighlightRequest, LengthSpec, PathText, ScrollAxes,
-    ScrollView, SelectionGesture, SelectionState, SemanticColorRole, Stack, StatusTone, Text,
-    TextArea, TextChanged, TextSubmitted, TreeNode, TreeSelectionRequested, TreeViewEvent,
-    WhiteSpaceSpec,
+    ScrollView, SelectionGesture, SelectionState, SemanticColorRole, SplitPane, SplitPaneModel,
+    Stack, StatusTone, Text, TextArea, TextChanged, TextSubmitted, Toolbar, TreeNode,
+    TreeSelectionRequested, TreeViewEvent, WhiteSpaceSpec,
 };
 use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
+use nana_ui::{ButtonKind, SplitAxis};
 
 use crate::panels::vertical_fill_scroll;
 use crate::store::{
     LspDiagnosticRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkspaceFileEntryRow,
 };
-use crate::view::DesktopMessage;
+use crate::view::{DesktopMessage, PendingConfirmAction};
 
 const WIDE_FILES_THRESHOLD_PX: u32 = 520;
 const WIDE_TREE_WIDTH_PX: f32 = 224.0;
@@ -57,14 +57,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let expanded_dirs = signal(HashSet::<String>::new());
     let selection = signal(Arc::new(SelectionState::<Arc<str>>::single()));
 
-    let toolbar = widget(
-        Stack::bar(space::SM)
-            .wrap(true)
-            .align(AlignSpec::Center)
-            .padding_xy(space::XXXL, space::LG)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((
+    let toolbar = widget(Toolbar::new().label("工作区文件工具栏").chrome(false)).children((
         widget(PathText::new(""))
             .value(move || {
                 let active_id = store.active_project_id().get();
@@ -121,6 +114,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
                 .children(
                     text_input()
+                        .label("新建文件路径")
                         .placeholder("输入工作区相对路径（如 src/helper.rs）")
                         .model(store.draft_new_file_path())
                         .on_cx(|_, _: &TextSubmitted, cx| {
@@ -173,30 +167,25 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
             let editor_el = build_file_editor(store);
 
             if *is_wide {
-                let tree_pane = widget(
+                let tree_content = widget(
                     Stack::column(0.0)
-                        .width(LengthSpec::Px(WIDE_TREE_WIDTH_PX))
-                        .height(LengthSpec::Fill)
-                        .shrink(0.0)
-                        .min_height(LengthSpec::Px(0.0))
-                        .padding_xy(space::XL, space::LG),
+                        .width(LengthSpec::Fill)
+                        .padding_xy(space::XL, space::LG)
+                        .min_width(LengthSpec::Px(0.0)),
                 )
-                .children(widget(vertical_fill_scroll("工作区文件树")).children(tree_el));
-
-                let v_divider = widget(
-                    Stack::column(0.0)
-                        .width(LengthSpec::Px(1.0))
-                        .height(LengthSpec::Fill)
-                        .surface(SemanticColorRole::BorderSoft),
+                .children(tree_el);
+                let tree_pane = widget(vertical_fill_scroll("工作区文件树")).children(tree_content);
+                let split_model = SplitPaneModel::new(
+                    SplitAxis::Horizontal,
+                    WIDE_TREE_WIDTH_PX,
+                    160.0,
+                    400.0,
                 );
 
-                widget(
-                    Stack::fill_row(0.0)
-                        .min_width(LengthSpec::Px(0.0))
-                        .min_height(LengthSpec::Px(0.0)),
-                )
-                .children((tree_pane, v_divider, editor_el))
-                .into_any()
+                widget(SplitPane::new(&split_model))
+                    .first(tree_pane)
+                    .second(editor_el)
+                    .into_any()
             } else {
                 let tree_pane = widget(
                     Stack::column(0.0)
@@ -313,13 +302,9 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                     .min_width(LengthSpec::Px(0.0)),
             )
             .children((
-                widget(
-                    Text::new(selected_path.clone())
-                        .role(TypeRole::Meta)
-                        .weight(TextWeight::Medium)
-                        .color(SemanticColorRole::Text)
-                        .truncating(),
-                ),
+                widget(PathText::new(selected_path.clone()))
+                    .flex_shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0)),
                 (!lang_label.is_empty()).then(|| {
                     status_badge(Arc::<str>::from(lang_label))
                         .tone(StatusTone::Neutral)
@@ -356,13 +341,13 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                 }),
                 widget(
                     Button::new("删除")
-                        .kind(ButtonKind::Danger)
+                        .kind(ButtonKind::Subtle)
                         .size(ControlSize::Small)
                         .icon(tabler::TRASH),
                 )
                 .on_cx(move |_, _: &Activate, cx| {
-                    cx.dispatch_program_all(DesktopMessage::DeleteWorkspaceFile(
-                        delete_target.clone(),
+                    cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                        PendingConfirmAction::DeleteWorkspaceFile(delete_target.clone()),
                     ));
                 }),
             ));
@@ -374,7 +359,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                 {
                     let layout = Arc::make_mut(&mut code_text.style.layout);
                     layout.white_space = WhiteSpaceSpec::Pre;
-                    layout.text_ext.font_family = Some(String::from("Cascadia Mono"));
+                    layout.text_ext.font_family = Some(String::from("monospace"));
                 }
                 let code_card = widget(
                     Stack::column(0.0)
@@ -409,6 +394,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                 widget(preview_scroll).children(scroll_inner).into_any()
             } else {
                 let mut editor = TextArea::new("")
+                    .accessible_name("文件内容编辑器")
                     .line_numbers(true)
                     .code_editor(true)
                     .occurrence_highlight(true);
@@ -423,7 +409,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                     layout.min_height = Some(LengthSpec::Px(220.0));
                     layout.flex_grow = Some(1.0);
                     layout.flex_shrink = Some(1.0);
-                    layout.text_ext.font_family = Some(String::from("Cascadia Mono"));
+                    layout.text_ext.font_family = Some(String::from("monospace"));
                 }
 
                 widget(

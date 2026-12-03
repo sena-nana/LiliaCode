@@ -917,15 +917,13 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
     let snap_path = home.path().join("browser-sample.png");
     std::fs::write(&snap_path, &png_bytes).expect("write sample png");
     let (data_uri, paint_key) =
-        crate::panels::browser_view::load_snapshot_data_uri(&snap_path.to_string_lossy())
+        crate::app::load_snapshot_data_uri(&snap_path.to_string_lossy())
             .expect("decode valid png snapshot");
     assert!(data_uri.starts_with("data:image/png;base64,"));
     assert_ne!(paint_key, 0);
     assert!(
-        crate::panels::browser_view::load_snapshot_data_uri(
-            &home.path().join("missing.png").to_string_lossy()
-        )
-        .is_none()
+        crate::app::load_snapshot_data_uri(&home.path().join("missing.png").to_string_lossy())
+            .is_none()
     );
 
     let host_row = crate::store::BrowserHostRequestRow::from_request(&BrowserHostRequest {

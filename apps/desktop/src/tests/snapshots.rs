@@ -1865,3 +1865,845 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
         );
     }
 }
+
+struct IsolatedDesktopApp {
+    _home: tempfile::TempDir,
+    inner: crate::app::LiliaDesktopApp,
+}
+
+impl nana_ui::ApplicationState for IsolatedDesktopApp {
+    type Message = crate::view::DesktopMessage;
+    type Error = crate::app::DesktopError;
+
+    fn initialize(
+        _context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> Result<Self, Self::Error> {
+        let home = tempfile::tempdir().expect("isolated temp home");
+        let runtime =
+            lilia_harness::LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard)?;
+        let inner = crate::app::LiliaDesktopApp::from_harness(runtime)?;
+        Ok(Self { _home: home, inner })
+    }
+
+    fn window_closed(&mut self, id: nana_ui_platform::WindowId) {
+        self.inner.window_closed(id);
+    }
+
+    fn theme(&self) -> std::sync::Arc<nana_ui::theme::CompiledTheme> {
+        self.inner.theme()
+    }
+
+    fn build(
+        &mut self,
+        window: &mut nana_ui::ApplicationWindow,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> Result<(), Self::Error> {
+        self.inner.build(window, context)
+    }
+
+    #[cfg(debug_assertions)]
+    fn presented(
+        &mut self,
+        window: &mut nana_ui::ApplicationWindow,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> nana_ui::RuntimeProgramUpdate {
+        self.inner.presented(window, context)
+    }
+
+    fn window_event(
+        &mut self,
+        event: &nana_ui_platform::WindowEvent,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> nana_ui::RuntimeProgramUpdate {
+        self.inner.window_event(event, context)
+    }
+
+    fn input_event(
+        &mut self,
+        id: nana_ui_platform::WindowId,
+        input: nana_ui::RoutedInput<'_>,
+        windows: &mut std::collections::HashMap<
+            nana_ui_platform::WindowId,
+            nana_ui::ApplicationWindow,
+        >,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> Result<nana_ui::RuntimeProgramUpdate, nana_ui::runtime::FrameworkError> {
+        self.inner.input_event(id, input, windows, context)
+    }
+
+    fn next_wakeup(&self) -> Option<std::time::Instant> {
+        self.inner.next_wakeup()
+    }
+
+    fn wake(
+        &mut self,
+        now: std::time::Instant,
+        windows: &mut std::collections::HashMap<
+            nana_ui_platform::WindowId,
+            nana_ui::ApplicationWindow,
+        >,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> nana_ui::RuntimeProgramUpdate {
+        self.inner.wake(now, windows, context)
+    }
+
+    fn close_requested(
+        &mut self,
+        id: nana_ui_platform::WindowId,
+        windows: &mut std::collections::HashMap<
+            nana_ui_platform::WindowId,
+            nana_ui::ApplicationWindow,
+        >,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> nana_ui::RuntimeProgramUpdate {
+        self.inner.close_requested(id, windows, context)
+    }
+
+    fn update(
+        &mut self,
+        message: Self::Message,
+        windows: &mut std::collections::HashMap<
+            nana_ui_platform::WindowId,
+            nana_ui::ApplicationWindow,
+        >,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> nana_ui::RuntimeProgramUpdate {
+        self.inner.update(message, windows, context)
+    }
+}
+
+#[test]
+fn offscreen_interactive_operations_render_and_verify_ui() {
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::Duration;
+
+    use nana_ui::RuntimeProgramUpdate;
+    use nana_ui::runtime::SemanticColorRole;
+    use nana_ui::runtime::view::{StoreList, StorePath};
+    use nana_ui_devtools::agent::Target;
+    use nana_ui_devtools::agent::pixels::{pixel_diff, pixel_stats};
+    use nana_ui_devtools::agent::protocol::PixelStats;
+    use nana_ui_devtools::headless::{HeadlessHost, HeadlessOptions, headless_geometry};
+    use nana_ui_devtools::offscreen::write_painter_png;
+    use nana_ui_platform::{InputModifiers, KeyState, WindowId};
+
+    use crate::store::{WorkbenchStoreStoreFields, WorkbenchTab};
+    use crate::target_ids;
+    use crate::view::PendingConfirmAction;
+
+    let probe = gpu_probe();
+    assert!(
+        probe.available,
+        "offscreen GPU adapter unavailable: {}",
+        probe.reason.as_deref().unwrap_or("unknown reason")
+    );
+
+    // 1. Seed temporary Git repository with committed README.md + src/lib.rs and an unstaged hunk
+    let workspace = tempfile::tempdir().expect("temp git workspace");
+    std::fs::create_dir_all(workspace.path().join("src")).expect("mkdir src");
+    std::fs::write(
+        workspace.path().join("README.md"),
+        "# LiliaCode Offscreen Demo\n\nVerification repository.\n",
+    )
+    .expect("write README.md");
+    std::fs::write(
+        workspace.path().join("src/lib.rs"),
+        "pub fn greet() -> &'static str {\n    \"hello\"\n}\n",
+    )
+    .expect("write initial src/lib.rs");
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(workspace.path())
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "offscreen@liliacode.local"]);
+    run_git(&["config", "user.name", "Lilia Offscreen"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "initial commit"]);
+    std::fs::write(
+        workspace.path().join("src/lib.rs"),
+        "pub fn greet() -> &'static str {\n    \"hello lilia offscreen\"\n}\n\npub fn answer() -> u32 {\n    42\n}\n",
+    )
+    .expect("modify src/lib.rs for unstaged diff");
+
+    let env_dir = std::env::var_os("LILIA_OFFSCREEN_OPS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    let temp_out_dir = if env_dir.is_none() {
+        Some(tempfile::tempdir().expect("temp out dir"))
+    } else {
+        None
+    };
+    let out_dir = env_dir
+        .unwrap_or_else(|| temp_out_dir.as_ref().expect("temp out dir").path().to_path_buf());
+    std::fs::create_dir_all(&out_dir).expect("create out dir");
+
+    let snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots");
+    let mut host = HeadlessHost::<nana_ui::RuntimeApplication<IsolatedDesktopApp>>::new(
+        snapshots.gpu,
+        nana_ui::WindowDescriptor::new("LiliaCode"),
+        headless_geometry((1280.0, 800.0), 1.0),
+        HeadlessOptions::default(),
+    )
+    .expect("create headless host");
+
+    fn settle_host(
+        host: &mut HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>,
+        max_steps: usize,
+    ) {
+        host.apply_update(RuntimeProgramUpdate::redraw(WindowId::PRIMARY));
+        host.turn_until_quiescent(Duration::from_millis(16), max_steps);
+        host.present(WindowId::PRIMARY);
+    }
+
+    fn clear_color(
+        host: &HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>,
+    ) -> [f32; 4] {
+        use nana_ui::ApplicationState;
+        if let Ok(Some(color)) = host.with_document(WindowId::PRIMARY, |document| {
+            let bg = document
+                .context()
+                .world()
+                .style_model()
+                .color(SemanticColorRole::Background);
+            [bg.r, bg.g, bg.b, bg.a]
+        }) {
+            return color;
+        }
+        let bg = host.program().state.theme().palette().background;
+        [bg.r, bg.g, bg.b, bg.a]
+    }
+
+    fn capture_step(
+        host: &mut HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>,
+        out_dir: &Path,
+        filename: &str,
+    ) -> (Size<u32>, Vec<u8>, PixelStats) {
+        settle_host(host, 12);
+        let clear = clear_color(host);
+        let (size, pixels) = host
+            .screenshot(WindowId::PRIMARY, clear)
+            .unwrap_or_else(|e| panic!("screenshot {filename} failed: {e:?}"));
+        let out_path = out_dir.join(filename);
+        write_painter_png(&out_path, size, &pixels)
+            .unwrap_or_else(|e| panic!("write png {}: {e:?}", out_path.display()));
+        let stats = pixel_stats(size, &pixels, clear);
+        assert!(
+            stats.unique_colors > 10,
+            "{filename} produced too few unique colors ({})",
+            stats.unique_colors
+        );
+        (size, pixels, stats)
+    }
+
+    fn click_registered_target(
+        host: &mut HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>,
+        target_id: &str,
+    ) {
+        let node = {
+            let program = host.program();
+            let session = program
+                .state
+                .inner
+                .window_session(WindowId::PRIMARY)
+                .expect("primary session");
+            let window = program
+                .windows
+                .get(&WindowId::PRIMARY)
+                .expect("primary window");
+            session
+                .targets
+                .mounted_node_id(window.document.context().world(), target_id)
+                .unwrap_or_else(|| panic!("target `{target_id}` must be mounted"))
+        };
+        let target = Target {
+            node: Some(node.get()),
+            ..Default::default()
+        };
+        host.click_target(WindowId::PRIMARY, &target)
+            .unwrap_or_else(|e| panic!("click registered target `{target_id}` failed: {e:?}"));
+    }
+
+    fn send_key(
+        host: &mut HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>,
+        logical: &str,
+        physical: &str,
+    ) {
+        host.key(
+            WindowId::PRIMARY,
+            (logical, physical),
+            KeyState::Pressed,
+            false,
+            InputModifiers::default(),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("key press {logical} failed: {e:?}"));
+        host.key(
+            WindowId::PRIMARY,
+            (logical, physical),
+            KeyState::Released,
+            false,
+            InputModifiers::default(),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("key release {logical} failed: {e:?}"));
+    }
+
+    settle_host(&mut host, 12);
+
+    // Open the temporary Git workspace and create a second task so DeleteTask has a clean target
+    let workspace_str = workspace.path().display().to_string();
+    {
+        let program = host.program_mut();
+        let window = program
+            .windows
+            .get_mut(&WindowId::PRIMARY)
+            .expect("primary window");
+        program
+            .state
+            .inner
+            .open_project_folder(
+                WindowId::PRIMARY,
+                window.document.context_mut(),
+                &workspace_str,
+            )
+            .expect("open temp project folder");
+        let project_id = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .active_project_id()
+            .get_untracked();
+        program
+            .state
+            .inner
+            .new_task_in_project(
+                WindowId::PRIMARY,
+                window.document.context_mut(),
+                &project_id,
+            )
+            .expect("create initial task");
+    }
+    settle_host(&mut host, 8);
+    click_registered_target(&mut host, target_ids::NEW_TASK);
+
+    // a. 01-initial-workspace.png + accessibility validation
+    let (size_01, pixels_01, _stats_01) =
+        capture_step(&mut host, &out_dir, "01-initial-workspace.png");
+    let a11y_nodes = host
+        .validate_accessibility(WindowId::PRIMARY)
+        .expect("accessibility tree on initial workspace must satisfy NanaUI contract");
+    assert!(
+        !a11y_nodes.is_empty(),
+        "accessibility tree should not be empty"
+    );
+
+    // b. Composer `/` slash command & `@lib` mention popups
+    click_registered_target(&mut host, target_ids::COMPOSER_INPUT);
+    host.type_text(WindowId::PRIMARY, "/").expect("type slash");
+    settle_host(&mut host, 12);
+    {
+        let session = host
+            .program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert!(session.store.draft_prompt().get_untracked().starts_with('/'));
+        assert!(!session.store.composer_popup_dismissed().get_untracked());
+    }
+    let (size_02, pixels_02, _) = capture_step(&mut host, &out_dir, "02-composer-slash-popup.png");
+    let diff_02 = pixel_diff(size_01, &pixels_01, &pixels_02, 2).expect("diff 02 vs 01");
+    assert!(diff_02.changed_pixels > 0, "slash popup must visually render");
+
+    send_key(&mut host, "Escape", "Escape");
+    settle_host(&mut host, 8);
+    {
+        let session = host
+            .program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert!(session.store.composer_popup_dismissed().get_untracked());
+    }
+
+    // Clear `/` via real Backspace key, then type `@lib`
+    send_key(&mut host, "Backspace", "Backspace");
+    host.type_text(WindowId::PRIMARY, "@lib")
+        .expect("type @lib");
+    settle_host(&mut host, 12);
+    {
+        let session = host
+            .program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert_eq!(session.store.draft_prompt().get_untracked(), "@lib");
+        assert!(!session.store.composer_popup_dismissed().get_untracked());
+    }
+    let (_, pixels_03, _) = capture_step(&mut host, &out_dir, "03-composer-mention-popup.png");
+    let diff_03 = pixel_diff(size_01, &pixels_01, &pixels_03, 2).expect("diff 03 vs 01");
+    assert!(diff_03.changed_pixels > 0, "mention popup must visually render");
+
+    send_key(&mut host, "Escape", "Escape");
+    settle_host(&mut host, 8);
+
+    // c. Native Toast show -> manual dismiss -> simulated clock auto-dismiss
+    let (toast_entity, status_host_id) = {
+        let program = host.program();
+        let session = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        let window = program
+            .windows
+            .get(&WindowId::PRIMARY)
+            .expect("primary window");
+        let status_host_id = window
+            .document
+            .context()
+            .read(session.shell, |shell| shell.status)
+            .expect("read shell")
+            .expect("status overlay host");
+        (session.toast, status_host_id)
+    };
+
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            role: Some(String::from("button")),
+            label: Some(String::from("计划")),
+            ..Default::default()
+        },
+    )
+    .expect("click 计划 button");
+    settle_host(&mut host, 12);
+    {
+        let program = host.program();
+        let session = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert!(session.store.plan_mode_enabled().get_untracked());
+        assert!(session.store.toast_visible().get_untracked());
+        let window = program
+            .windows
+            .get(&WindowId::PRIMARY)
+            .expect("primary window");
+        let host_active = window
+            .document
+            .context()
+            .world()
+            .overlay_host(status_host_id)
+            .expect("status overlay host")
+            .active;
+        assert_eq!(host_active, Some(toast_entity.stable_id()));
+    }
+    let (_, pixels_04, _) = capture_step(&mut host, &out_dir, "04-toast-visible.png");
+
+    click_registered_target(&mut host, target_ids::TOAST_DISMISS);
+    settle_host(&mut host, 12);
+    {
+        let program = host.program();
+        let session = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert!(!session.store.toast_visible().get_untracked());
+        let window = program
+            .windows
+            .get(&WindowId::PRIMARY)
+            .expect("primary window");
+        let host_active = window
+            .document
+            .context()
+            .world()
+            .overlay_host(status_host_id)
+            .expect("status overlay host")
+            .active;
+        assert_eq!(host_active, None);
+    }
+    let (_, pixels_05, _) = capture_step(&mut host, &out_dir, "05-toast-dismissed.png");
+    let diff_05 = pixel_diff(size_02, &pixels_04, &pixels_05, 2).expect("diff 05 vs 04");
+    assert!(diff_05.changed_pixels > 0, "dismissing toast must change frame pixels");
+
+    // Trigger toast again (`计划中` button) and test native simulated clock auto-dismiss
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            role: Some(String::from("button")),
+            label: Some(String::from("计划中")),
+            ..Default::default()
+        },
+    )
+    .expect("click 计划中 button to toggle off");
+    settle_host(&mut host, 12);
+    assert!(
+        host.program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .toast_visible()
+            .get_untracked()
+    );
+    host.advance_clock(Duration::from_secs(5));
+    host.turn_until_quiescent(Duration::from_millis(16), 24);
+    host.present(WindowId::PRIMARY);
+    {
+        let program = host.program();
+        let session = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert!(
+            !session.store.toast_visible().get_untracked(),
+            "toast should auto-dismiss after simulated clock advance"
+        );
+        let window = program
+            .windows
+            .get(&WindowId::PRIMARY)
+            .expect("primary window");
+        assert_eq!(
+            window
+                .document
+                .context()
+                .world()
+                .overlay_host(status_host_id)
+                .expect("status overlay host")
+                .active,
+            None
+        );
+    }
+
+    // d. ConfirmDialog: RequestConfirm(DeleteTask) -> Escape cancel -> re-open -> click CONFIRM
+    let (task_to_delete, initial_task_count) = {
+        let session = host
+            .program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        (
+            session.store.active_task_id().get_untracked(),
+            session.store.tasks().len(),
+        )
+    };
+    assert!(initial_task_count >= 2);
+    {
+        let program = host.program_mut();
+        let window = program
+            .windows
+            .get_mut(&WindowId::PRIMARY)
+            .expect("primary window");
+        program
+            .state
+            .inner
+            .request_confirm(
+                WindowId::PRIMARY,
+                window.document.context_mut(),
+                PendingConfirmAction::DeleteTask(task_to_delete.clone()),
+            )
+            .expect("request confirm delete task");
+    }
+    settle_host(&mut host, 12);
+    let (_, pixels_06, _) = capture_step(&mut host, &out_dir, "06-confirm-dialog.png");
+    let diff_06 = pixel_diff(size_01, &pixels_05, &pixels_06, 2).expect("diff 06 vs 05");
+    assert!(diff_06.changed_pixels > 0, "ConfirmDialog must visibly render");
+
+    send_key(&mut host, "Escape", "Escape");
+    settle_host(&mut host, 12);
+    {
+        let session = host
+            .program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert!(!session.store.confirm_open().get_untracked());
+        assert_eq!(session.store.tasks().len(), initial_task_count);
+    }
+
+    {
+        let program = host.program_mut();
+        let window = program
+            .windows
+            .get_mut(&WindowId::PRIMARY)
+            .expect("primary window");
+        program
+            .state
+            .inner
+            .request_confirm(
+                WindowId::PRIMARY,
+                window.document.context_mut(),
+                PendingConfirmAction::DeleteTask(task_to_delete),
+            )
+            .expect("re-open confirm delete task");
+    }
+    settle_host(&mut host, 12);
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            role: Some(String::from("button")),
+            label: Some(String::from("删除会话")),
+            ..Default::default()
+        },
+    )
+    .expect("click 删除会话 confirm button");
+    settle_host(&mut host, 12);
+    {
+        let session = host
+            .program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert!(!session.store.confirm_open().get_untracked());
+        assert_eq!(session.store.tasks().len(), initial_task_count - 1);
+    }
+    let (_, _pixels_07, _) = capture_step(&mut host, &out_dir, "07-after-confirm-delete.png");
+    host.advance_clock(Duration::from_secs(5));
+    settle_host(&mut host, 12);
+
+    // e. Inspector Diff -> click 分栏 (Split diff mode)
+    click_registered_target(&mut host, target_ids::TAB_DIFF);
+    settle_host(&mut host, 12);
+    {
+        let session = host
+            .program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert!(session.store.inspector_visible().get_untracked());
+        assert_eq!(session.store.active_tab().get_untracked(), WorkbenchTab::Diff);
+        assert!(!session.store.diff_split_layout().get_untracked());
+    }
+    let (_, pixels_08, _) = capture_step(&mut host, &out_dir, "08-inspector-diff.png");
+    host.validate_accessibility(WindowId::PRIMARY)
+        .expect("accessibility tree on Diff inspector must satisfy NanaUI contract");
+
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            label: Some(String::from("分栏")),
+            ..Default::default()
+        },
+    )
+    .expect("click 分栏 button");
+    settle_host(&mut host, 12);
+    {
+        let session = host
+            .program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert!(
+            session.store.diff_split_layout().get_untracked(),
+            "clicking 分栏 should enable diff_split_layout"
+        );
+    }
+    let (_, pixels_09, _) = capture_step(&mut host, &out_dir, "09-inspector-diff-split.png");
+    let diff_09 = pixel_diff(size_01, &pixels_08, &pixels_09, 2).expect("diff 09 vs 08");
+    assert!(diff_09.changed_pixels > 0, "split diff toggle must visibly update frame");
+
+    // f. Inspector Files -> click README.md in tree view -> verify editor renders README.md
+    {
+        let program = host.program_mut();
+        let window = program
+            .windows
+            .get_mut(&WindowId::PRIMARY)
+            .expect("primary window");
+        program
+            .state
+            .inner
+            .select_tab(WindowId::PRIMARY, window.document.context_mut(), WorkbenchTab::Files)
+            .expect("select Files tab");
+    }
+    settle_host(&mut host, 12);
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            label: Some(String::from("README.md")),
+            ..Default::default()
+        },
+    )
+    .expect("click README.md in workspace tree");
+    settle_host(&mut host, 12);
+    {
+        let session = host
+            .program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert_eq!(
+            session.store.selected_file_path().get_untracked(),
+            "README.md"
+        );
+    }
+    let (_, _pixels_10, _) = capture_step(&mut host, &out_dir, "10-inspector-files-editor.png");
+    host.validate_accessibility(WindowId::PRIMARY)
+        .expect("accessibility tree on Files inspector must satisfy NanaUI contract");
+
+    // g. Inspector Terminal -> spawn PTY -> verify -> close PTY cleanly
+    click_registered_target(&mut host, target_ids::TAB_TERMINAL);
+    settle_host(&mut host, 12);
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            role: Some(String::from("button")),
+            label: Some(String::from("新建交互终端")),
+            ..Default::default()
+        },
+    )
+    .expect("click 新建交互终端");
+    settle_host(&mut host, 12);
+    let spawned_pty_id = {
+        let session = host
+            .program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert!(
+            !session.store.pty_tabs().is_empty(),
+            "clicking 新建交互终端 should create a PTY tab"
+        );
+        session.store.pty_tabs().get_untracked()[0]
+            .session_id
+            .clone()
+    };
+    let (_, _pixels_11, _) = capture_step(&mut host, &out_dir, "11-inspector-terminal-pty.png");
+    host.validate_accessibility(WindowId::PRIMARY)
+        .expect("accessibility tree on Terminal inspector must satisfy NanaUI contract");
+
+    {
+        let program = host.program_mut();
+        let window = program
+            .windows
+            .get_mut(&WindowId::PRIMARY)
+            .expect("primary window");
+        program
+            .state
+            .inner
+            .pty_close_tab(
+                WindowId::PRIMARY,
+                window.document.context_mut(),
+                &spawned_pty_id,
+            )
+            .expect("close spawned PTY tab");
+    }
+    settle_host(&mut host, 8);
+
+    // h. Settings (Dark -> 外观 -> 浅色 Light theme)
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            label: Some(String::from("设置")),
+            ..Default::default()
+        },
+    )
+    .expect("click 设置");
+    settle_host(&mut host, 12);
+    {
+        let program = host.program();
+        let session = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert_eq!(
+            session.store.active_tab().get_untracked(),
+            WorkbenchTab::Settings
+        );
+        let window = program
+            .windows
+            .get(&WindowId::PRIMARY)
+            .expect("primary window");
+        let inspector_hidden_in_shell = window
+            .document
+            .context()
+            .read(session.shell, |shell| {
+                shell
+                    .model
+                    .layout()
+                    .region(&nana_ui::RegionId::Inspector)
+                    .is_some_and(|region| region.hidden_value())
+            })
+            .expect("read shell");
+        assert!(
+            inspector_hidden_in_shell,
+            "Settings full page must hide DesktopShell Inspector region"
+        );
+        assert!(
+            session
+                .targets
+                .mounted_node_id(window.document.context().world(), target_ids::INSPECTOR)
+                .is_none(),
+            "INSPECTOR target must not report mounted while Settings hides it"
+        );
+    }
+    let (_, pixels_12, stats_12) = capture_step(&mut host, &out_dir, "12-settings-dark.png");
+    host.validate_accessibility(WindowId::PRIMARY)
+        .expect("accessibility tree on Settings page must satisfy NanaUI contract");
+
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            label: Some(String::from("外观")),
+            nth: Some(0),
+            ..Default::default()
+        },
+    )
+    .expect("click 外观 settings section");
+    settle_host(&mut host, 12);
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            label: Some(String::from("浅色")),
+            ..Default::default()
+        },
+    )
+    .expect("click 浅色 theme option");
+    settle_host(&mut host, 12);
+    {
+        let session = host
+            .program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert_eq!(session.store.theme_name().get_untracked(), "light");
+    }
+    let (_, pixels_13, stats_13) = capture_step(&mut host, &out_dir, "13-settings-light.png");
+    let diff_theme = pixel_diff(size_01, &pixels_12, &pixels_13, 2).expect("diff 13 vs 12");
+    assert!(diff_theme.changed_pixels > 0, "theme switch must visibly update frame");
+    assert!(
+        stats_13.mean_luma > stats_12.mean_luma + 0.15,
+        "Light theme mean_luma ({:.3}) should be significantly brighter than Dark theme ({:.3})",
+        stats_13.mean_luma,
+        stats_12.mean_luma
+    );
+}

@@ -6,11 +6,10 @@ use nana_ui::runtime::view::{
     IntoView, Store, StorePath, dynamic, status_badge, text, when, widget,
 };
 use nana_ui::runtime::{
-    ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, ElevationRole,
-    IconButton, JustifySpec, LengthSpec, MenuItemMark, PopoverPlacement, SemanticColorRole, Stack,
-    StatusTone, Text,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, IconGlyph, LengthSpec,
+    MenuItemMark, PopoverPlacement, SemanticColorRole, Stack, StatusBar, StatusTone, Text,
 };
-use nana_ui::theme::{RadiusTier, TypeRole, space};
+use nana_ui::theme::{TypeRole, space};
 
 use crate::store::{WorkbenchStore, WorkbenchStoreStoreFields};
 use crate::view::DesktopMessage;
@@ -46,10 +45,19 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
                 .unwrap_or_else(|| String::from("选择本地项目"));
             let trigger_label =
                 if !active_id.is_empty() && *git_is_repo && !git_branch.trim().is_empty() {
-                    format!("{current_name} · {} ▾", git_branch.trim())
+                    format!("{current_name} · {}", git_branch.trim())
                 } else {
-                    format!("{current_name} ▾")
+                    current_name
                 };
+            let trigger_view = widget(Stack::row(space::XXS).align(AlignSpec::Center)).children((
+                text(trigger_label.clone()).foreground(Some(SemanticColorRole::Muted)),
+                widget(
+                    IconGlyph::new(tabler::CHEVRON_DOWN)
+                        .size_role(TypeRole::Hint)
+                        .role(SemanticColorRole::Muted)
+                        .decorative(),
+                ),
+            ));
 
             widget(
                 ActionMenu::new()
@@ -58,6 +66,7 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
                     .width(240.0),
             )
             .label(Arc::<str>::from(trigger_label))
+            .trigger(trigger_view)
             .with(|menu| {
                 for project in projects {
                     let id = project.id.clone();
@@ -127,70 +136,9 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
     });
 
     widget(
-        Stack::bar(space::XS)
-            .align(AlignSpec::Center)
-            .padding_xy(6.0, 0.0)
-            .min_width(LengthSpec::Px(0.0)),
+        StatusBar::new()
+            .label("工作区上下文状态")
+            .chrome(false),
     )
     .children((left_group, widget(Stack::spacer()), telemetry_readout))
-}
-
-pub fn build_toast_overlay(store: Store<WorkbenchStore>) -> impl IntoView {
-    widget(
-        Stack::column(0.0)
-            .align(AlignSpec::Center)
-            .justify(JustifySpec::Start)
-            .with_layout(|layout| {
-                layout.set_absolute_fill();
-                layout.padding_top = Some(LengthSpec::Px(52.0));
-                layout.padding_left = Some(LengthSpec::Px(space::XXXL));
-                layout.padding_right = Some(LengthSpec::Px(space::XXXL));
-                layout.z_index = Some(100);
-            }),
-    )
-    .children(when(
-        move || store.toast_visible().get(),
-        move || {
-            dynamic(
-                move || store.toast_tone().get(),
-                move |tone| {
-                    let (badge_tone, tone_label) = match tone.as_str() {
-                        "success" => (StatusTone::Success, "完成"),
-                        "warning" => (StatusTone::Warning, "注意"),
-                        "danger" | "error" => (StatusTone::Danger, "错误"),
-                        _ => (StatusTone::Info, "提示"),
-                    };
-
-                    widget(
-                        Stack::row(space::SM)
-                            .align(AlignSpec::Center)
-                            .padding_xy(space::XXL, space::MD)
-                            .surface(SemanticColorRole::Surface)
-                            .border(SemanticColorRole::BorderSoft, 1.0)
-                            .radius(RadiusTier::Md)
-                            .elevation(ElevationRole::Overlay)
-                            .max_width(440.0)
-                            .hittable(),
-                    )
-                    .children((
-                        status_badge(tone_label).tone(badge_tone).compact(true),
-                        text(move || store.toast_message().get())
-                            .foreground(Some(SemanticColorRole::Text))
-                            .flex_shrink(1.0)
-                            .min_width(LengthSpec::Px(0.0)),
-                        widget(
-                            IconButton::new(tabler::X, "关闭")
-                                .kind(ButtonKind::Text)
-                                .size(ControlSize::Small)
-                                .with_tooltip("关闭"),
-                        )
-                        .flex_shrink(0.0)
-                        .on_cx(|_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::DismissToast);
-                        }),
-                    ))
-                },
-            )
-        },
-    ))
 }

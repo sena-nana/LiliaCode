@@ -2,24 +2,24 @@ use std::sync::Arc;
 
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    El, IntoView, Signal, Store, StoreList, StorePath, computed, divider, dynamic, each, signal,
-    text, widget,
+    El, IntoView, Signal, Store, StoreList, StorePath, computed, divider, dynamic, each,
+    search_input, signal, watch_effect, when, widget,
 };
 use nana_ui::runtime::{
     ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, ControlSize, FocusWithinChanged,
     Icon, IconButton, LengthSpec, PointerHoverChanged, PopoverPlacement, SemanticColorRole,
-    SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState, Stack, Text, TextInput,
-    TextSubmitted, WhiteSpaceSpec, sidebar_row_tool_button, sidebar_section_tool_button,
+    SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState, SidebarSection, Stack, Text,
+    TextInput, TextSubmitted, WhiteSpaceSpec, sidebar_row_tool_button, sidebar_section_tool_button,
 };
-use nana_ui::theme::{TextWeight, TypeRole, space};
+use nana_ui::theme::{TypeRole, space};
 use nana_ui::{ButtonKind, Icon as BuiltinIcon};
 
 use crate::actions::ACTION_NEW_TASK;
-use crate::panels::vertical_fill_scroll;
+use crate::target_ids::{self, bind_target};
 use crate::store::{
     ProjectRow, SettingsSection, TaskRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
 };
-use crate::view::DesktopMessage;
+use crate::view::{DesktopMessage, PendingConfirmAction};
 
 #[derive(Clone, Copy)]
 struct RowReveal {
@@ -83,23 +83,12 @@ pub fn build_left_rail(store: Store<WorkbenchStore>) -> impl IntoView {
             if *is_settings {
                 build_settings_body(store).into_any()
             } else {
-                widget(vertical_fill_scroll("项目与会话列表"))
-                    .children(build_workspace_body(store))
-                    .into_any()
+                build_workspace_body(store).into_any()
             }
         },
     ));
 
-    let footer = dynamic(
-        move || store.active_tab().get() == WorkbenchTab::Settings,
-        move |is_settings| {
-            if *is_settings {
-                widget(Stack::column(0.0)).into_any()
-            } else {
-                build_sidebar_footer(store).into_any()
-            }
-        },
-    );
+    let footer = build_sidebar_footer(store);
 
     widget(SidebarFrame::new())
         .top(top)
@@ -120,18 +109,6 @@ fn build_settings_group(
     title: &'static str,
     sections: &[(SettingsSection, Icon)],
 ) -> impl IntoView {
-    let header = widget(
-        Stack::column(0.0)
-            .padding_xy(space::SM, space::XXS)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children(widget(
-        Text::new(title)
-            .role(TypeRole::Hint)
-            .weight(TextWeight::Semibold)
-            .color(SemanticColorRole::Muted),
-    ));
-
     let items = widget(Stack::column(space::XXS).min_width(LengthSpec::Px(0.0))).with(|col| {
         for &(section, icon) in sections {
             col.add(
@@ -151,7 +128,7 @@ fn build_settings_group(
         }
     });
 
-    widget(Stack::column(space::XXS).min_width(LengthSpec::Px(0.0))).children((header, items))
+    widget(SidebarSection::new(title)).children(items)
 }
 
 fn build_settings_body(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -177,58 +154,46 @@ fn build_settings_body(store: Store<WorkbenchStore>) -> impl IntoView {
         (SettingsSection::Telemetry, tabler::ACTIVITY),
     ];
 
-    let content = widget(Stack::column(space::LG).min_width(LengthSpec::Px(0.0))).children((
+    widget(Stack::column(space::LG).min_width(LengthSpec::Px(0.0))).children((
         build_settings_group(store, "基础", &BASIC),
         build_settings_group(store, "Harness 能力", &HARNESS),
         build_settings_group(store, "记忆与自动化", &MEMORY_AUTO),
         build_settings_group(store, "系统", &SYSTEM),
-    ));
-
-    widget(vertical_fill_scroll("设置导航")).children(content)
+    ))
 }
 
 fn build_workspace_top(store: Store<WorkbenchStore>) -> impl IntoView {
-    let new_chat = widget(single_line_sidebar_row("新对话").size(ControlSize::Medium))
-        .leading(widget(SidebarRowIcon::new(BuiltinIcon::MessageSquarePlus)))
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::DispatchAction(ActionId::new(
-                ACTION_NEW_TASK,
-            )));
-        });
+    let new_chat = bind_target(
+        widget(single_line_sidebar_row("新对话").size(ControlSize::Medium)),
+        target_ids::NEW_TASK,
+    )
+    .leading(widget(SidebarRowIcon::new(BuiltinIcon::MessageSquarePlus)))
+    .on_cx(|_, _: &Activate, cx| {
+        cx.dispatch_program_all(DesktopMessage::DispatchAction(ActionId::new(
+            ACTION_NEW_TASK,
+        )));
+    });
 
-    let search = widget(TextInput::new("").size(ControlSize::Small))
+    let query_sig = signal(store.sidebar_search().get_untracked());
+    let _search_sync = watch_effect(move || {
+        let upstream = store.sidebar_search().get();
+        query_sig.set_if_changed(upstream);
+    });
+    let search = search_input(query_sig)
         .placeholder("搜索项目与会话...")
-        .label(Some(Arc::from("搜索项目与会话")))
-        .model(store.sidebar_search());
+        .accessible_name("搜索项目与会话")
+        .clear_label("清空搜索")
+        .size(ControlSize::Small)
+        .on_change(move |next| {
+            if store.sidebar_search().get_untracked() != next {
+                store.sidebar_search().set(next);
+            }
+        });
 
     widget(Stack::column(space::XS).min_width(LengthSpec::Px(0.0))).children((new_chat, search))
 }
 
 fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
-    let projects_header = widget(
-        Stack::bar(space::XS)
-            .align(AlignSpec::Center)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((
-        widget(
-            Text::new("项目")
-                .role(TypeRole::Hint)
-                .weight(TextWeight::Semibold)
-                .color(SemanticColorRole::Muted),
-        ),
-        text(move || format!("{}", store.projects().len()))
-            .foreground(Some(SemanticColorRole::Faint)),
-        widget(Stack::spacer()),
-        widget(sidebar_section_tool_button(
-            tabler::FOLDER_PLUS,
-            "打开本地项目目录",
-        ))
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::PickProjectFolder);
-        }),
-    ));
-
     let filtered_projects = computed(move || {
         let query = store.sidebar_search().get();
         let tasks = store.tasks().get();
@@ -252,6 +217,24 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
             move |project| build_project_branch(store, project),
         ));
 
+    let projects_section = widget(SidebarSection::new("项目"))
+        .tools(
+            bind_target(
+                widget(sidebar_section_tool_button(
+                    tabler::FOLDER_PLUS,
+                    "打开本地项目目录",
+                )),
+                target_ids::PROJECT_OPEN,
+            )
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(DesktopMessage::PickProjectFolder);
+            }),
+        )
+        .bind(move |section| {
+            section.count = Some(store.projects().len());
+        })
+        .children(project_tree);
+
     let temp_tasks = computed(move || {
         let query = store.sidebar_search().get();
         store
@@ -262,33 +245,21 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
             .collect::<Vec<TaskRow>>()
     });
 
-    let temp_section = dynamic(
+    let temp_section = when(
         move || {
             let query = store.sidebar_search().get();
-            let tasks = store.tasks().get();
-            tasks
+            store
+                .tasks()
+                .get()
                 .iter()
                 .any(|task| task.project_id.is_empty() && matches_search(&task.title, &query))
         },
-        move |has_temp| {
-            if !*has_temp {
-                return widget(Stack::column(0.0)).into_any();
-            }
-            widget(Stack::column(space::XXS).min_width(LengthSpec::Px(0.0)))
-                .children((
-                    widget(
-                        Text::new("临时对话")
-                            .role(TypeRole::Hint)
-                            .weight(TextWeight::Semibold)
-                            .color(SemanticColorRole::Muted),
-                    ),
-                    each(
-                        temp_tasks,
-                        |task| (task.id.clone(), task.title.clone()),
-                        move |task| build_task_row(store, task, 0),
-                    ),
-                ))
-                .into_any()
+        move || {
+            widget(SidebarSection::new("临时对话")).children(each(
+                temp_tasks,
+                |task| (task.id.clone(), task.title.clone()),
+                move |task| build_task_row(store, task, 0),
+            ))
         },
     );
 
@@ -319,20 +290,24 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
                 None
             }
         },
-        |hint| match hint {
-            Some(msg) => widget(
-                Text::new(*msg)
-                    .role(TypeRole::Hint)
-                    .color(SemanticColorRole::Muted),
+        |hint| {
+            let has_hint = hint.is_some();
+            let msg = hint.unwrap_or("");
+            when(
+                move || has_hint,
+                move || {
+                    widget(
+                        Text::new(msg)
+                            .role(TypeRole::Hint)
+                            .color(SemanticColorRole::Muted),
+                    )
+                },
             )
-            .into_any(),
-            None => widget(Stack::column(0.0)).into_any(),
         },
     );
 
     widget(Stack::column(space::MD).min_width(LengthSpec::Px(0.0))).children((
-        projects_header,
-        project_tree,
+        projects_section,
         temp_section,
         empty_hint,
     ))
@@ -480,9 +455,7 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                 let project_menu = widget(Stack::row(0.0).shrink(0.0))
                     .bind(move |box_el| {
                         let opacity = if reveal.shown() { 1.0 } else { 0.0 };
-                        *box_el = box_el
-                            .clone()
-                            .with_layout(|layout| layout.opacity = Some(opacity));
+                        box_el.layout_mut().opacity = Some(opacity);
                     })
                     .children(
                         widget(
@@ -503,8 +476,10 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                             ),
                             widget(ActionMenuItem::new("删除项目").leading(tabler::TRASH)).on_cx(
                                 move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(DesktopMessage::DeleteProject(
-                                        menu_delete_id.clone(),
+                                    cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                                        PendingConfirmAction::DeleteProject(
+                                            menu_delete_id.clone(),
+                                        ),
                                     ));
                                 },
                             ),
@@ -643,9 +618,7 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                     widget(Stack::row(0.0).shrink(0.0))
                         .bind(move |box_el| {
                             let opacity = if reveal.shown() { 1.0 } else { 0.0 };
-                            *box_el = box_el
-                                .clone()
-                                .with_layout(|layout| layout.opacity = Some(opacity));
+                            box_el.layout_mut().opacity = Some(opacity);
                         })
                         .children(
                             widget(
@@ -665,8 +638,8 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                                     }),
                                 widget(ActionMenuItem::new("删除会话").leading(tabler::TRASH))
                                     .on_cx(move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::DeleteTask(
-                                            delete_id.clone(),
+                                        cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                                            PendingConfirmAction::DeleteTask(delete_id.clone()),
                                         ));
                                     }),
                             )),
@@ -701,5 +674,6 @@ fn build_sidebar_footer(store: Store<WorkbenchStore>) -> impl IntoView {
         });
 
     widget(Stack::column(space::XXS).min_width(LengthSpec::Px(0.0)))
+        .visible(move || store.active_tab().get() != WorkbenchTab::Settings)
         .children((divider(), settings_row))
 }

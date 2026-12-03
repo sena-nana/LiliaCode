@@ -2229,6 +2229,7 @@ dependencies = [
 name = "lilia-desktop"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "lilia-contracts",
  "lilia-harness",
  "lilia-platform",

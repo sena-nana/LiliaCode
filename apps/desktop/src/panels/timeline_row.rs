@@ -7,7 +7,7 @@ use nana_ui::runtime::{
     JustifySpec, LengthSpec, NativeMarkdown, NodeStyle, PointerHoverChanged, PositionSpec,
     SemanticColorRole, Stack, Text,
 };
-use nana_ui::theme::{RadiusTier, type_scale};
+use nana_ui::theme::{RadiusTier, SquareSize, TypeRole, space, type_scale};
 use nana_ui::{ButtonKind, Icon};
 
 use crate::timeline::{TimelineEntryRow, TimelineRole, TimelineTone};
@@ -176,18 +176,23 @@ fn rail_row<B: IntoView>(row: &TimelineEntryRow, line: bool, body: B) -> impl In
     )
     .visible(line);
 
-    let node = widget(
-        Stack::row(0.0)
+    let node = widget({
+        let disc = Stack::row(0.0)
             .align(AlignSpec::Center)
             .justify(JustifySpec::Center)
-            .width(LengthSpec::Px(TIMELINE_NODE))
-            .height(LengthSpec::Px(TIMELINE_NODE))
             .shrink(0.0)
-            .surface(SemanticColorRole::Background)
-            .radius_px(TIMELINE_NODE / 2.0),
-    )
+            .surface(SemanticColorRole::Background);
+        let style = disc
+            .node_style()
+            .square(SquareSize::IconButton)
+            .radius(RadiusTier::Full);
+        disc.style(style)
+    })
     .children(widget(
-        IconGlyph::new(role.icon()).size(14.0).role(icon_color),
+        IconGlyph::new(role.icon())
+            .size_role(TypeRole::Meta)
+            .role(icon_color)
+            .decorative(),
     ));
 
     let rail = widget(
@@ -226,7 +231,7 @@ fn step_body(row: &TimelineEntryRow) -> impl IntoView {
     let show_preview = !row.detail.is_empty() && !row.expanded;
     let preview = widget(
         Text::new(row.detail.clone())
-            .font_size(type_scale::META)
+            .role(TypeRole::Meta)
             .color(SemanticColorRole::Muted)
             .truncating(),
     )
@@ -330,20 +335,7 @@ fn title_button(row: &TimelineEntryRow, role: TimelineRole, tone: TimelineTone) 
 }
 
 pub(crate) fn row_action(icon: Icon, label: &'static str) -> IconButton {
-    let mut button = IconButton::new(icon, label)
-        .kind(ButtonKind::Text)
-        .size(ControlSize::Small)
-        .with_tooltip(label);
-    let edge = LengthSpec::Px(24.0);
-    let layout = Arc::make_mut(&mut button.style.layout);
-    layout.width = Some(edge);
-    layout.height = Some(edge);
-    layout.min_width = Some(edge);
-    layout.min_height = Some(edge);
-    layout.padding_left = Some(LengthSpec::Px(0.0));
-    layout.padding_right = Some(LengthSpec::Px(0.0));
-    button.style.foreground = Some(SemanticColorRole::Muted);
-    button
+    IconButton::tool(icon, label).with_tooltip(label)
 }
 
 /// Actions keep their layout space and reveal on hover/focus so text never shifts.
@@ -386,7 +378,7 @@ fn actions_row(row: &TimelineEntryRow, reveal: Reveal, trailing: bool) -> impl I
             cx.dispatch_program_all(DesktopMessage::TimelineFork(fork_id.clone()));
         });
 
-    let mut bar = Stack::row(2.0).align(AlignSpec::Center);
+    let mut bar = Stack::row(space::XXS).align(AlignSpec::Center);
     if trailing {
         bar = bar.justify(JustifySpec::End);
     }
@@ -394,9 +386,7 @@ fn actions_row(row: &TimelineEntryRow, reveal: Reveal, trailing: bool) -> impl I
         .visible(row.has_actions())
         .bind(move |bar| {
             let opacity = if reveal.shown() { 1.0 } else { 0.0 };
-            *bar = bar
-                .clone()
-                .with_layout(|layout| layout.opacity = Some(opacity));
+            bar.layout_mut().opacity = Some(opacity);
         })
         .children((quote, copy, edit, retry, regenerate, fork))
 }
