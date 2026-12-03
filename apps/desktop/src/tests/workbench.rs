@@ -655,12 +655,12 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
-    app.dispatch_window_action(
+    app.select_settings_section(
         WindowId::PRIMARY,
         document.context_mut(),
-        &ActionId::new(crate::actions::ACTION_TAB_PLUGINS),
+        crate::store::SettingsSection::Extensions,
     )
-    .expect("switch to plugins tab");
+    .expect("switch to settings extensions section");
     app.refresh_runtime(WindowId::PRIMARY, document.context_mut())
         .expect("refresh runtime");
     document.flush(viewport, &mut shaper).expect("layout flush");
@@ -669,7 +669,11 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
             session.store.active_tab().get_untracked(),
-            crate::store::WorkbenchTab::Plugins
+            crate::store::WorkbenchTab::Settings
+        );
+        assert_eq!(
+            session.store.active_settings_section().get_untracked(),
+            crate::store::SettingsSection::Extensions
         );
         assert_eq!(
             session.store.runtime_active_mode().get_untracked(),
@@ -1163,7 +1167,7 @@ fn inspector_toggle_resize_and_theme_persist_cleanly() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(session.store.theme_name().get_untracked(), "light");
         assert!(!session.store.inspector_visible().get_untracked());
-        assert_eq!(session.store.inspector_width_px().get_untracked(), 320);
+        assert_eq!(session.store.inspector_width_px().get_untracked(), 460);
     }
 
     app.toggle_inspector(WindowId::PRIMARY, document.context_mut())
@@ -1198,7 +1202,7 @@ fn inspector_toggle_resize_and_theme_persist_cleanly() {
             .store
             .inspector_width_px()
             .get_untracked(),
-        280
+        crate::view::INSPECTOR_MIN_WIDTH_PX as u32
     );
     app.resize_inspector(WindowId::PRIMARY, document.context_mut(), 640.0)
         .expect("allow width within expanded range");
@@ -1218,7 +1222,7 @@ fn inspector_toggle_resize_and_theme_persist_cleanly() {
             .store
             .inspector_width_px()
             .get_untracked(),
-        760
+        crate::view::INSPECTOR_MAX_WIDTH_PX as u32
     );
     app.resize_inspector(WindowId::PRIMARY, document.context_mut(), 368.0)
         .expect("set width");
@@ -1293,7 +1297,7 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
     assert_eq!(observed["observation"]["activeTab"], "conversation");
     assert_eq!(observed["observation"]["theme"], "dark");
     assert_eq!(observed["observation"]["inspectorVisible"], false);
-    assert_eq!(observed["observation"]["inspectorWidthPx"], 320);
+    assert_eq!(observed["observation"]["inspectorWidthPx"], 460);
 
     let snapshot = crate::agent_debug::handle_sync_request(
         &mut app,
@@ -1852,7 +1856,7 @@ fn activity_panel_drill_down_back_and_width_behavior() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert!(!session.store.inspector_visible().get_untracked());
-        assert_eq!(session.store.inspector_width_px().get_untracked(), 320);
+        assert_eq!(session.store.inspector_width_px().get_untracked(), 460);
         assert!(session.store.activity_focus_id().get_untracked().is_empty());
     }
 
@@ -1883,19 +1887,17 @@ fn activity_panel_drill_down_back_and_width_behavior() {
         assert_eq!(session.store.inspector_width_px().get_untracked(), 634);
     }
 
-    app.back_to_activity_overview(WindowId::PRIMARY, document.context_mut())
-        .expect("back to overview");
+    app.close_right_panel(WindowId::PRIMARY, document.context_mut())
+        .expect("close right panel");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.inspector_visible().get_untracked());
+        assert!(!session.store.inspector_visible().get_untracked());
         assert_eq!(
             session.store.active_tab().get_untracked(),
             crate::store::WorkbenchTab::Conversation
         );
-        assert!(session.store.activity_focus_id().get_untracked().is_empty());
-        assert_eq!(session.store.inspector_width_px().get_untracked(), 320);
     }
 
     app.resize_inspector(WindowId::PRIMARY, document.context_mut(), 460.0)
@@ -1915,7 +1917,7 @@ fn activity_panel_drill_down_back_and_width_behavior() {
 }
 
 #[test]
-fn right_floating_cards_support_simultaneous_multi_card_toggle_and_close() {
+fn right_workbench_supports_single_panel_toggle_switch_and_close() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
@@ -1930,7 +1932,7 @@ fn right_floating_cards_support_simultaneous_multi_card_toggle_and_close() {
         .flush(viewport, &mut shaper)
         .expect("initial flush");
 
-    app.toggle_right_card(
+    app.toggle_right_panel(
         WindowId::PRIMARY,
         document.context_mut(),
         crate::store::WorkbenchTab::Diff,
@@ -1941,52 +1943,35 @@ fn right_floating_cards_support_simultaneous_multi_card_toggle_and_close() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert!(session.store.inspector_visible().get_untracked());
         assert_eq!(
-            session.store.open_right_cards().get_untracked(),
-            vec![crate::store::WorkbenchTab::Diff]
+            session.store.active_right_panel().get_untracked(),
+            crate::store::WorkbenchTab::Diff
         );
         assert_eq!(session.store.inspector_width_px().get_untracked(), 634);
     }
 
-    app.toggle_right_card(
+    app.toggle_right_panel(
         WindowId::PRIMARY,
         document.context_mut(),
         crate::store::WorkbenchTab::Terminal,
     )
-    .expect("toggle terminal open alongside diff");
+    .expect("switch right panel to terminal");
     document
         .flush(viewport, &mut shaper)
-        .expect("flush two open cards");
+        .expect("flush switched panel");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert!(session.store.inspector_visible().get_untracked());
         assert_eq!(
-            session.store.open_right_cards().get_untracked(),
-            vec![
-                crate::store::WorkbenchTab::Diff,
-                crate::store::WorkbenchTab::Terminal
-            ]
+            session.store.active_right_panel().get_untracked(),
+            crate::store::WorkbenchTab::Terminal
         );
-    }
-
-    app.close_right_card(
-        WindowId::PRIMARY,
-        document.context_mut(),
-        crate::store::WorkbenchTab::Diff,
-    )
-    .expect("close diff while leaving terminal open");
-    document
-        .flush(viewport, &mut shaper)
-        .expect("flush remaining card");
-    {
-        let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.inspector_visible().get_untracked());
         assert_eq!(
-            session.store.open_right_cards().get_untracked(),
-            vec![crate::store::WorkbenchTab::Terminal]
+            session.store.active_tab().get_untracked(),
+            crate::store::WorkbenchTab::Terminal
         );
     }
 
-    app.toggle_right_card(
+    app.toggle_right_panel(
         WindowId::PRIMARY,
         document.context_mut(),
         crate::store::WorkbenchTab::Terminal,
@@ -1994,12 +1979,80 @@ fn right_floating_cards_support_simultaneous_multi_card_toggle_and_close() {
     .expect("toggle terminal closed");
     document
         .flush(viewport, &mut shaper)
-        .expect("flush empty right column");
+        .expect("flush closed panel");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert!(!session.store.inspector_visible().get_untracked());
-        assert!(session.store.open_right_cards().get_untracked().is_empty());
+        assert_eq!(
+            session.store.active_tab().get_untracked(),
+            crate::store::WorkbenchTab::Conversation
+        );
     }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn blocking_interaction_disables_composer_send_until_resolved() {
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(1143).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        session.store.draft_prompt().set(String::from("执行任务"));
+        session
+            .store
+            .approvals()
+            .set(vec![crate::store::ApprovalRow {
+                session_id: String::from("s1"),
+                turn_id: String::from("t1"),
+                action_id: String::from("act-1"),
+                tool: String::from("terminal.exec"),
+                summary: String::from("cargo test"),
+                version: 1,
+            }]);
+    }
+    document.flush(viewport, &mut shaper).expect("flush");
+
+    let snap_blocked = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({ "command": "ui-snapshot" }),
+    );
+    let send_blocked = snap_blocked["snapshot"]["targets"]
+        .as_array()
+        .expect("targets")
+        .iter()
+        .find(|t| t["id"] == crate::target_ids::COMPOSER_SEND)
+        .expect("send target");
+    assert_eq!(send_blocked["enabled"], false);
+
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        session.store.approvals().set(Vec::new());
+    }
+    document.flush(viewport, &mut shaper).expect("flush clear");
+
+    let snap_ready = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({ "command": "ui-snapshot" }),
+    );
+    let send_ready = snap_ready["snapshot"]["targets"]
+        .as_array()
+        .expect("targets")
+        .iter()
+        .find(|t| t["id"] == crate::target_ids::COMPOSER_SEND)
+        .expect("send target");
+    assert_eq!(send_ready["enabled"], true);
 }
 
 #[test]
@@ -2088,7 +2141,7 @@ fn timeline_inspect_routes_artifact_steps_to_activity_detail() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn plugins_tab_renders_as_full_center_page_hiding_inspector() {
+fn settings_extensions_renders_as_full_center_page_hiding_inspector() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
@@ -2102,12 +2155,12 @@ fn plugins_tab_renders_as_full_center_page_hiding_inspector() {
 
     app.toggle_inspector(WindowId::PRIMARY, document.context_mut())
         .expect("open inspector first");
-    app.select_tab(
+    app.select_settings_section(
         WindowId::PRIMARY,
         document.context_mut(),
-        crate::store::WorkbenchTab::Plugins,
+        crate::store::SettingsSection::Extensions,
     )
-    .expect("select plugins tab");
+    .expect("select settings extensions section");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
     let snapshot = crate::agent_debug::handle_sync_request(
@@ -2293,6 +2346,15 @@ fn whole_app_settings_sections_and_provider_presets() {
     for (section, expected_label) in [
         (SettingsSection::Appearance, "外观"),
         (SettingsSection::Providers, "模型服务"),
+        (SettingsSection::Profiles, "自定义配置"),
+        (SettingsSection::Mcp, "MCP 服务"),
+        (SettingsSection::Skills, "技能管理"),
+        (SettingsSection::Hooks, "生命周期 Hooks"),
+        (SettingsSection::Extensions, "本地扩展"),
+        (SettingsSection::WebSearch, "联网搜索"),
+        (SettingsSection::Memories, "长期记忆"),
+        (SettingsSection::Automations, "定时自动化"),
+        (SettingsSection::DataImport, "旧数据导入"),
         (SettingsSection::Remote, "远程控制"),
         (SettingsSection::Telemetry, "运行概览"),
     ] {
@@ -2314,11 +2376,7 @@ fn whole_app_settings_sections_and_provider_presets() {
             .collect();
         assert_eq!(
             labels,
-            vec![
-                String::from("LiliaCode"),
-                String::from("设置"),
-                String::from(expected_label)
-            ]
+            vec![String::from("设置"), String::from(expected_label)]
         );
     }
 

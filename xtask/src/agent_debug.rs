@@ -28,13 +28,10 @@ const V2_TABS: &[(&str, &[&str])] = &[
         ],
     ),
     ("diff", &["lilia.diff.refresh"]),
+    ("files", &["lilia.files.refresh"]),
     ("terminal", &[]),
     ("subagents", &[]),
     ("browser", &[]),
-    (
-        "plugins",
-        &["lilia.plugins.refresh", "lilia.plugins.scaffold"],
-    ),
     (
         "settings",
         &[
@@ -42,6 +39,8 @@ const V2_TABS: &[(&str, &[&str])] = &[
             "lilia.settings.remote.toggle",
             "lilia.settings.remote.start-pairing",
             "lilia.settings.remote.cancel-pairing",
+            "lilia.plugins.refresh",
+            "lilia.plugins.scaffold",
         ],
     ),
 ];
@@ -1030,10 +1029,10 @@ mod tests {
             vec![
                 "conversation",
                 "diff",
+                "files",
                 "terminal",
                 "subagents",
                 "browser",
-                "plugins",
                 "settings",
             ]
         );

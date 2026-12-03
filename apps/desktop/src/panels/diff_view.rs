@@ -7,8 +7,9 @@ use nana_ui::runtime::view::{
     text_input, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, DiffEvent, DiffHunk, DiffLayout, DiffLine, DiffView,
-    LengthSpec, ScrollAxes, ScrollView, SemanticColorRole, Stack, StatusTone, Text, TextSubmitted,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, DiffEvent, DiffHunk,
+    DiffLayout, DiffLine, DiffView, LengthSpec, PopoverPlacement, ScrollAxes, ScrollView,
+    SemanticColorRole, Stack, StatusTone, Text, TextHorizontalAlignment, TextSubmitted,
 };
 use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
 
@@ -20,13 +21,16 @@ use crate::store::{
 use crate::view::DesktopMessage;
 
 const SPLIT_DIFF_MIN_WIDTH_PX: f32 = 920.0;
+const WIDE_DIFF_THRESHOLD_PX: u32 = 580;
+const WIDE_DIFF_LIST_WIDTH_PX: f32 = 248.0;
+const COMPACT_DIFF_LIST_HEIGHT_PX: f32 = 176.0;
 
 pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let toolbar = widget(
         Stack::bar(space::SM)
             .wrap(true)
             .align(AlignSpec::Center)
-            .padding_xy(space::XXXL, space::LG)
+            .padding_xy(space::XXL, space::MD)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -34,9 +38,9 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
             if store.git_is_repo().get() {
                 let branch = store.git_branch().get();
                 if branch.is_empty() {
-                    Arc::from("分支: 游离指针")
+                    Arc::from("游离指针")
                 } else {
-                    Arc::from(format!("分支: {branch}"))
+                    Arc::from(branch)
                 }
             } else {
                 Arc::from("未关联代码仓库")
@@ -51,7 +55,22 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
         })
         .compact(true),
         widget(Text::new("").color(SemanticColorRole::Muted).truncating())
-            .value(move || store.git_status_summary().get()),
+            .flex_shrink(1.0)
+            .min_width(LengthSpec::Px(0.0))
+            .value(move || {
+                let total = store.git_entries().get().len();
+                let staged = store
+                    .git_entries()
+                    .get()
+                    .iter()
+                    .filter(|e| e.bucket == "Staged")
+                    .count();
+                if total == 0 {
+                    String::from("工作区干净")
+                } else {
+                    format!("{staged} 已暂存 · {} 未暂存", total.saturating_sub(staged))
+                }
+            }),
         widget(Stack::spacer()),
         widget(
             Button::new("未暂存")
@@ -91,7 +110,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
             widget(
                 Stack::bar(space::SM)
                     .align(AlignSpec::Center)
-                    .padding_xy(space::XXXL, space::SM)
+                    .padding_xy(space::XXL, space::SM)
                     .surface(SemanticColorRole::Subtle)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -124,22 +143,87 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
         },
     );
 
-    let focus_banner = when(
-        move || !store.activity_focus_id().get().is_empty(),
-        move || {
-            widget(
-                Stack::bar(space::XS)
-                    .align(AlignSpec::Center)
-                    .padding_xy(space::XXXL, space::SM)
-                    .surface(SemanticColorRole::Subtle)
-                    .min_width(LengthSpec::Px(0.0)),
-            )
-            .children((
-                widget(Text::new("").color(SemanticColorRole::Text).truncating())
-                    .value(move || format!("当前聚焦: {}", store.activity_focus_id().get())),
-                widget(Stack::spacer()),
+    let main_split = dynamic(
+        move || store.inspector_width_px().get() >= WIDE_DIFF_THRESHOLD_PX,
+        move |is_wide| {
+            let list_el = build_diff_files_list(store);
+            let detail_el = build_diff_detail_pane(store);
+            if *is_wide {
+                let left_col = widget(
+                    Stack::fill_column(0.0)
+                        .width(LengthSpec::Px(WIDE_DIFF_LIST_WIDTH_PX))
+                        .grow(0.0)
+                        .shrink(0.0)
+                        .min_height(LengthSpec::Px(0.0)),
+                )
+                .children(list_el);
+
+                let v_divider = widget(
+                    Stack::column(0.0)
+                        .width(LengthSpec::Px(1.0))
+                        .height(LengthSpec::Fill)
+                        .surface(SemanticColorRole::BorderSoft),
+                );
+
                 widget(
-                    Button::new("显示全部")
+                    Stack::fill_row(0.0)
+                        .min_width(LengthSpec::Px(0.0))
+                        .min_height(LengthSpec::Px(0.0)),
+                )
+                .children((left_col, v_divider, detail_el))
+                .into_any()
+            } else {
+                let top_pane = widget(
+                    Stack::fill_column(0.0)
+                        .width(LengthSpec::Fill)
+                        .height(LengthSpec::Px(COMPACT_DIFF_LIST_HEIGHT_PX))
+                        .grow(0.0)
+                        .shrink(0.0)
+                        .min_width(LengthSpec::Px(0.0))
+                        .min_height(LengthSpec::Px(0.0)),
+                )
+                .children(list_el);
+
+                widget(
+                    Stack::fill_column(0.0)
+                        .min_width(LengthSpec::Px(0.0))
+                        .min_height(LengthSpec::Px(0.0)),
+                )
+                .children((top_pane, divider(), detail_el))
+                .into_any()
+            }
+        },
+    )
+    .grow();
+
+    widget(Stack::fill_column(0.0).min_width(LengthSpec::Px(0.0))).children((
+        toolbar,
+        commit_bar,
+        divider(),
+        main_split,
+    ))
+}
+
+fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
+    let header = widget(
+        Stack::bar(space::XS)
+            .align(AlignSpec::Center)
+            .padding_xy(space::LG, space::XS)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            Text::new("变更文件")
+                .role(TypeRole::Hint)
+                .weight(TextWeight::Semibold)
+                .color(SemanticColorRole::Muted),
+        ),
+        widget(Stack::spacer()),
+        when(
+            move || !store.activity_focus_id().get().is_empty(),
+            || {
+                widget(
+                    Button::new("全部")
                         .kind(ButtonKind::Text)
                         .size(ControlSize::Small),
                 )
@@ -148,11 +232,152 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         tab: WorkbenchTab::Diff,
                         focus_id: None,
                     });
-                }),
-            ))
-        },
-    );
+                })
+            },
+        ),
+    ));
 
+    let list_body = widget(
+        Stack::column(space::XXS)
+            .padding_xy(space::MD, space::SM)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        when(
+            move || store.git_entries().is_empty(),
+            move || {
+                empty_state(if store.git_is_repo().get() {
+                    "工作区无改动"
+                } else {
+                    "暂无状态记录"
+                })
+                .message(Some(Arc::from(store.git_status_summary().get())))
+                .compact(true)
+            },
+        ),
+        store
+            .git_entries()
+            .keyed(|entry| entry.id.clone())
+            .each(move |entry| {
+                let path = entry.path().get_untracked();
+                let bucket = entry.bucket().get_untracked();
+                let focus_path = path.clone();
+                let active_path = path.clone();
+                let stage_path = path.clone();
+                let unstage_path = path.clone();
+                let discard_path = path.clone();
+                let is_staged = bucket == "Staged";
+
+                widget(
+                    Stack::bar(space::XXS)
+                        .align(AlignSpec::Center)
+                        .padding_xy(space::XS, 2.0)
+                        .radius(RadiusTier::Sm)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .bind(move |row| {
+                    let is_focused = store.activity_focus_id().get() == active_path;
+                    *row = row.clone().surface(if is_focused {
+                        SemanticColorRole::Selected
+                    } else {
+                        SemanticColorRole::Surface
+                    });
+                })
+                .children((
+                    widget(
+                        Text::new(match bucket.as_str() {
+                            "Staged" => "S",
+                            "Unstaged" => "M",
+                            "Untracked" => "?",
+                            _ => "·",
+                        })
+                        .role(TypeRole::Hint)
+                        .weight(TextWeight::Semibold)
+                        .color(match bucket.as_str() {
+                            "Staged" => SemanticColorRole::Success,
+                            "Unstaged" => SemanticColorRole::Warning,
+                            _ => SemanticColorRole::Muted,
+                        }),
+                    )
+                    .flex_shrink(0.0),
+                    widget(
+                        Button::new(entry.path().get_untracked())
+                            .kind(ButtonKind::Text)
+                            .size(ControlSize::Small)
+                            .content_align(TextHorizontalAlignment::Start),
+                    )
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0))
+                    .label(entry.path())
+                    .on_cx(move |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::OpenActivityDetail {
+                            tab: WorkbenchTab::Diff,
+                            focus_id: Some(focus_path.clone()),
+                        });
+                    }),
+                    if is_staged {
+                        widget(
+                            ActionMenu::new()
+                                .trigger_icon(tabler::DOTS, "文件操作")
+                                .bare_trigger(true)
+                                .compact_trigger(true)
+                                .placement(PopoverPlacement::Left)
+                                .width(136.0),
+                        )
+                        .children(
+                            widget(ActionMenuItem::new("取消暂存").leading(tabler::ARROW_BACK_UP))
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::GitUnstageFile(
+                                        unstage_path.clone(),
+                                    ));
+                                }),
+                        )
+                        .into_any()
+                    } else {
+                        widget(
+                            ActionMenu::new()
+                                .trigger_icon(tabler::DOTS, "文件操作")
+                                .bare_trigger(true)
+                                .compact_trigger(true)
+                                .placement(PopoverPlacement::Left)
+                                .width(136.0),
+                        )
+                        .children((
+                            widget(ActionMenuItem::new("暂存").leading(tabler::PLUS)).on_cx(
+                                move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::GitStageFile(
+                                        stage_path.clone(),
+                                    ));
+                                },
+                            ),
+                            widget(ActionMenuItem::new("放弃更改").leading(tabler::TRASH)).on_cx(
+                                move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::GitDiscardFile(
+                                        discard_path.clone(),
+                                    ));
+                                },
+                            ),
+                        ))
+                        .into_any()
+                    },
+                ))
+            })
+            .gap(2.0),
+    ));
+
+    let list_scroll = widget(vertical_fill_scroll("变更文件列表")).children(list_body);
+    let _ = store;
+
+    widget(
+        Stack::fill_column(0.0)
+            .min_width(LengthSpec::Px(0.0))
+            .min_height(LengthSpec::Px(0.0)),
+    )
+    .children((header, divider(), list_scroll))
+}
+
+fn build_diff_detail_pane(store: Store<WorkbenchStore>) -> impl IntoView {
     let files_detail_list = dynamic(
         move || {
             let view_staged = store.diff_view_staged().get();
@@ -171,9 +396,9 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
         move |(focus, diff_files, is_split, view_staged)| {
             if diff_files.is_empty() {
                 let msg = if *view_staged {
-                    "当前暂无已暂存差异；可在上方工作区状态或未暂存视图中暂存文件或变更块。"
+                    "当前暂无已暂存差异；可在文件列表暂存文件或变更块。"
                 } else {
-                    "当前暂无未暂存差异；修改项目文件或点击“刷新变更”即可查看差异。"
+                    "当前暂无未暂存差异；修改项目文件或点击右上角刷新即可查看差异。"
                 };
                 return empty_state(if *view_staged {
                     "暂无已暂存变更"
@@ -185,46 +410,26 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 .into_any();
             }
 
-            let mut children = Vec::new();
-            if focus.is_empty() && diff_files.len() > 1 {
-                let hint = format!(
-                    "共 {} 个变更文件，默认预览首项；点击任意文件切换详情",
-                    diff_files.len()
-                );
-                children.push(
-                    text(hint)
-                        .foreground(Some(SemanticColorRole::Muted))
-                        .into_any(),
-                );
-            }
+            let target = if focus.is_empty() {
+                diff_files.first()
+            } else {
+                diff_files.iter().find(|file| file.path == *focus)
+            };
 
-            for (index, file) in diff_files.iter().enumerate() {
-                if !focus.is_empty() && file.path != *focus {
-                    continue;
-                }
-                let expand_diff = if focus.is_empty() { index == 0 } else { true };
-                children.push(
-                    build_diff_file_card(store, file, expand_diff, *is_split, *view_staged)
-                        .into_any(),
-                );
-            }
-
-            if !focus.is_empty() && children.is_empty() {
+            let Some(file) = target else {
                 return empty_state("未找到聚焦文件的差异")
-                    .message(Some(Arc::from("请点击“显示全部”查看所有变更文件。")))
+                    .message(Some(Arc::from("请在左侧文件列表选择其他变更文件。")))
                     .compact(true)
                     .into_any();
-            }
+            };
 
-            widget(Stack::column(space::MD).min_width(LengthSpec::Px(0.0)))
-                .children(children)
-                .into_any()
+            build_diff_file_card(store, file, true, *is_split, *view_staged).into_any()
         },
     );
 
-    let body = widget(
-        Stack::column(space::XL)
-            .padding_xy(space::XXXL, space::XL)
+    let detail_body = widget(
+        Stack::column(space::MD)
+            .padding_xy(space::XL, space::LG)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -242,141 +447,17 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .compact(true)
             },
         ),
-        widget(Stack::column(space::MD).min_width(LengthSpec::Px(0.0))).children((
-            widget(
-                Text::new("工作区状态")
-                    .role(TypeRole::Hint)
-                    .weight(TextWeight::Semibold)
-                    .color(SemanticColorRole::Text),
-            ),
-            when(
-                move || store.git_entries().is_empty(),
-                move || {
-                    empty_state(if store.git_is_repo().get() {
-                        "工作区无改动"
-                    } else {
-                        "暂无状态记录"
-                    })
-                    .message(Some(Arc::from(store.git_status_summary().get())))
-                    .compact(true)
-                },
-            ),
-            store
-                .git_entries()
-                .keyed(|entry| entry.id.clone())
-                .each(move |entry| {
-                    let path = entry.path().get_untracked();
-                    let bucket = entry.bucket().get_untracked();
-                    let focus_path = path.clone();
-                    let stage_path = path.clone();
-                    let unstage_path = path.clone();
-                    let discard_path = path.clone();
-                    let is_staged = bucket == "Staged";
-
-                    widget(
-                        Stack::bar(space::XS)
-                            .wrap(true)
-                            .align(AlignSpec::Center)
-                            .min_width(LengthSpec::Px(0.0)),
-                    )
-                    .visible(move || {
-                        let focus = store.activity_focus_id().get();
-                        focus.is_empty() || focus == path
-                    })
-                    .children((
-                        status_badge(move || {
-                            let bucket = entry.bucket().get();
-                            match bucket.as_str() {
-                                "Staged" => Arc::from("已暂存"),
-                                "Unstaged" => Arc::from("未暂存"),
-                                "Untracked" => Arc::from("未跟踪"),
-                                _ => Arc::from(bucket),
-                            }
-                        })
-                        .tone(move || match entry.bucket().get().as_str() {
-                            "Staged" => StatusTone::Success,
-                            "Unstaged" => StatusTone::Warning,
-                            _ => StatusTone::Neutral,
-                        })
-                        .compact(true),
-                        widget(
-                            Button::new(entry.path().get_untracked())
-                                .kind(ButtonKind::Text)
-                                .size(ControlSize::Small),
-                        )
-                        .label(entry.path())
-                        .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::OpenActivityDetail {
-                                tab: WorkbenchTab::Diff,
-                                focus_id: Some(focus_path.clone()),
-                            });
-                        }),
-                        widget(Stack::spacer()),
-                        if is_staged {
-                            widget(
-                                Button::new("取消暂存")
-                                    .kind(ButtonKind::Subtle)
-                                    .size(ControlSize::Small),
-                            )
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::GitUnstageFile(
-                                    unstage_path.clone(),
-                                ));
-                            })
-                            .into_any()
-                        } else {
-                            widget(Stack::row(space::XXS).shrink(0.0))
-                                .children((
-                                    widget(
-                                        Button::new("暂存")
-                                            .kind(ButtonKind::Subtle)
-                                            .size(ControlSize::Small),
-                                    )
-                                    .on_cx(
-                                        move |_, _: &Activate, cx| {
-                                            cx.dispatch_program_all(DesktopMessage::GitStageFile(
-                                                stage_path.clone(),
-                                            ));
-                                        },
-                                    ),
-                                    widget(
-                                        Button::new("放弃")
-                                            .kind(ButtonKind::Danger)
-                                            .size(ControlSize::Small),
-                                    )
-                                    .on_cx(
-                                        move |_, _: &Activate, cx| {
-                                            cx.dispatch_program_all(
-                                                DesktopMessage::GitDiscardFile(
-                                                    discard_path.clone(),
-                                                ),
-                                            );
-                                        },
-                                    ),
-                                ))
-                                .into_any()
-                        },
-                    ))
-                })
-                .gap(space::XS),
-        )),
-        divider(),
-        widget(
-            Text::new("文件变更详情（支持逐块暂存 / 取消暂存 / 还原）")
-                .role(TypeRole::Hint)
-                .weight(TextWeight::Semibold)
-                .color(SemanticColorRole::Text),
-        ),
         files_detail_list,
     ));
 
-    widget(Stack::fill_column(0.0).min_width(LengthSpec::Px(0.0))).children((
-        toolbar,
-        commit_bar,
-        focus_banner,
-        divider(),
-        widget(vertical_fill_scroll("工作区变更")).children(body),
-    ))
+    widget(
+        Stack::fill_column(0.0)
+            .grow(1.0)
+            .shrink(1.0)
+            .min_width(LengthSpec::Px(0.0))
+            .min_height(LengthSpec::Px(0.0)),
+    )
+    .children(widget(vertical_fill_scroll("文件变更详情")).children(detail_body))
 }
 
 fn build_diff_file_card(

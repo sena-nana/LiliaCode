@@ -100,16 +100,6 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
         .on_cx(|_, _: &Activate, cx| {
             cx.dispatch_program_all(DesktopMessage::ToggleNewFileForm);
         }),
-        widget(
-            Button::new("刷新文件")
-                .kind(ButtonKind::Subtle)
-                .size(ControlSize::Small)
-                .icon(tabler::REFRESH),
-        )
-        .disabled(move || store.active_project_id().get().is_empty())
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::RefreshWorkspaceFiles);
-        }),
     ));
 
     let new_file_bar = when(

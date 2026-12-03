@@ -72,11 +72,11 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
         }),
         widget(Stack::spacer()),
         when(
-            move || store.terminal_subtab().get() != "agent",
+            move || store.terminal_subtab().get() != "agent" && !store.pty_tabs().is_empty(),
             || {
                 widget(
                     Button::new("新建终端")
-                        .kind(ButtonKind::Primary)
+                        .kind(ButtonKind::Subtle)
                         .size(ControlSize::Small)
                         .icon(tabler::PLUS),
                 )

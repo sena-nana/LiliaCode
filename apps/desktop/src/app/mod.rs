@@ -756,12 +756,10 @@ impl ApplicationState for LiliaDesktopApp {
             DesktopMessage::OpenActivityDetail { tab, focus_id } => {
                 self.open_activity_detail(window_id, cx, tab, focus_id)
             }
-            DesktopMessage::BackToActivityOverview => self.back_to_activity_overview(window_id, cx),
-            DesktopMessage::ToggleRightCard(card) => self.toggle_right_card(window_id, cx, card),
-            DesktopMessage::CloseRightCard(card) => self.close_right_card(window_id, cx, card),
-            DesktopMessage::ToggleOverviewSection(section) => {
-                self.toggle_overview_section(window_id, cx, section)
+            DesktopMessage::ToggleRightPanel(panel) => {
+                self.toggle_right_panel(window_id, cx, panel)
             }
+            DesktopMessage::CloseRightPanel => self.close_right_panel(window_id, cx),
             DesktopMessage::SelectProject(project_id) => {
                 self.select_project(window_id, cx, &project_id)
             }
@@ -788,17 +786,6 @@ impl ApplicationState for LiliaDesktopApp {
             DesktopMessage::RefreshWorkspaceFiles => self.refresh_workspace_files(window_id, cx),
             DesktopMessage::ToggleDiffLayout => self.toggle_diff_layout(window_id, cx),
             DesktopMessage::DismissToast => self.dismiss_toast(window_id, cx),
-            DesktopMessage::ToggleCommandPalette => self.toggle_command_palette(window_id, cx),
-            DesktopMessage::CloseCommandPalette => self.close_command_palette(window_id, cx),
-            DesktopMessage::NavigateCommandPalette(delta) => {
-                self.navigate_command_palette(window_id, cx, delta)
-            }
-            DesktopMessage::ConfirmCommandPalette => {
-                self.confirm_command_palette(window_id, cx, Some(context))
-            }
-            DesktopMessage::ExecuteCommandPaletteAction(action) => {
-                self.execute_command_palette_action(window_id, cx, Some(context), &action)
-            }
             DesktopMessage::PickComposerAttachments => unreachable!(),
             DesktopMessage::AttachComposerFiles(paths) => {
                 self.attach_composer_files(window_id, cx, paths).map(|_| ())

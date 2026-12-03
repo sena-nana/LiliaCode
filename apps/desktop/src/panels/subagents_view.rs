@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, divider, dynamic, empty_state, labeled_value,
-    status_badge, text, when, widget,
+    IntoView, Store, StoreList, StorePath, divider, dynamic, empty_state, status_badge, text, when,
+    widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, ControlSize, LengthSpec, SemanticColorRole, Stack, StatusTone,
@@ -13,8 +13,8 @@ use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
 
 use crate::panels::vertical_fill_scroll;
 use crate::store::{
-    DomainItemRowStoreFields, SubagentRowStoreFields, SubagentTranscriptRowStoreFields,
-    TrajectoryRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    SubagentRowStoreFields, SubagentTranscriptRowStoreFields, TrajectoryRowStoreFields,
+    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
 };
 use crate::view::DesktopMessage;
 
@@ -101,37 +101,6 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
             ))
         },
     );
-
-    let domain_summary = move || {
-        widget(
-            Stack::column(space::SM)
-                .padding_xy(space::XXL, space::XL)
-                .surface(SemanticColorRole::Surface)
-                .border(SemanticColorRole::BorderSoft, 1.0)
-                .radius(RadiusTier::Md)
-                .min_width(LengthSpec::Px(0.0)),
-        )
-        .children((
-            widget(
-                Text::new("任务产出统计")
-                    .role(TypeRole::Hint)
-                    .weight(TextWeight::Semibold)
-                    .color(SemanticColorRole::Text),
-            ),
-            labeled_value("记忆")
-                .value(move || Arc::<str>::from(store.domain_memory_count().get().to_string()))
-                .compact(true),
-            labeled_value("里程碑")
-                .value(move || Arc::<str>::from(store.domain_milestone_count().get().to_string()))
-                .compact(true),
-            labeled_value("工作流")
-                .value(move || Arc::<str>::from(store.domain_workflow_count().get().to_string()))
-                .compact(true),
-            labeled_value("产物")
-                .value(move || Arc::<str>::from(store.domain_asset_count().get().to_string()))
-                .compact(true),
-        ))
-    };
 
     let subagents_body = move || {
         widget(
@@ -323,45 +292,6 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     ))
                 })
                 .gap(space::MD),
-            divider(),
-            domain_summary(),
-            when(
-                move || store.domain_items().is_empty(),
-                || {
-                    empty_state("暂无已记录的记忆、里程碑或工作流")
-                        .message(Some(Arc::from(
-                            "任务执行过程中沉淀的结构化记录将显示在此处。",
-                        )))
-                        .compact(true)
-                },
-            ),
-            store
-                .domain_items()
-                .keyed(|item| item.id.clone())
-                .each(|item| {
-                    widget(
-                        Stack::bar(space::XS)
-                            .align(AlignSpec::Center)
-                            .padding_xy(space::XS, 2.0)
-                            .min_width(LengthSpec::Px(0.0)),
-                    )
-                    .children((
-                        status_badge(move || match item.kind().get().as_str() {
-                            "Memory" => Arc::from("记忆"),
-                            "Milestone" => Arc::from("里程碑"),
-                            "Workflow" => Arc::from("工作流"),
-                            other => Arc::from(other.to_string()),
-                        })
-                        .tone(StatusTone::Info)
-                        .compact(true),
-                        widget(Text::new("").color(SemanticColorRole::Text).truncating())
-                            .value(item.title()),
-                        widget(Stack::spacer()),
-                        status_badge(move || Arc::<str>::from(item.status().get()))
-                            .tone(StatusTone::Neutral)
-                            .compact(true),
-                    ))
-                }),
         ))
     };
 
@@ -437,7 +367,7 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .children(trajectory_track())
                     .into_any()
             } else {
-                widget(vertical_fill_scroll("子代理与产出"))
+                widget(vertical_fill_scroll("子代理列表"))
                     .children(subagents_body())
                     .into_any()
             }

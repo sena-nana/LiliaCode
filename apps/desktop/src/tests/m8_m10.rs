@@ -83,7 +83,7 @@ fn m7_ui_fixes_track_reply_turn_indices_and_debounce_window_state() {
 }
 
 #[test]
-fn m8_shell_command_palette_shortcuts_resize_and_toast_auto_dismiss() {
+fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
     use std::borrow::Cow;
     use std::time::{Duration, Instant};
 
@@ -112,45 +112,6 @@ fn m8_shell_command_palette_shortcuts_resize_and_toast_auto_dismiss() {
         },
     };
 
-    // Ctrl+K toggles Command Palette open
-    assert!(
-        app.handle_key_shortcut(
-            WindowId::PRIMARY,
-            document.context_mut(),
-            None,
-            &make_key("k", true),
-            false,
-        )
-        .expect("ctrl+k")
-    );
-    document
-        .flush(viewport, &mut shaper)
-        .expect("layout palette");
-    {
-        let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.command_palette_open().get_untracked());
-        // Filter to "code" mode and confirm with Enter
-        session
-            .store
-            .command_palette_query()
-            .set(String::from("mode.code"));
-    }
-    assert!(
-        app.handle_key_shortcut(
-            WindowId::PRIMARY,
-            document.context_mut(),
-            None,
-            &make_key("Enter", false),
-            false,
-        )
-        .expect("palette enter")
-    );
-    {
-        let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(!session.store.command_palette_open().get_untracked());
-        assert_eq!(session.store.active_mode().get_untracked(), "code");
-    }
-
     // Ctrl+B toggles sidebar
     assert!(
         app.handle_key_shortcut(
@@ -170,7 +131,7 @@ fn m8_shell_command_palette_shortcuts_resize_and_toast_auto_dismiss() {
             .get_untracked()
     );
 
-    // Ctrl+\ toggles right inspector
+    // Ctrl+\ toggles right workbench panel
     assert!(
         app.handle_key_shortcut(
             WindowId::PRIMARY,
@@ -946,16 +907,19 @@ fn part2_mcp_hooks_skills_and_web_search_management_cards() {
     assert!(app.harness().has_web_search_api_key(&searx_updated));
     let _ = lilia_harness::delete_search_api_key("web.search.searxng");
 
-    // Flush Plugins and Settings views cleanly
-    app.select_tab(
-        WindowId::PRIMARY,
-        document.context_mut(),
-        crate::store::WorkbenchTab::Plugins,
-    )
-    .expect("plugins tab");
-    document
-        .flush(viewport, &mut shaper)
-        .expect("plugins layout");
+    // Flush unified Settings sections for MCP, Skills, Hooks and Extensions cleanly
+    for section in [
+        crate::store::SettingsSection::Mcp,
+        crate::store::SettingsSection::Skills,
+        crate::store::SettingsSection::Hooks,
+        crate::store::SettingsSection::Extensions,
+    ] {
+        app.select_settings_section(WindowId::PRIMARY, document.context_mut(), section)
+            .expect("settings section");
+        document
+            .flush(viewport, &mut shaper)
+            .expect("settings layout");
+    }
 }
 
 #[test]

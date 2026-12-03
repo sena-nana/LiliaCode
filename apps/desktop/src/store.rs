@@ -21,19 +21,17 @@ pub enum WorkbenchTab {
     Terminal,
     Subagents,
     Browser,
-    Plugins,
     Settings,
 }
 
 impl WorkbenchTab {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::Conversation,
         Self::Diff,
         Self::Files,
         Self::Terminal,
         Self::Subagents,
         Self::Browser,
-        Self::Plugins,
         Self::Settings,
     ];
 
@@ -45,7 +43,6 @@ impl WorkbenchTab {
             Self::Terminal => "Terminal",
             Self::Subagents => "Subagents",
             Self::Browser => "Browser",
-            Self::Plugins => "Plugins",
             Self::Settings => "Settings",
         }
     }
@@ -58,13 +55,12 @@ impl WorkbenchTab {
             Self::Terminal => "terminal",
             Self::Subagents => "subagents",
             Self::Browser => "browser",
-            Self::Plugins => "plugins",
             Self::Settings => "settings",
         }
     }
 
     pub const fn is_full_page(self) -> bool {
-        matches!(self, Self::Settings | Self::Plugins)
+        matches!(self, Self::Settings)
     }
 
     pub const fn is_inspector_detail(self) -> bool {
@@ -80,12 +76,16 @@ pub enum SettingsSection {
     #[default]
     Appearance,
     Providers,
-    Profiles,
     WebSearch,
+    Profiles,
+    Mcp,
+    Skills,
+    Hooks,
+    Extensions,
     Memories,
     Automations,
-    DataImport,
     Remote,
+    DataImport,
     Telemetry,
 }
 
@@ -94,12 +94,16 @@ impl SettingsSection {
         match self {
             Self::Appearance => "appearance",
             Self::Providers => "providers",
-            Self::Profiles => "profiles",
             Self::WebSearch => "web_search",
+            Self::Profiles => "profiles",
+            Self::Mcp => "mcp",
+            Self::Skills => "skills",
+            Self::Hooks => "hooks",
+            Self::Extensions => "extensions",
             Self::Memories => "memories",
             Self::Automations => "automations",
-            Self::DataImport => "data_import",
             Self::Remote => "remote",
+            Self::DataImport => "data_import",
             Self::Telemetry => "telemetry",
         }
     }
@@ -108,12 +112,16 @@ impl SettingsSection {
         match self {
             Self::Appearance => "外观",
             Self::Providers => "模型服务",
-            Self::Profiles => "自定义配置",
             Self::WebSearch => "联网搜索",
+            Self::Profiles => "自定义配置",
+            Self::Mcp => "MCP 服务",
+            Self::Skills => "技能管理",
+            Self::Hooks => "生命周期 Hooks",
+            Self::Extensions => "本地扩展",
             Self::Memories => "长期记忆",
             Self::Automations => "定时自动化",
-            Self::DataImport => "旧数据导入",
             Self::Remote => "远程控制",
+            Self::DataImport => "旧数据导入",
             Self::Telemetry => "运行概览",
         }
     }
@@ -135,14 +143,6 @@ pub struct WorkspaceFileEntryRow {
     pub parent_path: String,
     pub is_dir: bool,
     pub depth: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Store)]
-pub struct CommandPaletteActionRow {
-    pub id: String,
-    pub label: String,
-    pub category: String,
-    pub shortcut: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -750,14 +750,10 @@ pub struct WorkbenchStore {
     pub active_settings_section: SettingsSection,
     pub diff_split_layout: bool,
     pub inspector_visible: bool,
-    pub open_right_cards: Vec<WorkbenchTab>,
+    pub active_right_panel: WorkbenchTab,
     pub inspector_width_px: u32,
     pub inspector_user_resized: bool,
     pub activity_focus_id: String,
-    pub overview_changes_expanded: bool,
-    pub overview_live_expanded: bool,
-    pub overview_outputs_expanded: bool,
-    pub overview_context_expanded: bool,
     pub active_project_id: String,
     pub active_task_id: String,
     pub pending_approval_count: usize,
@@ -766,9 +762,6 @@ pub struct WorkbenchStore {
     pub toast_message: String,
     pub toast_tone: String,
     pub toast_visible: bool,
-    pub command_palette_open: bool,
-    pub command_palette_query: String,
-    pub command_palette_selected: usize,
     pub draft_prompt: String,
     pub composer_attachments: Vec<ComposerAttachmentRow>,
     pub file_drag_hovering: bool,
@@ -946,14 +939,10 @@ impl WorkbenchStore {
             active_settings_section: SettingsSection::Appearance,
             diff_split_layout: false,
             inspector_visible: false,
-            open_right_cards: Vec::new(),
-            inspector_width_px: 320,
+            active_right_panel: WorkbenchTab::Diff,
+            inspector_width_px: 460,
             inspector_user_resized: false,
             activity_focus_id: String::new(),
-            overview_changes_expanded: false,
-            overview_live_expanded: false,
-            overview_outputs_expanded: false,
-            overview_context_expanded: true,
             active_project_id: String::new(),
             active_task_id: String::new(),
             pending_approval_count: 0,
@@ -962,9 +951,6 @@ impl WorkbenchStore {
             toast_message: String::new(),
             toast_tone: String::from("info"),
             toast_visible: false,
-            command_palette_open: false,
-            command_palette_query: String::new(),
-            command_palette_selected: 0,
             draft_prompt: String::new(),
             composer_attachments: Vec::new(),
             file_drag_hovering: false,
@@ -1167,14 +1153,10 @@ impl WorkbenchStore {
             active_settings_section: SettingsSection::Appearance,
             diff_split_layout: false,
             inspector_visible: false,
-            open_right_cards: Vec::new(),
-            inspector_width_px: 320,
+            active_right_panel: WorkbenchTab::Diff,
+            inspector_width_px: 460,
             inspector_user_resized: false,
             activity_focus_id: String::new(),
-            overview_changes_expanded: false,
-            overview_live_expanded: !terminal_records.is_empty(),
-            overview_outputs_expanded: false,
-            overview_context_expanded: true,
             active_project_id,
             active_task_id,
             pending_approval_count,
@@ -1183,9 +1165,6 @@ impl WorkbenchStore {
             toast_message: String::new(),
             toast_tone: String::from("info"),
             toast_visible: false,
-            command_palette_open: false,
-            command_palette_query: String::new(),
-            command_palette_selected: 0,
             draft_prompt: String::new(),
             composer_attachments: Vec::new(),
             file_drag_hovering: false,
@@ -1808,36 +1787,26 @@ pub fn message_role_label_zh(role: &str) -> &str {
     }
 }
 
-pub const fn fallback_right_card_for_tab(tab: WorkbenchTab) -> WorkbenchTab {
+pub const fn normalize_right_panel(tab: WorkbenchTab) -> WorkbenchTab {
     if tab.is_inspector_detail() {
         tab
     } else {
-        WorkbenchTab::Conversation
+        WorkbenchTab::Diff
     }
 }
 
-pub fn effective_open_right_cards(store: Store<WorkbenchStore>) -> Vec<WorkbenchTab> {
-    if !store.inspector_visible().get() {
-        return Vec::new();
-    }
-    let open = store.open_right_cards().get();
-    if open.is_empty() {
-        vec![fallback_right_card_for_tab(store.active_tab().get())]
-    } else {
-        open
-    }
+pub fn effective_right_panel(store: Store<WorkbenchStore>) -> WorkbenchTab {
+    normalize_right_panel(store.active_right_panel().get())
 }
 
-pub fn effective_open_right_cards_untracked(store: Store<WorkbenchStore>) -> Vec<WorkbenchTab> {
-    if !store.inspector_visible().get_untracked() {
-        return Vec::new();
-    }
-    let open = store.open_right_cards().get_untracked();
-    if open.is_empty() {
-        vec![fallback_right_card_for_tab(
-            store.active_tab().get_untracked(),
-        )]
-    } else {
-        open
-    }
+pub fn has_blocking_interaction(store: Store<WorkbenchStore>) -> bool {
+    !store.approvals().get().is_empty()
+        || !store.pending_plan_reviews().get().is_empty()
+        || !store.pending_ask_users().get().is_empty()
+}
+
+pub fn has_blocking_interaction_untracked(store: Store<WorkbenchStore>) -> bool {
+    !store.approvals().get_untracked().is_empty()
+        || !store.pending_plan_reviews().get_untracked().is_empty()
+        || !store.pending_ask_users().get_untracked().is_empty()
 }

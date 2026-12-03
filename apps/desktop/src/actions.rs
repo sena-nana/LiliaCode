@@ -1,11 +1,10 @@
 use lilia_harness::LiliaMode;
 use nana_ui::runtime::{
-    ActionDescriptor, ActionId, ActionRegistry, CONTEXT_MODAL, ContextPredicate, KeyContext,
+    ActionDescriptor, ActionId, ActionRegistry, CONTEXT_MODAL, ContextPredicate,
 };
 
-use crate::store::{CommandPaletteActionRow, WorkbenchTab};
+use crate::store::WorkbenchTab;
 
-pub const ACTION_COMMAND_PALETTE: &str = "palette.open";
 pub const ACTION_MODE_STANDARD: &str = "mode.standard";
 pub const ACTION_MODE_CODE: &str = "mode.code";
 pub const ACTION_MODE_MINIMAL: &str = "mode.minimal";
@@ -25,7 +24,6 @@ pub const ACTION_TAB_FILES: &str = "tab.files";
 pub const ACTION_TAB_TERMINAL: &str = "tab.terminal";
 pub const ACTION_TAB_SUBAGENTS: &str = "tab.subagents";
 pub const ACTION_TAB_BROWSER: &str = "tab.browser";
-pub const ACTION_TAB_PLUGINS: &str = "tab.plugins";
 pub const ACTION_TAB_SETTINGS: &str = "tab.settings";
 pub const ACTION_REFRESH_DIFF: &str = "diff.refresh";
 pub const ACTION_REFRESH_FILES: &str = "files.refresh";
@@ -58,7 +56,6 @@ pub fn action_id_for_tab(tab: WorkbenchTab) -> &'static str {
         WorkbenchTab::Terminal => ACTION_TAB_TERMINAL,
         WorkbenchTab::Subagents => ACTION_TAB_SUBAGENTS,
         WorkbenchTab::Browser => ACTION_TAB_BROWSER,
-        WorkbenchTab::Plugins => ACTION_TAB_PLUGINS,
         WorkbenchTab::Settings => ACTION_TAB_SETTINGS,
     }
 }
@@ -71,7 +68,6 @@ pub fn tab_for_action_id(action: &ActionId) -> Option<WorkbenchTab> {
         ACTION_TAB_TERMINAL => Some(WorkbenchTab::Terminal),
         ACTION_TAB_SUBAGENTS => Some(WorkbenchTab::Subagents),
         ACTION_TAB_BROWSER => Some(WorkbenchTab::Browser),
-        ACTION_TAB_PLUGINS => Some(WorkbenchTab::Plugins),
         ACTION_TAB_SETTINGS => Some(WorkbenchTab::Settings),
         _ => None,
     }
@@ -79,7 +75,6 @@ pub fn tab_for_action_id(action: &ActionId) -> Option<WorkbenchTab> {
 
 pub fn shortcut_for_action_id(action_id: &str) -> &'static str {
     match action_id {
-        ACTION_COMMAND_PALETTE => "Ctrl+K",
         ACTION_NEW_TASK => "Ctrl+N",
         ACTION_TOGGLE_SIDEBAR => "Ctrl+B",
         ACTION_TOGGLE_INSPECTOR => "Ctrl+\\",
@@ -93,10 +88,9 @@ fn tab_label_zh(tab: WorkbenchTab) -> &'static str {
         WorkbenchTab::Conversation => "对话工作区",
         WorkbenchTab::Diff => "代码变更",
         WorkbenchTab::Files => "工作区文件",
-        WorkbenchTab::Terminal => "终端记录",
-        WorkbenchTab::Subagents => "子代理",
+        WorkbenchTab::Terminal => "终端",
+        WorkbenchTab::Subagents => "子代理与轨迹",
         WorkbenchTab::Browser => "浏览器",
-        WorkbenchTab::Plugins => "插件与扩展",
         WorkbenchTab::Settings => "设置",
     }
 }
@@ -138,9 +132,9 @@ pub fn build_action_registry() -> ActionRegistry {
         .expect("unique sidebar toggle action id");
     registry
         .register(
-            ActionDescriptor::labeled(ACTION_TOGGLE_INSPECTOR, "切换右侧活动面板")
+            ActionDescriptor::labeled(ACTION_TOGGLE_INSPECTOR, "切换右侧工作台")
                 .category("视图")
-                .keywords(["inspector", "right", "activity", "右侧", "面板"])
+                .keywords(["inspector", "right", "workbench", "右侧", "工作台"])
                 .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
         )
         .expect("unique inspector toggle action id");
@@ -204,9 +198,9 @@ pub fn build_action_registry() -> ActionRegistry {
         .expect("unique files refresh action id");
     registry
         .register(
-            ActionDescriptor::labeled(ACTION_REFRESH_RUNTIME, "刷新插件与运行状态")
+            ActionDescriptor::labeled(ACTION_REFRESH_RUNTIME, "刷新运行与扩展状态")
                 .category("扩展")
-                .keywords(["plugins", "runtime", "refresh", "插件", "刷新"])
+                .keywords(["plugins", "runtime", "refresh", "扩展", "刷新"])
                 .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
         )
         .expect("unique runtime refresh action id");
@@ -243,38 +237,4 @@ pub fn build_action_registry() -> ActionRegistry {
         )
         .expect("unique compact action id");
     registry
-}
-
-pub fn search_palette_actions(
-    registry: &ActionRegistry,
-    query: &str,
-) -> Vec<CommandPaletteActionRow> {
-    let ctx = KeyContext::new(["workbench"]);
-    if query.trim().is_empty() {
-        registry
-            .available(&ctx)
-            .into_iter()
-            .map(action_row_from_descriptor)
-            .collect()
-    } else {
-        registry
-            .search(query, &ctx)
-            .into_iter()
-            .map(|matched| action_row_from_descriptor(matched.action))
-            .collect()
-    }
-}
-
-fn action_row_from_descriptor(descriptor: &ActionDescriptor) -> CommandPaletteActionRow {
-    let id = descriptor.id.as_str().to_owned();
-    let shortcut = shortcut_for_action_id(&id).to_owned();
-    CommandPaletteActionRow {
-        id,
-        label: descriptor.label.clone(),
-        category: descriptor
-            .category
-            .clone()
-            .unwrap_or_else(|| String::from("通用")),
-        shortcut,
-    }
 }

@@ -215,11 +215,13 @@ pub fn live_snapshot_targets(
                 "text-input",
                 true,
             ));
-            let send_enabled = !store.draft_prompt().get_untracked().trim().is_empty();
+            let blocked = crate::store::has_blocking_interaction_untracked(store);
+            let has_payload = !store.draft_prompt().get_untracked().trim().is_empty()
+                || !store.composer_attachments().is_empty();
             targets.push(SnapshotTarget::new(
                 target_ids::COMPOSER_SEND,
                 "button",
-                send_enabled,
+                !blocked && has_payload,
             ));
             for approval in store.approvals().get_untracked() {
                 targets.push(SnapshotTarget::new(
@@ -270,25 +272,6 @@ pub fn live_snapshot_targets(
                 ));
             }
         }
-        WorkbenchTab::Plugins => {
-            targets.push(SnapshotTarget::new(
-                target_ids::PLUGINS_REFRESH,
-                "button",
-                true,
-            ));
-            let scaffold_enabled = !store.draft_plugin_id().get_untracked().trim().is_empty()
-                && !store.draft_plugin_name().get_untracked().trim().is_empty()
-                && !store
-                    .draft_plugin_description()
-                    .get_untracked()
-                    .trim()
-                    .is_empty();
-            targets.push(SnapshotTarget::new(
-                target_ids::PLUGINS_SCAFFOLD,
-                "button",
-                scaffold_enabled,
-            ));
-        }
         WorkbenchTab::Settings => {
             let save_enabled = !store.draft_provider_id().get_untracked().trim().is_empty()
                 && !store
@@ -327,6 +310,23 @@ pub fn live_snapshot_targets(
                     true,
                 ));
             }
+            targets.push(SnapshotTarget::new(
+                target_ids::PLUGINS_REFRESH,
+                "button",
+                true,
+            ));
+            let scaffold_enabled = !store.draft_plugin_id().get_untracked().trim().is_empty()
+                && !store.draft_plugin_name().get_untracked().trim().is_empty()
+                && !store
+                    .draft_plugin_description()
+                    .get_untracked()
+                    .trim()
+                    .is_empty();
+            targets.push(SnapshotTarget::new(
+                target_ids::PLUGINS_SCAFFOLD,
+                "button",
+                scaffold_enabled,
+            ));
         }
     }
 
@@ -563,7 +563,7 @@ fn apply_composer_input(
         .window_session(window_id)
         .map(|session| session.store)
         .ok_or_else(|| String::from("window session is not mounted"))?;
-    if store.active_tab().get_untracked() != WorkbenchTab::Conversation {
+    if store.active_tab().get_untracked().is_full_page() {
         return Err(format!(
             "target `{}` is not currently visible",
             target_ids::COMPOSER_INPUT

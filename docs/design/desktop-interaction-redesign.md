@@ -102,3 +102,12 @@ conversation (fill_column, 水平居中)
 - 待处理与 Composer 分离是产品「非打断交互」的布局兑现；发送是否锁定仍由 `blocking_pending_count` 决定，不改契约。
 - 壳层装配统一用 NanaUI `Stack` 预设 + `reconcile_children`。
 - 通用缺口写入 `nanaui-api-gaps.md`，不在 app 里复制 Dock / 终端 / 编辑器。
+
+## 交互层级与布局统一重构（2026-12，对齐 Claude Desktop × `dsh`）
+
+1. **主壳层与右侧贴边单工作台**：彻底废除多浮动卡片垂直堆叠、`FLOATING_CARD_MARGIN_PX` 外边距与冗余「活动概览」汇总页；右侧改为与主对话区通过 6px 拖拽分隔线衔接的**单一贴边停靠式面板**（同一时刻仅展开 `Diff` / `Files` / `Terminal` / `Subagents` / `Browser` 之一），顶部保留统一单行面板头（图标 + 标题 + 紧凑角标 + 仅在 Diff/Files 显示的唯一刷新按钮 + 关闭按钮）。
+2. **顶栏去噪**：移除命令面板（`CommandPalette`、`Ctrl+K`）与冗余 `LiliaCode ›` 面包屑前缀；右上角只保留高频工程入口（`代码变更`、`终端`），将低频面板（`工作区文件`、`子代理与轨迹`、`浏览器`）与外观切换收入「更多 (`...`)」菜单。
+3. **左侧栏与统一 4 分组设置页**：废除独立 `插件与扩展` 全页；左侧底部仅保留单一「设置」入口，进入设置后左栏切换为 **4 大分组二级导航**（基础 / Harness 能力 / 记忆与自动化 / 系统），合并原 `MCP / Skills / Hooks / 本地扩展` 与 `运行概览 -> 运行时能力清单`，只保留左栏顶部唯一「返回工作区」。左侧项目与会话树修复双重高亮（仅当前任务高亮；无活跃任务时才高亮项目）、替换会话加号图标为 `MESSAGE`，并将行内 `+` / `...` 改为悬停/焦点露出。
+4. **空态首页与 Composer 收敛**：移除空态 3 张「快速开始」卡片与发光图标徽章；Composer 左侧收口为 `+`（附件/贴图/压缩/分叉）、统一模式/自定义 Profile 菜单与计划开关，右侧保留模型选择与发送/停止；下方极简上下文条去掉重复「活动面板」按钮，项目·分支改为下拉切换/绑定项目。
+5. **5 大工具面板主从精修、阻断流与 Toast**：`Diff` 改为宽/窄自适应主从布局（左侧/上方可滚动变更文件列表 + 右侧/下方可滚动 `DiffView`），首屏直见代码差异与 hunk 操作；`Files` 去掉重复刷新；`Terminal` 空态去重双主按钮；`Subagents` 去除无关「任务产出统计」；`Browser` 精简状态栏并按需显示待处理请求；流式回复与长 `PlanReview` 改用受限高可滚动容器；存在未处理阻断交互时禁用发送并提示；`Toast` 移至顶部居中并采用克制 `BorderSoft` 描边，避免遮挡右侧工作台底部。
+6. **公共面板构造路径**：当前壳层与面板基础构造器统一收口在 `apps/desktop/src/panels/mod.rs`（`vertical_fill_scroll`、`settings_card`、`composer_card`、`flatten_composer_textarea`、`composer_send_button`、`pill_button`）。

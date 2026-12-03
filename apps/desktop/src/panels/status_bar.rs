@@ -6,64 +6,87 @@ use nana_ui::runtime::view::{
     IntoView, Store, StorePath, dynamic, status_badge, text, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, ElevationRole, IconButton, JustifySpec, LengthSpec,
-    SemanticColorRole, Stack, StatusTone, Text,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, ElevationRole,
+    IconButton, JustifySpec, LengthSpec, MenuItemMark, PopoverPlacement, SemanticColorRole, Stack,
+    StatusTone, Text,
 };
 use nana_ui::theme::{RadiusTier, TypeRole, space};
 
-use crate::store::{
-    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, effective_open_right_cards,
-};
+use crate::store::{WorkbenchStore, WorkbenchStoreStoreFields};
 use crate::view::DesktopMessage;
 
 pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView {
-    let project_button = widget(
-        Button::new("绑定本地项目")
-            .kind(ButtonKind::Text)
-            .size(ControlSize::Small)
-            .icon(tabler::FOLDER_PLUS),
-    )
-    .label(move || {
-        let project_id = store.active_project_id().get();
-        if project_id.is_empty() {
-            return String::from("绑定本地项目");
-        }
-        let project_name = store
-            .projects()
-            .get()
-            .into_iter()
-            .find(|project| project.id == project_id)
-            .map(|project| project.name)
-            .unwrap_or_else(|| String::from("当前项目"));
-        if store.git_is_repo().get() {
-            let branch = store.git_branch().get();
-            let branch = branch.trim();
-            if !branch.is_empty() {
-                return format!("{project_name} · {branch}");
+    let project_control = dynamic(
+        move || {
+            (
+                store.projects().get(),
+                store.active_project_id().get(),
+                store.git_is_repo().get(),
+                store.git_branch().get(),
+            )
+        },
+        move |(projects, active_id, git_is_repo, git_branch)| {
+            if projects.is_empty() {
+                return widget(
+                    Button::new("绑定本地项目")
+                        .kind(ButtonKind::Text)
+                        .size(ControlSize::Small)
+                        .icon(tabler::FOLDER_PLUS),
+                )
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::PickProjectFolder);
+                })
+                .into_any();
             }
-        }
-        project_name
-    })
-    .icon(move || {
-        Some(if store.active_project_id().get().is_empty() {
-            tabler::FOLDER_PLUS
-        } else if store.git_is_repo().get() {
-            tabler::GIT_BRANCH
-        } else {
-            tabler::FOLDER
-        })
-    })
-    .on_cx(move |_, _: &Activate, cx| {
-        let has_project = !store.active_project_id().get_untracked().is_empty();
-        if has_project {
-            cx.dispatch_program_all(DesktopMessage::OpenActivityDetail {
-                tab: WorkbenchTab::Diff,
-                focus_id: None,
-            });
-        } else {
-            cx.dispatch_program_all(DesktopMessage::PickProjectFolder);
-        }
-    });
+
+            let current_name = projects
+                .iter()
+                .find(|project| project.id == *active_id)
+                .map(|project| project.name.clone())
+                .unwrap_or_else(|| String::from("选择本地项目"));
+            let trigger_label =
+                if !active_id.is_empty() && *git_is_repo && !git_branch.trim().is_empty() {
+                    format!("{current_name} · {} ▾", git_branch.trim())
+                } else {
+                    format!("{current_name} ▾")
+                };
+
+            widget(
+                ActionMenu::new()
+                    .bare_trigger(true)
+                    .placement(PopoverPlacement::Top)
+                    .width(240.0),
+            )
+            .label(Arc::<str>::from(trigger_label))
+            .with(|menu| {
+                for project in projects {
+                    let id = project.id.clone();
+                    let is_active = *active_id == id;
+                    let hint = project.workspace_path.clone();
+                    menu.add(
+                        widget(
+                            ActionMenuItem::new(project.name.clone())
+                                .leading(tabler::FOLDER)
+                                .hint(hint),
+                        )
+                        .bind(move |item| {
+                            item.mark = MenuItemMark::Radio(is_active);
+                        })
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::SelectProject(id.clone()));
+                        }),
+                    );
+                }
+                menu.add(
+                    widget(ActionMenuItem::new("打开本地项目目录...").leading(tabler::FOLDER_PLUS))
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::PickProjectFolder);
+                        }),
+                );
+            })
+            .into_any()
+        },
+    );
 
     let remote_indicator = when(
         move || store.remote_host_enabled().get(),
@@ -87,7 +110,7 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
             .shrink(1.0)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((project_button, remote_indicator));
+    .children((project_control, remote_indicator));
 
     let telemetry_readout = widget(
         Text::new("")
@@ -103,50 +126,25 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
         )
     });
 
-    let activity_trigger = widget(
-        Button::new("活动面板")
-            .kind(ButtonKind::Text)
-            .size(ControlSize::Small)
-            .icon(tabler::LAYOUT_SIDEBAR_RIGHT),
-    )
-    .label(move || {
-        let count = effective_open_right_cards(store).len();
-        if count > 1 {
-            format!("{count} 张卡片")
-        } else {
-            String::from("活动面板")
-        }
-    })
-    .kind(move || {
-        if store.inspector_visible().get() && !store.active_tab().get().is_full_page() {
-            ButtonKind::Selected
-        } else {
-            ButtonKind::Text
-        }
-    })
-    .on_cx(|_, _: &Activate, cx| {
-        cx.dispatch_program_all(DesktopMessage::ToggleInspector);
-    });
-
-    let right_group = widget(Stack::row(space::XS).align(AlignSpec::Center).shrink(0.0))
-        .children((telemetry_readout, activity_trigger));
-
     widget(
         Stack::bar(space::XS)
             .align(AlignSpec::Center)
             .padding_xy(6.0, 0.0)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((left_group, widget(Stack::spacer()), right_group))
+    .children((left_group, widget(Stack::spacer()), telemetry_readout))
 }
 
 pub fn build_toast_overlay(store: Store<WorkbenchStore>) -> impl IntoView {
     widget(
-        Stack::overlay_layer()
-            .align(AlignSpec::End)
-            .justify(JustifySpec::End)
-            .padding_xy(space::XXXL, space::XXXL)
+        Stack::column(0.0)
+            .align(AlignSpec::Center)
+            .justify(JustifySpec::Start)
             .with_layout(|layout| {
+                layout.set_absolute_fill();
+                layout.padding_top = Some(LengthSpec::Px(52.0));
+                layout.padding_left = Some(LengthSpec::Px(space::XXXL));
+                layout.padding_right = Some(LengthSpec::Px(space::XXXL));
                 layout.z_index = Some(100);
             }),
     )
@@ -156,24 +154,22 @@ pub fn build_toast_overlay(store: Store<WorkbenchStore>) -> impl IntoView {
             dynamic(
                 move || store.toast_tone().get(),
                 move |tone| {
-                    let (border_role, badge_tone, tone_label) = match tone.as_str() {
-                        "success" => (SemanticColorRole::Success, StatusTone::Success, "完成"),
-                        "warning" => (SemanticColorRole::Warning, StatusTone::Warning, "注意"),
-                        "danger" | "error" => {
-                            (SemanticColorRole::Danger, StatusTone::Danger, "错误")
-                        }
-                        _ => (SemanticColorRole::Accent, StatusTone::Info, "提示"),
+                    let (badge_tone, tone_label) = match tone.as_str() {
+                        "success" => (StatusTone::Success, "完成"),
+                        "warning" => (StatusTone::Warning, "注意"),
+                        "danger" | "error" => (StatusTone::Danger, "错误"),
+                        _ => (StatusTone::Info, "提示"),
                     };
 
                     widget(
                         Stack::row(space::SM)
                             .align(AlignSpec::Center)
-                            .padding_xy(space::XXXL, space::LG)
+                            .padding_xy(space::XXL, space::MD)
                             .surface(SemanticColorRole::Surface)
-                            .border(border_role, 1.0)
+                            .border(SemanticColorRole::BorderSoft, 1.0)
                             .radius(RadiusTier::Md)
                             .elevation(ElevationRole::Overlay)
-                            .max_width(420.0)
+                            .max_width(440.0)
                             .hittable(),
                     )
                     .children((

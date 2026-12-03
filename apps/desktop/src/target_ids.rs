@@ -9,7 +9,6 @@ pub const TAB_FILES: &str = "lilia.workbench.tab.files";
 pub const TAB_TERMINAL: &str = "lilia.workbench.tab.terminal";
 pub const TAB_SUBAGENTS: &str = "lilia.workbench.tab.subagents";
 pub const TAB_BROWSER: &str = "lilia.workbench.tab.browser";
-pub const TAB_PLUGINS: &str = "lilia.workbench.tab.plugins";
 pub const TAB_SETTINGS: &str = "lilia.workbench.tab.settings";
 
 pub const MODE_STANDARD: &str = "lilia.workbench.mode.standard";
@@ -65,7 +64,6 @@ pub const fn tab_target_id(tab: WorkbenchTab) -> &'static str {
         WorkbenchTab::Terminal => TAB_TERMINAL,
         WorkbenchTab::Subagents => TAB_SUBAGENTS,
         WorkbenchTab::Browser => TAB_BROWSER,
-        WorkbenchTab::Plugins => TAB_PLUGINS,
         WorkbenchTab::Settings => TAB_SETTINGS,
     }
 }
@@ -78,7 +76,6 @@ pub fn tab_for_target_id(target_id: &str) -> Option<WorkbenchTab> {
         TAB_TERMINAL => Some(WorkbenchTab::Terminal),
         TAB_SUBAGENTS => Some(WorkbenchTab::Subagents),
         TAB_BROWSER => Some(WorkbenchTab::Browser),
-        TAB_PLUGINS => Some(WorkbenchTab::Plugins),
         TAB_SETTINGS => Some(WorkbenchTab::Settings),
         _ => None,
     }

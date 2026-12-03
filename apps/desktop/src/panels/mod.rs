@@ -1,10 +1,8 @@
 pub mod browser_view;
 pub mod center_stage;
-pub mod command_palette;
 pub mod diff_view;
 pub mod files_view;
 pub mod left_rail;
-pub mod plugins_view;
 pub mod right_rail;
 pub mod settings_view;
 pub mod status_bar;
@@ -14,11 +12,9 @@ pub mod timeline_row;
 
 pub use browser_view::build_browser_view;
 pub use center_stage::build_center_stage;
-pub use command_palette::build_command_palette_overlay;
 pub use diff_view::build_diff_view;
 pub use files_view::build_files_view;
 pub use left_rail::build_left_rail;
-pub use plugins_view::build_plugins_view;
 pub use right_rail::build_right_rail;
 pub use settings_view::build_settings_view;
 pub use status_bar::{build_composer_status_bar, build_toast_overlay};
@@ -30,7 +26,7 @@ use std::sync::Arc;
 
 use nana_ui::runtime::{
     Button, Card, ControlSize, ElevationRole, FlexDirection, IconButton, LengthSpec,
-    LineHeightSpec, ScrollAxes, ScrollView, SemanticColorRole, SettingsCard, Stack, TextArea,
+    LineHeightSpec, ScrollAxes, ScrollView, SemanticColorRole, SettingsCard, TextArea,
 };
 use nana_ui::theme::{RadiusTier, space};
 use nana_ui::{ButtonKind, CardKind, Icon, UI_METRICS};
@@ -51,16 +47,6 @@ pub(crate) fn vertical_fill_scroll(label: &'static str) -> ScrollView {
             layout.flex_shrink = Some(1.0);
             layout.allow_shrink = true;
         })
-}
-
-pub(crate) fn inset_grouped_card(padding_x: f32, padding_y: f32) -> Stack {
-    Stack::column(0.0)
-        .width(LengthSpec::Percent(100.0))
-        .min_width(LengthSpec::Px(0.0))
-        .padding_xy(padding_x, padding_y)
-        .surface(SemanticColorRole::Subtle)
-        .border(SemanticColorRole::BorderSoft, 1.0)
-        .radius(RadiusTier::Md)
 }
 
 pub(crate) fn settings_card(title: &'static str) -> SettingsCard {

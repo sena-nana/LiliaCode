@@ -198,7 +198,8 @@ fn offscreen_snapshots_render_plugins_tab_in_light_and_dark_themes() {
             .expect("install builtin theme");
         let mut shaper = NanaTextShaper::default();
         let mut initial = populated_sample_store();
-        initial.active_tab = crate::store::WorkbenchTab::Plugins;
+        initial.active_tab = crate::store::WorkbenchTab::Settings;
+        initial.active_settings_section = crate::store::SettingsSection::Extensions;
         initial.runtime_active_mode = String::from("creator");
         initial.runtime_scopes = vec![
             crate::store::RuntimeScopeRow {
@@ -679,13 +680,9 @@ fn offscreen_snapshots_render_activity_overview_and_detail_modes() {
         ),
         TimelineEntryRow::reply(
             "r1",
-            "已完成双态活动面板重构：默认展示紧凑概览，点击任一改动文件或时间线步骤即可下钻详情。",
+            "已完成贴边单工作台重构：右侧按需展开单一工程面板，点击任一改动文件或时间线步骤即可直接查看详情。",
         ),
     ];
-    base.overview_changes_expanded = true;
-    base.overview_live_expanded = true;
-    base.overview_outputs_expanded = true;
-    base.overview_context_expanded = true;
 
     let mut snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots");
     let size = Size::new(1440, 900);
@@ -718,9 +715,9 @@ fn offscreen_snapshots_render_activity_overview_and_detail_modes() {
         (
             ThemeAppearance::Dark,
             "dark",
-            crate::store::WorkbenchTab::Plugins,
-            320,
-            "plugins-center-dark",
+            crate::store::WorkbenchTab::Settings,
+            460,
+            "settings-center-dark",
         ),
     ]
     .into_iter()
@@ -1042,10 +1039,6 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             "已完成 Claude Desktop 风格重构：\n\n- 右侧栏重做为带圆角阴影的独立浮动卡片，并内置内容标签栏\n- 输入框与下方状态条精简对齐，保持单行发送栏不换行\n- 设置页与活动面板全面采用分类卡片组编排",
         ),
     ];
-    overview_base.overview_changes_expanded = true;
-    overview_base.overview_live_expanded = true;
-    overview_base.overview_outputs_expanded = true;
-    overview_base.overview_context_expanded = true;
     overview_base.toast_visible = true;
     overview_base.toast_tone = String::from("success");
     overview_base.toast_message = String::from("已打开项目 LiliaCode");
@@ -1053,7 +1046,7 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
     let mut diff_wide_dark = overview_base.clone();
     diff_wide_dark.theme_name = String::from("dark");
     diff_wide_dark.active_tab = WorkbenchTab::Diff;
-    diff_wide_dark.open_right_cards = vec![WorkbenchTab::Diff];
+    diff_wide_dark.active_right_panel = WorkbenchTab::Diff;
     diff_wide_dark.inspector_width_px = 634;
     diff_wide_dark.diff_split_layout = false;
     diff_wide_dark.activity_focus_id = String::from("apps/desktop/src/view.rs");
@@ -1062,17 +1055,16 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
     let mut files_wide_dark = overview_base.clone();
     files_wide_dark.theme_name = String::from("dark");
     files_wide_dark.active_tab = WorkbenchTab::Files;
-    files_wide_dark.open_right_cards = vec![WorkbenchTab::Files];
+    files_wide_dark.active_right_panel = WorkbenchTab::Files;
     files_wide_dark.inspector_width_px = 634;
     files_wide_dark.toast_visible = false;
 
     let mut multi_cards_dark = overview_base.clone();
     multi_cards_dark.theme_name = String::from("dark");
-    multi_cards_dark.active_tab = WorkbenchTab::Diff;
-    multi_cards_dark.open_right_cards = vec![WorkbenchTab::Diff, WorkbenchTab::Terminal];
+    multi_cards_dark.active_tab = WorkbenchTab::Terminal;
+    multi_cards_dark.active_right_panel = WorkbenchTab::Terminal;
     multi_cards_dark.inspector_width_px = 634;
     multi_cards_dark.diff_split_layout = false;
-    multi_cards_dark.activity_focus_id = String::from("apps/desktop/src/view.rs");
     multi_cards_dark.toast_visible = false;
 
     let mut settings_appearance_dark = overview_base.clone();
@@ -1096,7 +1088,8 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
 
     let mut plugins_dark = overview_base.clone();
     plugins_dark.theme_name = String::from("dark");
-    plugins_dark.active_tab = WorkbenchTab::Plugins;
+    plugins_dark.active_tab = WorkbenchTab::Settings;
+    plugins_dark.active_settings_section = SettingsSection::Extensions;
     plugins_dark.inspector_visible = false;
     plugins_dark.toast_visible = false;
     plugins_dark.runtime_active_mode = String::from("creator");
@@ -1135,10 +1128,10 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
 
     let mut overview_dark = overview_base.clone();
     overview_dark.theme_name = String::from("dark");
-    overview_dark.open_right_cards = vec![WorkbenchTab::Conversation];
+    overview_dark.active_right_panel = WorkbenchTab::Diff;
     let mut overview_light = overview_base;
     overview_light.theme_name = String::from("light");
-    overview_light.open_right_cards = vec![WorkbenchTab::Conversation];
+    overview_light.active_right_panel = WorkbenchTab::Diff;
 
     let mut snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots");
     let showcase_dir =
@@ -1412,16 +1405,11 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
         .ask_user_selected
         .push(String::from("ask-1::provider::tavily"));
 
-    // Case 2: Command Palette overlay open
-    let mut palette_store = populated_sample_store();
-    palette_store.command_palette_open = true;
-    palette_store.command_palette_query = String::from("切换");
-    palette_store.command_palette_selected = 1;
-
-    // Case 3: Plugins view with MCP Servers, Skills & Hooks
-    let mut plugins_store = populated_sample_store();
-    plugins_store.active_tab = crate::store::WorkbenchTab::Plugins;
-    plugins_store.mcp_servers.push(crate::store::McpServerRow {
+    // Case 2: Settings -> MCP Servers section
+    let mut mcp_store = populated_sample_store();
+    mcp_store.active_tab = crate::store::WorkbenchTab::Settings;
+    mcp_store.active_settings_section = crate::store::SettingsSection::Mcp;
+    mcp_store.mcp_servers.push(crate::store::McpServerRow {
         name: String::from("filesystem"),
         transport: String::from("stdio"),
         command: String::from("npx"),
@@ -1433,7 +1421,7 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
         scope: String::from("global"),
         has_auth_token: false,
     });
-    plugins_store.mcp_servers.push(crate::store::McpServerRow {
+    mcp_store.mcp_servers.push(crate::store::McpServerRow {
         name: String::from("github-remote"),
         transport: String::from("http"),
         command: String::new(),
@@ -1445,7 +1433,12 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
         scope: String::from("project"),
         has_auth_token: true,
     });
-    plugins_store
+
+    // Case 3: Settings -> Skills section
+    let mut skills_store = populated_sample_store();
+    skills_store.active_tab = crate::store::WorkbenchTab::Settings;
+    skills_store.active_settings_section = crate::store::SettingsSection::Skills;
+    skills_store
         .discovered_skills
         .push(crate::store::ComposerSkillRow {
             name: String::from("code-audit"),
@@ -1453,7 +1446,7 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
             source: String::from("工作区"),
             path: String::from(".agents/skills/code-audit/SKILL.md"),
         });
-    plugins_store.hook_rules.push(crate::store::HookRuleRow {
+    skills_store.hook_rules.push(crate::store::HookRuleRow {
         id: String::from("guard-force-push"),
         event: String::from("PreToolUse"),
         matcher: String::from("terminal.*"),
@@ -1474,8 +1467,8 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
 
     let cases = [
         ("m8-conversation-rich", rich_conv),
-        ("m8-command-palette", palette_store),
-        ("m8-plugins-extensions", plugins_store),
+        ("m8-settings-mcp", mcp_store),
+        ("m8-settings-skills", skills_store),
         ("m8-settings-websearch", websearch_store),
     ];
 
@@ -1562,10 +1555,10 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
 
     // Case 1: M9 Files syntax-highlighted editor
     let mut files_store = populated_sample_store();
-    files_store.active_tab = crate::store::WorkbenchTab::Conversation;
+    files_store.active_tab = crate::store::WorkbenchTab::Files;
     files_store.inspector_visible = true;
     files_store.inspector_width_px = 680;
-    files_store.open_right_cards = vec![crate::store::WorkbenchTab::Files];
+    files_store.active_right_panel = crate::store::WorkbenchTab::Files;
     files_store.workspace_files = vec![
         crate::store::WorkspaceFileEntryRow {
             path: String::from("src"),
@@ -1590,10 +1583,10 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
 
     // Case 2: M9 Diff interactive hunk/file review & commit
     let mut diff_store = populated_sample_store();
-    diff_store.active_tab = crate::store::WorkbenchTab::Conversation;
+    diff_store.active_tab = crate::store::WorkbenchTab::Diff;
     diff_store.inspector_visible = true;
     diff_store.inspector_width_px = 680;
-    diff_store.open_right_cards = vec![crate::store::WorkbenchTab::Diff];
+    diff_store.active_right_panel = crate::store::WorkbenchTab::Diff;
     diff_store.git_is_repo = true;
     diff_store.git_branch = String::from("main");
     diff_store.git_status_summary = String::from("1 已暂存 · 1 未暂存");
@@ -1642,10 +1635,10 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
 
     // Case 3: M9 Dual-Track Interactive PTY TerminalView
     let mut term_store = populated_sample_store();
-    term_store.active_tab = crate::store::WorkbenchTab::Conversation;
+    term_store.active_tab = crate::store::WorkbenchTab::Terminal;
     term_store.inspector_visible = true;
     term_store.inspector_width_px = 680;
-    term_store.open_right_cards = vec![crate::store::WorkbenchTab::Terminal];
+    term_store.active_right_panel = crate::store::WorkbenchTab::Terminal;
     term_store.terminal_subtab = String::from("interactive");
     term_store.pty_tabs = vec![crate::store::PtyTabRow {
         session_id: String::from("pty-1"),
@@ -1691,10 +1684,10 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
     let sample_png_str = sample_png_path.to_string_lossy().into_owned();
 
     let mut browser_store = populated_sample_store();
-    browser_store.active_tab = crate::store::WorkbenchTab::Conversation;
+    browser_store.active_tab = crate::store::WorkbenchTab::Browser;
     browser_store.inspector_visible = true;
     browser_store.inspector_width_px = 680;
-    browser_store.open_right_cards = vec![crate::store::WorkbenchTab::Browser];
+    browser_store.active_right_panel = crate::store::WorkbenchTab::Browser;
     browser_store.browser_available = true;
     browser_store.browser_address_input = String::from("https://example.org/docs");
     browser_store.active_browser_tab_key = String::from("proj-1:task-1:tab-1");

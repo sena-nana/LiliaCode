@@ -3,31 +3,29 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lilia_harness::{BrowserScope, ProviderConnectionTestResult};
+use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{Store, StorePath, entity_ref, store, widget, with_refs};
 use nana_ui::runtime::{
-    ActionId, Activate, AppContext, Breadcrumb, BreadcrumbItem, BreadcrumbTone, ControlSize,
-    DesktopShell, DocumentId, Entity, FrameworkError, IconButton, LengthSpec, MountedView,
-    NodeStyle, PositionSpec, Stack, WorkspaceModel, WorkspaceMutation,
+    ActionId, ActionMenu, ActionMenuItem, Activate, AppContext, Breadcrumb, BreadcrumbItem,
+    BreadcrumbTone, ControlSize, DesktopShell, DocumentId, Entity, FrameworkError, Icon,
+    IconButton, LengthSpec, MenuItemMark, MountedView, NodeStyle, PopoverPlacement, PositionSpec,
+    Stack, WorkspaceModel, WorkspaceMutation,
 };
 use nana_ui::theme::{ThemeAppearance, space};
-use nana_ui::{ButtonKind, Icon, RegionId};
+use nana_ui::{ButtonKind, Icon as BuiltinIcon, RegionId};
 
-use crate::panels::{
-    build_center_stage, build_command_palette_overlay, build_left_rail, build_toast_overlay,
-};
+use crate::panels::{build_center_stage, build_left_rail, build_toast_overlay};
 use crate::store::{
-    SettingsSection, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
-    effective_open_right_cards,
+    SettingsSection, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, effective_right_panel,
 };
 
-const TITLE_BREADCRUMB_WIDTH: f32 = 440.0;
+const TITLE_BREADCRUMB_WIDTH: f32 = 420.0;
 const SIDEBAR_WIDTH_PX: f32 = 240.0;
-pub(crate) const INSPECTOR_MIN_WIDTH_PX: f32 = 280.0;
-pub(crate) const INSPECTOR_MAX_WIDTH_PX: f32 = 760.0;
-pub(crate) const INSPECTOR_OVERVIEW_WIDTH_PX: u32 = 320;
+pub(crate) const INSPECTOR_MIN_WIDTH_PX: f32 = 300.0;
+pub(crate) const INSPECTOR_MAX_WIDTH_PX: f32 = 820.0;
 
 pub(crate) fn default_detail_width_for_viewport(viewport_width_px: f32) -> u32 {
-    (viewport_width_px * 0.44).clamp(380.0, 640.0).round() as u32
+    (viewport_width_px * 0.44).clamp(400.0, 660.0).round() as u32
 }
 
 #[derive(Debug)]
@@ -38,10 +36,8 @@ pub enum DesktopMessage {
         tab: WorkbenchTab,
         focus_id: Option<String>,
     },
-    BackToActivityOverview,
-    ToggleRightCard(WorkbenchTab),
-    CloseRightCard(WorkbenchTab),
-    ToggleOverviewSection(&'static str),
+    ToggleRightPanel(WorkbenchTab),
+    CloseRightPanel,
     SelectProject(String),
     SelectTask(String),
     PickProjectFolder,
@@ -54,11 +50,6 @@ pub enum DesktopMessage {
     RefreshWorkspaceFiles,
     ToggleDiffLayout,
     DismissToast,
-    ToggleCommandPalette,
-    CloseCommandPalette,
-    NavigateCommandPalette(i32),
-    ConfirmCommandPalette,
-    ExecuteCommandPaletteAction(ActionId),
     PickComposerAttachments,
     AttachComposerFiles(Vec<PathBuf>),
     PasteClipboardAttachments,
@@ -337,15 +328,8 @@ pub fn compute_breadcrumb_items(store: Store<WorkbenchStore>) -> Vec<BreadcrumbI
     if active_tab == WorkbenchTab::Settings {
         let section = store.active_settings_section().get_untracked();
         return vec![
-            BreadcrumbItem::new("LiliaCode").tone(BreadcrumbTone::Parent),
             BreadcrumbItem::new("设置").tone(BreadcrumbTone::Parent),
             BreadcrumbItem::new(section.label_zh()).tone(BreadcrumbTone::Current),
-        ];
-    }
-    if active_tab == WorkbenchTab::Plugins {
-        return vec![
-            BreadcrumbItem::new("LiliaCode").tone(BreadcrumbTone::Parent),
-            BreadcrumbItem::new("插件与扩展").tone(BreadcrumbTone::Current),
         ];
     }
 
@@ -366,22 +350,12 @@ pub fn compute_breadcrumb_items(store: Store<WorkbenchStore>) -> Vec<BreadcrumbI
 
     match (project_name, task_title) {
         (Some(project), Some(task)) => vec![
-            BreadcrumbItem::new("LiliaCode").tone(BreadcrumbTone::Parent),
             BreadcrumbItem::new(project).tone(BreadcrumbTone::Parent),
             BreadcrumbItem::new(task).tone(BreadcrumbTone::Current),
         ],
-        (Some(project), None) => vec![
-            BreadcrumbItem::new("LiliaCode").tone(BreadcrumbTone::Parent),
-            BreadcrumbItem::new(project).tone(BreadcrumbTone::Current),
-        ],
-        (None, Some(task)) => vec![
-            BreadcrumbItem::new("LiliaCode").tone(BreadcrumbTone::Parent),
-            BreadcrumbItem::new(task).tone(BreadcrumbTone::Current),
-        ],
-        (None, None) => vec![
-            BreadcrumbItem::new("LiliaCode").tone(BreadcrumbTone::Parent),
-            BreadcrumbItem::new("新对话").tone(BreadcrumbTone::Current),
-        ],
+        (Some(project), None) => vec![BreadcrumbItem::new(project).tone(BreadcrumbTone::Current)],
+        (None, Some(task)) => vec![BreadcrumbItem::new(task).tone(BreadcrumbTone::Current)],
+        (None, None) => vec![BreadcrumbItem::new("新对话").tone(BreadcrumbTone::Current)],
     }
 }
 
@@ -414,7 +388,7 @@ pub fn mount_workbench_view_with_handles(
         let breadcrumb_ref = entity_ref::<Breadcrumb>();
 
         let sidebar_toggle = widget(
-            IconButton::new(Icon::Sidebar, "")
+            IconButton::new(BuiltinIcon::Sidebar, "")
                 .kind(ButtonKind::Text)
                 .size(ControlSize::Small),
         )
@@ -439,121 +413,103 @@ pub fn mount_workbench_view_with_handles(
         let title_leading = widget(Stack::row(space::XS)).children(sidebar_toggle);
         let title_center = widget(Breadcrumb::new()).entity_ref(breadcrumb_ref);
 
-        let card_toggles = {
-            const CARD_TABS: [(WorkbenchTab, Icon, &str); 6] = [
-                (
-                    WorkbenchTab::Conversation,
-                    nana_ui::icons_tabler::ACTIVITY,
-                    "活动概览",
-                ),
-                (
-                    WorkbenchTab::Diff,
-                    nana_ui::icons_tabler::FILE_DIFF,
-                    "代码变更",
-                ),
-                (
-                    WorkbenchTab::Files,
-                    nana_ui::icons_tabler::FILES,
-                    "工作区文件",
-                ),
-                (
-                    WorkbenchTab::Terminal,
-                    nana_ui::icons_tabler::TERMINAL_2,
-                    "终端记录",
-                ),
-                (
-                    WorkbenchTab::Subagents,
-                    nana_ui::icons_tabler::CPU,
-                    "子代理",
-                ),
-                (
-                    WorkbenchTab::Browser,
-                    nana_ui::icons_tabler::WORLD,
-                    "浏览器",
-                ),
-            ];
-
-            widget(Stack::row(2.0).align(nana_ui::runtime::AlignSpec::Center))
-                .visible(move || !store.active_tab().get().is_full_page())
-                .with(|row| {
-                    for (card_tab, icon, label) in CARD_TABS {
-                        row.add(
-                            widget(
-                                IconButton::new(icon, label)
-                                    .kind(ButtonKind::Text)
-                                    .size(ControlSize::Small)
-                                    .with_tooltip(label),
-                            )
-                            .bind(move |button| {
-                                button.kind =
-                                    if effective_open_right_cards(store).contains(&card_tab) {
-                                        ButtonKind::Selected
-                                    } else {
-                                        ButtonKind::Text
-                                    };
-                            })
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::ToggleRightCard(card_tab));
-                            }),
-                        );
-                    }
-                })
+        let is_panel_open = move |panel: WorkbenchTab| {
+            store.inspector_visible().get()
+                && !store.active_tab().get().is_full_page()
+                && effective_right_panel(store) == panel
         };
 
-        let theme_toggle = widget(
-            IconButton::new(nana_ui::icons_tabler::SUN, "")
-                .kind(ButtonKind::Text)
-                .size(ControlSize::Small),
-        )
-        .label(move || {
-            if store.theme_name().get() == "dark" {
-                Arc::<str>::from("切换浅色外观")
-            } else {
-                Arc::<str>::from("切换深色外观")
-            }
-        })
-        .icon(move || {
-            if store.theme_name().get() == "dark" {
-                nana_ui::icons_tabler::SUN
-            } else {
-                nana_ui::icons_tabler::MOON
-            }
-        })
-        .tooltip(move || {
-            if store.theme_name().get() == "dark" {
-                Some(Arc::<str>::from("切换浅色外观"))
-            } else {
-                Some(Arc::<str>::from("切换深色外观"))
-            }
-        })
-        .on_cx(move |_, _: &Activate, cx| {
-            let next = if store.theme_name().get_untracked() == "dark" {
-                ThemeAppearance::Light
-            } else {
-                ThemeAppearance::Dark
-            };
-            cx.dispatch_program_all(DesktopMessage::SetTheme(next));
-        });
-
-        let palette_toggle = widget(
-            IconButton::new(nana_ui::icons_tabler::SEARCH, "命令面板")
+        let diff_toggle = widget(
+            IconButton::new(tabler::FILE_DIFF, "代码变更")
                 .kind(ButtonKind::Text)
                 .size(ControlSize::Small)
-                .with_tooltip("命令面板 (Ctrl+K)"),
+                .with_tooltip("代码变更"),
         )
+        .bind(move |button| {
+            button.kind = if is_panel_open(WorkbenchTab::Diff) {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Text
+            };
+        })
         .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::ToggleCommandPalette);
+            cx.dispatch_program_all(DesktopMessage::ToggleRightPanel(WorkbenchTab::Diff));
         });
 
-        let title_trailing = widget(
-            Stack::row(space::SM).align(nana_ui::runtime::AlignSpec::Center),
+        let terminal_toggle = widget(
+            IconButton::new(tabler::TERMINAL_2, "终端")
+                .kind(ButtonKind::Text)
+                .size(ControlSize::Small)
+                .with_tooltip("终端"),
         )
-        .children((palette_toggle, card_toggles, theme_toggle));
+        .bind(move |button| {
+            button.kind = if is_panel_open(WorkbenchTab::Terminal) {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Text
+            };
+        })
+        .on_cx(|_, _: &Activate, cx| {
+            cx.dispatch_program_all(DesktopMessage::ToggleRightPanel(WorkbenchTab::Terminal));
+        });
+
+        let more_menu = {
+            const MORE_PANELS: [(WorkbenchTab, Icon, &str); 3] = [
+                (WorkbenchTab::Files, tabler::FILES, "工作区文件"),
+                (WorkbenchTab::Subagents, tabler::CPU, "子代理与轨迹"),
+                (WorkbenchTab::Browser, tabler::WORLD, "浏览器"),
+            ];
+            widget(
+                ActionMenu::new()
+                    .trigger_icon(tabler::DOTS, "更多工具")
+                    .bare_trigger(true)
+                    .compact_trigger(true)
+                    .placement(PopoverPlacement::Bottom)
+                    .width(196.0),
+            )
+            .with(|menu| {
+                for (panel, icon, label) in MORE_PANELS {
+                    menu.add(
+                        widget(ActionMenuItem::new(label).leading(icon))
+                            .bind(move |item| {
+                                item.mark = MenuItemMark::Check(is_panel_open(panel));
+                            })
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::ToggleRightPanel(panel));
+                            }),
+                    );
+                }
+                menu.add(
+                    widget(ActionMenuItem::new("切换外观").leading(tabler::SUN))
+                        .bind(move |item| {
+                            let is_dark = store.theme_name().get() == "dark";
+                            item.label = Arc::from(if is_dark {
+                                "切换浅色外观"
+                            } else {
+                                "切换深色外观"
+                            });
+                            item.leading = Some(if is_dark { tabler::SUN } else { tabler::MOON });
+                        })
+                        .on_cx(move |_, _: &Activate, cx| {
+                            let next = if store.theme_name().get_untracked() == "dark" {
+                                ThemeAppearance::Light
+                            } else {
+                                ThemeAppearance::Dark
+                            };
+                            cx.dispatch_program_all(DesktopMessage::SetTheme(next));
+                        }),
+                );
+            })
+        };
+
+        let title_trailing =
+            widget(Stack::row(space::XS).align(nana_ui::runtime::AlignSpec::Center))
+                .visible(move || !store.active_tab().get().is_full_page())
+                .children((diff_toggle, terminal_toggle, more_menu));
 
         let left_rail = build_left_rail(store);
         let center_stage = build_center_stage(store);
         let toast_overlay = build_toast_overlay(store);
-        let command_palette_overlay = build_command_palette_overlay(store);
 
         let mut shell_style = NodeStyle::default();
         {
@@ -591,7 +547,7 @@ pub fn mount_workbench_view_with_handles(
                     layout.position = PositionSpec::Relative;
                 }),
         )
-        .children((shell, command_palette_overlay, toast_overlay));
+        .children((shell, toast_overlay));
 
         with_refs(root, breadcrumb_ref)
     })?;

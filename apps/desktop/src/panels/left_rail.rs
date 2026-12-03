@@ -2,22 +2,52 @@ use std::sync::Arc;
 
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, computed, divider, dynamic, each, text, widget,
+    El, IntoView, Signal, Store, StoreList, StorePath, computed, divider, dynamic, each, signal,
+    text, widget,
 };
 use nana_ui::runtime::{
-    ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, ControlSize, Icon, IconButton,
-    LengthSpec, PopoverPlacement, SemanticColorRole, SidebarFrame, SidebarRow, SidebarRowIcon,
-    SidebarRowState, Stack, Text, TextInput, TextSubmitted, WhiteSpaceSpec,
-    sidebar_row_tool_button, sidebar_section_tool_button,
+    ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, ControlSize, FocusWithinChanged,
+    Icon, IconButton, LengthSpec, PointerHoverChanged, PopoverPlacement, SemanticColorRole,
+    SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState, Stack, Text, TextInput,
+    TextSubmitted, WhiteSpaceSpec, sidebar_row_tool_button, sidebar_section_tool_button,
 };
 use nana_ui::theme::{TextWeight, TypeRole, space};
 use nana_ui::{ButtonKind, Icon as BuiltinIcon};
 
 use crate::actions::ACTION_NEW_TASK;
+use crate::panels::vertical_fill_scroll;
 use crate::store::{
     ProjectRow, SettingsSection, TaskRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
 };
 use crate::view::DesktopMessage;
+
+#[derive(Clone, Copy)]
+struct RowReveal {
+    hovered: Signal<bool>,
+    focused: Signal<bool>,
+}
+
+impl RowReveal {
+    fn new() -> Self {
+        Self {
+            hovered: signal(false),
+            focused: signal(false),
+        }
+    }
+
+    fn shown(self) -> bool {
+        self.hovered.get() || self.focused.get()
+    }
+
+    fn listen<C: nana_ui::runtime::ComponentView>(self, row: El<C>) -> El<C> {
+        row.on(move |event: &PointerHoverChanged| {
+            self.hovered.set_if_changed(event.hovered);
+        })
+        .on(move |event: &FocusWithinChanged| {
+            self.focused.set_if_changed(event.focused);
+        })
+    }
+}
 
 fn single_line_sidebar_row(label: impl Into<Arc<str>>) -> SidebarRow {
     let mut row = SidebarRow::new(label);
@@ -47,18 +77,29 @@ pub fn build_left_rail(store: Store<WorkbenchStore>) -> impl IntoView {
         },
     ));
 
-    let body = widget(Stack::column(space::MD).min_width(LengthSpec::Px(0.0))).children(dynamic(
+    let body = widget(Stack::fill_column(0.0).min_width(LengthSpec::Px(0.0))).children(dynamic(
         move || store.active_tab().get() == WorkbenchTab::Settings,
         move |is_settings| {
             if *is_settings {
                 build_settings_body(store).into_any()
             } else {
-                build_workspace_body(store).into_any()
+                widget(vertical_fill_scroll("项目与会话列表"))
+                    .children(build_workspace_body(store))
+                    .into_any()
             }
         },
     ));
 
-    let footer = build_sidebar_footer(store);
+    let footer = dynamic(
+        move || store.active_tab().get() == WorkbenchTab::Settings,
+        move |is_settings| {
+            if *is_settings {
+                widget(Stack::column(0.0)).into_any()
+            } else {
+                build_sidebar_footer(store).into_any()
+            }
+        },
+    );
 
     widget(SidebarFrame::new())
         .top(top)
@@ -74,21 +115,25 @@ fn build_settings_top() -> impl IntoView {
         })
 }
 
-fn build_settings_body(store: Store<WorkbenchStore>) -> impl IntoView {
-    const SECTIONS: [(SettingsSection, Icon); 9] = [
-        (SettingsSection::Appearance, tabler::PALETTE),
-        (SettingsSection::Providers, tabler::PLUG),
-        (SettingsSection::Profiles, tabler::ADJUSTMENTS),
-        (SettingsSection::WebSearch, tabler::WORLD),
-        (SettingsSection::Memories, tabler::BOOKMARK),
-        (SettingsSection::Automations, tabler::CLOCK),
-        (SettingsSection::DataImport, tabler::DATABASE_IMPORT),
-        (SettingsSection::Remote, tabler::DEVICES),
-        (SettingsSection::Telemetry, tabler::ACTIVITY),
-    ];
+fn build_settings_group(
+    store: Store<WorkbenchStore>,
+    title: &'static str,
+    sections: &[(SettingsSection, Icon)],
+) -> impl IntoView {
+    let header = widget(
+        Stack::column(0.0)
+            .padding_xy(space::SM, space::XXS)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children(widget(
+        Text::new(title)
+            .role(TypeRole::Hint)
+            .weight(TextWeight::Semibold)
+            .color(SemanticColorRole::Muted),
+    ));
 
-    widget(Stack::column(space::XXS).min_width(LengthSpec::Px(0.0))).with(|col| {
-        for (section, icon) in SECTIONS {
+    let items = widget(Stack::column(space::XXS).min_width(LengthSpec::Px(0.0))).with(|col| {
+        for &(section, icon) in sections {
             col.add(
                 widget(single_line_sidebar_row(section.label_zh()).size(ControlSize::Medium))
                     .leading(widget(SidebarRowIcon::new(icon)))
@@ -104,7 +149,42 @@ fn build_settings_body(store: Store<WorkbenchStore>) -> impl IntoView {
                     }),
             );
         }
-    })
+    });
+
+    widget(Stack::column(space::XXS).min_width(LengthSpec::Px(0.0))).children((header, items))
+}
+
+fn build_settings_body(store: Store<WorkbenchStore>) -> impl IntoView {
+    const BASIC: [(SettingsSection, Icon); 3] = [
+        (SettingsSection::Providers, tabler::PLUG),
+        (SettingsSection::Appearance, tabler::PALETTE),
+        (SettingsSection::WebSearch, tabler::WORLD),
+    ];
+    const HARNESS: [(SettingsSection, Icon); 5] = [
+        (SettingsSection::Profiles, tabler::ADJUSTMENTS),
+        (SettingsSection::Mcp, tabler::SERVER),
+        (SettingsSection::Skills, tabler::BOLT),
+        (SettingsSection::Hooks, tabler::ANCHOR),
+        (SettingsSection::Extensions, tabler::PACKAGE),
+    ];
+    const MEMORY_AUTO: [(SettingsSection, Icon); 2] = [
+        (SettingsSection::Memories, tabler::BOOKMARK),
+        (SettingsSection::Automations, tabler::CLOCK),
+    ];
+    const SYSTEM: [(SettingsSection, Icon); 3] = [
+        (SettingsSection::Remote, tabler::DEVICES),
+        (SettingsSection::DataImport, tabler::DATABASE_IMPORT),
+        (SettingsSection::Telemetry, tabler::ACTIVITY),
+    ];
+
+    let content = widget(Stack::column(space::LG).min_width(LengthSpec::Px(0.0))).children((
+        build_settings_group(store, "基础", &BASIC),
+        build_settings_group(store, "Harness 能力", &HARNESS),
+        build_settings_group(store, "记忆与自动化", &MEMORY_AUTO),
+        build_settings_group(store, "系统", &SYSTEM),
+    ));
+
+    widget(vertical_fill_scroll("设置导航")).children(content)
 }
 
 fn build_workspace_top(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -363,13 +443,16 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                 let new_task_id = new_task_id.clone();
                 let menu_rename_id = project_id_for_menu_rename.clone();
                 let menu_delete_id = project_id_for_menu_delete.clone();
+                let reveal = RowReveal::new();
                 let project_row = widget(single_line_sidebar_row(display_name.clone()))
                     .leading(widget(SidebarRowIcon::new(BuiltinIcon::Folder)))
                     .flex_grow(1.0)
                     .flex_shrink(1.0)
                     .min_width(LengthSpec::Px(0.0))
                     .bind(move |row| {
-                        row.state = if store.active_project_id().get() == active_check_id {
+                        let is_project_focus = store.active_project_id().get() == active_check_id
+                            && store.active_task_id().get().is_empty();
+                        row.state = if is_project_focus {
                             SidebarRowState::Active
                         } else {
                             SidebarRowState::Idle
@@ -386,42 +469,57 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                         .with_tooltip("在此项目中新建会话"),
                 )
                 .flex_shrink(0.0)
+                .bind(move |button| {
+                    let layout = Arc::make_mut(&mut button.style.layout);
+                    layout.opacity = Some(if reveal.shown() { 1.0 } else { 0.0 });
+                })
                 .on_cx(move |_, _: &Activate, cx| {
                     cx.dispatch_program_all(DesktopMessage::NewTaskInProject(new_task_id.clone()));
                 });
 
-                let project_menu = widget(
-                    ActionMenu::new()
-                        .trigger_icon(tabler::DOTS, "项目操作")
-                        .bare_trigger(true)
-                        .compact_trigger(true)
-                        .placement(PopoverPlacement::Right)
-                        .width(150.0),
-                )
-                .children((
-                    widget(ActionMenuItem::new("重命名").leading(tabler::PENCIL)).on_cx(
-                        move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::StartRenameProject(
-                                menu_rename_id.clone(),
-                            ));
-                        },
-                    ),
-                    widget(ActionMenuItem::new("删除项目").leading(tabler::TRASH)).on_cx(
-                        move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::DeleteProject(
-                                menu_delete_id.clone(),
-                            ));
-                        },
-                    ),
-                ));
+                let project_menu = widget(Stack::row(0.0).shrink(0.0))
+                    .bind(move |box_el| {
+                        let opacity = if reveal.shown() { 1.0 } else { 0.0 };
+                        *box_el = box_el
+                            .clone()
+                            .with_layout(|layout| layout.opacity = Some(opacity));
+                    })
+                    .children(
+                        widget(
+                            ActionMenu::new()
+                                .trigger_icon(tabler::DOTS, "项目操作")
+                                .bare_trigger(true)
+                                .compact_trigger(true)
+                                .placement(PopoverPlacement::Right)
+                                .width(150.0),
+                        )
+                        .children((
+                            widget(ActionMenuItem::new("重命名").leading(tabler::PENCIL)).on_cx(
+                                move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::StartRenameProject(
+                                        menu_rename_id.clone(),
+                                    ));
+                                },
+                            ),
+                            widget(ActionMenuItem::new("删除项目").leading(tabler::TRASH)).on_cx(
+                                move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::DeleteProject(
+                                        menu_delete_id.clone(),
+                                    ));
+                                },
+                            ),
+                        )),
+                    );
 
-                widget(
-                    Stack::bar(space::XXS)
-                        .align(AlignSpec::Center)
-                        .min_width(LengthSpec::Px(0.0)),
-                )
-                .children((project_row, new_task_button, project_menu))
-                .into_any()
+                reveal
+                    .listen(widget(
+                        Stack::bar(space::XXS)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0))
+                            .hittable(),
+                    ))
+                    .children((project_row, new_task_button, project_menu))
+                    .into_any()
             }
         },
     )
@@ -524,8 +622,9 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                 let active_id = active_id.clone();
                 let rename_id = rename_id.clone();
                 let delete_id = delete_id.clone();
+                let reveal = RowReveal::new();
                 let row = widget(single_line_sidebar_row(title.clone()).depth(depth))
-                    .leading(widget(SidebarRowIcon::new(BuiltinIcon::MessageSquarePlus)))
+                    .leading(widget(SidebarRowIcon::new(tabler::MESSAGE)))
                     .flex_grow(1.0)
                     .flex_shrink(1.0)
                     .min_width(LengthSpec::Px(0.0))
@@ -540,55 +639,54 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                         cx.dispatch_program_all(DesktopMessage::SelectTask(select_id.clone()));
                     });
 
-                let menu = widget(
-                    ActionMenu::new()
-                        .trigger_icon(tabler::DOTS, "会话操作")
-                        .bare_trigger(true)
-                        .compact_trigger(true)
-                        .placement(PopoverPlacement::Right)
-                        .width(150.0),
-                )
-                .children((
-                    widget(ActionMenuItem::new("重命名").leading(tabler::PENCIL)).on_cx(
-                        move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::StartRenameTask(
-                                rename_id.clone(),
-                            ));
-                        },
-                    ),
-                    widget(ActionMenuItem::new("删除会话").leading(tabler::TRASH)).on_cx(
-                        move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::DeleteTask(delete_id.clone()));
-                        },
-                    ),
-                ));
+                let menu =
+                    widget(Stack::row(0.0).shrink(0.0))
+                        .bind(move |box_el| {
+                            let opacity = if reveal.shown() { 1.0 } else { 0.0 };
+                            *box_el = box_el
+                                .clone()
+                                .with_layout(|layout| layout.opacity = Some(opacity));
+                        })
+                        .children(
+                            widget(
+                                ActionMenu::new()
+                                    .trigger_icon(tabler::DOTS, "会话操作")
+                                    .bare_trigger(true)
+                                    .compact_trigger(true)
+                                    .placement(PopoverPlacement::Right)
+                                    .width(150.0),
+                            )
+                            .children((
+                                widget(ActionMenuItem::new("重命名").leading(tabler::PENCIL))
+                                    .on_cx(move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::StartRenameTask(
+                                            rename_id.clone(),
+                                        ));
+                                    }),
+                                widget(ActionMenuItem::new("删除会话").leading(tabler::TRASH))
+                                    .on_cx(move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::DeleteTask(
+                                            delete_id.clone(),
+                                        ));
+                                    }),
+                            )),
+                        );
 
-                widget(
-                    Stack::bar(space::XXS)
-                        .align(AlignSpec::Center)
-                        .min_width(LengthSpec::Px(0.0)),
-                )
-                .children((row, menu))
-                .into_any()
+                reveal
+                    .listen(widget(
+                        Stack::bar(space::XXS)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0))
+                            .hittable(),
+                    ))
+                    .children((row, menu))
+                    .into_any()
             }
         },
     )
 }
 
 fn build_sidebar_footer(store: Store<WorkbenchStore>) -> impl IntoView {
-    let plugins_row = widget(single_line_sidebar_row("插件与扩展").size(ControlSize::Medium))
-        .leading(widget(SidebarRowIcon::new(tabler::PACKAGE)))
-        .bind(move |row| {
-            row.state = if store.active_tab().get() == WorkbenchTab::Plugins {
-                SidebarRowState::Active
-            } else {
-                SidebarRowState::Idle
-            };
-        })
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::SelectTab(WorkbenchTab::Plugins));
-        });
-
     let settings_row = widget(single_line_sidebar_row("设置").size(ControlSize::Medium))
         .leading(widget(SidebarRowIcon::new(tabler::SETTINGS)))
         .bind(move |row| {
@@ -602,9 +700,6 @@ fn build_sidebar_footer(store: Store<WorkbenchStore>) -> impl IntoView {
             cx.dispatch_program_all(DesktopMessage::SelectTab(WorkbenchTab::Settings));
         });
 
-    widget(Stack::column(space::XXS).min_width(LengthSpec::Px(0.0))).children((
-        divider(),
-        plugins_row,
-        settings_row,
-    ))
+    widget(Stack::column(space::XXS).min_width(LengthSpec::Px(0.0)))
+        .children((divider(), settings_row))
 }

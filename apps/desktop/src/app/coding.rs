@@ -62,7 +62,6 @@ impl LiliaDesktopApp {
                     staged_truncated,
                     staged_files,
                 );
-                Self::sync_overview_auto_expand(store, false);
                 store.status_text().set(summary);
                 cx.flush_reactive()?;
                 Ok(())

@@ -147,60 +147,30 @@ pub(crate) fn load_snapshot_data_uri(path: &str) -> Option<(Arc<str>, u64)> {
 }
 
 pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
-    let toolbar = widget(
-        Stack::bar(space::SM)
-            .wrap(true)
-            .align(AlignSpec::Center)
-            .padding_xy(space::XXXL, space::LG)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((
-        status_badge(move || {
-            if store.browser_available().get() {
-                Arc::from("引擎就绪")
-            } else {
-                Arc::from("未连接")
-            }
-        })
-        .tone(move || {
-            if store.browser_available().get() {
-                StatusTone::Success
-            } else {
-                StatusTone::Warning
-            }
-        })
-        .compact(true),
-        widget(Text::new("").color(SemanticColorRole::Muted).truncating()).value(move || {
-            if store.browser_available().get() {
-                String::from("原生浏览器引擎已连接")
-            } else {
-                String::from("当前未检测到可用浏览器引擎")
-            }
-        }),
-        widget(Stack::spacer()),
-        widget(
-            Button::new("新建标签页")
-                .kind(ButtonKind::Subtle)
-                .size(ControlSize::Small)
-                .icon(tabler::PLUS),
-        )
-        .disabled(move || !store.browser_available().get())
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::BrowserNewTab);
-        }),
-        status_badge(move || {
-            let tabs = store.browser_tabs().len();
-            let reqs = store.browser_host_requests().len();
-            Arc::from(format!("{tabs} 个标签页 · {reqs} 个请求"))
-        })
-        .tone(StatusTone::Neutral)
-        .compact(true),
-    ));
+    let offline_banner = when(
+        move || !store.browser_available().get(),
+        move || {
+            widget(
+                Stack::bar(space::SM)
+                    .align(AlignSpec::Center)
+                    .padding_xy(space::XXL, space::SM)
+                    .surface(SemanticColorRole::Subtle)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                status_badge("离线待命")
+                    .tone(StatusTone::Warning)
+                    .compact(true),
+                widget(Text::new("").color(SemanticColorRole::Muted).truncating())
+                    .value(|| String::from("当前未检测到可用的 Chromium/Edge 浏览器引擎")),
+            ))
+        },
+    );
 
     let nav_bar = widget(
         Stack::bar(space::XS)
             .align(AlignSpec::Center)
-            .padding_xy(space::XXXL, space::SM)
+            .padding_xy(space::XXL, space::SM)
             .surface(SemanticColorRole::Subtle)
             .min_width(LengthSpec::Px(0.0)),
     )
@@ -278,6 +248,16 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
             if let Some(scope) = active_browser_scope(store) {
                 cx.dispatch_program_all(DesktopMessage::BrowserHostScreenshot(scope));
             }
+        }),
+        widget(
+            IconButton::new(tabler::PLUS, "新建标签页")
+                .kind(ButtonKind::Subtle)
+                .size(ControlSize::Small)
+                .with_tooltip("新建标签页"),
+        )
+        .disabled(move || !store.browser_available().get())
+        .on_cx(|_, _: &Activate, cx| {
+            cx.dispatch_program_all(DesktopMessage::BrowserNewTab);
         }),
     ));
 
@@ -379,26 +359,20 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
 
     let body = widget(
         Stack::column(space::XL)
-            .padding_xy(space::XXXL, space::XL)
+            .padding_xy(space::XXL, space::XL)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
-        when(
-            move || !store.browser_available().get(),
-            move || {
-                text("当前环境未找到可用的 Chromium/Edge 浏览器引擎，页面控制保持离线待命状态。")
-                    .foreground(Some(SemanticColorRole::Warning))
-            },
-        ),
         build_active_viewport_section(store),
+        when(
+            move || !store.browser_host_requests().is_empty(),
+            move || build_host_requests_section(store),
+        ),
         build_tabs_section(store),
-        divider(),
-        build_host_requests_section(store),
     ));
 
     widget(Stack::fill_column(0.0).min_width(LengthSpec::Px(0.0))).children((
-        toolbar,
-        divider(),
+        offline_banner,
         nav_bar,
         action_bar,
         focus_banner,

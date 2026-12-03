@@ -473,8 +473,16 @@ impl LiliaDesktopApp {
         self.sync_web_search(store);
         self.sync_custom_profiles(store);
         self.sync_m10_settings_data(store);
-        if section == SettingsSection::Telemetry {
+        if matches!(
+            section,
+            SettingsSection::Mcp
+                | SettingsSection::Skills
+                | SettingsSection::Hooks
+                | SettingsSection::Extensions
+                | SettingsSection::Telemetry
+        ) {
             self.sync_runtime_introspection(store)?;
+            self.sync_extensions_config(store)?;
         }
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;
@@ -1274,7 +1282,7 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    fn sync_m10_settings_data(&self, store: Store<WorkbenchStore>) {
+    pub(super) fn sync_m10_settings_data(&self, store: Store<WorkbenchStore>) {
         if let Ok(memories) = self.harness.list_memories(None, None) {
             let rows: Vec<MemoryItemRow> = memories.iter().map(memory_row_from_record).collect();
             if store.memories().get_untracked() != rows {

@@ -6,16 +6,16 @@ use lilia_harness::{
     TaskId,
 };
 use nana_ui::RuntimeProgramContext;
-use nana_ui::runtime::view::{Store, StoreList, StorePath};
+use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{ActionId, AppContext, KeyContext};
 use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
 use nana_ui_platform::{KeyInput, KeyState, WindowId};
 
 use crate::actions::{
-    ACTION_COMPACT_SESSION, ACTION_FORK_SESSION, ACTION_NEW_TASK, ACTION_OPEN_PROJECT,
-    ACTION_REFRESH_DIFF, ACTION_REFRESH_FILES, ACTION_REFRESH_RUNTIME, ACTION_STOP_GENERATION,
-    ACTION_TOGGLE_INSPECTOR, ACTION_TOGGLE_PLAN_MODE, ACTION_TOGGLE_SIDEBAR, ACTION_TOGGLE_THEME,
-    mode_for_action_id, search_palette_actions, tab_for_action_id,
+    ACTION_COMPACT_SESSION, ACTION_FORK_SESSION, ACTION_NEW_TASK, ACTION_REFRESH_DIFF,
+    ACTION_REFRESH_FILES, ACTION_REFRESH_RUNTIME, ACTION_STOP_GENERATION, ACTION_TOGGLE_INSPECTOR,
+    ACTION_TOGGLE_PLAN_MODE, ACTION_TOGGLE_SIDEBAR, ACTION_TOGGLE_THEME, mode_for_action_id,
+    tab_for_action_id,
 };
 use crate::composer::{
     ParsedSlashCommand, apply_mention_selection, parse_slash_command, persist_clipboard_image,
@@ -27,17 +27,16 @@ use crate::store::{
     WorkbenchTab, approval_rows_from_view, browser_host_request_rows_from_requests,
     browser_tab_rows_from_states, build_ready_status, context_provider_rows_from_introspection,
     detected_env_rows_from_harness, diff_file_rows_from_result, domain_item_rows_from_summary,
-    effective_open_right_cards_untracked, fallback_right_card_for_tab,
     format_browser_backend_label, git_status_entries_from_snapshot, git_status_summary_text,
-    message_rows_from_agent, provider_rows_from_profiles, remote_device_rows_from_status,
-    runtime_scope_rows_from_introspection, runtime_tool_rows_from_introspection,
-    subagent_rows_from_nodes, terminal_rows_from_task, trajectory_rows_from_view,
-    user_plugin_rows_from_summaries,
+    message_rows_from_agent, normalize_right_panel, provider_rows_from_profiles,
+    remote_device_rows_from_status, runtime_scope_rows_from_introspection,
+    runtime_tool_rows_from_introspection, subagent_rows_from_nodes, terminal_rows_from_task,
+    trajectory_rows_from_view, user_plugin_rows_from_summaries,
 };
 use crate::timeline::{StepKind, TimelineRole, timeline_entries_from_harness};
 use crate::view::{
-    DesktopMessage, INSPECTOR_MAX_WIDTH_PX, INSPECTOR_MIN_WIDTH_PX, INSPECTOR_OVERVIEW_WIDTH_PX,
-    compute_breadcrumb_items, default_detail_width_for_viewport,
+    DesktopMessage, INSPECTOR_MAX_WIDTH_PX, INSPECTOR_MIN_WIDTH_PX, compute_breadcrumb_items,
+    default_detail_width_for_viewport,
 };
 
 use super::coding::{collect_workspace_files, project_workspace_root};
@@ -161,18 +160,15 @@ impl LiliaDesktopApp {
             store.activity_focus_id().set(String::new());
         }
         if tab.is_inspector_detail() {
-            store.open_right_cards().set(vec![tab]);
+            if store.active_right_panel().get_untracked() != tab {
+                store.active_right_panel().set(tab);
+            }
             if !store.inspector_visible().get_untracked() {
                 store.inspector_visible().set(true);
             }
-            self.apply_inspector_width_for_open_cards(store);
-        } else if tab == WorkbenchTab::Conversation {
-            if store.inspector_visible().get_untracked() {
-                store
-                    .open_right_cards()
-                    .set(vec![WorkbenchTab::Conversation]);
-            }
             self.apply_inspector_width_for_tab(store, tab);
+        } else if tab == WorkbenchTab::Conversation && store.inspector_visible().get_untracked() {
+            store.inspector_visible().set(false);
         }
         self.sync_tab_passive_data(store, tab)?;
         self.sync_breadcrumb(window_id, cx)?;
@@ -198,188 +194,79 @@ impl LiliaDesktopApp {
         if store.activity_focus_id().get_untracked() != focus {
             store.activity_focus_id().set(focus);
         }
-        if !tab.is_full_page() {
-            let mut open = effective_open_right_cards_untracked(store);
-            let card = fallback_right_card_for_tab(tab);
-            if !open.contains(&card) {
-                open.push(card);
+        if tab.is_inspector_detail() {
+            if store.active_right_panel().get_untracked() != tab {
+                store.active_right_panel().set(tab);
             }
-            store.open_right_cards().set(open);
             if !store.inspector_visible().get_untracked() {
                 store.inspector_visible().set(true);
             }
+            self.apply_inspector_width_for_tab(store, tab);
         }
-        self.apply_inspector_width_for_open_cards(store);
         self.sync_tab_passive_data(store, tab)?;
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;
         Ok(())
     }
 
-    pub fn back_to_activity_overview(
+    pub fn toggle_right_panel(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
+        panel: WorkbenchTab,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
-        if store.active_tab().get_untracked() != WorkbenchTab::Conversation {
-            store.active_tab().set(WorkbenchTab::Conversation);
+        let panel = normalize_right_panel(panel);
+        let currently_open = store.inspector_visible().get_untracked()
+            && normalize_right_panel(store.active_right_panel().get_untracked()) == panel
+            && !store.active_tab().get_untracked().is_full_page();
+        if currently_open {
+            return self.close_right_panel(window_id, cx);
         }
-        if !store.activity_focus_id().get_untracked().is_empty() {
-            store.activity_focus_id().set(String::new());
+        if store.active_right_panel().get_untracked() != panel {
+            store.active_right_panel().set(panel);
         }
-        store
-            .open_right_cards()
-            .set(vec![WorkbenchTab::Conversation]);
+        if store.active_tab().get_untracked() != panel {
+            store.active_tab().set(panel);
+        }
         if !store.inspector_visible().get_untracked() {
             store.inspector_visible().set(true);
         }
-        self.apply_inspector_width_for_open_cards(store);
+        self.sync_tab_passive_data(store, panel)?;
+        self.apply_inspector_width_for_tab(store, panel);
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;
         Ok(())
     }
 
-    pub fn toggle_right_card(
+    pub fn close_right_panel(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-        card: WorkbenchTab,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
-        let card = fallback_right_card_for_tab(card);
-        let mut open = effective_open_right_cards_untracked(store);
-        if let Some(pos) = open.iter().position(|existing| *existing == card) {
-            open.remove(pos);
-            store.open_right_cards().set(open.clone());
-            if open.is_empty() {
-                store.inspector_visible().set(false);
-                if !store.active_tab().get_untracked().is_full_page() {
-                    store.active_tab().set(WorkbenchTab::Conversation);
-                }
-                self.apply_inspector_width_for_tab(store, WorkbenchTab::Conversation);
-            } else {
-                if store.active_tab().get_untracked() == card
-                    && let Some(last) = open.last().copied()
-                {
-                    store.active_tab().set(last);
-                }
-                self.apply_inspector_width_for_open_cards(store);
-            }
-        } else {
-            open.push(card);
-            store.open_right_cards().set(open);
-            store.inspector_visible().set(true);
-            store.active_tab().set(card);
-            self.sync_tab_passive_data(store, card)?;
-            self.apply_inspector_width_for_open_cards(store);
-        }
-        self.sync_breadcrumb(window_id, cx)?;
-        cx.flush_reactive()?;
-        Ok(())
-    }
-
-    pub fn close_right_card(
-        &mut self,
-        window_id: WindowId,
-        cx: &mut AppContext,
-        card: WorkbenchTab,
-    ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
-            return Ok(());
-        };
-        let store = session.store;
-        let card = fallback_right_card_for_tab(card);
-        let mut open = effective_open_right_cards_untracked(store);
-        if let Some(pos) = open.iter().position(|existing| *existing == card) {
-            open.remove(pos);
-        }
-        store.open_right_cards().set(open.clone());
-        if open.is_empty() {
+        if store.inspector_visible().get_untracked() {
             store.inspector_visible().set(false);
-            if !store.active_tab().get_untracked().is_full_page() {
-                store.active_tab().set(WorkbenchTab::Conversation);
-            }
-            self.apply_inspector_width_for_tab(store, WorkbenchTab::Conversation);
-        } else {
-            if store.active_tab().get_untracked() == card
-                && let Some(last) = open.last().copied()
-            {
-                store.active_tab().set(last);
-            }
-            self.apply_inspector_width_for_open_cards(store);
+        }
+        if !store.active_tab().get_untracked().is_full_page() {
+            store.active_tab().set(WorkbenchTab::Conversation);
         }
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;
         Ok(())
-    }
-
-    pub fn toggle_overview_section(
-        &mut self,
-        window_id: WindowId,
-        cx: &mut AppContext,
-        section: &str,
-    ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
-            return Ok(());
-        };
-        let store = session.store;
-        match section {
-            "changes" => {
-                let next = !store.overview_changes_expanded().get_untracked();
-                store.overview_changes_expanded().set(next);
-            }
-            "live" => {
-                let next = !store.overview_live_expanded().get_untracked();
-                store.overview_live_expanded().set(next);
-            }
-            "outputs" => {
-                let next = !store.overview_outputs_expanded().get_untracked();
-                store.overview_outputs_expanded().set(next);
-            }
-            "context" => {
-                let next = !store.overview_context_expanded().get_untracked();
-                store.overview_context_expanded().set(next);
-            }
-            _ => {}
-        }
-        cx.flush_reactive()?;
-        Ok(())
-    }
-
-    fn apply_inspector_width_for_open_cards(&self, store: Store<WorkbenchStore>) {
-        if store.inspector_user_resized().get_untracked() {
-            return;
-        }
-        let open = effective_open_right_cards_untracked(store);
-        let has_detail = open.iter().any(|tab| tab.is_inspector_detail());
-        let target_width = if has_detail {
-            default_detail_width_for_viewport(self.viewport_width_px)
-        } else {
-            INSPECTOR_OVERVIEW_WIDTH_PX
-        };
-        if store.inspector_width_px().get_untracked() != target_width {
-            store.inspector_width_px().set(target_width);
-        }
     }
 
     fn apply_inspector_width_for_tab(&self, store: Store<WorkbenchStore>, tab: WorkbenchTab) {
-        if store.inspector_user_resized().get_untracked() {
+        if store.inspector_user_resized().get_untracked() || !tab.is_inspector_detail() {
             return;
         }
-        let target_width = if tab.is_inspector_detail() {
-            default_detail_width_for_viewport(self.viewport_width_px)
-        } else if tab == WorkbenchTab::Conversation {
-            INSPECTOR_OVERVIEW_WIDTH_PX
-        } else {
-            return;
-        };
+        let target_width = default_detail_width_for_viewport(self.viewport_width_px);
         if store.inspector_width_px().get_untracked() != target_width {
             store.inspector_width_px().set(target_width);
         }
@@ -394,7 +281,6 @@ impl LiliaDesktopApp {
             WorkbenchTab::Diff => {
                 let project_id = store.active_project_id().get_untracked();
                 self.sync_git_passive(store, &project_id)?;
-                Self::sync_overview_auto_expand(store, false);
             }
             WorkbenchTab::Files => {
                 self.refresh_workspace_files_in_store(store)?;
@@ -406,14 +292,14 @@ impl LiliaDesktopApp {
             WorkbenchTab::Browser => {
                 self.sync_browser(store);
             }
-            WorkbenchTab::Plugins => {
-                self.sync_runtime_introspection(store)?;
-                self.sync_extensions_config(store)?;
-            }
             WorkbenchTab::Settings => {
                 self.sync_providers(store)?;
                 self.sync_remote(store)?;
                 self.sync_web_search(store);
+                self.sync_custom_profiles(store);
+                self.sync_m10_settings_data(store);
+                self.sync_runtime_introspection(store)?;
+                self.sync_extensions_config(store)?;
             }
             WorkbenchTab::Conversation | WorkbenchTab::Terminal => {}
         }
@@ -468,21 +354,28 @@ impl LiliaDesktopApp {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
-        let next = !session.store.inspector_visible().get_untracked();
-        session.store.inspector_visible().set(next);
+        let store = session.store;
+        let next = !store.inspector_visible().get_untracked();
+        store.inspector_visible().set(next);
         if next {
-            if session.store.open_right_cards().get_untracked().is_empty() {
-                let fallback =
-                    fallback_right_card_for_tab(session.store.active_tab().get_untracked());
-                session.store.open_right_cards().set(vec![fallback]);
+            let panel = normalize_right_panel(store.active_right_panel().get_untracked());
+            if store.active_right_panel().get_untracked() != panel {
+                store.active_right_panel().set(panel);
             }
-            self.apply_inspector_width_for_open_cards(session.store);
+            if !store.active_tab().get_untracked().is_full_page() {
+                store.active_tab().set(panel);
+            }
+            self.sync_tab_passive_data(store, panel)?;
+            self.apply_inspector_width_for_tab(store, panel);
+        } else if !store.active_tab().get_untracked().is_full_page() {
+            store.active_tab().set(WorkbenchTab::Conversation);
         }
-        session.store.status_text().set(if next {
-            String::from("Inspector shown")
+        store.status_text().set(if next {
+            String::from("工作台面板已展开")
         } else {
-            String::from("Inspector hidden")
+            String::from("工作台面板已收起")
         });
+        self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;
         Ok(())
     }
@@ -875,124 +768,6 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    pub fn toggle_command_palette(
-        &mut self,
-        window_id: WindowId,
-        cx: &mut AppContext,
-    ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
-            return Ok(());
-        };
-        let store = session.store;
-        let next = !store.command_palette_open().get_untracked();
-        store.command_palette_open().set(next);
-        store.command_palette_query().set(String::new());
-        store.command_palette_selected().set(0);
-        cx.flush_reactive()?;
-        Ok(())
-    }
-
-    pub fn close_command_palette(
-        &mut self,
-        window_id: WindowId,
-        cx: &mut AppContext,
-    ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
-            return Ok(());
-        };
-        let store = session.store;
-        if store.command_palette_open().get_untracked() {
-            store.command_palette_open().set(false);
-            store.command_palette_query().set(String::new());
-            store.command_palette_selected().set(0);
-            cx.flush_reactive()?;
-        }
-        Ok(())
-    }
-
-    pub fn navigate_command_palette(
-        &mut self,
-        window_id: WindowId,
-        cx: &mut AppContext,
-        delta: i32,
-    ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
-            return Ok(());
-        };
-        let store = session.store;
-        if !store.command_palette_open().get_untracked() {
-            return Ok(());
-        }
-        let query = store.command_palette_query().get_untracked();
-        let count = search_palette_actions(&session.registry, &query).len();
-        if count == 0 {
-            store.command_palette_selected().set(0);
-            cx.flush_reactive()?;
-            return Ok(());
-        }
-        let current = store
-            .command_palette_selected()
-            .get_untracked()
-            .min(count - 1);
-        let next = if delta < 0 {
-            if current == 0 { count - 1 } else { current - 1 }
-        } else {
-            (current + 1) % count
-        };
-        store.command_palette_selected().set(next);
-        cx.flush_reactive()?;
-        Ok(())
-    }
-
-    pub fn confirm_command_palette(
-        &mut self,
-        window_id: WindowId,
-        cx: &mut AppContext,
-        context: Option<&RuntimeProgramContext<DesktopMessage>>,
-    ) -> Result<(), DesktopError> {
-        let selected_action = {
-            let Some(session) = self.windows.get(&window_id) else {
-                return Ok(());
-            };
-            let store = session.store;
-            if !store.command_palette_open().get_untracked() {
-                return Ok(());
-            }
-            let query = store.command_palette_query().get_untracked();
-            let items = search_palette_actions(&session.registry, &query);
-            if items.is_empty() {
-                None
-            } else {
-                let idx = store
-                    .command_palette_selected()
-                    .get_untracked()
-                    .min(items.len() - 1);
-                Some(ActionId::new(items[idx].id.clone()))
-            }
-        };
-        if let Some(action_id) = selected_action {
-            self.execute_command_palette_action(window_id, cx, context, &action_id)?;
-        }
-        Ok(())
-    }
-
-    pub fn execute_command_palette_action(
-        &mut self,
-        window_id: WindowId,
-        cx: &mut AppContext,
-        context: Option<&RuntimeProgramContext<DesktopMessage>>,
-        action: &ActionId,
-    ) -> Result<(), DesktopError> {
-        self.close_command_palette(window_id, cx)?;
-        if action.as_str() == ACTION_OPEN_PROJECT {
-            if let Some(ctx) = context {
-                ctx.dispatch(DesktopMessage::PickProjectFolder);
-            }
-            return Ok(());
-        }
-        self.dispatch_window_action(window_id, cx, action)
-    }
-
     pub fn attach_composer_files(
         &mut self,
         window_id: WindowId,
@@ -1310,14 +1085,10 @@ impl LiliaDesktopApp {
         let store = session.store;
         let terminal_card_active = prevent_default
             && store.inspector_visible().get_untracked()
-            && store
-                .open_right_cards()
-                .get_untracked()
-                .contains(&WorkbenchTab::Terminal)
+            && store.active_right_panel().get_untracked() == WorkbenchTab::Terminal
             && store.terminal_subtab().get_untracked() != "agent";
-        if store.active_tab().get_untracked() != WorkbenchTab::Conversation
+        if store.active_tab().get_untracked().is_full_page()
             || terminal_card_active
-            || store.command_palette_open().get_untracked()
             || store.composer_popup_dismissed().get_untracked()
         {
             return Ok(false);
@@ -1415,22 +1186,15 @@ impl LiliaDesktopApp {
 
         if primary {
             match logical.to_ascii_lowercase().as_str() {
-                "k" => {
-                    self.toggle_command_palette(window_id, cx)?;
-                    return Ok(true);
-                }
                 "n" => {
-                    self.close_command_palette(window_id, cx)?;
                     self.dispatch_window_action(window_id, cx, &ActionId::new(ACTION_NEW_TASK))?;
                     return Ok(true);
                 }
                 "b" => {
-                    self.close_command_palette(window_id, cx)?;
                     self.toggle_sidebar(window_id, cx)?;
                     return Ok(true);
                 }
                 "\\" => {
-                    self.close_command_palette(window_id, cx)?;
                     self.toggle_inspector(window_id, cx)?;
                     return Ok(true);
                 }
@@ -1446,41 +1210,15 @@ impl LiliaDesktopApp {
                     }
                 }
                 "v" => {
-                    let on_conversation = self.windows.get(&window_id).is_some_and(|s| {
-                        !s.store.command_palette_open().get_untracked()
-                            && s.store.active_tab().get_untracked() == WorkbenchTab::Conversation
-                    });
+                    let on_conversation = self
+                        .windows
+                        .get(&window_id)
+                        .is_some_and(|s| !s.store.active_tab().get_untracked().is_full_page());
                     if on_conversation && self.paste_clipboard_attachments(window_id, cx)? {
                         return Ok(true);
                     }
                 }
                 _ => {}
-            }
-        }
-
-        let palette_open = self
-            .windows
-            .get(&window_id)
-            .is_some_and(|s| s.store.command_palette_open().get_untracked());
-        if palette_open {
-            match logical {
-                "Escape" => {
-                    self.close_command_palette(window_id, cx)?;
-                    return Ok(true);
-                }
-                "ArrowDown" => {
-                    self.navigate_command_palette(window_id, cx, 1)?;
-                    return Ok(true);
-                }
-                "ArrowUp" => {
-                    self.navigate_command_palette(window_id, cx, -1)?;
-                    return Ok(true);
-                }
-                "Enter" => {
-                    self.confirm_command_palette(window_id, cx, context)?;
-                    return Ok(true);
-                }
-                _ => return Ok(false),
             }
         }
 
@@ -1973,16 +1711,10 @@ impl LiliaDesktopApp {
             }
         }
 
-        initial.overview_changes_expanded =
-            !initial.git_entries.is_empty() || !initial.diff_files.is_empty();
-        initial.overview_live_expanded = !initial.terminal_records.is_empty()
-            || !initial.subagents.is_empty()
-            || !initial.browser_tabs.is_empty()
-            || !initial.browser_host_requests.is_empty();
-        initial.overview_outputs_expanded = !initial.domain_items.is_empty();
-        initial.overview_context_expanded = true;
         if !initial.browser_host_requests.is_empty() {
             initial.inspector_visible = true;
+            initial.active_right_panel = WorkbenchTab::Browser;
+            initial.active_tab = WorkbenchTab::Browser;
         }
 
         Ok(initial)
@@ -2174,7 +1906,6 @@ impl LiliaDesktopApp {
         if project_switched || store.active_tab().get_untracked() == WorkbenchTab::Files {
             self.sync_workspace_files_with_projects(store, &projects, &active_project_id);
         }
-        Self::sync_overview_auto_expand(store, task_switched);
 
         let next_status = status_override.unwrap_or_else(|| {
             build_ready_status(mode, projects.len(), tasks.len(), provider_ready)
@@ -2204,40 +1935,7 @@ impl LiliaDesktopApp {
 
         let domain = self.harness.domain_summary()?;
         Self::apply_domain_summary(store, &domain);
-        Self::sync_overview_auto_expand(store, false);
         Ok(())
-    }
-
-    pub(super) fn sync_overview_auto_expand(store: Store<WorkbenchStore>, reset_empty: bool) {
-        let has_changes = !store.git_entries().is_empty() || !store.diff_files().is_empty();
-        if has_changes {
-            if !store.overview_changes_expanded().get_untracked() {
-                store.overview_changes_expanded().set(true);
-            }
-        } else if reset_empty && store.overview_changes_expanded().get_untracked() {
-            store.overview_changes_expanded().set(false);
-        }
-
-        let has_live = !store.terminal_records().is_empty()
-            || !store.subagents().is_empty()
-            || !store.browser_tabs().is_empty()
-            || !store.browser_host_requests().is_empty();
-        if has_live {
-            if !store.overview_live_expanded().get_untracked() {
-                store.overview_live_expanded().set(true);
-            }
-        } else if reset_empty && store.overview_live_expanded().get_untracked() {
-            store.overview_live_expanded().set(false);
-        }
-
-        let has_outputs = !store.domain_items().is_empty();
-        if has_outputs {
-            if !store.overview_outputs_expanded().get_untracked() {
-                store.overview_outputs_expanded().set(true);
-            }
-        } else if reset_empty && store.overview_outputs_expanded().get_untracked() {
-            store.overview_outputs_expanded().set(false);
-        }
     }
 
     pub(super) fn apply_domain_summary(store: Store<WorkbenchStore>, domain: &DomainSummary) {

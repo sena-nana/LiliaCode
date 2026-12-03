@@ -17,57 +17,55 @@ use nana_ui::runtime::{
 use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
 use nana_ui::{ButtonKind, CardKind, UI_METRICS};
 
-use crate::actions::{ACTION_MODE_CODE, ACTION_NEW_TASK, action_id_for_mode};
+use crate::actions::action_id_for_mode;
 use crate::composer::{
     active_mention_query, format_attachment_size, match_workspace_mentions, matching_slash_commands,
 };
 use crate::panels::{
-    CHAT_CONTENT_MAX_WIDTH, build_composer_status_bar, build_plugins_view, build_right_rail,
-    build_settings_view, build_timeline_row, composer_card, composer_send_button,
-    flatten_composer_textarea, vertical_fill_scroll,
+    CHAT_CONTENT_MAX_WIDTH, build_composer_status_bar, build_right_rail, build_settings_view,
+    build_timeline_row, composer_card, composer_send_button, flatten_composer_textarea,
+    vertical_fill_scroll,
 };
 use crate::store::{
     ApprovalRowStoreFields, ComposerAttachmentRowStoreFields, SettingsSection, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkbenchTab, mode_label_zh,
+    WorkbenchStoreStoreFields, WorkbenchTab, has_blocking_interaction, mode_label_zh,
 };
 use crate::timeline::TimelineEntryRow;
 use crate::view::{DesktopMessage, INSPECTOR_MAX_WIDTH_PX, INSPECTOR_MIN_WIDTH_PX};
 
 pub fn build_center_stage(store: Store<WorkbenchStore>) -> impl IntoView {
     dynamic(
-        move || match store.active_tab().get() {
-            WorkbenchTab::Settings => 1u8,
-            WorkbenchTab::Plugins => 2u8,
-            _ => 0u8,
-        },
-        move |page| match page {
-            1 => build_settings_view(store).into_any(),
-            2 => build_plugins_view(store).into_any(),
-            _ => widget(
-                Stack::fill_row(0.0)
-                    .min_width(LengthSpec::Px(0.0))
-                    .min_height(LengthSpec::Px(0.0)),
-            )
-            .children((
-                build_conversation_canvas(store),
-                when(
-                    move || store.inspector_visible().get(),
-                    move || {
-                        widget(
-                            Stack::row(0.0)
-                                .align(AlignSpec::Stretch)
-                                .height(LengthSpec::Fill)
-                                .shrink(0.0)
-                                .min_height(LengthSpec::Px(0.0)),
-                        )
-                        .children((
-                            build_inspector_resize_handle(store),
-                            build_right_rail(store),
-                        ))
-                    },
-                ),
-            ))
-            .into_any(),
+        move || store.active_tab().get() == WorkbenchTab::Settings,
+        move |is_settings| {
+            if *is_settings {
+                build_settings_view(store).into_any()
+            } else {
+                widget(
+                    Stack::fill_row(0.0)
+                        .min_width(LengthSpec::Px(0.0))
+                        .min_height(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    build_conversation_canvas(store),
+                    when(
+                        move || store.inspector_visible().get(),
+                        move || {
+                            widget(
+                                Stack::row(0.0)
+                                    .align(AlignSpec::Stretch)
+                                    .height(LengthSpec::Fill)
+                                    .shrink(0.0)
+                                    .min_height(LengthSpec::Px(0.0)),
+                            )
+                            .children((
+                                build_inspector_resize_handle(store),
+                                build_right_rail(store),
+                            ))
+                        },
+                    ),
+                ))
+                .into_any()
+            }
         },
     )
     .grow()
@@ -78,11 +76,10 @@ fn build_inspector_resize_handle(store: Store<WorkbenchStore>) -> impl IntoView 
     let dragging = signal(false);
     let drag_start_width = Arc::new(Mutex::new(store.inspector_width_px().get_untracked() as f32));
 
-    let grip_bar = widget(
+    let border_line = widget(
         Stack::column(0.0)
-            .width(LengthSpec::Px(2.0))
-            .height(LengthSpec::Px(48.0))
-            .radius_px(1.0)
+            .width(LengthSpec::Px(1.0))
+            .height(LengthSpec::Fill)
             .surface(SemanticColorRole::BorderSoft),
     )
     .bind(move |bar| {
@@ -99,7 +96,7 @@ fn build_inspector_resize_handle(store: Store<WorkbenchStore>) -> impl IntoView 
         Stack::fill_column(0.0)
             .align(AlignSpec::Center)
             .justify(JustifySpec::Center)
-            .width(LengthSpec::Px(10.0))
+            .width(LengthSpec::Px(6.0))
             .shrink(0.0)
             .min_height(LengthSpec::Px(0.0))
             .hittable()
@@ -107,7 +104,7 @@ fn build_inspector_resize_handle(store: Store<WorkbenchStore>) -> impl IntoView 
                 layout.cursor = Some(CursorSpec::EwResize);
             }),
     )
-    .children(grip_bar)
+    .children(border_line)
     .on(move |event: &PointerHoverChanged| {
         hovered.set_if_changed(event.hovered);
     })
@@ -146,7 +143,7 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
         move |is_empty| {
             if *is_empty {
                 widget(
-                    Stack::fill_column(space::PAGE_TIGHT)
+                    Stack::fill_column(space::XL)
                         .align(AlignSpec::Center)
                         .justify(JustifySpec::Center)
                         .width(LengthSpec::Percent(100.0))
@@ -163,7 +160,6 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
                     build_plan_review_section(store),
                     build_ask_user_section(store),
                     build_composer_block(store),
-                    build_starter_card_group(store),
                 ))
                 .into_any()
             } else {
@@ -201,34 +197,27 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
     .children(body)
 }
 
-fn conversation_headline() -> Text {
-    let mut text = Text::new("今天想推进什么任务？").color(SemanticColorRole::Text);
-    let layout = Arc::make_mut(&mut text.style.layout);
-    layout.font_size = Some(26.0);
-    layout.font_weight = Some(500);
-    layout.line_height = Some(LineHeightSpec::Relative(1.25));
-    layout.width = Some(LengthSpec::Percent(100.0));
-    layout.max_width = Some(LengthSpec::Px(680.0));
-    text.style.text_horizontal_alignment = TextHorizontalAlignment::Center;
-    text
-}
-
 fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoView {
-    let brand_badge = widget(
-        Stack::column(0.0)
-            .align(AlignSpec::Center)
-            .justify(JustifySpec::Center)
-            .width(LengthSpec::Px(36.0))
-            .height(LengthSpec::Px(36.0))
-            .surface(SemanticColorRole::AccentSoft)
-            .border(SemanticColorRole::BorderSoft, 1.0)
-            .radius(RadiusTier::Md),
-    )
-    .children(widget(
-        IconGlyph::new(tabler::SPARKLES)
-            .size(18.0)
-            .role(SemanticColorRole::Accent),
-    ));
+    let headline = widget({
+        let mut t = Text::new("")
+            .role(TypeRole::Heading)
+            .weight(TextWeight::Medium)
+            .color(SemanticColorRole::Text);
+        let layout = Arc::make_mut(&mut t.style.layout);
+        layout.font_size = Some(22.0);
+        layout.line_height = Some(LineHeightSpec::Relative(1.3));
+        layout.width = Some(LengthSpec::Percent(100.0));
+        layout.max_width = Some(LengthSpec::Px(640.0));
+        t.style.text_horizontal_alignment = TextHorizontalAlignment::Center;
+        t
+    })
+    .value(move || {
+        if let Some(project) = active_project_name(store) {
+            format!("在 {project} 中开始新任务")
+        } else {
+            String::from("今天想推进什么任务？")
+        }
+    });
 
     let subtitle = widget({
         let mut t = Text::new("")
@@ -238,231 +227,22 @@ fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoView {
         t
     })
     .value(move || {
-        let mode = mode_label_zh(&store.active_mode().get());
-        if let Some(project) = active_project_name(store) {
-            format!("{mode}模式 · 当前项目 {project}")
+        let active_profile = store.active_profile_name().get();
+        let mode = if active_profile.is_empty() {
+            format!("{}模式", mode_label_zh(&store.active_mode().get()))
         } else {
-            format!("{mode}模式 · 输入任务或从下方卡片快速开始")
-        }
+            format!("配置 {active_profile}")
+        };
+        format!("{mode} · 输入 @ 引用文件，输入 / 使用命令")
     });
 
     widget(
-        Stack::column(space::XS)
+        Stack::column(space::XXS)
             .align(AlignSpec::Center)
             .width(LengthSpec::Percent(100.0))
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((brand_badge, widget(conversation_headline()), subtitle))
-}
-
-fn starter_card_frame() -> Card {
-    let mut card = Card::new().kind(CardKind::Surface).padding(0.0);
-    card.style.background = Some(SemanticColorRole::Surface);
-    card.style.border = Some(SemanticColorRole::BorderSoft);
-    let layout = Arc::make_mut(&mut card.style.layout);
-    layout.direction = Some(FlexDirection::Column);
-    layout.align_items = AlignSpec::Stretch;
-    layout.flex_grow = Some(1.0);
-    layout.flex_shrink = Some(1.0);
-    layout.flex_basis = Some(LengthSpec::Px(0.0));
-    layout.min_width = Some(LengthSpec::Px(0.0));
-    layout.border_width = Some(1.0);
-    layout.border_radius = Some(UI_METRICS.radius_lg);
-    card
-}
-
-fn starter_card_button() -> Button {
-    let mut button = Button::new("")
-        .kind(ButtonKind::Ghost)
-        .content_align(TextHorizontalAlignment::Start);
-    button.style.control_height = None;
-    button.style.control_padding_x = None;
-    let layout = Arc::make_mut(&mut button.style.layout);
-    layout.border_width = Some(0.0);
-    layout.direction = Some(FlexDirection::Column);
-    layout.width = Some(LengthSpec::Percent(100.0));
-    layout.min_width = Some(LengthSpec::Px(0.0));
-    layout.flex_grow = Some(1.0);
-    layout.align_items = AlignSpec::Stretch;
-    layout.justify_content = JustifySpec::Start;
-    layout.padding_left = Some(LengthSpec::Px(space::XXXL));
-    layout.padding_right = Some(LengthSpec::Px(space::XXXL));
-    layout.padding_top = Some(LengthSpec::Px(space::XXL));
-    layout.padding_bottom = Some(LengthSpec::Px(space::XXL));
-    layout.gap = Some(LengthSpec::Px(space::SM));
-    layout.border_radius = Some(UI_METRICS.radius_lg);
-    layout.white_space = WhiteSpaceSpec::Normal;
-    button
-}
-
-fn starter_card(
-    icon_fn: impl Fn() -> (Icon, SemanticColorRole) + Send + Sync + 'static,
-    title_fn: impl Fn() -> String + Send + Sync + 'static,
-    hint_fn: impl Fn() -> String + Send + Sync + 'static,
-    make_msg: impl Fn() -> DesktopMessage + Send + Sync + 'static,
-) -> impl IntoView {
-    let title_for_name = Arc::new(title_fn);
-    let title_for_text = Arc::clone(&title_for_name);
-
-    let icon_badge = widget(
-        Stack::column(0.0)
-            .align(AlignSpec::Center)
-            .justify(JustifySpec::Center)
-            .width(LengthSpec::Px(28.0))
-            .height(LengthSpec::Px(28.0))
-            .surface(SemanticColorRole::Subtle)
-            .border(SemanticColorRole::BorderSoft, 1.0)
-            .radius(RadiusTier::Sm),
-    )
-    .children(
-        widget(IconGlyph::new(tabler::FOLDER_OPEN).size(15.0)).bind(move |glyph| {
-            let (icon, role) = icon_fn();
-            glyph.icon = icon;
-            glyph.style.foreground = Some(role);
-        }),
-    );
-
-    let top_row = widget(
-        Stack::bar(space::XS)
-            .align(AlignSpec::Center)
-            .width(LengthSpec::Fill)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((
-        icon_badge,
-        widget(Stack::spacer()),
-        widget(
-            IconGlyph::new(tabler::CHEVRON_RIGHT)
-                .size(14.0)
-                .role(SemanticColorRole::Faint),
-        ),
-    ));
-
-    let title_view = widget(
-        Text::new("")
-            .role(TypeRole::Body)
-            .weight(TextWeight::Semibold)
-            .color(SemanticColorRole::Text),
-    )
-    .value(move || title_for_text());
-
-    let hint_view = widget({
-        let mut hint = Text::new("")
-            .role(TypeRole::Hint)
-            .color(SemanticColorRole::Muted);
-        let layout = Arc::make_mut(&mut hint.style.layout);
-        layout.width = Some(LengthSpec::Percent(100.0));
-        layout.min_width = Some(LengthSpec::Px(0.0));
-        hint
-    })
-    .value(hint_fn);
-
-    let content = widget(
-        Stack::column(space::XS)
-            .width(LengthSpec::Fill)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((top_row, title_view, hint_view));
-
-    widget(starter_card_frame()).children(
-        widget(starter_card_button())
-            .bind(move |button| {
-                button.accessible_name = title_for_name();
-            })
-            .children(content)
-            .on_cx(move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(make_msg());
-            }),
-    )
-}
-
-fn build_starter_card_group(store: Store<WorkbenchStore>) -> impl IntoView {
-    let open_project_card = starter_card(
-        || (tabler::FOLDER_OPEN, SemanticColorRole::Muted),
-        || String::from("打开本地项目"),
-        || String::from("选择或切换本地代码仓库"),
-        || DesktopMessage::PickProjectFolder,
-    );
-
-    let code_mode_card = starter_card(
-        move || {
-            let role = if store.active_mode().get() == LiliaMode::Code.as_str() {
-                SemanticColorRole::Accent
-            } else {
-                SemanticColorRole::Muted
-            };
-            (tabler::CODE, role)
-        },
-        move || {
-            if store.active_mode().get() == LiliaMode::Code.as_str() {
-                String::from("代码模式已启用")
-            } else {
-                String::from("切换代码模式")
-            }
-        },
-        move || {
-            if store.active_mode().get() == LiliaMode::Code.as_str() {
-                String::from("编码、Git 差异与终端工具已就绪")
-            } else {
-                String::from("启用编码、Git 差异与终端工具")
-            }
-        },
-        || DesktopMessage::DispatchAction(ActionId::new(ACTION_MODE_CODE)),
-    );
-
-    let provider_or_new_task_card = starter_card(
-        move || {
-            if store.provider_ready().get() {
-                (tabler::MESSAGE_PLUS, SemanticColorRole::Muted)
-            } else {
-                (tabler::KEY, SemanticColorRole::Warning)
-            }
-        },
-        move || {
-            if store.provider_ready().get() {
-                String::from("新建会话")
-            } else {
-                String::from("配置模型服务")
-            }
-        },
-        move || {
-            if store.provider_ready().get() {
-                String::from("在当前工作区开启新对话任务")
-            } else {
-                String::from("添加 OpenAI / Anthropic / DeepSeek 接口")
-            }
-        },
-        move || {
-            if store.provider_ready().get_untracked() {
-                DesktopMessage::DispatchAction(ActionId::new(ACTION_NEW_TASK))
-            } else {
-                DesktopMessage::SelectSettingsSection(SettingsSection::Providers)
-            }
-        },
-    );
-
-    let cards_row = widget(
-        Stack::row(space::XL)
-            .align(AlignSpec::Stretch)
-            .width(LengthSpec::Percent(100.0))
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((open_project_card, code_mode_card, provider_or_new_task_card));
-
-    let caption = widget(
-        Text::new("快速开始")
-            .role(TypeRole::Hint)
-            .weight(TextWeight::Medium)
-            .color(SemanticColorRole::Muted),
-    );
-
-    widget(
-        Stack::column(space::MD)
-            .width(LengthSpec::Percent(100.0))
-            .max_width(CHAT_CONTENT_MAX_WIDTH)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((caption, cards_row))
+    .children((headline, subtitle))
 }
 
 fn timeline_entry_key(row: &TimelineEntryRow) -> (String, u64) {
@@ -575,19 +355,30 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
                 },
             );
 
-            let body = widget(
+            let stream_inner = widget(
                 Stack::column(space::XS)
-                    .grow(1.0)
-                    .shrink(1.0)
-                    .width(LengthSpec::Px(0.0))
+                    .width(LengthSpec::Fill)
                     .min_width(LengthSpec::Px(0.0)),
             )
             .children((status_line, reasoning_block, reply_text));
+
+            let body = widget(
+                Stack::column(0.0)
+                    .grow(1.0)
+                    .shrink(1.0)
+                    .width(LengthSpec::Px(0.0))
+                    .min_width(LengthSpec::Px(0.0))
+                    .with_layout(|layout| {
+                        layout.max_height = Some(LengthSpec::Px(340.0));
+                    }),
+            )
+            .children(widget(vertical_fill_scroll("实时回复")).children(stream_inner));
 
             widget(
                 Stack::row(0.0)
                     .align(AlignSpec::Start)
                     .width(LengthSpec::Fill)
+                    .shrink(1.0)
                     .padding_xy(0.0, space::SM)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -775,17 +566,20 @@ fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                     layout.min_width = Some(LengthSpec::Px(0.0));
                                 }
                                 widget(
-                                    Stack::column(0.0)
+                                    Stack::fill_column(0.0)
+                                        .grow(0.0)
+                                        .shrink(1.0)
                                         .width(LengthSpec::Fill)
                                         .min_width(LengthSpec::Px(0.0))
                                         .with_layout(|layout| {
-                                            layout.max_height = Some(LengthSpec::Px(180.0));
-                                            layout.overflow_y = OverflowSpec::Hidden;
+                                            layout.max_height = Some(LengthSpec::Px(220.0));
                                         }),
                                 )
-                                .children(widget(
-                                    NativeMarkdown::parse(&plan.plan_markdown).style(md_style),
-                                ))
+                                .children(
+                                    widget(vertical_fill_scroll("计划内容")).children(widget(
+                                        NativeMarkdown::parse(&plan.plan_markdown).style(md_style),
+                                    )),
+                                )
                             });
 
                             let risks_view = (!plan.risks.is_empty()).then(|| {
@@ -1088,25 +882,13 @@ fn model_chip_label(store: Store<WorkbenchStore>) -> String {
 fn build_quick_action_menu() -> impl IntoView {
     widget(
         ActionMenu::new()
-            .trigger_icon(tabler::PLUS, "快捷操作")
+            .trigger_icon(tabler::PLUS, "附件与会话操作")
             .bare_trigger(true)
             .compact_trigger(true)
             .placement(PopoverPlacement::Top)
-            .width(220.0),
+            .width(210.0),
     )
     .children((
-        widget(ActionMenuItem::new("打开本地项目").leading(tabler::FOLDER_OPEN)).on_cx(
-            |_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::PickProjectFolder);
-            },
-        ),
-        widget(ActionMenuItem::new("新建会话").leading(tabler::MESSAGE_PLUS)).on_cx(
-            |_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::DispatchAction(ActionId::new(
-                    ACTION_NEW_TASK,
-                )));
-            },
-        ),
         widget(ActionMenuItem::new("添加文件或图片附件").leading(tabler::PAPERCLIP)).on_cx(
             |_, _: &Activate, cx| {
                 cx.dispatch_program_all(DesktopMessage::PickComposerAttachments);
@@ -1115,22 +897,6 @@ fn build_quick_action_menu() -> impl IntoView {
         widget(ActionMenuItem::new("粘贴剪贴板图片").leading(tabler::CLIPBOARD)).on_cx(
             |_, _: &Activate, cx| {
                 cx.dispatch_program_all(DesktopMessage::PasteClipboardAttachments);
-            },
-        ),
-        widget(ActionMenuItem::new("浏览项目文件").leading(tabler::FILES)).on_cx(
-            |_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::OpenActivityDetail {
-                    tab: WorkbenchTab::Files,
-                    focus_id: None,
-                });
-            },
-        ),
-        widget(ActionMenuItem::new("查看代码变更").leading(tabler::FILE_DIFF)).on_cx(
-            |_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::OpenActivityDetail {
-                    tab: WorkbenchTab::Diff,
-                    focus_id: None,
-                });
             },
         ),
         widget(ActionMenuItem::new("压缩上下文").leading(tabler::PACKAGE)).on_cx(
@@ -1147,33 +913,87 @@ fn build_quick_action_menu() -> impl IntoView {
 }
 
 fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
-    widget(
-        ActionMenu::new()
-            .bare_trigger(true)
-            .placement(PopoverPlacement::Top)
-            .width(240.0),
+    dynamic(
+        move || store.custom_profiles().get(),
+        move |profiles| {
+            let profiles = profiles.clone();
+            widget(
+                ActionMenu::new()
+                    .bare_trigger(true)
+                    .placement(PopoverPlacement::Top)
+                    .width(248.0),
+            )
+            .label(move || {
+                let active_profile = store.active_profile_name().get();
+                if active_profile.is_empty() {
+                    Arc::<str>::from(format!("{} ▾", mode_label_zh(&store.active_mode().get())))
+                } else {
+                    Arc::<str>::from(format!("{active_profile} ▾"))
+                }
+            })
+            .with(move |menu| {
+                for mode in LiliaMode::ALL {
+                    let action_id = ActionId::new(action_id_for_mode(mode));
+                    let mode_id = mode.as_str();
+                    let label = mode_label_zh(mode_id);
+                    menu.add(
+                        widget(
+                            ActionMenuItem::new(label)
+                                .leading(mode_icon(mode))
+                                .hint(mode_hint_zh(mode)),
+                        )
+                        .bind(move |item| {
+                            let is_selected = store.active_profile_name().get().is_empty()
+                                && store.active_mode().get() == mode_id;
+                            item.mark = MenuItemMark::Radio(is_selected);
+                        })
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::DispatchAction(
+                                action_id.clone(),
+                            ));
+                        }),
+                    );
+                }
+
+                for profile in &profiles {
+                    let profile_name = profile.name.clone();
+                    let activate_name = profile_name.clone();
+                    let base_label = mode_label_zh(&profile.base_mode);
+                    let hint = if profile.instruction_preview.trim().is_empty() {
+                        format!("基于{base_label}模式")
+                    } else {
+                        format!("基于{base_label} · {}", profile.instruction_preview)
+                    };
+                    menu.add(
+                        widget(
+                            ActionMenuItem::new(profile_name.clone())
+                                .leading(tabler::ADJUSTMENTS)
+                                .hint(hint),
+                        )
+                        .bind(move |item| {
+                            item.mark = MenuItemMark::Radio(
+                                store.active_profile_name().get() == profile_name,
+                            );
+                        })
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::ActivateCustomProfile(
+                                activate_name.clone(),
+                            ));
+                        }),
+                    );
+                }
+
+                menu.add(
+                    widget(ActionMenuItem::new("管理自定义配置...").leading(tabler::SETTINGS))
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::SelectSettingsSection(
+                                SettingsSection::Profiles,
+                            ));
+                        }),
+                );
+            })
+        },
     )
-    .label(move || Arc::<str>::from(format!("{} ▾", mode_label_zh(&store.active_mode().get()))))
-    .with(|menu| {
-        for mode in LiliaMode::ALL {
-            let action_id = ActionId::new(action_id_for_mode(mode));
-            let mode_id = mode.as_str();
-            let label = mode_label_zh(mode_id);
-            menu.add(
-                widget(
-                    ActionMenuItem::new(label)
-                        .leading(mode_icon(mode))
-                        .hint(mode_hint_zh(mode)),
-                )
-                .bind(move |item| {
-                    item.mark = MenuItemMark::Radio(store.active_mode().get() == mode_id);
-                })
-                .on_cx(move |_, _: &Activate, cx| {
-                    cx.dispatch_program_all(DesktopMessage::DispatchAction(action_id.clone()));
-                }),
-            );
-        }
-    })
 }
 
 fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -1598,6 +1418,33 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
         },
     );
 
+    let blocking_banner = when(
+        move || has_blocking_interaction(store),
+        move || {
+            widget(
+                Stack::bar(space::XS)
+                    .padding_xy(space::MD, space::XS)
+                    .surface(SemanticColorRole::Subtle)
+                    .border(SemanticColorRole::BorderSoft, 1.0)
+                    .radius(RadiusTier::Sm)
+                    .align(AlignSpec::Center)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                widget(
+                    IconGlyph::new(tabler::ALERT_CIRCLE)
+                        .size(14.0)
+                        .role(SemanticColorRole::Warning),
+                ),
+                widget(
+                    Text::new("请先处理上方待确认项后再发送新消息")
+                        .role(TypeRole::Hint)
+                        .color(SemanticColorRole::Muted),
+                ),
+            ))
+        },
+    );
+
     let attachments_row = build_composer_attachments_row(store);
 
     let prompt_area = widget(flatten_composer_textarea(
@@ -1613,18 +1460,10 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
             store.composer_popup_selected().set(0);
         }
     })
-    .on_cx(|_, _: &TextSubmitted, cx| {
-        cx.dispatch_program_all(DesktopMessage::SubmitPrompt);
-    });
-
-    let attach_btn = widget(
-        IconButton::new(tabler::PAPERCLIP, "添加附件")
-            .kind(ButtonKind::Text)
-            .size(ControlSize::Small)
-            .with_tooltip("添加文件或图片附件"),
-    )
-    .on_cx(|_, _: &Activate, cx| {
-        cx.dispatch_program_all(DesktopMessage::PickComposerAttachments);
+    .on_cx(move |_, _: &TextSubmitted, cx| {
+        if !crate::store::has_blocking_interaction_untracked(store) {
+            cx.dispatch_program_all(DesktopMessage::SubmitPrompt);
+        }
     });
 
     let plan_toggle_btn = widget(
@@ -1654,7 +1493,6 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     let left_controls = widget(Stack::row(space::XXS).align(AlignSpec::Center).shrink(0.0))
         .children((
             build_quick_action_menu(),
-            attach_btn,
             build_mode_picker_menu(store),
             plan_toggle_btn,
         ));
@@ -1683,8 +1521,9 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
                 widget(composer_send_button())
                     .flex_shrink(0.0)
                     .disabled(move || {
-                        store.draft_prompt().get().trim().is_empty()
-                            && store.composer_attachments().is_empty()
+                        has_blocking_interaction(store)
+                            || (store.draft_prompt().get().trim().is_empty()
+                                && store.composer_attachments().is_empty())
                     })
                     .on_cx(|_, _: &Activate, cx| {
                         cx.dispatch_program_all(DesktopMessage::SubmitPrompt);
@@ -1716,6 +1555,7 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
         .children((
             drop_banner,
             edit_banner,
+            blocking_banner,
             attachments_row,
             prompt_area,
             toolbar,

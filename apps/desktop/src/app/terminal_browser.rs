@@ -123,13 +123,16 @@ impl LiliaDesktopApp {
         if store.browser_host_requests().get_untracked() != requests {
             store.browser_host_requests().set(requests);
         }
-        if has_host_requests {
-            if !store.overview_live_expanded().get_untracked() {
-                store.overview_live_expanded().set(true);
+        if has_host_requests && !store.active_tab().get_untracked().is_full_page() {
+            if store.active_right_panel().get_untracked() != crate::store::WorkbenchTab::Browser {
+                store
+                    .active_right_panel()
+                    .set(crate::store::WorkbenchTab::Browser);
             }
-            if !store.active_tab().get_untracked().is_full_page()
-                && !store.inspector_visible().get_untracked()
-            {
+            if store.active_tab().get_untracked() != crate::store::WorkbenchTab::Browser {
+                store.active_tab().set(crate::store::WorkbenchTab::Browser);
+            }
+            if !store.inspector_visible().get_untracked() {
                 store.inspector_visible().set(true);
             }
         }
