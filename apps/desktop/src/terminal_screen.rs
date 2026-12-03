@@ -4,6 +4,8 @@ use nana_ui::runtime::{
     TerminalCell, TerminalCursor, TerminalCursorShape, TerminalPosition, TerminalScreen,
 };
 
+const MAX_ANSI_PARSE_BYTES: usize = 32 * 1024;
+
 #[derive(Clone, Copy, Debug, Default)]
 struct CellStyle {
     fg: Option<[f32; 4]>,
@@ -15,6 +17,22 @@ struct CellStyle {
     inverse: bool,
 }
 
+fn tail_ansi_slice(raw: &str) -> &str {
+    if raw.len() <= MAX_ANSI_PARSE_BYTES {
+        return raw;
+    }
+    let mut start = raw.len() - MAX_ANSI_PARSE_BYTES;
+    while start < raw.len() && !raw.is_char_boundary(start) {
+        start += 1;
+    }
+    let candidate = &raw[start..];
+    if let Some(nl) = candidate.find('\n') {
+        &candidate[nl + 1..]
+    } else {
+        candidate
+    }
+}
+
 /// Converts raw PTY scrollback text (including common ANSI/VT100 SGR, cursor,
 /// erase, and OSC sequences) into a retained NanaUI [`TerminalScreen`].
 pub fn parse_ansi_to_terminal_screen(raw: &str, cols: u16, rows: u16) -> TerminalScreen {
@@ -22,11 +40,14 @@ pub fn parse_ansi_to_terminal_screen(raw: &str, cols: u16, rows: u16) -> Termina
     let rows = rows.clamp(6, 120);
     let cols_usize = usize::from(cols);
     let rows_usize = usize::from(rows);
+    let raw = tail_ansi_slice(raw);
 
     let mut lines: Vec<Vec<TerminalCell>> = vec![vec![TerminalCell::default(); cols_usize]];
     let mut row: usize = 0;
     let mut col: usize = 0;
     let mut style = CellStyle::default();
+    let mut cursor_visible = true;
+    let mut saved_main_screen: Option<(Vec<Vec<TerminalCell>>, usize, usize)> = None;
 
     let bytes = raw.as_bytes();
     let mut i = 0;
@@ -53,8 +74,16 @@ pub fn parse_ansi_to_terminal_screen(raw: &str, cols: u16, rows: u16) -> Termina
                             let final_byte = bytes[i];
                             i += 1;
                             apply_csi(
-                                params, final_byte, cols_usize, rows_usize, &mut lines, &mut row,
-                                &mut col, &mut style,
+                                params,
+                                final_byte,
+                                cols_usize,
+                                rows_usize,
+                                &mut lines,
+                                &mut row,
+                                &mut col,
+                                &mut style,
+                                &mut cursor_visible,
+                                &mut saved_main_screen,
                             );
                         }
                     }
@@ -163,7 +192,7 @@ pub fn parse_ansi_to_terminal_screen(raw: &str, cols: u16, rows: u16) -> Termina
                 column: cursor_col,
             },
             shape: TerminalCursorShape::Bar,
-            visible: true,
+            visible: cursor_visible,
         }),
         application_cursor: false,
         bracketed_paste: false,
@@ -209,7 +238,10 @@ fn apply_csi(
     row: &mut usize,
     col: &mut usize,
     style: &mut CellStyle,
+    cursor_visible: &mut bool,
+    saved_main_screen: &mut Option<(Vec<Vec<TerminalCell>>, usize, usize)>,
 ) {
+    let is_private = params.starts_with('?');
     let clean = params.trim_start_matches(['?', '>', '!']);
     let nums: Vec<u16> = if clean.is_empty() {
         Vec::new()
@@ -365,6 +397,37 @@ fn apply_csi(
             let target = usize::from(nums.first().copied().unwrap_or(1).saturating_sub(1));
             *col = target.min(cols.saturating_sub(1));
         }
+        b'h' | b'l' if is_private => {
+            let enable = final_byte == b'h';
+            for &mode in &nums {
+                match mode {
+                    1049 | 47 | 1047 => {
+                        if enable {
+                            if saved_main_screen.is_none() {
+                                *saved_main_screen = Some((std::mem::take(lines), *row, *col));
+                            }
+                            *lines = vec![vec![TerminalCell::default(); cols]];
+                            *row = 0;
+                            *col = 0;
+                        } else if let Some((main_lines, main_row, main_col)) =
+                            saved_main_screen.take()
+                        {
+                            *lines = main_lines;
+                            *row = main_row;
+                            *col = main_col;
+                            ensure_row(lines, row, cols);
+                        } else {
+                            lines.clear();
+                            lines.push(vec![TerminalCell::default(); cols]);
+                            *row = 0;
+                            *col = 0;
+                        }
+                    }
+                    25 => *cursor_visible = enable,
+                    _ => {}
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -492,6 +555,39 @@ mod tests {
         assert!(
             first_cell.foreground.is_some(),
             "expected cyan SGR foreground color on final tail cell"
+        );
+    }
+
+    #[test]
+    fn parse_ansi_bounds_tail_and_handles_alt_screen_and_cursor_visibility() {
+        let huge_prefix = format!("{}\n", "X".repeat(40_000));
+        let raw_alt = format!("{huge_prefix}MAIN_LINE\r\n\x1b[?1049hALT_CONTENT\x1b[?25l");
+        let alt_screen = parse_ansi_to_terminal_screen(&raw_alt, 80, 24);
+        assert!(
+            !alt_screen.cursor.expect("cursor").visible,
+            "CSI ?25l must hide cursor"
+        );
+        let alt_text: Vec<String> = (0..24).map(|r| screen_row_text(&alt_screen, r)).collect();
+        assert!(
+            alt_text.iter().any(|l| l.contains("ALT_CONTENT")),
+            "expected alt-screen content: {alt_text:?}"
+        );
+        assert!(
+            !alt_text.iter().any(|l| l.contains("MAIN_LINE")),
+            "alt-screen should isolate from main buffer: {alt_text:?}"
+        );
+
+        let raw_restored = format!("{raw_alt}\x1b[?1049l\x1b[?25hAFTER_MAIN");
+        let restored = parse_ansi_to_terminal_screen(&raw_restored, 80, 24);
+        assert!(
+            restored.cursor.expect("cursor").visible,
+            "CSI ?25h must show cursor"
+        );
+        let restored_text: Vec<String> = (0..24).map(|r| screen_row_text(&restored, r)).collect();
+        assert!(
+            restored_text.iter().any(|l| l.contains("MAIN_LINE"))
+                && restored_text.iter().any(|l| l.contains("AFTER_MAIN")),
+            "expected restored main screen plus trailing output: {restored_text:?}"
         );
     }
 }

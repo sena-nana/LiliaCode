@@ -172,12 +172,17 @@ async fn run_task(
             )
         })?;
 
+    let allowed_tools = config
+        .allowed_tools_resolver
+        .as_ref()
+        .and_then(|resolver| resolver(request.session_id.as_deref()));
     let options = PtcEvalOptions {
         session_id: request.session_id,
         permission_mode: request.permission_mode,
         approvals: request.approval.into_iter().collect(),
         context: request.context,
         hook: config.hook.clone(),
+        allowed_tools,
     };
 
     let dispatcher = MutsukiRunnerDispatcher {

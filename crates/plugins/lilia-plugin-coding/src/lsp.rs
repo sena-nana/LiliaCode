@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use lilia_platform::process_tree::ProcessTreeGuard;
 use lilia_plugin_workspace::WorkspaceSandbox;
 use lilia_storage::LiliaDataPaths;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,7 @@ const SHUTDOWN_GRACE_MS: u64 = 300;
 const STDERR_BUFFER_LIMIT: usize = 16 * 1024;
 const DIAGNOSTICS_SETTLE_WAIT_MS: u64 = 1200;
 const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LSP_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
 
 const SECRET_SUBSTRINGS: &[&str] = &["API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL"];
 const SECRET_PREFIXES: &[&str] = &[
@@ -374,6 +376,7 @@ pub struct LspClient {
     next_id: AtomicU64,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     child: Mutex<Option<Child>>,
+    tree_guard: Mutex<Option<ProcessTreeGuard>>,
     pending: Arc<Mutex<PendingLspMap>>,
     diagnostics: Arc<(Mutex<DiagnosticsStore>, Condvar)>,
     open_docs: Mutex<BTreeMap<String, (i32, String)>>,
@@ -393,6 +396,7 @@ impl LspClient {
             )));
         }
         let mut cmd = build_lsp_command(&config.command, &config.args);
+        ProcessTreeGuard::configure_command(&mut cmd, true);
         cmd.current_dir(workspace_root)
             .env_clear()
             .envs(filtered_lsp_env())
@@ -406,6 +410,7 @@ impl LspClient {
                 config.command, config.language_id
             ))
         })?;
+        let tree_guard = ProcessTreeGuard::attach(&child);
         let stdin = child
             .stdin
             .take()
@@ -489,6 +494,7 @@ impl LspClient {
             next_id: AtomicU64::new(1),
             stdin: stdin_arc,
             child: Mutex::new(Some(child)),
+            tree_guard: Mutex::new(Some(tree_guard)),
             pending,
             diagnostics,
             open_docs: Mutex::new(BTreeMap::new()),
@@ -763,6 +769,11 @@ impl LspClient {
                 }
             }
         }
+        if let Ok(mut guard) = self.tree_guard.lock()
+            && let Some(mut tree_guard) = guard.take()
+        {
+            tree_guard.terminate();
+        }
         Ok(())
     }
 
@@ -905,10 +916,10 @@ impl LspManager {
     ) -> Result<Vec<LspFileDiagnostics>, CodingError> {
         if let Some(raw_path) = path {
             let resolved = sandbox.resolve_existing(raw_path)?;
-            let read = sandbox.read_text_bounded(raw_path, None)?;
+            let content = read_lsp_document(sandbox, raw_path)?;
             let (client, lang_id) = self.client_for_file(sandbox.root(), &resolved)?;
             let gen_before = client.diagnostics_generation();
-            let synced = client.ensure_document_synced(&resolved, &lang_id, &read.content)?;
+            let synced = client.ensure_document_synced(&resolved, &lang_id, &content)?;
             if synced {
                 client.wait_for_diagnostics_update(
                     gen_before,
@@ -947,9 +958,9 @@ impl LspManager {
         character: u32,
     ) -> Result<Vec<LspLocation>, CodingError> {
         let resolved = sandbox.resolve_existing(path)?;
-        let read = sandbox.read_text_bounded(path, None)?;
+        let content = read_lsp_document(sandbox, path)?;
         let (client, lang_id) = self.client_for_file(sandbox.root(), &resolved)?;
-        client.ensure_document_synced(&resolved, &lang_id, &read.content)?;
+        client.ensure_document_synced(&resolved, &lang_id, &content)?;
         let mut locs = client.definition(&resolved, line, character)?;
         normalize_location_paths(sandbox, &mut locs);
         Ok(locs)
@@ -964,9 +975,9 @@ impl LspManager {
         include_declaration: bool,
     ) -> Result<Vec<LspLocation>, CodingError> {
         let resolved = sandbox.resolve_existing(path)?;
-        let read = sandbox.read_text_bounded(path, None)?;
+        let content = read_lsp_document(sandbox, path)?;
         let (client, lang_id) = self.client_for_file(sandbox.root(), &resolved)?;
-        client.ensure_document_synced(&resolved, &lang_id, &read.content)?;
+        client.ensure_document_synced(&resolved, &lang_id, &content)?;
         let mut locs = client.references(&resolved, line, character, include_declaration)?;
         normalize_location_paths(sandbox, &mut locs);
         Ok(locs)
@@ -980,9 +991,9 @@ impl LspManager {
         character: u32,
     ) -> Result<Option<LspHoverResult>, CodingError> {
         let resolved = sandbox.resolve_existing(path)?;
-        let read = sandbox.read_text_bounded(path, None)?;
+        let content = read_lsp_document(sandbox, path)?;
         let (client, lang_id) = self.client_for_file(sandbox.root(), &resolved)?;
-        client.ensure_document_synced(&resolved, &lang_id, &read.content)?;
+        client.ensure_document_synced(&resolved, &lang_id, &content)?;
         client.hover(&resolved, line, character)
     }
 
@@ -992,10 +1003,10 @@ impl LspManager {
         path: &str,
     ) -> Result<(), CodingError> {
         let resolved = sandbox.resolve_existing(path)?;
-        let read = sandbox.read_text_bounded(path, None)?;
+        let content = read_lsp_document(sandbox, path)?;
         let (client, lang_id) = self.client_for_file(sandbox.root(), &resolved)?;
-        client.ensure_document_synced(&resolved, &lang_id, &read.content)?;
-        client.did_save(&resolved, Some(&read.content))
+        client.ensure_document_synced(&resolved, &lang_id, &content)?;
+        client.did_save(&resolved, Some(&content))
     }
 
     pub fn shutdown_all(&self) {
@@ -1065,6 +1076,16 @@ impl Drop for LspManager {
     fn drop(&mut self) {
         self.shutdown_all();
     }
+}
+
+fn read_lsp_document(sandbox: &WorkspaceSandbox, path: &str) -> Result<String, CodingError> {
+    let read = sandbox.read_text_bounded(path, Some(MAX_LSP_DOCUMENT_BYTES))?;
+    if read.truncated {
+        return Err(CodingError::Lsp(format!(
+            "file `{path}` exceeds maximum LSP document size ({MAX_LSP_DOCUMENT_BYTES} bytes)"
+        )));
+    }
+    Ok(read.content)
 }
 
 fn build_lsp_command(command: &str, args: &[String]) -> Command {

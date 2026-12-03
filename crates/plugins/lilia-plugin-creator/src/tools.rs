@@ -196,8 +196,9 @@ pub fn execute_tool_request(
 
     match request.name.as_str() {
         "creator.inspect_runtime" => {
+            let active_mode = config.current_active_mode();
             let introspection = inspect_runtime(
-                &config.active_mode,
+                &active_mode,
                 &config.scope_manager,
                 &config.tools,
                 &config.mounted_context_providers,
@@ -271,8 +272,9 @@ pub fn collect_context_items(
     config: &CreatorPluginConfig,
     source_version: &str,
 ) -> Result<Vec<ContextItemRef>, CreatorError> {
+    let active_mode = config.current_active_mode();
     let introspection = inspect_runtime(
-        &config.active_mode,
+        &active_mode,
         &config.scope_manager,
         &config.tools,
         &config.mounted_context_providers,

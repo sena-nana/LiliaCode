@@ -115,12 +115,14 @@ pub fn scaffold_user_plugin(
             let manifest_json = format!("{}\n", serde_json::to_string_pretty(&manifest)?);
             let cargo_toml = render_cargo_toml(&request.plugin_id, &normalized_ident, description);
             let lib_rs = render_lib_rs(&manifest, &normalized_ident, &tool_name);
+            let main_rs = render_main_rs(&manifest, &tool_name);
             (
                 manifest,
                 vec![
                     (MANIFEST_FILE_NAME, manifest_json),
                     ("Cargo.toml", cargo_toml),
                     ("src/lib.rs", lib_rs),
+                    ("src/main.rs", main_rs),
                 ],
             )
         }
@@ -370,9 +372,94 @@ description = "{escaped_desc}"
 [lib]
 name = "{lib_ident}"
 
+[[bin]]
+name = "{lib_ident}"
+path = "src/main.rs"
+
 [dependencies]
 "#
     )
+}
+
+fn render_main_rs(manifest: &UserPluginManifest, tool_name: &str) -> String {
+    let template = r#"//! Stdio JSON-RPC 2.0 binary entrypoint for the scaffolded Rust user plugin.
+
+use std::io::{self, BufRead, Write};
+
+const PLUGIN_ID: &str = __PLUGIN_ID__;
+const VERSION: &str = __VERSION__;
+const PROTOCOL_ID: &str = __PROTOCOL_ID__;
+const TOOL_NAME: &str = __TOOL_NAME__;
+const DESCRIPTION: &str = __DESCRIPTION__;
+
+fn json_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn extract_id(line: &str) -> Option<String> {
+    let key = "\"id\":";
+    let start = line.find(key)? + key.len();
+    let rest = line[start..].trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    if end == 0 { None } else { Some(rest[..end].to_owned()) }
+}
+
+fn main() {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let pid = json_escape(PLUGIN_ID);
+    let ver = json_escape(VERSION);
+    let proto = json_escape(PROTOCOL_ID);
+    let tname = json_escape(TOOL_NAME);
+    let tdesc = json_escape(DESCRIPTION);
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(id) = extract_id(trimmed) else {
+            continue;
+        };
+        let tool_json = format!(
+            "{{\"name\":\"{tname}\",\"description\":\"{tdesc}\",\"input_schema\":{{\"type\":\"object\",\"additionalProperties\":true}}}}"
+        );
+        let resp = if trimmed.contains("\"method\":\"plugin/handshake\"") {
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"plugin_id\":\"{pid}\",\"version\":\"{ver}\",\"protocol_id\":\"{proto}\",\"tools\":[{tool_json}]}}}}"
+            )
+        } else if trimmed.contains("\"method\":\"tools/list\"") {
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"tools\":[{tool_json}]}}}}")
+        } else if trimmed.contains("\"method\":\"tools/call\"") {
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"output\":{{\"plugin_id\":\"{pid}\",\"version\":\"{ver}\",\"tool\":\"{tname}\"}}}}}}"
+            )
+        } else {
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32601,\"message\":\"unknown method\"}}}}")
+        };
+        if writeln!(stdout, "{resp}").is_err() || stdout.flush().is_err() {
+            break;
+        }
+    }
+}
+"#;
+    template
+        .replace("__PLUGIN_ID__", &format!("{:?}", manifest.plugin_id))
+        .replace("__VERSION__", &format!("{:?}", manifest.version))
+        .replace("__PROTOCOL_ID__", &format!("{:?}", manifest.protocol_id))
+        .replace("__TOOL_NAME__", &format!("{tool_name:?}"))
+        .replace("__DESCRIPTION__", &format!("{:?}", manifest.description))
 }
 
 fn render_lib_rs(manifest: &UserPluginManifest, _ident: &str, tool_name: &str) -> String {
@@ -389,7 +476,7 @@ pub const TOOL_NAME: &str = {tool_name:?};
 pub const DESCRIPTION: &str = {description:?};
 
 pub fn execute_tool(input: &str) -> String {{
-    format!("{{\"plugin_id\":\"{{}}\",\"tool\":\"{{}}\",\"input\":\"{{}}\"}}", PLUGIN_ID, TOOL_NAME, input.replace('"', "\\\""))
+    format!("{{{{\"plugin_id\":\"{{}}\",\"tool\":\"{{}}\",\"input\":\"{{}}\"}}}}", PLUGIN_ID, TOOL_NAME, input.replace('"', "\\\""))
 }}
 
 #[cfg(test)]

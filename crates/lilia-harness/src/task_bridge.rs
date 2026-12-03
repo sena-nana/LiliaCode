@@ -973,6 +973,18 @@ impl<'a> LiliaTaskBridge<'a> {
         self.engine.trajectory(binding.agent_session.as_str())
     }
 
+    pub fn task_events(&self, task_id: &TaskId) -> Result<Vec<AgentEventEnvelope>, HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        let bindings = self.product_store.list_bindings_for_task(task_id)?;
+        let Some(binding) = bindings.first() else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .engine
+            .get_session(binding.agent_session.as_str())?
+            .events)
+    }
+
     pub fn task_pending_approvals(
         &self,
         task_id: &TaskId,

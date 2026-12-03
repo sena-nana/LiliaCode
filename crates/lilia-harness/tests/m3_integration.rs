@@ -210,7 +210,16 @@ fn m3_code_mode_mounts_coding_tools_and_executes_git_status_and_code_index() {
         .map(|t| t.name)
         .collect();
     assert!(standard_tools.iter().any(|t| t == "terminal.exec"));
-    assert!(!standard_tools.iter().any(|t| t.starts_with("coding.")));
+    assert!(standard_tools.iter().any(|t| t == "coding.git_status"));
+    assert!(standard_tools.iter().any(|t| t == "coding.git_diff"));
+    assert!(
+        standard_tools
+            .iter()
+            .any(|t| t == "coding.git_worktree_list")
+    );
+    assert!(standard_tools.iter().any(|t| t == "coding.apply_patch"));
+    assert!(!standard_tools.iter().any(|t| t == "coding.code_index"));
+    assert!(!standard_tools.iter().any(|t| t.starts_with("coding.lsp_")));
 
     let code_tools: Vec<String> = runtime
         .engine()

@@ -1,6 +1,7 @@
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use lilia_contracts::{
@@ -9,7 +10,8 @@ use lilia_contracts::{
 };
 use lilia_plugin_browser::{BrowserBackend, BrowserHostDecisionReceipt, BrowserSessionManager};
 use lilia_plugin_coding::{
-    DEFAULT_MAX_DIFF_BYTES, GitCommitResult, GitDiffResult, GitStatusSnapshot, LspManager,
+    DEFAULT_MAX_DIFF_BYTES, GitCommitResult, GitDiffResult, GitStatusSnapshot, LspFileDiagnostics,
+    LspManager,
 };
 use lilia_plugin_creator::{
     CreatorPluginConfig, CreatorPluginRuntime, PluginReloadReceipt, PluginValidationReport,
@@ -60,7 +62,7 @@ use crate::automation_service::{
     SaveAutomationInput, now_unix_ms as automation_now_unix_ms,
 };
 use crate::compact::{ContextCompactionOptions, ContextCompactionReport};
-use crate::domain_views::{DomainSummary, read_domain_summary};
+use crate::domain_views::{DomainSummary, read_domain_summary_with_memories};
 use crate::engine::{
     DEFAULT_MAX_WORKSPACE_READ_BYTES, LiliaAgentEngine, LiliaAgentEngineConfig,
     LiliaProviderConfig, SessionStreamHandle, TerminalStreamSubscription,
@@ -187,8 +189,34 @@ pub struct LiliaHarnessRuntime {
 struct TaskWorkspaceResolver {
     product_store: Arc<SqliteProductStore>,
     active_workspace_fallback: Arc<Mutex<Option<PathBuf>>>,
+    subagent_parent_sessions: Arc<RwLock<HashMap<String, String>>>,
     static_fallback: Option<PathBuf>,
     max_read_bytes: usize,
+}
+
+impl TaskWorkspaceResolver {
+    fn resolve_bound_task_session(&self, session_id: &str) -> Option<lilia_contracts::TaskId> {
+        let mut current = session_id.trim().to_owned();
+        let mut visited = HashSet::new();
+        for _ in 0..16 {
+            if current.is_empty() || !visited.insert(current.clone()) {
+                break;
+            }
+            if let Ok(Some(task_id)) = self.product_store.find_task_id_by_session(&current) {
+                return Some(task_id);
+            }
+            let next = self
+                .subagent_parent_sessions
+                .read()
+                .ok()
+                .and_then(|guard| guard.get(&current).cloned());
+            match next {
+                Some(parent) => current = parent,
+                None => break,
+            }
+        }
+        None
+    }
 }
 
 impl WorkspaceResolver for TaskWorkspaceResolver {
@@ -197,7 +225,7 @@ impl WorkspaceResolver for TaskWorkspaceResolver {
         session_id: Option<&str>,
     ) -> Result<WorkspaceSandbox, WorkspaceError> {
         if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty())
-            && let Ok(Some(task_id)) = self.product_store.find_task_id_by_session(sid)
+            && let Some(task_id) = self.resolve_bound_task_session(sid)
             && let Ok(task) = self.product_store.get_task(&task_id)
             && let Some(project_id) = task.project_id.as_ref()
             && let Ok(project) = self.product_store.get_project(project_id)
@@ -302,15 +330,25 @@ impl LiliaHarnessRuntime {
         }
 
         let active_workspace_fallback = Arc::new(Mutex::new(options.workspace_root.clone()));
+        let subagent_parent_sessions = Arc::new(RwLock::new(HashMap::new()));
         let workspace_resolver: Arc<dyn WorkspaceResolver> = Arc::new(TaskWorkspaceResolver {
             product_store: Arc::clone(&product_store),
             active_workspace_fallback: Arc::clone(&active_workspace_fallback),
+            subagent_parent_sessions: Arc::clone(&subagent_parent_sessions),
             static_fallback: options.workspace_root.clone(),
             max_read_bytes: options.max_read_bytes,
         });
 
         let memory_service = Arc::new(MemoryService::new(Arc::clone(&product_store))?);
         let automation_service = Arc::new(AutomationService::new(Arc::clone(&product_store))?);
+
+        let shared_mode = Arc::new(Mutex::new(SharedHarnessMode {
+            active_mode: initial_mode,
+            profile_id: active_profile.profile_id.clone(),
+            default_permission_mode: initial_mode.capabilities().default_permission_mode,
+        }));
+        let mode_resolver_shared = Arc::clone(&shared_mode);
+        let fallback_mode_name = initial_mode.as_str().to_owned();
 
         let mut engine_cfg =
             LiliaAgentEngineConfig::new(SqliteSessionPersistence::default_path(&paths));
@@ -326,7 +364,14 @@ impl LiliaHarnessRuntime {
         engine_cfg.product_store = Some(Arc::clone(&product_store));
         engine_cfg.memory_service = Some(Arc::clone(&memory_service));
         engine_cfg.terminal_stream_listener = options.terminal_stream_listener;
+        engine_cfg.subagent_parent_sessions = Some(subagent_parent_sessions);
         engine_cfg.active_mode = initial_mode;
+        engine_cfg.active_mode_resolver = Some(Arc::new(move || {
+            mode_resolver_shared
+                .lock()
+                .map(|g| g.active_mode.as_str().to_owned())
+                .unwrap_or_else(|_| fallback_mode_name.clone())
+        }));
         engine_cfg.scope_manager = Some(scope_manager.clone());
         engine_cfg.root_scope = Some(root_scope.clone());
         engine_cfg.max_read_bytes = options.max_read_bytes;
@@ -336,12 +381,6 @@ impl LiliaHarnessRuntime {
         engine_cfg.default_provider_id = options.default_provider_id;
         engine_cfg.turn_timeout = Duration::from_secs(120);
         let engine = Arc::new(LiliaAgentEngine::boot(engine_cfg)?);
-
-        let shared_mode = Arc::new(Mutex::new(SharedHarnessMode {
-            active_mode: initial_mode,
-            profile_id: active_profile.profile_id.clone(),
-            default_permission_mode: initial_mode.capabilities().default_permission_mode,
-        }));
 
         let runtime = Self {
             paths,
@@ -359,6 +398,27 @@ impl LiliaHarnessRuntime {
             remote_manager,
         };
         let _ = runtime.engine.mcp_manager().connect_all_enabled();
+        if let Ok(installed_plugins) = creator_list_user_plugins(&runtime.plugins_dir()) {
+            for plugin in installed_plugins {
+                if !plugin.valid {
+                    continue;
+                }
+                let plugin_dir = runtime.plugins_dir().join(&plugin.plugin_id);
+                let manifest_path = plugin_dir.join(lilia_plugin_creator::MANIFEST_FILE_NAME);
+                if let Ok(raw) = std::fs::read_to_string(&manifest_path)
+                    && let Ok(manifest) =
+                        serde_json::from_str::<lilia_plugin_creator::UserPluginManifest>(&raw)
+                    && lilia_plugin_creator::process_runtime::resolve_plugin_entrypoint(
+                        &plugin_dir,
+                        &manifest,
+                    )
+                    .is_some()
+                {
+                    let _ = runtime
+                        .reload_user_plugin_live(&plugin.plugin_id, &ReloadOptions::default());
+                }
+            }
+        }
         let _ = runtime.sync_mcp_tools_into_profiles();
         Ok(runtime)
     }
@@ -882,12 +942,23 @@ impl LiliaHarnessRuntime {
         self.task_bridge().ensure_task_session(task_id)
     }
 
+    fn expand_prompt_slash_skill(&self, prompt: &str) -> String {
+        if prompt.trim_start().starts_with('/')
+            && let Ok(Some(invocation)) = self.resolve_slash_skill(prompt)
+        {
+            return invocation.expanded_prompt;
+        }
+        prompt.to_owned()
+    }
+
     pub fn run_task_prompt(
         &self,
         task_id: &TaskId,
         prompt: &str,
     ) -> Result<AgentRunResult, HarnessError> {
-        self.task_bridge().run_task_prompt(task_id, prompt)
+        let effective_prompt = self.expand_prompt_slash_skill(prompt);
+        self.task_bridge()
+            .run_task_prompt(task_id, &effective_prompt)
     }
 
     pub fn run_task_prompt_with_parts(
@@ -896,8 +967,9 @@ impl LiliaHarnessRuntime {
         prompt: &str,
         parts: Vec<AgentContentPart>,
     ) -> Result<AgentRunResult, HarnessError> {
+        let effective_prompt = self.expand_prompt_slash_skill(prompt);
         self.task_bridge()
-            .run_task_prompt_with_parts(task_id, prompt, parts)
+            .run_task_prompt_with_parts(task_id, &effective_prompt, parts)
     }
 
     pub fn run_prepared_turn(
@@ -944,6 +1016,13 @@ impl LiliaHarnessRuntime {
 
     pub fn task_trajectory(&self, task_id: &TaskId) -> Result<LiliaTrajectoryView, HarnessError> {
         self.task_bridge().task_trajectory(task_id)
+    }
+
+    pub fn task_events(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<mutsuki_agent_contracts::AgentEventEnvelope>, HarnessError> {
+        self.task_bridge().task_events(task_id)
     }
 
     pub fn task_messages(&self, task_id: &TaskId) -> Result<Vec<AgentMessage>, HarnessError> {
@@ -1475,7 +1554,10 @@ impl LiliaHarnessRuntime {
     }
 
     pub fn domain_summary(&self) -> Result<DomainSummary, HarnessError> {
-        read_domain_summary(self.product_store.as_ref())
+        read_domain_summary_with_memories(
+            self.product_store.as_ref(),
+            Some(self.memory_service.as_ref()),
+        )
     }
 
     pub fn plugins_dir(&self) -> PathBuf {
@@ -1684,6 +1766,11 @@ impl LiliaHarnessRuntime {
         RemoteBridgeServer::start_loopback(Arc::clone(&self.remote_manager), handler)
     }
 
+    pub fn start_lan_remote_bridge(&self) -> Result<RemoteBridgeServer, HarnessError> {
+        let handler: Arc<dyn RemoteCommandHandler> = self.remote_handler();
+        RemoteBridgeServer::start_lan(Arc::clone(&self.remote_manager), handler)
+    }
+
     pub async fn start_remote_bridge_async(
         &self,
         addr: SocketAddr,
@@ -1776,6 +1863,18 @@ impl LiliaHarnessRuntime {
             .notify_document_saved(&sandbox, rel_path)
             .map_err(|err| HarnessError::Agent(err.to_string()))?;
         Ok(())
+    }
+
+    pub fn project_lsp_diagnostics(
+        &self,
+        project_id: &ProjectId,
+        rel_path: Option<&str>,
+    ) -> Result<Vec<LspFileDiagnostics>, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        self.engine
+            .lsp_manager()
+            .diagnostics(&sandbox, rel_path)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn creator_plugin_runtime(&self) -> Arc<CreatorPluginRuntime> {
@@ -1914,12 +2013,24 @@ impl LiliaTurnExecutor {
         self.engine.subscribe_session_stream(session_id)
     }
 
+    fn expand_prompt_slash_skill(&self, prompt: &str) -> String {
+        if prompt.trim_start().starts_with('/')
+            && let Ok(registry) = self.engine.discover_skills(None)
+            && let Some(invocation) = registry.resolve_slash_command(prompt)
+        {
+            return invocation.expanded_prompt;
+        }
+        prompt.to_owned()
+    }
+
     pub fn run_task_prompt(
         &self,
         task_id: &TaskId,
         prompt: &str,
     ) -> Result<AgentRunResult, HarnessError> {
-        self.task_bridge().run_task_prompt(task_id, prompt)
+        let effective_prompt = self.expand_prompt_slash_skill(prompt);
+        self.task_bridge()
+            .run_task_prompt(task_id, &effective_prompt)
     }
 
     pub fn run_task_prompt_with_parts(
@@ -1928,8 +2039,9 @@ impl LiliaTurnExecutor {
         prompt: &str,
         parts: Vec<AgentContentPart>,
     ) -> Result<AgentRunResult, HarnessError> {
+        let effective_prompt = self.expand_prompt_slash_skill(prompt);
         self.task_bridge()
-            .run_task_prompt_with_parts(task_id, prompt, parts)
+            .run_task_prompt_with_parts(task_id, &effective_prompt, parts)
     }
 
     pub fn run_prepared_turn(

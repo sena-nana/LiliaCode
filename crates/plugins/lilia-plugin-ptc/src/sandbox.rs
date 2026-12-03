@@ -267,7 +267,8 @@ pub async fn evaluate_script(
                     let _ = reply.send(Err(err));
                     continue;
                 }
-                let call_res = execute_validated_single(
+                let remaining_call = deadline.saturating_duration_since(Instant::now());
+                let call_fut = execute_validated_single(
                     &tool,
                     input,
                     registry,
@@ -275,8 +276,20 @@ pub async fn evaluate_script(
                     config,
                     options,
                     active_hook,
-                )
-                .await;
+                );
+                let call_res = if tokio::runtime::Handle::try_current().is_ok() {
+                    match tokio::time::timeout(remaining_call, call_fut).await {
+                        Ok(res) => res,
+                        Err(_) => {
+                            cancelled.store(true, Ordering::Release);
+                            let err = PtcError::ExecutionTimeout { timeout_ms };
+                            let _ = reply.send(Err(clone_ptc_error(&err)));
+                            break Err(err);
+                        }
+                    }
+                } else {
+                    call_fut.await
+                };
                 match call_res {
                     Ok(val) => {
                         tool_calls_executed += 1;
@@ -323,15 +336,28 @@ pub async fn evaluate_script(
                     let _ = reply.send(Err(err));
                     continue;
                 }
-                let batch_res = execute_validated_parallel(
+                let remaining_batch = deadline.saturating_duration_since(Instant::now());
+                let batch_fut = execute_validated_parallel(
                     calls,
                     registry,
                     dispatcher,
                     config,
                     options,
                     active_hook,
-                )
-                .await;
+                );
+                let batch_res = if tokio::runtime::Handle::try_current().is_ok() {
+                    match tokio::time::timeout(remaining_batch, batch_fut).await {
+                        Ok(res) => res,
+                        Err(_) => {
+                            cancelled.store(true, Ordering::Release);
+                            let err = PtcError::ExecutionTimeout { timeout_ms };
+                            let _ = reply.send(Err(clone_ptc_error(&err)));
+                            break Err(err);
+                        }
+                    }
+                } else {
+                    batch_fut.await
+                };
                 match batch_res {
                     Ok(vals) => {
                         tool_calls_executed += vals.len();
@@ -733,6 +759,7 @@ fn clone_ptc_error(err: &PtcError) -> PtcError {
             PtcError::RecursionForbidden { tool: tool.clone() }
         }
         PtcError::UnknownTool { tool } => PtcError::UnknownTool { tool: tool.clone() },
+        PtcError::ToolNotAllowed { tool } => PtcError::ToolNotAllowed { tool: tool.clone() },
         PtcError::NonRoutedTool { tool } => PtcError::NonRoutedTool { tool: tool.clone() },
         PtcError::ReadOnlyBlocked { tool } => PtcError::ReadOnlyBlocked { tool: tool.clone() },
         PtcError::ApprovalRequired { tool } => PtcError::ApprovalRequired { tool: tool.clone() },

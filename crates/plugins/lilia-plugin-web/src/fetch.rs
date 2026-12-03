@@ -101,6 +101,7 @@ pub fn fetch_url(
 
     let response = loop {
         let mut builder = reqwest::blocking::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_millis(timeout_ms))
             .redirect(Policy::none());
         if let Some(host) = current_url.host_str()

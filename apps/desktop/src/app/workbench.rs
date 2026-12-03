@@ -40,9 +40,7 @@ use crate::view::{
     compute_breadcrumb_items, default_detail_width_for_viewport,
 };
 
-use super::coding::{
-    collect_workspace_files, project_workspace_root, resolve_bounded_workspace_path,
-};
+use super::coding::{collect_workspace_files, project_workspace_root};
 use super::settings_extensions::{
     automation_row_from_spec, automation_run_row_from_record, custom_profile_row_from_named,
     memory_row_from_record, migration_run_row_from_record,
@@ -1109,27 +1107,92 @@ impl LiliaDesktopApp {
         let draft = store.draft_prompt().get_untracked();
         let updated = apply_mention_selection(&draft, rel_path);
         store.draft_prompt().set(updated);
-        store.composer_popup_dismissed().set(false);
+        store.composer_popup_dismissed().set(true);
+        store.composer_popup_selected().set(0);
+        cx.flush_reactive()?;
+        Ok(())
+    }
 
-        if let Some(root) = self.active_workspace_root(store)?
-            && let Some(full_path) = resolve_bounded_workspace_path(&root, rel_path)
-            && full_path.is_file()
-        {
-            let already = store
-                .composer_attachments()
-                .get_untracked()
-                .iter()
-                .any(|item| item.filename == rel_path);
-            if !already {
-                let home = self.harness.paths().home().to_path_buf();
-                if let Ok(mut row) = persist_file_attachment(&home, &full_path) {
-                    row.filename = rel_path.to_owned();
-                    let mut attachments = store.composer_attachments().get_untracked();
-                    attachments.push(row);
-                    store.composer_attachments().set(attachments);
+    pub fn export_trajectory_jsonl(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let task_id = store.active_task_id().get_untracked();
+        if task_id.is_empty() {
+            self.show_toast(store, "warning", "当前没有可导出的活动任务轨迹");
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let parsed =
+            lilia_harness::TaskId::new(&task_id).map_err(lilia_harness::HarnessError::from)?;
+        let events = self.harness.task_events(&parsed)?;
+        let mut jsonl = String::new();
+        if events.is_empty() {
+            for row in store.trajectory().get_untracked() {
+                if let Ok(line) = serde_json::to_string(&serde_json::json!({
+                    "sequence": row.sequence,
+                    "sourceKind": row.source_kind,
+                    "summary": row.summary,
+                })) {
+                    jsonl.push_str(&line);
+                    jsonl.push('\n');
+                }
+            }
+        } else {
+            for env in events {
+                if let Ok(line) = serde_json::to_string(&env) {
+                    jsonl.push_str(&line);
+                    jsonl.push('\n');
                 }
             }
         }
+        if jsonl.is_empty() {
+            self.show_toast(store, "info", "当前任务暂无可导出的执行轨迹记录");
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+
+        let dir = self
+            .harness
+            .paths()
+            .product_artifacts_root()
+            .join("trajectories");
+        std::fs::create_dir_all(&dir).map_err(|err| {
+            DesktopError::Harness(lilia_harness::HarnessError::Agent(format!(
+                "创建轨迹导出目录失败: {err}"
+            )))
+        })?;
+        let safe_task: String = task_id
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let target = dir.join(format!("{safe_task}.jsonl"));
+        let tmp = dir.join(format!(".{safe_task}.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, jsonl.as_bytes()).map_err(|err| {
+            DesktopError::Harness(lilia_harness::HarnessError::Agent(format!(
+                "写入轨迹临时文件失败: {err}"
+            )))
+        })?;
+        std::fs::rename(&tmp, &target).map_err(|err| {
+            let _ = std::fs::remove_file(&tmp);
+            DesktopError::Harness(lilia_harness::HarnessError::Agent(format!(
+                "保存轨迹文件失败: {err}"
+            )))
+        })?;
+        let display = target.to_string_lossy().into_owned();
+        self.show_toast(store, "success", format!("已导出执行轨迹：{display}"));
+        store.status_text().set(format!("轨迹已导出到 {display}"));
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1239,12 +1302,21 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         logical: &str,
+        prevent_default: bool,
     ) -> Result<bool, DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(false);
         };
         let store = session.store;
+        let terminal_card_active = prevent_default
+            && store.inspector_visible().get_untracked()
+            && store
+                .open_right_cards()
+                .get_untracked()
+                .contains(&WorkbenchTab::Terminal)
+            && store.terminal_subtab().get_untracked() != "agent";
         if store.active_tab().get_untracked() != WorkbenchTab::Conversation
+            || terminal_card_active
             || store.command_palette_open().get_untracked()
             || store.composer_popup_dismissed().get_untracked()
         {
@@ -1331,8 +1403,8 @@ impl LiliaDesktopApp {
             && !key.modifiers.meta
             && !key.modifiers.alt
             && !key.modifiers.shift
-            && matches!(logical, "ArrowUp" | "ArrowDown" | "Tab" | "Enter")
-            && self.handle_composer_popup_key(window_id, cx, context, logical)?
+            && matches!(logical, "ArrowUp" | "ArrowDown" | "Tab")
+            && self.handle_composer_popup_key(window_id, cx, context, logical, prevent_default)?
         {
             return Ok(true);
         }
@@ -1369,16 +1441,16 @@ impl LiliaDesktopApp {
                             && !s.store.selected_file_readonly().get_untracked()
                     });
                     if dirty_file {
-                        self.save_workspace_file(window_id, cx)?;
+                        self.save_workspace_file(window_id, cx, context)?;
                         return Ok(true);
                     }
                 }
                 "v" => {
-                    let palette_open = self
-                        .windows
-                        .get(&window_id)
-                        .is_some_and(|s| s.store.command_palette_open().get_untracked());
-                    if !palette_open && self.paste_clipboard_attachments(window_id, cx)? {
+                    let on_conversation = self.windows.get(&window_id).is_some_and(|s| {
+                        !s.store.command_palette_open().get_untracked()
+                            && s.store.active_tab().get_untracked() == WorkbenchTab::Conversation
+                    });
+                    if on_conversation && self.paste_clipboard_attachments(window_id, cx)? {
                         return Ok(true);
                     }
                 }

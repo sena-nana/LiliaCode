@@ -12,15 +12,17 @@ use lilia_plugin_remote::{
 };
 use lilia_storage::{LiliaDataPaths, SqliteProductStore};
 use mutsuki_agent_contracts::{
-    AgentEvent, AgentEventEnvelope, AgentPermissionMode, AgentRunStatus, PermissionDecision,
-    PermissionDecisionKind,
+    AgentEvent, AgentEventEnvelope, AgentPermissionMode, AgentRunStatus, InteractionKind,
+    InteractionResolution, ModelStreamEvent, PermissionDecision, PermissionDecisionKind,
 };
 use mutsuki_runtime_host::PluginScopeManager;
 use serde_json::{Value, json};
 
 use crate::HarnessError;
+use crate::ask_user::{parse_ask_user_form, pending_interactions_from_events};
 use crate::engine::LiliaAgentEngine;
 use crate::mode::LiliaMode;
+use crate::plan_mode::{SUBMIT_PLAN_TOOL_NAME, parse_plan_submission};
 use crate::profile_store::load_profile_spec;
 use crate::provider_config::load_provider_profiles;
 use crate::task_bridge::LiliaTaskBridge;
@@ -118,12 +120,47 @@ impl HarnessRemoteCommandHandler {
                         );
                     }
                 };
+                let relay_live = |live: mutsuki_agent_bundle::LiveModelStreamEvent| match live.event
+                {
+                    ModelStreamEvent::MessageDelta { text, .. } if !text.is_empty() => {
+                        manager.publish_event(
+                            "turn.delta",
+                            Some(task_id_str.clone()),
+                            Some(session_id_str.clone()),
+                            json!({
+                                "kind": "text",
+                                "delta": text,
+                            }),
+                        );
+                    }
+                    ModelStreamEvent::ReasoningDelta { text, .. } if !text.is_empty() => {
+                        manager.publish_event(
+                            "turn.delta",
+                            Some(task_id_str.clone()),
+                            Some(session_id_str.clone()),
+                            json!({
+                                "kind": "reasoning",
+                                "delta": text,
+                            }),
+                        );
+                    }
+                    _ => {}
+                };
                 while !stop_flag.load(Ordering::Acquire) {
-                    match stream.durable.next_timeout(Duration::from_millis(25)) {
+                    if let Some(live) = stream.live.recv_timeout(Duration::from_millis(20)) {
+                        relay_live(live);
+                        while let Some(more) = stream.live.try_recv() {
+                            relay_live(more);
+                        }
+                    }
+                    match stream.durable.next_timeout(Duration::ZERO) {
                         Ok(Some(envelopes)) if !envelopes.is_empty() => relay_batch(envelopes),
                         Ok(_) => {}
                         Err(_) => break,
                     }
+                }
+                while let Some(more) = stream.live.try_recv() {
+                    relay_live(more);
                 }
                 while let Ok(Some(envelopes)) = stream.durable.next_timeout(Duration::ZERO) {
                     if envelopes.is_empty() {
@@ -172,6 +209,17 @@ impl HarnessRemoteCommandHandler {
                 );
             }
             AgentRunStatus::WaitingInteraction => {
+                let interactions = self
+                    .bound_session_events(task_id)
+                    .ok()
+                    .flatten()
+                    .map(|(_, events)| {
+                        pending_interactions_from_events(&events)
+                            .into_iter()
+                            .map(|req| project_pending_interaction_json(task_id, &req))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
                 self.emit_event(
                     "interaction.requested",
                     Some(task_id.as_str()),
@@ -179,6 +227,7 @@ impl HarnessRemoteCommandHandler {
                     json!({
                         "taskId": task_id.as_str(),
                         "sessionId": session_id,
+                        "interactions": interactions,
                     }),
                 );
             }
@@ -503,7 +552,7 @@ impl HarnessRemoteCommandHandler {
         let interactions: Vec<Value> = self
             .bound_session_events(&task_id)?
             .map(|(_, events)| {
-                pending_approvals_from_events(&events)
+                let mut list: Vec<Value> = pending_approvals_from_events(&events)
                     .into_iter()
                     .map(|req| {
                         json!({
@@ -522,7 +571,11 @@ impl HarnessRemoteCommandHandler {
                             },
                         })
                     })
-                    .collect()
+                    .collect();
+                for req in pending_interactions_from_events(&events) {
+                    list.push(project_pending_interaction_json(&task_id, &req));
+                }
+                list
             })
             .unwrap_or_default();
 
@@ -537,17 +590,68 @@ impl HarnessRemoteCommandHandler {
         let payload = request.get("response").unwrap_or(request);
         let task_id = parse_task_id(payload, "taskId")?;
         let request_id = required_non_empty_str(payload, "requestId")?;
-        let approve = parse_interaction_approval(payload)?;
 
-        let (_, events) = self
+        let (session_id_for_relay, events) = self
             .bound_session_events(&task_id)?
             .ok_or_else(|| RemoteError::not_found(format!("task `{task_id}` has no session")))?;
         let pending = pending_approvals_from_events(&events);
-        let approval_req = pending
+        if let Some(approval_req) = pending.into_iter().find(|req| {
+            req.action_id == request_id
+                || format!("{}:{}:{}", req.turn_id, req.action_id, req.version) == request_id
+        }) {
+            let approve = parse_interaction_approval(payload)?;
+            let decision = PermissionDecision {
+                session_id: approval_req.session_id.clone(),
+                turn_id: approval_req.turn_id.clone(),
+                action_id: approval_req.action_id,
+                version: approval_req.version,
+                decision: if approve {
+                    PermissionDecisionKind::Approved
+                } else {
+                    PermissionDecisionKind::Rejected
+                },
+            };
+            let mode = self.current_mode()?;
+            let relay = self.spawn_session_sse_relay(&task_id, &approval_req.session_id);
+            let result = self
+                .task_bridge(&mode)
+                .submit_task_approval(&task_id, &approval_req.turn_id, vec![decision])
+                .map_err(harness_to_remote_error);
+            if let Some((stop, join)) = relay {
+                stop.store(true, Ordering::Release);
+                let _ = join.join();
+            }
+            let result = result?;
+
+            let status_label = run_status_str(&result.status);
+            self.emit_event(
+                "approval.resolved",
+                Some(task_id.as_str()),
+                Some(&approval_req.session_id),
+                json!({
+                    "taskId": task_id.as_str(),
+                    "requestId": request_id,
+                    "approved": approve,
+                    "status": status_label,
+                }),
+            );
+            self.emit_run_outcome_events(&task_id, &approval_req.session_id, &result.status);
+
+            return Ok(json!({
+                "type": "interaction.respond",
+                "accepted": true,
+                "taskId": task_id.as_str(),
+                "requestId": request_id,
+                "status": status_label,
+            }));
+        }
+
+        let interaction_req = pending_interactions_from_events(&events)
             .into_iter()
             .find(|req| {
-                req.action_id == request_id
-                    || format!("{}:{}:{}", req.turn_id, req.action_id, req.version) == request_id
+                req.interaction_id == request_id
+                    || format!("{}:{}:{}", req.turn_id, req.interaction_id, req.version)
+                        == request_id
             })
             .ok_or_else(|| {
                 RemoteError::not_found(format!(
@@ -555,23 +659,13 @@ impl HarnessRemoteCommandHandler {
                 ))
             })?;
 
-        let session_id_for_relay = approval_req.session_id.clone();
-        let decision = PermissionDecision {
-            session_id: approval_req.session_id,
-            turn_id: approval_req.turn_id.clone(),
-            action_id: approval_req.action_id,
-            version: approval_req.version,
-            decision: if approve {
-                PermissionDecisionKind::Approved
-            } else {
-                PermissionDecisionKind::Rejected
-            },
-        };
+        let resolution = build_remote_interaction_resolution(&interaction_req, payload)?;
+        let accepted = resolution.accepted;
         let mode = self.current_mode()?;
         let relay = self.spawn_session_sse_relay(&task_id, &session_id_for_relay);
         let result = self
             .task_bridge(&mode)
-            .submit_task_approval(&task_id, &approval_req.turn_id, vec![decision])
+            .submit_task_interaction(&task_id, &interaction_req.turn_id, vec![resolution])
             .map_err(harness_to_remote_error);
         if let Some((stop, join)) = relay {
             stop.store(true, Ordering::Release);
@@ -581,13 +675,13 @@ impl HarnessRemoteCommandHandler {
 
         let status_label = run_status_str(&result.status);
         self.emit_event(
-            "approval.resolved",
+            "interaction.resolved",
             Some(task_id.as_str()),
             Some(&session_id_for_relay),
             json!({
                 "taskId": task_id.as_str(),
                 "requestId": request_id,
-                "approved": approve,
+                "accepted": accepted,
                 "status": status_label,
             }),
         );
@@ -595,7 +689,7 @@ impl HarnessRemoteCommandHandler {
 
         Ok(json!({
             "type": "interaction.respond",
-            "accepted": true,
+            "accepted": accepted,
             "taskId": task_id.as_str(),
             "requestId": request_id,
             "status": status_label,
@@ -862,8 +956,13 @@ impl HarnessRemoteCommandHandler {
             RemoteError::invalid_request(format!("unknown harness mode `{mode_str}`"))
         })?;
         let spec = load_profile_spec(&self.paths, mode).map_err(harness_to_remote_error)?;
+        let mcp_tools: Vec<String> = lilia_plugin_mcp::tool_descriptors(&self.engine.mcp_manager())
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        let user_tools = self.engine.loaded_user_plugin_tool_names();
         let compiled = spec
-            .compile_agent_profile()
+            .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_tools)
             .map_err(|err| RemoteError::internal(err.message))?;
         self.engine
             .configure_profile(&compiled)
@@ -1022,6 +1121,15 @@ impl RemoteBridgeServer {
         manager: Arc<RemoteControlManager>,
         handler: Arc<dyn RemoteCommandHandler>,
     ) -> Result<Self, HarnessError> {
+        Self::start_with_advertised_host(addr, None, manager, handler)
+    }
+
+    fn start_with_advertised_host(
+        addr: SocketAddr,
+        advertised_host: Option<IpAddr>,
+        manager: Arc<RemoteControlManager>,
+        handler: Arc<dyn RemoteCommandHandler>,
+    ) -> Result<Self, HarnessError> {
         let keep_awake_backend = Arc::new(PlatformKeepAwakeBackend::default());
         manager.set_keep_awake_backend(Some(keep_awake_backend.clone()))?;
 
@@ -1052,7 +1160,10 @@ impl RemoteBridgeServer {
         })?;
 
         let local_addr = handle.local_addr();
-        let bridge_url = handle.bridge_url();
+        let bridge_url = match advertised_host {
+            Some(host) => format!("http://{}:{port}", host, port = local_addr.port()),
+            None => handle.bridge_url(),
+        };
         Ok(Self {
             rt: Some(rt),
             handle: Some(handle),
@@ -1068,8 +1179,24 @@ impl RemoteBridgeServer {
         manager: Arc<RemoteControlManager>,
         handler: Arc<dyn RemoteCommandHandler>,
     ) -> Result<Self, HarnessError> {
-        Self::start(
+        Self::start_with_advertised_host(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            None,
+            manager,
+            handler,
+        )
+    }
+
+    /// Starts the LAN-accessible HTTP/1.1 JSON + SSE remote bridge bound to `0.0.0.0:0`,
+    /// advertising the detected non-loopback LAN IPv4 address (falling back to `127.0.0.1`).
+    pub fn start_lan(
+        manager: Arc<RemoteControlManager>,
+        handler: Arc<dyn RemoteCommandHandler>,
+    ) -> Result<Self, HarnessError> {
+        let lan_ip = detect_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
+        Self::start_with_advertised_host(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            Some(IpAddr::V4(lan_ip)),
             manager,
             handler,
         )
@@ -1360,6 +1487,115 @@ fn optional_non_empty_str(obj: &Value, field: &str) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
+}
+
+fn detect_lan_ipv4() -> Option<Ipv4Addr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+        _ => None,
+    }
+}
+
+fn project_pending_interaction_json(
+    task_id: &TaskId,
+    req: &mutsuki_agent_contracts::InteractionRequest,
+) -> Value {
+    let kind = if req.kind == InteractionKind::PlanConfirm
+        || req.source_tool.as_deref() == Some(SUBMIT_PLAN_TOOL_NAME)
+    {
+        "plan_confirm"
+    } else {
+        "ask_user"
+    };
+    let form = parse_ask_user_form(req);
+    let plan = parse_plan_submission(req);
+    let title = plan
+        .as_ref()
+        .map(|p| p.title.as_str())
+        .unwrap_or_else(|| req.prompt.as_str());
+    json!({
+        "taskId": task_id.as_str(),
+        "requestId": req.interaction_id,
+        "interactionId": req.interaction_id,
+        "turnId": req.turn_id,
+        "version": req.version,
+        "kind": kind,
+        "backend": "mutsuki-harness",
+        "payload": {
+            "title": title,
+            "prompt": req.prompt,
+            "sourceTool": req.source_tool,
+            "form": form,
+            "plan": plan,
+        },
+    })
+}
+
+fn build_remote_interaction_resolution(
+    req: &mutsuki_agent_contracts::InteractionRequest,
+    payload: &Value,
+) -> Result<InteractionResolution, RemoteError> {
+    let result = payload.get("result").unwrap_or(payload);
+    if result
+        .get("cancelled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || result
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|a| {
+                matches!(
+                    a.trim().to_ascii_lowercase().as_str(),
+                    "cancel" | "cancelled"
+                )
+            })
+        || payload.get("accepted").and_then(Value::as_bool) == Some(false)
+    {
+        return Ok(InteractionResolution {
+            session_id: req.session_id.clone(),
+            turn_id: req.turn_id.clone(),
+            version: req.version,
+            interaction_id: req.interaction_id.clone(),
+            accepted: false,
+            response: json!({ "cancelled": true }),
+        });
+    }
+
+    let response = if let Some(resp) = result.get("response").or_else(|| payload.get("response")) {
+        if resp.is_object() {
+            resp.clone()
+        } else {
+            json!({ "value": resp })
+        }
+    } else if let Some(answers) = result.get("answers") {
+        json!({ "answers": answers })
+    } else if req.kind == InteractionKind::PlanConfirm
+        || req.source_tool.as_deref() == Some(SUBMIT_PLAN_TOOL_NAME)
+    {
+        let approve = parse_interaction_approval(payload)?;
+        let feedback = result
+            .get("feedback")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if approve {
+            json!({ "decision": "approve", "approved": true })
+        } else {
+            json!({ "decision": "revise", "approved": false, "feedback": feedback })
+        }
+    } else {
+        result.clone()
+    };
+
+    Ok(InteractionResolution {
+        session_id: req.session_id.clone(),
+        turn_id: req.turn_id.clone(),
+        version: req.version,
+        interaction_id: req.interaction_id.clone(),
+        accepted: true,
+        response,
+    })
 }
 
 fn parse_interaction_approval(payload: &Value) -> Result<bool, RemoteError> {

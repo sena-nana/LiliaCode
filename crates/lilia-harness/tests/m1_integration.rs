@@ -11,8 +11,8 @@ use lilia_harness::{
 use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
 use mutsuki_agent_contracts::{
-    AgentEvent, AgentMessage, AgentRunRequest, AgentRunStatus, CredentialRef, PermissionDecision,
-    PermissionDecisionKind,
+    AgentContentPart, AgentEvent, AgentMessage, AgentRunRequest, AgentRunStatus, CredentialRef,
+    PermissionDecision, PermissionDecisionKind, ResourceRef,
 };
 use serde_json::{Value, json};
 
@@ -785,4 +785,219 @@ fn v2_anthropic_cache_policy_emits_ephemeral_breakpoints_tool_order_and_cache_me
     let mut sorted_names = tool_names.clone();
     sorted_names.sort_unstable();
     assert_eq!(tool_names, sorted_names);
+}
+
+#[test]
+fn v2_empty_tool_profile_sends_zero_tools_without_boot_fallback() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+
+    let (endpoint, server) = spawn_scripted_openai_server(vec![json!({
+        "choices": [{
+            "message": {"role": "assistant", "content": "Reply without tools."},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16}
+    })]);
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(&home),
+        LiliaMode::Minimal,
+        LiliaHarnessOptions {
+            workspace_root: Some(workspace.clone()),
+            providers: vec![openai_provider(endpoint)],
+            default_provider_id: Some("lilia.provider.default".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open minimal runtime");
+
+    let mut no_tools_profile = LiliaProfileSpec::default_for_mode(LiliaMode::Minimal)
+        .compile_agent_profile()
+        .expect("compile minimal profile");
+    no_tools_profile.profile_id = "lilia.profile.no_tools".into();
+    no_tools_profile.plugins.truncate(1);
+    no_tools_profile.plugins[0].tools = vec!["lilia.test.unregistered_tool".into()];
+    runtime
+        .engine()
+        .configure_profile(&no_tools_profile)
+        .expect("configure empty-tool profile");
+    assert!(
+        runtime
+            .engine()
+            .tools_for_profile("lilia.profile.no_tools")
+            .is_empty()
+    );
+
+    let session = runtime
+        .engine()
+        .create_session("lilia.profile.no_tools", Some("No Tools Turn".into()))
+        .expect("create empty-tool session");
+    let mut req =
+        AgentRunRequest::new("lilia.profile.no_tools", vec![AgentMessage::user("Say ok")]);
+    req.session_id = Some(session.session_id);
+    req.turn_id = Some("turn-no-tools-1".into());
+    let run = runtime.engine().run_turn(req).expect("run empty-tool turn");
+    assert_eq!(run.status, AgentRunStatus::Completed);
+
+    let requests = server.join().expect("server thread");
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].get("tools").is_none()
+            || requests[0]["tools"].as_array().is_some_and(Vec::is_empty),
+        "empty-tool profile must not leak boot tools: {:?}",
+        requests[0].get("tools")
+    );
+}
+
+#[test]
+fn v2_multimodal_mmap_image_delivers_base64_to_openai_and_anthropic() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let png_path = temp.path().join("sample.png");
+    std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n").expect("write png");
+
+    let mmap_image = |ref_id: &str| -> AgentContentPart {
+        let resource: ResourceRef = serde_json::from_value(json!({
+            "ref_id": ref_id,
+            "resource_id": {"kind_id": "attachment", "slot_id": ref_id, "generation": 1, "version": 1},
+            "semantic": "frozen_value",
+            "provider_id": "lilia.media",
+            "resource_kind": "attachment",
+            "schema": "bytes",
+            "version": 1,
+            "generation": 1,
+            "access": {
+                "type": "mmap_file",
+                "path": png_path.to_string_lossy(),
+                "offset": 0,
+                "len": 0,
+                "readonly": true
+            },
+            "size_hint": 8,
+            "content_hash": null,
+            "lifetime": "persistent",
+            "lease": null,
+            "seal_state": "sealed"
+        }))
+        .expect("construct MmapFile ResourceRef");
+        AgentContentPart::Image {
+            resource,
+            mime_type: "image/png".into(),
+            width: Some(1),
+            height: Some(1),
+            size_bytes: Some(8),
+            provenance: None,
+        }
+    };
+
+    // OpenAI loopback verification
+    {
+        let home = temp.path().join("home-openai");
+        let workspace = temp.path().join("ws-openai");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        let (endpoint, server) = spawn_scripted_openai_server(vec![json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "PNG received."},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13}
+        })]);
+        let runtime = LiliaHarnessRuntime::open_with_options(
+            LiliaDataPaths::from_home(&home),
+            LiliaMode::Minimal,
+            LiliaHarnessOptions {
+                workspace_root: Some(workspace.clone()),
+                providers: vec![openai_provider(endpoint)],
+                default_provider_id: Some("lilia.provider.default".into()),
+                ..Default::default()
+            },
+        )
+        .expect("open openai runtime");
+        let project = runtime
+            .create_project("ImgOpenAI", Some(&workspace.display().to_string()))
+            .expect("create project");
+        let task = runtime
+            .create_task(Some(&project.id), "Inspect image")
+            .expect("create task");
+        let run = runtime
+            .run_task_prompt_with_parts(&task.id, "inspect image", vec![mmap_image("img-openai")])
+            .expect("run openai image task");
+        assert_eq!(run.status, AgentRunStatus::Completed);
+
+        let requests = server.join().expect("server thread");
+        let user_msg = requests[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "user")
+            .expect("user message");
+        let parts = user_msg["content"].as_array().expect("multipart content");
+        assert!(
+            parts.iter().any(|part| {
+                part["type"] == "image_url"
+                    && part["image_url"]["url"] == "data:image/png;base64,iVBORw0KGgo="
+            }),
+            "expected base64 PNG data URI in OpenAI request, got {parts:?}"
+        );
+    }
+
+    // Anthropic loopback verification
+    {
+        let home = temp.path().join("home-anthropic");
+        let workspace = temp.path().join("ws-anthropic");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        let (endpoint, server) = spawn_scripted_openai_server(vec![json!({
+            "id": "msg_img_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "PNG seen."}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 3}
+        })]);
+        let runtime = LiliaHarnessRuntime::open_with_options(
+            LiliaDataPaths::from_home(&home),
+            LiliaMode::Minimal,
+            LiliaHarnessOptions {
+                workspace_root: Some(workspace.clone()),
+                providers: vec![anthropic_provider(endpoint)],
+                default_provider_id: Some("lilia.provider.anthropic".into()),
+                ..Default::default()
+            },
+        )
+        .expect("open anthropic runtime");
+        let project = runtime
+            .create_project("ImgAnthropic", Some(&workspace.display().to_string()))
+            .expect("create project");
+        let task = runtime
+            .create_task(Some(&project.id), "Inspect image")
+            .expect("create task");
+        let run = runtime
+            .run_task_prompt_with_parts(
+                &task.id,
+                "inspect image",
+                vec![mmap_image("img-anthropic")],
+            )
+            .expect("run anthropic image task");
+        assert_eq!(run.status, AgentRunStatus::Completed);
+
+        let requests = server.join().expect("server thread");
+        let user_msg = requests[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "user")
+            .expect("user message");
+        let parts = user_msg["content"].as_array().expect("multipart content");
+        assert!(
+            parts.iter().any(|part| {
+                part["type"] == "image"
+                    && part["source"]["type"] == "base64"
+                    && part["source"]["media_type"] == "image/png"
+                    && part["source"]["data"] == "iVBORw0KGgo="
+            }),
+            "expected base64 PNG block in Anthropic request, got {parts:?}"
+        );
+    }
 }

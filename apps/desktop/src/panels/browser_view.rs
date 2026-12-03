@@ -480,6 +480,32 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
                 Some(widget(excerpt_text))
             };
 
+            let target_chips = (!tab.targets.is_empty()).then(|| {
+                let targets = tab.targets.clone();
+                widget(
+                    Stack::row(space::XS)
+                        .wrap(true)
+                        .align(AlignSpec::Center)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .with(move |chip_row| {
+                    for target in targets.iter().take(12) {
+                        let target_id = target.id.clone();
+                        let role_prefix = if target.role.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("{} · ", target.role.trim())
+                        };
+                        let chip_label = format!("{role_prefix}{}", target.label);
+                        chip_row.add(button(chip_label).kind(ButtonKind::Subtle).on_cx(
+                            move |_, _: &Activate, _| {
+                                store.browser_click_target().set(target_id.clone());
+                            },
+                        ));
+                    }
+                })
+            });
+
             widget(
                 Stack::column(space::SM)
                     .padding_xy(space::XXL, space::LG)
@@ -523,6 +549,7 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
                         .truncating(),
                 ),
                 snapshot_frame,
+                target_chips,
                 excerpt_block,
             ))
             .into_any()

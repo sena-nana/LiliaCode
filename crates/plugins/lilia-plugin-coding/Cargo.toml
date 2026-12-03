@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+lilia-platform = { workspace = true }
 lilia-plugin-workspace = { workspace = true }
 lilia-storage = { workspace = true }
 mutsuki-agent-contracts = { workspace = true }

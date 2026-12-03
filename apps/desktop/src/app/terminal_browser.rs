@@ -33,7 +33,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         self.harness.browser_human_takeover(scope)?;
-        self.sync_browser(store);
+        self.sync_browser_viewport(store, Some(scope));
         store
             .status_text()
             .set(format!("已接管浏览器标签页 `{}`", scope.tab_id));
@@ -52,7 +52,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         self.harness.browser_human_resume(scope)?;
-        self.sync_browser(store);
+        self.sync_browser_viewport(store, Some(scope));
         store
             .status_text()
             .set(format!("已恢复代理控制标签页 `{}`", scope.tab_id));
@@ -71,10 +71,10 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         self.harness.browser_close_scope(scope)?;
-        self.sync_browser(store);
+        self.sync_browser_viewport(store, None);
         store
             .status_text()
-            .set(format!("Closed browser tab `{}`", scope.tab_id));
+            .set(format!("已关闭浏览器标签页 `{}`", scope.tab_id));
         cx.flush_reactive()?;
         Ok(())
     }
@@ -91,10 +91,10 @@ impl LiliaDesktopApp {
         let store = session.store;
         self.harness
             .browser_decide_host_request(request_id, BrowserHostDecision::Reject)?;
-        self.sync_browser(store);
+        self.sync_browser_viewport(store, None);
         store
             .status_text()
-            .set(format!("Rejected browser host request #{request_id}"));
+            .set(format!("已拒绝网页请求 #{request_id}"));
         cx.flush_reactive()?;
         Ok(())
     }
@@ -480,16 +480,23 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
         let scope = self.next_browser_scope(store)?;
-        self.harness.browser_host_navigate(&scope, "about:blank")?;
-        self.sync_browser_viewport(store, Some(&scope));
-        cx.flush_reactive()?;
-        Ok(())
+        self.dispatch_browser_host_op(
+            window_id,
+            cx,
+            context,
+            scope,
+            BrowserOperation::Navigate {
+                url: String::from("about:blank"),
+            },
+            None,
+        )
     }
 
     pub fn browser_select_tab(
@@ -881,12 +888,51 @@ impl LiliaDesktopApp {
                 BrowserHostDecision::NewWindow { target_scope }
             }
         };
+        if let Some(ctx) = context {
+            let sessions = self.harness.browser_sessions();
+            let dispatch_ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let result = sessions
+                    .decide_host_request(request_id, decision)
+                    .map(|_| ())
+                    .map_err(|err| err.to_string());
+                dispatch_ctx
+                    .dispatch(DesktopMessage::BrowserHostDecisionApplied { request_id, result });
+            });
+            return Ok(());
+        }
         self.harness
             .browser_decide_host_request(request_id, decision)?;
         self.sync_browser_viewport(store, None);
         let msg = format!("已批准网页请求 #{request_id}");
         store.status_text().set(msg.clone());
         self.show_toast(store, "success", msg);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn handle_browser_host_decision_applied(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        request_id: u64,
+        result: Result<(), String>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        self.sync_browser_viewport(store, None);
+        match result {
+            Ok(()) => {
+                let msg = format!("已批准网页请求 #{request_id}");
+                store.status_text().set(msg.clone());
+                self.show_toast(store, "success", msg);
+            }
+            Err(err) => {
+                self.show_toast(store, "error", err);
+            }
+        }
         cx.flush_reactive()?;
         Ok(())
     }

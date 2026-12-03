@@ -10,6 +10,7 @@ pub mod credential;
 pub mod dialog;
 pub mod launcher;
 pub mod power;
+pub mod process_tree;
 pub mod tray;
 
 mod error;

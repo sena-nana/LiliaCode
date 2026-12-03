@@ -754,6 +754,39 @@ pub(crate) fn list_legacy_messages_for_task_on_db(
     task_id: &str,
 ) -> ProductResult<Vec<LegacyImportedMessage>> {
     let conn = db.lock();
+    let mut conv_ids = std::collections::HashSet::new();
+    {
+        let mut conv_stmt = conn
+            .prepare(
+                r#"SELECT payload_json FROM product_entities
+                   WHERE kind = ?1"#,
+            )
+            .map_err(|err| ProductError::Unavailable {
+                message: format!("failed to query conversations for legacy messages: {err}"),
+            })?;
+        let conv_rows = conv_stmt
+            .query_map(params![ProductEntityKind::Conversation.as_str()], |row| {
+                let payload_json: String = row.get(0)?;
+                Ok(payload_json)
+            })
+            .map_err(|err| ProductError::Unavailable {
+                message: format!("failed to map conversations for legacy messages: {err}"),
+            })?;
+        for row in conv_rows {
+            let json_str = row.map_err(|err| ProductError::Unavailable {
+                message: format!("failed to decode conversation row: {err}"),
+            })?;
+            if let Ok(ProductEntity::Conversation(conv)) =
+                serde_json::from_str::<ProductEntity>(&json_str)
+                && conv
+                    .task_id
+                    .as_ref()
+                    .is_some_and(|tid| tid.as_str() == task_id)
+            {
+                conv_ids.insert(conv.id.as_str().to_owned());
+            }
+        }
+    }
     let mut stmt = conn
         .prepare(
             r#"SELECT payload_json FROM product_entities
@@ -775,11 +808,16 @@ pub(crate) fn list_legacy_messages_for_task_on_db(
         let json_str = row.map_err(|err| ProductError::Unavailable {
             message: format!("failed to decode legacy message row: {err}"),
         })?;
-        if let Ok(msg) = serde_json::from_str::<LegacyImportedMessage>(&json_str)
-            && msg.task_id.as_deref() == Some(task_id)
-            && !msg.content.trim().is_empty()
-        {
-            out.push(msg);
+        if let Ok(msg) = serde_json::from_str::<LegacyImportedMessage>(&json_str) {
+            let matches_task = msg.task_id.as_deref() == Some(task_id)
+                || (msg.task_id.is_none()
+                    && msg
+                        .conversation_id
+                        .as_deref()
+                        .is_some_and(|cid| conv_ids.contains(cid)));
+            if matches_task && !msg.content.trim().is_empty() {
+                out.push(msg);
+            }
         }
     }
     out.sort_by(|a, b| {

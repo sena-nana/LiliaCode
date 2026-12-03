@@ -372,6 +372,15 @@ pub struct TrajectoryRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct LspDiagnosticRow {
+    pub path: String,
+    pub line: u32,
+    pub character: u32,
+    pub severity: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct GitStatusEntryRow {
     pub id: String,
     pub bucket: String,
@@ -559,6 +568,13 @@ impl UserPluginRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct BrowserTargetRow {
+    pub id: String,
+    pub role: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct BrowserTabRow {
     pub key: String,
     pub project_id: String,
@@ -571,6 +587,7 @@ pub struct BrowserTabRow {
     pub lifecycle: u64,
     pub page_version: u64,
     pub target_count: usize,
+    pub targets: Vec<BrowserTargetRow>,
     pub screenshot_artifact: String,
 }
 
@@ -580,8 +597,8 @@ impl BrowserTabRow {
         let task_id = state.scope.task_id.as_str().to_owned();
         let tab_id = state.scope.tab_id.clone();
         let (control_label, is_human_control) = match state.control {
-            BrowserControl::Agent => (String::from("Agent"), false),
-            BrowserControl::Human => (String::from("Human"), true),
+            BrowserControl::Agent => (String::from("代理控制"), false),
+            BrowserControl::Human => (String::from("人工接管"), true),
         };
         let title = if state.page.title.trim().is_empty() {
             tab_id.clone()
@@ -589,6 +606,24 @@ impl BrowserTabRow {
             state.page.title.clone()
         };
         let safe_url = redact_url(&state.page.url);
+        let targets: Vec<BrowserTargetRow> = state
+            .page
+            .targets
+            .iter()
+            .take(16)
+            .map(|target| {
+                let label = if target.name.trim().is_empty() {
+                    target.id.clone()
+                } else {
+                    target.name.clone()
+                };
+                BrowserTargetRow {
+                    id: target.id.clone(),
+                    role: target.role.clone(),
+                    label,
+                }
+            })
+            .collect();
         Self {
             key: format!("{project_id}:{task_id}:{tab_id}"),
             project_id,
@@ -601,6 +636,7 @@ impl BrowserTabRow {
             lifecycle: state.lifecycle,
             page_version: state.page_version,
             target_count: state.page.targets.len(),
+            targets,
             screenshot_artifact: state.page.screenshot_artifact.clone().unwrap_or_default(),
         }
     }
@@ -840,6 +876,7 @@ pub struct WorkbenchStore {
     pub selected_file_language: String,
     pub new_file_form_open: bool,
     pub draft_new_file_path: String,
+    pub lsp_diagnostics: Vec<LspDiagnosticRow>,
     // M9 Diff review & commit state
     pub diff_view_staged: bool,
     pub staged_diff_truncated: bool,
@@ -847,6 +884,7 @@ pub struct WorkbenchStore {
     pub draft_commit_message: String,
     // M9 Dual-Track Terminal state
     pub terminal_subtab: String,
+    pub subagents_subtab: String,
     pub pty_tabs: Vec<PtyTabRow>,
     pub active_pty_id: String,
     pub pty_output_text: String,
@@ -876,12 +914,14 @@ pub struct WorkbenchStore {
     pub draft_profile_model_id: String,
     pub draft_profile_instructions: String,
     pub memories: Vec<MemoryItemRow>,
+    pub draft_editing_memory_id: String,
     pub draft_memory_scope: String,
     pub draft_memory_title: String,
     pub draft_memory_content: String,
     pub draft_memory_tags: String,
     pub automations: Vec<AutomationItemRow>,
     pub automation_runs: Vec<AutomationRunRow>,
+    pub draft_editing_automation_id: String,
     pub draft_automation_name: String,
     pub draft_automation_prompt: String,
     pub draft_automation_interval_secs: String,
@@ -918,7 +958,7 @@ impl WorkbenchStore {
             active_task_id: String::new(),
             pending_approval_count: 0,
             timeline_event_count: 0,
-            status_text: format!("Harness ready · Mode: {}", mode.label()),
+            status_text: format!("工作台就绪 · {}模式", mode_label_zh(mode.as_str())),
             toast_message: String::new(),
             toast_tone: String::from("info"),
             toast_visible: false,
@@ -954,7 +994,7 @@ impl WorkbenchStore {
             trajectory: Vec::new(),
             git_is_repo: false,
             git_branch: String::new(),
-            git_status_summary: String::from("No git repository inspected"),
+            git_status_summary: String::from("未检查 Git 仓库"),
             git_diff_truncated: false,
             git_entries: Vec::new(),
             diff_files: Vec::new(),
@@ -1031,11 +1071,13 @@ impl WorkbenchStore {
             selected_file_language: String::new(),
             new_file_form_open: false,
             draft_new_file_path: String::new(),
+            lsp_diagnostics: Vec::new(),
             diff_view_staged: false,
             staged_diff_truncated: false,
             staged_diff_files: Vec::new(),
             draft_commit_message: String::new(),
             terminal_subtab: String::from("interactive"),
+            subagents_subtab: String::from("subagents"),
             pty_tabs: Vec::new(),
             active_pty_id: String::new(),
             pty_output_text: String::new(),
@@ -1063,12 +1105,14 @@ impl WorkbenchStore {
             draft_profile_model_id: String::new(),
             draft_profile_instructions: String::new(),
             memories: Vec::new(),
+            draft_editing_memory_id: String::new(),
             draft_memory_scope: String::from("global"),
             draft_memory_title: String::new(),
             draft_memory_content: String::new(),
             draft_memory_tags: String::new(),
             automations: Vec::new(),
             automation_runs: Vec::new(),
+            draft_editing_automation_id: String::new(),
             draft_automation_name: String::new(),
             draft_automation_prompt: String::new(),
             draft_automation_interval_secs: String::from("3600"),
@@ -1171,9 +1215,7 @@ impl WorkbenchStore {
             trajectory,
             git_is_repo: false,
             git_branch: String::new(),
-            git_status_summary: String::from(
-                "Select a project with a workspace to inspect git status",
-            ),
+            git_status_summary: String::from("请选择包含工作区的项目以查看 Git 状态"),
             git_diff_truncated: false,
             git_entries: Vec::new(),
             diff_files: Vec::new(),
@@ -1250,11 +1292,13 @@ impl WorkbenchStore {
             selected_file_language: String::new(),
             new_file_form_open: false,
             draft_new_file_path: String::new(),
+            lsp_diagnostics: Vec::new(),
             diff_view_staged: false,
             staged_diff_truncated: false,
             staged_diff_files: Vec::new(),
             draft_commit_message: String::new(),
             terminal_subtab: String::from("interactive"),
+            subagents_subtab: String::from("subagents"),
             pty_tabs: Vec::new(),
             active_pty_id: String::new(),
             pty_output_text: String::new(),
@@ -1282,12 +1326,14 @@ impl WorkbenchStore {
             draft_profile_model_id: String::new(),
             draft_profile_instructions: String::new(),
             memories: Vec::new(),
+            draft_editing_memory_id: String::new(),
             draft_memory_scope: String::from("global"),
             draft_memory_title: String::new(),
             draft_memory_content: String::new(),
             draft_memory_tags: String::new(),
             automations: Vec::new(),
             automation_runs: Vec::new(),
+            draft_editing_automation_id: String::new(),
             draft_automation_name: String::new(),
             draft_automation_prompt: String::new(),
             draft_automation_interval_secs: String::from("3600"),
@@ -1309,20 +1355,15 @@ pub fn build_ready_status(
     provider_ready: bool,
 ) -> String {
     let provider_label = if provider_ready {
-        "Provider ready"
+        "模型服务已就绪"
     } else {
-        "No model provider configured"
+        "尚未配置模型服务"
     };
+    let mode_zh = mode_label_zh(mode.as_str());
     if task_count == 0 {
-        format!(
-            "{provider_label} · Mode: {} · {project_count} project(s), no tasks yet",
-            mode.label()
-        )
+        format!("{provider_label} · {mode_zh}模式 · {project_count} 个项目，暂无任务")
     } else {
-        format!(
-            "{provider_label} · Mode: {} · {project_count} project(s), {task_count} task(s)",
-            mode.label()
-        )
+        format!("{provider_label} · {mode_zh}模式 · {project_count} 个项目 · {task_count} 个任务")
     }
 }
 

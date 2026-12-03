@@ -90,11 +90,15 @@ impl CreatorError {
     }
 }
 
+/// Resolver returning the current active harness mode name (e.g. `"standard"`, `"creator"`).
+pub type ActiveModeResolver = Arc<dyn Fn() -> String + Send + Sync>;
+
 /// Configuration for LiliaCode creator tools and context provider plugins.
 #[derive(Clone)]
 pub struct CreatorPluginConfig {
     pub plugins_root: PathBuf,
     pub active_mode: String,
+    pub active_mode_resolver: Option<ActiveModeResolver>,
     pub scope_manager: PluginScopeManager,
     pub root_scope: ScopeId,
     pub tools: ToolRegistry,
@@ -116,6 +120,7 @@ impl CreatorPluginConfig {
         Self {
             plugins_root: plugins_root.into(),
             active_mode: active_mode.into(),
+            active_mode_resolver: None,
             scope_manager,
             root_scope,
             tools,
@@ -133,6 +138,18 @@ impl CreatorPluginConfig {
     pub fn with_on_live_reload(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.on_live_reload = Some(hook);
         self
+    }
+
+    pub fn with_active_mode_resolver(mut self, resolver: ActiveModeResolver) -> Self {
+        self.active_mode_resolver = Some(resolver);
+        self
+    }
+
+    pub fn current_active_mode(&self) -> String {
+        self.active_mode_resolver
+            .as_ref()
+            .map(|resolver| resolver())
+            .unwrap_or_else(|| self.active_mode.clone())
     }
 }
 
@@ -288,7 +305,7 @@ mod tests {
         assert_eq!(scaffolded.plugin_id, "hello-plugin");
         assert_eq!(
             scaffolded.files_created,
-            vec!["manifest.json", "Cargo.toml", "src/lib.rs"]
+            vec!["manifest.json", "Cargo.toml", "src/lib.rs", "src/main.rs"]
         );
         assert!(scaffolded.manifest.protocol_id.ends_with("@1"));
 
@@ -1171,5 +1188,36 @@ fn main() {
             "rustc failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn rust_crate_scaffold_builds_and_attaches_live_runnable_process_on_reload() {
+        let dir = tempdir().expect("tempdir");
+        let plugins_root = dir.path().join("plugins");
+        let cfg = test_runtime_config(&plugins_root);
+
+        let req = ScaffoldPluginRequest::new("rust-live", "Rust Live", "Runnable Rust crate")
+            .with_tool_name("rust.live");
+        scaffold_user_plugin(&plugins_root, &req).expect("scaffold rust_crate");
+
+        let receipt = reload_user_plugin_live(
+            &cfg,
+            "rust-live",
+            &ReloadOptions {
+                run_build_check: true,
+                run_conformance_check: true,
+            },
+        )
+        .expect("build + conformance + live reload");
+        assert!(receipt.live_process_attached);
+        assert_eq!(receipt.registered_tools, vec!["rust.live"]);
+
+        let out = cfg
+            .runtime
+            .execute_user_tool("rust.live", json!({}))
+            .expect("execute compiled rust_crate binary tool");
+        assert_eq!(out["plugin_id"], "rust-live");
+        assert_eq!(out["tool"], "rust.live");
+        cfg.runtime.shutdown_all();
     }
 }

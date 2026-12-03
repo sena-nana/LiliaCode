@@ -541,20 +541,31 @@ fn normalize_sandbox_git_path(
     Ok(rel.to_owned())
 }
 
+fn git_command(sandbox: &WorkspaceSandbox, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(sandbox.root())
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 fn run_git_with_stdin(
     sandbox: &WorkspaceSandbox,
     args: &[&str],
     stdin_bytes: &[u8],
 ) -> Result<BoundedProcessOutput, CodingError> {
     const MAX_STDERR_BYTES: usize = 64 * 1024;
-    let mut command = Command::new("git");
-    command
-        .current_dir(sandbox.root())
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut command = git_command(sandbox, args);
+    command.stdin(Stdio::piped());
 
     let mut child = command.spawn().map_err(CodingError::GitSpawn)?;
     let stdin_pipe = child.stdin.take();
@@ -624,14 +635,8 @@ fn run_git_bounded(
 ) -> Result<BoundedProcessOutput, CodingError> {
     const MAX_STDERR_BYTES: usize = 64 * 1024;
 
-    let mut command = Command::new("git");
-    command
-        .current_dir(sandbox.root())
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut command = git_command(sandbox, args);
+    command.stdin(Stdio::null());
 
     let mut child = command.spawn().map_err(CodingError::GitSpawn)?;
     let stdout_pipe = child

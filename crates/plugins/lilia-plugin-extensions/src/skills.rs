@@ -5,19 +5,23 @@ use std::sync::Arc;
 
 use lilia_plugin_workspace::WorkspaceResolver;
 use mutsuki_agent_contracts::{
-    AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentError, CONTEXT_SOURCE_PROVIDER, ContextItemRef,
-    ContextPriority, ContextProvenance, ContextProviderRequest, ContextProviderResult,
+    AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentError, AgentToolDescriptor,
+    AgentToolExecuteRequest, CONTEXT_SOURCE_PROVIDER, ContextItemRef, ContextPriority,
+    ContextProvenance, ContextProviderRequest, ContextProviderResult, ToolSideEffect,
+    ToolTargetPayloadMode,
 };
 use mutsuki_agent_sdk::{
-    AgentContextProviderCollectProtocol, orchestration_runner, runtime_failure, task_payload,
-    unsupported_protocol,
+    AgentContextProviderCollectProtocol, ToolBuilder, orchestration_runner, result_event,
+    runtime_failure, task_payload, unsupported_protocol,
 };
 use mutsuki_runtime_contracts::{
     CompletionBatch, DomainEvent, RunnerContext, RunnerDescriptor, RunnerResult, Task, WorkBatch,
 };
-use mutsuki_runtime_sdk::{PluginBuilder, Runner, RuntimeResult, map_work_batch_entries};
+use mutsuki_runtime_sdk::{
+    PluginBuilder, ProtocolSpec, Runner, RuntimeResult, SdkProtocol, map_work_batch_entries,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::error::ExtensionsError;
 
@@ -25,6 +29,14 @@ use crate::error::ExtensionsError;
 pub const SKILLS_CONTEXT_PROVIDER_ID: &str = "lilia.context.skills";
 /// Mutsuki plugin ID hosting the skills context provider runner.
 pub const SKILLS_CONTEXT_PLUGIN_ID: &str = "lilia.plugin.extensions.skills.context";
+/// Mutsuki plugin ID hosting the `skills.load` tool runner.
+pub const SKILLS_PLUGIN_ID: &str = "lilia.plugin.skills";
+/// Mutsuki runner ID for `skills.load`.
+pub const SKILLS_TOOLS_RUNNER_ID: &str = "lilia.plugin.skills.tools.runner";
+/// Mutsuki task protocol handled by the skills tool runner.
+pub const SKILLS_TOOL_PROTOCOL: &str = "lilia.skills.tool/execute@1";
+/// Tool name exposed by `lilia-plugin-extensions` for on-demand skill loading.
+pub const SKILL_LOAD_TOOL_NAME: &str = "skills.load";
 pub const SKILL_FILE_NAME: &str = "SKILL.md";
 pub const DEFAULT_MAX_SKILLS_SUMMARY_BYTES: usize = 16 * 1024;
 const MAX_DISCOVERY_DEPTH: usize = 4;
@@ -553,6 +565,133 @@ pub fn skills_context_plugin(config: SkillsContextConfig) -> PluginBuilder {
     PluginBuilder::new(SKILLS_CONTEXT_PLUGIN_ID)
         .protocol::<AgentContextProviderCollectProtocol>()
         .runner(Box::new(SkillsContextRunner::new(config)))
+}
+
+/// Protocol marker for executing `skills.load`.
+#[derive(Clone, Debug)]
+pub struct SkillsToolProtocol;
+
+impl SdkProtocol for SkillsToolProtocol {
+    const PROTOCOL_ID: &'static str = SKILLS_TOOL_PROTOCOL;
+}
+
+impl ProtocolSpec for SkillsToolProtocol {}
+
+/// Returns the Mutsuki tool descriptors exposed for Skills (`skills.load`).
+pub fn skill_tool_descriptors() -> Vec<AgentToolDescriptor> {
+    let mut descriptor = ToolBuilder::for_protocol::<SkillsToolProtocol>(
+        SKILL_LOAD_TOOL_NAME,
+        "Load the full SKILL.md instructions for a discovered global or workspace skill by name",
+    )
+    .input_schema(json!({
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+            "name": { "type": "string", "description": "Skill name (with or without leading `/`)" }
+        },
+        "additionalProperties": false
+    }))
+    .side_effect(ToolSideEffect::None)
+    .requires_approval(false)
+    .build();
+    descriptor.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
+    vec![descriptor]
+}
+
+/// Builds the Mutsuki `PluginBuilder` hosting the `skills.load` tool runner.
+pub fn skills_tools_plugin(config: SkillsContextConfig) -> PluginBuilder {
+    PluginBuilder::new(SKILLS_PLUGIN_ID)
+        .protocol::<SkillsToolProtocol>()
+        .runner(Box::new(SkillsToolRunner::new(config)))
+}
+
+/// Mutsuki [`Runner`] handling `SkillsToolProtocol` (`skills.load`).
+pub struct SkillsToolRunner {
+    descriptor: RunnerDescriptor,
+    config: SkillsContextConfig,
+}
+
+impl SkillsToolRunner {
+    pub fn new(config: SkillsContextConfig) -> Self {
+        let descriptor = orchestration_runner(SKILLS_TOOLS_RUNNER_ID, SKILLS_PLUGIN_ID)
+            .accepts::<SkillsToolProtocol>()
+            .build();
+        Self { descriptor, config }
+    }
+
+    fn run_task(&self, task: &Task) -> RuntimeResult<RunnerResult> {
+        if task.protocol_id != SKILLS_TOOL_PROTOCOL {
+            return Err(unsupported_protocol(SKILLS_PLUGIN_ID, task));
+        }
+        let request: AgentToolExecuteRequest = task_payload(SKILLS_PLUGIN_ID, task)?;
+        if request.name != SKILL_LOAD_TOOL_NAME {
+            return Err(runtime_failure(
+                SKILLS_PLUGIN_ID,
+                &task.task_id,
+                AgentError::not_found(format!("unknown skills tool `{}`", request.name)),
+            ));
+        }
+        let raw_name = request
+            .input
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                runtime_failure(
+                    SKILLS_PLUGIN_ID,
+                    &task.task_id,
+                    AgentError::invalid_input("`name` must be a non-empty string"),
+                )
+            })?;
+        let lookup_name = raw_name.strip_prefix('/').unwrap_or(raw_name);
+        let workspace_root = self
+            .config
+            .resolve_workspace_root(request.session_id.as_deref());
+        let registry =
+            SkillRegistry::discover(self.config.lilia_home.as_deref(), workspace_root.as_deref())
+                .map_err(|err| {
+                runtime_failure(
+                    SKILLS_PLUGIN_ID,
+                    &task.task_id,
+                    AgentError::new(err.code(), err.to_string()),
+                )
+            })?;
+        let skill = registry.get(lookup_name).ok_or_else(|| {
+            runtime_failure(
+                SKILLS_PLUGIN_ID,
+                &task.task_id,
+                AgentError::not_found(format!("skill `{lookup_name}` not found")),
+            )
+        })?;
+        let output = json!({
+            "name": skill.name,
+            "description": skill.description,
+            "slash_command": skill.slash_command,
+            "scope": skill.scope,
+            "path": skill.path.to_string_lossy(),
+            "metadata": skill.metadata,
+            "body": skill.body,
+        });
+        result_event(task.task_id.clone(), "lilia.skills.tool.executed", output)
+    }
+}
+
+impl Runner for SkillsToolRunner {
+    fn descriptor(&self) -> &RunnerDescriptor {
+        &self.descriptor
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn run_batch(
+        &mut self,
+        _ctx: RunnerContext,
+        batch: WorkBatch,
+    ) -> RuntimeResult<CompletionBatch> {
+        map_work_batch_entries(&batch, |task| {
+            self.run_task(task).map_err(|failure| *failure.0)
+        })
+    }
 }
 
 /// Mutsuki [`Runner`] handling `AgentContextProviderCollectProtocol` for `lilia.context.skills`.

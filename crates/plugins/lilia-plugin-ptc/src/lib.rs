@@ -6,9 +6,9 @@ pub mod tools;
 pub use evaluator::{
     DEFAULT_ARTIFACT_SPILL_BYTES, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_MAX_PARALLEL_CALLS, DEFAULT_MAX_STACK_BYTES, DEFAULT_MAX_STEPS,
-    DEFAULT_SCRIPT_TIMEOUT_MS, PtcDispatchFuture, PtcError, PtcEvalOptions, PtcExecutionResult,
-    PtcHookDecision, PtcPluginConfig, PtcToolDispatcher, PtcToolHook, evaluate_program,
-    is_forbidden_ptc_tool,
+    DEFAULT_SCRIPT_TIMEOUT_MS, PtcAllowedToolsResolver, PtcDispatchFuture, PtcError,
+    PtcEvalOptions, PtcExecutionResult, PtcHookDecision, PtcPluginConfig, PtcToolDispatcher,
+    PtcToolHook, evaluate_program, is_forbidden_ptc_tool,
 };
 pub use program::{PtcCallSpec, PtcProgram, PtcStep};
 pub use sandbox::{PtcScriptProgram, evaluate_script};
@@ -446,6 +446,7 @@ mod tests {
             )],
             context: None,
             hook: None,
+            ..PtcEvalOptions::default()
         };
         let err = block_on_ready(evaluate_program(
             &write_prog,
@@ -470,6 +471,7 @@ mod tests {
             )],
             context: None,
             hook: None,
+            ..PtcEvalOptions::default()
         };
         let err = block_on_ready(evaluate_program(
             &write_prog,
@@ -494,6 +496,7 @@ mod tests {
             )],
             context: None,
             hook: None,
+            ..PtcEvalOptions::default()
         };
         let ok = block_on_ready(evaluate_program(
             &write_prog,

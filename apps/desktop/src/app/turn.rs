@@ -321,7 +321,7 @@ impl LiliaDesktopApp {
         let current_task = store.active_task_id().get_untracked();
         if current_task.is_empty() {
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
-                "No active task selected for approval",
+                "当前没有选中用于审批的任务",
             ))));
         }
 
@@ -462,6 +462,7 @@ impl LiliaDesktopApp {
         let turn_executor = self.harness.turn_executor();
         let dispatch_ctx = context.clone();
         std::thread::spawn(move || {
+            let _turn_keep_awake = lilia_platform::power::KeepAwakeGuard::acquire().ok();
             let prepared = match prepare_fn(&turn_executor, &parsed_task) {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -636,13 +637,54 @@ impl LiliaDesktopApp {
             cx.flush_reactive()?;
             return Ok(());
         }
-        let raw_prompt = override_prompt.unwrap_or_else(|| store.draft_prompt().get_untracked());
-        let trimmed_raw = raw_prompt.trim().to_owned();
+        let raw_prompt = override_prompt
+            .clone()
+            .unwrap_or_else(|| store.draft_prompt().get_untracked());
         let attachments = if clear_draft {
             store.composer_attachments().get_untracked()
         } else {
             Vec::new()
         };
+
+        if override_prompt.is_none()
+            && clear_draft
+            && !store.composer_popup_dismissed().get_untracked()
+            && store.active_tab().get_untracked() == crate::store::WorkbenchTab::Conversation
+        {
+            let skills = store.discovered_skills().get_untracked();
+            let slash_matches = crate::composer::matching_slash_commands(&raw_prompt, &skills, 8);
+            if !slash_matches.is_empty() {
+                let idx = store
+                    .composer_popup_selected()
+                    .get_untracked()
+                    .min(slash_matches.len() - 1);
+                let cmd = slash_matches[idx].command.clone();
+                self.execute_slash_command(window_id, cx, Some(context), &cmd)?;
+                return Ok(());
+            }
+            if let Some(mention) = crate::composer::active_mention_query(&raw_prompt) {
+                let files = store.workspace_files().get_untracked();
+                let candidates =
+                    crate::composer::match_workspace_mentions(&files, &mention.query, 8);
+                if !candidates.is_empty() {
+                    let idx = store
+                        .composer_popup_selected()
+                        .get_untracked()
+                        .min(candidates.len() - 1);
+                    let updated = crate::composer::apply_mention_selection(
+                        &raw_prompt,
+                        &candidates[idx].path,
+                    );
+                    store.draft_prompt().set(updated);
+                    store.composer_popup_dismissed().set(true);
+                    store.composer_popup_selected().set(0);
+                    cx.flush_reactive()?;
+                    return Ok(());
+                }
+            }
+        }
+
+        let trimmed_raw = raw_prompt.trim().to_owned();
 
         if clear_draft
             && attachments.is_empty()
@@ -760,7 +802,7 @@ impl LiliaDesktopApp {
         if !self.harness.has_registered_provider() {
             store.provider_ready().set(false);
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
-                "No model provider configured (provider_unavailable)",
+                "尚未配置模型服务，请先在设置中添加模型服务",
             ))));
         }
         let task_id = store.active_task_id().get_untracked();
@@ -1005,7 +1047,7 @@ impl LiliaDesktopApp {
         let task_id = store.active_task_id().get_untracked();
         if task_id.is_empty() {
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
-                "No active task selected for approval",
+                "当前没有选中用于交互确认的任务",
             ))));
         }
         let kind = if resolution.approved {

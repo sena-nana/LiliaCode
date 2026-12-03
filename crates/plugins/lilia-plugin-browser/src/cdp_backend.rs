@@ -216,6 +216,7 @@ struct CdpTab {
 struct BackendState {
     browser: Option<RunningBrowser>,
     tabs: BTreeMap<BrowserScope, CdpTab>,
+    last_urls: BTreeMap<BrowserScope, String>,
 }
 
 /// Real production [`BrowserBackend`] driving local Microsoft Edge / Google Chrome / Chromium
@@ -246,10 +247,38 @@ impl CdpBrowserBackend {
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.tabs.clear();
+            guard.last_urls.clear();
             if let Some(mut browser) = guard.browser.take() {
                 browser.shutdown();
             }
         }
+    }
+
+    fn reset_browser_after_failure_locked(guard: &mut BackendState) {
+        if let Some(mut old) = guard.browser.take() {
+            old.shutdown();
+        }
+        guard.tabs.clear();
+    }
+
+    fn ensure_tab_session_locked(
+        &self,
+        guard: &mut BackendState,
+        scope: &BrowserScope,
+    ) -> Result<String, BrowserError> {
+        self.ensure_browser_locked(guard)?;
+        if let Some(tab) = guard.tabs.get(scope) {
+            return Ok(tab.session_id.clone());
+        }
+        if let Some(last_url) = guard.last_urls.get(scope).cloned() {
+            self.open_tab_locked(guard, scope, &last_url)?;
+            if let Some(tab) = guard.tabs.get(scope) {
+                return Ok(tab.session_id.clone());
+            }
+        }
+        Err(BrowserError::ScopeNotFound {
+            scope: scope.clone(),
+        })
     }
 
     fn resolved_executable(&self) -> Result<PathBuf, BrowserError> {
@@ -353,6 +382,12 @@ impl CdpBrowserBackend {
         }
 
         let (page, excerpt) = inspect_page(&mut browser.conn, &session_id, timeout)?;
+        let recorded_url = if page.url.trim().is_empty() {
+            initial_url.to_owned()
+        } else {
+            page.url.clone()
+        };
+        guard.last_urls.insert(scope.clone(), recorded_url);
         guard.tabs.insert(
             scope.clone(),
             CdpTab {
@@ -406,10 +441,14 @@ impl BrowserBackend for CdpBrowserBackend {
             .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
         let res = self.execute_locked(&mut guard, scope, op);
         if let Err(BrowserError::BackendFailure(_)) = &res {
-            if let Some(mut old) = guard.browser.take() {
-                old.shutdown();
+            Self::reset_browser_after_failure_locked(&mut guard);
+            if guard.last_urls.contains_key(scope) {
+                let retry = self.execute_locked(&mut guard, scope, op);
+                if let Err(BrowserError::BackendFailure(_)) = &retry {
+                    Self::reset_browser_after_failure_locked(&mut guard);
+                }
+                return retry;
             }
-            guard.tabs.clear();
         }
         res
     }
@@ -429,43 +468,18 @@ impl BrowserBackend for CdpBrowserBackend {
             .state
             .lock()
             .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
-        let timeout = self.config.command_timeout;
-        let session_id = guard
-            .tabs
-            .get(scope)
-            .map(|t| t.session_id.clone())
-            .ok_or_else(|| BrowserError::ScopeNotFound {
-                scope: scope.clone(),
-            })?;
-
-        let res: Result<(BrowserPage, Option<String>), BrowserError> = (|| {
-            let browser = self.ensure_browser_locked(&mut guard)?;
-            let conn = &mut browser.conn;
-            let _ = conn.drain_events();
-            dispatch_key_press(conn, &session_id, trimmed, timeout)?;
-            let _ = conn.wait_for_event(
-                &session_id,
-                "Page.loadEventFired",
-                Duration::from_millis(300),
-            );
-            inspect_page(conn, &session_id, timeout)
-        })();
-        let (page, excerpt) = match res {
-            Ok(pair) => pair,
-            Err(err) => {
-                if matches!(err, BrowserError::BackendFailure(_)) {
-                    if let Some(mut old) = guard.browser.take() {
-                        old.shutdown();
-                    }
-                    guard.tabs.clear();
+        let res = self.press_key_locked(&mut guard, scope, trimmed);
+        if let Err(BrowserError::BackendFailure(_)) = &res {
+            Self::reset_browser_after_failure_locked(&mut guard);
+            if guard.last_urls.contains_key(scope) {
+                let retry = self.press_key_locked(&mut guard, scope, trimmed);
+                if let Err(BrowserError::BackendFailure(_)) = &retry {
+                    Self::reset_browser_after_failure_locked(&mut guard);
                 }
-                return Err(err);
+                return retry;
             }
-        };
-        if let Some(tab) = guard.tabs.get_mut(scope) {
-            tab.text_excerpt = excerpt;
         }
-        Ok(BrowserBackendOutcome::new(page))
+        res
     }
 
     fn page_text_excerpt(&self, scope: &BrowserScope) -> Option<String> {
@@ -549,6 +563,7 @@ impl BrowserBackend for CdpBrowserBackend {
             .state
             .lock()
             .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
+        guard.last_urls.remove(scope);
         let Some(tab) = guard.tabs.remove(scope) else {
             return Ok(());
         };
@@ -569,6 +584,35 @@ impl BrowserBackend for CdpBrowserBackend {
 }
 
 impl CdpBrowserBackend {
+    fn press_key_locked(
+        &self,
+        guard: &mut BackendState,
+        scope: &BrowserScope,
+        key: &str,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        let timeout = self.config.command_timeout;
+        let session_id = self.ensure_tab_session_locked(guard, scope)?;
+        let (page, excerpt) = {
+            let browser = self.ensure_browser_locked(guard)?;
+            let conn = &mut browser.conn;
+            let _ = conn.drain_events();
+            dispatch_key_press(conn, &session_id, key, timeout)?;
+            let _ = conn.wait_for_event(
+                &session_id,
+                "Page.loadEventFired",
+                Duration::from_millis(300),
+            );
+            inspect_page(conn, &session_id, timeout)?
+        };
+        if !page.url.trim().is_empty() {
+            guard.last_urls.insert(scope.clone(), page.url.clone());
+        }
+        if let Some(tab) = guard.tabs.get_mut(scope) {
+            tab.text_excerpt = excerpt;
+        }
+        Ok(BrowserBackendOutcome::new(page))
+    }
+
     fn execute_locked(
         &self,
         guard: &mut BackendState,
@@ -576,13 +620,7 @@ impl CdpBrowserBackend {
         op: &BrowserOperation,
     ) -> Result<BrowserBackendOutcome, BrowserError> {
         let timeout = self.config.command_timeout;
-        let session_id = guard
-            .tabs
-            .get(scope)
-            .map(|t| t.session_id.clone())
-            .ok_or_else(|| BrowserError::ScopeNotFound {
-                scope: scope.clone(),
-            })?;
+        let session_id = self.ensure_tab_session_locked(guard, scope)?;
 
         let mut host_requests = Vec::new();
         let mut new_pending = PendingHostAction::default();
@@ -714,6 +752,9 @@ impl CdpBrowserBackend {
             inspect_page(&mut browser.conn, &session_id, timeout)?
         };
         page.screenshot_bytes = screenshot_bytes;
+        if !page.url.trim().is_empty() {
+            guard.last_urls.insert(scope.clone(), page.url.clone());
+        }
 
         if let Some(tab) = guard.tabs.get_mut(scope) {
             tab.text_excerpt = excerpt;
@@ -1226,6 +1267,41 @@ struct ClickTargetInfo {
     new_window_url: Option<String>,
 }
 
+const JS_RESOLVE_TARGET_FN: &str = r#"function __liliaResolveTarget(tid) {
+    if (!tid) return null;
+    try {
+        const byData = document.querySelector('[data-lilia-target-id="' + CSS.escape(tid) + '"]');
+        if (byData) return byData;
+    } catch (_) {}
+    const byId = document.getElementById(tid);
+    if (byId) return byId;
+    try {
+        const bySel = document.querySelector(tid);
+        if (bySel) return bySel;
+    } catch (_) {}
+    const needle = String(tid).trim().toLowerCase();
+    if (!needle) return null;
+    const candidates = document.querySelectorAll(
+        'a, button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [tabindex]'
+    );
+    for (const cand of candidates) {
+        const vals = [
+            cand.innerText,
+            cand.textContent,
+            cand.getAttribute('aria-label'),
+            cand.getAttribute('placeholder'),
+            cand.getAttribute('title'),
+            cand.value
+        ];
+        for (const v of vals) {
+            if (typeof v === 'string' && v.trim().toLowerCase() === needle) {
+                return cand;
+            }
+        }
+    }
+    return null;
+}"#;
+
 fn inspect_click_target(
     conn: &mut CdpConnection,
     session_id: &str,
@@ -1235,8 +1311,9 @@ fn inspect_click_target(
     let target_lit = serde_json::to_string(target)?;
     let expr = format!(
         r#"(() => {{
+            {JS_RESOLVE_TARGET_FN}
             const tid = {target_lit};
-            const el = document.querySelector('[data-lilia-target-id="' + CSS.escape(tid) + '"]') || document.getElementById(tid);
+            const el = __liliaResolveTarget(tid);
             if (!el) return {{ found: false }};
             el.scrollIntoView({{ block: 'center', inline: 'center' }});
             const rect = el.getBoundingClientRect();
@@ -1320,8 +1397,9 @@ fn focus_target_for_typing(
     let target_lit = serde_json::to_string(target)?;
     let expr = format!(
         r#"(() => {{
+            {JS_RESOLVE_TARGET_FN}
             const tid = {target_lit};
-            const el = document.querySelector('[data-lilia-target-id="' + CSS.escape(tid) + '"]') || document.getElementById(tid);
+            const el = __liliaResolveTarget(tid);
             if (!el) return false;
             el.scrollIntoView({{ block: 'center', inline: 'center' }});
             el.focus();

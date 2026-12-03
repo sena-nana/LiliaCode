@@ -16,7 +16,7 @@ use crate::subagent::{
     SUBAGENT_SPAWN_TOOL_NAME,
 };
 use lilia_plugin_creator::USER_PLUGINS_HOST_PLUGIN_ID;
-use lilia_plugin_extensions::SKILLS_CONTEXT_PROVIDER_ID;
+use lilia_plugin_extensions::{SKILL_LOAD_TOOL_NAME, SKILLS_CONTEXT_PROVIDER_ID, SKILLS_PLUGIN_ID};
 use lilia_plugin_mcp::PLUGIN_ID as MCP_PLUGIN_ID;
 use lilia_plugin_web::{PLUGIN_ID as WEB_PLUGIN_ID, WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME};
 
@@ -387,6 +387,21 @@ impl LiliaProfileSpec {
                 tools: sort_tool_ids(coding_tools),
                 services: vec!["lilia.service.coding".to_owned()],
             });
+        } else if self.mode == LiliaMode::Standard {
+            let mut standard_git_tools = vec![
+                "coding.git_diff".to_owned(),
+                "coding.git_status".to_owned(),
+                "coding.git_worktree_list".to_owned(),
+            ];
+            if !plan_mode {
+                standard_git_tools.push("coding.apply_patch".to_owned());
+            }
+            plugins.push(AgentProfilePlugin {
+                plugin_id: "lilia.plugin.coding".to_owned(),
+                generation: 1,
+                tools: sort_tool_ids(standard_git_tools),
+                services: vec!["lilia.service.coding".to_owned()],
+            });
         }
         if !plan_mode && self.mode != LiliaMode::Minimal {
             plugins.push(AgentProfilePlugin {
@@ -467,6 +482,14 @@ impl LiliaProfileSpec {
                 generation: 1,
                 tools: sort_tool_ids(user_plugin_tools.to_vec()),
                 services: vec!["lilia.service.user_plugins".to_owned()],
+            });
+        }
+        if self.mode != LiliaMode::Minimal {
+            plugins.push(AgentProfilePlugin {
+                plugin_id: SKILLS_PLUGIN_ID.to_owned(),
+                generation: 1,
+                tools: vec![SKILL_LOAD_TOOL_NAME.to_owned()],
+                services: Vec::new(),
             });
         }
         if plan_mode || self.mode != LiliaMode::Minimal {

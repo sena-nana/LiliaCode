@@ -68,9 +68,9 @@ use crate::mode::{LiliaMode, LiliaProfileSpec};
 use crate::plan_mode::{PlanModeRegistry, submit_plan_tool_descriptor};
 use crate::session_store::SqliteSessionPersistence;
 use crate::subagent::{
-    SubagentExecutionResult, SubagentManager, SubagentNode, SubagentSpawnRequest,
-    SubagentTranscriptEntry, project_subagent_tree, tool_descriptors as subagent_tool_descriptors,
-    tools_plugin as subagent_tools_plugin,
+    SubagentExecutionResult, SubagentHookDecision, SubagentManager, SubagentNode,
+    SubagentSpawnRequest, SubagentToolHook, SubagentTranscriptEntry, project_subagent_tree,
+    tool_descriptors as subagent_tool_descriptors, tools_plugin as subagent_tools_plugin,
 };
 use crate::trajectory::{LiliaTrajectoryView, pending_approvals_from_events};
 
@@ -125,7 +125,9 @@ pub struct LiliaAgentEngineConfig {
     pub product_store: Option<Arc<SqliteProductStore>>,
     pub memory_service: Option<Arc<MemoryService>>,
     pub terminal_stream_listener: Option<TerminalStreamListener>,
+    pub subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
     pub active_mode: LiliaMode,
+    pub active_mode_resolver: Option<lilia_plugin_creator::ActiveModeResolver>,
     pub scope_manager: Option<PluginScopeManager>,
     pub root_scope: Option<ScopeId>,
     pub max_read_bytes: usize,
@@ -153,7 +155,9 @@ impl LiliaAgentEngineConfig {
             product_store: None,
             memory_service: None,
             terminal_stream_listener: None,
+            subagent_parent_sessions: None,
             active_mode: LiliaMode::Standard,
+            active_mode_resolver: None,
             scope_manager: None,
             root_scope: None,
             max_read_bytes: DEFAULT_MAX_WORKSPACE_READ_BYTES,
@@ -442,6 +446,11 @@ impl LiliaAgentEngine {
                 .register(descriptor)
                 .map_err(|err| HarnessError::Agent(err.message))?;
         }
+        for descriptor in lilia_plugin_extensions::skill_tool_descriptors() {
+            tools
+                .register(descriptor)
+                .map_err(|err| HarnessError::Agent(err.message))?;
+        }
         for descriptor in lilia_plugin_mcp::tool_descriptors(&mcp_manager) {
             tools
                 .register(descriptor)
@@ -548,7 +557,13 @@ impl LiliaAgentEngine {
             Arc::new(Mutex::new(BTreeMap::new()));
         let deferred = Arc::new(DeferredHostClient::new("lilia.harness.agent"));
         let client: RuntimeClientRef = deferred.clone();
-        let subagent_manager = Arc::new(SubagentManager::new(
+        let hook_bridge = Arc::new(HarnessPtcHookBridge {
+            lilia_home: lilia_home.clone(),
+            workspace_root: config.workspace_root.clone(),
+            workspace_resolver: config.workspace_resolver.clone(),
+            active_turn_ids: Arc::clone(&active_turn_ids),
+        });
+        let mut subagent_mgr = SubagentManager::new(
             client.clone(),
             bundle.sessions.clone(),
             bundle.agent_loop.clone(),
@@ -557,7 +572,12 @@ impl LiliaAgentEngine {
             Arc::clone(&provider_models),
             Arc::clone(&terminal_execution_tracker),
             config.turn_timeout,
-        ));
+        )
+        .with_tool_hook(Arc::clone(&hook_bridge) as Arc<dyn SubagentToolHook>);
+        if let Some(parent_map) = config.subagent_parent_sessions.as_ref() {
+            subagent_mgr = subagent_mgr.with_parent_sessions(Arc::clone(parent_map));
+        }
+        let subagent_manager = Arc::new(subagent_mgr);
         let has_plugins_root = config.plugins_root.is_some();
         let has_context_plugins = true;
         let manifests: Vec<_> = bundle
@@ -672,7 +692,12 @@ impl LiliaAgentEngine {
                 user_tools.sort();
                 user_tools.dedup();
 
-                let mut specs = vec![LiliaProfileSpec::default_for_mode(LiliaMode::Creator)];
+                let creator_spec = crate::profile_store::load_profile_spec(
+                    &LiliaDataPaths::from_home(&sync_home),
+                    LiliaMode::Creator,
+                )
+                .unwrap_or_else(|_| LiliaProfileSpec::default_for_mode(LiliaMode::Creator));
+                let mut specs = vec![creator_spec];
                 if let Ok(customs) = crate::profile_store::list_custom_profiles(
                     &LiliaDataPaths::from_home(&sync_home),
                 ) {
@@ -712,7 +737,7 @@ impl LiliaAgentEngine {
                 }
             });
 
-            let creator_cfg = CreatorPluginConfig::new(
+            let mut creator_cfg = CreatorPluginConfig::new(
                 plugins_root,
                 config.active_mode.as_str(),
                 scope_manager.clone(),
@@ -722,6 +747,9 @@ impl LiliaAgentEngine {
             )
             .with_runtime(Arc::clone(&creator_plugin_runtime))
             .with_on_live_reload(on_live_reload);
+            if let Some(mode_resolver) = config.active_mode_resolver.clone() {
+                creator_cfg = creator_cfg.with_active_mode_resolver(mode_resolver);
+            }
             let creator_tools_loaded =
                 lilia_plugin_creator::tools_plugin(creator_cfg.clone()).build();
             let creator_ctx_loaded = lilia_plugin_creator::context_plugin(creator_cfg).build();
@@ -758,9 +786,13 @@ impl LiliaAgentEngine {
         if let Some(resolver) = config.workspace_resolver.as_ref() {
             skills_cfg = skills_cfg.with_resolver(Arc::clone(resolver));
         }
-        let skills_ctx_loaded = lilia_plugin_extensions::skills_context_plugin(skills_cfg).build();
+        let skills_ctx_loaded =
+            lilia_plugin_extensions::skills_context_plugin(skills_cfg.clone()).build();
+        let skills_tools_loaded = lilia_plugin_extensions::skills_tools_plugin(skills_cfg).build();
         enabled_plugins.push(skills_ctx_loaded.manifest.plugin_id.clone());
+        enabled_plugins.push(skills_tools_loaded.manifest.plugin_id.clone());
         bootstrapper.register_loaded_plugin(skills_ctx_loaded);
+        bootstrapper.register_loaded_plugin(skills_tools_loaded);
 
         if let (Some(memory_svc), Some(product_store)) = (
             config.memory_service.as_ref(),
@@ -776,12 +808,33 @@ impl LiliaAgentEngine {
         enabled_plugins.push(subagent_loaded.manifest.plugin_id.clone());
         bootstrapper.register_loaded_plugin(subagent_loaded);
 
-        let mut ptc_cfg = PtcPluginConfig::new().with_hook(Arc::new(HarnessPtcHookBridge {
-            lilia_home: lilia_home.clone(),
-            workspace_root: config.workspace_root.clone(),
-            workspace_resolver: config.workspace_resolver.clone(),
-            active_turn_ids: Arc::clone(&active_turn_ids),
-        }));
+        let ptc_sessions = bundle.sessions.clone();
+        let ptc_tools = bundle.tools.clone();
+        let ptc_fallback_profile =
+            LiliaProfileSpec::default_for_mode(config.active_mode).profile_id;
+        let mut ptc_cfg = PtcPluginConfig::new()
+            .with_hook(Arc::clone(&hook_bridge) as Arc<dyn PtcToolHook>)
+            .with_allowed_tools_resolver(Arc::new(move |session_id| {
+                let profile_id = session_id
+                    .and_then(|sid| {
+                        ptc_sessions
+                            .get(AgentSessionGetRequest {
+                                session_id: sid.to_owned(),
+                            })
+                            .ok()
+                    })
+                    .map(|sess| sess.profile_id)
+                    .unwrap_or_else(|| ptc_fallback_profile.clone());
+                let allowed = ptc_tools
+                    .list(AgentToolListRequest {
+                        profile_id: Some(profile_id),
+                    })
+                    .tools
+                    .into_iter()
+                    .map(|tool| tool.name)
+                    .collect();
+                Some(allowed)
+            }));
         if let Some(artifacts_dir) = &config.ptc_artifacts_dir {
             ptc_cfg = ptc_cfg.with_artifacts_dir(artifacts_dir);
         }
@@ -1874,10 +1927,14 @@ impl LiliaAgentEngine {
             .filter(|env| matches!(env.event, AgentEvent::UserMessage { .. }))
             .count();
 
-        let messages = rewrite_messages_session_id(
+        let mut messages = rewrite_messages_session_id(
             &slice_messages_for_user_turns(&source.messages, user_turn_count),
             target_session_id,
         );
+        if needs_profile_rebind {
+            let target_injections = self.profile_system_injections(target_profile_id);
+            rewrite_messages_context_injections(&mut messages, &target_injections);
+        }
         let created = self
             .bundle
             .sessions
@@ -2149,12 +2206,15 @@ fn build_model_provider(
                 AnthropicMessagesAdapter::new(adapter_desc.clone(), Arc::clone(credentials))
                     .map_err(|err| HarnessError::Agent(err.message))?,
             );
-            let descriptor = mutsuki_agent_adapter_anthropic::provider_descriptor(
+            let mut descriptor = mutsuki_agent_adapter_anthropic::provider_descriptor(
                 provider_id.clone(),
                 endpoint,
                 credential.clone(),
                 model,
             );
+            descriptor
+                .compatibility
+                .insert("timeout_ms".into(), json!(120_000));
             let _ = ModelCapability::default();
             let provider = AdapterBackedModelProvider::new(descriptor, adapter, tools.to_vec())
                 .map_err(|err| HarnessError::Agent(err.message))?;
@@ -2258,6 +2318,37 @@ impl PtcToolHook for HarnessPtcHookBridge {
             );
         }
         Ok(())
+    }
+}
+
+impl SubagentToolHook for HarnessPtcHookBridge {
+    fn before_tool_call(
+        &self,
+        tool_name: &str,
+        input: &serde_json::Value,
+        session_id: Option<&str>,
+    ) -> Result<SubagentHookDecision, mutsuki_agent_contracts::AgentError> {
+        match PtcToolHook::before_tool_call(self, tool_name, input, session_id) {
+            Ok(PtcHookDecision::Allow) => Ok(SubagentHookDecision::Allow),
+            Ok(PtcHookDecision::ModifyInput { input }) => {
+                Ok(SubagentHookDecision::ModifyInput(input))
+            }
+            Ok(PtcHookDecision::Ask { reason }) => Ok(SubagentHookDecision::Deny(format!(
+                "subagent cannot request interactive approval ({reason})"
+            ))),
+            Ok(PtcHookDecision::Deny { reason }) => Ok(SubagentHookDecision::Deny(reason)),
+            Err(err) => Err(err.into_agent_error()),
+        }
+    }
+
+    fn after_tool_call(
+        &self,
+        tool_name: &str,
+        input: &serde_json::Value,
+        output: &serde_json::Value,
+        session_id: Option<&str>,
+    ) {
+        let _ = PtcToolHook::after_tool_call(self, tool_name, input, output, session_id);
     }
 }
 

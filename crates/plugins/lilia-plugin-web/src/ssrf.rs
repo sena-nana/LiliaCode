@@ -1,20 +1,24 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use reqwest::Method;
+use reqwest::header::{HeaderMap, LOCATION};
 use reqwest::redirect::Policy;
+use serde_json::Value;
 use url::Url;
 
 use crate::error::WebError;
 
 /// Policy controlling SSRF target validation.
 ///
-/// In production builds, private/loopback/link-local addresses are unconditionally blocked.
-/// Loopback allowance exists strictly under `#[cfg(test)]` for loopback HTTP integration tests.
+/// In production builds, private/loopback/link-local addresses are blocked by `strict()`.
+/// `allow_private_endpoints()` is strictly for user-configured local/LAN search engines (e.g. SearXNG),
+/// while still enforcing `http`/`https` and blocking link-local / cloud metadata ranges.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SsrfPolicy {
     #[cfg(test)]
     allow_loopback: bool,
+    allow_private_endpoints: bool,
 }
 
 impl SsrfPolicy {
@@ -22,6 +26,15 @@ impl SsrfPolicy {
         Self {
             #[cfg(test)]
             allow_loopback: false,
+            allow_private_endpoints: false,
+        }
+    }
+
+    pub const fn allow_private_endpoints() -> Self {
+        Self {
+            #[cfg(test)]
+            allow_loopback: true,
+            allow_private_endpoints: true,
         }
     }
 
@@ -29,18 +42,23 @@ impl SsrfPolicy {
     pub const fn allow_loopback_for_tests() -> Self {
         Self {
             allow_loopback: true,
+            allow_private_endpoints: false,
         }
     }
 
     fn loopback_allowed(self) -> bool {
         #[cfg(test)]
         {
-            self.allow_loopback
+            self.allow_loopback || self.allow_private_endpoints
         }
         #[cfg(not(test))]
         {
-            false
+            self.allow_private_endpoints
         }
+    }
+
+    const fn private_allowed(self) -> bool {
+        self.allow_private_endpoints
     }
 }
 
@@ -142,51 +160,91 @@ pub fn validate_and_resolve_parsed_url(
     Ok(resolved)
 }
 
-pub(crate) type SharedRedirectError = Arc<Mutex<Option<WebError>>>;
-
-/// Builds a blocking HTTP client pinned to `pinned_addrs` (if host is a domain name) and
-/// enforcing `policy` on every redirect hop.
-pub(crate) fn build_ssrf_blocking_client(
+/// Executes an HTTP request with per-hop SSRF validation, DNS pinning, and proxy bypass disabled.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_with_ssrf_redirects(
+    provider: &str,
+    method: Method,
+    initial_url: Url,
+    initial_addrs: Vec<SocketAddr>,
+    headers: &HeaderMap,
+    json_body: Option<&Value>,
     timeout: Duration,
     policy: SsrfPolicy,
-    target: &Url,
-    pinned_addrs: &[SocketAddr],
     max_redirects: usize,
-) -> Result<(reqwest::blocking::Client, SharedRedirectError), WebError> {
-    let redirect_block: SharedRedirectError = Arc::new(Mutex::new(None));
-    let redirect_block_ref = Arc::clone(&redirect_block);
-    let redirect_policy = Policy::custom(move |attempt| {
-        if attempt.previous().len() >= max_redirects {
-            return attempt.error("too many HTTP redirects");
-        }
-        if let Err(err) = validate_parsed_url(attempt.url(), policy) {
-            let msg = err.to_string();
-            if let Ok(mut guard) = redirect_block_ref.lock() {
-                *guard = Some(err);
-            }
-            return attempt.error(msg);
-        }
-        attempt.follow()
-    });
+) -> Result<reqwest::blocking::Response, WebError> {
+    let mut current_method = method;
+    let mut current_url = initial_url;
+    let mut current_addrs = initial_addrs;
+    let mut send_body = json_body;
+    let mut redirects_followed = 0usize;
 
-    let mut builder = reqwest::blocking::Client::builder()
-        .timeout(timeout)
-        .redirect(redirect_policy);
-    if let Some(host) = target.host_str()
-        && !pinned_addrs.is_empty()
-        && host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<IpAddr>()
-            .is_err()
-    {
-        builder = builder.resolve_to_addrs(host, pinned_addrs);
+    loop {
+        let mut builder = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(timeout)
+            .redirect(Policy::none());
+        if let Some(host) = current_url.host_str()
+            && !current_addrs.is_empty()
+            && host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+                .is_err()
+        {
+            builder = builder.resolve_to_addrs(host, &current_addrs);
+        }
+        let client = builder.build().map_err(|err| WebError::Http {
+            status: None,
+            message: format!("failed to build HTTP client: {err}"),
+        })?;
+
+        let mut req = client.request(current_method.clone(), current_url.clone());
+        for (name, value) in headers {
+            req = req.header(name, value);
+        }
+        if let Some(body) = send_body {
+            req = req.json(body);
+        }
+
+        let resp = req.send().map_err(|err| {
+            if err.is_timeout() {
+                WebError::Timeout {
+                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                }
+            } else {
+                WebError::ProviderError {
+                    provider: provider.to_owned(),
+                    message: err.to_string(),
+                }
+            }
+        })?;
+
+        if resp.status().is_redirection() {
+            let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
+                return Ok(resp);
+            };
+            if redirects_followed >= max_redirects {
+                return Err(WebError::ProviderError {
+                    provider: provider.to_owned(),
+                    message: "too many HTTP redirects".into(),
+                });
+            }
+            let next_url = current_url
+                .join(loc)
+                .map_err(|err| WebError::InvalidUrl(err.to_string()))?;
+            let next_addrs = validate_and_resolve_parsed_url(&next_url, policy)?;
+            if !matches!(resp.status().as_u16(), 307 | 308) && current_method == Method::POST {
+                current_method = Method::GET;
+                send_body = None;
+            }
+            current_url = next_url;
+            current_addrs = next_addrs;
+            redirects_followed += 1;
+            continue;
+        }
+        return Ok(resp);
     }
-    let client = builder.build().map_err(|err| WebError::Http {
-        status: None,
-        message: format!("failed to build HTTP client: {err}"),
-    })?;
-    Ok((client, redirect_block))
 }
 
 /// Checks whether a single IP address is blocked by SSRF rules.
@@ -220,7 +278,11 @@ fn is_blocked_ipv4(ip: Ipv4Addr, policy: SsrfPolicy) -> Option<&'static str> {
         return Some("unspecified IPv4 network");
     }
     if ip.is_private() {
-        return Some("private IPv4 network");
+        return if policy.private_allowed() {
+            None
+        } else {
+            Some("private IPv4 network")
+        };
     }
     if ip.is_link_local() {
         return Some("link-local / cloud metadata IPv4 network");
@@ -274,7 +336,11 @@ fn is_blocked_ipv6(ip: Ipv6Addr, policy: SsrfPolicy) -> Option<&'static str> {
     }
     // Unique local addresses: fc00::/7
     if (segments[0] & 0xfe00) == 0xfc00 {
-        return Some("unique-local IPv6 address");
+        return if policy.private_allowed() {
+            None
+        } else {
+            Some("unique-local IPv6 address")
+        };
     }
     // Link-local unicast: fe80::/10
     if (segments[0] & 0xffc0) == 0xfe80 {
@@ -282,7 +348,11 @@ fn is_blocked_ipv6(ip: Ipv6Addr, policy: SsrfPolicy) -> Option<&'static str> {
     }
     // Deprecated site-local unicast: fec0::/10
     if (segments[0] & 0xffc0) == 0xfec0 {
-        return Some("site-local IPv6 address");
+        return if policy.private_allowed() {
+            None
+        } else {
+            Some("site-local IPv6 address")
+        };
     }
     // NAT64: 64:ff9b::/96 and 64:ff9b:1::/48
     if segments[0] == 0x0064
@@ -300,4 +370,18 @@ fn is_blocked_ipv6(ip: Ipv6Addr, policy: SsrfPolicy) -> Option<&'static str> {
         return Some("Teredo tunnel IPv6 address");
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SsrfPolicy, validate_public_url};
+
+    #[test]
+    fn allow_private_endpoints_permits_localhost_and_lan_but_blocks_metadata() {
+        let policy = SsrfPolicy::allow_private_endpoints();
+        assert!(validate_public_url("http://localhost:8080/search", policy).is_ok());
+        assert!(validate_public_url("http://192.168.1.50:8080", policy).is_ok());
+        assert!(validate_public_url("http://169.254.169.254/latest/meta-data/", policy).is_err());
+        assert!(validate_public_url("file:///etc/passwd", policy).is_err());
+    }
 }

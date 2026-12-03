@@ -941,7 +941,8 @@ fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView {
                 .memories()
                 .keyed(|row| row.id.clone())
                 .each(|row| {
-                    let del_id = row.id().get_untracked();
+                    let edit_id = row.id().get_untracked();
+                    let del_id = edit_id.clone();
                     widget(
                         Stack::column(space::XS)
                             .padding_xy(space::XXL, space::LG)
@@ -976,6 +977,16 @@ fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView {
                             .tone(StatusTone::Neutral)
                             .compact(true),
                             widget(Stack::spacer()),
+                            widget(
+                                Button::new("编辑")
+                                    .kind(ButtonKind::Subtle)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::EditMemory(
+                                    edit_id.clone(),
+                                ));
+                            }),
                             widget(
                                 Button::new("删除")
                                     .kind(ButtonKind::Danger)
@@ -1026,15 +1037,34 @@ fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         .model(store.draft_memory_tags()),
                 ),
             settings_row("保存").control(
-                button("保存记忆")
-                    .kind(ButtonKind::Primary)
-                    .disabled(move || {
-                        store.draft_memory_title().get().trim().is_empty()
-                            || store.draft_memory_content().get().trim().is_empty()
-                    })
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(DesktopMessage::SaveMemory);
-                    }),
+                widget(Stack::row(space::XS).wrap(true).align(AlignSpec::Center)).children((
+                    button("保存记忆")
+                        .label(move || {
+                            if store.draft_editing_memory_id().get().is_empty() {
+                                String::from("保存记忆")
+                            } else {
+                                String::from("更新记忆")
+                            }
+                        })
+                        .kind(ButtonKind::Primary)
+                        .disabled(move || {
+                            store.draft_memory_title().get().trim().is_empty()
+                                || store.draft_memory_content().get().trim().is_empty()
+                        })
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::SaveMemory);
+                        }),
+                    when(
+                        move || !store.draft_editing_memory_id().get().is_empty(),
+                        || {
+                            button("取消编辑").kind(ButtonKind::Text).on_cx(
+                                |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::CancelEditMemory);
+                                },
+                            )
+                        },
+                    ),
+                )),
             ),
         )),
     );
@@ -1062,6 +1092,7 @@ fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoView {
                 .each(|row| {
                     let toggle_id = row.id().get_untracked();
                     let run_id = toggle_id.clone();
+                    let edit_id = toggle_id.clone();
                     let del_id = toggle_id.clone();
                     widget(
                         Stack::column(space::XS)
@@ -1102,6 +1133,16 @@ fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoView {
                             .on_cx(move |_, _: &Activate, cx| {
                                 cx.dispatch_program_all(DesktopMessage::RunAutomationNow(
                                     run_id.clone(),
+                                ));
+                            }),
+                            widget(
+                                Button::new("编辑")
+                                    .kind(ButtonKind::Subtle)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::EditAutomation(
+                                    edit_id.clone(),
                                 ));
                             }),
                             widget(
@@ -1157,15 +1198,34 @@ fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         .model(store.draft_automation_interval_secs()),
                 ),
             settings_row("保存").control(
-                button("创建定时任务")
-                    .kind(ButtonKind::Primary)
-                    .disabled(move || {
-                        store.draft_automation_name().get().trim().is_empty()
-                            || store.draft_automation_prompt().get().trim().is_empty()
-                    })
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(DesktopMessage::SaveAutomation);
-                    }),
+                widget(Stack::row(space::XS).wrap(true).align(AlignSpec::Center)).children((
+                    button("创建定时任务")
+                        .label(move || {
+                            if store.draft_editing_automation_id().get().is_empty() {
+                                String::from("创建定时任务")
+                            } else {
+                                String::from("更新定时任务")
+                            }
+                        })
+                        .kind(ButtonKind::Primary)
+                        .disabled(move || {
+                            store.draft_automation_name().get().trim().is_empty()
+                                || store.draft_automation_prompt().get().trim().is_empty()
+                        })
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::SaveAutomation);
+                        }),
+                    when(
+                        move || !store.draft_editing_automation_id().get().is_empty(),
+                        || {
+                            button("取消编辑").kind(ButtonKind::Text).on_cx(
+                                |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::CancelEditAutomation);
+                                },
+                            )
+                        },
+                    ),
+                )),
             ),
         )),
     );

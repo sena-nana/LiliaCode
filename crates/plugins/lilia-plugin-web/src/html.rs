@@ -228,6 +228,20 @@ pub fn html_to_markdown(html: &str, base_url: Option<&Url>) -> ExtractedHtml {
                     _ => {}
                 }
                 continue;
+            } else {
+                // Unclosed '<' (e.g. malformed HTML or output truncated mid-tag):
+                // emit literal '<' and advance past it so the loop always makes progress.
+                i += 1;
+                if in_title {
+                    title.push('<');
+                } else if skip_stack.is_empty() {
+                    if let Some(link) = active_link.as_mut() {
+                        link.text.push('<');
+                    } else {
+                        out.push('<');
+                    }
+                }
+                continue;
             }
         }
 
@@ -522,4 +536,20 @@ fn normalize_markdown(raw: &str) -> String {
         lines.pop();
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::html_to_markdown;
+
+    #[test]
+    fn html_to_markdown_terminates_on_unclosed_tags_and_trailing_lt() {
+        let truncated = html_to_markdown("<p>Hello</p><div class=\"truncated", None);
+        assert!(truncated.markdown.contains("Hello"));
+        assert!(truncated.markdown.contains("<div class=\"truncated"));
+
+        let trailing_lt = html_to_markdown("<title>Hi</title><p>x <", None);
+        assert_eq!(trailing_lt.title.as_deref(), Some("Hi"));
+        assert!(trailing_lt.markdown.contains("x <"));
+    }
 }

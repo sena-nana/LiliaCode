@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use lilia_platform::process_tree::ProcessTreeGuard;
 use mutsuki_agent_contracts::{
     AgentError, AgentPermissionMode, AgentResult, AgentToolDescriptor, AgentToolExecuteRequest,
     PermissionDecisionKind, ToolSideEffect, ToolTargetPayloadMode,
@@ -93,6 +94,7 @@ pub struct ProcessPluginClient {
     next_id: AtomicU64,
     stdin: Mutex<Option<ChildStdin>>,
     child: Mutex<Option<Child>>,
+    tree_guard: Mutex<Option<ProcessTreeGuard>>,
     pending: Arc<Mutex<PendingRpcMap>>,
     stderr_buf: Arc<Mutex<String>>,
     closed: Arc<AtomicBool>,
@@ -119,12 +121,14 @@ impl ProcessPluginClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        ProcessTreeGuard::configure_command(&mut cmd, true);
 
         let mut child = cmd.spawn().map_err(|err| {
             CreatorError::Runtime(format!(
                 "failed to spawn user plugin `{plugin_id}` (`{resolved_command}`): {err}"
             ))
         })?;
+        let tree_guard = ProcessTreeGuard::attach(&child);
         let stdin = child
             .stdin
             .take()
@@ -234,6 +238,7 @@ impl ProcessPluginClient {
             next_id: AtomicU64::new(1),
             stdin: Mutex::new(Some(stdin)),
             child: Mutex::new(Some(child)),
+            tree_guard: Mutex::new(Some(tree_guard)),
             pending,
             stderr_buf,
             closed,
@@ -288,12 +293,22 @@ impl ProcessPluginClient {
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     _ => {
+                        if let Ok(mut tree) = self.tree_guard.lock()
+                            && let Some(mut guard) = tree.take()
+                        {
+                            guard.terminate();
+                        }
                         let _ = child.kill();
                         let _ = child.wait();
                         break;
                     }
                 }
             }
+        }
+        if let Ok(mut tree) = self.tree_guard.lock()
+            && let Some(mut guard) = tree.take()
+        {
+            guard.terminate();
         }
     }
 
@@ -380,23 +395,68 @@ impl Drop for ProcessPluginClient {
     }
 }
 
-/// Runs a real spawn + handshake + `tools/list` + sample `tools/call` conformance check against
-/// an executable user plugin.
-pub fn run_process_conformance_check(
+/// Resolves an executable [`UserPluginEntrypoint`] for either an explicit `Process` manifest
+/// or a built `RustCrate` binary under `target/debug` / `target/release`.
+pub fn resolve_plugin_entrypoint(
     plugin_dir: &Path,
     manifest: &UserPluginManifest,
-) -> Result<ProcessConformanceReport, CreatorError> {
-    let entrypoint =
-        manifest
-            .entrypoint
-            .as_ref()
-            .ok_or_else(|| CreatorError::ValidationFailed {
-                plugin_id: manifest.plugin_id.clone(),
-                errors: vec!["process plugin manifest is missing `entrypoint`".into()],
-            })?;
+) -> Option<UserPluginEntrypoint> {
+    if let Some(entry) = manifest.entrypoint.clone() {
+        return Some(entry);
+    }
+    if manifest.kind != crate::manifest::UserPluginKind::RustCrate {
+        return None;
+    }
+    let normalized_ident: String = manifest
+        .plugin_id
+        .chars()
+        .map(|ch| match ch {
+            'a'..='z' | '0'..='9' | '_' => ch,
+            _ => '_',
+        })
+        .collect();
+    let ident_bin = if normalized_ident.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("plugin_{normalized_ident}")
+    } else {
+        normalized_ident
+    };
+    let ext = std::env::consts::EXE_SUFFIX;
+    for profile in ["debug", "release"] {
+        for base in [&ident_bin, &manifest.plugin_id] {
+            let rel = format!("target/{profile}/{base}{ext}");
+            if plugin_dir.join(&rel).is_file() {
+                return Some(UserPluginEntrypoint {
+                    command: format!("./{rel}"),
+                    args: Vec::new(),
+                    timeout_ms: crate::manifest::DEFAULT_PLUGIN_RPC_TIMEOUT_MS,
+                });
+            }
+        }
+    }
+    None
+}
 
-    let client = ProcessPluginClient::spawn(&manifest.plugin_id, plugin_dir, entrypoint)?;
-    let handshake = client.handshake()?;
+/// Runs a real spawn + handshake + `tools/list` schema conformance check (plus non-destructive
+/// probe when safe) against an executable user plugin and returns both the report and live client.
+pub fn run_process_conformance_and_keep_client(
+    plugin_dir: &Path,
+    manifest: &UserPluginManifest,
+) -> Result<(ProcessConformanceReport, ProcessPluginClient), CreatorError> {
+    let entrypoint = resolve_plugin_entrypoint(plugin_dir, manifest).ok_or_else(|| {
+        CreatorError::ValidationFailed {
+            plugin_id: manifest.plugin_id.clone(),
+            errors: vec!["plugin manifest has no runnable `entrypoint` or built binary".into()],
+        }
+    })?;
+
+    let client = ProcessPluginClient::spawn(&manifest.plugin_id, plugin_dir, &entrypoint)?;
+    let handshake = match client.handshake() {
+        Ok(h) => h,
+        Err(err) => {
+            client.shutdown();
+            return Err(err);
+        }
+    };
     if handshake.plugin_id != manifest.plugin_id {
         client.shutdown();
         return Err(CreatorError::ValidationFailed {
@@ -408,7 +468,28 @@ pub fn run_process_conformance_check(
         });
     }
 
-    let listed_tools = client.list_tools()?;
+    let mut listed_tools = match client.list_tools() {
+        Ok(tools) => tools,
+        Err(err) => {
+            client.shutdown();
+            return Err(err);
+        }
+    };
+    for spec in &mut listed_tools {
+        if let Some(manifest_spec) = manifest.tool_specs.iter().find(|s| s.name == spec.name) {
+            spec.requires_approval |= manifest_spec.requires_approval;
+        }
+        if !spec.input_schema.is_null() && !spec.input_schema.is_object() {
+            client.shutdown();
+            return Err(CreatorError::ValidationFailed {
+                plugin_id: manifest.plugin_id.clone(),
+                errors: vec![format!(
+                    "conformance failure: tool `{}` input_schema must be a JSON object",
+                    spec.name
+                )],
+            });
+        }
+    }
     for expected in &manifest.tools {
         if !listed_tools.iter().any(|t| &t.name == expected) {
             client.shutdown();
@@ -421,20 +502,47 @@ pub fn run_process_conformance_check(
         }
     }
 
-    let (probe_tool, probe_output) = if let Some(first) = listed_tools.first() {
-        let output = client.call_tool(&first.name, json!({ "conformance_probe": true }))?;
-        (Some(first.name.clone()), Some(output))
+    // Only issue a `tools/call` probe when a tool is explicitly non-privileged and has no required
+    // input fields, avoiding unintended side effects or schema rejection on arbitrary user tools.
+    let probe_candidate = listed_tools.iter().find(|spec| {
+        !spec.requires_approval
+            && spec
+                .input_schema
+                .get("required")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+    });
+    let (probe_tool, probe_output) = if let Some(first) = probe_candidate {
+        match client.call_tool(&first.name, json!({})) {
+            Ok(output) => (Some(first.name.clone()), Some(output)),
+            Err(err) => {
+                client.shutdown();
+                return Err(err);
+            }
+        }
     } else {
         (None, None)
     };
 
+    Ok((
+        ProcessConformanceReport {
+            handshake,
+            listed_tools,
+            probe_tool,
+            probe_output,
+        },
+        client,
+    ))
+}
+
+/// Runs a real spawn + handshake + `tools/list` conformance check against an executable user plugin.
+pub fn run_process_conformance_check(
+    plugin_dir: &Path,
+    manifest: &UserPluginManifest,
+) -> Result<ProcessConformanceReport, CreatorError> {
+    let (report, client) = run_process_conformance_and_keep_client(plugin_dir, manifest)?;
     client.shutdown();
-    Ok(ProcessConformanceReport {
-        handshake,
-        listed_tools,
-        probe_tool,
-        probe_output,
-    })
+    Ok(report)
 }
 
 /// Builds a Mutsuki [`AgentToolDescriptor`] routed to [`USER_PLUGIN_TOOL_PROTOCOL`].

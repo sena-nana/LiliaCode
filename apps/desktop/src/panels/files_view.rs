@@ -16,7 +16,9 @@ use nana_ui::runtime::{
 use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
 
 use crate::panels::vertical_fill_scroll;
-use crate::store::{WorkbenchStore, WorkbenchStoreStoreFields, WorkspaceFileEntryRow};
+use crate::store::{
+    LspDiagnosticRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkspaceFileEntryRow,
+};
 use crate::view::DesktopMessage;
 
 const WIDE_FILES_THRESHOLD_PX: u32 = 520;
@@ -448,12 +450,70 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                 .into_any()
             };
 
+            let diagnostics_section = when(
+                move || !store.lsp_diagnostics().is_empty(),
+                move || {
+                    widget(
+                        Stack::column(space::XS)
+                            .padding_xy(space::XXXL, space::SM)
+                            .surface(SemanticColorRole::Subtle)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        widget(
+                            Text::new("代码诊断")
+                                .role(TypeRole::Hint)
+                                .weight(TextWeight::Semibold)
+                                .color(SemanticColorRole::Text),
+                        ),
+                        store
+                            .lsp_diagnostics()
+                            .keyed(|d| {
+                                format!("{}:{}:{}:{}", d.path, d.line, d.character, d.message)
+                            })
+                            .each(|diag| {
+                                widget(
+                                    Stack::bar(space::XS)
+                                        .wrap(true)
+                                        .align(AlignSpec::Center)
+                                        .min_width(LengthSpec::Px(0.0)),
+                                )
+                                .children((
+                                    status_badge(move || Arc::<str>::from(diag.severity().get()))
+                                        .tone(move || match diag.severity().get().as_str() {
+                                            "错误" => StatusTone::Danger,
+                                            "警告" => StatusTone::Warning,
+                                            _ => StatusTone::Info,
+                                        })
+                                        .compact(true),
+                                    widget(
+                                        Text::new(format!(
+                                            "{}:{}:{}",
+                                            diag.path().get_untracked(),
+                                            diag.line().get_untracked(),
+                                            diag.character().get_untracked()
+                                        ))
+                                        .role(TypeRole::Hint)
+                                        .color(SemanticColorRole::Muted),
+                                    ),
+                                    widget(
+                                        Text::new(diag.message().get_untracked())
+                                            .role(TypeRole::Hint)
+                                            .color(SemanticColorRole::Text),
+                                    ),
+                                ))
+                            })
+                            .gap(space::XXS),
+                    ))
+                },
+            );
+
             widget(
                 Stack::fill_column(0.0)
                     .min_width(LengthSpec::Px(0.0))
                     .min_height(LengthSpec::Px(0.0)),
             )
-            .children((editor_header, divider(), content_body))
+            .children((editor_header, divider(), content_body, diagnostics_section))
             .into_any()
         },
     );

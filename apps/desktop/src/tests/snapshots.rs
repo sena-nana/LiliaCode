@@ -321,6 +321,7 @@ fn offscreen_snapshots_render_browser_and_remote_settings_in_light_and_dark_them
                 lifecycle: 1,
                 page_version: 3,
                 target_count: 2,
+                targets: Vec::new(),
                 screenshot_artifact: String::from("resource://browser/screenshots/demo.png"),
             }];
             initial.browser_host_requests = vec![crate::store::BrowserHostRequestRow {
@@ -1712,6 +1713,7 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
         lifecycle: 1,
         page_version: 2,
         target_count: 12,
+        targets: Vec::new(),
         screenshot_artifact: sample_png_str,
     }];
     browser_store.browser_host_requests = vec![crate::store::BrowserHostRequestRow {

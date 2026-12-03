@@ -358,11 +358,14 @@ impl LiliaDesktopApp {
         let current = self.harness.remote_status()?;
         let next_enabled = !current.host_enabled;
         if next_enabled && self.remote_bridge.is_none() {
-            self.remote_bridge = Some(self.harness.start_local_remote_bridge()?);
+            self.remote_bridge = Some(self.harness.start_lan_remote_bridge()?);
         }
         let status = self.harness.remote_set_host_enabled(next_enabled)?;
         if !next_enabled {
             self.remote_bridge.take();
+        }
+        if let Some(tray) = &self.tray_handle {
+            let _ = tray.set_remote_host_enabled(next_enabled);
         }
         Self::apply_remote_status(store, &status);
         store.status_text().set(if next_enabled {
@@ -394,7 +397,7 @@ impl LiliaDesktopApp {
         let store = session.store;
         let current = self.harness.remote_status()?;
         if current.host_enabled && self.remote_bridge.is_none() {
-            self.remote_bridge = Some(self.harness.start_local_remote_bridge()?);
+            self.remote_bridge = Some(self.harness.start_lan_remote_bridge()?);
         }
         let bridge_url = self
             .remote_bridge
@@ -1330,8 +1333,10 @@ impl LiliaDesktopApp {
         } else {
             None
         };
+        let editing_id = store.draft_editing_memory_id().get_untracked();
+        let is_editing = !editing_id.trim().is_empty();
         let saved = self.harness.save_memory(SaveMemoryInput {
-            id: None,
+            id: is_editing.then_some(editing_id),
             scope,
             project_id,
             task_id: None,
@@ -1340,6 +1345,7 @@ impl LiliaDesktopApp {
             tags,
             source: MemorySource::Manual,
         })?;
+        store.draft_editing_memory_id().set(String::new());
         store.draft_memory_title().set(String::new());
         store.draft_memory_content().set(String::new());
         store.draft_memory_tags().set(String::new());
@@ -1347,7 +1353,63 @@ impl LiliaDesktopApp {
         if let Ok(domain) = self.harness.domain_summary() {
             Self::apply_domain_summary(store, &domain);
         }
-        self.show_toast(store, "success", format!("已保存记忆：{}", saved.title));
+        self.show_toast(
+            store,
+            "success",
+            format!(
+                "{}：{}",
+                if is_editing {
+                    "已更新记忆"
+                } else {
+                    "已保存记忆"
+                },
+                saved.title
+            ),
+        );
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn edit_memory_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if let Some(row) = store
+            .memories()
+            .get_untracked()
+            .into_iter()
+            .find(|item| item.id == id)
+        {
+            store.draft_editing_memory_id().set(row.id);
+            store.draft_memory_scope().set(row.scope);
+            store.draft_memory_title().set(row.title);
+            store.draft_memory_content().set(row.content);
+            store.draft_memory_tags().set(row.tags_text);
+            cx.flush_reactive()?;
+        }
+        Ok(())
+    }
+
+    pub fn cancel_edit_memory_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        store.draft_editing_memory_id().set(String::new());
+        store.draft_memory_scope().set(String::from("global"));
+        store.draft_memory_title().set(String::new());
+        store.draft_memory_content().set(String::new());
+        store.draft_memory_tags().set(String::new());
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1363,6 +1425,12 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         self.harness.delete_memory(id)?;
+        if store.draft_editing_memory_id().get_untracked() == id {
+            store.draft_editing_memory_id().set(String::new());
+            store.draft_memory_title().set(String::new());
+            store.draft_memory_content().set(String::new());
+            store.draft_memory_tags().set(String::new());
+        }
         self.sync_m10_settings_data(store);
         if let Ok(domain) = self.harness.domain_summary() {
             Self::apply_domain_summary(store, &domain);
@@ -1391,8 +1459,10 @@ impl LiliaDesktopApp {
             .unwrap_or(3600)
             .max(60);
         let pid = store.active_project_id().get_untracked();
+        let editing_id = store.draft_editing_automation_id().get_untracked();
+        let is_editing = !editing_id.trim().is_empty();
         let saved = self.harness.save_automation(SaveAutomationInput {
-            id: None,
+            id: is_editing.then_some(editing_id),
             name: name.trim().to_owned(),
             prompt: prompt.trim().to_owned(),
             interval_secs,
@@ -1400,6 +1470,7 @@ impl LiliaDesktopApp {
             task_id: None,
             enabled: true,
         })?;
+        store.draft_editing_automation_id().set(String::new());
         store.draft_automation_name().set(String::new());
         store.draft_automation_prompt().set(String::new());
         store
@@ -1410,7 +1481,65 @@ impl LiliaDesktopApp {
         if let Ok(domain) = self.harness.domain_summary() {
             Self::apply_domain_summary(store, &domain);
         }
-        self.show_toast(store, "success", format!("已创建定时任务：{}", saved.name));
+        self.show_toast(
+            store,
+            "success",
+            format!(
+                "{}：{}",
+                if is_editing {
+                    "已更新定时任务"
+                } else {
+                    "已创建定时任务"
+                },
+                saved.name
+            ),
+        );
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn edit_automation_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if let Some(row) = store
+            .automations()
+            .get_untracked()
+            .into_iter()
+            .find(|item| item.id == id)
+        {
+            store.draft_editing_automation_id().set(row.id);
+            store.draft_automation_name().set(row.name);
+            store.draft_automation_prompt().set(row.prompt);
+            store
+                .draft_automation_interval_secs()
+                .set(row.interval_secs.to_string());
+            cx.flush_reactive()?;
+        }
+        Ok(())
+    }
+
+    pub fn cancel_edit_automation_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        store.draft_editing_automation_id().set(String::new());
+        store.draft_automation_name().set(String::new());
+        store.draft_automation_prompt().set(String::new());
+        store
+            .draft_automation_interval_secs()
+            .set(String::from("3600"));
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1499,6 +1628,14 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         self.harness.delete_automation(id)?;
+        if store.draft_editing_automation_id().get_untracked() == id {
+            store.draft_editing_automation_id().set(String::new());
+            store.draft_automation_name().set(String::new());
+            store.draft_automation_prompt().set(String::new());
+            store
+                .draft_automation_interval_secs()
+                .set(String::from("3600"));
+        }
         self.sync_m10_settings_data(store);
         self.refresh_automation_scheduler();
         if let Ok(domain) = self.harness.domain_summary() {
@@ -1543,7 +1680,7 @@ impl LiliaDesktopApp {
             .unwrap_or(0);
         let has_due = enabled
             .into_iter()
-            .any(|spec| spec.next_run_at_ms.is_some_and(|due| due <= now_ms));
+            .any(|spec| spec.next_run_at_ms.is_none_or(|due| due <= now_ms));
         if !has_due {
             return false;
         }

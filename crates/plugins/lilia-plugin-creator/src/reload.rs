@@ -11,7 +11,10 @@ use crate::manifest::{
     UserPluginManifest, UserPluginToolSpec, contain_plugin_dir, read_manifest_from_sandbox,
     validate_plugin_id,
 };
-use crate::process_runtime::{LoadedUserPlugin, ProcessPluginClient, descriptor_for_user_tool};
+use crate::process_runtime::{
+    LoadedUserPlugin, ProcessPluginClient, descriptor_for_user_tool, resolve_plugin_entrypoint,
+    run_process_conformance_and_keep_client,
+};
 use crate::validate::{ValidationOptions, validate_user_plugin_with_options};
 use crate::{CreatorError, CreatorPluginConfig};
 
@@ -106,10 +109,11 @@ pub fn reload_user_plugin_live(
 ) -> Result<PluginReloadReceipt, CreatorError> {
     validate_plugin_id(plugin_id)?;
 
-    // Stage 1: Static + optional build + live conformance probe BEFORE touching active generation.
+    // Stage 1: Static + optional build BEFORE touching active generation.
+    // Runnable plugins run live conformance once in Stage 2 and reuse that live client.
     let val_opts = ValidationOptions {
         run_build_check: options.run_build_check,
-        run_conformance_check: options.run_conformance_check,
+        run_conformance_check: false,
         ..ValidationOptions::default()
     };
     let report = validate_user_plugin_with_options(&config.plugins_root, plugin_id, &val_opts)?;
@@ -123,10 +127,14 @@ pub fn reload_user_plugin_live(
     let (sandbox, plugin_dir) = contain_plugin_dir(&config.plugins_root, plugin_id)?;
     let manifest = read_manifest_from_sandbox(&sandbox, plugin_id)?;
 
-    // Stage 2: Start candidate live process (if runnable) and verify handshake + tools/list
+    // Stage 2: Start candidate live process (if runnable) and verify conformance ONCE
     // before touching any Mutsuki scope or ToolRegistry entry.
-    let (candidate_client, tool_specs) =
-        prepare_candidate_runtime(&plugin_dir, &manifest, &report.discovered_tools)?;
+    let (candidate_client, tool_specs) = prepare_candidate_runtime(
+        &plugin_dir,
+        &manifest,
+        &report.discovered_tools,
+        options.run_conformance_check,
+    )?;
     let descriptors: Vec<AgentToolDescriptor> = tool_specs
         .iter()
         .map(|spec| descriptor_for_user_tool(plugin_id, spec))
@@ -227,12 +235,18 @@ fn prepare_candidate_runtime(
     plugin_dir: &Path,
     manifest: &UserPluginManifest,
     discovered: &[UserPluginToolSpec],
+    run_conformance: bool,
 ) -> Result<(Option<Arc<ProcessPluginClient>>, Vec<UserPluginToolSpec>), CreatorError> {
-    if let Some(entrypoint) = &manifest.entrypoint {
+    if let Some(entrypoint) = resolve_plugin_entrypoint(plugin_dir, manifest) {
+        if run_conformance {
+            let (conf_report, client) =
+                run_process_conformance_and_keep_client(plugin_dir, manifest)?;
+            return Ok((Some(Arc::new(client)), conf_report.listed_tools));
+        }
         let client = Arc::new(ProcessPluginClient::spawn(
             &manifest.plugin_id,
             plugin_dir,
-            entrypoint,
+            &entrypoint,
         )?);
         let handshake = match client.handshake() {
             Ok(h) => h,

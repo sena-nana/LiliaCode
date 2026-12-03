@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use lilia_plugin_terminal::TerminalExecutionTracker;
@@ -304,6 +304,31 @@ struct PendingParentStatus {
     summary: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum SubagentHookDecision {
+    Allow,
+    ModifyInput(Value),
+    Deny(String),
+}
+
+pub trait SubagentToolHook: Send + Sync {
+    fn before_tool_call(
+        &self,
+        tool_name: &str,
+        input: &Value,
+        session_id: Option<&str>,
+    ) -> Result<SubagentHookDecision, AgentError>;
+
+    fn after_tool_call(
+        &self,
+        _tool_name: &str,
+        _input: &Value,
+        _output: &Value,
+        _session_id: Option<&str>,
+    ) {
+    }
+}
+
 /// Real in-process subagent execution engine orchestrating isolated child `AgentSession` turns
 /// over Mutsuki's `ModelGateway`, `ToolRegistry`, and `SessionStore` with delegation policy
 /// intersection, `AgentEvent::SubAgentStatus` projection, and instant abort.
@@ -319,6 +344,8 @@ pub struct SubagentManager {
     next_seq: AtomicU64,
     entries: Mutex<BTreeMap<String, ActiveSubagentEntry>>,
     pending_parent_events: Mutex<BTreeMap<String, Vec<PendingParentStatus>>>,
+    parent_sessions: Arc<RwLock<HashMap<String, String>>>,
+    tool_hook: Option<Arc<dyn SubagentToolHook>>,
 }
 
 impl SubagentManager {
@@ -345,7 +372,22 @@ impl SubagentManager {
             next_seq: AtomicU64::new(0),
             entries: Mutex::new(BTreeMap::new()),
             pending_parent_events: Mutex::new(BTreeMap::new()),
+            parent_sessions: Arc::new(RwLock::new(HashMap::new())),
+            tool_hook: None,
         }
+    }
+
+    pub fn with_parent_sessions(
+        mut self,
+        parent_sessions: Arc<RwLock<HashMap<String, String>>>,
+    ) -> Self {
+        self.parent_sessions = parent_sessions;
+        self
+    }
+
+    pub fn with_tool_hook(mut self, tool_hook: Arc<dyn SubagentToolHook>) -> Self {
+        self.tool_hook = Some(tool_hook);
+        self
     }
 
     pub fn list_for_parent(&self, parent_session_id: &str) -> Vec<SubagentRecord> {
@@ -774,6 +816,10 @@ impl SubagentManager {
             })
             .map_err(|err| HarnessError::Agent(err.to_string()))?;
 
+        if let Ok(mut map) = self.parent_sessions.write() {
+            map.insert(child_session_id.clone(), parent_session_id.to_owned());
+        }
+
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
         if let Ok(mut guard) = self.entries.lock() {
@@ -819,13 +865,13 @@ impl SubagentManager {
             spec.prompt.clone()
         };
 
-        let child_permission_mode = if spec.read_only
-            || parent_plan_mode
-            || !effective_scope
+        let write_permitted = !spec.read_only
+            && !parent_plan_mode
+            && effective_scope
                 .allowed_permissions
                 .iter()
-                .any(|p| p == "write")
-        {
+                .any(|p| p == "write" || p == "*");
+        let child_permission_mode = if !write_permitted {
             AgentPermissionMode::ReadOnly
         } else {
             parent_permission_mode
@@ -896,6 +942,7 @@ impl SubagentManager {
             &child_tools,
             &child_tool_map,
             child_permission_mode,
+            write_permitted,
             &effective_budget,
             max_steps,
             &model_name,
@@ -957,6 +1004,7 @@ impl SubagentManager {
         child_tools: &[AgentToolDescriptor],
         child_tool_map: &BTreeMap<String, AgentToolDescriptor>,
         child_permission_mode: AgentPermissionMode,
+        write_permitted: bool,
         effective_budget: &DelegationBudget,
         max_steps: u32,
         model_name: &str,
@@ -1020,6 +1068,7 @@ impl SubagentManager {
             gen_req.session_id = Some(child_session_id.to_owned());
             gen_req.turn_id = Some(turn_id.clone());
             gen_req.tools = child_tools.to_vec();
+            gen_req.tools_explicit = true;
             gen_req.cache_policy = Some(child_profile.context.cache_policy.clone());
 
             let gen_outcome = rt.block_on(async {
@@ -1184,16 +1233,7 @@ impl SubagentManager {
                             Some(err),
                         )
                     }
-                    Some(descriptor)
-                        if descriptor.requires_approval
-                            || matches!(
-                                descriptor.side_effect,
-                                ToolSideEffect::WorkspaceWrite | ToolSideEffect::ExternalWrite
-                            )
-                            || child_permission_mode == AgentPermissionMode::ReadOnly
-                                && descriptor.side_effect != ToolSideEffect::None
-                                && descriptor.side_effect != ToolSideEffect::WorkspaceRead =>
-                    {
+                    Some(descriptor) if descriptor.requires_approval => {
                         let err = AgentError::new(
                             "agent.permission.read_only",
                             format!(
@@ -1207,80 +1247,192 @@ impl SubagentManager {
                             Some(err),
                         )
                     }
-                    Some(descriptor) => {
-                        let exec_req = AgentToolExecuteRequest {
-                            call_id: Some(tool_call.call_id.clone()),
-                            name: tool_call.name.clone(),
-                            input: tool_call.input.clone(),
-                            session_id: Some(child_session_id.to_owned()),
-                            approval: None,
-                            context: None,
-                            permission_mode: child_permission_mode,
-                        };
-                        let payload = match descriptor.target_payload_mode {
-                            ToolTargetPayloadMode::ExecutionRequest => {
-                                serde_json::to_value(&exec_req).unwrap_or(Value::Null)
-                            }
-                            ToolTargetPayloadMode::RawInput => tool_call.input.clone(),
-                        };
-                        let task = Task::new(
-                            format!("sub-tool:{subagent_id}:{}", tool_call.call_id),
-                            descriptor.target_protocol_id.clone(),
-                            payload,
+                    Some(descriptor)
+                        if !write_permitted
+                            && matches!(
+                                descriptor.side_effect,
+                                ToolSideEffect::WorkspaceWrite | ToolSideEffect::ExternalWrite
+                            ) =>
+                    {
+                        let err = AgentError::new(
+                            "agent.permission.read_only",
+                            format!(
+                                "tool `{}` write access is not permitted in this subagent scope",
+                                tool_call.name
+                            ),
                         );
-                        match self.client.submit_batch(TaskBatch::one(
-                            format!("sub-tool-batch:{subagent_id}:{}", tool_call.call_id),
-                            task,
-                        )) {
-                            Ok(handles) if !handles.is_empty() => {
-                                let handle = handles[0].clone();
-                                if let Ok(mut guard) = self.entries.lock()
-                                    && let Some(entry) = guard.get_mut(subagent_id)
-                                {
-                                    entry.active_tool_handle = Some(handle.clone());
+                        (
+                            serde_json::to_string(&err).unwrap_or_else(|_| err.message.clone()),
+                            true,
+                            Some(err),
+                        )
+                    }
+                    Some(descriptor)
+                        if child_permission_mode == AgentPermissionMode::ReadOnly
+                            && descriptor.side_effect != ToolSideEffect::None
+                            && descriptor.side_effect != ToolSideEffect::WorkspaceRead =>
+                    {
+                        let err = AgentError::new(
+                            "agent.permission.read_only",
+                            format!(
+                                "tool `{}` is blocked in read-only subagent mode",
+                                tool_call.name
+                            ),
+                        );
+                        (
+                            serde_json::to_string(&err).unwrap_or_else(|_| err.message.clone()),
+                            true,
+                            Some(err),
+                        )
+                    }
+                    Some(descriptor) => {
+                        let effective_input = if let Some(hook) = &self.tool_hook {
+                            match hook.before_tool_call(
+                                &tool_call.name,
+                                &tool_call.input,
+                                Some(child_session_id),
+                            ) {
+                                Ok(SubagentHookDecision::Allow) => Ok(tool_call.input.clone()),
+                                Ok(SubagentHookDecision::ModifyInput(modified)) => Ok(modified),
+                                Ok(SubagentHookDecision::Deny(reason)) => {
+                                    Err(AgentError::new("agent.permission.denied", reason))
                                 }
-                                let outcome =
-                                    self.client.wait_outcome(&handle, Some(self.turn_timeout));
-                                if let Ok(mut guard) = self.entries.lock()
-                                    && let Some(entry) = guard.get_mut(subagent_id)
-                                {
-                                    entry.active_tool_handle = None;
-                                }
-                                match outcome {
-                                    Ok(Some(TaskOutcome::Completed {
-                                        output: Some(val), ..
-                                    })) => (val.to_string(), false, None),
-                                    Ok(Some(TaskOutcome::Completed { output: None, .. })) => {
-                                        ("{}".into(), false, None)
+                                Err(err) => Err(err),
+                            }
+                        } else {
+                            Ok(tool_call.input.clone())
+                        };
+                        match effective_input {
+                            Err(err) => (
+                                serde_json::to_string(&err).unwrap_or_else(|_| err.message.clone()),
+                                true,
+                                Some(err),
+                            ),
+                            Ok(effective_input) => {
+                                let exec_req = AgentToolExecuteRequest {
+                                    call_id: Some(tool_call.call_id.clone()),
+                                    name: tool_call.name.clone(),
+                                    input: effective_input.clone(),
+                                    session_id: Some(child_session_id.to_owned()),
+                                    approval: None,
+                                    context: None,
+                                    permission_mode: child_permission_mode,
+                                };
+                                let payload = match descriptor.target_payload_mode {
+                                    ToolTargetPayloadMode::ExecutionRequest => {
+                                        serde_json::to_value(&exec_req).unwrap_or(Value::Null)
                                     }
-                                    Ok(Some(TaskOutcome::Failed { error, .. })) => {
-                                        let err = AgentError::new(
-                                            error.code,
-                                            format!("{:?}", error.evidence),
-                                        );
-                                        (
-                                            serde_json::to_string(&err)
-                                                .unwrap_or_else(|_| err.message.clone()),
-                                            true,
-                                            Some(err),
-                                        )
+                                    ToolTargetPayloadMode::RawInput => effective_input.clone(),
+                                };
+                                let task = Task::new(
+                                    format!("sub-tool:{subagent_id}:{}", tool_call.call_id),
+                                    descriptor.target_protocol_id.clone(),
+                                    payload,
+                                );
+                                match self.client.submit_batch(TaskBatch::one(
+                                    format!("sub-tool-batch:{subagent_id}:{}", tool_call.call_id),
+                                    task,
+                                )) {
+                                    Ok(handles) if !handles.is_empty() => {
+                                        let handle = handles[0].clone();
+                                        if let Ok(mut guard) = self.entries.lock()
+                                            && let Some(entry) = guard.get_mut(subagent_id)
+                                        {
+                                            entry.active_tool_handle = Some(handle.clone());
+                                        }
+                                        let outcome = self
+                                            .client
+                                            .wait_outcome(&handle, Some(self.turn_timeout));
+                                        if let Ok(mut guard) = self.entries.lock()
+                                            && let Some(entry) = guard.get_mut(subagent_id)
+                                        {
+                                            entry.active_tool_handle = None;
+                                        }
+                                        match outcome {
+                                            Ok(Some(TaskOutcome::Completed {
+                                                output: Some(val),
+                                                ..
+                                            })) => {
+                                                if let Some(hook) = &self.tool_hook {
+                                                    hook.after_tool_call(
+                                                        &tool_call.name,
+                                                        &effective_input,
+                                                        &val,
+                                                        Some(child_session_id),
+                                                    );
+                                                }
+                                                (val.to_string(), false, None)
+                                            }
+                                            Ok(Some(TaskOutcome::Completed {
+                                                output: None,
+                                                ..
+                                            })) => {
+                                                if let Some(hook) = &self.tool_hook {
+                                                    hook.after_tool_call(
+                                                        &tool_call.name,
+                                                        &effective_input,
+                                                        &Value::Null,
+                                                        Some(child_session_id),
+                                                    );
+                                                }
+                                                ("{}".into(), false, None)
+                                            }
+                                            Ok(Some(TaskOutcome::Failed { error, .. })) => {
+                                                let err = AgentError::new(
+                                                    error.code,
+                                                    format!("{:?}", error.evidence),
+                                                );
+                                                (
+                                                    serde_json::to_string(&err)
+                                                        .unwrap_or_else(|_| err.message.clone()),
+                                                    true,
+                                                    Some(err),
+                                                )
+                                            }
+                                            Ok(Some(TaskOutcome::Cancelled { .. })) => {
+                                                let err = AgentError::new(
+                                                    "agent.cancelled",
+                                                    "subagent tool call cancelled",
+                                                );
+                                                (
+                                                    serde_json::to_string(&err)
+                                                        .unwrap_or_else(|_| err.message.clone()),
+                                                    true,
+                                                    Some(err),
+                                                )
+                                            }
+                                            Ok(other) => {
+                                                let err = AgentError::new(
+                                                    "agent.tool_failed",
+                                                    format!(
+                                                        "unexpected child tool outcome: {other:?}"
+                                                    ),
+                                                );
+                                                (
+                                                    serde_json::to_string(&err)
+                                                        .unwrap_or_else(|_| err.message.clone()),
+                                                    true,
+                                                    Some(err),
+                                                )
+                                            }
+                                            Err(err) => {
+                                                let aerr = AgentError::new(
+                                                    "agent.tool_failed",
+                                                    err.to_string(),
+                                                );
+                                                (
+                                                    serde_json::to_string(&aerr)
+                                                        .unwrap_or_else(|_| aerr.message.clone()),
+                                                    true,
+                                                    Some(aerr),
+                                                )
+                                            }
+                                        }
                                     }
-                                    Ok(Some(TaskOutcome::Cancelled { .. })) => {
-                                        let err = AgentError::new(
-                                            "agent.cancelled",
-                                            "subagent tool call cancelled",
-                                        );
-                                        (
-                                            serde_json::to_string(&err)
-                                                .unwrap_or_else(|_| err.message.clone()),
-                                            true,
-                                            Some(err),
-                                        )
-                                    }
-                                    Ok(other) => {
+                                    Ok(_) => {
                                         let err = AgentError::new(
                                             "agent.tool_failed",
-                                            format!("unexpected child tool outcome: {other:?}"),
+                                            "submit_batch returned no task handle",
                                         );
                                         (
                                             serde_json::to_string(&err)
@@ -1300,27 +1452,6 @@ impl SubagentManager {
                                         )
                                     }
                                 }
-                            }
-                            Ok(_) => {
-                                let err = AgentError::new(
-                                    "agent.tool_failed",
-                                    "submit_batch returned no task handle",
-                                );
-                                (
-                                    serde_json::to_string(&err)
-                                        .unwrap_or_else(|_| err.message.clone()),
-                                    true,
-                                    Some(err),
-                                )
-                            }
-                            Err(err) => {
-                                let aerr = AgentError::new("agent.tool_failed", err.to_string());
-                                (
-                                    serde_json::to_string(&aerr)
-                                        .unwrap_or_else(|_| aerr.message.clone()),
-                                    true,
-                                    Some(aerr),
-                                )
                             }
                         }
                     }

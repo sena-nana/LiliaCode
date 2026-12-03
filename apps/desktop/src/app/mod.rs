@@ -108,13 +108,21 @@ impl LiliaDesktopApp {
             .list_automations()
             .ok()
             .is_some_and(|list| list.iter().any(|spec| spec.enabled));
+        let remote_bridge = if harness
+            .remote_status()
+            .is_ok_and(|status| status.host_enabled)
+        {
+            harness.start_lan_remote_bridge().ok()
+        } else {
+            None
+        };
         Ok(Self {
             harness,
             windows: HashMap::new(),
             expanded_timeline_ids: HashSet::new(),
             next_task_seq: AtomicU64::new(existing_tasks + 1),
             next_browser_tab_seq: AtomicU64::new(1),
-            remote_bridge: None,
+            remote_bridge,
             tray_handle: None,
             keep_awake_guard: None,
             pty_reader_stops: HashMap::new(),
@@ -1053,7 +1061,13 @@ impl ApplicationState for LiliaDesktopApp {
                 self.save_web_search_config_action(window_id, cx)
             }
             DesktopMessage::MarkWorkspaceFileDirty => self.mark_workspace_file_dirty(window_id, cx),
-            DesktopMessage::SaveWorkspaceFile => self.save_workspace_file(window_id, cx),
+            DesktopMessage::SaveWorkspaceFile => {
+                self.save_workspace_file(window_id, cx, Some(context))
+            }
+            DesktopMessage::LspDiagnosticsUpdated {
+                project_id,
+                diagnostics,
+            } => self.handle_lsp_diagnostics_updated(window_id, cx, &project_id, diagnostics),
             DesktopMessage::ToggleNewFileForm => self.toggle_new_file_form(window_id, cx),
             DesktopMessage::CreateWorkspaceFile => self.create_workspace_file(window_id, cx),
             DesktopMessage::DeleteWorkspaceFile(path) => {
@@ -1119,7 +1133,7 @@ impl ApplicationState for LiliaDesktopApp {
             DesktopMessage::CancelActiveAgentTerminal => {
                 self.cancel_active_agent_terminal(window_id, cx)
             }
-            DesktopMessage::BrowserNewTab => self.browser_new_tab(window_id, cx),
+            DesktopMessage::BrowserNewTab => self.browser_new_tab(window_id, cx, Some(context)),
             DesktopMessage::BrowserSelectTab(key) => self.browser_select_tab(window_id, cx, &key),
             DesktopMessage::BrowserHostNavigate => {
                 self.browser_host_navigate(window_id, cx, Some(context))
@@ -1159,6 +1173,17 @@ impl ApplicationState for LiliaDesktopApp {
                     request_id,
                     Some(paths),
                 ),
+            DesktopMessage::BrowserHostDecisionApplied { request_id, result } => {
+                self.handle_browser_host_decision_applied(window_id, cx, request_id, result)
+            }
+            DesktopMessage::SetSubagentsSubtab(subtab) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session.store.subagents_subtab().set(subtab.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            DesktopMessage::ExportTrajectoryJsonl => self.export_trajectory_jsonl(window_id, cx),
             DesktopMessage::AbortSubagent(sub_id) => self.abort_subagent(window_id, cx, &sub_id),
             DesktopMessage::ToggleSubagentTranscript(sub_id) => {
                 self.toggle_subagent_transcript(window_id, cx, &sub_id)
@@ -1178,8 +1203,14 @@ impl ApplicationState for LiliaDesktopApp {
                 Ok(())
             }
             DesktopMessage::SaveMemory => self.save_memory_action(window_id, cx),
+            DesktopMessage::EditMemory(id) => self.edit_memory_action(window_id, cx, &id),
+            DesktopMessage::CancelEditMemory => self.cancel_edit_memory_action(window_id, cx),
             DesktopMessage::DeleteMemory(id) => self.delete_memory_action(window_id, cx, &id),
             DesktopMessage::SaveAutomation => self.save_automation_action(window_id, cx),
+            DesktopMessage::EditAutomation(id) => self.edit_automation_action(window_id, cx, &id),
+            DesktopMessage::CancelEditAutomation => {
+                self.cancel_edit_automation_action(window_id, cx)
+            }
             DesktopMessage::ToggleAutomation { id, enabled } => {
                 self.toggle_automation_action(window_id, cx, &id, enabled)
             }

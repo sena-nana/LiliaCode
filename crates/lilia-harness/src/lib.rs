@@ -31,7 +31,9 @@ pub use compact::{
     estimate_messages_tokens,
 };
 pub use context_cache::{ContextSegment, ContextSegmentTier, LiliaContextPrefixOrder};
-pub use domain_views::{DomainItemSummary, DomainSummary, read_domain_summary};
+pub use domain_views::{
+    DomainItemSummary, DomainSummary, read_domain_summary, read_domain_summary_with_memories,
+};
 pub use engine::{
     DEFAULT_MAX_WORKSPACE_READ_BYTES, LiliaAgentEngine, LiliaAgentEngineConfig,
     LiliaProviderConfig, LiveTerminalChunk, SessionStreamHandle, TerminalStreamSubscription,
@@ -89,6 +91,7 @@ pub use lilia_plugin_web::{
     WebSearchHit, WebSearchProviderKind, delete_search_api_key, load_web_search_config,
     read_search_api_key, save_web_search_config, store_search_api_key,
 };
+pub use lilia_plugin_workspace::WorkspaceSandbox;
 pub use lilia_storage::{
     LegacyImportCounts, LegacyImportPreview, LegacyImportReport, MigrationRunRecord,
 };

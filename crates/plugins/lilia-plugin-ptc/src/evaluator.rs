@@ -72,6 +72,11 @@ pub trait PtcToolHook: Send + Sync {
     }
 }
 
+/// Optional resolver returning the allowed tool names for a PTC session (when `Some`, child
+/// tool calls outside this set are rejected even if registered globally).
+pub type PtcAllowedToolsResolver =
+    Arc<dyn Fn(Option<&str>) -> Option<BTreeSet<String>> + Send + Sync>;
+
 /// Configuration for the LiliaCode embedded QuickJS & structured PTC evaluator and Mutsuki plugin.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PtcPluginConfig {
@@ -89,6 +94,8 @@ pub struct PtcPluginConfig {
     pub artifacts_dir: Option<PathBuf>,
     #[serde(skip)]
     pub hook: Option<Arc<dyn PtcToolHook>>,
+    #[serde(skip)]
+    pub allowed_tools_resolver: Option<PtcAllowedToolsResolver>,
 }
 
 impl std::fmt::Debug for PtcPluginConfig {
@@ -103,6 +110,10 @@ impl std::fmt::Debug for PtcPluginConfig {
             .field("script_timeout_ms", &self.script_timeout_ms)
             .field("artifacts_dir", &self.artifacts_dir)
             .field("has_hook", &self.hook.is_some())
+            .field(
+                "has_allowed_tools_resolver",
+                &self.allowed_tools_resolver.is_some(),
+            )
             .finish()
     }
 }
@@ -134,6 +145,7 @@ impl Default for PtcPluginConfig {
             script_timeout_ms: DEFAULT_SCRIPT_TIMEOUT_MS,
             artifacts_dir: None,
             hook: None,
+            allowed_tools_resolver: None,
         }
     }
 }
@@ -188,6 +200,11 @@ impl PtcPluginConfig {
         self.hook = Some(hook);
         self
     }
+
+    pub fn with_allowed_tools_resolver(mut self, resolver: PtcAllowedToolsResolver) -> Self {
+        self.allowed_tools_resolver = Some(resolver);
+        self
+    }
 }
 
 /// Structured errors produced by `lilia-plugin-ptc`.
@@ -212,6 +229,8 @@ pub enum PtcError {
     RecursionForbidden { tool: String },
     #[error("unknown tool `{tool}`")]
     UnknownTool { tool: String },
+    #[error("tool `{tool}` is not allowed in the active profile")]
+    ToolNotAllowed { tool: String },
     #[error("tool `{tool}` is not a routed tool")]
     NonRoutedTool { tool: String },
     #[error("tool `{tool}` is blocked by read-only policy")]
@@ -253,6 +272,7 @@ impl PtcError {
             Self::ParallelLimitExceeded { .. } => "ptc.parallel_limit_exceeded",
             Self::RecursionForbidden { .. } => "ptc.recursion_forbidden",
             Self::UnknownTool { .. } => "agent.not_found",
+            Self::ToolNotAllowed { .. } => "agent.permission.denied",
             Self::NonRoutedTool { .. } => "ptc.non_routed_tool",
             Self::ReadOnlyBlocked { .. } => "agent.permission.read_only",
             Self::ApprovalRequired { .. } => "agent.approval_required",
@@ -281,6 +301,7 @@ pub struct PtcEvalOptions {
     pub approvals: Vec<AgentToolApproval>,
     pub context: Option<Value>,
     pub hook: Option<Arc<dyn PtcToolHook>>,
+    pub allowed_tools: Option<BTreeSet<String>>,
 }
 
 impl std::fmt::Debug for PtcEvalOptions {
@@ -291,6 +312,10 @@ impl std::fmt::Debug for PtcEvalOptions {
             .field("approvals", &self.approvals)
             .field("context", &self.context)
             .field("has_hook", &self.hook.is_some())
+            .field(
+                "allowed_tools_count",
+                &self.allowed_tools.as_ref().map(BTreeSet::len),
+            )
             .finish()
     }
 }
@@ -763,6 +788,11 @@ pub(crate) fn authorize_tool(
     registry: &ToolRegistry,
     options: &PtcEvalOptions,
 ) -> Result<(AgentToolDescriptor, Option<AgentToolApproval>), PtcError> {
+    if tool_name.trim().starts_with("__lilia.") {
+        return Err(PtcError::UnknownTool {
+            tool: tool_name.to_owned(),
+        });
+    }
     if is_forbidden_ptc_tool(tool_name, "") {
         return Err(PtcError::RecursionForbidden {
             tool: tool_name.to_owned(),
@@ -778,6 +808,13 @@ pub(crate) fn authorize_tool(
     }
     if !matches!(descriptor.execution, AgentToolExecution::Routed) {
         return Err(PtcError::NonRoutedTool {
+            tool: descriptor.name,
+        });
+    }
+    if let Some(allowed) = &options.allowed_tools
+        && !allowed.contains(&descriptor.name)
+    {
+        return Err(PtcError::ToolNotAllowed {
             tool: descriptor.name,
         });
     }

@@ -258,14 +258,28 @@ pub enum DesktopMessage {
         request_id: u64,
         paths: Vec<String>,
     },
-    // M10 Subagent abort, Memories, Automations, Legacy Import, System Tray
+    BrowserHostDecisionApplied {
+        request_id: u64,
+        result: Result<(), String>,
+    },
+    // M10 Subagent abort, Trajectory, LSP Diagnostics, Memories, Automations, Legacy Import, System Tray
+    SetSubagentsSubtab(&'static str),
+    ExportTrajectoryJsonl,
+    LspDiagnosticsUpdated {
+        project_id: String,
+        diagnostics: Vec<crate::store::LspDiagnosticRow>,
+    },
     AbortSubagent(String),
     ToggleSubagentTranscript(String),
     SetDraftPluginKind(&'static str),
     SetDraftMemoryScope(&'static str),
     SaveMemory,
+    EditMemory(String),
+    CancelEditMemory,
     DeleteMemory(String),
     SaveAutomation,
+    EditAutomation(String),
+    CancelEditAutomation,
     ToggleAutomation {
         id: String,
         enabled: bool,

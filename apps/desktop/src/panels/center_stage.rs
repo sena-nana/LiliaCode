@@ -1133,6 +1133,16 @@ fn build_quick_action_menu() -> impl IntoView {
                 });
             },
         ),
+        widget(ActionMenuItem::new("压缩上下文").leading(tabler::PACKAGE)).on_cx(
+            |_, _: &Activate, cx| {
+                cx.dispatch_program_all(DesktopMessage::CompactActiveSession);
+            },
+        ),
+        widget(ActionMenuItem::new("分叉会话").leading(tabler::GIT_BRANCH)).on_cx(
+            |_, _: &Activate, cx| {
+                cx.dispatch_program_all(DesktopMessage::ForkActiveSession);
+            },
+        ),
     ))
 }
 
@@ -1512,7 +1522,7 @@ fn build_composer_autocomplete_popup(store: Store<WorkbenchStore>) -> impl IntoV
                             ),
                             widget(Stack::spacer()),
                             widget(
-                                Text::new("点击插入并关联文件")
+                                Text::new("点击插入文件引用")
                                     .role(TypeRole::Hint)
                                     .color(SemanticColorRole::Faint),
                             ),

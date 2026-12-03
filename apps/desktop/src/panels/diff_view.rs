@@ -512,12 +512,7 @@ fn build_diff_file_card(
                 }
             }
             DiffEvent::HunkAccepted { hunk } => {
-                if view_staged {
-                    cx.dispatch_program_all(DesktopMessage::GitUnstageHunk {
-                        path: diff_file_path.clone(),
-                        hunk_index: *hunk,
-                    });
-                } else {
+                if !view_staged {
                     cx.dispatch_program_all(DesktopMessage::GitStageHunk {
                         path: diff_file_path.clone(),
                         hunk_index: *hunk,
@@ -538,12 +533,7 @@ fn build_diff_file_card(
                 }
             }
             DiffEvent::LineAccepted { hunk, .. } => {
-                if view_staged {
-                    cx.dispatch_program_all(DesktopMessage::GitUnstageHunk {
-                        path: diff_file_path.clone(),
-                        hunk_index: *hunk,
-                    });
-                } else {
+                if !view_staged {
                     cx.dispatch_program_all(DesktopMessage::GitStageHunk {
                         path: diff_file_path.clone(),
                         hunk_index: *hunk,

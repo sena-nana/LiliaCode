@@ -392,7 +392,7 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
     assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
     assert!(png_bytes.windows(4).any(|w| w == b"IEND"));
 
-    // 4. @file fuzzy autocomplete & selection inserts @path and attaches file
+    // 4. @file fuzzy autocomplete & selection inserts @path without duplicating into attachments
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
@@ -410,18 +410,18 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
         .expect("select mention");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(
-            session.store.draft_prompt().get_untracked(),
-            "Please review @src/engine.rs "
-        );
+        let draft = session.store.draft_prompt().get_untracked();
+        assert_eq!(draft, "Please review @src/engine.rs ");
         assert!(
-            session
+            !session
                 .store
                 .composer_attachments()
                 .get_untracked()
                 .iter()
                 .any(|a| a.filename == "src/engine.rs")
         );
+        let expanded = crate::composer::expand_workspace_mentions(&draft, Some(workspace.path()));
+        assert!(expanded.contains("pub fn boot() {}"));
     }
 
     // 5. Slash commands execute real harness actions (/mode code, /clear)

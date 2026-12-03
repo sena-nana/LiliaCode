@@ -1,9 +1,11 @@
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use lilia_platform::process_tree::ProcessTreeGuard;
 use serde::{Deserialize, Serialize};
 
 use crate::CreatorError;
@@ -11,7 +13,7 @@ use crate::manifest::{
     MANIFEST_FILE_NAME, UserPluginKind, UserPluginManifest, UserPluginToolSpec, contain_plugin_dir,
     read_manifest_from_sandbox, validate_plugin_id,
 };
-use crate::process_runtime::run_process_conformance_check;
+use crate::process_runtime::{resolve_plugin_entrypoint, run_process_conformance_check};
 
 const FORBIDDEN_WEB_EXTENSIONS: &[&str] = &[
     "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "html", "htm", "css", "scss", "sass",
@@ -228,11 +230,11 @@ pub fn validate_user_plugin_with_options(
         }
     }
 
-    // Run real live process conformance probe (spawn + handshake + tools/list + sample tools/call).
+    // Run real live process conformance probe (spawn + handshake + tools/list + safe probe).
     if errors.is_empty()
         && options.run_conformance_check
         && let Some(manifest) = &parsed_manifest
-        && manifest.entrypoint.is_some()
+        && resolve_plugin_entrypoint(&plugin_dir, manifest).is_some()
     {
         match run_process_conformance_check(&plugin_dir, manifest) {
             Ok(report) => {
@@ -360,30 +362,60 @@ fn run_cargo_build_check(
         .current_dir(plugin_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    ProcessTreeGuard::configure_command(&mut cmd, true);
 
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("failed spawning `cargo {subcmd}`: {err}"))?;
+    let mut tree_guard = ProcessTreeGuard::attach(&child);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1_000));
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let output = child.wait_with_output().map_err(|e| e.to_string())?;
+                let _ = stdout_thread.join();
+                let stderr_bytes = stderr_thread.join().unwrap_or_default();
                 if status.success() {
                     return Ok(());
                 }
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
                 return Err(format!("`cargo {subcmd}` failed: {stderr}"));
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    tree_guard.terminate();
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
                     return Err(format!("`cargo {subcmd}` timed out after {timeout_ms}ms"));
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(err) => return Err(format!("failed waiting on `cargo {subcmd}`: {err}")),
+            Err(err) => {
+                tree_guard.terminate();
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(format!("failed waiting on `cargo {subcmd}`: {err}"));
+            }
         }
     }
 }

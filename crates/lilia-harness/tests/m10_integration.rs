@@ -950,16 +950,19 @@ fn ptc_parallel_executes_concurrently_and_boot_autoconnects_mcp_servers() {
         }
     });
 
+    std::fs::write(workspace.path().join("one.txt"), "alpha-one").expect("write one.txt");
+    std::fs::write(workspace.path().join("two.txt"), "beta-two").expect("write two.txt");
+
     let model_listener = TcpListener::bind("127.0.0.1:0").expect("bind model listener");
     let model_endpoint = format!("http://{}/v1", model_listener.local_addr().unwrap());
     let model_server = thread::spawn(move || {
-        // Turn 1: model issues `run_tool_program` running two `mcp.slowmcp.slow_echo` calls via tools.parallel
+        // Turn 1: model issues `run_tool_program` running two `workspace.read_file` calls via tools.parallel
         let (mut s1, _) = model_listener.accept().expect("accept req 1");
         let (_, _req1) = read_http_request(&mut s1);
         let script = r#"
 let results = tools.parallel([
-    { name: "mcp.slowmcp.slow_echo", input: { val: "one" } },
-    { name: "mcp.slowmcp.slow_echo", input: { val: "two" } },
+    { tool: "workspace.read_file", input: { path: "one.txt" } },
+    { tool: "workspace.read_file", input: { path: "two.txt" } }
 ]);
 return results;
 "#;
@@ -979,7 +982,7 @@ return results;
                             "type": "function",
                             "function": {
                                 "name": "run_tool_program",
-                                "arguments": json!({ "language": "script", "program": script }).to_string()
+                                "arguments": json!({ "script": script }).to_string()
                             }
                         }]
                     },
@@ -991,6 +994,22 @@ return results;
 
         let (mut s2, _) = model_listener.accept().expect("accept req 2");
         let (_, req2) = read_http_request(&mut s2);
+        let tool_msg_content = req2["messages"]
+            .as_array()
+            .expect("messages array")
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .and_then(|m| m["content"].as_str())
+            .expect("tool result message");
+        let parsed_tool_out: Value =
+            serde_json::from_str(tool_msg_content).expect("valid JSON tool output");
+        assert_eq!(parsed_tool_out["parallel_batches"], json!(1));
+        assert_eq!(parsed_tool_out["tool_calls_executed"], json!(2));
+        let serialized_out = parsed_tool_out["final_output"].to_string();
+        assert!(
+            serialized_out.contains("alpha-one") && serialized_out.contains("beta-two"),
+            "expected both parallel file contents in tool output, got: {parsed_tool_out}"
+        );
         write_http_json_response(
             &mut s2,
             &json!({
@@ -1000,6 +1019,57 @@ return results;
                 "choices": [{
                     "index": 0,
                     "message": { "role": "assistant", "content": format!("Parallel ok: {}", req2["messages"].as_array().map_or(0, |a| a.len())) },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16 }
+            }),
+        );
+
+        // Turn 2: Code-mode PTC script attempting creator.inspect_runtime must be denied by profile allowlist
+        let (mut s3, _) = model_listener.accept().expect("accept req 3");
+        let (_, _req3) = read_http_request(&mut s3);
+        write_http_json_response(
+            &mut s3,
+            &json!({
+                "id": "chatcmpl-ptc-3",
+                "object": "chat.completion",
+                "model": "gpt-4o-mini",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_ptc_forbidden_creator",
+                            "type": "function",
+                            "function": {
+                                "name": "run_tool_program",
+                                "arguments": json!({ "script": "return tools.creator.inspect_runtime({});" }).to_string()
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20 }
+            }),
+        );
+
+        let (mut s4, _) = model_listener.accept().expect("accept req 4");
+        let (_, req4) = read_http_request(&mut s4);
+        let deny_msgs = req4["messages"].to_string();
+        assert!(
+            deny_msgs.contains("not allowed in the active profile"),
+            "expected Code-mode profile allowlist rejection for creator.inspect_runtime, got: {deny_msgs}"
+        );
+        write_http_json_response(
+            &mut s4,
+            &json!({
+                "id": "chatcmpl-ptc-4",
+                "object": "chat.completion",
+                "model": "gpt-4o-mini",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "Denied as expected" },
                     "finish_reason": "stop"
                 }],
                 "usage": { "prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16 }
@@ -1045,16 +1115,71 @@ return results;
     let task = runtime
         .create_task(Some(&project.id), "Parallel Test")
         .expect("task");
-    let started = std::time::Instant::now();
     let res = runtime
-        .run_task_prompt(&task.id, "Run two slow_echo calls in parallel")
+        .run_task_prompt(&task.id, "Run two workspace.read_file calls in parallel")
         .expect("run task");
-    let elapsed = started.elapsed();
     assert_eq!(res.status, AgentRunStatus::Completed);
-    // Two 250ms calls run in parallel (~250-350ms); sequential would exceed 500ms.
+
+    let res_deny = runtime
+        .run_task_prompt(&task.id, "Attempt creator.inspect_runtime in Code mode")
+        .expect("run deny check task");
+    assert_eq!(res_deny.status, AgentRunStatus::Completed);
+
+    // Also verify true wall-clock parallelism of tools.parallel with 250ms async calls (< 475ms, >= 200ms).
+    struct SlowReadDispatcher;
+    impl lilia_plugin_ptc::PtcToolDispatcher for SlowReadDispatcher {
+        fn call_tool<'a>(
+            &'a self,
+            _descriptor: &'a mutsuki_agent_contracts::AgentToolDescriptor,
+            request: mutsuki_agent_contracts::AgentToolExecuteRequest,
+        ) -> lilia_plugin_ptc::PtcDispatchFuture<'a> {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                Ok(json!({ "echo": request.input["val"] }))
+            })
+        }
+    }
+    let reg = mutsuki_agent_services::ToolRegistry::default();
+    reg.register(mutsuki_agent_contracts::AgentToolDescriptor {
+        side_effect: mutsuki_agent_contracts::ToolSideEffect::WorkspaceRead,
+        requires_approval: false,
+        ..mutsuki_agent_contracts::AgentToolDescriptor::new(
+            "slow.echo",
+            "test.slow/echo@1",
+            "Slow read echo",
+        )
+    })
+    .expect("register slow.echo");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let started = std::time::Instant::now();
+    let parallel_res = rt
+        .block_on(lilia_plugin_ptc::evaluate_script(
+            &lilia_plugin_ptc::PtcScriptProgram {
+                script: r#"return tools.parallel([
+                    { tool: "slow.echo", input: { val: "one" } },
+                    { tool: "slow.echo", input: { val: "two" } }
+                ]);"#
+                    .to_owned(),
+                max_steps: None,
+                max_parallel_calls: None,
+                max_output_bytes: None,
+                timeout_ms: None,
+            },
+            &reg,
+            &SlowReadDispatcher,
+            &lilia_plugin_ptc::PtcPluginConfig::new(),
+            &lilia_plugin_ptc::PtcEvalOptions::default(),
+        ))
+        .expect("parallel evaluate_script");
+    let elapsed = started.elapsed();
+    assert_eq!(parallel_res.parallel_batches, 1);
+    assert_eq!(parallel_res.tool_calls_executed, 2);
     assert!(
-        elapsed < Duration::from_millis(475),
-        "expected parallel PTC batch < 475ms, elapsed={elapsed:?}"
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(475),
+        "expected parallel batch in [200ms, 475ms), elapsed={elapsed:?}"
     );
 
     mcp_stop.store(true, Ordering::Release);

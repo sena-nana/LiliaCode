@@ -1,16 +1,18 @@
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use lilia_harness::{HarnessError, Project, ProjectId};
+use lilia_harness::{HarnessError, Project, ProjectId, WorkspaceSandbox};
+use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui_platform::WindowId;
 
 use crate::store::{
-    DiffFileRow, GitStatusEntryRow, WorkbenchStore, WorkbenchStoreStoreFields,
+    DiffFileRow, GitStatusEntryRow, LspDiagnosticRow, WorkbenchStore, WorkbenchStoreStoreFields,
     WorkspaceFileEntryRow, diff_file_rows_from_result, git_status_entries_from_snapshot,
     git_status_summary_text,
 };
+use crate::view::DesktopMessage;
 
 use super::{DesktopError, LiliaDesktopApp, has_bound_workspace};
 
@@ -26,13 +28,10 @@ impl LiliaDesktopApp {
         let store = session.store;
         let project_id = store.active_project_id().get_untracked();
         if project_id.is_empty() {
-            Self::clear_git_state(
-                store,
-                String::from("Select a project with a workspace to inspect diff"),
-            );
+            Self::clear_git_state(store, String::from("请选择包含工作区的项目以查看差异"));
             store
                 .status_text()
-                .set(String::from("No project selected for diff refresh"));
+                .set(String::from("未选择项目，无法刷新差异"));
             cx.flush_reactive()?;
             return Ok(());
         }
@@ -373,6 +372,7 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
@@ -387,20 +387,60 @@ impl LiliaDesktopApp {
                 "未绑定项目工作区，无法保存文件",
             ))));
         };
-        let Some(target) = resolve_bounded_workspace_path(&root, &rel_path) else {
-            return Err(DesktopError::Harness(HarnessError::Agent(format!(
-                "不允许写入工作区外路径: {rel_path}"
-            ))));
-        };
+        let sandbox = WorkspaceSandbox::new(&root)
+            .map_err(|err| DesktopError::Harness(HarnessError::Agent(err.to_string())))?;
         let content = store.selected_file_content().get_untracked();
-        std::fs::write(&target, content.as_bytes()).map_err(|err| {
-            DesktopError::Harness(HarnessError::Agent(format!(
-                "保存文件失败 {rel_path}: {err}"
-            )))
-        })?;
+        sandbox
+            .write_atomic(&rel_path, content.as_bytes())
+            .map_err(|err| {
+                DesktopError::Harness(HarnessError::Agent(format!(
+                    "保存文件失败 {rel_path}: {err}"
+                )))
+            })?;
         store.selected_file_dirty().set(false);
         let active_project = store.active_project_id().get_untracked();
-        if let Ok(project_id) = ProjectId::new(&active_project) {
+        if let Some(ctx) = context
+            && !active_project.is_empty()
+        {
+            let lsp_manager = self.harness.lsp_manager();
+            let dispatch_ctx = ctx.clone();
+            let bg_project = active_project.clone();
+            let bg_rel = rel_path.clone();
+            std::thread::spawn(move || {
+                let _ = lsp_manager.notify_document_saved(&sandbox, &bg_rel);
+                if let Ok(files) = lsp_manager.diagnostics(&sandbox, Some(&bg_rel)) {
+                    let mut rows = Vec::new();
+                    for file in files {
+                        let path_label = file.path.unwrap_or_else(|| file.uri.clone());
+                        for diag in file.diagnostics {
+                            let severity = match diag.severity {
+                                Some(1) => String::from("错误"),
+                                Some(2) => String::from("警告"),
+                                Some(3) => String::from("提示"),
+                                _ => String::from("建议"),
+                            };
+                            rows.push(LspDiagnosticRow {
+                                path: path_label.clone(),
+                                line: diag.range.start.line.saturating_add(1),
+                                character: diag.range.start.character.saturating_add(1),
+                                severity,
+                                message: diag.message,
+                            });
+                            if rows.len() >= 100 {
+                                break;
+                            }
+                        }
+                        if rows.len() >= 100 {
+                            break;
+                        }
+                    }
+                    dispatch_ctx.dispatch(DesktopMessage::LspDiagnosticsUpdated {
+                        project_id: bg_project,
+                        diagnostics: rows,
+                    });
+                }
+            });
+        } else if let Ok(project_id) = ProjectId::new(&active_project) {
             let _ = self
                 .harness
                 .notify_project_file_saved(&project_id, &rel_path);
@@ -410,6 +450,26 @@ impl LiliaDesktopApp {
         store.status_text().set(msg.clone());
         self.show_toast(store, "success", msg);
         cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn handle_lsp_diagnostics_updated(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        project_id: &str,
+        diagnostics: Vec<LspDiagnosticRow>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.active_project_id().get_untracked() == project_id
+            && store.lsp_diagnostics().get_untracked() != diagnostics
+        {
+            store.lsp_diagnostics().set(diagnostics);
+            cx.flush_reactive()?;
+        }
         Ok(())
     }
 
@@ -460,19 +520,14 @@ impl LiliaDesktopApp {
                 "请先打开一个本地项目工作区",
             ))));
         };
-        let canonical_root = std::fs::canonicalize(&root).unwrap_or(root);
-        let target = canonical_root.join(&rel_path);
-        if target.exists() {
+        let sandbox = WorkspaceSandbox::new(&root)
+            .map_err(|err| DesktopError::Harness(HarnessError::Agent(err.to_string())))?;
+        if sandbox.resolve_existing(&rel_path).is_ok() {
             return Err(DesktopError::Harness(HarnessError::Agent(format!(
                 "文件已存在：{rel_path}"
             ))));
         }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| {
-                DesktopError::Harness(HarnessError::Agent(format!("创建父目录失败: {err}")))
-            })?;
-        }
-        std::fs::write(&target, b"").map_err(|err| {
+        sandbox.write_atomic(&rel_path, b"").map_err(|err| {
             DesktopError::Harness(HarnessError::Agent(format!("创建文件失败: {err}")))
         })?;
         store.draft_new_file_path().set(String::new());
