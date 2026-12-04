@@ -9,7 +9,7 @@ use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, IconGlyph, LengthSpec,
     MenuItemMark, PopoverPlacement, SemanticColorRole, Stack, StatusBar, StatusTone, Text,
 };
-use nana_ui::theme::{TypeRole, space};
+use nana_ui::theme::{SpacingStep, TypeRole};
 
 use crate::store::{WorkbenchStore, WorkbenchStoreStoreFields};
 use crate::view::DesktopMessage;
@@ -49,7 +49,12 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
                 } else {
                     current_name
                 };
-            let trigger_view = widget(Stack::row(space::XXS).align(AlignSpec::Center)).children((
+            let trigger_view = widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Xxs)
+                    .align(AlignSpec::Center),
+            )
+            .children((
                 text(trigger_label.clone()).foreground(Some(SemanticColorRole::Muted)),
                 widget(
                     IconGlyph::new(tabler::CHEVRON_DOWN)
@@ -124,7 +129,8 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
     );
 
     let left_group = widget(
-        Stack::row(space::XS)
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
             .align(AlignSpec::Center)
             .shrink(1.0)
             .min_width(LengthSpec::Px(0.0)),

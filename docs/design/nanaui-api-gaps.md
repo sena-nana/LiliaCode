@@ -1,6 +1,6 @@
 # NanaUI API 缺口提案
 
-对照：LiliaCode 桌面（正式 pin `bf6c9c657a56f567dfdefc528cbd0ca3d6f9b89f`）与 IDE 工作台（VS Code / Cursor）。权威文档：该 pin 的 `docs/rust-layout.md`、`docs/components.md`、`docs/workspace.md`；新增接口已随 NanaUI 提交发布并由 LiliaCode 验证。
+对照：LiliaCode 桌面（当前正式 pin `b701d633a`，模块结构 `view.rs` / `panels/` / `app/`）与 IDE 工作台（VS Code / Cursor）。权威文档：该 pin 的 `docs/reference/rust-layout.md`、`docs/reference/l3-authoring.md`、`docs/guide/composition.md`、`docs/components/command-palette.md`。
 
 不修改 cargo git checkout。下列「建议 API」是给 NanaUI 仓库的提案草稿。
 
@@ -10,27 +10,21 @@
 - **B 有控件但能力不完整**
 - **C 正常 GUI 有、NanaUI 无（真缺口）**
 
-## A. 已有能力
+## A. 已有能力（含已完成接入状态）
 
 | 能力 | NanaUI API | Lilia 现状 | 建议 |
 | --- | --- | --- | --- |
-| Flex 预设 | `Stack::{row,fill_row,column,fill_column,bar}` + `outline` | 已全部迁移 `Stack` 预设（`runtime_layout.rs`） | 已完成；`reconcile_children` 继续负责子节点对账。 |
-| 描边卡片 | `Card` + `CardKind::Outlined`，或 `Stack.surface.outline.radius` | `composer_card()` 已是 `Stack` 三件套 | 已完成；重复卡片再升 `Card`。 |
-| 桌面壳分区 | `DesktopShell` navigation / primary / inspector / bottom | 已用 | 继续。不要再手写四栏。 |
-| 工作区区域 | `Workspace` / `WorkspaceModel` / 可折叠 inspector | `DesktopShell.from_model` 已接 model；内容仍是自拼 column | 项目页批次再绑 Region 内容。 |
-| Dock 拆出 | `Dock` / `DockWorkspace` / `DockController` | 应用层有 `DockSlot` 与分栏状态，**不用** Runtime `Dock` 控件 | 完整 IDE 停靠列入后续；先 `PaneChrome`。 |
-| 分栏控件 | `SplitPane` | 应用用 `SplitPaneController` 算尺寸，壳层按钮触发 | 工作区批次把 sash 交给 `SplitPane` 控件。 |
-| 浮层 | `Dialog` `ConfirmDialog` `Drawer` `Popover` `ActionMenu` `ContextMenu` `CommandPalette` | 确认框、命令面板、ActionMenu、ContextMenu 已用。**未用 Drawer / 通用 Dialog** | 窄宽度检查器可用 `Drawer`。AskUser 保持对话内卡片，不改成模态。 |
-| 锚定菜单 | `AnchoredActionMenu` | 标题栏/侧栏用 `ContextMenu::new(x, y)`，更多菜单曾落到 `(420, 48)` | 后续改锚定触发槽，禁止写死坐标。 |
-| 提示 | `Tooltip` / `IconButton::with_tooltip` | 图标按钮已接默认 tooltip | 保持。 |
-| 图标扩展 | `Icon::from_data(&'static IconData)`（pin `fde5c2bd2`） | 应用尚未持有宿主图标 | 通用 chrome 图标优先补 NanaUI 目录；产品专属图标用 `from_data` 包应用侧 static，不为此升 pin。 |
-| 状态徽标 | `StatusBadge` | 待处理/运行态靠文字或侧栏图标 | 任务行与待处理卡可用徽标，避免自绘 ✓/○。 |
-| 空状态 | `EmptyState` | 自动化已用；对话空状态是大号 `Text` | 对话空状态可改 `EmptyState`。 |
-| Toast / 进度 | `Toast` `Progress` `Spinner` `Skeleton` | 未用 | 长操作（clone、导入、更新）用框架反馈，不自画「处理中」按钮文案。 |
-| 下拉 | `Dropdown` `SearchDropdown` `Select` | 模型选择是 pill/按钮循环 | 模型/权限改下拉，避免 Cycle 按钮。 |
-| 虚拟化 | `AppContext::materialize_virtual_*` | 主窗口时间线已走 `materialize_virtual_list`；弹窗仍挂最近 24 条 | 弹窗可后做同一模式。 |
-| 设置页 | `SettingsSidebar` `SettingsPage` `SettingsRow` | 已用 | 保持。 |
-| 底栏区域 | `DesktopShell::bottom` | 仅诊断列表；产品 `DockSlot::Bottom` 未绑 NanaUI region | 终端/问题面板走 bottom region 或 Dock，不当成状态栏。 |
+| Flex 预设 | `Stack::{row,fill_row,column,fill_column,bar}` + `border(role, width)` | 已全面迁移 `Stack` 预设与 token `gap_step`/`padding_step`（`panels/mod.rs`） | 已完成；保持无手写像素布局。 |
+| 描边卡片 | `Card` + `CardKind::Outlined` | 已统一通过 `outlined_item_card()` 构造（`panels/mod.rs`） | 已完成。 |
+| 桌面壳分区 | `DesktopShell` title / navigation / primary / inspector / overlay / status | 已接入 `view.rs` | 继续。不要再手写四栏。 |
+| 工作区区域 | `Workspace` / `WorkspaceModel` | `DesktopShell.from_model` 已接 `WorkspaceModel`，使用 `SetRegionVisible` + `SetRegionSize` | 见下方 `b701d633a` 缺口 1。 |
+| 分栏与工作区停靠 | `SplitPane` / `Dock` | 壳层侧栏与检查器使用 `WorkspaceModel` 拖拽分隔线 | 保持。 |
+| 浮层与命令面板 | `ConfirmDialog` `Toast` `Popover` `ActionMenu` `ContextMenu` `CommandPalette` | 均已接入 `view.rs` / `panels/`：`ConfirmDialog` 与 `CommandPalette` 共用 `DesktopShell::overlay`（`OverlayHost`），`Toast` 走 `DesktopShell::status` | 见下方 `b701d633a` 缺口 2。 |
+| 提示与状态反馈 | `Tooltip` / `IconButton::with_tooltip` / `StatusBadge` / `EmptyState` / `Callout` | 已全面接入（含 `settings_view.rs` 状态横幅与空状态） | 保持。 |
+| 表单与选择控件 | `Select` `Dropdown` `NumberInput` `Switch` `SegmentedControl` `TextArea` `TextInput` | 已接入（`NumberInput::unit("秒")`、`TextArea::auto_grow`、只读代码与 LSP 诊断 `TextArea::diagnostics`） | 保持。 |
+| 代码差异与终端 | `DiffView` `TerminalView` | `diff_view.rs` 已直接承载 `DiffView`（去嵌套滚动与去手算高度）；`terminal_view.rs` 已接 `TerminalView` 与浅/深色 16 色调色板 | 保持。 |
+| 富文本与虚拟列表 | `NativeMarkdown` `each_virtual` | 流式回复使用单节点 `NativeMarkdown` 原地 `.bind` 更新；时间线使用稳定 key `each_virtual` | 保持。 |
+| 设置页 | `SettingsSidebar` `SettingsGroup` `SettingsRow` | 已接入 `settings_view.rs`，表单动作收进 `.footer(...)` | 保持。 |
 
 ## B. 不完整
 
@@ -81,9 +75,12 @@
 - 按光标锚定的补全弹层：Composer 补全改为贴着输入卡浮出，见 `desktop-interaction-redesign.md`。
 - `ScrollView` 原生标记：滚动地图留在应用侧，是可 Tab 的按钮。
 
-仍缺：
+仍缺（NanaUI `b701d633a` 实测确认）：
 - `Dropdown` 宽度设为 `Shrink` 时只按文字测量，没算下拉箭头，文字会被截断。Composer 工具条里的模型和推理强度下拉只能定宽，文字和箭头之间留白偏大。
 - `SidebarRow` 在 pin `b701d633` 上默认使用 `RowToolsRest::Yield` 时，静止态 `visible_tools()` 返回 `None` 使传给 `ListItem` 的 `slots.trailing` 为 `None`，但 `tools` 节点仍留在 `node.children` 中，导致 `ListItem::has_body_children_with` 误判为自定义 body 并清空行标签。应用侧对带 `.tools(...)` 的 `SidebarRow` 显式传 `.tools_rest(RowToolsRest::Reserve)` 绕过。
+- **`DesktopShell` 缺失折叠动画时钟驱动**：`DesktopShell` 虽持有 `WorkspaceModel`，但内部不自动泵送 `WorkspaceModel::animation_sample`，调用 `WorkspaceMutation::SetRegionCollapsed` 不会推进折叠动画。当前应用继续使用 `SetRegionVisible(RegionId::*, visible)`。
+- **`ToastParts` 未暴露关闭按钮句柄**：`Toast` 在内部构造关闭按钮，但未提供公开句柄或 `.close_button(...)` slot，导致测试/调试无法将 `target_ids::TOAST_DISMISS` 直接绑定到 `Toast` 的关闭按钮实体。
+- **`HostTextureRegistry` 与运行时动态 PNG 截屏**：`HostTexture::new(&GpuTexture)` 要求调用方持有 NanaUI 内部 WGPU 设备创建的 `GpuTexture`，而 `ApplicationState` 不向应用暴露 `wgpu::Device` 或 CPU 像素/PNG 上传接口（如 `HostTexture::from_rgba`），且 `Thumbnail` 按列表行 `ControlSize` 固定高度。因此浏览器面板的动态 PNG 文件截屏预览（`panels/browser_view.rs`）继续使用 `SnapshotImagePainter` 配合缓存的 data URI 调用 `PaintContext::image`。
 
 ## 第一批对 Lilia 的约束
 

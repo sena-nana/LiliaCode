@@ -14,7 +14,7 @@ description: Coding workflow for the LiliaCode native desktop app. Use when impl
 
 ## Ownership
 
-- `apps/desktop` owns the launcher, `LiliaShell`, feature composition, application services, platform implementations, and app state (`src/application/`, `src/runtime_shell.rs`, `src/ui_module.rs`, `src/module/`).
+- `apps/desktop` owns the launcher, `LiliaDesktopApp` (`src/app/`), `DesktopShell` view assembly (`src/view.rs`), domain panels (`src/panels/`), reactive state (`src/store.rs`), action registry (`src/actions.rs`), and platform integration.
 - `crates/lilia-contracts/contracts` is authoritative for cross-boundary data. Update the contract and its Rust API first, then sync consumers.
 - Generic native controls, window primitives, layout primitives, and theming belong in NanaUI (sibling checkout; GIT-pinned in `apps/desktop/Cargo.toml`). Propose reusable layout/visual primitives there instead of re-creating them app-side.
 - Do not copy shell behavior, titlebar, sidebar, settings, menus, theme, global styling, or window-state code between app and framework; see `$lilia-app-boundary` when ownership is unclear.
@@ -27,7 +27,7 @@ description: Coding workflow for the LiliaCode native desktop app. Use when impl
 - Before changing a cross-boundary contract, define the boundary first, then update contracts, Rust APIs, consumers, and tests together.
 - Do not display technical explanations in the UI.
 - Do not add controls, sidebar entries, commands, or disabled placeholders that are not connected to real behavior.
-- UI composition follows `$lilia-app-design`: `Stack` presets for layout, `outline(role, width)` for borders, `SemanticColorRole` for color.
+- UI composition follows `$lilia-app-design`: `Stack` presets for layout, `border(role, width)` for borders, `SemanticColorRole` for color.
 - Use `$lilia-agent-debug` when adding or changing stable target IDs, the debug protocol, or desktop replay support.
 - When adding Agent, automation, timeline, permission, or approval behavior, define the user-visible workflow, runtime command, event shape, persistence, and fallback before wiring UI.
 - Keep provider-specific or experimental payloads behind adapter/runtime boundaries.
@@ -37,10 +37,10 @@ description: Coding workflow for the LiliaCode native desktop app. Use when impl
 
 ## Native UI Pattern
 
-- Shell and view assembly live in `apps/desktop/src/runtime_shell.rs` with per-domain UiModules under `src/ui_module.rs` + `src/module/`.
-- Layout composition uses `apps/desktop/src/runtime_layout.rs` (`Stack` presets, `reconcile_children`, shared control builders such as `composer_send_button`, `pill_button`).
-- Style controls through `NodeStyle` builders (`surface`/`outline`/`radius`) or component builders; never write raw `LayoutStyle` fields when a preset exists.
-- New messages flow through the `DesktopProgram` message enum in `src/desktop.rs`; keep snapshot assembly and mutations inside the retained-tree API, no second render path.
+- Shell and view assembly live in `apps/desktop/src/view.rs` (`DesktopShell` + `mount_workbench_view_with_handles`) with domain views under `apps/desktop/src/panels/`.
+- Shared layout and card helpers live in `apps/desktop/src/panels/mod.rs` (`Stack` presets, `outlined_item_card`, `vertical_fill_scroll`, `timeline_icon_disc`).
+- Style controls through `NodeStyle` builders (`surface`/`border`/`radius`), `Stack::gap_step`/`padding_step`, or component builders; avoid raw `LayoutStyle` pixel overrides when a token/preset exists.
+- New messages flow through the `DesktopMessage` enum in `src/view.rs` and are handled by `LiliaDesktopApp` in `src/app/`; keep snapshot assembly and mutations inside the retained-tree API, no second render path.
 
 ## Before Finishing
 

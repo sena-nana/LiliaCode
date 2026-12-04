@@ -1,19 +1,20 @@
 use std::sync::Arc;
 
-use nana_ui::{ButtonKind, CardKind};
+use nana_ui::{ButtonKind, icons_tabler as tabler};
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, button, dynamic, empty_state, group_row_on_line,
-    heading_row, heading_tools, segmented, segmented_option, settings_group, settings_row,
-    status_badge, switch, text, text_input, when, widget,
+    IntoView, Store, StoreList, StorePath, button, callout, dynamic, empty_state,
+    group_row_on_line, heading_row, heading_tools, segmented, segmented_option, select,
+    settings_group, settings_row, status_badge, switch, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, BrowseRequested, Button, Card, ControlSize, JustifySpec, LengthSpec,
-    NumberChanged, NumberInput, PathField, PathText, QrCode, SegmentedOptionChosen,
-    SemanticColorRole, Stack, StatusTone, Text, TextChanged, TextInput, ToggleChanged,
+    Activate, AlignSpec, BrowseRequested, Button, ControlSize, JustifySpec, LengthSpec,
+    NumberChanged, NumberInput, PathField, PathText, QrCode, SegmentedOptionChosen, SelectChanged,
+    SelectOption, SemanticColorRole, Stack, StatusTone, Text, TextArea, TextChanged, TextInput,
+    ToggleChanged,
 };
-use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, ThemeAppearance, TypeRole, space};
+use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, ThemeAppearance, TypeRole};
 
-use crate::panels::{CHAT_CONTENT_MAX_WIDTH, vertical_fill_scroll};
+use crate::panels::{CHAT_CONTENT_MAX_WIDTH, outlined_item_card, vertical_fill_scroll};
 use crate::store::{
     AutomationItemRowStoreFields, AutomationRunRowStoreFields, ComposerSkillRowStoreFields,
     ContextProviderRowStoreFields, CustomProfileRowStoreFields, DetectedEnvProviderRowStoreFields,
@@ -32,12 +33,6 @@ fn section_heading(title: &'static str) -> impl IntoView {
             .weight(TextWeight::Semibold)
             .color(SemanticColorRole::Muted),
     )
-}
-
-fn outlined_item_card(gap: SpacingStep) -> Card {
-    let mut card = Card::new().kind(CardKind::Outlined);
-    card.style = card.style.clone().gap_step(gap);
-    card
 }
 
 pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -156,6 +151,7 @@ fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     .hint("控制项目树与历史会话侧边栏的显示")
                     .control(
                         switch("")
+                            .accessible_name(Some(Arc::from("显示左侧会话栏")))
                             .checked(move || store.sidebar_visible().get())
                             .on_cx(move |_, event: &ToggleChanged, cx| {
                                 if event.checked != store.sidebar_visible().get_untracked() {
@@ -169,6 +165,7 @@ fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     .hint("控制右侧代码变更、文件与终端等工作台面板的默认显示")
                     .control(
                         switch("")
+                            .accessible_name(Some(Arc::from("显示右侧工作台面板")))
                             .checked(move || store.inspector_visible().get())
                             .on_cx(move |_, event: &ToggleChanged, cx| {
                                 if event.checked != store.inspector_visible().get_untracked() {
@@ -410,7 +407,11 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     )),
                 ))
             })
-            .gap(space::MD),
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
     ));
 
     let env_detected_card = when(
@@ -459,7 +460,11 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
                             )),
                         )
                     })
-                    .gap(space::SM),
+                    .container(widget(
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Sm)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )),
             ))
         },
     );
@@ -487,6 +492,7 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
             group_row_on_line(
                 settings_row("配置标识")
                     .hint("用于区分不同服务配置的唯一标识")
+                    .stacked(true)
                     .control(
                         text_input()
                             .placeholder("如 openai-main")
@@ -499,14 +505,14 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     .control(protocol_pills),
             ),
             group_row_on_line(
-                settings_row("接口地址").control(
+                settings_row("接口地址").stacked(true).control(
                     text_input()
                         .placeholder("如 https://api.openai.com/v1")
                         .model(store.draft_endpoint()),
                 ),
             ),
             group_row_on_line(
-                settings_row("默认模型").control(
+                settings_row("默认模型").stacked(true).control(
                     text_input()
                         .placeholder("如 gpt-4o-mini")
                         .model(store.draft_model()),
@@ -515,6 +521,7 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
             group_row_on_line(
                 settings_row("API 密钥")
                     .hint("保存时自动写入系统钥匙串，不写明文；本地 Ollama 可留空")
+                    .stacked(true)
                     .control(
                         bind_target(
                             widget(TextInput::new("").secure(true)),
@@ -525,70 +532,95 @@ fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     ),
             ),
             group_row_on_line(
-                settings_row("默认与保存").stacked(true).control(
-                    widget(
-                        Stack::column(0.0)
-                            .gap_step(SpacingStep::Sm)
-                            .min_width(LengthSpec::Px(0.0)),
-                    )
-                    .children((
-                        widget(
-                            Stack::bar(0.0)
-                                .gap_step(SpacingRole::Buttons)
-                                .wrap(true)
-                                .min_width(LengthSpec::Px(0.0)),
-                        )
-                        .children((
-                            switch("设为默认模型服务").model(store.draft_provider_is_default()),
-                            widget(Stack::spacer()),
-                            when(
-                                move || !store.editing_provider_id().get().is_empty(),
-                                || {
-                                    button("取消编辑").kind(ButtonKind::Subtle).on_cx(
-                                        |_, _: &Activate, cx| {
-                                            cx.dispatch_program_all(
-                                                DesktopMessage::ResetProviderForm,
-                                            );
-                                        },
-                                    )
-                                },
-                            ),
-                            bind_target(
-                                button("测试连接").kind(ButtonKind::Subtle),
-                                target_ids::SETTINGS_PROVIDER_TEST,
-                            )
-                            .disabled(move || {
-                                store.provider_testing().get()
-                                    || store.draft_endpoint().get().trim().is_empty()
-                            })
-                            .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::TestProviderConnection(None));
-                            }),
-                            bind_target(
-                                button("保存配置").kind(ButtonKind::Primary),
-                                target_ids::SETTINGS_PROVIDER_SAVE,
-                            )
-                            .disabled(move || {
-                                store.draft_provider_id().get().trim().is_empty()
-                                    || store.draft_protocol_family().get().trim().is_empty()
-                                    || store.draft_endpoint().get().trim().is_empty()
-                                    || store.draft_model().get().trim().is_empty()
-                            })
-                            .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::SaveProviderProfile);
-                            }),
-                        )),
-                        when(
-                            move || !store.provider_test_status().get().trim().is_empty(),
-                            move || {
-                                text(move || store.provider_test_status().get())
-                                    .foreground(Some(SemanticColorRole::Muted))
-                            },
-                        ),
-                    )),
+                settings_row("设为默认模型服务").control(
+                    switch("")
+                        .accessible_name(Some(Arc::from("设为默认模型服务")))
+                        .model(store.draft_provider_is_default()),
                 ),
             ),
         ],
+    )
+    .footer(
+        widget(
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Sm)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((
+            when(
+                move || !store.provider_test_status().get().trim().is_empty(),
+                move || {
+                    dynamic(
+                        move || {
+                            let s = store.provider_test_status().get();
+                            s.contains("失败") || s.contains("错误") || s.contains("异常")
+                        },
+                        move |is_error| {
+                            if *is_error {
+                                callout(
+                                    tabler::ALERT_CIRCLE,
+                                    StatusTone::Danger,
+                                    move || store.provider_test_status().get(),
+                                )
+                                .quiet()
+                                .into_any()
+                            } else {
+                                callout(
+                                    tabler::CIRCLE_CHECK,
+                                    StatusTone::Success,
+                                    move || store.provider_test_status().get(),
+                                )
+                                .quiet()
+                                .into_any()
+                            }
+                        },
+                    )
+                },
+            ),
+            widget(
+                Stack::bar(0.0)
+                    .gap_step(SpacingRole::Buttons)
+                    .wrap(true)
+                    .justify(JustifySpec::End)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                when(
+                    move || !store.editing_provider_id().get().is_empty(),
+                    || {
+                        button("取消编辑").kind(ButtonKind::Subtle).on_cx(
+                            |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::ResetProviderForm);
+                            },
+                        )
+                    },
+                ),
+                bind_target(
+                    button("测试连接").kind(ButtonKind::Subtle),
+                    target_ids::SETTINGS_PROVIDER_TEST,
+                )
+                .disabled(move || {
+                    store.provider_testing().get()
+                        || store.draft_endpoint().get().trim().is_empty()
+                })
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::TestProviderConnection(None));
+                }),
+                bind_target(
+                    button("保存配置").kind(ButtonKind::Primary),
+                    target_ids::SETTINGS_PROVIDER_SAVE,
+                )
+                .disabled(move || {
+                    store.draft_provider_id().get().trim().is_empty()
+                        || store.draft_protocol_family().get().trim().is_empty()
+                        || store.draft_endpoint().get().trim().is_empty()
+                        || store.draft_model().get().trim().is_empty()
+                })
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::SaveProviderProfile);
+                }),
+            )),
+        )),
     );
 
     widget(
@@ -610,17 +642,20 @@ fn build_web_search_card(store: Store<WorkbenchStore>) -> impl IntoView {
         ("Wikipedia", "wikipedia"),
     ];
 
-    let provider_pills = segmented().label("搜索引擎").with(|ctrl| {
-        for (label, key) in PROVIDERS {
-            ctrl.add(
-                segmented_option(label)
-                    .selected(move || store.web_search_provider().get() == key)
-                    .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
-                        cx.dispatch_program_all(DesktopMessage::SelectWebSearchProvider(key));
-                    }),
-            );
-        }
-    });
+    let provider_select = select()
+        .label("搜索引擎")
+        .options(
+            PROVIDERS
+                .iter()
+                .map(|(label, key)| SelectOption::new(*key, *label))
+                .collect::<Vec<_>>(),
+        )
+        .value(move || Some(Arc::from(store.web_search_provider().get())))
+        .on_cx(move |_, ev: &SelectChanged, _| {
+            if let Some((_, static_key)) = PROVIDERS.iter().find(|(_, k)| *k == ev.value.as_ref()) {
+                store.web_search_provider().set((*static_key).to_owned());
+            }
+        });
 
     let search_card = settings_group(
         Some(String::from("联网搜索服务")),
@@ -628,8 +663,7 @@ fn build_web_search_card(store: Store<WorkbenchStore>) -> impl IntoView {
             group_row_on_line(
                 settings_row("搜索引擎")
                     .hint("配置联网检索来源；自动模式在未配密钥时优先使用免密钥检索")
-                    .stacked(true)
-                    .control(provider_pills),
+                    .control(provider_select),
             ),
             group_row_on_line(
                 settings_row("密钥状态").control(
@@ -659,6 +693,7 @@ fn build_web_search_card(store: Store<WorkbenchStore>) -> impl IntoView {
             group_row_on_line(
                 settings_row("API 密钥")
                     .hint("保存时安全写入系统钥匙串，不落盘明文")
+                    .stacked(true)
                     .control(
                         widget(TextInput::new("").secure(true))
                             .placeholder("输入搜索服务 API 密钥（可选）")
@@ -668,6 +703,7 @@ fn build_web_search_card(store: Store<WorkbenchStore>) -> impl IntoView {
             group_row_on_line(
                 settings_row("自定义接口地址")
                     .hint("适用于自托管 SearXNG 或企业代理地址，留空使用默认地址")
+                    .stacked(true)
                     .control(
                         text_input()
                             .placeholder("如 https://search.example.com/search")
@@ -677,6 +713,7 @@ fn build_web_search_card(store: Store<WorkbenchStore>) -> impl IntoView {
             group_row_on_line(
                 settings_row("默认返回条数")
                     .hint("每次检索返回的结果数量（1~20）")
+                    .stacked(true)
                     .control(
                         widget(NumberInput::new(5.0).range(1.0, 20.0).step(1.0).label("默认返回条数"))
                             .placeholder("5")
@@ -695,16 +732,22 @@ fn build_web_search_card(store: Store<WorkbenchStore>) -> impl IntoView {
                             }),
                     ),
             ),
-            group_row_on_line(
-                settings_row("保存配置").control(
-                    button("保存联网搜索配置").kind(ButtonKind::Primary).on_cx(
-                        |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::SaveWebSearchConfig);
-                        },
-                    ),
-                ),
-            ),
         ],
+    )
+    .footer(
+        widget(
+            Stack::bar(0.0)
+                .gap_step(SpacingRole::Buttons)
+                .justify(JustifySpec::End)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children(
+            button("保存联网搜索配置").kind(ButtonKind::Primary).on_cx(
+                |_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::SaveWebSearchConfig);
+                },
+            ),
+        ),
     );
 
     widget(
@@ -881,7 +924,11 @@ fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     )),
                 )
             })
-            .gap(space::MD),
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
     ));
 
     widget(
@@ -1033,7 +1080,11 @@ fn build_runtime_capabilities_card(store: Store<WorkbenchStore>) -> impl IntoVie
                     )),
                 )
             })
-            .gap(space::SM),
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
     ));
 
     let tools_list = widget(
@@ -1209,7 +1260,11 @@ fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     ),
                 ))
             })
-            .gap(space::MD),
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
     ));
 
     let add_card = settings_group(
@@ -1217,65 +1272,64 @@ fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView {
         vec![
             group_row_on_line(settings_row("作用范围").control(scope_pills)),
             group_row_on_line(
-                settings_row("标题").control(
+                settings_row("标题").stacked(true).control(
                     text_input()
                         .placeholder("如：代码风格偏好")
                         .model(store.draft_memory_title()),
                 ),
             ),
             group_row_on_line(
-                settings_row("记忆内容").control(
-                    text_input()
+                settings_row("记忆内容").stacked(true).control(
+                    widget(TextArea::new("").auto_grow(2, 5))
                         .placeholder("输入需要记住的约定、背景事实或偏好...")
                         .model(store.draft_memory_content()),
                 ),
             ),
             group_row_on_line(
-                settings_row("标签（可选）").control(
+                settings_row("标签（可选）").stacked(true).control(
                     text_input()
                         .placeholder("用逗号分隔，如 rust, ui")
                         .model(store.draft_memory_tags()),
                 ),
             ),
-            group_row_on_line(
-                settings_row("保存").control(
-                    widget(
-                        Stack::row(0.0)
-                            .gap_step(SpacingRole::Buttons)
-                            .wrap(true)
-                            .align(AlignSpec::Center),
-                    )
-                    .children((
-                        button("保存记忆")
-                            .label(move || {
-                                if store.draft_editing_memory_id().get().is_empty() {
-                                    String::from("保存记忆")
-                                } else {
-                                    String::from("更新记忆")
-                                }
-                            })
-                            .kind(ButtonKind::Primary)
-                            .disabled(move || {
-                                store.draft_memory_title().get().trim().is_empty()
-                                    || store.draft_memory_content().get().trim().is_empty()
-                            })
-                            .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::SaveMemory);
-                            }),
-                        when(
-                            move || !store.draft_editing_memory_id().get().is_empty(),
-                            || {
-                                button("取消编辑").kind(ButtonKind::Text).on_cx(
-                                    |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::CancelEditMemory);
-                                    },
-                                )
-                            },
-                        ),
-                    )),
-                ),
-            ),
         ],
+    )
+    .footer(
+        widget(
+            Stack::bar(0.0)
+                .gap_step(SpacingRole::Buttons)
+                .wrap(true)
+                .justify(JustifySpec::End)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((
+            when(
+                move || !store.draft_editing_memory_id().get().is_empty(),
+                || {
+                    button("取消编辑").kind(ButtonKind::Text).on_cx(
+                        |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::CancelEditMemory);
+                        },
+                    )
+                },
+            ),
+            button("保存记忆")
+                .label(move || {
+                    if store.draft_editing_memory_id().get().is_empty() {
+                        String::from("保存记忆")
+                    } else {
+                        String::from("更新记忆")
+                    }
+                })
+                .kind(ButtonKind::Primary)
+                .disabled(move || {
+                    store.draft_memory_title().get().trim().is_empty()
+                        || store.draft_memory_content().get().trim().is_empty()
+                })
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::SaveMemory);
+                }),
+        )),
     );
 
     widget(
@@ -1330,14 +1384,17 @@ fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         .tone(StatusTone::Info)
                         .compact(true),
                         widget(Stack::spacer()),
-                        switch("").checked(move || row.enabled().get()).on_cx(
-                            move |_, ev: &ToggleChanged, cx| {
+                        switch("")
+                            .accessible_name(move || {
+                                Some(Arc::from(format!("启用定时任务 {}", row.name().get())))
+                            })
+                            .checked(move || row.enabled().get())
+                            .on_cx(move |_, ev: &ToggleChanged, cx| {
                                 cx.dispatch_program_all(DesktopMessage::ToggleAutomation {
                                     id: toggle_id.clone(),
                                     enabled: ev.checked,
                                 });
-                            },
-                        ),
+                            }),
                         widget(
                             Button::new("立即运行")
                                 .kind(ButtonKind::Subtle)
@@ -1378,35 +1435,41 @@ fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     ),
                 ))
             })
-            .gap(space::MD),
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
     ));
 
     let add_card = settings_group(
         Some(String::from("新建定时任务")),
         vec![
             group_row_on_line(
-                settings_row("任务名称").control(
+                settings_row("任务名称").stacked(true).control(
                     text_input()
                         .placeholder("如：每日代码健康检查")
                         .model(store.draft_automation_name()),
                 ),
             ),
             group_row_on_line(
-                settings_row("执行指令").control(
-                    text_input()
+                settings_row("执行指令").stacked(true).control(
+                    widget(TextArea::new("").auto_grow(2, 5))
                         .placeholder("输入每次触发时执行的目标说明...")
                         .model(store.draft_automation_prompt()),
                 ),
             ),
             group_row_on_line(
-                settings_row("执行间隔（秒）")
+                settings_row("执行间隔")
                     .hint("最小 60 秒，默认 3600 秒（1 小时）")
+                    .stacked(true)
                     .control(
                         widget(
                             NumberInput::new(3600.0)
                                 .range(60.0, 86400.0)
                                 .step(60.0)
-                                .label("执行间隔（秒）"),
+                                .unit("秒")
+                                .label("执行间隔"),
                         )
                         .placeholder("3600")
                         .value(move || {
@@ -1426,47 +1489,44 @@ fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         }),
                     ),
             ),
-            group_row_on_line(
-                settings_row("保存").control(
-                    widget(
-                        Stack::row(0.0)
-                            .gap_step(SpacingRole::Buttons)
-                            .wrap(true)
-                            .align(AlignSpec::Center),
-                    )
-                    .children((
-                        button("创建定时任务")
-                            .label(move || {
-                                if store.draft_editing_automation_id().get().is_empty() {
-                                    String::from("创建定时任务")
-                                } else {
-                                    String::from("更新定时任务")
-                                }
-                            })
-                            .kind(ButtonKind::Primary)
-                            .disabled(move || {
-                                store.draft_automation_name().get().trim().is_empty()
-                                    || store.draft_automation_prompt().get().trim().is_empty()
-                            })
-                            .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::SaveAutomation);
-                            }),
-                        when(
-                            move || !store.draft_editing_automation_id().get().is_empty(),
-                            || {
-                                button("取消编辑").kind(ButtonKind::Text).on_cx(
-                                    |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(
-                                            DesktopMessage::CancelEditAutomation,
-                                        );
-                                    },
-                                )
-                            },
-                        ),
-                    )),
-                ),
-            ),
         ],
+    )
+    .footer(
+        widget(
+            Stack::bar(0.0)
+                .gap_step(SpacingRole::Buttons)
+                .wrap(true)
+                .justify(JustifySpec::End)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((
+            when(
+                move || !store.draft_editing_automation_id().get().is_empty(),
+                || {
+                    button("取消编辑").kind(ButtonKind::Text).on_cx(
+                        |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::CancelEditAutomation);
+                        },
+                    )
+                },
+            ),
+            button("创建定时任务")
+                .label(move || {
+                    if store.draft_editing_automation_id().get().is_empty() {
+                        String::from("创建定时任务")
+                    } else {
+                        String::from("更新定时任务")
+                    }
+                })
+                .kind(ButtonKind::Primary)
+                .disabled(move || {
+                    store.draft_automation_name().get().trim().is_empty()
+                        || store.draft_automation_prompt().get().trim().is_empty()
+                })
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::SaveAutomation);
+                }),
+        )),
     );
 
     let runs_section = widget(
@@ -1520,7 +1580,11 @@ fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     .foreground(Some(SemanticColorRole::Muted)),
                 ))
             })
-            .gap(space::XS),
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
     ));
 
     widget(
@@ -1614,8 +1678,12 @@ fn build_legacy_import_card(store: Store<WorkbenchStore>) -> impl IntoView {
                                     when(
                                         move || !store.legacy_preview_warnings().get().is_empty(),
                                         move || {
-                                            text(move || store.legacy_preview_warnings().get())
-                                                .foreground(Some(SemanticColorRole::Warning))
+                                            callout(
+                                                tabler::ALERT_TRIANGLE,
+                                                StatusTone::Warning,
+                                                move || store.legacy_preview_warnings().get(),
+                                            )
+                                            .quiet()
                                         },
                                     ),
                                     widget(
@@ -1701,7 +1769,11 @@ fn build_legacy_import_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     .foreground(Some(SemanticColorRole::Muted)),
                 ))
             })
-            .gap(space::XS),
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
     ));
 
     widget(
@@ -1742,6 +1814,7 @@ fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl IntoView {
             group_row_on_line(
                 settings_row("配置名称")
                     .hint("小写字母、数字、- 或 _")
+                    .stacked(true)
                     .control(
                         text_input()
                             .placeholder("例如 rust-reviewer")
@@ -1750,30 +1823,36 @@ fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl IntoView {
             ),
             group_row_on_line(settings_row("基础模式").control(base_mode_pills)),
             group_row_on_line(
-                settings_row("覆盖模型（可选）").control(
+                settings_row("覆盖模型（可选）").stacked(true).control(
                     text_input()
                         .placeholder("留空则沿用当前默认模型")
                         .model(store.draft_profile_model_id()),
                 ),
             ),
             group_row_on_line(
-                settings_row("系统提示词（每行一条）").control(
-                    text_input()
+                settings_row("系统提示词（每行一条）").stacked(true).control(
+                    widget(TextArea::new("").auto_grow(2, 5))
                         .placeholder("例如：请始终使用中文总结变更并附上验证命令")
                         .model(store.draft_profile_instructions()),
                 ),
             ),
-            group_row_on_line(
-                settings_row("保存配置").control(
-                    button("保存自定义配置")
-                        .kind(ButtonKind::Primary)
-                        .disabled(move || store.draft_profile_name().get().trim().is_empty())
-                        .on_cx(|_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::SaveCustomProfile);
-                        }),
-                ),
-            ),
         ],
+    )
+    .footer(
+        widget(
+            Stack::bar(0.0)
+                .gap_step(SpacingRole::Buttons)
+                .justify(JustifySpec::End)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children(
+            button("保存自定义配置")
+                .kind(ButtonKind::Primary)
+                .disabled(move || store.draft_profile_name().get().trim().is_empty())
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::SaveCustomProfile);
+                }),
+        ),
     );
 
     let list_section = widget(
@@ -1901,7 +1980,11 @@ fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     .foreground(Some(SemanticColorRole::Muted)),
                 ))
             })
-            .gap(space::SM),
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
     ));
 
     widget(
@@ -2017,7 +2100,11 @@ fn build_extensions_management_view(store: Store<WorkbenchStore>) -> impl IntoVi
                         .visible(move || !plugin.errors_summary().get().is_empty()),
                 ))
             })
-            .gap(space::MD),
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
     ));
 
     let scaffold_card = settings_group(
@@ -2026,6 +2113,7 @@ fn build_extensions_management_view(store: Store<WorkbenchStore>) -> impl IntoVi
             group_row_on_line(
                 settings_row("扩展标识")
                     .hint("小写字母、数字、- 或 _，2~48 位")
+                    .stacked(true)
                     .control(
                         text_input()
                             .placeholder("如 rust-workspace-helper")
@@ -2033,14 +2121,14 @@ fn build_extensions_management_view(store: Store<WorkbenchStore>) -> impl IntoVi
                     ),
             ),
             group_row_on_line(
-                settings_row("显示名称").control(
+                settings_row("显示名称").stacked(true).control(
                     text_input()
                         .placeholder("如 Rust Workspace Helper")
                         .model(store.draft_plugin_name()),
                 ),
             ),
             group_row_on_line(
-                settings_row("能力简介").control(
+                settings_row("能力简介").stacked(true).control(
                     text_input()
                         .placeholder("一句话说明插件职责")
                         .model(store.draft_plugin_description()),
@@ -2068,25 +2156,29 @@ fn build_extensions_management_view(store: Store<WorkbenchStore>) -> impl IntoVi
                         )),
                     ),
             ),
-            group_row_on_line(
-                settings_row("脚手架操作")
-                    .hint("在本地扩展目录创建新的扩展骨架")
-                    .control(
-                        bind_target(
-                            button("生成扩展模板").kind(ButtonKind::Primary),
-                            target_ids::PLUGINS_SCAFFOLD,
-                        )
-                        .disabled(move || {
-                            store.draft_plugin_id().get().trim().is_empty()
-                                || store.draft_plugin_name().get().trim().is_empty()
-                                || store.draft_plugin_description().get().trim().is_empty()
-                        })
-                        .on_cx(|_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::ScaffoldPlugin);
-                        }),
-                    ),
-            ),
         ],
+    )
+    .footer(
+        widget(
+            Stack::bar(0.0)
+                .gap_step(SpacingRole::Buttons)
+                .justify(JustifySpec::End)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children(
+            bind_target(
+                button("生成扩展模板").kind(ButtonKind::Primary),
+                target_ids::PLUGINS_SCAFFOLD,
+            )
+            .disabled(move || {
+                store.draft_plugin_id().get().trim().is_empty()
+                    || store.draft_plugin_name().get().trim().is_empty()
+                    || store.draft_plugin_description().get().trim().is_empty()
+            })
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(DesktopMessage::ScaffoldPlugin);
+            }),
+        ),
     );
 
     widget(
@@ -2149,15 +2241,18 @@ fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         .tone(StatusTone::Neutral)
                         .compact(true),
                         widget(Stack::spacer()),
-                        switch("").checked(move || row.enabled().get()).on_cx(
-                            move |_, ev: &ToggleChanged, cx| {
+                        switch("")
+                            .accessible_name(move || {
+                                Some(Arc::from(format!("启用 MCP 服务 {}", row.name().get())))
+                            })
+                            .checked(move || row.enabled().get())
+                            .on_cx(move |_, ev: &ToggleChanged, cx| {
                                 cx.dispatch_program_all(DesktopMessage::ToggleMcpServer {
                                     name: toggle_name.clone(),
                                     scope: toggle_scope.clone(),
                                     enabled: ev.checked,
                                 });
-                            },
-                        ),
+                            }),
                         widget(
                             Button::new("编辑")
                                 .kind(ButtonKind::Subtle)
@@ -2185,7 +2280,11 @@ fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     text(row.target_summary()).foreground(Some(SemanticColorRole::Muted)),
                 ))
             })
-            .gap(space::MD),
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
     ));
 
     let transport_pills = segmented().label("传输协议").children((
@@ -2205,7 +2304,7 @@ fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
         Some(String::from("新增或编辑 MCP 服务")),
         vec![
             group_row_on_line(
-                settings_row("服务名称").control(
+                settings_row("服务名称").stacked(true).control(
                     text_input()
                         .placeholder("服务名称（如 filesystem、github）")
                         .model(store.draft_mcp_name()),
@@ -2213,7 +2312,7 @@ fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
             ),
             group_row_on_line(settings_row("传输协议").control(transport_pills)),
             group_row_on_line(
-                settings_row("启动命令").control(
+                settings_row("启动命令").stacked(true).control(
                     text_input()
                         .placeholder("启动命令（如 npx、uvx 或可执行文件路径）")
                         .model(store.draft_mcp_command()),
@@ -2221,7 +2320,7 @@ fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
             )
             .visible(move || store.draft_mcp_transport().get() != "http"),
             group_row_on_line(
-                settings_row("命令参数").control(
+                settings_row("命令参数").stacked(true).control(
                     text_input()
                         .placeholder(
                             "命令参数（空格分隔，如 -y @modelcontextprotocol/server-filesystem .）",
@@ -2231,7 +2330,7 @@ fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
             )
             .visible(move || store.draft_mcp_transport().get() != "http"),
             group_row_on_line(
-                settings_row("服务地址").control(
+                settings_row("服务地址").stacked(true).control(
                     text_input()
                         .placeholder("服务地址（如 https://mcp.example.com/sse）")
                         .model(store.draft_mcp_url()),
@@ -2241,6 +2340,7 @@ fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
             group_row_on_line(
                 settings_row("认证令牌（可选）")
                     .hint("保存至系统钥匙串")
+                    .stacked(true)
                     .control(
                         widget(TextInput::new("").secure(true))
                             .placeholder("认证令牌（可选，保存至系统钥匙串）")
@@ -2249,26 +2349,29 @@ fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
             )
             .visible(move || store.draft_mcp_transport().get() == "http"),
             group_row_on_line(
-                settings_row("调用审批与保存").control(
-                    widget(
-                        Stack::bar(0.0)
-                            .gap_step(SpacingStep::Sm)
-                            .align(AlignSpec::Center)
-                            .min_width(LengthSpec::Px(0.0)),
-                    )
-                    .children((
-                        switch("调用前需用户审批").model(store.draft_mcp_requires_approval()),
-                        widget(Stack::spacer()),
-                        button("保存 MCP 服务")
-                            .kind(ButtonKind::Primary)
-                            .disabled(move || store.draft_mcp_name().get().trim().is_empty())
-                            .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::SaveMcpServer);
-                            }),
-                    )),
+                settings_row("调用前需用户审批").control(
+                    switch("")
+                        .accessible_name(Some(Arc::from("调用前需用户审批")))
+                        .model(store.draft_mcp_requires_approval()),
                 ),
             ),
         ],
+    )
+    .footer(
+        widget(
+            Stack::bar(0.0)
+                .gap_step(SpacingRole::Buttons)
+                .justify(JustifySpec::End)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children(
+            button("保存 MCP 服务")
+                .kind(ButtonKind::Primary)
+                .disabled(move || store.draft_mcp_name().get().trim().is_empty())
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::SaveMcpServer);
+                }),
+        ),
     );
 
     widget(
@@ -2351,47 +2454,57 @@ fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     text(skill.description()).foreground(Some(SemanticColorRole::Muted)),
                 ))
             })
-            .gap(space::MD),
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
     ));
 
     let add_card = settings_group(
         Some(String::from("新建全局技能")),
         vec![
             group_row_on_line(
-                settings_row("技能名称").control(
+                settings_row("技能名称").stacked(true).control(
                     text_input()
                         .placeholder("技能名称（如 code-review）")
                         .model(store.draft_skill_name()),
                 ),
             ),
             group_row_on_line(
-                settings_row("简介").control(
+                settings_row("简介").stacked(true).control(
                     text_input()
                         .placeholder("一句话简介")
                         .model(store.draft_skill_description()),
                 ),
             ),
             group_row_on_line(
-                settings_row("技能指令正文").control(
-                    text_input()
+                settings_row("技能指令正文").stacked(true).control(
+                    widget(TextArea::new("").auto_grow(3, 6))
                         .placeholder("技能指令正文（调用该技能时注入的说明）")
                         .model(store.draft_skill_body()),
                 ),
             ),
-            group_row_on_line(
-                settings_row("创建").control(
-                    button("创建全局技能")
-                        .kind(ButtonKind::Primary)
-                        .disabled(move || {
-                            store.draft_skill_name().get().trim().is_empty()
-                                || store.draft_skill_body().get().trim().is_empty()
-                        })
-                        .on_cx(|_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::CreateGlobalSkill);
-                        }),
-                ),
-            ),
         ],
+    )
+    .footer(
+        widget(
+            Stack::bar(0.0)
+                .gap_step(SpacingRole::Buttons)
+                .justify(JustifySpec::End)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children(
+            button("创建全局技能")
+                .kind(ButtonKind::Primary)
+                .disabled(move || {
+                    store.draft_skill_name().get().trim().is_empty()
+                        || store.draft_skill_body().get().trim().is_empty()
+                })
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::CreateGlobalSkill);
+                }),
+        ),
     );
 
     widget(
@@ -2402,8 +2515,23 @@ fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
     .children((skills_section, add_card))
 }
 
+fn hook_event_label_zh(event: &str) -> &str {
+    match event {
+        "PreToolUse" => "工具执行前",
+        "PostToolUse" => "工具执行后",
+        "SessionStart" => "会话开始",
+        "TurnEnd" => "回合结束",
+        _ => event,
+    }
+}
+
 fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
-    const HOOK_EVENTS: [&str; 4] = ["PreToolUse", "PostToolUse", "SessionStart", "TurnEnd"];
+    const HOOK_EVENTS: [(&str, &str); 4] = [
+        ("PreToolUse", "工具执行前"),
+        ("PostToolUse", "工具执行后"),
+        ("SessionStart", "会话开始"),
+        ("TurnEnd", "回合结束"),
+    ];
 
     let hook_section = widget(
         Stack::column(0.0)
@@ -2442,22 +2570,25 @@ fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     )
                     .children((
                         text(rule.id()).foreground(Some(SemanticColorRole::Text)),
-                        status_badge(move || Arc::<str>::from(rule.event().get()))
+                        status_badge(move || Arc::<str>::from(hook_event_label_zh(&rule.event().get())))
                             .tone(StatusTone::Info)
                             .compact(true),
                         status_badge(move || Arc::<str>::from(rule.matcher().get()))
                             .tone(StatusTone::Neutral)
                             .compact(true),
                         widget(Stack::spacer()),
-                        switch("").checked(move || rule.enabled().get()).on_cx(
-                            move |_, ev: &ToggleChanged, cx| {
+                        switch("")
+                            .accessible_name(move || {
+                                Some(Arc::from(format!("启用 Hook 规则 {}", rule.id().get())))
+                            })
+                            .checked(move || rule.enabled().get())
+                            .on_cx(move |_, ev: &ToggleChanged, cx| {
                                 cx.dispatch_program_all(DesktopMessage::ToggleHookRule {
                                     id: toggle_id.clone(),
                                     scope: toggle_scope.clone(),
                                     enabled: ev.checked,
                                 });
-                            },
-                        ),
+                            }),
                         widget(
                             Button::new("删除")
                                 .kind(ButtonKind::Subtle)
@@ -2483,13 +2614,17 @@ fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     .foreground(Some(SemanticColorRole::Muted)),
                 ))
             })
-            .gap(space::MD),
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
     ));
 
     let event_pills = segmented().label("触发事件").with(|ctrl| {
-        for ev in HOOK_EVENTS {
+        for (ev, label) in HOOK_EVENTS {
             ctrl.add(
-                segmented_option(ev)
+                segmented_option(label)
                     .selected(move || store.draft_hook_event().get() == ev)
                     .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
                         cx.dispatch_program_all(DesktopMessage::SetDraftHookEvent(ev));
@@ -2502,7 +2637,7 @@ fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
         Some(String::from("新增 Hook 规则")),
         vec![
             group_row_on_line(
-                settings_row("规则标识").control(
+                settings_row("规则标识").stacked(true).control(
                     text_input()
                         .placeholder("规则标识（如 block-force-push）")
                         .model(store.draft_hook_id()),
@@ -2514,40 +2649,46 @@ fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     .control(event_pills),
             ),
             group_row_on_line(
-                settings_row("工具匹配规则").control(
+                settings_row("工具匹配规则").stacked(true).control(
                     text_input()
                         .placeholder("工具匹配规则（如 terminal.* 或 *）")
                         .model(store.draft_hook_matcher()),
                 ),
             ),
             group_row_on_line(
-                settings_row("执行命令").control(
+                settings_row("执行命令").stacked(true).control(
                     text_input()
                         .placeholder("执行命令（如 python 或脚本路径）")
                         .model(store.draft_hook_command()),
                 ),
             ),
             group_row_on_line(
-                settings_row("命令参数（可选）").control(
+                settings_row("命令参数（可选）").stacked(true).control(
                     text_input()
                         .placeholder("命令参数（空格分隔，可选）")
                         .model(store.draft_hook_args()),
                 ),
             ),
-            group_row_on_line(
-                settings_row("添加规则").control(
-                    button("添加 Hook 规则")
-                        .kind(ButtonKind::Primary)
-                        .disabled(move || {
-                            store.draft_hook_id().get().trim().is_empty()
-                                || store.draft_hook_command().get().trim().is_empty()
-                        })
-                        .on_cx(|_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::SaveHookRule);
-                        }),
-                ),
-            ),
         ],
+    )
+    .footer(
+        widget(
+            Stack::bar(0.0)
+                .gap_step(SpacingRole::Buttons)
+                .justify(JustifySpec::End)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children(
+            button("添加 Hook 规则")
+                .kind(ButtonKind::Primary)
+                .disabled(move || {
+                    store.draft_hook_id().get().trim().is_empty()
+                        || store.draft_hook_command().get().trim().is_empty()
+                })
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::SaveHookRule);
+                }),
+        ),
     );
 
     widget(

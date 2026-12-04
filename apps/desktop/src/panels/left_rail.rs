@@ -17,7 +17,8 @@ use nana_ui::{ButtonKind, Icon as BuiltinIcon};
 use crate::actions::ACTION_NEW_TASK;
 use crate::target_ids::{self, bind_target};
 use crate::store::{
-    ProjectRow, SettingsSection, TaskRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    ProjectRow, ProjectRowStoreFields, SettingsSection, TaskRow, TaskRowStoreFields,
+    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
 };
 use crate::view::{DesktopMessage, PendingConfirmAction};
 
@@ -201,7 +202,7 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
     )
     .children(each(
         filtered_projects,
-        |project| (project.id.clone(), project.name.clone()),
+        |project| project.id.clone(),
         move |project| build_project_branch(store, project),
     ));
 
@@ -245,7 +246,7 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
         move || {
             widget(SidebarSection::new("临时对话")).children(each(
                 temp_tasks,
-                |task| (task.id.clone(), task.title.clone()),
+                |task| task.id.clone(),
                 move |task| build_task_row(store, task, 0),
             ))
         },
@@ -358,7 +359,7 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
         cx.dispatch_program_all(DesktopMessage::ToggleProjectCollapse(collapse_id.clone()));
     });
 
-    let project_name = project.name.clone();
+    let project_item = store.projects().keyed(|p| p.id.clone()).at(&project.id);
     let project_id_for_rename_check = project.id.clone();
     let project_id_for_menu_rename = project.id.clone();
     let project_id_for_menu_delete = project.id.clone();
@@ -456,9 +457,19 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                     .flex_shrink(1.0)
                     .min_width(LengthSpec::Px(0.0))
                     .bind(move |row| {
-                        let is_project_focus = store.active_project_id().get() == active_check_id
-                            && store.active_task_id().get().is_empty();
-                        row.state = if is_project_focus {
+                        let next_name = project_item.name().get();
+                        if !next_name.is_empty() && row.label.as_ref() != next_name {
+                            row.label = Arc::from(next_name);
+                        }
+                        let active_project = store.active_project_id().get();
+                        let active_task = store.active_task_id().get();
+                        let task_belongs_to_project = !active_task.is_empty()
+                            && store.tasks().get().iter().any(|task| {
+                                task.id == active_task && task.project_id == active_check_id
+                            });
+                        row.state = if task_belongs_to_project {
+                            SidebarRowState::AncestorActive
+                        } else if active_project == active_check_id && active_task.is_empty() {
                             SidebarRowState::Active
                         } else {
                             SidebarRowState::Idle
@@ -491,7 +502,7 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
         if is_collapsed {
             return Vec::new();
         }
-        let project_matches = matches_search(&project_name, &query);
+        let project_matches = matches_search(&project_item.name().get(), &query);
         store
             .tasks()
             .get()
@@ -517,7 +528,7 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
     })
     .children(each(
         child_tasks,
-        |task| (task.id.clone(), task.title.clone()),
+        |task| task.id.clone(),
         move |task| build_task_row(store, task, 1),
     ));
 
@@ -530,6 +541,7 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
 }
 
 fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> impl IntoView {
+    let task_item = store.tasks().keyed(|t| t.id.clone()).at(&task.id);
     let task_id = task.id.clone();
     let rename_check_id = task.id.clone();
     let active_id = task.id.clone();
@@ -612,13 +624,17 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                 )
                 .leading(widget(SidebarRowIcon::new(tabler::MESSAGE)))
                 .tools(menu)
-                    .bind(move |row| {
-                        row.state = if store.active_task_id().get() == active_id {
-                            SidebarRowState::Active
-                        } else {
-                            SidebarRowState::Idle
-                        };
-                    })
+                .bind(move |row| {
+                    let next_title = task_item.title().get();
+                    if !next_title.is_empty() && row.label.as_ref() != next_title {
+                        row.label = Arc::from(next_title);
+                    }
+                    row.state = if store.active_task_id().get() == active_id {
+                        SidebarRowState::Active
+                    } else {
+                        SidebarRowState::Idle
+                    };
+                })
                     .on_cx(move |_, _: &Activate, cx| {
                         cx.dispatch_program_all(DesktopMessage::SelectTask(select_id.clone()));
                     })

@@ -22,16 +22,15 @@ pub use subagents_view::build_subagents_view;
 pub use terminal_view::build_terminal_view;
 pub use timeline_row::build_timeline_row;
 
-use std::sync::Arc;
-
 use nana_ui::runtime::{
-    Card, ControlSize, ElevationRole, FlexDirection, IconButton, LengthSpec, LineHeightSpec,
-    ScrollAxes, ScrollView, SemanticColorRole, TextArea,
+    AlignSpec, Card, ControlSize, ElevationRole, FlexDirection, IconButton, JustifySpec,
+    LengthSpec, ScrollAxes, ScrollView, SemanticColorRole, Stack, TextArea,
 };
-use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, SquareSize, space};
+use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, SquareSize};
 use nana_ui::{ButtonKind, CardKind, Icon};
 
 pub(crate) const CHAT_CONTENT_MAX_WIDTH: f32 = 760.0;
+pub(crate) const TIMELINE_RAIL: f32 = 28.0;
 
 pub(crate) fn vertical_fill_scroll(label: &'static str) -> ScrollView {
     ScrollView::new(ScrollAxes::Vertical)
@@ -47,6 +46,25 @@ pub(crate) fn vertical_fill_scroll(label: &'static str) -> ScrollView {
         })
 }
 
+pub(crate) fn outlined_item_card(gap: impl Into<SpacingStep>) -> Card {
+    let mut card = Card::new().kind(CardKind::Outlined);
+    card.style = card.style.clone().gap_step(gap);
+    card
+}
+
+pub(crate) fn timeline_icon_disc() -> Stack {
+    let disc = Stack::row(0.0)
+        .align(AlignSpec::Center)
+        .justify(JustifySpec::Center)
+        .shrink(0.0)
+        .surface(SemanticColorRole::Background);
+    let style = disc
+        .node_style()
+        .square(SquareSize::IconButton)
+        .radius(RadiusTier::Full);
+    disc.style(style)
+}
+
 pub(crate) fn composer_card() -> Card {
     let mut card = Card::new().kind(CardKind::Outlined).padding(0.0);
     card.style = card
@@ -54,17 +72,19 @@ pub(crate) fn composer_card() -> Card {
         .clone()
         .border(SemanticColorRole::BorderSoft, HAIRLINE)
         .radius(RadiusTier::Lg)
+        .gap_step(SpacingStep::Md)
         .padding_step(SpacingStep::Xl, SpacingStep::Lg);
     card.style.background = Some(SemanticColorRole::Surface);
     card.style.set_elevation(Some(ElevationRole::Surface));
-    let layout = Arc::make_mut(&mut card.style.layout);
-    layout.direction = Some(FlexDirection::Column);
-    layout.width = Some(LengthSpec::Percent(100.0));
-    layout.min_width = Some(LengthSpec::Px(0.0));
-    layout.flex_grow = Some(0.0);
-    layout.flex_shrink = Some(0.0);
-    layout.height = Some(LengthSpec::Shrink);
-    layout.gap = Some(LengthSpec::Px(space::MD));
+    {
+        let layout = card.style.layout_mut();
+        layout.direction = Some(FlexDirection::Column);
+        layout.width = Some(LengthSpec::Percent(100.0));
+        layout.min_width = Some(LengthSpec::Px(0.0));
+        layout.flex_grow = Some(0.0);
+        layout.flex_shrink = Some(0.0);
+        layout.height = Some(LengthSpec::Shrink);
+    }
     card
 }
 
@@ -79,12 +99,11 @@ pub(crate) fn flatten_composer_textarea(area: TextArea) -> TextArea {
     style.interaction.disabled.border = None;
     style.control_padding_y = None;
     style = style.padding_step(SpacingStep::Xs, SpacingStep::Xs);
-    let layout = Arc::make_mut(&mut style.layout);
-    layout.border_width = None;
-    layout.line_height = Some(LineHeightSpec::Absolute(ControlSize::Medium.line_height()));
-    layout.min_height = Some(LengthSpec::Px(
-        ControlSize::Medium.line_height() * 2.0 + space::XS,
-    ));
+    {
+        let layout = style.layout_mut();
+        layout.border_width = Some(f32::default());
+        layout.theme.border_width = None;
+    }
     area.style(style)
 }
 
@@ -98,9 +117,11 @@ pub(crate) fn composer_send_button() -> IconButton {
         .clone()
         .square(SquareSize::Control(ControlSize::Medium))
         .radius(RadiusTier::Full);
-    let layout = Arc::make_mut(&mut button.style.layout);
-    layout.flex_shrink = Some(0.0);
-    layout.padding_left = Some(LengthSpec::Px(0.0));
-    layout.padding_right = Some(LengthSpec::Px(0.0));
+    {
+        let layout = button.style.layout_mut();
+        layout.flex_shrink = Some(0.0);
+        layout.padding_left = Some(LengthSpec::Px(0.0));
+        layout.padding_right = Some(LengthSpec::Px(0.0));
+    }
     button
 }

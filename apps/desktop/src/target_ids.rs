@@ -63,6 +63,7 @@ pub const APPROVAL_DENY_PREFIX: &str = "lilia.approval.deny.";
 
 pub const CONFIRM_DIALOG_CONFIRM: &str = "lilia.confirm.confirm";
 pub const CONFIRM_DIALOG_CANCEL: &str = "lilia.confirm.cancel";
+pub const COMMAND_PALETTE: &str = "lilia.command-palette";
 
 /// Maps semantic debug target IDs to currently mounted NanaUI `StableNodeId`s.
 #[derive(Clone, Default)]

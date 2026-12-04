@@ -1,6 +1,7 @@
 use lilia_harness::LiliaMode;
 use nana_ui::runtime::{
-    ActionDescriptor, ActionId, ActionRegistry, CONTEXT_MODAL, ContextPredicate,
+    ActionDescriptor, ActionId, ActionRegistry, CONTEXT_MODAL, CapturedStroke, ContextPredicate,
+    KeyBinding, KeyModifiers, Keymap,
 };
 
 use crate::store::WorkbenchTab;
@@ -81,6 +82,19 @@ pub fn shortcut_for_action_id(action_id: &str) -> &'static str {
         ACTION_STOP_GENERATION => "Esc",
         _ => "",
     }
+}
+
+pub fn build_action_keymap() -> Keymap {
+    let primary = KeyModifiers::primary();
+    Keymap::new([
+        KeyBinding::new(ACTION_NEW_TASK, CapturedStroke::new("n", primary)),
+        KeyBinding::new(ACTION_TOGGLE_SIDEBAR, CapturedStroke::new("b", primary)),
+        KeyBinding::new(ACTION_TOGGLE_INSPECTOR, CapturedStroke::new("\\", primary)),
+        KeyBinding::new(
+            ACTION_STOP_GENERATION,
+            CapturedStroke::new("Escape", KeyModifiers::empty()),
+        ),
+    ])
 }
 
 fn tab_label_zh(tab: WorkbenchTab) -> &'static str {

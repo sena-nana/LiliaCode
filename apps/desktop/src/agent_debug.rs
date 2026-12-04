@@ -370,6 +370,14 @@ pub fn live_snapshot_targets(
         ));
     }
 
+    if store.command_palette_open().get_untracked() {
+        targets.push(SnapshotTarget::new(
+            target_ids::COMMAND_PALETTE,
+            "dialog",
+            true,
+        ));
+    }
+
     targets
 }
 

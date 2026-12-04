@@ -305,7 +305,7 @@ impl ProjectRow {
             workspace_path: project
                 .workspace_path
                 .clone()
-                .unwrap_or_else(|| String::from("Unbound workspace")),
+                .unwrap_or_else(|| String::from("未绑定工作区")),
         }
     }
 }
@@ -662,20 +662,20 @@ impl BrowserHostRequestRow {
         );
         let (kind_label, detail) = match &request.kind {
             BrowserHostRequestKind::Download { suggested_filename } => (
-                String::from("Download"),
-                format!("File: {suggested_filename}"),
+                String::from("下载"),
+                format!("文件: {suggested_filename}"),
             ),
             BrowserHostRequestKind::Upload { multiple } => (
-                String::from("Upload"),
+                String::from("上传"),
                 if *multiple {
-                    String::from("Multiple files requested")
+                    String::from("请求选择多个文件")
                 } else {
-                    String::from("Single file requested")
+                    String::from("请求选择单个文件")
                 },
             ),
             BrowserHostRequestKind::NewWindow { url } => (
-                String::from("New Window"),
-                format!("Target: {}", redact_url(url)),
+                String::from("新窗口"),
+                format!("目标地址: {}", redact_url(url)),
             ),
         };
         Self {
@@ -768,6 +768,7 @@ pub struct WorkbenchStore {
     pub confirm_message: String,
     pub confirm_action_label: String,
     pub confirm_danger: bool,
+    pub command_palette_open: bool,
     pub draft_prompt: String,
     pub composer_attachments: Vec<ComposerAttachmentRow>,
     pub file_drag_hovering: bool,
@@ -965,6 +966,7 @@ impl WorkbenchStore {
             confirm_message: String::new(),
             confirm_action_label: String::from("确认"),
             confirm_danger: true,
+            command_palette_open: false,
             draft_prompt: String::new(),
             composer_attachments: Vec::new(),
             file_drag_hovering: false,
@@ -1187,6 +1189,7 @@ impl WorkbenchStore {
             confirm_message: String::new(),
             confirm_action_label: String::from("确认"),
             confirm_danger: true,
+            command_palette_open: false,
             draft_prompt: String::new(),
             composer_attachments: Vec::new(),
             file_drag_hovering: false,

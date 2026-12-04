@@ -1,22 +1,22 @@
-use std::sync::Arc;
-
 use nana_ui::icons_tabler as tabler;
-use nana_ui::runtime::view::{El, IntoView, Signal, signal, widget};
+use nana_ui::runtime::view::{El, IntoView, Signal, StorePath, signal, widget};
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, ControlSize, FocusWithinChanged, IconButton, IconGlyph,
     JustifySpec, LengthSpec, NativeMarkdown, NodeStyle, PointerHoverChanged, PositionSpec,
     SemanticColorRole, Stack, Text,
 };
-use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, SquareSize, TextWeight, TypeRole, space, type_scale};
+use nana_ui::theme::{
+    HAIRLINE, RadiusTier, SpacingRole, SpacingStep, TextWeight, TypeRole, space, type_scale,
+};
 use nana_ui::{ButtonKind, Icon};
 
-use crate::timeline::{TimelineEntryRow, TimelineRole, TimelineTone};
+use crate::panels::{TIMELINE_RAIL, timeline_icon_disc};
+use crate::store::WorkbenchTab;
+use crate::timeline::{
+    StepKind, TimelineEntryRow, TimelineEntryRowStoreFields, TimelineRole, TimelineTone,
+};
 use crate::view::DesktopMessage;
 
-/// Column holding the step icons on the left of the timeline.
-pub(crate) const TIMELINE_RAIL: f32 = 28.0;
-/// Step icon disc on the rail.
-pub(crate) const TIMELINE_NODE: f32 = 22.0;
 /// Widest a user bubble grows before it wraps.
 pub(crate) const BUBBLE_MAX_WIDTH: f32 = 620.0;
 
@@ -48,27 +48,35 @@ impl Reveal {
     }
 }
 
-pub fn build_timeline_row(row: TimelineEntryRow) -> impl IntoView {
-    let role = row.role();
+pub fn build_timeline_row<P>(row: P) -> impl IntoView
+where
+    P: StorePath<Value = TimelineEntryRow> + TimelineEntryRowStoreFields,
+{
+    let role = TimelineRole::from_parts(
+        &row.role_kind().get_untracked(),
+        &row.step_kind().get_untracked(),
+    );
     match role {
-        TimelineRole::User => user_row(&row).into_any(),
-        TimelineRole::Reply => rail_row(&row, false, reply_body(&row)).into_any(),
+        TimelineRole::User => user_row(row).into_any(),
+        TimelineRole::Reply => rail_row(row, false, reply_body(row)).into_any(),
         TimelineRole::Step(_) | TimelineRole::Group => {
-            rail_row(&row, true, step_body(&row)).into_any()
+            rail_row(row, true, step_body(row)).into_any()
         }
     }
 }
 
-fn entry_frame(gap: f32) -> Stack {
-    Stack::column(gap)
+fn entry_frame(gap: impl Into<SpacingStep>) -> Stack {
+    Stack::column(0.0)
+        .gap_step(gap)
         .width(LengthSpec::Fill)
         .padding_xy(0.0, space::SM)
         .min_width(LengthSpec::Px(0.0))
         .with_layout(|layout| layout.position = PositionSpec::Relative)
 }
 
-fn body_column(gap: f32) -> Stack {
-    Stack::column(gap)
+fn body_column(gap: impl Into<SpacingStep>) -> Stack {
+    Stack::column(0.0)
+        .gap_step(gap)
         .grow(1.0)
         .shrink(1.0)
         .width(LengthSpec::Px(0.0))
@@ -77,24 +85,50 @@ fn body_column(gap: f32) -> Stack {
 
 fn timeline_markdown_style(role: TimelineRole) -> NodeStyle {
     let mut style = NodeStyle::default();
-    let layout = Arc::make_mut(&mut style.layout);
-    layout.min_width = Some(LengthSpec::Px(0.0));
-    layout.width = Some(if role == TimelineRole::User {
-        LengthSpec::Shrink
-    } else {
-        LengthSpec::Fill
-    });
+    {
+        let layout = style.layout_mut();
+        layout.min_width = Some(LengthSpec::Px(0.0));
+        layout.width = Some(if role == TimelineRole::User {
+            LengthSpec::Shrink
+        } else {
+            LengthSpec::Fill
+        });
+    }
     if matches!(role, TimelineRole::Step(_) | TimelineRole::Group) {
         style.foreground = Some(SemanticColorRole::Muted);
     }
     style
 }
 
-fn markdown_view(source: &str, role: TimelineRole) -> impl IntoView {
-    widget(NativeMarkdown::parse(source).style(timeline_markdown_style(role)))
+fn markdown_view<P>(row: P, role: TimelineRole) -> impl IntoView
+where
+    P: StorePath<Value = TimelineEntryRow> + TimelineEntryRowStoreFields,
+{
+    let initial = row.markdown().get_untracked();
+    let mut last_source = initial.clone();
+    widget(NativeMarkdown::parse(&initial).style(timeline_markdown_style(role))).bind(move |md| {
+        let next = row.markdown().get();
+        if next != last_source {
+            *md = NativeMarkdown::parse(&next).style(md.style.clone());
+            last_source = next;
+        }
+    })
 }
 
-fn user_row(row: &TimelineEntryRow) -> impl IntoView {
+fn inspect_target_tab(role: TimelineRole) -> Option<WorkbenchTab> {
+    match role {
+        TimelineRole::Step(StepKind::Edit | StepKind::FileChange) => Some(WorkbenchTab::Diff),
+        TimelineRole::Step(StepKind::Run) => Some(WorkbenchTab::Terminal),
+        TimelineRole::Step(StepKind::Agent) => Some(WorkbenchTab::Subagents),
+        TimelineRole::Step(StepKind::Web) => Some(WorkbenchTab::Browser),
+        _ => None,
+    }
+}
+
+fn user_row<P>(row: P) -> impl IntoView
+where
+    P: StorePath<Value = TimelineEntryRow> + TimelineEntryRowStoreFields,
+{
     let reveal = Reveal::new();
     let bubble = Stack::column(0.0)
         .padding_step(SpacingStep::Xl, SpacingStep::Md)
@@ -117,12 +151,12 @@ fn user_row(row: &TimelineEntryRow) -> impl IntoView {
             .width(LengthSpec::Shrink)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children(markdown_view(&row.markdown, TimelineRole::User));
+    .children(markdown_view(row, TimelineRole::User));
 
     let actions = actions_row(row, reveal, true);
 
     reveal
-        .listen(widget(entry_frame(space::XS).align(AlignSpec::End).hittable()))
+        .listen(widget(entry_frame(SpacingStep::Xs).align(AlignSpec::End).hittable()))
         .children((
             widget(Stack::bar(0.0).justify(JustifySpec::End))
                 .children(widget(bubble).children(body)),
@@ -130,30 +164,39 @@ fn user_row(row: &TimelineEntryRow) -> impl IntoView {
         ))
 }
 
-fn reply_body(row: &TimelineEntryRow) -> impl IntoView {
+fn reply_body<P>(row: P) -> impl IntoView
+where
+    P: StorePath<Value = TimelineEntryRow> + TimelineEntryRowStoreFields,
+{
     let reveal = Reveal::new();
     let body = widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children(markdown_view(&row.markdown, TimelineRole::Reply));
+    .children(markdown_view(row, TimelineRole::Reply));
 
     let actions = actions_row(row, reveal, false);
 
     reveal
-        .listen(widget(body_column(space::XS).hittable()))
+        .listen(widget(body_column(SpacingStep::Xs).hittable()))
         .children((body, actions))
 }
 
 /// `[rail | body]`, with the 1px rail line behind process steps so
 /// consecutive steps read as one thread.
-fn rail_row<B: IntoView>(row: &TimelineEntryRow, line: bool, body: B) -> impl IntoView {
-    let role = row.role();
-    let tone = row.tone();
-    let icon_color = match role {
+fn rail_row<P, B: IntoView>(row: P, line: bool, body: B) -> impl IntoView
+where
+    P: StorePath<Value = TimelineEntryRow> + TimelineEntryRowStoreFields,
+{
+    let initial_role = TimelineRole::from_parts(
+        &row.role_kind().get_untracked(),
+        &row.step_kind().get_untracked(),
+    );
+    let initial_tone = TimelineTone::from_key(&row.tone().get_untracked());
+    let initial_icon_color = match initial_role {
         TimelineRole::Reply => SemanticColorRole::Accent,
-        _ => tone.icon_role(),
+        _ => initial_tone.icon_role(),
     };
 
     let rail_line = widget(
@@ -174,30 +217,31 @@ fn rail_row<B: IntoView>(row: &TimelineEntryRow, line: bool, body: B) -> impl In
     )
     .visible(line);
 
-    let node = widget({
-        let disc = Stack::row(0.0)
-            .align(AlignSpec::Center)
-            .justify(JustifySpec::Center)
-            .shrink(0.0)
-            .surface(SemanticColorRole::Background);
-        let style = disc
-            .node_style()
-            .square(SquareSize::IconButton)
-            .radius(RadiusTier::Full);
-        disc.style(style)
-    })
-    .children(widget(
-        IconGlyph::new(role.icon())
-            .size_role(TypeRole::Meta)
-            .role(icon_color)
-            .decorative(),
-    ));
+    let node = widget(timeline_icon_disc()).children(
+        widget(
+            IconGlyph::new(initial_role.icon())
+                .size_role(TypeRole::Meta)
+                .role(initial_icon_color)
+                .decorative(),
+        )
+        .icon(move || {
+            TimelineRole::from_parts(&row.role_kind().get(), &row.step_kind().get()).icon()
+        })
+        .bind(move |glyph| {
+            let role = TimelineRole::from_parts(&row.role_kind().get(), &row.step_kind().get());
+            let tone = TimelineTone::from_key(&row.tone().get());
+            glyph.style.foreground = Some(match role {
+                TimelineRole::Reply => SemanticColorRole::Accent,
+                _ => tone.icon_role(),
+            });
+        }),
+    );
 
     let rail = widget(
         Stack::column(0.0)
             .align(AlignSpec::Center)
             .width(LengthSpec::Px(TIMELINE_RAIL))
-            .min_height(LengthSpec::Px(TIMELINE_NODE))
+            .min_height(LengthSpec::Px(TIMELINE_RAIL))
             .shrink(0.0),
     )
     .children(node);
@@ -213,48 +257,85 @@ fn rail_row<B: IntoView>(row: &TimelineEntryRow, line: bool, body: B) -> impl In
     .children((rail_line, rail, body))
 }
 
-fn step_body(row: &TimelineEntryRow) -> impl IntoView {
+fn step_body<P>(row: P) -> impl IntoView
+where
+    P: StorePath<Value = TimelineEntryRow> + TimelineEntryRowStoreFields,
+{
     let reveal = Reveal::new();
-    let role = row.role();
-    let tone = row.tone();
-    let can_expand = row.can_expand;
-    let expand_id = row.id.clone();
+    let initial_role = TimelineRole::from_parts(
+        &row.role_kind().get_untracked(),
+        &row.step_kind().get_untracked(),
+    );
+    let initial_tone = TimelineTone::from_key(&row.tone().get_untracked());
+    let initial_title = row.title().get_untracked();
+    let initial_can_expand = row.can_expand().get_untracked();
+    let initial_expanded = row.expanded().get_untracked();
+    let expand_id = row.id().get_untracked();
 
-    let title = widget(title_button(row, role, tone)).on_cx(move |_, _: &Activate, cx| {
-        if can_expand {
+    let title = widget(title_button(
+        &initial_title,
+        initial_can_expand,
+        initial_expanded,
+        initial_role,
+        initial_tone,
+    ))
+    .label(move || row.title().get())
+    .disabled(move || !row.can_expand().get())
+    .bind(move |button| {
+        let can_expand = row.can_expand().get();
+        let expanded = row.expanded().get();
+        button.trailing_icon = if can_expand {
+            Some(if expanded {
+                tabler::CHEVRON_DOWN
+            } else {
+                tabler::CHEVRON_RIGHT
+            })
+        } else {
+            None
+        };
+        let role = TimelineRole::from_parts(&row.role_kind().get(), &row.step_kind().get());
+        let tone = TimelineTone::from_key(&row.tone().get());
+        let rest = tone.title_role();
+        let weight = title_weight(role);
+        button.style = button.style.clone().type_weight(weight);
+        button.style.foreground = Some(rest);
+        button.style.interaction.disabled.foreground = Some(rest);
+    })
+    .on_cx(move |_, _: &Activate, cx| {
+        if row.can_expand().get_untracked() {
             cx.dispatch_program_all(DesktopMessage::TimelineToggleExpand(expand_id.clone()));
         }
     });
 
-    let show_preview = !row.detail.is_empty() && !row.expanded;
     let preview = widget(
-        Text::new(row.detail.clone())
+        Text::new("")
             .role(TypeRole::Meta)
             .color(SemanticColorRole::Muted)
             .truncating(),
     )
-    .visible(show_preview);
+    .value(move || row.detail().get())
+    .visible(move || !row.detail().get().is_empty() && !row.expanded().get());
 
-    let inspect_id = row.id.clone();
-    let can_inspect = row.inspect_target_tab().is_some();
+    let inspect_id = row.id().get_untracked();
     let inspect = widget(row_action(tabler::LAYOUT_SIDEBAR_RIGHT, "在侧栏查看"))
-        .visible(can_inspect)
+        .visible(move || {
+            let role = TimelineRole::from_parts(&row.role_kind().get(), &row.step_kind().get());
+            inspect_target_tab(role).is_some()
+        })
         .bind(move |button| {
             let opacity = if reveal.shown() { 1.0 } else { 0.0 };
-            let layout = Arc::make_mut(&mut button.style.layout);
-            layout.opacity = Some(opacity);
+            button.style.layout_mut().opacity = Some(opacity);
         })
         .on_cx(move |_, _: &Activate, cx| {
             cx.dispatch_program_all(DesktopMessage::TimelineInspect(inspect_id.clone()));
         });
 
-    let copy_id = row.id.clone();
+    let copy_id = row.id().get_untracked();
     let copy = widget(row_action(tabler::COPY, "复制"))
-        .visible(row.can_copy)
+        .visible(move || row.can_copy().get())
         .bind(move |button| {
             let opacity = if reveal.shown() { 1.0 } else { 0.0 };
-            let layout = Arc::make_mut(&mut button.style.layout);
-            layout.opacity = Some(opacity);
+            button.style.layout_mut().opacity = Some(opacity);
         })
         .on_cx(move |_, _: &Activate, cx| {
             cx.dispatch_program_all(DesktopMessage::TimelineCopy(copy_id.clone()));
@@ -265,7 +346,7 @@ fn step_body(row: &TimelineEntryRow) -> impl IntoView {
             .gap_step(SpacingStep::Md)
             .align(AlignSpec::Center)
             .width(LengthSpec::Fill)
-            .min_height(LengthSpec::Px(TIMELINE_NODE))
+            .min_height(LengthSpec::Px(TIMELINE_RAIL))
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -281,39 +362,51 @@ fn step_body(row: &TimelineEntryRow) -> impl IntoView {
         copy,
     ));
 
-    let body_visible = row.body_visible();
     let detail = widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .visible(body_visible)
-    .children(markdown_view(&row.markdown, role));
+    .visible(move || {
+        let md = row.markdown().get();
+        !md.trim().is_empty() && (row.expanded().get() || !row.can_expand().get())
+    })
+    .children(markdown_view(row, initial_role));
 
     reveal
-        .listen(widget(body_column(space::XS).hittable()))
+        .listen(widget(body_column(SpacingStep::Xs).hittable()))
         .children((head, detail))
 }
 
-fn title_button(row: &TimelineEntryRow, role: TimelineRole, tone: TimelineTone) -> Button {
-    let mut button = Button::new(row.title.clone())
+fn title_weight(role: TimelineRole) -> TextWeight {
+    match role {
+        TimelineRole::Group => TextWeight::Medium,
+        TimelineRole::Step(kind) if kind.is_process() => TextWeight::Medium,
+        _ => TextWeight::Semibold,
+    }
+}
+
+fn title_button(
+    title: &str,
+    can_expand: bool,
+    expanded: bool,
+    role: TimelineRole,
+    tone: TimelineTone,
+) -> Button {
+    let mut button = Button::new(title)
         .kind(ButtonKind::Text)
         .size(ControlSize::Small)
         .icon_size(type_scale::META)
         .icon_gap(space::XS)
-        .disabled(!row.can_expand);
-    if row.can_expand {
-        button = button.trailing_icon(if row.expanded {
+        .disabled(!can_expand);
+    if can_expand {
+        button = button.trailing_icon(if expanded {
             tabler::CHEVRON_DOWN
         } else {
             tabler::CHEVRON_RIGHT
         });
     }
-    let weight = match role {
-        TimelineRole::Group => TextWeight::Medium,
-        TimelineRole::Step(kind) if kind.is_process() => TextWeight::Medium,
-        _ => TextWeight::Semibold,
-    };
+    let weight = title_weight(role);
     let rest = tone.title_role();
     let mut style = button
         .style
@@ -325,13 +418,13 @@ fn title_button(row: &TimelineEntryRow, role: TimelineRole, tone: TimelineTone) 
     style.foreground = Some(rest);
     style.interaction.hovered.foreground = Some(SemanticColorRole::Text);
     style.interaction.disabled.foreground = Some(rest);
-    let layout = Arc::make_mut(&mut style.layout);
-    layout.padding_left = Some(LengthSpec::Px(0.0));
-    layout.padding_right = Some(LengthSpec::Px(space::XXS));
-    layout.min_height = Some(LengthSpec::Px(TIMELINE_NODE));
-    layout.height = Some(LengthSpec::Px(TIMELINE_NODE));
-    layout.border_width = None;
-    layout.flex_shrink = Some(0.0);
+    {
+        let layout = style.layout_mut();
+        layout.padding_left = Some(LengthSpec::Px(0.0));
+        layout.padding_right = Some(LengthSpec::Px(space::XXS));
+        layout.border_width = None;
+        layout.flex_shrink = Some(0.0);
+    }
     button.style(style)
 }
 
@@ -340,51 +433,73 @@ pub(crate) fn row_action(icon: Icon, label: &'static str) -> IconButton {
 }
 
 /// Actions keep their layout space and reveal on hover/focus so text never shifts.
-fn actions_row(row: &TimelineEntryRow, reveal: Reveal, trailing: bool) -> impl IntoView {
-    let quote_id = row.id.clone();
-    let copy_id = row.id.clone();
-    let edit_id = row.id.clone();
-    let retry_id = row.id.clone();
-    let regen_id = row.id.clone();
-    let fork_id = row.id.clone();
+fn actions_row<P>(row: P, reveal: Reveal, trailing: bool) -> impl IntoView
+where
+    P: StorePath<Value = TimelineEntryRow> + TimelineEntryRowStoreFields,
+{
+    let quote_id = row.id().get_untracked();
+    let copy_id = quote_id.clone();
+    let edit_id = quote_id.clone();
+    let retry_id = quote_id.clone();
+    let regen_id = quote_id.clone();
+    let fork_id = quote_id.clone();
+
+    let can_edit = move || row.role_kind().get() == "user" && row.user_turn_index().get().is_some();
+    let can_retry = move || {
+        let role = TimelineRole::from_parts(&row.role_kind().get(), &row.step_kind().get());
+        row.can_retry().get() && !matches!(role, TimelineRole::Step(_) | TimelineRole::Group)
+    };
+    let can_regenerate = move || {
+        row.role_kind().get() == "reply"
+            && !row.markdown().get().trim().is_empty()
+            && row.user_turn_index().get().is_some()
+    };
 
     let quote = widget(row_action(tabler::QUOTE, "引用"))
-        .visible(row.can_copy)
+        .visible(move || row.can_copy().get())
         .on_cx(move |_, _: &Activate, cx| {
             cx.dispatch_program_all(DesktopMessage::TimelineQuote(quote_id.clone()));
         });
     let copy = widget(row_action(tabler::COPY, "复制"))
-        .visible(row.can_copy)
+        .visible(move || row.can_copy().get())
         .on_cx(move |_, _: &Activate, cx| {
             cx.dispatch_program_all(DesktopMessage::TimelineCopy(copy_id.clone()));
         });
     let edit = widget(row_action(tabler::PENCIL, "编辑并重发"))
-        .visible(row.can_edit())
+        .visible(can_edit)
         .on_cx(move |_, _: &Activate, cx| {
             cx.dispatch_program_all(DesktopMessage::TimelineStartEdit(edit_id.clone()));
         });
     let retry = widget(row_action(tabler::REFRESH, "重试"))
-        .visible(row.can_retry)
+        .visible(can_retry)
         .on_cx(move |_, _: &Activate, cx| {
             cx.dispatch_program_all(DesktopMessage::TimelineRetry(retry_id.clone()));
         });
     let regenerate = widget(row_action(tabler::REFRESH, "重新生成"))
-        .visible(row.can_regenerate())
+        .visible(can_regenerate)
         .on_cx(move |_, _: &Activate, cx| {
             cx.dispatch_program_all(DesktopMessage::TimelineRegenerate(regen_id.clone()));
         });
     let fork = widget(row_action(tabler::GIT_FORK, "从此处分叉会话"))
-        .visible(row.can_branch)
+        .visible(move || row.can_branch().get())
         .on_cx(move |_, _: &Activate, cx| {
             cx.dispatch_program_all(DesktopMessage::TimelineFork(fork_id.clone()));
         });
 
-    let mut bar = Stack::row(space::XXS).align(AlignSpec::Center);
+    let mut bar = Stack::row(0.0)
+        .gap_step(SpacingRole::IconTools)
+        .align(AlignSpec::Center);
     if trailing {
         bar = bar.justify(JustifySpec::End);
     }
     widget(bar)
-        .visible(row.has_actions())
+        .visible(move || {
+            row.can_copy().get()
+                || row.can_branch().get()
+                || can_retry()
+                || can_regenerate()
+                || can_edit()
+        })
         .bind(move |bar| {
             let opacity = if reveal.shown() { 1.0 } else { 0.0 };
             bar.layout_mut().opacity = Some(opacity);

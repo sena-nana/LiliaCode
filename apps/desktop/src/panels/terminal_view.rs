@@ -1,39 +1,44 @@
 use std::sync::Arc;
 
-use nana_ui::{ButtonKind, CardKind};
+use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, button, divider, dynamic, empty_state, segmented,
-    segmented_option, status_badge, text, text_input, when, widget,
+    IntoView, Signal, Store, StoreList, StorePath, button, divider, dynamic, empty_state,
+    segmented, segmented_option, status_badge, text, text_input, theme_signal, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, Card, ControlSize, FileTab, FileTabEvent, LengthSpec,
+    Activate, AlignSpec, Button, ControlSize, FileTab, FileTabEvent, LengthSpec,
     SegmentedOptionChosen, SemanticColorRole, Stack, StatusTone, TerminalEvent, TerminalView, Text,
     TextSubmitted, Toolbar, WhiteSpaceSpec,
 };
-use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole, space};
+use nana_ui::theme::{
+    CompiledTheme, HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole,
+};
 
-use crate::panels::vertical_fill_scroll;
+use crate::panels::{outlined_item_card, vertical_fill_scroll};
 use crate::store::{
     PtyTabRowStoreFields, TerminalRecordRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
     WorkbenchTab,
 };
-use crate::terminal_screen::parse_ansi_to_terminal_screen;
+use crate::terminal_screen::parse_ansi_to_terminal_screen_for_theme;
 use crate::view::DesktopMessage;
 
 const TERMINAL_PANE_MIN_HEIGHT_PX: f32 = 220.0;
 
 fn terminal_output_text(role: SemanticColorRole) -> Text {
     let mut output = Text::new("").role(TypeRole::Meta).color(role);
-    let layout = Arc::make_mut(&mut output.style.layout);
-    layout.width = Some(LengthSpec::Fill);
-    layout.min_width = Some(LengthSpec::Px(0.0));
-    layout.white_space = WhiteSpaceSpec::PreWrap;
-    layout.text_ext.font_family = Some(String::from("monospace"));
+    {
+        let layout = output.style.layout_mut();
+        layout.width = Some(LengthSpec::Fill);
+        layout.min_width = Some(LengthSpec::Px(0.0));
+        layout.white_space = WhiteSpaceSpec::PreWrap;
+        layout.text_ext.font_family = Some(String::from("monospace"));
+    }
     output
 }
 
 pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
+    let theme = theme_signal();
     let subtab_bar = widget(Toolbar::new().label("终端工具栏").chrome(false)).children((
         segmented().label("终端视图").children((
             segmented_option("交互终端")
@@ -65,7 +70,13 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
         when(
             move || store.terminal_subtab().get() == "agent",
             move || {
-                widget(Stack::row(space::XS).align(AlignSpec::Center).shrink(0.0)).children((
+                widget(
+                    Stack::row(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .align(AlignSpec::Center)
+                        .shrink(0.0),
+                )
+                .children((
                     when(
                         move || store.agent_terminal_running().get() || store.is_generating().get(),
                         || {
@@ -97,7 +108,7 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
             if *is_agent {
                 build_agent_records_track(store).into_any()
             } else {
-                build_interactive_pty_track(store).into_any()
+                build_interactive_pty_track(store, theme).into_any()
             }
         },
     )
@@ -110,15 +121,19 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
     ))
 }
 
-fn build_interactive_pty_track(store: Store<WorkbenchStore>) -> impl IntoView {
+fn build_interactive_pty_track(
+    store: Store<WorkbenchStore>,
+    theme: Signal<Arc<CompiledTheme>>,
+) -> impl IntoView {
     let tab_strip = when(
         move || !store.pty_tabs().is_empty(),
         move || {
             widget(
-                Stack::bar(space::XS)
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Xs)
                     .wrap(true)
                     .align(AlignSpec::Center)
-                    .padding_xy(space::XXXL, space::SM)
+                    .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
                     .surface(SemanticColorRole::Subtle)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -158,8 +173,9 @@ fn build_interactive_pty_track(store: Store<WorkbenchStore>) -> impl IntoView {
         move |active_id| {
             if active_id.is_empty() {
                 return widget(
-                    Stack::fill_column(space::MD)
-                        .padding(space::XXXL)
+                    Stack::fill_column(0.0)
+                        .gap_step(SpacingStep::Md)
+                        .padding_step(SpacingStep::Xxxl, SpacingStep::Xxxl)
                         .align(AlignSpec::Center)
                         .min_width(LengthSpec::Px(0.0)),
                 )
@@ -185,10 +201,16 @@ fn build_interactive_pty_track(store: Store<WorkbenchStore>) -> impl IntoView {
             let initial_output = store.pty_output_text().get_untracked();
             let initial_cols = store.pty_cols().get_untracked();
             let initial_rows = store.pty_rows().get_untracked();
-            let screen = parse_ansi_to_terminal_screen(&initial_output, initial_cols, initial_rows);
+            let initial_appearance = theme.get_untracked().appearance();
+            let screen = parse_ansi_to_terminal_screen_for_theme(
+                &initial_output,
+                initial_cols,
+                initial_rows,
+                initial_appearance,
+            );
             let mut view = TerminalView::new(screen);
             {
-                let layout = Arc::make_mut(&mut view.style.layout);
+                let layout = view.style.layout_mut();
                 layout.width = Some(LengthSpec::Fill);
                 layout.height = Some(LengthSpec::Fill);
                 layout.min_width = Some(LengthSpec::Px(0.0));
@@ -197,12 +219,28 @@ fn build_interactive_pty_track(store: Store<WorkbenchStore>) -> impl IntoView {
                 layout.flex_shrink = Some(1.0);
             }
             let event_session_id = active_id.clone();
+            let mut cached_key = (
+                initial_output,
+                initial_cols,
+                initial_rows,
+                initial_appearance,
+            );
             let terminal_widget = widget(view)
                 .bind(move |tv| {
                     let output = store.pty_output_text().get();
                     let cols = store.pty_cols().get();
                     let rows = store.pty_rows().get();
-                    tv.screen = parse_ansi_to_terminal_screen(&output, cols, rows);
+                    let appearance = theme.get().appearance();
+                    if output != cached_key.0
+                        || cols != cached_key.1
+                        || rows != cached_key.2
+                        || appearance != cached_key.3
+                    {
+                        tv.screen = parse_ansi_to_terminal_screen_for_theme(
+                            &output, cols, rows, appearance,
+                        );
+                        cached_key = (output, cols, rows, appearance);
+                    }
                 })
                 .on_cx(move |_, event: &TerminalEvent, cx| match event {
                 TerminalEvent::Input(bytes) => {
@@ -222,9 +260,10 @@ fn build_interactive_pty_track(store: Store<WorkbenchStore>) -> impl IntoView {
             });
 
             let cmd_bar = widget(
-                Stack::bar(space::SM)
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Sm)
                     .align(AlignSpec::Center)
-                    .padding_xy(space::XL, space::SM)
+                    .padding_step(SpacingStep::Xl, SpacingStep::Sm)
                     .surface(SemanticColorRole::Subtle)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -264,7 +303,7 @@ fn build_interactive_pty_track(store: Store<WorkbenchStore>) -> impl IntoView {
             .children((
                 widget(
                     Stack::fill_column(0.0)
-                        .padding(space::MD)
+                        .padding_step(SpacingStep::Md, SpacingStep::Md)
                         .min_width(LengthSpec::Px(0.0))
                         .min_height(LengthSpec::Px(0.0)),
                 )
@@ -300,9 +339,10 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
         move || !store.activity_focus_id().get().is_empty(),
         move || {
             widget(
-                Stack::bar(space::XS)
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Xs)
                     .align(AlignSpec::Center)
-                    .padding_xy(space::XXXL, space::SM)
+                    .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
                     .surface(SemanticColorRole::Subtle)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -332,12 +372,11 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                 || !store.live_terminal_stderr().get().is_empty()
         },
         move || {
-            let mut card = Card::new().kind(CardKind::Outlined);
-            card.style = card.style.clone().gap_step(SpacingStep::Sm);
-            widget(card)
+            widget(outlined_item_card(SpacingStep::Sm))
             .children((
                 widget(
-                    Stack::bar(space::XS)
+                    Stack::bar(0.0)
+                        .gap_step(SpacingStep::Xs)
                         .wrap(true)
                         .align(AlignSpec::Center)
                         .min_width(LengthSpec::Px(0.0)),
@@ -418,8 +457,9 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
     );
 
     let list_body = widget(
-        Stack::column(space::XL)
-            .padding_xy(space::XXXL, space::XL)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xl)
+            .padding_step(SpacingStep::Xxxl, SpacingStep::Xl)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -444,16 +484,15 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
             .keyed(|row| row.id.clone())
             .each(move |row| {
                 let row_id = row.id().get_untracked();
-                let mut card = Card::new().kind(CardKind::Outlined);
-                card.style = card.style.clone().gap_step(SpacingStep::Sm);
-                widget(card)
+                widget(outlined_item_card(SpacingStep::Sm))
                 .visible(move || {
                     let focus = store.activity_focus_id().get();
                     focus.is_empty() || focus == row_id
                 })
                 .children((
                     widget(
-                        Stack::bar(space::XS)
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Xs)
                             .wrap(true)
                             .align(AlignSpec::Center)
                             .min_width(LengthSpec::Px(0.0)),
@@ -537,7 +576,11 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                     ),
                 ))
             })
-            .gap(space::MD),
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
     ));
 
     widget(Stack::fill_column(0.0).min_width(LengthSpec::Px(0.0))).children((

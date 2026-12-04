@@ -7,15 +7,15 @@ use lilia_harness::{
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::view::{Store, StorePath};
-use nana_ui::runtime::{ActionId, AppContext, KeyContext};
+use nana_ui::runtime::{ActionId, AppContext, Entity, KeyContext, OverlayHost, TextInputState};
 use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
 use nana_ui_platform::{KeyInput, KeyState, WindowId};
 
 use crate::actions::{
-    ACTION_COMPACT_SESSION, ACTION_FORK_SESSION, ACTION_NEW_TASK, ACTION_REFRESH_DIFF,
-    ACTION_REFRESH_FILES, ACTION_REFRESH_RUNTIME, ACTION_STOP_GENERATION, ACTION_TOGGLE_INSPECTOR,
-    ACTION_TOGGLE_PLAN_MODE, ACTION_TOGGLE_SIDEBAR, ACTION_TOGGLE_THEME, mode_for_action_id,
-    tab_for_action_id,
+    ACTION_COMPACT_SESSION, ACTION_FORK_SESSION, ACTION_NEW_TASK, ACTION_OPEN_PROJECT,
+    ACTION_REFRESH_DIFF, ACTION_REFRESH_FILES, ACTION_REFRESH_RUNTIME, ACTION_STOP_GENERATION,
+    ACTION_TOGGLE_INSPECTOR, ACTION_TOGGLE_PLAN_MODE, ACTION_TOGGLE_SIDEBAR, ACTION_TOGGLE_THEME,
+    mode_for_action_id, tab_for_action_id,
 };
 use crate::composer::{
     ParsedSlashCommand, apply_mention_selection, parse_slash_command, persist_clipboard_image,
@@ -1177,6 +1177,146 @@ impl LiliaDesktopApp {
         }
     }
 
+    pub fn is_command_palette_active(
+        &self,
+        window_id: WindowId,
+        cx: &AppContext,
+    ) -> Result<bool, DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(false);
+        };
+        let Some(overlay_id) = cx.read(session.shell, |s| s.overlay)? else {
+            return Ok(false);
+        };
+        let palette_id = session.command_palette.stable_id();
+        Ok(session.store.command_palette_open().get_untracked()
+            && cx
+                .world()
+                .overlay_host(overlay_id)
+                .is_some_and(|state| state.active == Some(palette_id)))
+    }
+
+    pub fn open_command_palette(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<bool, DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(false);
+        };
+        if session.store.confirm_open().get_untracked() || self.pending_confirm_action.is_some() {
+            return Ok(false);
+        }
+        let Some(overlay_id) = cx.read(session.shell, |s| s.overlay)? else {
+            return Ok(false);
+        };
+        let key_ctx = KeyContext::new(["workbench"]);
+        let items = session
+            .registry
+            .palette_items("", &key_ctx, Some(&session.keymap));
+        cx.update_component(session.command_palette, |palette, _| {
+            palette.items = items;
+            palette.filtered_items = true;
+            palette.state = TextInputState::new("");
+            palette.selected = 0;
+        })?;
+        let opened = cx.activate_overlay(
+            Entity::<OverlayHost>::from_stable_id(overlay_id),
+            session.command_palette,
+        )?;
+        session.store.command_palette_open().set(true);
+        cx.flush_reactive()?;
+        Ok(opened)
+    }
+
+    pub fn close_command_palette(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<bool, DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(false);
+        };
+        let palette_id = session.command_palette.stable_id();
+        let dismissed = if let Some(overlay_id) = cx.read(session.shell, |s| s.overlay)? {
+            let active = cx
+                .world()
+                .overlay_host(overlay_id)
+                .and_then(|state| state.active);
+            if active == Some(palette_id) {
+                cx.dismiss_overlay(Entity::<OverlayHost>::from_stable_id(overlay_id))?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if session.store.command_palette_open().get_untracked() {
+            session.store.command_palette_open().set(false);
+        }
+        cx.flush_reactive()?;
+        Ok(dismissed)
+    }
+
+    pub fn toggle_command_palette(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<bool, DesktopError> {
+        if self.is_command_palette_active(window_id, cx)? {
+            self.close_command_palette(window_id, cx)
+        } else {
+            self.open_command_palette(window_id, cx)
+        }
+    }
+
+    pub fn search_command_palette(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        query: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let key_ctx = KeyContext::new(["workbench"]);
+        let items = session
+            .registry
+            .palette_items(query, &key_ctx, Some(&session.keymap));
+        cx.update_component(session.command_palette, |palette, _| {
+            palette.items = items;
+            palette.selected = 0;
+        })?;
+        Ok(())
+    }
+
+    pub fn select_command_palette_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        action: &ActionId,
+    ) -> Result<(), DesktopError> {
+        self.close_command_palette(window_id, cx)?;
+        let Some(normalized) = action.normalized() else {
+            return Ok(());
+        };
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let key_ctx = KeyContext::new(["workbench"]);
+        if !session.registry.is_available(&normalized, &key_ctx) {
+            return Ok(());
+        }
+        if normalized.as_str() == ACTION_OPEN_PROJECT {
+            if let Some(ctx) = context {
+                ctx.dispatch(DesktopMessage::PickProjectFolder);
+            }
+            return Ok(());
+        }
+        self.dispatch_window_action(window_id, cx, &normalized)
+    }
+
     pub fn handle_key_shortcut(
         &mut self,
         window_id: WindowId,
@@ -1204,7 +1344,18 @@ impl LiliaDesktopApp {
         let primary = (key.modifiers.control || key.modifiers.meta) && !key.modifiers.alt;
 
         if primary {
-            match logical.to_ascii_lowercase().as_str() {
+            let lower = logical.to_ascii_lowercase();
+            if (!key.modifiers.shift && lower == "k") || (key.modifiers.shift && lower == "p") {
+                return self.toggle_command_palette(window_id, cx);
+            }
+            let modal_open = self.windows.get(&window_id).is_some_and(|s| {
+                s.store.confirm_open().get_untracked()
+                    || s.store.command_palette_open().get_untracked()
+            }) || self.is_command_palette_active(window_id, cx)?;
+            if modal_open {
+                return Ok(false);
+            }
+            match lower.as_str() {
                 "n" => {
                     self.dispatch_window_action(window_id, cx, &ActionId::new(ACTION_NEW_TASK))?;
                     return Ok(true);
@@ -1242,13 +1393,15 @@ impl LiliaDesktopApp {
         }
 
         if logical == "Escape" {
+            if self.is_command_palette_active(window_id, cx)? {
+                return self.close_command_palette(window_id, cx);
+            }
             let Some(session) = self.windows.get(&window_id) else {
                 return Ok(false);
             };
             let store = session.store;
             if store.confirm_open().get_untracked() {
-                self.cancel_pending_action(window_id, cx)?;
-                return Ok(true);
+                return Ok(false);
             }
             let draft = store.draft_prompt().get_untracked();
             let has_popup = !store.composer_popup_dismissed().get_untracked()

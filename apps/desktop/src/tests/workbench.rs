@@ -2816,3 +2816,1502 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects_and_windo
     let restored = crate::app::read_window_size_from_home(home.path());
     assert_eq!(restored, (1536.0, 912.0));
 }
+
+fn collect_subtree_ids(
+    world: &nana_ui::runtime::UiWorld,
+    roots: &[nana_ui::runtime::StableNodeId],
+) -> Vec<nana_ui::runtime::StableNodeId> {
+    let mut stack: Vec<_> = roots.iter().rev().copied().collect();
+    let mut out = Vec::new();
+    while let Some(id) = stack.pop() {
+        out.push(id);
+        if let Some(node) = world.node(id) {
+            stack.extend(node.children.into_iter().rev());
+        }
+    }
+    out
+}
+
+fn find_entities<C: nana_ui::runtime::View>(
+    cx: &nana_ui::runtime::AppContext,
+    roots: &[nana_ui::runtime::StableNodeId],
+) -> Vec<(nana_ui::runtime::StableNodeId, nana_ui::runtime::Entity<C>)> {
+    collect_subtree_ids(cx.world(), roots)
+        .into_iter()
+        .filter_map(|id| cx.view_entity::<C>(id).map(|entity| (id, entity)))
+        .collect()
+}
+
+#[test]
+fn stage1_diff_long_content_scrolls_inside_diff_view_without_nested_scroll() {
+    use nana_ui::runtime::{DiffView, ScrollView};
+
+    let doc_id = DocumentId::new(1081).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    let mut initial = populated_sample_store();
+    initial.active_tab = crate::store::WorkbenchTab::Diff;
+    initial.inspector_visible = true;
+    initial.inspector_width_px = 640;
+    initial.active_right_panel = crate::store::WorkbenchTab::Diff;
+    initial.git_is_repo = true;
+    initial.git_branch = String::from("main");
+    initial.git_entries.push(crate::store::GitStatusEntryRow {
+        id: String::from("unstaged:src/long.rs"),
+        bucket: String::from("Unstaged"),
+        path: String::from("src/long.rs"),
+    });
+    let lines: Vec<crate::store::DiffLineRow> = (1..=120)
+        .map(|idx| crate::store::DiffLineRow {
+            id: format!("line-{idx}"),
+            kind: if idx % 2 == 0 {
+                String::from("added")
+            } else {
+                String::from("removed")
+            },
+            prefix: String::from(if idx % 2 == 0 { "+" } else { "-" }),
+            text: format!("let value_{idx} = compute_step({idx});"),
+        })
+        .collect();
+    initial.diff_files.push(crate::store::DiffFileRow {
+        path: String::from("src/long.rs"),
+        is_binary: false,
+        hunk_count: 1,
+        hunks: vec![crate::store::DiffHunkRow {
+            id: String::from("src/long.rs:0"),
+            header: String::from("@@ -1,60 +1,60 @@"),
+            lines,
+        }],
+    });
+
+    let (mounted, _store) =
+        mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let diff_views = find_entities::<DiffView>(document.context(), mounted.roots());
+    assert_eq!(diff_views.len(), 1, "expected exactly one DiffView");
+    let diff_id = diff_views[0].0;
+    let diff_box = document
+        .context()
+        .world()
+        .layout_box(diff_id)
+        .expect("DiffView layout box");
+    assert!(
+        diff_box.height > 100.0 && diff_box.height <= 800.0,
+        "DiffView height ({}) should fill bounded pane instead of guessed pixel height",
+        diff_box.height
+    );
+
+    // Ensure DiffView is NOT wrapped inside an outer "文件变更详情" ScrollView.
+    let scroll_labels: Vec<String> = find_entities::<ScrollView>(document.context(), mounted.roots())
+        .into_iter()
+        .filter_map(|(_, e)| {
+            document
+                .context()
+                .read(e, |sv| sv.label.as_deref().unwrap_or("").to_owned())
+                .ok()
+        })
+        .collect();
+    assert!(
+        !scroll_labels.iter().any(|l| l == "文件变更详情"),
+        "outer detail ScrollView must be removed, found: {scroll_labels:?}"
+    );
+
+    // DiffView's own internal ScrollView child must scroll the 120-line diff.
+    let inner_scroll_id = find_entities::<ScrollView>(document.context(), &[diff_id])
+        .into_iter()
+        .map(|(id, _)| id)
+        .next()
+        .expect("DiffView internal ScrollView");
+    let metrics = document
+        .context()
+        .world()
+        .scroll_metrics(inner_scroll_id)
+        .expect("DiffView internal ScrollView metrics");
+    assert!(
+        metrics.content_height > metrics.viewport_height,
+        "long diff must overflow and scroll inside DiffView (content={} <= viewport={})",
+        metrics.content_height,
+        metrics.viewport_height
+    );
+}
+
+#[test]
+fn stage1_files_readonly_truncated_textarea_and_lsp_diagnostics() {
+    use nana_ui::runtime::{TextArea, TextDiagnosticSeverity};
+
+    let sample_code = "fn main() {\r\n    let 变量 = 1;\r\n}\r\n";
+    let normalized = sample_code.replace("\r\n", "\n");
+    let spans = crate::panels::files_view::map_lsp_diagnostics_for_file(
+        "src/main.rs",
+        &normalized,
+        &[
+            crate::store::LspDiagnosticRow {
+                path: String::from("./src/main.rs"),
+                line: 2,
+                character: 9,
+                severity: String::from("错误"),
+                message: String::from("未使用的变量"),
+            },
+            crate::store::LspDiagnosticRow {
+                path: String::from("src/other.rs"),
+                line: 1,
+                character: 1,
+                severity: String::from("警告"),
+                message: String::from("other file"),
+            },
+        ],
+    );
+    assert_eq!(spans.len(), 1);
+    let expected_offset = normalized.find("变量").expect("variable byte offset");
+    assert_eq!(spans[0].offset, expected_offset);
+    assert_eq!(spans[0].length, "变量".len());
+    assert_eq!(spans[0].severity, TextDiagnosticSeverity::Error);
+    assert_eq!(spans[0].message, "未使用的变量");
+
+    let doc_id = DocumentId::new(1082).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    let mut initial = populated_sample_store();
+    initial.active_tab = crate::store::WorkbenchTab::Files;
+    initial.inspector_visible = true;
+    initial.inspector_width_px = 640;
+    initial.active_right_panel = crate::store::WorkbenchTab::Files;
+    initial.workspace_files = vec![crate::store::WorkspaceFileEntryRow {
+        path: String::from("src/main.rs"),
+        name: String::from("main.rs"),
+        parent_path: String::new(),
+        is_dir: false,
+        depth: 0,
+    }];
+    initial.selected_file_path = String::from("src/main.rs");
+    initial.selected_file_language = String::from("rust");
+    initial.selected_file_readonly = true;
+    initial.selected_file_truncated = true;
+    initial.selected_file_content = normalized.clone();
+    initial.lsp_diagnostics = vec![crate::store::LspDiagnosticRow {
+        path: String::from("src/main.rs"),
+        line: 2,
+        character: 9,
+        severity: String::from("错误"),
+        message: String::from("未使用的变量"),
+    }];
+
+    let (mounted, store) =
+        mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let areas: Vec<_> = find_entities::<TextArea>(document.context(), mounted.roots())
+        .into_iter()
+        .filter(|(_, e)| {
+            document
+                .context()
+                .read(*e, |ta| ta.label.as_deref() == Some("文件内容只读预览"))
+                .unwrap_or(false)
+        })
+        .collect();
+    assert_eq!(
+        areas.len(),
+        1,
+        "readonly/truncated file must render via TextArea"
+    );
+    let (ta_id, ta_entity) = areas[0];
+    let (read_only, line_numbers, has_code_editing, has_highlight, diags) = document
+        .context()
+        .read(ta_entity, |ta| {
+            (
+                ta.read_only,
+                ta.line_numbers,
+                ta.code_editing.is_some(),
+                ta.highlight.is_some(),
+                ta.diagnostics.clone(),
+            )
+        })
+        .expect("read TextArea");
+    assert!(read_only);
+    assert!(line_numbers);
+    assert!(has_code_editing);
+    assert!(has_highlight);
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].offset, expected_offset);
+    assert_eq!(diags[0].length, "变量".len());
+    assert_eq!(diags[0].message, "未使用的变量");
+
+    // Reactive diagnostic update mutates the same TextArea in place.
+    store.lsp_diagnostics().push(crate::store::LspDiagnosticRow {
+        path: String::from("src/main.rs"),
+        line: 1,
+        character: 4,
+        severity: String::from("警告"),
+        message: String::from("示例警告"),
+    });
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let areas_after: Vec<_> = find_entities::<TextArea>(document.context(), mounted.roots())
+        .into_iter()
+        .filter(|(_, e)| {
+            document
+                .context()
+                .read(*e, |ta| ta.label.as_deref() == Some("文件内容只读预览"))
+                .unwrap_or(false)
+        })
+        .collect();
+    assert_eq!(areas_after[0].0, ta_id);
+    let updated_diags = document
+        .context()
+        .read(ta_entity, |ta| ta.diagnostics.clone())
+        .expect("read updated diags");
+    assert_eq!(updated_diags.len(), 2);
+    assert_eq!(updated_diags[1].severity, TextDiagnosticSeverity::Warning);
+}
+
+#[test]
+fn stage1_ask_user_option_toggle_preserves_text_input_focus_and_value() {
+    use nana_ui::ButtonKind;
+    use nana_ui::runtime::{Button, TextInput};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+
+    let doc_id = DocumentId::new(1083).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+
+    let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+    store.pending_ask_users().set(vec![crate::store::AskUserCardRow {
+        session_id: String::from("sess-ask"),
+        turn_id: String::from("turn-ask"),
+        version: 1,
+        interaction_id: String::from("ask-1"),
+        prompt: String::from("请选择部署策略"),
+        questions: vec![crate::store::AskUserQuestionRow {
+            id: String::from("q1"),
+            question: String::from("目标环境"),
+            options: vec![
+                crate::store::AskUserOptionRow {
+                    label: String::from("Staging"),
+                    description: String::new(),
+                    value: String::from("staging"),
+                },
+                crate::store::AskUserOptionRow {
+                    label: String::from("Production"),
+                    description: String::new(),
+                    value: String::from("prod"),
+                },
+            ],
+            multi_select: false,
+            allow_free_text: true,
+        }],
+    }]);
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let roots = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .mounted
+        .roots()
+        .to_vec();
+    let (input_id, input_entity) = find_entities::<TextInput>(document.context(), &roots)
+        .into_iter()
+        .find(|(_, e)| {
+            document
+                .context()
+                .read(*e, |ti| ti.label.as_deref() == Some("补充说明或自定义回答"))
+                .unwrap_or(false)
+        })
+        .expect("AskUser free text input");
+
+    document
+        .context_mut()
+        .focus_node(doc_id, input_id)
+        .expect("focus ask user TextInput");
+    document
+        .context_mut()
+        .update_component(input_entity, |ti, _| {
+            ti.state.replace_value(String::from("保留的自定义说明"));
+        })
+        .expect("set TextInput value");
+    assert_eq!(document.context().world().focused(doc_id), Some(input_id));
+
+    app.toggle_ask_user_option(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        "ask-1",
+        "q1",
+        "staging",
+        false,
+    )
+    .expect("select staging");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    assert_eq!(
+        document.context().world().focused(doc_id),
+        Some(input_id),
+        "selecting AskUser option must not steal focus from TextInput"
+    );
+    let value_after = document
+        .context()
+        .read(input_entity, |ti| ti.state.value.clone())
+        .expect("read TextInput");
+    assert_eq!(value_after, "保留的自定义说明");
+
+    let staging_kind = find_entities::<Button>(document.context(), &roots)
+        .into_iter()
+        .find_map(|(_, e)| {
+            document
+                .context()
+                .read(e, |b| (b.label == "Staging").then_some(b.kind))
+                .ok()
+                .flatten()
+        })
+        .expect("Staging button");
+    assert_eq!(staging_kind, ButtonKind::Selected);
+
+    app.toggle_ask_user_option(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        "ask-1",
+        "q1",
+        "prod",
+        false,
+    )
+    .expect("switch to prod");
+    document.flush(viewport, &mut shaper).expect("layout");
+    assert_eq!(document.context().world().focused(doc_id), Some(input_id));
+    let prod_kind = find_entities::<Button>(document.context(), &roots)
+        .into_iter()
+        .find_map(|(_, e)| {
+            document
+                .context()
+                .read(e, |b| (b.label == "Production").then_some(b.kind))
+                .ok()
+                .flatten()
+        })
+        .expect("Production button");
+    assert_eq!(prod_kind, ButtonKind::Selected);
+}
+
+#[test]
+fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
+    use nana_ui::runtime::{Button, ListItem, NativeMarkdown, Popover, SidebarRow};
+
+    let doc_id = DocumentId::new(1084).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    let mut initial = populated_sample_store();
+    initial.projects = vec![crate::store::ProjectRow {
+        id: String::from("proj-1"),
+        name: String::from("Alpha Project"),
+        workspace_path: String::from("G:\\Alpha"),
+    }];
+    initial.tasks = vec![crate::store::TaskRow {
+        id: String::from("task-1"),
+        project_id: String::from("proj-1"),
+        title: String::from("Initial Task"),
+        status: String::from("idle"),
+    }];
+    initial.active_project_id = String::from("proj-1");
+    initial.active_task_id = String::from("task-1");
+    initial.is_generating = true;
+    initial.generating_task_id = String::from("task-1");
+    initial.streaming_reply_text = String::from("Streaming chunk 1");
+    initial.draft_prompt = String::from("/");
+    initial.timeline_entries = vec![crate::timeline::TimelineEntryRow::step(
+        "step-1",
+        crate::timeline::StepKind::Run,
+        crate::timeline::TimelineTone::Settled,
+        "运行",
+        "cargo check",
+        "Detailed command output",
+        false,
+    )];
+
+    let (mounted, store) =
+        mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    // 1. Streaming NativeMarkdown updates in place without rebuilding node.
+    let stream_md_before = find_entities::<NativeMarkdown>(document.context(), mounted.roots())
+        .into_iter()
+        .find(|(_, e)| {
+            document
+                .context()
+                .read(*e, |md| md.plain_text().contains("Streaming chunk 1"))
+                .unwrap_or(false)
+        })
+        .expect("streaming NativeMarkdown");
+    store
+        .streaming_reply_text()
+        .set(String::from("Streaming chunk 1\n\nStreaming chunk 2"));
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+    let stream_md_after = find_entities::<NativeMarkdown>(document.context(), mounted.roots())
+        .into_iter()
+        .find(|(id, _)| *id == stream_md_before.0)
+        .expect("streaming NativeMarkdown must keep same StableNodeId");
+    let updated_plain = document
+        .context()
+        .read(stream_md_after.1, |md| md.plain_text())
+        .expect("read updated markdown");
+    assert!(updated_plain.contains("Streaming chunk 2"));
+
+    // 2. Autocomplete Popover keeps zero-height point anchor and updates ListItem selection in place.
+    let popover_id = find_entities::<Popover>(document.context(), mounted.roots())
+        .into_iter()
+        .find(|(_, e)| {
+            document
+                .context()
+                .read(*e, |p| p.trigger.as_ref() == "命令与文件补全")
+                .unwrap_or(false)
+        })
+        .expect("autocomplete Popover")
+        .0;
+    let popover_box = document
+        .context()
+        .world()
+        .layout_box(popover_id)
+        .expect("Popover box");
+    assert!(
+        popover_box.height <= 0.01,
+        "autocomplete anchor height should be 0.0, got {}",
+        popover_box.height
+    );
+    let items_before: Vec<_> = find_entities::<ListItem>(document.context(), &[popover_id])
+        .into_iter()
+        .collect();
+    assert!(items_before.len() >= 2);
+    assert!(
+        document
+            .context()
+            .read(items_before[0].1, |li| li.selected)
+            .expect("item 0")
+    );
+    assert!(
+        !document
+            .context()
+            .read(items_before[1].1, |li| li.selected)
+            .expect("item 1")
+    );
+
+    store.composer_popup_selected().set(1);
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let items_after = find_entities::<ListItem>(document.context(), &[popover_id]);
+    assert_eq!(
+        items_after.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        items_before.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        "autocomplete ListItems must not rebuild when selection index changes"
+    );
+    assert!(
+        !document
+            .context()
+            .read(items_after[0].1, |li| li.selected)
+            .expect("item 0 after")
+    );
+    assert!(
+        document
+            .context()
+            .read(items_after[1].1, |li| li.selected)
+            .expect("item 1 after")
+    );
+
+    // 3. Timeline row expand updates in place without rebuilding row controls.
+    let step_btn_before = find_entities::<Button>(document.context(), mounted.roots())
+        .into_iter()
+        .find(|(_, e)| {
+            document
+                .context()
+                .read(*e, |b| b.label == "运行")
+                .unwrap_or(false)
+        })
+        .expect("timeline step button")
+        .0;
+    let mut next_timeline = store.timeline_entries().get_untracked();
+    next_timeline[0].expanded = true;
+    store.timeline_entries().set(next_timeline);
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+    let step_btn_after = find_entities::<Button>(document.context(), mounted.roots())
+        .into_iter()
+        .find(|(id, _)| *id == step_btn_before);
+    assert!(
+        step_btn_after.is_some(),
+        "timeline row button must keep StableNodeId when expanded toggles"
+    );
+
+    // 4. Sidebar project and task rename update SidebarRow labels in place without subtree rebuild.
+    let proj_row_before = find_entities::<SidebarRow>(document.context(), mounted.roots())
+        .into_iter()
+        .find(|(_, e)| {
+            document
+                .context()
+                .read(*e, |r| r.label.as_ref() == "Alpha Project")
+                .unwrap_or(false)
+        })
+        .expect("Alpha Project SidebarRow");
+    let task_row_before = find_entities::<SidebarRow>(document.context(), mounted.roots())
+        .into_iter()
+        .find(|(_, e)| {
+            document
+                .context()
+                .read(*e, |r| r.label.as_ref() == "Initial Task")
+                .unwrap_or(false)
+        })
+        .expect("Initial Task SidebarRow");
+
+    store.projects().set(vec![crate::store::ProjectRow {
+        id: String::from("proj-1"),
+        name: String::from("Beta Project"),
+        workspace_path: String::from("G:\\Alpha"),
+    }]);
+    store.tasks().set(vec![crate::store::TaskRow {
+        id: String::from("task-1"),
+        project_id: String::from("proj-1"),
+        title: String::from("Renamed Task"),
+        status: String::from("idle"),
+    }]);
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    assert_eq!(
+        document
+            .context()
+            .read(proj_row_before.1, |r| r.label.to_string())
+            .expect("renamed project SidebarRow"),
+        "Beta Project"
+    );
+    assert_eq!(
+        document
+            .context()
+            .read(task_row_before.1, |r| r.label.to_string())
+            .expect("renamed task SidebarRow"),
+        "Renamed Task"
+    );
+}
+
+#[test]
+fn stage1_terminal_switches_ansi_palette_with_theme_automatically() {
+    use nana_ui::runtime::TerminalView;
+    use nana_ui::theme::builtin_theme_arc;
+
+    let doc_id = DocumentId::new(1085).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    document
+        .context_mut()
+        .set_theme_tokens(builtin_theme_arc(ThemeAppearance::Dark))
+        .expect("install dark theme");
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    let mut initial = populated_sample_store();
+    initial.active_tab = crate::store::WorkbenchTab::Terminal;
+    initial.inspector_visible = true;
+    initial.inspector_width_px = 640;
+    initial.active_right_panel = crate::store::WorkbenchTab::Terminal;
+    initial.terminal_subtab = String::from("interactive");
+    initial.pty_tabs = vec![crate::store::PtyTabRow {
+        session_id: String::from("pty-theme"),
+        title: String::from("pwsh"),
+        cwd: String::from("G:\\LiliaCode"),
+        shell: String::from("pwsh.exe"),
+        alive: true,
+    }];
+    initial.active_pty_id = String::from("pty-theme");
+    initial.pty_output_text = String::from("\x1b[37mhello\x1b[0m");
+
+    let (mounted, _store) =
+        mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let tv_entity = find_entities::<TerminalView>(document.context(), mounted.roots())
+        .into_iter()
+        .next()
+        .expect("TerminalView")
+        .1;
+    let dark_fg = document
+        .context()
+        .read(tv_entity, |tv| tv.screen.cells[0].foreground)
+        .expect("dark fg");
+    assert_eq!(
+        dark_fg,
+        Some(crate::terminal_screen::ansi_basic_color(7, false, false))
+    );
+
+    document
+        .context_mut()
+        .set_theme_tokens(builtin_theme_arc(ThemeAppearance::Light))
+        .expect("switch to light theme");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let light_fg = document
+        .context()
+        .read(tv_entity, |tv| tv.screen.cells[0].foreground)
+        .expect("light fg");
+    assert_eq!(
+        light_fg,
+        Some(crate::terminal_screen::ansi_basic_color(7, false, true))
+    );
+}
+
+#[test]
+fn stage2_flat_composer_textarea_has_no_border_and_uses_auto_grow() {
+    use nana_ui::runtime::{TextArea, TextChanged, TextSelection};
+
+    let doc_id = DocumentId::new(1086).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    let handles =
+        crate::view::mount_workbench_view_with_handles(
+            document.context_mut(),
+            doc_id,
+            populated_sample_store(),
+        )
+        .expect("mount");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let composer_id = handles
+        .targets
+        .node_id(crate::target_ids::COMPOSER_INPUT)
+        .expect("COMPOSER_INPUT target");
+    let composer_entity = document
+        .context()
+        .view_entity::<TextArea>(composer_id)
+        .expect("composer TextArea entity");
+
+    document
+        .context()
+        .read(composer_entity, |ta| {
+            assert!(ta.style.border.is_none());
+            assert!(ta.style.interaction.hovered.border.is_none());
+            assert!(ta.style.interaction.focused.border.is_none());
+            assert!(ta.style.interaction.disabled.border.is_none());
+            assert_eq!(ta.style.layout.border_width, Some(0.0));
+            assert!(ta.style.layout.theme.border_width.is_none());
+            assert_eq!(ta.auto_grow, Some((2, 6)));
+        })
+        .expect("read composer TextArea");
+
+    let single_box = document
+        .context()
+        .world()
+        .layout_box(composer_id)
+        .expect("composer layout box");
+    assert!(single_box.height > 0.0);
+
+    document
+        .context_mut()
+        .update_component(composer_entity, |_, cx| {
+            cx.emit(TextChanged {
+                value: "line 1\nline 2\nline 3\nline 4\nline 5".into(),
+                selection: TextSelection::caret(0),
+            })
+        })
+        .expect("emit multi-line text");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let multi_box = document
+        .context()
+        .world()
+        .layout_box(composer_id)
+        .expect("composer multi-line box");
+    assert!(
+        multi_box.height > single_box.height,
+        "auto_grow should grow composer TextArea height ({} > {})",
+        multi_box.height,
+        single_box.height
+    );
+}
+
+#[test]
+fn stage2_sidebar_parent_project_shows_ancestor_active_when_task_selected() {
+    use nana_ui::runtime::{SidebarRow, SidebarRowState};
+
+    let doc_id = DocumentId::new(1087).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    let mut initial = populated_sample_store();
+    initial.projects = vec![
+        crate::store::ProjectRow {
+            id: String::from("proj-1"),
+            name: String::from("Alpha Project"),
+            workspace_path: String::from("G:\\Alpha"),
+        },
+        crate::store::ProjectRow {
+            id: String::from("proj-2"),
+            name: String::from("Beta Project"),
+            workspace_path: String::from("G:\\Beta"),
+        },
+    ];
+    initial.tasks = vec![crate::store::TaskRow {
+        id: String::from("task-1"),
+        project_id: String::from("proj-1"),
+        title: String::from("Active Task"),
+        status: String::from("idle"),
+    }];
+    initial.active_project_id = String::from("proj-1");
+    initial.active_task_id = String::from("task-1");
+
+    let (mounted, store) =
+        mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let read_state = |doc: &RuntimeDocument, label: &str| -> SidebarRowState {
+        find_entities::<SidebarRow>(doc.context(), mounted.roots())
+            .into_iter()
+            .find_map(|(_, e)| {
+                doc.context()
+                    .read(e, |r| (r.label.as_ref() == label).then_some(r.state))
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or_else(|| panic!("SidebarRow `{label}` must exist"))
+    };
+
+    assert_eq!(
+        read_state(&document, "Alpha Project"),
+        SidebarRowState::AncestorActive
+    );
+    assert_eq!(read_state(&document, "Beta Project"), SidebarRowState::Idle);
+    assert_eq!(read_state(&document, "Active Task"), SidebarRowState::Active);
+
+    store.active_task_id().set(String::new());
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+    assert_eq!(read_state(&document, "Alpha Project"), SidebarRowState::Active);
+}
+
+#[test]
+fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
+    use nana_ui::runtime::{
+        NumberInput, Select, SelectChanged, Switch, TextArea, TextChanged, TextSelection,
+    };
+
+    let doc_id = DocumentId::new(1088).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    let mut initial = populated_sample_store();
+    initial.active_tab = crate::store::WorkbenchTab::Settings;
+    initial.active_settings_section = crate::store::SettingsSection::WebSearch;
+    initial.automations.push(crate::store::AutomationItemRow {
+        id: String::from("auto-1"),
+        name: String::from("Nightly Check"),
+        prompt: String::from("Run cargo check"),
+        interval_secs: 3600,
+        enabled: true,
+        last_run_label: String::new(),
+    });
+    initial.mcp_servers.push(crate::store::McpServerRow {
+        name: String::from("filesystem"),
+        scope: String::from("global"),
+        transport: String::from("stdio"),
+        command: String::from("npx"),
+        args_text: String::from("server-filesystem ."),
+        url: String::new(),
+        target_summary: String::from("npx server-filesystem ."),
+        enabled: true,
+        requires_approval: false,
+        has_auth_token: false,
+    });
+    initial.hook_rules.push(crate::store::HookRuleRow {
+        id: String::from("guard-push"),
+        scope: String::from("project"),
+        event: String::from("PreToolUse"),
+        matcher: String::from("terminal.*"),
+        command: String::from("python"),
+        args_text: String::from("guard.py"),
+        enabled: true,
+    });
+
+    let (mounted, store) =
+        mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    // 1. WebSearch uses Select with 7 options and SelectChanged updates state
+    let select_entity = find_entities::<Select>(document.context(), mounted.roots())
+        .into_iter()
+        .next()
+        .expect("WebSearch Select")
+        .1;
+    document
+        .context()
+        .read(select_entity, |sel| {
+            assert_eq!(sel.options.len(), 7);
+            assert_eq!(sel.label.as_deref(), Some("搜索引擎"));
+        })
+        .expect("read Select");
+    document
+        .context_mut()
+        .update_component(select_entity, |_, cx| {
+            cx.emit(SelectChanged {
+                value: std::sync::Arc::from("tavily"),
+            })
+        })
+        .expect("emit SelectChanged");
+    document.context_mut().flush_reactive().expect("flush");
+    assert_eq!(
+        document
+            .context()
+            .read(select_entity, |sel| sel.value.as_deref().map(str::to_owned))
+            .expect("read updated Select"),
+        Some(String::from("tavily"))
+    );
+
+    // 2. Automations: NumberInput.unit("秒"), TextArea for prompt, accessible Switch name
+    store
+        .active_settings_section()
+        .set(crate::store::SettingsSection::Automations);
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let number_entity = find_entities::<NumberInput>(document.context(), mounted.roots())
+        .into_iter()
+        .next()
+        .expect("Automations interval NumberInput")
+        .1;
+    document
+        .context()
+        .read(number_entity, |num| {
+            assert_eq!(num.unit.as_deref(), Some("秒"));
+        })
+        .expect("read NumberInput unit");
+
+    let prompt_area = find_entities::<TextArea>(document.context(), mounted.roots())
+        .into_iter()
+        .next()
+        .expect("Automations prompt TextArea")
+        .1;
+    document
+        .context()
+        .read(prompt_area, |ta| {
+            assert_eq!(ta.auto_grow, Some((2, 5)));
+        })
+        .expect("read TextArea auto_grow");
+    document
+        .context_mut()
+        .update_component(prompt_area, |_, cx| {
+            cx.emit(TextChanged {
+                value: "Line 1\nLine 2".into(),
+                selection: TextSelection::caret(0),
+            })
+        })
+        .expect("emit TextChanged");
+    assert_eq!(
+        store.draft_automation_prompt().get_untracked(),
+        "Line 1\nLine 2"
+    );
+
+    let auto_switch_names: Vec<Option<String>> =
+        find_entities::<Switch>(document.context(), mounted.roots())
+            .into_iter()
+            .filter_map(|(_, e)| {
+                document
+                    .context()
+                    .read(e, |sw| sw.accessible_name.as_deref().map(str::to_owned))
+                    .ok()
+            })
+            .collect();
+    assert!(
+        auto_switch_names
+            .iter()
+            .flatten()
+            .any(|name| name.contains("Nightly Check")),
+        "automation Switch must carry semantic accessible_name, got {auto_switch_names:?}"
+    );
+
+    // Every TextInput / TextArea / NumberInput SettingsRow is stacked so control never squeezes label/hint
+    for (row_id, row_entity) in
+        find_entities::<nana_ui::runtime::SettingsRow>(document.context(), mounted.roots())
+    {
+        let (label, stacked, control) = document
+            .context()
+            .read(row_entity, |r| (r.label.to_string(), r.stacked, r.control))
+            .expect("read SettingsRow");
+        assert!(
+            stacked,
+            "Automations SettingsRow `{label}` must be stacked"
+        );
+        if let Some(ctrl_id) = control {
+            let row_box = document.context().world().layout_box(row_id).expect("row box");
+            let ctrl_box = document
+                .context()
+                .world()
+                .layout_box(ctrl_id)
+                .expect("ctrl box");
+            assert!(
+                ctrl_box.y > row_box.y,
+                "stacked SettingsRow `{label}` control should sit below label ({} > {})",
+                ctrl_box.y,
+                row_box.y
+            );
+        }
+    }
+
+    // 3. MCP & Hooks switches carry semantic accessible_name
+    for (section, expected_sub) in [
+        (crate::store::SettingsSection::Mcp, "filesystem"),
+        (crate::store::SettingsSection::Hooks, "guard-push"),
+    ] {
+        store.active_settings_section().set(section);
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(viewport, &mut shaper).expect("layout");
+        let names: Vec<String> = find_entities::<Switch>(document.context(), mounted.roots())
+            .into_iter()
+            .filter_map(|(_, e)| {
+                document
+                    .context()
+                    .read(e, |sw| sw.accessible_name.as_deref().map(str::to_owned))
+                    .ok()
+                    .flatten()
+            })
+            .collect();
+        assert!(
+            names.iter().any(|n| n.contains(expected_sub)),
+            "{section:?} Switch must carry accessible_name with `{expected_sub}`, got {names:?}"
+        );
+    }
+
+    // 4. Profiles & Skills use TextArea for multiline instructions/body
+    for section in [
+        crate::store::SettingsSection::Profiles,
+        crate::store::SettingsSection::Skills,
+    ] {
+        store.active_settings_section().set(section);
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(viewport, &mut shaper).expect("layout");
+        let areas = find_entities::<TextArea>(document.context(), mounted.roots());
+        assert!(
+            !areas.is_empty(),
+            "{section:?} multiline field must use TextArea"
+        );
+    }
+}
+
+#[test]
+fn stage2_interaction_cards_dedup_header_and_confirm_dialog_targets_bind_buttons() {
+    use nana_ui::runtime::{Button, InteractionRequestCard, Text};
+
+    let doc_id = DocumentId::new(1089).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    let mut initial = populated_sample_store();
+    initial.pending_plan_reviews.push(crate::store::PlanReviewCardRow {
+        session_id: String::from("sess-1"),
+        turn_id: String::from("turn-1"),
+        version: 1,
+        interaction_id: String::from("plan-1"),
+        title: String::from("Refactor Stage 2"),
+        summary: String::from("Review changes"),
+        steps: Vec::new(),
+        risks: Vec::new(),
+        plan_markdown: String::new(),
+    });
+    initial.pending_ask_users.push(crate::store::AskUserCardRow {
+        session_id: String::from("sess-1"),
+        turn_id: String::from("turn-1"),
+        version: 1,
+        interaction_id: String::from("ask-1"),
+        prompt: String::from("Unique Ask Header"),
+        questions: vec![crate::store::AskUserQuestionRow {
+            id: String::from("q1"),
+            question: String::from("Pick mode"),
+            options: Vec::new(),
+            multi_select: false,
+            allow_free_text: true,
+        }],
+    });
+    initial.confirm_open = true;
+    initial.confirm_title = String::from("确认删除");
+    initial.confirm_message = String::from("此操作不可撤销");
+    initial.confirm_action_label = String::from("确认删除");
+    initial.confirm_danger = true;
+
+    let handles = crate::view::mount_workbench_view_with_handles(
+        document.context_mut(),
+        doc_id,
+        initial,
+    )
+    .expect("mount");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    // ConfirmDialog target IDs bind to actual Button nodes inside ConfirmDialog
+    let confirm_btn_id = handles
+        .targets
+        .node_id(crate::target_ids::CONFIRM_DIALOG_CONFIRM)
+        .expect("CONFIRM_DIALOG_CONFIRM bound");
+    let cancel_btn_id = handles
+        .targets
+        .node_id(crate::target_ids::CONFIRM_DIALOG_CANCEL)
+        .expect("CONFIRM_DIALOG_CANCEL bound");
+    assert_ne!(confirm_btn_id, handles.confirm_dialog.stable_id());
+    assert!(
+        document
+            .context()
+            .view_entity::<Button>(confirm_btn_id)
+            .is_some()
+    );
+    assert!(
+        document
+            .context()
+            .view_entity::<Button>(cancel_btn_id)
+            .is_some()
+    );
+
+    // InteractionRequestCard prompts do not duplicate card header titles
+    let cards = find_entities::<InteractionRequestCard>(document.context(), handles.mounted.roots());
+    assert_eq!(cards.len(), 3);
+    for (_, card) in cards {
+        let (title, prompt_id) = document
+            .context()
+            .read(card, |c| (c.title.to_string(), c.prompt))
+            .expect("read InteractionRequestCard");
+        if let Some(pid) = prompt_id {
+            let prompt_texts: Vec<String> = find_entities::<Text>(document.context(), &[pid])
+                .into_iter()
+                .filter_map(|(_, te)| document.context().read(te, |t| t.value.clone()).ok())
+                .collect();
+            assert!(
+                !prompt_texts.iter().any(|txt| txt == &title),
+                "prompt slot for `{title}` must not repeat title: {prompt_texts:?}"
+            );
+            assert!(
+                !prompt_texts.iter().any(|txt| txt.starts_with("操作:")),
+                "approval prompt must not repeat `操作:`: {prompt_texts:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stage3_command_palette_shortcuts_filter_execute_escape_and_confirm_coordination() {
+    use std::borrow::Cow;
+
+    use nana_ui::runtime::{ActionPickerNavigation, CommandPaletteEvent};
+    use nana_ui_platform::{InputModifiers, KeyInput, KeyState, LogicalKey, PhysicalKey};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(1901).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    app.dispatch_window_action(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &ActionId::new(ACTION_NEW_TASK),
+    )
+    .expect("create initial project/task");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let (composer_id, overlay_id, palette_entity, confirm_entity) = {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let composer_id = session
+            .targets
+            .node_id(crate::target_ids::COMPOSER_INPUT)
+            .expect("composer input target");
+        let overlay_id = document
+            .context()
+            .read(session.shell, |s| s.overlay)
+            .expect("read shell")
+            .expect("overlay host");
+        (
+            composer_id,
+            overlay_id,
+            session.command_palette,
+            session.confirm_dialog,
+        )
+    };
+    document
+        .context_mut()
+        .focus_node(doc_id, composer_id)
+        .expect("focus composer");
+
+    let make_key = |logical: &'static str, ctrl: bool, shift: bool| KeyInput {
+        logical: LogicalKey(Cow::Borrowed(logical)),
+        physical: PhysicalKey(Cow::Borrowed(logical)),
+        state: KeyState::Pressed,
+        repeat: false,
+        modifiers: InputModifiers {
+            control: ctrl,
+            shift,
+            ..InputModifiers::default()
+        },
+    };
+
+    // Ctrl+K opens CommandPalette on DesktopShell::overlay and moves focus inside it
+    assert!(
+        app.handle_key_shortcut(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            None,
+            &make_key("k", true, false),
+            false,
+        )
+        .expect("ctrl+k opens palette")
+    );
+    document.flush(viewport, &mut shaper).expect("layout");
+    assert!(
+        app.is_command_palette_active(WindowId::PRIMARY, document.context())
+            .expect("palette active check")
+    );
+    assert_eq!(
+        document
+            .context()
+            .world()
+            .overlay_host(overlay_id)
+            .and_then(|s| s.active),
+        Some(palette_entity.stable_id())
+    );
+    assert_eq!(
+        document.context().world().focused(doc_id),
+        Some(palette_entity.stable_id())
+    );
+    let initial_has_shortcut = document
+        .context()
+        .read(palette_entity, |p| {
+            p.items
+                .iter()
+                .any(|item| item.action.as_str() == ACTION_NEW_TASK && item.shortcut.is_some())
+        })
+        .expect("read palette items");
+    assert!(initial_has_shortcut, "keymap shortcut must project to palette item");
+
+    // Search query filters via ActionRegistry (including keyword matching)
+    app.search_command_palette(WindowId::PRIMARY, document.context_mut(), "code")
+        .expect("search command palette");
+    let selected_event = document
+        .context_mut()
+        .update_component(palette_entity, |palette, _| {
+            assert!(
+                palette
+                    .visible_items()
+                    .iter()
+                    .any(|item| item.action.as_str() == ACTION_MODE_CODE),
+                "filtered palette items should include mode.code"
+            );
+            let idx = palette
+                .visible_items()
+                .iter()
+                .position(|item| item.action.as_str() == ACTION_MODE_CODE)
+                .expect("mode.code present");
+            for _ in 0..idx {
+                palette.navigate(ActionPickerNavigation::Next);
+            }
+            palette.confirm()
+        })
+        .expect("navigate and confirm")
+        .expect("palette selection event");
+    let CommandPaletteEvent::Select(chosen_action) = selected_event else {
+        panic!("expected Select event");
+    };
+    app.select_command_palette_action(WindowId::PRIMARY, document.context_mut(), None, &chosen_action)
+        .expect("execute palette action");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    assert!(
+        !app.is_command_palette_active(WindowId::PRIMARY, document.context())
+            .expect("palette closed after execution")
+    );
+    assert_eq!(
+        app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .active_mode()
+            .get_untracked(),
+        "code"
+    );
+    assert_eq!(
+        document.context().world().focused(doc_id),
+        Some(composer_id),
+        "focus must restore to composer after palette execution"
+    );
+
+    // Ctrl+Shift+P opens CommandPalette and Escape closes it + restores focus
+    assert!(
+        app.handle_key_shortcut(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            None,
+            &make_key("P", true, true),
+            false,
+        )
+        .expect("ctrl+shift+p opens palette")
+    );
+    document.flush(viewport, &mut shaper).expect("layout");
+    assert!(
+        app.is_command_palette_active(WindowId::PRIMARY, document.context())
+            .expect("palette opened")
+    );
+    assert!(
+        app.handle_key_shortcut(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            None,
+            &make_key("Escape", false, false),
+            false,
+        )
+        .expect("escape closes palette")
+    );
+    document.flush(viewport, &mut shaper).expect("layout");
+    assert!(
+        !app.is_command_palette_active(WindowId::PRIMARY, document.context())
+            .expect("palette dismissed by Escape")
+    );
+    assert_eq!(
+        document.context().world().focused(doc_id),
+        Some(composer_id)
+    );
+
+    // Coordination with ConfirmDialog on the shared OverlayHost:
+    // 1) ConfirmDialog open blocks Ctrl+K without clobbering confirm_open
+    let project_id = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store
+        .active_project_id()
+        .get_untracked();
+    app.request_confirm(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        crate::view::PendingConfirmAction::DeleteProject(project_id.clone()),
+    )
+    .expect("open confirm dialog");
+    document.flush(viewport, &mut shaper).expect("layout");
+    assert_eq!(
+        document
+            .context()
+            .world()
+            .overlay_host(overlay_id)
+            .and_then(|s| s.active),
+        Some(confirm_entity.stable_id())
+    );
+    assert!(
+        !app.handle_key_shortcut(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            None,
+            &make_key("k", true, false),
+            false,
+        )
+        .expect("ctrl+k blocked while ConfirmDialog is open")
+    );
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(session.store.confirm_open().get_untracked());
+        assert!(!session.store.command_palette_open().get_untracked());
+    }
+    assert_eq!(
+        document
+            .context()
+            .world()
+            .overlay_host(overlay_id)
+            .and_then(|s| s.active),
+        Some(confirm_entity.stable_id())
+    );
+
+    // 2) Cancel ConfirmDialog, open CommandPalette, then RequestConfirm cleanly replaces it
+    app.cancel_pending_action(WindowId::PRIMARY, document.context_mut())
+        .expect("cancel confirm");
+    document.flush(viewport, &mut shaper).expect("layout");
+    assert!(
+        app.handle_key_shortcut(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            None,
+            &make_key("k", true, false),
+            false,
+        )
+        .expect("ctrl+k opens palette after confirm dismissed")
+    );
+    assert!(
+        app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .command_palette_open()
+            .get_untracked()
+    );
+    app.request_confirm(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        crate::view::PendingConfirmAction::DeleteProject(project_id),
+    )
+    .expect("request confirm while palette open");
+    document.flush(viewport, &mut shaper).expect("layout");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(session.store.confirm_open().get_untracked());
+        assert!(!session.store.command_palette_open().get_untracked());
+    }
+    assert_eq!(
+        document
+            .context()
+            .world()
+            .overlay_host(overlay_id)
+            .and_then(|s| s.active),
+        Some(confirm_entity.stable_id())
+    );
+}
+
+#[test]
+fn stage3_browser_cleanup_and_localized_copy() {
+    use lilia_harness::{BrowserHostRequest, BrowserHostRequestKind, BrowserScope, ProjectId};
+    use nana_ui::runtime::{EmptyState, SegmentedOption, TextInput};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let project = runtime
+        .create_project("Unbound", None)
+        .expect("create unbound project");
+    let project_row = crate::store::ProjectRow::from_project(&project);
+    assert_eq!(project_row.workspace_path, "未绑定工作区");
+
+    let scope = BrowserScope {
+        project_id: ProjectId::new("proj-unbound").expect("pid"),
+        task_id: TaskId::new("task-1").expect("tid"),
+        tab_id: String::from("tab-1"),
+    };
+    let download_row = crate::store::BrowserHostRequestRow::from_request(&BrowserHostRequest {
+        id: 1,
+        scope: scope.clone(),
+        kind: BrowserHostRequestKind::Download {
+            suggested_filename: String::from("report.pdf"),
+        },
+        lifecycle: 1,
+        page_version: 1,
+    });
+    assert_eq!(download_row.kind_label, "下载");
+    assert_eq!(download_row.detail, "文件: report.pdf");
+
+    let upload_row = crate::store::BrowserHostRequestRow::from_request(&BrowserHostRequest {
+        id: 2,
+        scope: scope.clone(),
+        kind: BrowserHostRequestKind::Upload { multiple: true },
+        lifecycle: 1,
+        page_version: 1,
+    });
+    assert_eq!(upload_row.kind_label, "上传");
+    assert_eq!(upload_row.detail, "请求选择多个文件");
+
+    let window_row = crate::store::BrowserHostRequestRow::from_request(&BrowserHostRequest {
+        id: 3,
+        scope,
+        kind: BrowserHostRequestKind::NewWindow {
+            url: String::from("https://example.org/docs?token=secret"),
+        },
+        lifecycle: 1,
+        page_version: 1,
+    });
+    assert_eq!(window_row.kind_label, "新窗口");
+    assert!(window_row.detail.starts_with("目标地址: "));
+
+    // Browser view mounts cleanly with pending host request (no dead EmptyState for requests)
+    let doc_id = DocumentId::new(1902).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    let mut initial = populated_sample_store();
+    initial.active_tab = crate::store::WorkbenchTab::Browser;
+    initial.inspector_visible = true;
+    initial.active_right_panel = crate::store::WorkbenchTab::Browser;
+    initial.browser_available = true;
+    initial.active_browser_tab_key = String::from("proj-demo:task-demo:tab-1");
+    initial.browser_tabs = vec![crate::store::BrowserTabRow {
+        key: String::from("proj-demo:task-demo:tab-1"),
+        project_id: String::from("proj-demo"),
+        task_id: String::from("task-demo"),
+        tab_id: String::from("tab-1"),
+        control_label: String::from("Agent"),
+        is_human_control: false,
+        title: String::from("示例页面"),
+        safe_url: String::from("https://example.org"),
+        lifecycle: 1,
+        page_version: 1,
+        target_count: 1,
+        targets: Vec::new(),
+        screenshot_artifact: String::new(),
+    }];
+    initial.browser_host_requests = vec![download_row];
+
+    let (mounted, store) =
+        mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let empty_titles: Vec<String> =
+        find_entities::<EmptyState>(document.context(), mounted.roots())
+            .into_iter()
+            .filter_map(|(_, e)| document.context().read(e, |s| s.title.to_string()).ok())
+            .collect();
+    assert!(
+        !empty_titles.iter().any(|t| t == "暂无待处理网页请求"),
+        "non-empty host requests must not mount dead EmptyState: {empty_titles:?}"
+    );
+    let input_labels: Vec<String> =
+        find_entities::<TextInput>(document.context(), mounted.roots())
+            .into_iter()
+            .filter_map(|(_, e)| {
+                document
+                    .context()
+                    .read(e, |ti| ti.label.as_deref().unwrap_or_default().to_owned())
+                    .ok()
+            })
+            .collect();
+    assert!(input_labels.iter().any(|l| l == "点击目标"));
+    assert!(input_labels.iter().any(|l| l == "输入目标"));
+    assert!(!input_labels.iter().any(|l| l.contains("选择器")));
+
+    // Settings -> Hooks displays readable Chinese event labels while preserving stored enum key
+    store
+        .active_tab()
+        .set(crate::store::WorkbenchTab::Settings);
+    store
+        .active_settings_section()
+        .set(crate::store::SettingsSection::Hooks);
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+    let hook_option_labels: Vec<String> =
+        find_entities::<SegmentedOption>(document.context(), mounted.roots())
+            .into_iter()
+            .filter_map(|(_, e)| document.context().read(e, |opt| opt.label.to_string()).ok())
+            .collect();
+    assert!(hook_option_labels.iter().any(|l| l == "工具执行前"));
+    assert!(hook_option_labels.iter().any(|l| l == "会话开始"));
+    assert_eq!(store.draft_hook_event().get_untracked(), "PreToolUse");
+}

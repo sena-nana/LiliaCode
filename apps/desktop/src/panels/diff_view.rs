@@ -6,13 +6,12 @@ use nana_ui::runtime::view::{
     segmented_option, status_badge, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
-    ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Card, ControlSize, DiffEvent,
-    DiffHunk, DiffLayout, DiffLine, DiffView, LengthSpec, ListItem, PopoverPlacement,
-    SegmentedOptionChosen, SemanticColorRole, SplitPane, SplitPaneModel, Stack, StatusTone, Text,
-    TextSubmitted, Toolbar,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, DiffEvent, DiffHunk,
+    DiffLayout, DiffLine, DiffView, LengthSpec, ListItem, PopoverPlacement, SegmentedOptionChosen,
+    SemanticColorRole, SplitPane, SplitPaneModel, Stack, StatusTone, Text, TextSubmitted, Toolbar,
 };
-use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole, space};
-use nana_ui::{ButtonKind, CardKind, SplitAxis};
+use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
+use nana_ui::{ButtonKind, SplitAxis};
 
 use crate::panels::vertical_fill_scroll;
 use crate::store::{
@@ -24,7 +23,6 @@ use crate::view::{DesktopMessage, PendingConfirmAction};
 const WIDE_DIFF_THRESHOLD_PX: u32 = 580;
 const WIDE_DIFF_LIST_WIDTH_PX: f32 = 248.0;
 const COMPACT_DIFF_LIST_HEIGHT_PX: f32 = 176.0;
-const DIFF_SURFACE_MIN_HEIGHT_PX: f32 = 120.0;
 
 pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let toolbar = widget(Toolbar::new().label("代码变更工具栏").chrome(false)).children((
@@ -300,7 +298,11 @@ fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
                         });
                     })
             })
-            .gap(space::XXS),
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Xxs)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
     ));
 
     let list_scroll = widget(vertical_fill_scroll("变更文件列表")).children(list_body);
@@ -360,15 +362,17 @@ fn build_diff_detail_pane(store: Store<WorkbenchStore>) -> impl IntoView {
                     .into_any();
             };
 
-            build_diff_file_card(store, file, true, *is_split, *view_staged).into_any()
+            build_diff_file_detail(store, file, *is_split, *view_staged).into_any()
         },
-    );
+    )
+    .grow();
 
-    let detail_body = widget(
-        Stack::column(0.0)
+    widget(
+        Stack::fill_column(0.0)
             .gap_step(SpacingStep::Md)
             .padding_step(SpacingStep::Xl, SpacingStep::Lg)
-            .min_width(LengthSpec::Px(0.0)),
+            .min_width(LengthSpec::Px(0.0))
+            .min_height(LengthSpec::Px(0.0)),
     )
     .children((
         when(
@@ -386,22 +390,12 @@ fn build_diff_detail_pane(store: Store<WorkbenchStore>) -> impl IntoView {
             },
         ),
         files_detail_list,
-    ));
-
-    widget(
-        Stack::fill_column(0.0)
-            .grow(1.0)
-            .shrink(1.0)
-            .min_width(LengthSpec::Px(0.0))
-            .min_height(LengthSpec::Px(0.0)),
-    )
-    .children(widget(vertical_fill_scroll("文件变更详情")).children(detail_body))
+    ))
 }
 
-fn build_diff_file_card(
+fn build_diff_file_detail(
     store: Store<WorkbenchStore>,
     file: &DiffFileRow,
-    expand_diff: bool,
     is_split: bool,
     view_staged: bool,
 ) -> impl IntoView {
@@ -435,20 +429,6 @@ fn build_diff_file_card(
             });
         }),
         widget(Stack::spacer()),
-        (!expand_diff).then(|| {
-            let preview_path = file.path.clone();
-            widget(
-                Button::new("展开差异")
-                    .kind(ButtonKind::Text)
-                    .size(ControlSize::Small),
-            )
-            .on_cx(move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::OpenActivityDetail {
-                    tab: WorkbenchTab::Diff,
-                    focus_id: Some(preview_path.clone()),
-                });
-            })
-        }),
         if view_staged {
             widget(
                 Button::new("取消暂存文件")
@@ -494,22 +474,16 @@ fn build_diff_file_card(
             .compact(true),
     ));
 
-    let detail = if !expand_diff {
-        None
-    } else if file.is_binary {
-        Some(
-            text("二进制文件不支持行级差异预览")
-                .foreground(Some(SemanticColorRole::Muted))
-                .into_any(),
-        )
+    let detail = if file.is_binary {
+        text("二进制文件不支持行级差异预览")
+            .foreground(Some(SemanticColorRole::Muted))
+            .into_any()
     } else if file.hunks.is_empty() {
-        Some(
-            text("该文件暂无行级差异内容")
-                .foreground(Some(SemanticColorRole::Muted))
-                .into_any(),
-        )
+        text("该文件暂无行级差异内容")
+            .foreground(Some(SemanticColorRole::Muted))
+            .into_any()
     } else {
-        let (mapped_hunks, height) = map_diff_hunks(&file.hunks);
+        let mapped_hunks = map_diff_hunks(&file.hunks);
         let layout = if is_split {
             DiffLayout::Split
         } else {
@@ -519,78 +493,79 @@ fn build_diff_file_card(
             .review_actions(true)
             .layout(layout);
         {
-            let style_layout = Arc::make_mut(&mut diff_view.style.layout);
-            style_layout.width = Some(LengthSpec::Fill);
-            style_layout.height = Some(LengthSpec::Px(height));
-            style_layout.min_width = Some(LengthSpec::Px(0.0));
-            style_layout.min_height = Some(LengthSpec::Px(DIFF_SURFACE_MIN_HEIGHT_PX));
+            let style_layout = diff_view.style.layout_mut();
+            style_layout.flex_grow = Some(1.0);
+            style_layout.flex_shrink = Some(1.0);
         }
         let diff_file_path = file.path.clone();
-        let diff_widget = widget(diff_view).on_cx(move |_, event: &DiffEvent, cx| match event {
-            DiffEvent::LayoutChanged { layout } => {
-                let want_split = *layout == DiffLayout::Split;
-                if store.diff_split_layout().get_untracked() != want_split {
-                    cx.dispatch_program_all(DesktopMessage::ToggleDiffLayout);
+        widget(diff_view)
+            .on_cx(move |_, event: &DiffEvent, cx| match event {
+                DiffEvent::LayoutChanged { layout } => {
+                    let want_split = *layout == DiffLayout::Split;
+                    if store.diff_split_layout().get_untracked() != want_split {
+                        cx.dispatch_program_all(DesktopMessage::ToggleDiffLayout);
+                    }
                 }
-            }
-            DiffEvent::HunkAccepted { hunk } => {
-                if !view_staged {
-                    cx.dispatch_program_all(DesktopMessage::GitStageHunk {
-                        path: diff_file_path.clone(),
-                        hunk_index: *hunk,
-                    });
-                }
-            }
-            DiffEvent::HunkRejected { hunk } => {
-                if view_staged {
-                    cx.dispatch_program_all(DesktopMessage::GitUnstageHunk {
-                        path: diff_file_path.clone(),
-                        hunk_index: *hunk,
-                    });
-                } else {
-                    cx.dispatch_program_all(DesktopMessage::RequestConfirm(
-                        PendingConfirmAction::GitRevertHunk {
+                DiffEvent::HunkAccepted { hunk } => {
+                    if !view_staged {
+                        cx.dispatch_program_all(DesktopMessage::GitStageHunk {
                             path: diff_file_path.clone(),
                             hunk_index: *hunk,
-                        },
-                    ));
+                        });
+                    }
                 }
-            }
-            DiffEvent::LineAccepted { hunk, .. } => {
-                if !view_staged {
-                    cx.dispatch_program_all(DesktopMessage::GitStageHunk {
-                        path: diff_file_path.clone(),
-                        hunk_index: *hunk,
-                    });
-                }
-            }
-            DiffEvent::LineRejected { hunk, .. } => {
-                if view_staged {
-                    cx.dispatch_program_all(DesktopMessage::GitUnstageHunk {
-                        path: diff_file_path.clone(),
-                        hunk_index: *hunk,
-                    });
-                } else {
-                    cx.dispatch_program_all(DesktopMessage::RequestConfirm(
-                        PendingConfirmAction::GitRevertHunk {
+                DiffEvent::HunkRejected { hunk } => {
+                    if view_staged {
+                        cx.dispatch_program_all(DesktopMessage::GitUnstageHunk {
                             path: diff_file_path.clone(),
                             hunk_index: *hunk,
-                        },
-                    ));
+                        });
+                    } else {
+                        cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                            PendingConfirmAction::GitRevertHunk {
+                                path: diff_file_path.clone(),
+                                hunk_index: *hunk,
+                            },
+                        ));
+                    }
                 }
-            }
-        });
-
-        Some(diff_widget.into_any())
+                DiffEvent::LineAccepted { hunk, .. } => {
+                    if !view_staged {
+                        cx.dispatch_program_all(DesktopMessage::GitStageHunk {
+                            path: diff_file_path.clone(),
+                            hunk_index: *hunk,
+                        });
+                    }
+                }
+                DiffEvent::LineRejected { hunk, .. } => {
+                    if view_staged {
+                        cx.dispatch_program_all(DesktopMessage::GitUnstageHunk {
+                            path: diff_file_path.clone(),
+                            hunk_index: *hunk,
+                        });
+                    } else {
+                        cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                            PendingConfirmAction::GitRevertHunk {
+                                path: diff_file_path.clone(),
+                                hunk_index: *hunk,
+                            },
+                        ));
+                    }
+                }
+            })
+            .into_any()
     };
 
-    let mut card = Card::new().kind(CardKind::Outlined);
-    card.style = card.style.clone().gap_step(SpacingStep::Sm);
-    widget(card).children((header, detail))
+    widget(
+        Stack::fill_column(0.0)
+            .gap_step(SpacingStep::Sm)
+            .min_width(LengthSpec::Px(0.0))
+            .min_height(LengthSpec::Px(0.0)),
+    )
+    .children((header, detail))
 }
 
-fn map_diff_hunks(hunks: &[DiffHunkRow]) -> (Arc<[DiffHunk]>, f32) {
-    let mut total_height = 64.0_f32;
+fn map_diff_hunks(hunks: &[DiffHunkRow]) -> Arc<[DiffHunk]> {
     let mapped: Vec<DiffHunk> = hunks
         .iter()
         .map(|hunk| {
@@ -617,11 +592,10 @@ fn map_diff_hunks(hunks: &[DiffHunkRow]) -> (Arc<[DiffHunk]>, f32) {
                     }
                 })
                 .collect();
-            total_height += 116.0 + (lines.len() as f32) * 28.0;
             DiffHunk::new(hunk.header.as_str(), lines)
         })
         .collect();
-    (Arc::from(mapped), total_height.clamp(220.0, 620.0))
+    Arc::from(mapped)
 }
 
 fn parse_hunk_start(header: &str) -> (u32, u32) {

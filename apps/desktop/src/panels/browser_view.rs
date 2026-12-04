@@ -7,14 +7,14 @@ use nana_ui::runtime::view::{
     status_badge, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, Card, ControlSize, IconButton, ImageFit, LayoutBox, LengthSpec,
-    NodePainter, NodeStyle, PaintContext, Painter, SemanticColorRole, Stack, StatusTone, Text,
-    TextSubmitted, Toolbar, WhiteSpaceSpec,
+    Activate, AlignSpec, Button, ControlSize, IconButton, ImageFit, LayoutBox, LengthSpec,
+    NodePainter, PaintContext, Painter, SemanticColorRole, Stack, StatusTone, Text, TextSubmitted,
+    Toolbar, WhiteSpaceSpec,
 };
-use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole, space};
-use nana_ui::{ButtonKind, CardKind};
+use nana_ui::theme::{RadiusTier, SpacingRole, SpacingStep, TextWeight, TypeRole};
+use nana_ui::ButtonKind;
 
-use crate::panels::vertical_fill_scroll;
+use crate::panels::{outlined_item_card, vertical_fill_scroll};
 use crate::store::{
     BrowserHostRequestRowStoreFields, BrowserTabRowStoreFields, WorkbenchStore,
     WorkbenchStoreStoreFields, WorkbenchTab,
@@ -162,7 +162,12 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
     )
     .visible(move || store.browser_available().get() && active_browser_scope(store).is_some())
     .children((
-        widget(Stack::bar(space::XS).min_width(LengthSpec::Px(0.0))).children((
+        widget(
+            Stack::bar(0.0)
+                .gap_step(SpacingStep::Xs)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((
             widget(
                 Stack::fill_row(0.0)
                     .grow(1.0)
@@ -171,8 +176,8 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
             )
             .children(
                 text_input()
-                    .label("点击目标选择器")
-                    .placeholder("点击目标选择器 / 文本")
+                    .label("点击目标")
+                    .placeholder("输入要点击的按钮文字或页面目标")
                     .model(store.browser_click_target()),
             ),
             button("点击")
@@ -192,7 +197,12 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     cx.dispatch_program_all(DesktopMessage::BrowserHostScroll(0, 400));
                 }),
         )),
-        widget(Stack::bar(space::XS).min_width(LengthSpec::Px(0.0))).children((
+        widget(
+            Stack::bar(0.0)
+                .gap_step(SpacingStep::Xs)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((
             widget(
                 Stack::fill_row(0.0)
                     .grow(1.0)
@@ -201,8 +211,8 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
             )
             .children(
                 text_input()
-                    .label("输入目标选择器")
-                    .placeholder("输入框选择器")
+                    .label("输入目标")
+                    .placeholder("输入要填写的输入框名称或目标")
                     .model(store.browser_type_target()),
             ),
             widget(
@@ -213,8 +223,8 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
             )
             .children(
                 text_input()
-                    .label("浏览器输入文本")
-                    .placeholder("输入文本")
+                    .label("输入内容")
+                    .placeholder("输入要填入的内容")
                     .model(store.browser_type_text()),
             ),
             button("输入")
@@ -230,9 +240,10 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         move || !store.activity_focus_id().get().is_empty(),
         move || {
             widget(
-                Stack::bar(space::XS)
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Xs)
                     .align(AlignSpec::Center)
-                    .padding_xy(space::XXXL, space::SM)
+                    .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
                     .surface(SemanticColorRole::Subtle)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -256,8 +267,9 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
     );
 
     let body = widget(
-        Stack::column(space::XL)
-            .padding_xy(space::XXL, space::XL)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xl)
+            .padding_step(SpacingStep::Xxl, SpacingStep::Xl)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -307,7 +319,7 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
                     let has_snapshot = snapshot_image.is_some();
 
                     let display_url = if tab.safe_url.trim().is_empty() {
-                        String::from("about:blank")
+                        String::from("空白页")
                     } else {
                         tab.safe_url.clone()
                     };
@@ -320,29 +332,22 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
                     .role(TypeRole::Hint)
                     .color(SemanticColorRole::Muted);
                     {
-                        let layout = Arc::make_mut(&mut excerpt_text.style.layout);
-                        layout.white_space = WhiteSpaceSpec::PreWrap;
+                        excerpt_text.style.layout_mut().white_space = WhiteSpaceSpec::PreWrap;
                     }
 
                     let snapshot_frame = snapshot_image.map(|(data_uri, paint_key)| {
-                        let mut frame_style = NodeStyle::default()
-                            .surface(SemanticColorRole::Subtle)
-                            .border(SemanticColorRole::BorderSoft, HAIRLINE)
-                            .radius(RadiusTier::Sm);
-                        {
-                            let layout = frame_style.layout_mut();
-                            layout.width = Some(LengthSpec::Fill);
-                            layout.height = Some(LengthSpec::Px(SNAPSHOT_FRAME_HEIGHT_PX));
-                            layout.min_width = Some(LengthSpec::Px(0.0));
-                        }
-                        let frame = Card::new()
-                            .kind(CardKind::Outlined)
+                        let mut frame = outlined_item_card(SpacingStep::Xxs)
                             .padding(0.0)
-                            .style(frame_style)
                             .painter(NodePainter::new(SnapshotImagePainter {
                                 data_uri,
                                 paint_key,
                             }));
+                        {
+                            let layout = frame.style.layout_mut();
+                            layout.width = Some(LengthSpec::Fill);
+                            layout.height = Some(LengthSpec::Px(SNAPSHOT_FRAME_HEIGHT_PX));
+                            layout.min_width = Some(LengthSpec::Px(0.0));
+                        }
                         widget(frame)
                     });
 
@@ -355,7 +360,8 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
                     let target_chips = (!tab.targets.is_empty()).then(|| {
                         let targets = tab.targets.clone();
                         widget(
-                            Stack::row(space::XS)
+                            Stack::row(0.0)
+                                .gap_step(SpacingStep::Xs)
                                 .wrap(true)
                                 .align(AlignSpec::Center)
                                 .min_width(LengthSpec::Px(0.0)),
@@ -379,12 +385,11 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
                         })
                     });
 
-                    let mut viewport_card = Card::new().kind(CardKind::Outlined);
-                    viewport_card.style = viewport_card.style.clone().gap_step(SpacingStep::Sm);
-                    widget(viewport_card)
+                    widget(outlined_item_card(SpacingStep::Sm))
                     .children((
                         widget(
-                            Stack::bar(space::XS)
+                            Stack::bar(0.0)
+                                .gap_step(SpacingStep::Xs)
                                 .align(AlignSpec::Center)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
@@ -431,9 +436,15 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
 }
 
 fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView {
-    widget(Stack::column(space::XS).min_width(LengthSpec::Px(0.0))).children((
+    widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xs)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
         widget(
-            Stack::bar(space::SM)
+            Stack::bar(0.0)
+                .gap_step(SpacingStep::Sm)
                 .align(AlignSpec::Center)
                 .min_width(LengthSpec::Px(0.0)),
         )
@@ -477,16 +488,15 @@ fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView {
                 let resume_scope = scope.clone();
                 let close_scope = scope;
 
-                let mut tab_card = Card::new().kind(CardKind::Outlined);
-                tab_card.style = tab_card.style.clone().gap_step(SpacingStep::Sm);
-                widget(tab_card)
+                widget(outlined_item_card(SpacingStep::Sm))
                 .visible(move || {
                     let focus = store.activity_focus_id().get();
                     focus.is_empty() || focus == visible_tab_id
                 })
                 .children((
                     widget(
-                        Stack::bar(space::XS)
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Xs)
                             .align(AlignSpec::Center)
                             .min_width(LengthSpec::Px(0.0)),
                     )
@@ -531,14 +541,15 @@ fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView {
                         move || {
                             let url = tab.safe_url().get();
                             if url.is_empty() {
-                                String::from("about:blank")
+                                String::from("空白页")
                             } else {
                                 url
                             }
                         },
                     ),
                     widget(
-                        Stack::row(space::SM)
+                        Stack::row(0.0)
+                            .gap_step(SpacingRole::Buttons)
                             .wrap(true)
                             .min_width(LengthSpec::Px(0.0)),
                     )
@@ -571,14 +582,24 @@ fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView {
                     )),
                 ))
             })
-            .gap(space::MD),
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
     ))
 }
 
 fn build_host_requests_section(store: Store<WorkbenchStore>) -> impl IntoView {
-    widget(Stack::column(space::XS).min_width(LengthSpec::Px(0.0))).children((
+    widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xs)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
         widget(
-            Stack::bar(space::SM)
+            Stack::bar(0.0)
+                .gap_step(SpacingStep::Sm)
                 .align(AlignSpec::Center)
                 .min_width(LengthSpec::Px(0.0)),
         )
@@ -594,36 +615,19 @@ fn build_host_requests_section(store: Store<WorkbenchStore>) -> impl IntoView {
                 let count = store.browser_host_requests().len();
                 Arc::from(format!("{count} 个请求"))
             })
-            .tone(move || {
-                if store.browser_host_requests().is_empty() {
-                    StatusTone::Neutral
-                } else {
-                    StatusTone::Warning
-                }
-            })
+            .tone(StatusTone::Warning)
             .compact(true),
         )),
-        when(
-            move || store.browser_host_requests().is_empty(),
-            || {
-                empty_state("暂无待处理网页请求")
-                    .message(Some(Arc::from(
-                        "等待处理的下载、上传或新窗口请求将显示在此处，可批准或拒绝。",
-                    )))
-                    .compact(true)
-            },
-        ),
         store
             .browser_host_requests()
             .keyed(|req| req.id)
             .each(|req| {
                 let req_id = req.id().get_untracked();
-                let mut req_card = Card::new().kind(CardKind::Outlined);
-                req_card.style = req_card.style.clone().gap_step(SpacingStep::Sm);
-                widget(req_card)
+                widget(outlined_item_card(SpacingStep::Sm))
                 .children((
                     widget(
-                        Stack::bar(space::XS)
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Xs)
                             .align(AlignSpec::Center)
                             .min_width(LengthSpec::Px(0.0)),
                     )
@@ -635,7 +639,12 @@ fn build_host_requests_section(store: Store<WorkbenchStore>) -> impl IntoView {
                             .value(req.scope_label()),
                     )),
                     text(req.detail()).foreground(Some(SemanticColorRole::Muted)),
-                    widget(Stack::row(space::SM).min_width(LengthSpec::Px(0.0))).children((
+                    widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingRole::Buttons)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
                         button("批准").kind(ButtonKind::Primary).on_cx(
                             move |_, _: &Activate, cx| {
                                 cx.dispatch_program_all(DesktopMessage::BrowserApproveHostRequest(

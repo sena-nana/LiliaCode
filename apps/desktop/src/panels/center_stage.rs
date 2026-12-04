@@ -1,37 +1,38 @@
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use lilia_harness::LiliaMode;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, button, callout, dynamic, each_virtual, empty_state,
-    status_badge, text, text_input, when, widget,
+    IntoView, Store, StoreList, StorePath, button, callout, dynamic, empty_state, status_badge,
+    text, text_input, when, widget,
 };
 use nana_ui::runtime::{
     ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Chip, ChipDismissed,
     ControlSize, FormField, Icon, IconGlyph, InteractionRequestCard, JustifySpec, LengthSpec,
-    ListItem, MenuItemMark, NativeMarkdown, NodeStyle, Popover, PopoverAlignment,
+    ListItem, MenuItemMark, NativeMarkdown, NodeStyle, OverflowSpec, Popover, PopoverAlignment,
     PopoverClosed, PopoverPlacement, ScrollAxes, ScrollView, SemanticColorRole, Stack, StatusTone,
     Text, TextArea, TextChanged, TextInput, TextSubmitted, WhiteSpaceSpec,
 };
 use nana_ui::theme::{
-    HAIRLINE, RadiusTier, SpacingRole, SpacingStep, SquareSize, TextWeight, TypeRole, space,
+    HAIRLINE, RadiusTier, SpacingRole, SpacingStep, TextWeight, TypeRole, space,
 };
 use nana_ui::{ButtonKind, CardKind};
 
 use crate::actions::action_id_for_mode;
 use crate::composer::{
-    active_mention_query, format_attachment_size, match_workspace_mentions, matching_slash_commands,
+    MentionCandidate, SlashCommandCandidate, active_mention_query, format_attachment_size,
+    match_workspace_mentions, matching_slash_commands,
 };
 use crate::panels::{
-    CHAT_CONTENT_MAX_WIDTH, build_composer_status_bar, build_settings_view, build_timeline_row,
-    composer_card, composer_send_button, flatten_composer_textarea, vertical_fill_scroll,
+    CHAT_CONTENT_MAX_WIDTH, TIMELINE_RAIL, build_composer_status_bar, build_settings_view,
+    build_timeline_row, composer_card, composer_send_button, flatten_composer_textarea,
+    timeline_icon_disc, vertical_fill_scroll,
 };
 use crate::store::{
-    ApprovalRowStoreFields, ComposerAttachmentRowStoreFields, SettingsSection, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkbenchTab, has_blocking_interaction, mode_label_zh,
+    ApprovalRowStoreFields, AskUserCardRowStoreFields, ComposerAttachmentRowStoreFields,
+    SettingsSection, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    has_blocking_interaction, mode_label_zh,
 };
-use crate::timeline::TimelineEntryRow;
 use crate::target_ids::{self, bind_target};
 
 const STREAMING_REPLY_MAX_HEIGHT_PX: f32 = 340.0;
@@ -62,7 +63,8 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
         move |is_empty| {
             if *is_empty {
                 widget(
-                    Stack::fill_column(space::XL)
+                    Stack::fill_column(0.0)
+                        .gap_step(SpacingStep::Xl)
                         .align(AlignSpec::Center)
                         .justify(JustifySpec::Center)
                         .width(LengthSpec::Percent(100.0))
@@ -83,7 +85,8 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
                 .into_any()
             } else {
                 widget(
-                    Stack::fill_column(space::XL)
+                    Stack::fill_column(0.0)
+                        .gap_step(SpacingStep::Xl)
                         .width(LengthSpec::Percent(100.0))
                         .max_width(CHAT_CONTENT_MAX_WIDTH)
                         .min_width(LengthSpec::Px(0.0))
@@ -146,23 +149,6 @@ fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoView {
     .children(welcome_state)
 }
 
-fn timeline_entry_key(row: &TimelineEntryRow) -> (String, u64) {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    row.role_kind.hash(&mut hasher);
-    row.step_kind.hash(&mut hasher);
-    row.tone.hash(&mut hasher);
-    row.title.hash(&mut hasher);
-    row.detail.hash(&mut hasher);
-    row.markdown.hash(&mut hasher);
-    row.expanded.hash(&mut hasher);
-    row.can_expand.hash(&mut hasher);
-    row.can_retry.hash(&mut hasher);
-    row.can_copy.hash(&mut hasher);
-    row.can_branch.hash(&mut hasher);
-    row.user_turn_index.hash(&mut hasher);
-    (row.id.clone(), hasher.finish())
-}
-
 fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
     when(
         move || {
@@ -170,19 +156,7 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
                 && store.generating_task_id().get() == store.active_task_id().get()
         },
         move || {
-            let icon_disc = widget({
-                let disc = Stack::row(0.0)
-                    .align(AlignSpec::Center)
-                    .justify(JustifySpec::Center)
-                    .shrink(0.0)
-                    .surface(SemanticColorRole::Background);
-                let style = disc
-                    .node_style()
-                    .square(SquareSize::IconButton)
-                    .radius(RadiusTier::Full);
-                disc.style(style)
-            })
-            .children(widget(
+            let icon_disc = widget(timeline_icon_disc()).children(widget(
                 IconGlyph::new(tabler::SPARKLES)
                     .size_role(TypeRole::Meta)
                     .role(SemanticColorRole::Accent)
@@ -192,7 +166,7 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
             let rail = widget(
                 Stack::column(0.0)
                     .align(AlignSpec::Center)
-                    .width(LengthSpec::Px(space::PAGE_TIGHT))
+                    .width(LengthSpec::Px(TIMELINE_RAIL))
                     .shrink(0.0),
             )
             .children(icon_disc);
@@ -212,8 +186,9 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
                 move || !store.streaming_reasoning_text().get().trim().is_empty(),
                 move || {
                     widget(
-                        Stack::column(space::XXS)
-                            .padding_xy(space::LG, space::MD)
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Xxs)
+                            .padding_step(SpacingStep::Lg, SpacingStep::Md)
                             .surface(SemanticColorRole::Subtle)
                             .border(SemanticColorRole::BorderSoft, HAIRLINE)
                             .radius(RadiusTier::Sm)
@@ -231,9 +206,11 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
                             let mut t = Text::new("")
                                 .role(TypeRole::Hint)
                                 .color(SemanticColorRole::Muted);
-                            let layout = Arc::make_mut(&mut t.style.layout);
-                            layout.width = Some(LengthSpec::Fill);
-                            layout.white_space = WhiteSpaceSpec::Normal;
+                            {
+                                let layout = t.style.layout_mut();
+                                layout.width = Some(LengthSpec::Fill);
+                                layout.white_space = WhiteSpaceSpec::Normal;
+                            }
                             t
                         })
                         .value(move || store.streaming_reasoning_text().get()),
@@ -244,23 +221,27 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
             let reply_text = when(
                 move || !store.streaming_reply_text().get().is_empty(),
                 move || {
-                    dynamic(
-                        move || store.streaming_reply_text().get(),
-                        move |source| {
-                            let mut style = NodeStyle::default();
-                            {
-                                let layout = Arc::make_mut(&mut style.layout);
-                                layout.width = Some(LengthSpec::Fill);
-                                layout.min_width = Some(LengthSpec::Px(0.0));
-                            }
-                            widget(NativeMarkdown::parse(source).style(style))
-                        },
-                    )
+                    let mut style = NodeStyle::default();
+                    {
+                        let layout = style.layout_mut();
+                        layout.width = Some(LengthSpec::Fill);
+                        layout.min_width = Some(LengthSpec::Px(0.0));
+                    }
+                    let initial = store.streaming_reply_text().get_untracked();
+                    let mut last_source = initial.clone();
+                    widget(NativeMarkdown::parse(&initial).style(style)).bind(move |md| {
+                        let next = store.streaming_reply_text().get();
+                        if next != last_source {
+                            *md = NativeMarkdown::parse(&next).style(md.style.clone());
+                            last_source = next;
+                        }
+                    })
                 },
             );
 
             let stream_inner = widget(
-                Stack::column(space::XS)
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Xs)
                     .width(LengthSpec::Fill)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -295,16 +276,14 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
 }
 
 fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoView {
-    let list = each_virtual(
-        store.timeline_entries(),
-        timeline_entry_key,
-        64.0,
-        build_timeline_row,
-    )
-    .measured()
-    .gap(0.0)
-    .scroll_view(vertical_fill_scroll("对话时间线"))
-    .grow();
+    let list = store
+        .timeline_entries()
+        .keyed(|row| row.id.clone())
+        .each_virtual(64.0, build_timeline_row)
+        .measured()
+        .gap(0.0)
+        .scroll_view(vertical_fill_scroll("对话时间线"))
+        .grow();
     bind_target(
         widget(
             Stack::fill_column(0.0)
@@ -322,7 +301,12 @@ fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
     when(
         move || !store.approvals().is_empty(),
         move || {
-            widget(Stack::column(space::MD).min_width(LengthSpec::Px(0.0))).children((
+            widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
                 widget(
                     Text::new("待确认操作")
                         .role(TypeRole::Hint)
@@ -343,23 +327,26 @@ fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
                         let approve_turn = turn_id.clone();
                         let approve_action = action_id.clone();
 
-                        let prompt_view =
-                            widget(Stack::column(space::XS).min_width(LengthSpec::Px(0.0))).children(
-                                (
-                                    widget(Stack::bar(space::XS).align(AlignSpec::Center)).children((
-                                        text(move || format!("操作: {}", item.tool().get()))
-                                            .foreground(Some(SemanticColorRole::Text)),
-                                        widget(Stack::spacer()),
-                                        status_badge("等待批准")
-                                            .tone(StatusTone::Warning)
-                                            .compact(true),
-                                    )),
-                                    text(item.summary()).foreground(Some(SemanticColorRole::Muted)),
-                                ),
-                            );
+                        let prompt_view = widget(
+                            Stack::bar(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .align(AlignSpec::Center)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .children((
+                            text(item.summary()).foreground(Some(SemanticColorRole::Muted)),
+                            widget(Stack::spacer()),
+                            status_badge("等待批准")
+                                .tone(StatusTone::Warning)
+                                .compact(true),
+                        ));
 
-                        let actions_row =
-                            widget(Stack::bar(space::SM).wrap(true).justify(JustifySpec::End))
+                        let actions_row = widget(
+                            Stack::bar(0.0)
+                                .gap_step(SpacingRole::Buttons)
+                                .wrap(true)
+                                .justify(JustifySpec::End),
+                        )
                                 .children((
                                     button("拒绝").kind(ButtonKind::Subtle).on_cx(
                                         move |_, _: &Activate, cx| {
@@ -396,7 +383,11 @@ fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
                         .slot(prompt_view, |card, id| card.prompt(id))
                         .slot(actions_row, |card, id| card.actions([id]))
                     })
-                    .gap(space::MD),
+                    .container(widget(
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Md)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )),
             ))
         },
     )
@@ -409,19 +400,22 @@ fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl IntoView {
             dynamic(
                 move || store.pending_plan_reviews().get(),
                 move |plans| {
-                    widget(Stack::column(space::MD).min_width(LengthSpec::Px(0.0))).with(|col| {
+                    widget(
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Md)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .with(|col| {
                         for plan in plans {
                             let approve_id = plan.interaction_id.clone();
                             let revise_id = plan.interaction_id.clone();
                             let cancel_id = plan.interaction_id.clone();
 
-                            let summary_view = (!plan.summary.trim().is_empty()).then(|| {
-                                widget(
-                                    Text::new(plan.summary.clone())
-                                        .role(TypeRole::Hint)
-                                        .color(SemanticColorRole::Muted),
-                                )
-                            });
+                            let summary_text = if plan.summary.trim().is_empty() {
+                                String::from("请审阅以下执行步骤与风险提示")
+                            } else {
+                                plan.summary.clone()
+                            };
 
                             let steps_view = (!plan.steps.is_empty()).then(|| {
                                 widget(
@@ -452,7 +446,7 @@ fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl IntoView {
                             let plan_md_view = (!plan.plan_markdown.trim().is_empty()).then(|| {
                                 let mut md_style = NodeStyle::default();
                                 {
-                                    let layout = Arc::make_mut(&mut md_style.layout);
+                                    let layout = md_style.layout_mut();
                                     layout.width = Some(LengthSpec::Fill);
                                     layout.min_width = Some(LengthSpec::Px(0.0));
                                 }
@@ -544,35 +538,26 @@ fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl IntoView {
                             ));
 
                             let prompt_view = widget(
-                                Stack::column(0.0)
+                                Stack::bar(0.0)
                                     .gap_step(SpacingStep::Xs)
+                                    .align(AlignSpec::Center)
                                     .min_width(LengthSpec::Px(0.0)),
                             )
                             .children((
                                 widget(
-                                    Stack::bar(0.0)
-                                        .gap_step(SpacingStep::Xs)
-                                        .align(AlignSpec::Center)
-                                        .min_width(LengthSpec::Px(0.0)),
-                                )
-                                .children((
-                                    widget(
-                                        IconGlyph::new(tabler::LIST_NUMBERS)
-                                            .size_role(TypeRole::Heading)
-                                            .role(SemanticColorRole::Accent),
-                                    ),
-                                    widget(
-                                        Text::new(plan.title.clone())
-                                            .role(TypeRole::Body)
-                                            .weight(TextWeight::Semibold)
-                                            .color(SemanticColorRole::Text),
-                                    ),
-                                    widget(Stack::spacer()),
-                                    status_badge("待确认计划")
-                                        .tone(StatusTone::Warning)
-                                        .compact(true),
-                                )),
-                                summary_view,
+                                    IconGlyph::new(tabler::LIST_NUMBERS)
+                                        .size_role(TypeRole::Heading)
+                                        .role(SemanticColorRole::Accent),
+                                ),
+                                widget(
+                                    Text::new(summary_text)
+                                        .role(TypeRole::Hint)
+                                        .color(SemanticColorRole::Muted),
+                                ),
+                                widget(Stack::spacer()),
+                                status_badge("待确认计划")
+                                    .tone(StatusTone::Warning)
+                                    .compact(true),
                             ));
 
                             let body_view = widget(
@@ -613,188 +598,173 @@ fn build_ask_user_section(store: Store<WorkbenchStore>) -> impl IntoView {
     when(
         move || !store.pending_ask_users().is_empty(),
         move || {
-            dynamic(
-                move || {
-                    (
-                        store.pending_ask_users().get(),
-                        store.ask_user_selected().get(),
+            store
+                .pending_ask_users()
+                .keyed(|form| form.interaction_id.clone())
+                .each(move |form| {
+                    let interaction_id = form.interaction_id().get_untracked();
+                    let submit_id = interaction_id.clone();
+                    let cancel_id = interaction_id.clone();
+                    let initial_prompt = form.prompt().get_untracked();
+                    let prompt_title = if initial_prompt.trim().is_empty() {
+                        String::from("需要你的确认")
+                    } else {
+                        initial_prompt
+                    };
+                    let questions = form.questions().get_untracked();
+
+                    let prompt_view = widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
                     )
-                },
-                move |(forms, selected)| {
-                    widget(
+                    .children((
+                        widget(
+                            IconGlyph::new(tabler::HELP_CIRCLE)
+                                .size_role(TypeRole::Heading)
+                                .role(SemanticColorRole::Accent),
+                        ),
+                        widget(
+                            Text::new("请回答以下问题后提交")
+                                .role(TypeRole::Hint)
+                                .color(SemanticColorRole::Muted),
+                        ),
+                        widget(Stack::spacer()),
+                        status_badge("等待回答")
+                            .tone(StatusTone::Info)
+                            .compact(true),
+                    ));
+
+                    let questions_col = widget(
                         Stack::column(0.0)
                             .gap_step(SpacingStep::Md)
                             .min_width(LengthSpec::Px(0.0)),
                     )
-                    .with(|col| {
-                        for form in forms {
-                            let submit_id = form.interaction_id.clone();
-                            let cancel_id = form.interaction_id.clone();
-
-                            let prompt_title = if form.prompt.trim().is_empty() {
-                                String::from("需要你的确认")
+                    .with(|qcol| {
+                        for q in &questions {
+                            let q_title = if q.multi_select {
+                                format!("{}（可多选）", q.question)
                             } else {
-                                form.prompt.clone()
+                                q.question.clone()
                             };
-
-                            let prompt_view = widget(
-                                Stack::bar(0.0)
-                                    .gap_step(SpacingStep::Xs)
-                                    .align(AlignSpec::Center)
-                                    .min_width(LengthSpec::Px(0.0)),
-                            )
-                            .children((
+                            let opts_row = (!q.options.is_empty()).then(|| {
                                 widget(
-                                    IconGlyph::new(tabler::HELP_CIRCLE)
-                                        .size_role(TypeRole::Heading)
-                                        .role(SemanticColorRole::Accent),
-                                ),
-                                widget(
-                                    Text::new(prompt_title.clone())
-                                        .role(TypeRole::Body)
-                                        .weight(TextWeight::Semibold)
-                                        .color(SemanticColorRole::Text),
-                                ),
-                                widget(Stack::spacer()),
-                                status_badge("等待回答")
-                                    .tone(StatusTone::Info)
-                                    .compact(true),
-                            ));
-
-                            let questions_col = widget(
-                                Stack::column(0.0)
-                                    .gap_step(SpacingStep::Md)
-                                    .min_width(LengthSpec::Px(0.0)),
-                            )
-                            .with(|qcol| {
-                                for q in &form.questions {
-                                    let q_title = if q.multi_select {
-                                        format!("{}（可多选）", q.question)
-                                    } else {
-                                        q.question.clone()
-                                    };
-                                    let opts_row = (!q.options.is_empty()).then(|| {
-                                        widget(
-                                            Stack::row(0.0)
-                                                .gap_step(SpacingStep::Xs)
-                                                .wrap(true)
-                                                .min_width(LengthSpec::Px(0.0)),
-                                        )
-                                        .with(|orow| {
-                                            for opt in &q.options {
-                                                let key = format!(
-                                                    "{}::{}::{}",
-                                                    form.interaction_id, q.id, opt.value
-                                                );
-                                                let is_chosen = selected.iter().any(|s| s == &key);
-                                                let inter_id = form.interaction_id.clone();
-                                                let q_id = q.id.clone();
-                                                let opt_val = opt.value.clone();
-                                                let multi = q.multi_select;
-                                                let label = if opt.description.trim().is_empty() {
-                                                    opt.label.clone()
-                                                } else {
-                                                    format!("{} · {}", opt.label, opt.description)
-                                                };
-                                                orow.add(
-                                                    widget(
-                                                        Button::new(label)
-                                                            .kind(if is_chosen {
-                                                                ButtonKind::Selected
-                                                            } else {
-                                                                ButtonKind::Subtle
-                                                            })
-                                                            .size(ControlSize::Small),
-                                                    )
-                                                    .on_cx(move |_, _: &Activate, cx| {
-                                                        cx.dispatch_program_all(
-                                                            DesktopMessage::ToggleAskUserOption {
-                                                                interaction_id: inter_id.clone(),
-                                                                question_id: q_id.clone(),
-                                                                value: opt_val.clone(),
-                                                                multi_select: multi,
-                                                            },
-                                                        );
-                                                    }),
-                                                );
-                                            }
-                                        })
-                                    });
-                                    let free_text_key =
-                                        format!("{}::{}", form.interaction_id, q.id);
-                                    let q_free_input = q.allow_free_text.then(|| {
-                                        let initial_val = store
-                                            .ask_user_free_texts()
-                                            .get_untracked()
-                                            .get(&free_text_key)
-                                            .cloned()
-                                            .unwrap_or_default();
-                                        let free_key = free_text_key.clone();
-                                        widget(
-                                            TextInput::new(initial_val)
-                                                .accessible_name("补充说明或自定义回答"),
-                                        )
-                                        .placeholder("输入补充说明或自定义回答...")
-                                        .on_cx(move |_, ev: &TextChanged, cx| {
-                                            cx.dispatch_program_all(
-                                                DesktopMessage::SetAskUserFreeText {
-                                                    key: free_key.clone(),
-                                                    value: ev.value.to_string(),
-                                                },
-                                            );
-                                        })
-                                    });
-                                    let control_stack = widget(
-                                        Stack::column(0.0)
-                                            .gap_step(SpacingStep::Xs)
-                                            .min_width(LengthSpec::Px(0.0)),
-                                    )
-                                    .children((opts_row, q_free_input));
-                                    qcol.add(
-                                        widget(FormField::new(q_title)).control(control_stack),
-                                    );
-                                }
-                            });
-
-                            let actions = widget(
-                                Stack::bar(0.0)
-                                    .gap_step(SpacingRole::Buttons)
-                                    .wrap(true)
-                                    .justify(JustifySpec::End)
-                                    .min_width(LengthSpec::Px(0.0)),
-                            )
-                            .children((
-                                button("取消").kind(ButtonKind::Text).on_cx(
-                                    move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(
-                                            DesktopMessage::CancelInteraction {
-                                                interaction_id: cancel_id.clone(),
-                                            },
-                                        );
-                                    },
-                                ),
-                                button("提交回答").kind(ButtonKind::Primary).on_cx(
-                                    move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::SubmitAskUser {
-                                            interaction_id: submit_id.clone(),
-                                        });
-                                    },
-                                ),
-                            ));
-
-                            col.add(
-                                widget(
-                                    InteractionRequestCard::new(prompt_title)
-                                        .kind(CardKind::Outlined),
+                                    Stack::row(0.0)
+                                        .gap_step(SpacingStep::Xs)
+                                        .wrap(true)
+                                        .min_width(LengthSpec::Px(0.0)),
                                 )
-                                .slot(prompt_view, |card, id| card.prompt(id))
-                                .slot(questions_col, |card, id| card.body(id))
-                                .slot(actions, |card, id| card.actions([id])),
-                            );
+                                .with(|orow| {
+                                    for opt in &q.options {
+                                        let key =
+                                            format!("{interaction_id}::{}::{}", q.id, opt.value);
+                                        let inter_id = interaction_id.clone();
+                                        let q_id = q.id.clone();
+                                        let opt_val = opt.value.clone();
+                                        let multi = q.multi_select;
+                                        let label = if opt.description.trim().is_empty() {
+                                            opt.label.clone()
+                                        } else {
+                                            format!("{} · {}", opt.label, opt.description)
+                                        };
+                                        orow.add(
+                                            widget(
+                                                Button::new(label)
+                                                    .kind(ButtonKind::Subtle)
+                                                    .size(ControlSize::Small),
+                                            )
+                                            .kind(move || {
+                                                if store
+                                                    .ask_user_selected()
+                                                    .get()
+                                                    .iter()
+                                                    .any(|s| s == &key)
+                                                {
+                                                    ButtonKind::Selected
+                                                } else {
+                                                    ButtonKind::Subtle
+                                                }
+                                            })
+                                            .on_cx(move |_, _: &Activate, cx| {
+                                                cx.dispatch_program_all(
+                                                    DesktopMessage::ToggleAskUserOption {
+                                                        interaction_id: inter_id.clone(),
+                                                        question_id: q_id.clone(),
+                                                        value: opt_val.clone(),
+                                                        multi_select: multi,
+                                                    },
+                                                );
+                                            }),
+                                        );
+                                    }
+                                })
+                            });
+                            let free_text_key = format!("{interaction_id}::{}", q.id);
+                            let q_free_input = q.allow_free_text.then(|| {
+                                let initial_val = store
+                                    .ask_user_free_texts()
+                                    .get_untracked()
+                                    .get(&free_text_key)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let free_key = free_text_key.clone();
+                                widget(
+                                    TextInput::new(initial_val)
+                                        .accessible_name("补充说明或自定义回答"),
+                                )
+                                .placeholder("输入补充说明或自定义回答...")
+                                .on_cx(move |_, ev: &TextChanged, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::SetAskUserFreeText {
+                                        key: free_key.clone(),
+                                        value: ev.value.to_string(),
+                                    });
+                                })
+                            });
+                            let control_stack = widget(
+                                Stack::column(0.0)
+                                    .gap_step(SpacingStep::Xs)
+                                    .min_width(LengthSpec::Px(0.0)),
+                            )
+                            .children((opts_row, q_free_input));
+                            qcol.add(widget(FormField::new(q_title)).control(control_stack));
                         }
-                    })
-                },
-            )
+                    });
+
+                    let actions = widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingRole::Buttons)
+                            .wrap(true)
+                            .justify(JustifySpec::End)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        button("取消").kind(ButtonKind::Text).on_cx(
+                            move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::CancelInteraction {
+                                    interaction_id: cancel_id.clone(),
+                                });
+                            },
+                        ),
+                        button("提交回答").kind(ButtonKind::Primary).on_cx(
+                            move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::SubmitAskUser {
+                                    interaction_id: submit_id.clone(),
+                                });
+                            },
+                        ),
+                    ));
+
+                    widget(InteractionRequestCard::new(prompt_title).kind(CardKind::Outlined))
+                        .slot(prompt_view, |card, id| card.prompt(id))
+                        .slot(questions_col, |card, id| card.body(id))
+                        .slot(actions, |card, id| card.actions([id]))
+                })
+                .container(widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Md)
+                        .min_width(LengthSpec::Px(0.0)),
+                ))
         },
     )
 }
@@ -881,7 +851,12 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
         move || store.custom_profiles().get(),
         move |profiles| {
             let profiles = profiles.clone();
-            let trigger_view = widget(Stack::row(space::XXS).align(AlignSpec::Center)).children((
+            let trigger_view = widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Xxs)
+                    .align(AlignSpec::Center),
+            )
+            .children((
                 text(move || {
                     let active_profile = store.active_profile_name().get();
                     if active_profile.is_empty() {
@@ -995,8 +970,12 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                 })
                 .into_any()
             } else {
-                let trigger_view =
-                    widget(Stack::row(space::XXS).align(AlignSpec::Center)).children((
+                let trigger_view = widget(
+                    Stack::row(0.0)
+                        .gap_step(SpacingStep::Xxs)
+                        .align(AlignSpec::Center),
+                )
+                .children((
                         text(move || model_chip_label(store))
                             .foreground(Some(SemanticColorRole::Text)),
                         widget(
@@ -1051,7 +1030,8 @@ fn build_composer_attachments_row(store: Store<WorkbenchStore>) -> impl IntoView
         move || !store.composer_attachments().is_empty(),
         move || {
             widget(
-                Stack::row(space::XS)
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Xs)
                     .wrap(true)
                     .align(AlignSpec::Center)
                     .width(LengthSpec::Fill)
@@ -1085,112 +1065,127 @@ fn build_composer_attachments_row(store: Store<WorkbenchStore>) -> impl IntoView
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AutocompletePopupModel {
+    Slash(Vec<SlashCommandCandidate>),
+    Mention(Vec<MentionCandidate>),
+    None,
+}
+
+fn current_autocomplete_popup(store: Store<WorkbenchStore>) -> AutocompletePopupModel {
+    let draft = store.draft_prompt().get();
+    let skills = store.discovered_skills().get();
+    let slash_matches = matching_slash_commands(&draft, &skills, 8);
+    if !slash_matches.is_empty() {
+        return AutocompletePopupModel::Slash(slash_matches);
+    }
+    if let Some(mention) = active_mention_query(&draft) {
+        let files = store.workspace_files().get();
+        let candidates = match_workspace_mentions(&files, &mention.query, 8);
+        if !candidates.is_empty() {
+            return AutocompletePopupModel::Mention(candidates);
+        }
+    }
+    AutocompletePopupModel::None
+}
+
 fn composer_popup_active(store: Store<WorkbenchStore>) -> bool {
     if store.composer_popup_dismissed().get() {
         return false;
     }
-    let draft = store.draft_prompt().get();
-    let skills = store.discovered_skills().get();
-    if !matching_slash_commands(&draft, &skills, 8).is_empty() {
-        return true;
-    }
-    if let Some(mention) = active_mention_query(&draft) {
-        let files = store.workspace_files().get();
-        return !match_workspace_mentions(&files, &mention.query, 8).is_empty();
-    }
-    false
+    !matches!(current_autocomplete_popup(store), AutocompletePopupModel::None)
 }
 
 const AUTOCOMPLETE_POPUP_WIDTH: f32 = 460.0;
 const AUTOCOMPLETE_POPUP_LIST_MAX_HEIGHT: f32 = 200.0;
 
+fn wrap_autocomplete_popup_body<V: IntoView>(
+    title: &'static str,
+    hint: &'static str,
+    scroll_label: &'static str,
+    rows: V,
+) -> impl IntoView {
+    let list_scroll = ScrollView::new(ScrollAxes::Vertical)
+        .label(scroll_label)
+        .with_layout(|layout| {
+            layout.width = Some(LengthSpec::Fill);
+            layout.min_width = Some(LengthSpec::Px(0.0));
+            layout.min_height = Some(LengthSpec::Px(0.0));
+            layout.max_height = Some(LengthSpec::Px(AUTOCOMPLETE_POPUP_LIST_MAX_HEIGHT));
+        });
+    widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            Stack::bar(0.0)
+                .gap_step(SpacingStep::Xs)
+                .padding_step(SpacingStep::Md, SpacingStep::Xs)
+                .surface(SemanticColorRole::Subtle)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((
+            widget(
+                Text::new(title)
+                    .role(TypeRole::Hint)
+                    .weight(TextWeight::Semibold)
+                    .color(SemanticColorRole::Muted),
+            ),
+            widget(Stack::spacer()),
+            widget(
+                Text::new(hint)
+                    .role(TypeRole::Hint)
+                    .color(SemanticColorRole::Faint),
+            ),
+        )),
+        widget(list_scroll).children(rows),
+    ))
+}
+
 fn build_composer_autocomplete_popup(store: Store<WorkbenchStore>) -> impl IntoView {
     when(move || composer_popup_active(store), move || {
-        let mut anchor_style = NodeStyle::default().surface(SemanticColorRole::Background);
+        // Zero-height point anchor above the composer card so Popover anchors
+        // its viewport-flipped hanging surface cleanly without painting a
+        // visible trigger strip or shifting layout height.
+        let mut anchor_style = NodeStyle::default();
         {
             let layout = anchor_style.layout_mut();
             layout.width = Some(LengthSpec::Fill);
-            layout.height = Some(LengthSpec::Px(HAIRLINE));
+            layout.height = Some(LengthSpec::Px(0.0));
             layout.min_height = Some(LengthSpec::Px(0.0));
+            layout.overflow_x = OverflowSpec::Hidden;
+            layout.overflow_y = OverflowSpec::Hidden;
         }
 
         let popup_body = dynamic(
-            move || {
-                let selected = store.composer_popup_selected().get();
-                let draft = store.draft_prompt().get();
-                let files = store.workspace_files().get();
-                let skills = store.discovered_skills().get();
-                (selected, draft, files, skills)
-            },
-            move |(selected, draft, files, skills)| {
-                let wrap_popup_body =
-                    |title: &'static str, hint: &'static str, scroll_label: &'static str, rows| {
-                        let list_scroll = ScrollView::new(ScrollAxes::Vertical)
-                            .label(scroll_label)
-                            .with_layout(|layout| {
-                                layout.width = Some(LengthSpec::Fill);
-                                layout.min_width = Some(LengthSpec::Px(0.0));
-                                layout.min_height = Some(LengthSpec::Px(0.0));
-                                layout.max_height =
-                                    Some(LengthSpec::Px(AUTOCOMPLETE_POPUP_LIST_MAX_HEIGHT));
-                            });
-                        widget(
-                            Stack::column(0.0)
-                                .width(LengthSpec::Fill)
-                                .min_width(LengthSpec::Px(0.0)),
-                        )
-                        .children((
-                            widget(
-                                Stack::bar(space::XS)
-                                    .padding_xy(space::MD, space::XS)
-                                    .surface(SemanticColorRole::Subtle)
-                                    .min_width(LengthSpec::Px(0.0)),
-                            )
-                            .children((
-                                widget(
-                                    Text::new(title)
-                                        .role(TypeRole::Hint)
-                                        .weight(TextWeight::Semibold)
-                                        .color(SemanticColorRole::Muted),
-                                ),
-                                widget(Stack::spacer()),
-                                widget(
-                                    Text::new(hint)
-                                        .role(TypeRole::Hint)
-                                        .color(SemanticColorRole::Faint),
-                                ),
-                            )),
-                            widget(list_scroll).children(rows),
-                        ))
-                        .into_any()
-                    };
-
-                // Priority 1: `/` slash command popup at start of composer
-                let slash_matches = matching_slash_commands(draft, skills, 8);
-                if !slash_matches.is_empty() {
-                    let selected_idx = (*selected).min(slash_matches.len() - 1);
+            move || current_autocomplete_popup(store),
+            move |model| match model {
+                AutocompletePopupModel::Slash(slash_matches) => {
+                    let count = slash_matches.len();
                     let rows = widget(
-                        Stack::column(space::XXS)
-                            .padding_xy(space::XS, space::XS)
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Xxs)
+                            .padding_step(SpacingStep::Xs, SpacingStep::Xs)
                             .min_width(LengthSpec::Px(0.0)),
                     )
                     .with(|col| {
-                        for (idx, cmd) in slash_matches.into_iter().enumerate() {
-                            let is_selected = idx == selected_idx;
+                        for (idx, cmd) in slash_matches.iter().enumerate() {
                             let exec_cmd = cmd.command.clone();
-                            let label = cmd.label.clone();
-                            let desc = cmd.description.clone();
-                            let cat = cmd.category.clone();
-
                             col.add(
                                 widget(
-                                    ListItem::new(label)
-                                        .note(desc)
-                                        .selected(is_selected)
+                                    ListItem::new(cmd.label.clone())
+                                        .note(cmd.description.clone())
                                         .size(ControlSize::Small),
                                 )
+                                .selected(move || {
+                                    let selected =
+                                        store.composer_popup_selected().get().min(count - 1);
+                                    idx == selected
+                                })
                                 .trailing(
-                                    status_badge(Arc::<str>::from(cat))
+                                    status_badge(Arc::<str>::from(cmd.category.clone()))
                                         .tone(StatusTone::Neutral)
                                         .compact(true),
                                 )
@@ -1203,63 +1198,60 @@ fn build_composer_autocomplete_popup(store: Store<WorkbenchStore>) -> impl IntoV
                         }
                     });
 
-                    return wrap_popup_body(
+                    wrap_autocomplete_popup_body(
                         "快捷命令",
                         "点击执行或按 Enter 发送",
                         "斜杠命令列表",
                         rows,
-                    );
+                    )
+                    .into_any()
                 }
+                AutocompletePopupModel::Mention(candidates) => {
+                    let count = candidates.len();
+                    let rows = widget(
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Xxs)
+                            .padding_step(SpacingStep::Xs, SpacingStep::Xs)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .with(|col| {
+                        for (idx, cand) in candidates.iter().enumerate() {
+                            let target_path = cand.path.clone();
+                            col.add(
+                                widget(
+                                    ListItem::new(cand.name.clone())
+                                        .detail(cand.parent_path.clone())
+                                        .size(ControlSize::Small),
+                                )
+                                .selected(move || {
+                                    let selected =
+                                        store.composer_popup_selected().get().min(count - 1);
+                                    idx == selected
+                                })
+                                .leading(widget(
+                                    IconGlyph::new(tabler::FILE_TEXT)
+                                        .size_role(TypeRole::Meta)
+                                        .role(SemanticColorRole::Accent)
+                                        .decorative(),
+                                ))
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::SelectMentionFile(
+                                        target_path.clone(),
+                                    ));
+                                }),
+                            );
+                        }
+                    });
 
-                // Priority 2: `@file` fuzzy workspace file autocomplete
-                if let Some(mention) = active_mention_query(draft) {
-                    let candidates = match_workspace_mentions(files, &mention.query, 8);
-                    if !candidates.is_empty() {
-                        let selected_idx = (*selected).min(candidates.len() - 1);
-                        let rows = widget(
-                            Stack::column(space::XXS)
-                                .padding_xy(space::XS, space::XS)
-                                .min_width(LengthSpec::Px(0.0)),
-                        )
-                        .with(|col| {
-                            for (idx, cand) in candidates.into_iter().enumerate() {
-                                let is_selected = idx == selected_idx;
-                                let target_path = cand.path.clone();
-                                let name = cand.name.clone();
-                                let parent = cand.parent_path.clone();
-
-                                col.add(
-                                    widget(
-                                        ListItem::new(name)
-                                            .detail(parent)
-                                            .selected(is_selected)
-                                            .size(ControlSize::Small),
-                                    )
-                                    .leading(widget(
-                                        IconGlyph::new(tabler::FILE_TEXT)
-                                            .size_role(TypeRole::Meta)
-                                            .role(SemanticColorRole::Accent)
-                                            .decorative(),
-                                    ))
-                                    .on_cx(move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::SelectMentionFile(
-                                            target_path.clone(),
-                                        ));
-                                    }),
-                                );
-                            }
-                        });
-
-                        return wrap_popup_body(
-                            "引用工作区文件",
-                            "点击插入文件引用",
-                            "文件补全列表",
-                            rows,
-                        );
-                    }
+                    wrap_autocomplete_popup_body(
+                        "引用工作区文件",
+                        "点击插入文件引用",
+                        "文件补全列表",
+                        rows,
+                    )
+                    .into_any()
                 }
-
-                ().into_any()
+                AutocompletePopupModel::None => ().into_any(),
             },
         );
 
@@ -1374,12 +1366,17 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
         cx.dispatch_program_all(DesktopMessage::TogglePlanMode);
     });
 
-    let left_controls = widget(Stack::row(space::XXS).align(AlignSpec::Center).shrink(0.0))
-        .children((
-            build_quick_action_menu(),
-            build_mode_picker_menu(store),
-            plan_toggle_btn,
-        ));
+    let left_controls = widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xxs)
+            .align(AlignSpec::Center)
+            .shrink(0.0),
+    )
+    .children((
+        build_quick_action_menu(),
+        build_mode_picker_menu(store),
+        plan_toggle_btn,
+    ));
 
     let model_chip = build_model_picker_control(store);
 
@@ -1422,11 +1419,17 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
         },
     );
 
-    let right_controls = widget(Stack::row(space::XS).align(AlignSpec::Center).shrink(0.0))
-        .children((model_chip, action_button));
+    let right_controls = widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .align(AlignSpec::Center)
+            .shrink(0.0),
+    )
+    .children((model_chip, action_button));
 
     let toolbar = widget(
-        Stack::bar(space::XS)
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Xs)
             .align(AlignSpec::Center)
             .justify(JustifySpec::SpaceBetween)
             .min_width(LengthSpec::Px(0.0)),
@@ -1459,7 +1462,8 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     .children((build_composer_autocomplete_popup(store), card));
 
     widget(
-        Stack::column(space::XS)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xs)
             .width(LengthSpec::Percent(100.0))
             .min_width(LengthSpec::Px(0.0))
             .shrink(0.0),

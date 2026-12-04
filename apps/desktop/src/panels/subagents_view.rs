@@ -1,17 +1,17 @@
 use std::sync::Arc;
 
-use nana_ui::{ButtonKind, CardKind};
+use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{
     IntoView, Store, StoreList, StorePath, divider, dynamic, empty_state, segmented,
     segmented_option, status_badge, text, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, Card, ControlSize, LengthSpec, SegmentedOptionChosen,
+    Activate, AlignSpec, Button, ControlSize, LengthSpec, SegmentedOptionChosen,
     SemanticColorRole, Stack, StatusTone, Text, Toolbar,
 };
-use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole, space};
+use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole};
 
-use crate::panels::vertical_fill_scroll;
+use crate::panels::{outlined_item_card, vertical_fill_scroll};
 use crate::store::{
     SubagentRowStoreFields, SubagentTranscriptRowStoreFields, TrajectoryRowStoreFields,
     WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
@@ -52,9 +52,10 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
         move || !store.activity_focus_id().get().is_empty(),
         move || {
             widget(
-                Stack::bar(space::XS)
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Xs)
                     .align(AlignSpec::Center)
-                    .padding_xy(space::XXXL, space::SM)
+                    .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
                     .surface(SemanticColorRole::Subtle)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -79,13 +80,15 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
 
     let subagents_body = move || {
         widget(
-            Stack::column(space::XL)
-                .padding_xy(space::XXXL, space::XL)
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Xl)
+                .padding_step(SpacingStep::Xxxl, SpacingStep::Xl)
                 .min_width(LengthSpec::Px(0.0)),
         )
         .children((
             widget(
-                Stack::bar(space::SM)
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Sm)
                     .align(AlignSpec::Center)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -119,16 +122,15 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 .keyed(|node| node.subagent_id.clone())
                 .each(move |node| {
                     let subagent_id = node.subagent_id().get_untracked();
-                    let mut subagent_card = Card::new().kind(CardKind::Outlined);
-                    subagent_card.style = subagent_card.style.clone().gap_step(SpacingStep::Sm);
-                    widget(subagent_card)
+                    widget(outlined_item_card(SpacingStep::Sm))
                     .visible(move || {
                         let focus = store.activity_focus_id().get();
                         focus.is_empty() || focus == subagent_id
                     })
                     .children((
                         widget(
-                            Stack::bar(space::XS)
+                            Stack::bar(0.0)
+                                .gap_step(SpacingStep::Xs)
                                 .align(AlignSpec::Center)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
@@ -239,7 +241,8 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                             .keyed(|row| row.id.clone())
                                             .each(|row| {
                                                 widget(
-                                                    Stack::column(space::XXS)
+                                                    Stack::column(0.0)
+                                                        .gap_step(SpacingStep::Xxs)
                                                         .min_width(LengthSpec::Px(0.0)),
                                                 )
                                                 .children((
@@ -252,26 +255,36 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                                         .foreground(Some(SemanticColorRole::Text)),
                                                 ))
                                             })
-                                            .gap(space::SM),
+                                            .container(widget(
+                                                Stack::column(0.0)
+                                                    .gap_step(SpacingStep::Sm)
+                                                    .min_width(LengthSpec::Px(0.0)),
+                                            )),
                                     ))
                                 },
                             )
                         },
                     ))
                 })
-                .gap(space::MD),
+                .container(widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Md)
+                        .min_width(LengthSpec::Px(0.0)),
+                )),
         ))
     };
 
     let trajectory_track = move || {
         widget(
-            Stack::column(space::XL)
-                .padding_xy(space::XXXL, space::XL)
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Xl)
+                .padding_step(SpacingStep::Xxxl, SpacingStep::Xl)
                 .min_width(LengthSpec::Px(0.0)),
         )
         .children((
             widget(
-                Stack::bar(space::XS)
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Xs)
                     .wrap(true)
                     .align(AlignSpec::Center)
                     .min_width(LengthSpec::Px(0.0)),
@@ -303,7 +316,7 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 .trajectory()
                 .keyed(|row| row.sequence)
                 .each(|row| {
-                    let mut traj_card = Card::new().kind(CardKind::Outlined);
+                    let mut traj_card = outlined_item_card(SpacingStep::Xs);
                     traj_card.style = traj_card
                         .style
                         .clone()
@@ -327,7 +340,11 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         )),
                     )
                 })
-                .gap(space::XS),
+                .container(widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .min_width(LengthSpec::Px(0.0)),
+                )),
         ))
     };
 

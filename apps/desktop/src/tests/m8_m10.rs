@@ -331,15 +331,13 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
         assert!(dialog_open);
     }
     assert!(
-        app.handle_key_shortcut(
-            WindowId::PRIMARY,
-            document.context_mut(),
-            None,
-            &make_key("Escape", false),
-            false,
-        )
-        .expect("esc cancels confirm dialog")
+        document
+            .context_mut()
+            .route_overlay_key(doc_id, nana_ui::runtime::OverlayKey::Escape)
+            .expect("native overlay escape closes confirm dialog")
     );
+    app.cancel_pending_action(WindowId::PRIMARY, document.context_mut())
+        .expect("DialogToggled dispatches CancelPendingAction");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert!(!session.store.confirm_open().get_untracked());

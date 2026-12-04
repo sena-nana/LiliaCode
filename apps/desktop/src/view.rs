@@ -4,14 +4,16 @@ use std::time::Duration;
 
 use lilia_harness::{BrowserScope, ProviderConnectionTestResult};
 use nana_ui::icons_tabler as tabler;
-use nana_ui::runtime::view::{Store, StorePath, entity_ref, provide, store, widget, with_refs};
+use nana_ui::runtime::view::{
+    Store, StorePath, button, entity_ref, provide, store, widget, with_refs,
+};
 use nana_ui::runtime::{
-    AccessibilityRole, ActionId, ActionMenu, ActionMenuItem, Activate, AppContext, Breadcrumb,
-    BreadcrumbItem, BreadcrumbTone, ConfirmDialog, ConfirmIntent, ControlSize, DesktopShell,
-    DialogToggled, DocumentId, Entity, FrameworkError, Icon, IconButton, LanguageTag, LayoutBox,
-    LengthSpec, MenuItemMark, MountedView, NodeStyle, OverlayHost, PanelInsets, PopoverAlignment,
-    PopoverPlacement, StableNodeId, Stack, TITLE_BAR_HEIGHT, Toast, ToastDismissed, ToastTone,
-    WorkspaceModel, WorkspaceMutation,
+    ActionId, ActionMenu, ActionMenuItem, Activate, AppContext, Breadcrumb, BreadcrumbItem,
+    BreadcrumbTone, CommandPalette, CommandPaletteEvent, CommandPaletteItem, ConfirmDialog,
+    ConfirmIntent, ControlSize, DesktopShell, DialogToggled, DocumentId, Entity, FrameworkError,
+    Icon, IconButton, LanguageTag, LayoutBox, LengthSpec, MenuItemMark, MountedView, NodeStyle,
+    OverlayChanged, OverlayClosing, OverlayHost, PanelInsets, PopoverAlignment, PopoverPlacement,
+    Stack, TITLE_BAR_HEIGHT, Toast, ToastDismissed, ToastTone, WorkspaceModel, WorkspaceMutation,
 };
 use nana_ui::theme::{ThemeAppearance, space};
 use nana_ui::{
@@ -56,6 +58,10 @@ pub enum DesktopMessage {
     RequestConfirm(PendingConfirmAction),
     ConfirmPendingAction,
     CancelPendingAction,
+    OpenCommandPalette,
+    CloseCommandPalette,
+    CommandPaletteSearch(String),
+    CommandPaletteSelect(ActionId),
     DispatchAction(ActionId),
     SelectTab(WorkbenchTab),
     OpenActivityDetail {
@@ -328,6 +334,7 @@ pub struct MountedWorkbenchHandles {
     pub shell: Entity<DesktopShell>,
     pub toast: Entity<Toast>,
     pub confirm_dialog: Entity<ConfirmDialog>,
+    pub command_palette: Entity<CommandPalette>,
     pub targets: crate::target_ids::TargetRegistry,
 }
 
@@ -533,15 +540,17 @@ pub fn mount_workbench_view_with_handles(
     let targets = crate::target_ids::TargetRegistry::new();
     let provide_targets = targets.clone();
 
-    let (mounted, (breadcrumb, shell, toast, confirm_dialog)) = cx.mount_view_root(document, || {
-        provide(provide_targets);
-        let store = store(initial_state);
-        store_slot.set(Some(store));
+    let (mounted, (breadcrumb, shell, toast, confirm_dialog, command_palette)) =
+        cx.mount_view_root(document, || {
+            provide(provide_targets);
+            let store = store(initial_state);
+            store_slot.set(Some(store));
 
-        let breadcrumb_ref = entity_ref::<Breadcrumb>();
-        let shell_ref = entity_ref::<DesktopShell>();
-        let toast_ref = entity_ref::<Toast>();
-        let confirm_ref = entity_ref::<ConfirmDialog>();
+            let breadcrumb_ref = entity_ref::<Breadcrumb>();
+            let shell_ref = entity_ref::<DesktopShell>();
+            let toast_ref = entity_ref::<Toast>();
+            let confirm_ref = entity_ref::<ConfirmDialog>();
+            let palette_ref = entity_ref::<CommandPalette>();
 
         let sidebar_toggle = widget(
             IconButton::new(BuiltinIcon::Sidebar, "")
@@ -682,34 +691,68 @@ pub fn mount_workbench_view_with_handles(
             cx.dispatch_program_all(DesktopMessage::DismissToast);
         });
 
-        let confirm_dialog = crate::target_ids::bind_target(
-            widget(
-                ConfirmDialog::new("", "")
-                    .danger(true)
-                    .cancel_label("取消"),
-            )
-            .entity_ref(confirm_ref)
-            .open(move || store.confirm_open().get())
-            .bind(move |dialog| {
-                dialog.title = Arc::from(store.confirm_title().get());
-                dialog.message = Arc::from(store.confirm_message().get());
-                dialog.confirm_label = Some(Arc::from(store.confirm_action_label().get()));
-                dialog.danger = store.confirm_danger().get();
-            })
-            .on_cx(|_, intent: &ConfirmIntent, cx| match intent {
-                ConfirmIntent::Confirm { .. } => {
-                    cx.dispatch_program_all(DesktopMessage::ConfirmPendingAction);
-                }
-                ConfirmIntent::Cancel | ConfirmIntent::Secondary => {
-                    cx.dispatch_program_all(DesktopMessage::CancelPendingAction);
-                }
-            })
-            .on_cx(move |_, toggled: &DialogToggled, cx| {
-                if !toggled.open && store.confirm_open().get_untracked() {
-                    cx.dispatch_program_all(DesktopMessage::CancelPendingAction);
+        let confirm_dialog = widget(
+            ConfirmDialog::new("", "")
+                .danger(true)
+                .cancel_label("取消"),
+        )
+        .entity_ref(confirm_ref)
+        .open(move || store.confirm_open().get())
+        .bind(move |dialog| {
+            dialog.title = Arc::from(store.confirm_title().get());
+            dialog.message = Arc::from(store.confirm_message().get());
+            dialog.confirm_label = Some(Arc::from(store.confirm_action_label().get()));
+            dialog.danger = store.confirm_danger().get();
+        })
+        .cancel(crate::target_ids::bind_target(
+            button("取消").kind(ButtonKind::Ghost),
+            crate::target_ids::CONFIRM_DIALOG_CANCEL,
+        ))
+        .confirm(crate::target_ids::bind_target(
+            button(move || store.confirm_action_label().get()).kind(move || {
+                if store.confirm_danger().get() {
+                    ButtonKind::Danger
+                } else {
+                    ButtonKind::Primary
                 }
             }),
             crate::target_ids::CONFIRM_DIALOG_CONFIRM,
+        ))
+        .on_cx(|_, intent: &ConfirmIntent, cx| match intent {
+            ConfirmIntent::Confirm { .. } => {
+                cx.dispatch_program_all(DesktopMessage::ConfirmPendingAction);
+            }
+            ConfirmIntent::Cancel | ConfirmIntent::Secondary => {
+                cx.dispatch_program_all(DesktopMessage::CancelPendingAction);
+            }
+        })
+        .on_cx(move |_, toggled: &DialogToggled, cx| {
+            if !toggled.open && store.confirm_open().get_untracked() {
+                cx.dispatch_program_all(DesktopMessage::CancelPendingAction);
+            }
+        });
+
+        let command_palette = crate::target_ids::bind_target(
+            widget(
+                CommandPalette::new("命令面板", Vec::<CommandPaletteItem>::new())
+                    .placeholder("搜索命令、视图或操作")
+                    .empty_label("没有匹配的命令")
+                    .filtered_items(true),
+            )
+            .entity_ref(palette_ref)
+            .on_cx(|_, ev: &CommandPaletteEvent, cx| match ev {
+                CommandPaletteEvent::Search(query) => {
+                    cx.dispatch_program_all(DesktopMessage::CommandPaletteSearch(query.clone()));
+                }
+                CommandPaletteEvent::Select(action) => {
+                    cx.dispatch_program_all(DesktopMessage::CommandPaletteSelect(action.clone()));
+                }
+                CommandPaletteEvent::Dismiss => {
+                    cx.dispatch_program_all(DesktopMessage::CloseCommandPalette);
+                }
+                CommandPaletteEvent::Navigate(_) => {}
+            }),
+            crate::target_ids::COMMAND_PALETTE,
         );
 
         let mut shell_style = NodeStyle::default();
@@ -781,20 +824,38 @@ pub fn mount_workbench_view_with_handles(
         .primary(center_stage)
         .inspector(right_rail)
         .overlay(confirm_dialog)
+        .overlay(command_palette)
         .status(status_toast);
 
         with_refs(
             shell,
-            (breadcrumb_ref, shell_ref, toast_ref, confirm_ref),
+            (
+                breadcrumb_ref,
+                shell_ref,
+                toast_ref,
+                confirm_ref,
+                palette_ref,
+            ),
         )
     })?;
 
     let store = store_slot.get().expect("workbench store initialized");
     cx.flush_reactive()?;
-    cx.assemble_toast(toast)?;
-    if let Some(close_id) = find_toast_close_button(cx.world(), toast.stable_id()) {
-        targets.register(crate::target_ids::TOAST_DISMISS, close_id);
+    if let Some(overlay_id) = cx.read(shell, |s| s.overlay)? {
+        let overlay_host = Entity::<OverlayHost>::from_stable_id(overlay_id);
+        let palette_id = command_palette.stable_id();
+        cx.on(overlay_host, move |_, closing: &OverlayClosing, _| {
+            if closing.root == palette_id && store.command_palette_open().get_untracked() {
+                store.command_palette_open().set(false);
+            }
+        })?;
+        cx.on(overlay_host, move |_, changed: &OverlayChanged, _| {
+            if changed.active != Some(palette_id) && store.command_palette_open().get_untracked() {
+                store.command_palette_open().set(false);
+            }
+        })?;
     }
+    cx.assemble_toast(toast)?;
     cx.set_breadcrumb_items(breadcrumb, compute_breadcrumb_items(store))?;
     if initial_toast_visible {
         sync_toast_overlay(cx, shell, toast, store, false, DEFAULT_TOAST_VIEWPORT)?;
@@ -807,29 +868,7 @@ pub fn mount_workbench_view_with_handles(
         shell,
         toast,
         confirm_dialog,
+        command_palette,
         targets,
     })
-}
-
-fn find_toast_close_button(
-    world: &nana_ui::runtime::UiWorld,
-    root: StableNodeId,
-) -> Option<StableNodeId> {
-    let mut queue = std::collections::VecDeque::new();
-    queue.push_back(root);
-    while let Some(node_id) = queue.pop_front() {
-        if node_id != root
-            && world.accessibility(node_id).is_some_and(|a| {
-                a.role == AccessibilityRole::Button && a.label.as_deref() == Some("关闭提示")
-            })
-        {
-            return Some(node_id);
-        }
-        if let Some(node) = world.node(node_id) {
-            for child in node.children {
-                queue.push_back(child);
-            }
-        }
-    }
-    None
 }

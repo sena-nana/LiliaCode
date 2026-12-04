@@ -21,8 +21,8 @@ use lilia_platform::tray::SystemTrayHandle;
 use lilia_storage::LiliaDataPaths;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{
-    ActionRegistry, AppContext, Breadcrumb, ConfirmDialog, DesktopShell, DocumentId, Entity,
-    FrameworkError, MountedView, Toast,
+    ActionRegistry, AppContext, Breadcrumb, CommandPalette, ConfirmDialog, DesktopShell,
+    DocumentId, Entity, FrameworkError, Keymap, MountedView, Toast,
 };
 use nana_ui::theme::{CompiledTheme, ThemeAppearance, builtin_theme_arc};
 use nana_ui::{
@@ -33,7 +33,7 @@ use nana_ui_platform::host::WindowCommand;
 use nana_ui_platform::{FileDragKind, InputPayload, PointerPhase, WindowEvent, WindowId};
 use thiserror::Error;
 
-use crate::actions::{ACTION_OPEN_PROJECT, build_action_registry};
+use crate::actions::{ACTION_OPEN_PROJECT, build_action_keymap, build_action_registry};
 use crate::store::{WorkbenchStore, WorkbenchStoreStoreFields};
 use crate::view::{
     DesktopMessage, PendingConfirmAction, mount_workbench_view_with_handles, sync_toast_overlay,
@@ -71,11 +71,13 @@ struct ResolvedSelection {
 pub struct WindowSession {
     pub store: Store<WorkbenchStore>,
     pub registry: ActionRegistry,
+    pub keymap: Keymap,
     pub mounted: MountedView,
     pub breadcrumb: Entity<Breadcrumb>,
     pub shell: Entity<DesktopShell>,
     pub toast: Entity<Toast>,
     pub confirm_dialog: Entity<ConfirmDialog>,
+    pub command_palette: Entity<CommandPalette>,
     pub targets: crate::target_ids::TargetRegistry,
 }
 
@@ -233,6 +235,7 @@ impl LiliaDesktopApp {
         let initial_state = self.build_initial_store()?;
         let handles = mount_workbench_view_with_handles(cx, document, initial_state)?;
         let registry = build_action_registry();
+        let keymap = build_action_keymap();
         let initial_toast_state = (
             handles.store.toast_visible().get_untracked(),
             handles.store.toast_revision().get_untracked(),
@@ -244,11 +247,13 @@ impl LiliaDesktopApp {
             WindowSession {
                 store: handles.store,
                 registry,
+                keymap,
                 mounted: handles.mounted,
                 breadcrumb: handles.breadcrumb,
                 shell: handles.shell,
                 toast: handles.toast,
                 confirm_dialog: handles.confirm_dialog,
+                command_palette: handles.command_palette,
                 targets: handles.targets,
             },
         );
@@ -365,11 +370,17 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         action: PendingConfirmAction,
     ) -> Result<(), DesktopError> {
+        let palette_open = self
+            .windows
+            .get(&window_id)
+            .is_some_and(|session| session.store.command_palette_open().get_untracked());
+        if palette_open {
+            let _ = self.close_command_palette(window_id, cx);
+        }
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
-        let confirm_dialog = session.confirm_dialog;
         let (title, message, action_label) = confirm_copy_for_action(&action);
         self.pending_confirm_action = Some(action);
         store.confirm_title().set(title);
@@ -378,7 +389,6 @@ impl LiliaDesktopApp {
         store.confirm_danger().set(true);
         store.confirm_open().set(true);
         cx.flush_reactive()?;
-        cx.assemble_confirm_dialog(confirm_dialog)?;
         Ok(())
     }
 
@@ -862,6 +872,18 @@ impl ApplicationState for LiliaDesktopApp {
             DesktopMessage::RequestConfirm(action) => self.request_confirm(window_id, cx, action),
             DesktopMessage::ConfirmPendingAction => self.confirm_pending_action(window_id, cx),
             DesktopMessage::CancelPendingAction => self.cancel_pending_action(window_id, cx),
+            DesktopMessage::OpenCommandPalette => {
+                self.open_command_palette(window_id, cx).map(|_| ())
+            }
+            DesktopMessage::CloseCommandPalette => {
+                self.close_command_palette(window_id, cx).map(|_| ())
+            }
+            DesktopMessage::CommandPaletteSearch(query) => {
+                self.search_command_palette(window_id, cx, &query)
+            }
+            DesktopMessage::CommandPaletteSelect(action) => {
+                self.select_command_palette_action(window_id, cx, Some(context), &action)
+            }
             DesktopMessage::DispatchAction(action) => {
                 if action.as_str() == ACTION_OPEN_PROJECT {
                     context.dispatch(DesktopMessage::PickProjectFolder);

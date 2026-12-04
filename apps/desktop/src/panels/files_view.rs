@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -7,17 +8,18 @@ use nana_ui::runtime::view::{
     status_badge, text_input, tree_view, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, HighlightRequest, LengthSpec, PathText, ScrollAxes,
-    ScrollView, SelectionGesture, SelectionState, SemanticColorRole, SplitPane, SplitPaneModel,
-    Stack, StatusTone, Text, TextArea, TextChanged, TextSubmitted, Toolbar, TreeNode,
-    TreeSelectionRequested, TreeViewEvent, WhiteSpaceSpec,
+    Activate, AlignSpec, Button, ControlSize, HighlightRequest, LengthSpec, PathText,
+    SelectionGesture, SelectionState, SemanticColorRole, SplitPane, SplitPaneModel, Stack,
+    StatusTone, Text, TextArea, TextChanged, TextDiagnosticSeverity, TextDiagnosticSpan,
+    TextSubmitted, Toolbar, TreeNode, TreeSelectionRequested, TreeViewEvent,
 };
-use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole, space};
+use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
 use nana_ui::{ButtonKind, SplitAxis};
 
 use crate::panels::vertical_fill_scroll;
 use crate::store::{
-    LspDiagnosticRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkspaceFileEntryRow,
+    LspDiagnosticRow, LspDiagnosticRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkspaceFileEntryRow,
 };
 use crate::view::{DesktopMessage, PendingConfirmAction};
 
@@ -100,9 +102,10 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
         move || store.new_file_form_open().get(),
         move || {
             widget(
-                Stack::bar(space::SM)
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Sm)
                     .align(AlignSpec::Center)
-                    .padding_xy(space::XXXL, space::SM)
+                    .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
                     .surface(SemanticColorRole::Subtle)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -152,8 +155,9 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     "未扫描到可展示的工作区文件，可点击右上角“新建文件”或“刷新文件”。"
                 };
                 return widget(
-                    Stack::fill_column(space::SM)
-                        .padding(space::XXXL)
+                    Stack::fill_column(0.0)
+                        .gap_step(SpacingStep::Sm)
+                        .padding_step(SpacingStep::Xxxl, SpacingStep::Xxxl)
                         .min_width(LengthSpec::Px(0.0)),
                 )
                 .children(
@@ -171,7 +175,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 let tree_content = widget(
                     Stack::column(0.0)
                         .width(LengthSpec::Fill)
-                        .padding_xy(space::XL, space::LG)
+                        .padding_step(SpacingStep::Xl, SpacingStep::Lg)
                         .min_width(LengthSpec::Px(0.0)),
                 )
                 .children(tree_el);
@@ -281,8 +285,9 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
         move |(selected_path, readonly, truncated, language)| {
             if selected_path.is_empty() {
                 return widget(
-                    Stack::fill_column(space::SM)
-                        .padding(space::XXXL)
+                    Stack::fill_column(0.0)
+                        .gap_step(SpacingStep::Sm)
+                        .padding_step(SpacingStep::Xxxl, SpacingStep::Xxxl)
                         .min_width(LengthSpec::Px(0.0)),
                 )
                 .children(
@@ -298,10 +303,11 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
             let delete_target = selected_path.clone();
             let lang_label = language.clone();
             let editor_header = widget(
-                Stack::bar(space::XS)
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Xs)
                     .wrap(true)
                     .align(AlignSpec::Center)
-                    .padding_xy(space::XXXL, space::LG)
+                    .padding_step(SpacingStep::Xxxl, SpacingStep::Lg)
                     .min_width(LengthSpec::Px(0.0)),
             )
             .children((
@@ -355,86 +361,74 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                 }),
             ));
 
-            let content_body = if *readonly || *truncated {
-                let mut code_text = Text::new("")
-                    .role(TypeRole::Meta)
-                    .color(SemanticColorRole::Text);
-                {
-                    let layout = Arc::make_mut(&mut code_text.style.layout);
-                    layout.white_space = WhiteSpaceSpec::Pre;
-                    layout.text_ext.font_family = Some(String::from("monospace"));
-                }
-                let code_card = widget(
-                    Stack::column(0.0)
-                        .width(LengthSpec::Fill)
-                        .padding_xy(space::XXXL, space::XL)
-                        .surface(SemanticColorRole::Surface)
-                        .border(SemanticColorRole::BorderSoft, HAIRLINE)
-                        .radius(RadiusTier::Md)
-                        .min_width(LengthSpec::Px(0.0)),
-                )
-                .children(widget(code_text).value(move || store.selected_file_content().get()));
+            let is_readonly = *readonly || *truncated;
+            let mut editor = TextArea::new("")
+                .accessible_name(if is_readonly {
+                    "文件内容只读预览"
+                } else {
+                    "文件内容编辑器"
+                })
+                .read_only(is_readonly)
+                .line_numbers(true)
+                .code_editor(true)
+                .occurrence_highlight(true);
+            if !language.is_empty() {
+                editor.highlight = Some(HighlightRequest::highlight(language.as_str()));
+            }
+            {
+                let layout = editor.style.layout_mut();
+                layout.width = Some(LengthSpec::Fill);
+                layout.height = Some(LengthSpec::Fill);
+                layout.min_width = Some(LengthSpec::Px(0.0));
+                layout.min_height = Some(LengthSpec::Px(EDITOR_MIN_HEIGHT_PX));
+                layout.flex_grow = Some(1.0);
+                layout.flex_shrink = Some(1.0);
+                layout.text_ext.font_family = Some(String::from("monospace"));
+            }
 
-                let scroll_inner = widget(
-                    Stack::column(0.0)
-                        .width(LengthSpec::Shrink)
-                        .min_width(LengthSpec::Percent(100.0))
-                        .padding(space::XXXL),
-                )
-                .children(code_card);
-
-                let preview_scroll = ScrollView::new(ScrollAxes::Both)
-                    .label("文件内容只读预览")
-                    .with_layout(|layout| {
-                        layout.width = Some(LengthSpec::Fill);
-                        layout.height = Some(LengthSpec::Fill);
-                        layout.min_width = Some(LengthSpec::Px(0.0));
-                        layout.min_height = Some(LengthSpec::Px(0.0));
-                        layout.flex_grow = Some(1.0);
-                        layout.flex_shrink = Some(1.0);
-                        layout.allow_shrink = true;
-                    });
-                widget(preview_scroll).children(scroll_inner).into_any()
-            } else {
-                let mut editor = TextArea::new("")
-                    .accessible_name("文件内容编辑器")
-                    .line_numbers(true)
-                    .code_editor(true)
-                    .occurrence_highlight(true);
-                if !language.is_empty() {
-                    editor.highlight = Some(HighlightRequest::highlight(language.as_str()));
+            let diag_path = selected_path.clone();
+            let bind_diagnostics = move |ta: &mut TextArea| {
+                let rows = store.lsp_diagnostics().get();
+                let content = store.selected_file_content().get();
+                let normalized: Cow<'_, str> = if content.contains("\r\n") {
+                    Cow::Owned(content.replace("\r\n", "\n"))
+                } else {
+                    Cow::Borrowed(content.as_str())
+                };
+                let next = map_lsp_diagnostics_for_file(&diag_path, &normalized, &rows);
+                if ta.diagnostics.as_ref() != next.as_ref() {
+                    ta.diagnostics = next;
                 }
-                {
-                    let layout = Arc::make_mut(&mut editor.style.layout);
-                    layout.width = Some(LengthSpec::Fill);
-                    layout.height = Some(LengthSpec::Fill);
-                    layout.min_width = Some(LengthSpec::Px(0.0));
-                    layout.min_height = Some(LengthSpec::Px(EDITOR_MIN_HEIGHT_PX));
-                    layout.flex_grow = Some(1.0);
-                    layout.flex_shrink = Some(1.0);
-                    layout.text_ext.font_family = Some(String::from("monospace"));
-                }
-
-                widget(
-                    Stack::fill_column(0.0)
-                        .padding_xy(space::XL, space::LG)
-                        .min_width(LengthSpec::Px(0.0))
-                        .min_height(LengthSpec::Px(0.0)),
-                )
-                .children(widget(editor).model(store.selected_file_content()).on_cx(
-                    |_, _: &TextChanged, cx| {
-                        cx.dispatch_program_all(DesktopMessage::MarkWorkspaceFileDirty);
-                    },
-                ))
-                .into_any()
             };
+
+            let content_body = widget(
+                Stack::fill_column(0.0)
+                    .padding_step(SpacingStep::Xl, SpacingStep::Lg)
+                    .min_width(LengthSpec::Px(0.0))
+                    .min_height(LengthSpec::Px(0.0)),
+            )
+            .children(if is_readonly {
+                widget(editor)
+                    .value(store.selected_file_content())
+                    .bind(bind_diagnostics)
+                    .into_any()
+            } else {
+                widget(editor)
+                    .model(store.selected_file_content())
+                    .bind(bind_diagnostics)
+                    .on_cx(|_, _: &TextChanged, cx| {
+                        cx.dispatch_program_all(DesktopMessage::MarkWorkspaceFileDirty);
+                    })
+                    .into_any()
+            });
 
             let diagnostics_section = when(
                 move || !store.lsp_diagnostics().is_empty(),
                 move || {
                     widget(
-                        Stack::column(space::XS)
-                            .padding_xy(space::XXXL, space::SM)
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
                             .surface(SemanticColorRole::Subtle)
                             .min_width(LengthSpec::Px(0.0)),
                     )
@@ -452,7 +446,8 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                             })
                             .each(|diag| {
                                 widget(
-                                    Stack::bar(space::XS)
+                                    Stack::bar(0.0)
+                                        .gap_step(SpacingStep::Xs)
                                         .wrap(true)
                                         .align(AlignSpec::Center)
                                         .min_width(LengthSpec::Px(0.0)),
@@ -482,7 +477,11 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                                     ),
                                 ))
                             })
-                            .gap(space::XXS),
+                            .container(widget(
+                                Stack::column(0.0)
+                                    .gap_step(SpacingStep::Xxs)
+                                    .min_width(LengthSpec::Px(0.0)),
+                            )),
                     ))
                 },
             );
@@ -597,4 +596,109 @@ fn file_icon_for_name(name: &str) -> nana_ui::Icon {
     } else {
         tabler::FILE
     }
+}
+
+fn normalize_diag_path(path: &str) -> String {
+    let replaced = path.trim().replace('\\', "/");
+    replaced
+        .strip_prefix("./")
+        .unwrap_or(&replaced)
+        .to_owned()
+}
+
+fn diagnostic_paths_match(diag_path: &str, selected_path: &str) -> bool {
+    let selected = normalize_diag_path(selected_path);
+    if selected.is_empty() {
+        return false;
+    }
+    let diag = normalize_diag_path(diag_path);
+    if diag == selected {
+        return true;
+    }
+    if diag.starts_with("file://") {
+        return diag
+            .strip_suffix(&selected)
+            .is_some_and(|prefix| prefix.ends_with('/'));
+    }
+    false
+}
+
+fn diagnostic_severity(label: &str) -> TextDiagnosticSeverity {
+    match label {
+        "错误" => TextDiagnosticSeverity::Error,
+        "警告" => TextDiagnosticSeverity::Warning,
+        "提示" => TextDiagnosticSeverity::Information,
+        _ => TextDiagnosticSeverity::Hint,
+    }
+}
+
+/// Converts 1-based LSP `(line, character)` coordinates into UTF-8 `(offset, length)`
+/// byte offsets expected by NanaUI [`TextDiagnosticSpan`].
+pub fn lsp_position_to_byte_span(text: &str, line_1based: u32, col_1based: u32) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let target_line = usize::try_from(line_1based.saturating_sub(1)).unwrap_or(usize::MAX);
+    let target_utf16_col = usize::try_from(col_1based.saturating_sub(1)).unwrap_or(usize::MAX);
+
+    let mut line_start_byte = 0usize;
+    for (idx, raw_line) in text.split('\n').enumerate() {
+        let line_str = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if idx == target_line {
+            let mut utf16_pos = 0usize;
+            let mut col_byte = line_str.len();
+            for (byte_idx, ch) in line_str.char_indices() {
+                if utf16_pos >= target_utf16_col {
+                    col_byte = byte_idx;
+                    break;
+                }
+                utf16_pos += ch.len_utf16();
+            }
+
+            if col_byte < line_str.len() {
+                let rest = &line_str[col_byte..];
+                let first = rest.chars().next().expect("non-empty slice");
+                let length = if first.is_alphanumeric() || first == '_' {
+                    rest.char_indices()
+                        .take_while(|&(_, ch)| ch.is_alphanumeric() || ch == '_')
+                        .last()
+                        .map(|(i, ch)| i + ch.len_utf8())
+                        .unwrap_or(first.len_utf8())
+                } else {
+                    first.len_utf8()
+                };
+                return (line_start_byte + col_byte, length);
+            }
+
+            if let Some((last_idx, last_ch)) = line_str.char_indices().next_back() {
+                return (line_start_byte + last_idx, last_ch.len_utf8());
+            }
+            let len = usize::from(line_start_byte < text.len());
+            return (line_start_byte, len);
+        }
+        line_start_byte = line_start_byte.saturating_add(raw_line.len() + 1);
+    }
+
+    if let Some((last_idx, last_ch)) = text.char_indices().next_back() {
+        (last_idx, last_ch.len_utf8())
+    } else {
+        (0, 0)
+    }
+}
+
+pub fn map_lsp_diagnostics_for_file(
+    selected_path: &str,
+    text: &str,
+    rows: &[LspDiagnosticRow],
+) -> Arc<[TextDiagnosticSpan]> {
+    let spans: Vec<TextDiagnosticSpan> = rows
+        .iter()
+        .filter(|row| diagnostic_paths_match(&row.path, selected_path))
+        .map(|row| {
+            let (offset, length) = lsp_position_to_byte_span(text, row.line, row.character);
+            TextDiagnosticSpan::new(offset, length, diagnostic_severity(&row.severity))
+                .with_message(row.message.clone())
+        })
+        .collect();
+    Arc::from(spans)
 }

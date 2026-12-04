@@ -328,8 +328,8 @@ fn offscreen_snapshots_render_browser_and_remote_settings_in_light_and_dark_them
             initial.browser_host_requests = vec![crate::store::BrowserHostRequestRow {
                 id: 7,
                 scope_label: String::from("proj-demo:task-demo:tab-1"),
-                kind_label: String::from("Download"),
-                detail: String::from("File: report.pdf"),
+                kind_label: String::from("下载"),
+                detail: String::from("文件: report.pdf"),
                 lifecycle: 1,
                 page_version: 3,
             }];
@@ -1493,9 +1493,14 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
             let (_mounted, _store) =
                 mount_workbench_view(document.context_mut(), doc_id, themed).expect("mount");
             let viewport = LayoutViewport::new(size.width as f32, size.height as f32);
-            for _ in 0..3 {
+            for step in 0..3 {
                 document.context_mut().flush_reactive().expect("flush");
                 document.flush(viewport, &mut shaper).expect("layout");
+                if step == 1 {
+                    document
+                        .context_mut()
+                        .advance_animations(std::time::Duration::from_secs(1));
+                }
             }
             let bg = document
                 .context()
@@ -1712,8 +1717,8 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
     browser_store.browser_host_requests = vec![crate::store::BrowserHostRequestRow {
         id: 7,
         scope_label: String::from("proj-1:task-1:tab-1"),
-        kind_label: String::from("Download"),
-        detail: String::from("File: report.pdf"),
+        kind_label: String::from("下载"),
+        detail: String::from("文件: report.pdf"),
         lifecycle: 1,
         page_version: 2,
     }];
@@ -1822,9 +1827,14 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
             let (_mounted, _store) =
                 mount_workbench_view(document.context_mut(), doc_id, themed).expect("mount");
             let viewport = LayoutViewport::new(size.width as f32, size.height as f32);
-            for _ in 0..3 {
+            for step in 0..3 {
                 document.context_mut().flush_reactive().expect("flush");
                 document.flush(viewport, &mut shaper).expect("layout");
+                if step == 1 {
+                    document
+                        .context_mut()
+                        .advance_animations(std::time::Duration::from_secs(1));
+                }
             }
             let bg = document
                 .context()
@@ -2402,7 +2412,15 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     host.validate_accessibility(WindowId::PRIMARY)
         .expect("accessibility tree with visible toast must satisfy NanaUI contract");
 
-    click_registered_target(&mut host, target_ids::TOAST_DISMISS);
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            role: Some(String::from("button")),
+            label: Some(String::from("关闭提示")),
+            ..Default::default()
+        },
+    )
+    .expect("click toast close button");
     settle_host(&mut host, 12);
     {
         let program = host.program();
@@ -2912,4 +2930,594 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         stats_13.mean_luma,
         stats_12.mean_luma
     );
+}
+
+#[test]
+fn offscreen_snapshots_stage1_components_in_light_and_dark_themes() {
+    let probe = gpu_probe();
+    assert!(
+        probe.available,
+        "offscreen GPU adapter unavailable: {}",
+        probe.reason.as_deref().unwrap_or("unknown reason")
+    );
+
+    let mut snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots");
+    let size = Size::new(1280, 800);
+    let out_dir = std::env::var_os("LILIA_STAGE1_SNAPSHOT_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = &out_dir {
+        std::fs::create_dir_all(dir).expect("create stage1 snapshot dir");
+    }
+
+    // Case 1: Long Diff inside DiffView without nested ScrollView
+    let mut long_diff_store = populated_sample_store();
+    long_diff_store.active_tab = crate::store::WorkbenchTab::Diff;
+    long_diff_store.inspector_visible = true;
+    long_diff_store.inspector_width_px = 640;
+    long_diff_store.active_right_panel = crate::store::WorkbenchTab::Diff;
+    long_diff_store.git_is_repo = true;
+    long_diff_store.git_branch = String::from("feat/stage1");
+    long_diff_store.git_entries = vec![crate::store::GitStatusEntryRow {
+        id: String::from("unstaged:src/diff_target.rs"),
+        bucket: String::from("Unstaged"),
+        path: String::from("src/diff_target.rs"),
+    }];
+    let hunk1_lines: Vec<crate::store::DiffLineRow> = (1..=45)
+        .map(|i| crate::store::DiffLineRow {
+            id: format!("h1-{i}"),
+            kind: if i % 3 == 0 {
+                String::from("added")
+            } else if i % 5 == 0 {
+                String::from("removed")
+            } else {
+                String::from("context")
+            },
+            prefix: String::from(if i % 3 == 0 {
+                "+"
+            } else if i % 5 == 0 {
+                "-"
+            } else {
+                " "
+            }),
+            text: format!("let stage1_line_{i} = process_item({i});"),
+        })
+        .collect();
+    let hunk2_lines: Vec<crate::store::DiffLineRow> = (46..=85)
+        .map(|i| crate::store::DiffLineRow {
+            id: format!("h2-{i}"),
+            kind: if i % 2 == 0 {
+                String::from("added")
+            } else {
+                String::from("context")
+            },
+            prefix: String::from(if i % 2 == 0 { "+" } else { " " }),
+            text: format!("verify_invariant({i});"),
+        })
+        .collect();
+    long_diff_store.diff_files = vec![crate::store::DiffFileRow {
+        path: String::from("src/diff_target.rs"),
+        is_binary: false,
+        hunk_count: 2,
+        hunks: vec![
+            crate::store::DiffHunkRow {
+                id: String::from("h1"),
+                header: String::from("@@ -1,45 +1,45 @@"),
+                lines: hunk1_lines,
+            },
+            crate::store::DiffHunkRow {
+                id: String::from("h2"),
+                header: String::from("@@ -60,40 +60,40 @@"),
+                lines: hunk2_lines,
+            },
+        ],
+    }];
+
+    // Case 2: Files readonly/truncated TextArea + LSP Diagnostics
+    let mut files_diag_store = populated_sample_store();
+    files_diag_store.active_tab = crate::store::WorkbenchTab::Files;
+    files_diag_store.inspector_visible = true;
+    files_diag_store.inspector_width_px = 640;
+    files_diag_store.active_right_panel = crate::store::WorkbenchTab::Files;
+    files_diag_store.workspace_files = vec![crate::store::WorkspaceFileEntryRow {
+        path: String::from("src/main.rs"),
+        name: String::from("main.rs"),
+        parent_path: String::new(),
+        is_dir: false,
+        depth: 0,
+    }];
+    files_diag_store.selected_file_path = String::from("src/main.rs");
+    files_diag_store.selected_file_language = String::from("rust");
+    files_diag_store.selected_file_readonly = true;
+    files_diag_store.selected_file_truncated = true;
+    files_diag_store.selected_file_content = String::from(
+        "fn main() {\n    let broken_symbol = missing_fn();\n    let warning_val = 42;\n}\n",
+    );
+    files_diag_store.lsp_diagnostics = vec![
+        crate::store::LspDiagnosticRow {
+            path: String::from("src/main.rs"),
+            line: 2,
+            character: 25,
+            severity: String::from("错误"),
+            message: String::from("cannot find function `missing_fn`"),
+        },
+        crate::store::LspDiagnosticRow {
+            path: String::from("src/main.rs"),
+            line: 3,
+            character: 9,
+            severity: String::from("警告"),
+            message: String::from("unused variable: `warning_val`"),
+        },
+    ];
+
+    // Case 3: AskUser + Streaming NativeMarkdown + Composer Autocomplete Popover
+    let mut conv_store = populated_sample_store();
+    conv_store.is_generating = true;
+    conv_store.generating_task_id = String::from("task-demo");
+    conv_store.streaming_reply_text =
+        String::from("## 正在生成方案\n\n- 保持 `NativeMarkdown` 节点稳定\n- 选择下方选项继续");
+    conv_store.draft_prompt = String::from("/");
+    conv_store.composer_popup_selected = 1;
+    conv_store.pending_ask_users = vec![crate::store::AskUserCardRow {
+        session_id: String::from("sess-1"),
+        turn_id: String::from("turn-1"),
+        version: 1,
+        interaction_id: String::from("ask-stage1"),
+        prompt: String::from("确认 Stage 1 构建选项"),
+        questions: vec![crate::store::AskUserQuestionRow {
+            id: String::from("q1"),
+            question: String::from("目标运行模式"),
+            options: vec![
+                crate::store::AskUserOptionRow {
+                    label: String::from("快速检查"),
+                    description: String::from("cargo check"),
+                    value: String::from("check"),
+                },
+                crate::store::AskUserOptionRow {
+                    label: String::from("完整测试"),
+                    description: String::from("cargo test"),
+                    value: String::from("test"),
+                },
+            ],
+            multi_select: false,
+            allow_free_text: true,
+        }],
+    }];
+    conv_store.ask_user_selected = vec![String::from("ask-stage1::q1::check")];
+
+    // Case 4: Terminal ANSI 16 colors in Light & Dark themes
+    let mut term_ansi_store = populated_sample_store();
+    term_ansi_store.active_tab = crate::store::WorkbenchTab::Terminal;
+    term_ansi_store.inspector_visible = true;
+    term_ansi_store.inspector_width_px = 640;
+    term_ansi_store.active_right_panel = crate::store::WorkbenchTab::Terminal;
+    term_ansi_store.terminal_subtab = String::from("interactive");
+    term_ansi_store.pty_tabs = vec![crate::store::PtyTabRow {
+        session_id: String::from("pty-ansi"),
+        title: String::from("ansi-palette"),
+        cwd: String::from("G:\\LiliaCode"),
+        shell: String::from("pwsh.exe"),
+        alive: true,
+    }];
+    term_ansi_store.active_pty_id = String::from("pty-ansi");
+    term_ansi_store.pty_output_text = String::from(
+        "\x1b[30mBLK \x1b[31mRED \x1b[32mGRN \x1b[33mYLW \x1b[34mBLU \x1b[35mMAG \x1b[36mCYN \x1b[37mWHT\x1b[0m\r\n\
+         \x1b[90mBBLK \x1b[91mBRED \x1b[92mBGRN \x1b[93mBYLW \x1b[94mBBLU \x1b[95mBMAG \x1b[96mBCYN \x1b[97mBWHT\x1b[0m\r\n",
+    );
+
+    let cases = [
+        ("stage1-diff-long", long_diff_store),
+        ("stage1-files-readonly-diag", files_diag_store),
+        ("stage1-ask-stream-autocomplete", conv_store),
+        ("stage1-terminal-ansi16", term_ansi_store),
+    ];
+
+    for (case_idx, (prefix, base_store)) in cases.iter().enumerate() {
+        let mut pair = Vec::new();
+        for (theme_idx, (theme_name, appearance)) in [
+            ("light", ThemeAppearance::Light),
+            ("dark", ThemeAppearance::Dark),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let doc_id = DocumentId::new(1520 + (case_idx * 4 + theme_idx) as u64).expect("doc id");
+            let mut document = RuntimeDocument::new(doc_id);
+            document
+                .context_mut()
+                .set_theme_tokens(builtin_theme_arc(appearance))
+                .expect("install theme");
+            let mut shaper = NanaTextShaper::default();
+            let mut themed = base_store.clone();
+            themed.theme_name = theme_name.to_owned();
+            let (_mounted, _store) =
+                mount_workbench_view(document.context_mut(), doc_id, themed).expect("mount");
+            let viewport = LayoutViewport::new(size.width as f32, size.height as f32);
+            for step in 0..3 {
+                document.context_mut().flush_reactive().expect("flush");
+                document.flush(viewport, &mut shaper).expect("layout");
+                if step == 1 {
+                    document
+                        .context_mut()
+                        .advance_animations(std::time::Duration::from_secs(1));
+                }
+            }
+            let bg = document
+                .context()
+                .world()
+                .style_model()
+                .color(nana_ui::runtime::SemanticColorRole::Background);
+            let clear = [bg.r, bg.g, bg.b, bg.a];
+            if let Some(dir) = &out_dir {
+                let filename = format!("{prefix}-{theme_name}.png");
+                let written = nana_ui_devtools::offscreen::write_scene(
+                    &mut snapshots,
+                    dir,
+                    &filename,
+                    document.scene(),
+                    size,
+                    clear,
+                    None,
+                    None,
+                )
+                .expect("write Stage 1 snapshot PNG");
+                assert!(written.is_file());
+            }
+            let image = snapshots
+                .paint_image(document.scene(), size, clear, None, None)
+                .expect("paint Stage 1 snapshot");
+            let pixels = image.pixels();
+            assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);
+            let first = &pixels[..4];
+            assert!(
+                pixels.as_chunks::<4>().0.iter().any(|px| px != first),
+                "{prefix}-{theme_name} produced uniform flat pixels"
+            );
+            pair.push(pixels.to_vec());
+        }
+        assert_ne!(
+            pair[0], pair[1],
+            "{prefix} Light and Dark snapshots must differ visually"
+        );
+    }
+}
+
+#[test]
+fn stage2_offscreen_snapshots_light_and_dark_all_pass() {
+    use nana_ui::theme::builtin_theme_arc;
+
+    let probe = gpu_probe();
+    assert!(
+        probe.available,
+        "offscreen GPU adapter unavailable: {}",
+        probe.reason.as_deref().unwrap_or("unknown reason")
+    );
+
+    let out_dir = std::env::var_os("LILIA_STAGE2_SNAPSHOT_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = &out_dir {
+        std::fs::create_dir_all(dir).expect("create stage2 snapshot dir");
+    }
+    let mut snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots renderer");
+    let size = Size::new(1280, 800);
+
+    // Case 1: Settings WebSearch (Select control + SettingsGroup::footer)
+    let mut web_search_store = populated_sample_store();
+    web_search_store.active_tab = crate::store::WorkbenchTab::Settings;
+    web_search_store.active_settings_section = crate::store::SettingsSection::WebSearch;
+    web_search_store.web_search_provider = String::from("tavily");
+
+    // Case 2: Settings Automations (NumberInput unit, TextArea, Switch a11y, footer)
+    let mut auto_store = populated_sample_store();
+    auto_store.active_tab = crate::store::WorkbenchTab::Settings;
+    auto_store.active_settings_section = crate::store::SettingsSection::Automations;
+    auto_store.automations.push(crate::store::AutomationItemRow {
+        id: String::from("auto-stage2"),
+        name: String::from("每日质量巡检"),
+        prompt: String::from("运行 cargo xtask verify 并汇报结果"),
+        interval_secs: 3600,
+        enabled: true,
+        last_run_label: String::from("上次执行：今天 09:00"),
+    });
+
+    // Case 3: Sidebar AncestorActive + Flat Composer TextArea + InteractionRequestCard
+    let mut conv_stage2 = populated_sample_store();
+    conv_stage2.sidebar_visible = true;
+    conv_stage2.projects = vec![crate::store::ProjectRow {
+        id: String::from("proj-demo"),
+        name: String::from("LiliaCode"),
+        workspace_path: String::from("G:\\LiliaCode"),
+    }];
+    conv_stage2.tasks = vec![crate::store::TaskRow {
+        id: String::from("task-demo"),
+        project_id: String::from("proj-demo"),
+        title: String::from("Stage 2 Alignment"),
+        status: String::from("idle"),
+    }];
+    conv_stage2.active_project_id = String::from("proj-demo");
+    conv_stage2.active_task_id = String::from("task-demo");
+    conv_stage2.draft_prompt = String::from("检查扁平化输入框与无重复标题卡片");
+
+    // Case 4: ConfirmDialog + Toast visible
+    let mut modal_store = populated_sample_store();
+    modal_store.confirm_open = true;
+    modal_store.confirm_title = String::from("确认删除会话");
+    modal_store.confirm_message = String::from("删除后将移除本地会话记录。");
+    modal_store.confirm_action_label = String::from("删除会话");
+    modal_store.confirm_danger = true;
+    modal_store.toast_visible = true;
+    modal_store.toast_tone = String::from("warning");
+    modal_store.toast_message = String::from("请确认危险操作");
+
+    let cases = [
+        ("stage2-settings-websearch", web_search_store),
+        ("stage2-settings-automations", auto_store),
+        ("stage2-sidebar-composer-card", conv_stage2),
+        ("stage2-confirm-and-toast", modal_store),
+    ];
+
+    for (case_idx, (prefix, base_store)) in cases.iter().enumerate() {
+        let mut pair = Vec::new();
+        for (theme_idx, (theme_name, appearance)) in [
+            ("light", ThemeAppearance::Light),
+            ("dark", ThemeAppearance::Dark),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let doc_id = DocumentId::new(1560 + (case_idx * 4 + theme_idx) as u64).expect("doc id");
+            let mut document = RuntimeDocument::new(doc_id);
+            document
+                .context_mut()
+                .set_theme_tokens(builtin_theme_arc(appearance))
+                .expect("install theme");
+            let mut shaper = NanaTextShaper::default();
+            let mut themed = base_store.clone();
+            themed.theme_name = theme_name.to_owned();
+            let (_mounted, _store) =
+                mount_workbench_view(document.context_mut(), doc_id, themed).expect("mount");
+            let viewport = LayoutViewport::new(size.width as f32, size.height as f32);
+            for step in 0..3 {
+                document.context_mut().flush_reactive().expect("flush");
+                document.flush(viewport, &mut shaper).expect("layout");
+                if step == 1 {
+                    document
+                        .context_mut()
+                        .advance_animations(std::time::Duration::from_secs(1));
+                }
+            }
+            let bg = document
+                .context()
+                .world()
+                .style_model()
+                .color(nana_ui::runtime::SemanticColorRole::Background);
+            let clear = [bg.r, bg.g, bg.b, bg.a];
+            if let Some(dir) = &out_dir {
+                let filename = format!("{prefix}-{theme_name}.png");
+                let written = nana_ui_devtools::offscreen::write_scene(
+                    &mut snapshots,
+                    dir,
+                    &filename,
+                    document.scene(),
+                    size,
+                    clear,
+                    None,
+                    None,
+                )
+                .expect("write Stage 2 snapshot PNG");
+                assert!(written.is_file());
+            }
+            let image = snapshots
+                .paint_image(document.scene(), size, clear, None, None)
+                .expect("paint Stage 2 snapshot");
+            let pixels = image.pixels();
+            assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);
+            let first = &pixels[..4];
+            assert!(
+                pixels.as_chunks::<4>().0.iter().any(|px| px != first),
+                "{prefix}-{theme_name} produced uniform flat pixels"
+            );
+            pair.push(pixels.to_vec());
+        }
+        assert_ne!(
+            pair[0], pair[1],
+            "{prefix} Light and Dark snapshots must differ visually"
+        );
+    }
+}
+
+#[test]
+fn stage3_offscreen_snapshots_light_and_dark_all_pass() {
+    let probe = gpu_probe();
+    assert!(
+        probe.available,
+        "offscreen GPU adapter unavailable: {}",
+        probe.reason.as_deref().unwrap_or("unknown reason")
+    );
+
+    let mut snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots renderer");
+    let size = Size::new(1280, 800);
+    let out_dir = std::env::var_os("LILIA_STAGE3_SNAPSHOT_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = &out_dir {
+        std::fs::create_dir_all(dir).expect("create Stage 3 snapshot directory");
+    }
+
+    let snap_dir = tempfile::tempdir().expect("temp stage3 png dir");
+    let sample_png_path = snap_dir.path().join("stage3-browser-preview.png");
+    let sample_png_str = sample_png_path.to_string_lossy().into_owned();
+    let snap_w: u32 = 160;
+    let snap_h: u32 = 96;
+    let mut snap_rgba = vec![0u8; (snap_w * snap_h * 4) as usize];
+    for y in 0..snap_h {
+        for x in 0..snap_w {
+            let idx = ((y * snap_w + x) * 4) as usize;
+            let (r, g, b) = if y < 20 {
+                (44, 118, 224)
+            } else {
+                (236, 240, 246)
+            };
+            snap_rgba[idx] = r;
+            snap_rgba[idx + 1] = g;
+            snap_rgba[idx + 2] = b;
+            snap_rgba[idx + 3] = 255;
+        }
+    }
+    std::fs::write(
+        &sample_png_path,
+        crate::composer::encode_rgba_png(snap_w, snap_h, &snap_rgba)
+            .expect("encode stage3 preview png"),
+    )
+    .expect("write sample browser png");
+    let (browser_data_uri, browser_paint_key) =
+        crate::app::load_snapshot_data_uri(&sample_png_str).expect("load sample browser png");
+
+    // Case 1: CommandPalette active over populated workbench
+    let mut palette_store = populated_sample_store();
+    palette_store.command_palette_open = true;
+
+    // Case 2: Browser view with snapshot preview + Chinese host request
+    let mut browser_store = populated_sample_store();
+    browser_store.active_tab = crate::store::WorkbenchTab::Browser;
+    browser_store.inspector_visible = true;
+    browser_store.inspector_width_px = 680;
+    browser_store.active_right_panel = crate::store::WorkbenchTab::Browser;
+    browser_store.browser_available = true;
+    browser_store.browser_address_input = String::from("https://example.org/docs");
+    browser_store.active_browser_tab_key = String::from("proj-demo:task-demo:tab-1");
+    browser_store.browser_page_excerpt = String::from("示例页面正文摘录");
+    browser_store.browser_viewport_screenshot = sample_png_str.clone();
+    browser_store.browser_viewport_data_uri = browser_data_uri.to_string();
+    browser_store.browser_viewport_paint_key = browser_paint_key;
+    browser_store.browser_tabs = vec![crate::store::BrowserTabRow {
+        key: String::from("proj-demo:task-demo:tab-1"),
+        project_id: String::from("proj-demo"),
+        task_id: String::from("task-demo"),
+        tab_id: String::from("tab-1"),
+        control_label: String::from("Agent"),
+        is_human_control: false,
+        title: String::from("Lilia Docs"),
+        safe_url: String::from("https://example.org/docs"),
+        lifecycle: 1,
+        page_version: 2,
+        target_count: 2,
+        targets: Vec::new(),
+        screenshot_artifact: sample_png_str,
+    }];
+    browser_store.browser_host_requests = vec![crate::store::BrowserHostRequestRow {
+        id: 1,
+        scope_label: String::from("proj-demo:task-demo:tab-1"),
+        kind_label: String::from("下载"),
+        detail: String::from("文件: release-notes.pdf"),
+        lifecycle: 1,
+        page_version: 2,
+    }];
+
+    let cases = [
+        ("stage3-command-palette", true, palette_store),
+        ("stage3-browser-view", false, browser_store),
+    ];
+
+    for (case_idx, (prefix, open_palette, base_store)) in cases.iter().enumerate() {
+        let mut pair = Vec::new();
+        for (theme_idx, (theme_name, appearance)) in [
+            ("light", ThemeAppearance::Light),
+            ("dark", ThemeAppearance::Dark),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let doc_id = DocumentId::new(1660 + (case_idx * 4 + theme_idx) as u64).expect("doc id");
+            let mut document = RuntimeDocument::new(doc_id);
+            document
+                .context_mut()
+                .set_theme_tokens(builtin_theme_arc(appearance))
+                .expect("install theme");
+            let mut shaper = NanaTextShaper::default();
+            let mut themed = base_store.clone();
+            themed.theme_name = theme_name.to_owned();
+            let handles = crate::view::mount_workbench_view_with_handles(
+                document.context_mut(),
+                doc_id,
+                themed,
+            )
+            .expect("mount");
+            let viewport = LayoutViewport::new(size.width as f32, size.height as f32);
+            document.context_mut().flush_reactive().expect("flush");
+            document.flush(viewport, &mut shaper).expect("layout");
+
+            if *open_palette {
+                let overlay_id = document
+                    .context()
+                    .read(handles.shell, |s| s.overlay)
+                    .expect("read shell")
+                    .expect("overlay host");
+                let registry = crate::actions::build_action_registry();
+                let keymap = crate::actions::build_action_keymap();
+                let items = registry.palette_items(
+                    "",
+                    &nana_ui::runtime::KeyContext::new(["workbench"]),
+                    Some(&keymap),
+                );
+                document
+                    .context_mut()
+                    .update_component(handles.command_palette, |palette, _| {
+                        palette.items = items;
+                        palette.filtered_items = true;
+                    })
+                    .expect("populate command palette");
+                document
+                    .context_mut()
+                    .activate_overlay(
+                        nana_ui::runtime::Entity::<nana_ui::runtime::OverlayHost>::from_stable_id(
+                            overlay_id,
+                        ),
+                        handles.command_palette,
+                    )
+                    .expect("activate command palette");
+            }
+            for step in 0..3 {
+                document.context_mut().flush_reactive().expect("flush");
+                document.flush(viewport, &mut shaper).expect("layout");
+                if step == 1 {
+                    document
+                        .context_mut()
+                        .advance_animations(std::time::Duration::from_secs(1));
+                }
+            }
+
+            let bg = document
+                .context()
+                .world()
+                .style_model()
+                .color(nana_ui::runtime::SemanticColorRole::Background);
+            let clear = [bg.r, bg.g, bg.b, bg.a];
+            if let Some(dir) = &out_dir {
+                let filename = format!("{prefix}-{theme_name}.png");
+                let written = nana_ui_devtools::offscreen::write_scene(
+                    &mut snapshots,
+                    dir,
+                    &filename,
+                    document.scene(),
+                    size,
+                    clear,
+                    None,
+                    None,
+                )
+                .expect("write Stage 3 snapshot PNG");
+                assert!(written.is_file());
+            }
+            let image = snapshots
+                .paint_image(document.scene(), size, clear, None, None)
+                .expect("paint Stage 3 snapshot");
+            let pixels = image.pixels();
+            assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);
+            let first = &pixels[..4];
+            assert!(
+                pixels.as_chunks::<4>().0.iter().any(|px| px != first),
+                "{prefix}-{theme_name} produced uniform flat pixels"
+            );
+            pair.push(pixels.to_vec());
+        }
+        assert_ne!(
+            pair[0], pair[1],
+            "{prefix} Light and Dark snapshots must differ visually"
+        );
+    }
 }

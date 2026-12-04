@@ -3,6 +3,7 @@ use std::sync::Arc;
 use nana_ui::runtime::{
     TerminalCell, TerminalCursor, TerminalCursorShape, TerminalPosition, TerminalScreen,
 };
+use nana_ui::theme::ThemeAppearance;
 
 const MAX_ANSI_PARSE_BYTES: usize = 32 * 1024;
 
@@ -34,8 +35,21 @@ fn tail_ansi_slice(raw: &str) -> &str {
 }
 
 /// Converts raw PTY scrollback text (including common ANSI/VT100 SGR, cursor,
-/// erase, and OSC sequences) into a retained NanaUI [`TerminalScreen`].
+/// erase, and OSC sequences) into a retained NanaUI [`TerminalScreen`] using
+/// the default dark ANSI 16-color palette.
 pub fn parse_ansi_to_terminal_screen(raw: &str, cols: u16, rows: u16) -> TerminalScreen {
+    parse_ansi_to_terminal_screen_for_theme(raw, cols, rows, ThemeAppearance::Dark)
+}
+
+/// Converts raw PTY scrollback text into a retained NanaUI [`TerminalScreen`]
+/// with an ANSI 16-color palette adapted to `appearance`.
+pub fn parse_ansi_to_terminal_screen_for_theme(
+    raw: &str,
+    cols: u16,
+    rows: u16,
+    appearance: ThemeAppearance,
+) -> TerminalScreen {
+    let is_light = matches!(appearance, ThemeAppearance::Light);
     let cols = cols.clamp(20, 240);
     let rows = rows.clamp(6, 120);
     let cols_usize = usize::from(cols);
@@ -78,6 +92,7 @@ pub fn parse_ansi_to_terminal_screen(raw: &str, cols: u16, rows: u16) -> Termina
                                 final_byte,
                                 cols_usize,
                                 rows_usize,
+                                is_light,
                                 &mut lines,
                                 &mut row,
                                 &mut col,
@@ -234,6 +249,7 @@ fn apply_csi(
     final_byte: u8,
     cols: usize,
     rows: usize,
+    is_light: bool,
     lines: &mut Vec<Vec<TerminalCell>>,
     row: &mut usize,
     col: &mut usize,
@@ -274,12 +290,14 @@ fn apply_csi(
                     23 => style.italic = false,
                     24 => style.underline = false,
                     27 => style.inverse = false,
-                    30..=37 => style.fg = Some(ansi_basic_color(nums[idx] - 30, false)),
+                    30..=37 => style.fg = Some(ansi_basic_color(nums[idx] - 30, false, is_light)),
                     39 => style.fg = None,
-                    40..=47 => style.bg = Some(ansi_basic_color(nums[idx] - 40, false)),
+                    40..=47 => style.bg = Some(ansi_basic_color(nums[idx] - 40, false, is_light)),
                     49 => style.bg = None,
-                    90..=97 => style.fg = Some(ansi_basic_color(nums[idx] - 90, true)),
-                    100..=107 => style.bg = Some(ansi_basic_color(nums[idx] - 100, true)),
+                    90..=97 => style.fg = Some(ansi_basic_color(nums[idx] - 90, true, is_light)),
+                    100..=107 => {
+                        style.bg = Some(ansi_basic_color(nums[idx] - 100, true, is_light))
+                    }
                     38 | 48 => {
                         let is_fg = nums[idx] == 38;
                         if nums.get(idx + 1) == Some(&2) && idx + 4 < nums.len() {
@@ -296,7 +314,7 @@ fn apply_csi(
                             }
                             idx += 4;
                         } else if nums.get(idx + 1) == Some(&5) && idx + 2 < nums.len() {
-                            let color = ansi_256_color(nums[idx + 2] as u8);
+                            let color = ansi_256_color(nums[idx + 2] as u8, is_light);
                             if is_fg {
                                 style.fg = Some(color);
                             } else {
@@ -432,7 +450,30 @@ fn apply_csi(
     }
 }
 
-fn ansi_basic_color(index: u16, bright: bool) -> [f32; 4] {
+/// Returns the theme-adapted ANSI 16-color palette entry (`index` 0..=7,
+/// `bright` for SGR 90..=97 / 100..=107). Light colors target readable
+/// contrast against `SemanticColorRole::Surface` (~#F3F4F6).
+pub fn ansi_basic_color(index: u16, bright: bool, is_light: bool) -> [f32; 4] {
+    if is_light {
+        return match (index, bright) {
+            (0, false) => [0.10, 0.11, 0.14, 1.0],
+            (1, false) => [0.76, 0.16, 0.14, 1.0],
+            (2, false) => [0.08, 0.46, 0.22, 1.0],
+            (3, false) => [0.56, 0.36, 0.02, 1.0],
+            (4, false) => [0.05, 0.39, 0.78, 1.0],
+            (5, false) => [0.54, 0.19, 0.68, 1.0],
+            (6, false) => [0.04, 0.44, 0.54, 1.0],
+            (7, false) => [0.32, 0.35, 0.41, 1.0],
+            (0, true) => [0.38, 0.42, 0.48, 1.0],
+            (1, true) => [0.69, 0.12, 0.12, 1.0],
+            (2, true) => [0.06, 0.40, 0.18, 1.0],
+            (3, true) => [0.48, 0.30, 0.00, 1.0],
+            (4, true) => [0.03, 0.31, 0.67, 1.0],
+            (5, true) => [0.44, 0.15, 0.58, 1.0],
+            (6, true) => [0.02, 0.36, 0.46, 1.0],
+            _ => [0.12, 0.14, 0.18, 1.0],
+        };
+    }
     match (index, bright) {
         (0, false) => [0.15, 0.16, 0.19, 1.0],
         (1, false) => [0.88, 0.35, 0.35, 1.0],
@@ -453,10 +494,10 @@ fn ansi_basic_color(index: u16, bright: bool) -> [f32; 4] {
     }
 }
 
-fn ansi_256_color(code: u8) -> [f32; 4] {
+fn ansi_256_color(code: u8, is_light: bool) -> [f32; 4] {
     match code {
-        0..=7 => ansi_basic_color(u16::from(code), false),
-        8..=15 => ansi_basic_color(u16::from(code - 8), true),
+        0..=7 => ansi_basic_color(u16::from(code), false, is_light),
+        8..=15 => ansi_basic_color(u16::from(code - 8), true, is_light),
         16..=231 => {
             let v = code - 16;
             let r = v / 36;
@@ -498,7 +539,29 @@ fn is_wide_char(ch: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ansi_to_terminal_screen;
+    use nana_ui::theme::ThemeAppearance;
+
+    use super::{
+        ansi_basic_color, parse_ansi_to_terminal_screen, parse_ansi_to_terminal_screen_for_theme,
+    };
+
+    fn relative_luminance(rgb: [f32; 4]) -> f32 {
+        let linear = |c: f32| {
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2])
+    }
+
+    fn contrast_ratio(a: [f32; 4], b: [f32; 4]) -> f32 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
 
     fn screen_row_text(screen: &nana_ui::runtime::TerminalScreen, row: u16) -> String {
         let cols = usize::from(screen.columns);
@@ -588,6 +651,55 @@ mod tests {
             restored_text.iter().any(|l| l.contains("MAIN_LINE"))
                 && restored_text.iter().any(|l| l.contains("AFTER_MAIN")),
             "expected restored main screen plus trailing output: {restored_text:?}"
+        );
+    }
+
+    #[test]
+    fn ansi_16_palette_adapts_for_light_and_dark_themes_with_readable_contrast() {
+        let light_surface = [243.0 / 255.0, 244.0 / 255.0, 246.0 / 255.0, 1.0];
+        for bright in [false, true] {
+            for idx in 0..8_u16 {
+                let light_fg = ansi_basic_color(idx, bright, true);
+                let dark_fg = ansi_basic_color(idx, bright, false);
+                let ratio = contrast_ratio(light_fg, light_surface);
+                assert!(
+                    ratio >= 4.5,
+                    "Light ANSI ({idx}, bright={bright}) contrast {ratio:.2}:1 must be >= 4.5:1 on light surface"
+                );
+                assert_ne!(
+                    light_fg, dark_fg,
+                    "Light and Dark ANSI ({idx}, bright={bright}) palettes should differ"
+                );
+            }
+        }
+
+        let light_screen = parse_ansi_to_terminal_screen_for_theme(
+            "\x1b[37mwhite\x1b[0m \x1b[93myellow\x1b[0m",
+            80,
+            24,
+            ThemeAppearance::Light,
+        );
+        let dark_screen = parse_ansi_to_terminal_screen_for_theme(
+            "\x1b[37mwhite\x1b[0m \x1b[93myellow\x1b[0m",
+            80,
+            24,
+            ThemeAppearance::Dark,
+        );
+        assert_eq!(
+            light_screen.cells[0].foreground,
+            Some(ansi_basic_color(7, false, true))
+        );
+        assert_eq!(
+            dark_screen.cells[0].foreground,
+            Some(ansi_basic_color(7, false, false))
+        );
+        assert_eq!(
+            light_screen.cells[6].foreground,
+            Some(ansi_basic_color(3, true, true))
+        );
+        assert_eq!(
+            dark_screen.cells[6].foreground,
+            Some(ansi_basic_color(3, true, false))
         );
     }
 }
