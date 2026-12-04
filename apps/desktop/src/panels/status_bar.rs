@@ -62,8 +62,7 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
             widget(
                 ActionMenu::new()
                     .bare_trigger(true)
-                    .placement(PopoverPlacement::Top)
-                    .width(240.0),
+                    .placement(PopoverPlacement::Top),
             )
             .label(Arc::<str>::from(trigger_label))
             .trigger(trigger_view)
@@ -102,10 +101,21 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
         move || {
             status_badge(move || {
                 let state = store.remote_state_label().get();
-                if state.trim().is_empty() {
-                    Arc::from("远程已启用")
+                let trimmed = state.trim();
+                let label = match trimmed {
+                    "" => "已启用",
+                    "ready" | "idle" | "running" => "已就绪",
+                    "starting" => "启动中",
+                    "pairing" => "配对中",
+                    "connected" => "已连接",
+                    "disabled" | "stopped" => "已停用",
+                    "error" | "failed" => "异常",
+                    other => other,
+                };
+                if trimmed.is_empty() {
+                    Arc::from(label)
                 } else {
-                    Arc::from(format!("远程: {state}"))
+                    Arc::from(format!("远程：{label}"))
                 }
             })
             .tone(StatusTone::Success)

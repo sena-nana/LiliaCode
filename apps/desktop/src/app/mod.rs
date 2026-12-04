@@ -30,7 +30,7 @@ use nana_ui::{
     RuntimeProgramUpdate,
 };
 use nana_ui_platform::host::WindowCommand;
-use nana_ui_platform::{FileDragKind, InputPayload, WindowEvent, WindowId};
+use nana_ui_platform::{FileDragKind, InputPayload, PointerPhase, WindowEvent, WindowId};
 use thiserror::Error;
 
 use crate::actions::{ACTION_OPEN_PROJECT, build_action_registry};
@@ -270,7 +270,14 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let retrigger = visible && prev.is_some_and(|(was_vis, prev_rev)| was_vis && prev_rev != rev);
-        sync_toast_overlay(cx, session.shell, session.toast, session.store, retrigger)?;
+        sync_toast_overlay(
+            cx,
+            session.shell,
+            session.toast,
+            session.store,
+            retrigger,
+            self.window_size,
+        )?;
         self.synced_toast_by_window.insert(window_id, (visible, rev));
         Ok(())
     }
@@ -717,8 +724,9 @@ impl ApplicationState for LiliaDesktopApp {
                     }
                 }
             }
-            InputPayload::Pointer(_) => {
-                if let Some(session) = self.windows.get(&id)
+            InputPayload::Pointer(pointer) => {
+                if matches!(pointer.phase, PointerPhase::Move | PointerPhase::Up)
+                    && let Some(session) = self.windows.get(&id)
                     && session.store.inspector_visible().get_untracked()
                     && !session.store.active_tab().get_untracked().is_full_page()
                     && let Ok(extent) =

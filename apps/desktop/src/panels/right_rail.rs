@@ -3,13 +3,14 @@ use std::sync::Arc;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StorePath, divider, dynamic, status_badge, when, widget,
+    IntoView, Store, StorePath, divider, dynamic, heading_row, heading_tools, status_badge, when,
+    widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, ControlSize, Icon, IconButton, IconGlyph, LengthSpec, OverflowSpec,
     SemanticColorRole, Stack, StatusTone, Text,
 };
-use nana_ui::theme::{TextWeight, TypeRole, space};
+use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
 
 use crate::panels::{
     build_browser_view, build_diff_view, build_files_view, build_subagents_view,
@@ -196,18 +197,22 @@ fn build_panel_header(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> impl I
         cx.dispatch_program_all(DesktopMessage::CloseRightPanel);
     });
 
-    widget(
-        Stack::bar(space::SM)
+    let heading_title = widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
             .align(AlignSpec::Center)
-            .padding_xy(space::XXL, space::MD)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((
-        icon_view,
-        title_view,
-        badge,
-        widget(Stack::spacer()),
-        refresh_btn,
-        close_btn,
-    ))
+    .children((title_view, badge));
+
+    let tools = heading_tools((refresh_btn, close_btn)).inline();
+
+    widget(
+        Stack::row(0.0)
+            .width(LengthSpec::Fill)
+            .padding_step(SpacingStep::Xxl, SpacingStep::Md)
+            .align(AlignSpec::Center)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children(heading_row(heading_title, tools).lead(icon_view))
 }

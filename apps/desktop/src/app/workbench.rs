@@ -74,7 +74,10 @@ impl LiliaDesktopApp {
                 store,
                 (!current_project.is_empty()).then_some(current_project.as_str()),
                 (!current_task.is_empty()).then_some(current_task.as_str()),
-                Some(format!("Switched to {} mode", mode.label())),
+                Some(format!(
+                    "已切换至{}模式",
+                    crate::store::mode_label_zh(mode.as_str())
+                )),
             )?;
             cx.flush_reactive()?;
             return Ok(());
@@ -134,7 +137,7 @@ impl LiliaDesktopApp {
                 store,
                 Some(&project_id),
                 Some(&task_id),
-                Some(format!("Created {title} ({task_id})")),
+                Some(format!("已新建会话 {title}")),
             )?;
             self.sync_breadcrumb(window_id, cx)?;
             cx.flush_reactive()?;
@@ -337,10 +340,11 @@ impl LiliaDesktopApp {
             if session.store.theme_name().get_untracked() != theme_str {
                 session.store.theme_name().set(theme_str.to_owned());
             }
+            let theme_label = if theme_str == "dark" { "深色" } else { "浅色" };
             session
                 .store
                 .status_text()
-                .set(format!("Switched to {theme_str} theme"));
+                .set(format!("已切换为{theme_label}外观"));
         }
         cx.flush_reactive()?;
         Ok(())
@@ -611,7 +615,7 @@ impl LiliaDesktopApp {
             store,
             Some(project_id),
             next_task.as_deref(),
-            Some(format!("Selected project {project_id}")),
+            Some(String::from("已切换项目")),
         )?;
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;
@@ -638,7 +642,7 @@ impl LiliaDesktopApp {
             store,
             project_id.as_deref(),
             Some(task_id),
-            Some(format!("Selected {task_id}")),
+            Some(String::from("已切换会话")),
         )?;
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;

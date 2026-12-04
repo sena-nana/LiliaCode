@@ -2,17 +2,17 @@ use std::sync::Arc;
 
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, StyledComponent, divider, dynamic, empty_state,
-    segmented, segmented_option, status_badge, text, text_input, when, widget,
+    IntoView, Store, StoreList, StorePath, divider, dynamic, empty_state, segmented,
+    segmented_option, status_badge, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
-    ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, DiffEvent, DiffHunk,
-    DiffLayout, DiffLine, DiffView, LengthSpec, PopoverPlacement, ScrollAxes, ScrollView,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Card, ControlSize, DiffEvent,
+    DiffHunk, DiffLayout, DiffLine, DiffView, LengthSpec, ListItem, PopoverPlacement,
     SegmentedOptionChosen, SemanticColorRole, SplitPane, SplitPaneModel, Stack, StatusTone, Text,
-    TextHorizontalAlignment, TextSubmitted, Toolbar,
+    TextSubmitted, Toolbar,
 };
-use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
-use nana_ui::{ButtonKind, SplitAxis};
+use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole, space};
+use nana_ui::{ButtonKind, CardKind, SplitAxis};
 
 use crate::panels::vertical_fill_scroll;
 use crate::store::{
@@ -21,10 +21,10 @@ use crate::store::{
 };
 use crate::view::{DesktopMessage, PendingConfirmAction};
 
-const SPLIT_DIFF_MIN_WIDTH_PX: f32 = 920.0;
 const WIDE_DIFF_THRESHOLD_PX: u32 = 580;
 const WIDE_DIFF_LIST_WIDTH_PX: f32 = 248.0;
 const COMPACT_DIFF_LIST_HEIGHT_PX: f32 = 176.0;
+const DIFF_SURFACE_MIN_HEIGHT_PX: f32 = 120.0;
 
 pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let toolbar = widget(Toolbar::new().label("代码变更工具栏").chrome(false)).children((
@@ -84,9 +84,10 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
         move || store.git_is_repo().get(),
         move || {
             widget(
-                Stack::bar(space::SM)
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Sm)
                     .align(AlignSpec::Center)
-                    .padding_xy(space::XXL, space::SM)
+                    .padding_step(SpacingStep::Xxl, SpacingStep::Sm)
                     .surface(SemanticColorRole::Subtle)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -137,24 +138,16 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .second(detail_el)
                     .into_any()
             } else {
-                let top_pane = widget(
-                    Stack::fill_column(0.0)
-                        .width(LengthSpec::Fill)
-                        .height(LengthSpec::Px(COMPACT_DIFF_LIST_HEIGHT_PX))
-                        .grow(0.0)
-                        .shrink(0.0)
-                        .min_width(LengthSpec::Px(0.0))
-                        .min_height(LengthSpec::Px(0.0)),
-                )
-                .children(list_el);
-
-                widget(
-                    Stack::fill_column(0.0)
-                        .min_width(LengthSpec::Px(0.0))
-                        .min_height(LengthSpec::Px(0.0)),
-                )
-                .children((top_pane, divider(), detail_el))
-                .into_any()
+                let split_model = SplitPaneModel::new(
+                    SplitAxis::Vertical,
+                    COMPACT_DIFF_LIST_HEIGHT_PX,
+                    120.0,
+                    420.0,
+                );
+                widget(SplitPane::new(&split_model))
+                    .first(list_el)
+                    .second(detail_el)
+                    .into_any()
             }
         },
     )
@@ -170,9 +163,10 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
 
 fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
     let header = widget(
-        Stack::bar(space::XS)
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Xs)
             .align(AlignSpec::Center)
-            .padding_xy(space::LG, space::XS)
+            .padding_step(SpacingStep::Lg, SpacingStep::Xs)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -202,8 +196,9 @@ fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
     ));
 
     let list_body = widget(
-        Stack::column(space::XXS)
-            .padding_xy(space::MD, space::SM)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xxs)
+            .padding_step(SpacingStep::Md, SpacingStep::Sm)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -232,104 +227,80 @@ fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
                 let discard_path = path.clone();
                 let is_staged = bucket == "Staged";
 
-                widget(
-                    Stack::bar(space::XXS)
-                        .align(AlignSpec::Center)
-                        .padding_xy(space::XS, 2.0)
-                        .radius(RadiusTier::Sm)
-                        .min_width(LengthSpec::Px(0.0)),
-                )
-                .bind(move |row| {
-                    let is_focused = store.activity_focus_id().get() == active_path;
-                    row.node_style_mut().background = Some(if is_focused {
-                        SemanticColorRole::Selected
-                    } else {
-                        SemanticColorRole::Surface
-                    });
-                })
-                .children((
+                let status_mark = widget(
+                    Text::new(match bucket.as_str() {
+                        "Staged" => "S",
+                        "Unstaged" => "M",
+                        "Untracked" => "?",
+                        _ => "·",
+                    })
+                    .role(TypeRole::Hint)
+                    .weight(TextWeight::Semibold)
+                    .color(match bucket.as_str() {
+                        "Staged" => SemanticColorRole::Success,
+                        "Unstaged" => SemanticColorRole::Warning,
+                        _ => SemanticColorRole::Muted,
+                    }),
+                );
+
+                let action_menu = if is_staged {
                     widget(
-                        Text::new(match bucket.as_str() {
-                            "Staged" => "S",
-                            "Unstaged" => "M",
-                            "Untracked" => "?",
-                            _ => "·",
-                        })
-                        .role(TypeRole::Hint)
-                        .weight(TextWeight::Semibold)
-                        .color(match bucket.as_str() {
-                            "Staged" => SemanticColorRole::Success,
-                            "Unstaged" => SemanticColorRole::Warning,
-                            _ => SemanticColorRole::Muted,
-                        }),
+                        ActionMenu::new()
+                            .trigger_icon(tabler::DOTS, "文件操作")
+                            .bare_trigger(true)
+                            .compact_trigger(true)
+                            .placement(PopoverPlacement::Left),
                     )
-                    .flex_shrink(0.0),
+                    .children(
+                        widget(ActionMenuItem::new("取消暂存").leading(tabler::ARROW_BACK_UP))
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::GitUnstageFile(
+                                    unstage_path.clone(),
+                                ));
+                            }),
+                    )
+                    .into_any()
+                } else {
                     widget(
-                        Button::new(entry.path().get_untracked())
-                            .kind(ButtonKind::Text)
-                            .size(ControlSize::Small)
-                            .content_align(TextHorizontalAlignment::Start),
+                        ActionMenu::new()
+                            .trigger_icon(tabler::DOTS, "文件操作")
+                            .bare_trigger(true)
+                            .compact_trigger(true)
+                            .placement(PopoverPlacement::Left),
                     )
-                    .flex_grow(1.0)
-                    .flex_shrink(1.0)
-                    .min_width(LengthSpec::Px(0.0))
-                    .label(entry.path())
+                    .children((
+                        widget(ActionMenuItem::new("暂存").leading(tabler::PLUS)).on_cx(
+                            move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::GitStageFile(
+                                    stage_path.clone(),
+                                ));
+                            },
+                        ),
+                        widget(ActionMenuItem::new("放弃更改").leading(tabler::TRASH)).on_cx(
+                            move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                                    PendingConfirmAction::GitDiscardFile(discard_path.clone()),
+                                ));
+                            },
+                        ),
+                    ))
+                    .into_any()
+                };
+
+                widget(ListItem::new(path).size(ControlSize::Small))
+                    .leading(status_mark)
+                    .trailing(action_menu)
+                    .bind(move |item| {
+                        item.selected = store.activity_focus_id().get() == active_path;
+                    })
                     .on_cx(move |_, _: &Activate, cx| {
                         cx.dispatch_program_all(DesktopMessage::OpenActivityDetail {
                             tab: WorkbenchTab::Diff,
                             focus_id: Some(focus_path.clone()),
                         });
-                    }),
-                    if is_staged {
-                        widget(
-                            ActionMenu::new()
-                                .trigger_icon(tabler::DOTS, "文件操作")
-                                .bare_trigger(true)
-                                .compact_trigger(true)
-                                .placement(PopoverPlacement::Left)
-                                .width(136.0),
-                        )
-                        .children(
-                            widget(ActionMenuItem::new("取消暂存").leading(tabler::ARROW_BACK_UP))
-                                .on_cx(move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(DesktopMessage::GitUnstageFile(
-                                        unstage_path.clone(),
-                                    ));
-                                }),
-                        )
-                        .into_any()
-                    } else {
-                        widget(
-                            ActionMenu::new()
-                                .trigger_icon(tabler::DOTS, "文件操作")
-                                .bare_trigger(true)
-                                .compact_trigger(true)
-                                .placement(PopoverPlacement::Left)
-                                .width(136.0),
-                        )
-                        .children((
-                            widget(ActionMenuItem::new("暂存").leading(tabler::PLUS)).on_cx(
-                                move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(DesktopMessage::GitStageFile(
-                                        stage_path.clone(),
-                                    ));
-                                },
-                            ),
-                            widget(ActionMenuItem::new("放弃更改").leading(tabler::TRASH)).on_cx(
-                                move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(DesktopMessage::RequestConfirm(
-                                        PendingConfirmAction::GitDiscardFile(
-                                            discard_path.clone(),
-                                        ),
-                                    ));
-                                },
-                            ),
-                        ))
-                        .into_any()
-                    },
-                ))
+                    })
             })
-            .gap(2.0),
+            .gap(space::XXS),
     ));
 
     let list_scroll = widget(vertical_fill_scroll("变更文件列表")).children(list_body);
@@ -394,8 +365,9 @@ fn build_diff_detail_pane(store: Store<WorkbenchStore>) -> impl IntoView {
     );
 
     let detail_body = widget(
-        Stack::column(space::MD)
-            .padding_xy(space::XL, space::LG)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Md)
+            .padding_step(SpacingStep::Xl, SpacingStep::Lg)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -444,7 +416,8 @@ fn build_diff_file_card(
     };
 
     let header = widget(
-        Stack::bar(space::XS)
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Xs)
             .wrap(true)
             .align(AlignSpec::Center)
             .min_width(LengthSpec::Px(0.0)),
@@ -487,30 +460,34 @@ fn build_diff_file_card(
             })
             .into_any()
         } else {
-            widget(Stack::row(space::XXS).shrink(0.0))
-                .children((
-                    widget(
-                        Button::new("暂存文件")
-                            .kind(ButtonKind::Subtle)
-                            .size(ControlSize::Small),
-                    )
-                    .on_cx(move |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(DesktopMessage::GitStageFile(
-                            file_action_path.clone(),
-                        ));
-                    }),
-                    widget(
-                        Button::new("放弃文件")
-                            .kind(ButtonKind::Subtle)
-                            .size(ControlSize::Small),
-                    )
-                    .on_cx(move |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(DesktopMessage::RequestConfirm(
-                            PendingConfirmAction::GitDiscardFile(file_discard_path.clone()),
-                        ));
-                    }),
-                ))
-                .into_any()
+            widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingRole::Buttons)
+                    .shrink(0.0),
+            )
+            .children((
+                widget(
+                    Button::new("暂存文件")
+                        .kind(ButtonKind::Subtle)
+                        .size(ControlSize::Small),
+                )
+                .on_cx(move |_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::GitStageFile(
+                        file_action_path.clone(),
+                    ));
+                }),
+                widget(
+                    Button::new("放弃文件")
+                        .kind(ButtonKind::Subtle)
+                        .size(ControlSize::Small),
+                )
+                .on_cx(move |_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::RequestConfirm(
+                        PendingConfirmAction::GitDiscardFile(file_discard_path.clone()),
+                    ));
+                }),
+            ))
+            .into_any()
         },
         status_badge(badge_text)
             .tone(StatusTone::Neutral)
@@ -545,10 +522,8 @@ fn build_diff_file_card(
             let style_layout = Arc::make_mut(&mut diff_view.style.layout);
             style_layout.width = Some(LengthSpec::Fill);
             style_layout.height = Some(LengthSpec::Px(height));
-            style_layout.min_height = Some(LengthSpec::Px(120.0));
-            if is_split {
-                style_layout.min_width = Some(LengthSpec::Px(SPLIT_DIFF_MIN_WIDTH_PX));
-            }
+            style_layout.min_width = Some(LengthSpec::Px(0.0));
+            style_layout.min_height = Some(LengthSpec::Px(DIFF_SURFACE_MIN_HEIGHT_PX));
         }
         let diff_file_path = file.path.clone();
         let diff_widget = widget(diff_view).on_cx(move |_, event: &DiffEvent, cx| match event {
@@ -606,93 +581,12 @@ fn build_diff_file_card(
             }
         });
 
-        let diff_surface = if is_split {
-            let h_scroll = ScrollView::new(ScrollAxes::Horizontal)
-                .label("分栏差异横向滚动")
-                .with_layout(|layout| {
-                    layout.width = Some(LengthSpec::Fill);
-                    layout.height = Some(LengthSpec::Px(height));
-                    layout.min_width = Some(LengthSpec::Px(0.0));
-                    layout.min_height = Some(LengthSpec::Px(120.0));
-                });
-            widget(h_scroll).children(diff_widget).into_any()
-        } else {
-            diff_widget.into_any()
-        };
-
-        let hunk_actions_row = widget(
-            Stack::row(space::XS)
-                .wrap(true)
-                .align(AlignSpec::Center)
-                .min_width(LengthSpec::Px(0.0)),
-        )
-        .with(|row| {
-            for (hunk_idx, _) in file.hunks.iter().enumerate() {
-                let p1 = file.path.clone();
-                let p2 = file.path.clone();
-                if view_staged {
-                    row.add(
-                        widget(
-                            Button::new(format!("取消暂存块 #{}", hunk_idx + 1))
-                                .kind(ButtonKind::Subtle)
-                                .size(ControlSize::Small),
-                        )
-                        .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::GitUnstageHunk {
-                                path: p1.clone(),
-                                hunk_index: hunk_idx,
-                            });
-                        }),
-                    );
-                } else {
-                    row.add(
-                        widget(
-                            Button::new(format!("暂存块 #{}", hunk_idx + 1))
-                                .kind(ButtonKind::Subtle)
-                                .size(ControlSize::Small),
-                        )
-                        .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::GitStageHunk {
-                                path: p1.clone(),
-                                hunk_index: hunk_idx,
-                            });
-                        }),
-                    );
-                    row.add(
-                        widget(
-                            Button::new(format!("还原块 #{}", hunk_idx + 1))
-                                .kind(ButtonKind::Subtle)
-                                .size(ControlSize::Small),
-                        )
-                        .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::RequestConfirm(
-                                PendingConfirmAction::GitRevertHunk {
-                                    path: p2.clone(),
-                                    hunk_index: hunk_idx,
-                                },
-                            ));
-                        }),
-                    );
-                }
-            }
-        });
-
-        Some(
-            widget(Stack::column(space::SM).min_width(LengthSpec::Px(0.0)))
-                .children((hunk_actions_row, diff_surface))
-                .into_any(),
-        )
+        Some(diff_widget.into_any())
     };
 
-    widget(
-        Stack::column(space::SM)
-            .padding_xy(space::XXL, space::XL)
-            .surface(SemanticColorRole::Surface)
-            .border(SemanticColorRole::BorderSoft, 1.0)
-            .radius(RadiusTier::Md)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((header, detail))
+    let mut card = Card::new().kind(CardKind::Outlined);
+    card.style = card.style.clone().gap_step(SpacingStep::Sm);
+    widget(card).children((header, detail))
 }
 
 fn map_diff_hunks(hunks: &[DiffHunkRow]) -> (Arc<[DiffHunk]>, f32) {

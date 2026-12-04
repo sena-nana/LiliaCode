@@ -83,6 +83,7 @@
 
 仍缺：
 - `Dropdown` 宽度设为 `Shrink` 时只按文字测量，没算下拉箭头，文字会被截断。Composer 工具条里的模型和推理强度下拉只能定宽，文字和箭头之间留白偏大。
+- `SidebarRow` 在 pin `b701d633` 上默认使用 `RowToolsRest::Yield` 时，静止态 `visible_tools()` 返回 `None` 使传给 `ListItem` 的 `slots.trailing` 为 `None`，但 `tools` 节点仍留在 `node.children` 中，导致 `ListItem::has_body_children_with` 误判为自定义 body 并清空行标签。应用侧对带 `.tools(...)` 的 `SidebarRow` 显式传 `.tools_rest(RowToolsRest::Reserve)` 绕过。
 
 ## 第一批对 Lilia 的约束
 

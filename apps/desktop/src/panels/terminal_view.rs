@@ -1,17 +1,17 @@
 use std::sync::Arc;
 
-use nana_ui::ButtonKind;
+use nana_ui::{ButtonKind, CardKind};
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
     IntoView, Store, StoreList, StorePath, button, divider, dynamic, empty_state, segmented,
     segmented_option, status_badge, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, FileTab, FileTabEvent, LengthSpec,
+    Activate, AlignSpec, Button, Card, ControlSize, FileTab, FileTabEvent, LengthSpec,
     SegmentedOptionChosen, SemanticColorRole, Stack, StatusTone, TerminalEvent, TerminalView, Text,
     TextSubmitted, Toolbar, WhiteSpaceSpec,
 };
-use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
+use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole, space};
 
 use crate::panels::vertical_fill_scroll;
 use crate::store::{
@@ -20,6 +20,8 @@ use crate::store::{
 };
 use crate::terminal_screen::parse_ansi_to_terminal_screen;
 use crate::view::DesktopMessage;
+
+const TERMINAL_PANE_MIN_HEIGHT_PX: f32 = 220.0;
 
 fn terminal_output_text(role: SemanticColorRole) -> Text {
     let mut output = Text::new("").role(TypeRole::Meta).color(role);
@@ -168,7 +170,7 @@ fn build_interactive_pty_track(store: Store<WorkbenchStore>) -> impl IntoView {
                         )))
                         .compact(true),
                     widget(
-                        Button::new("新建交互终端")
+                        Button::new("新建终端")
                             .kind(ButtonKind::Primary)
                             .size(ControlSize::Medium)
                             .icon(tabler::TERMINAL),
@@ -190,7 +192,7 @@ fn build_interactive_pty_track(store: Store<WorkbenchStore>) -> impl IntoView {
                 layout.width = Some(LengthSpec::Fill);
                 layout.height = Some(LengthSpec::Fill);
                 layout.min_width = Some(LengthSpec::Px(0.0));
-                layout.min_height = Some(LengthSpec::Px(220.0));
+                layout.min_height = Some(LengthSpec::Px(TERMINAL_PANE_MIN_HEIGHT_PX));
                 layout.flex_grow = Some(1.0);
                 layout.flex_shrink = Some(1.0);
             }
@@ -270,7 +272,7 @@ fn build_interactive_pty_track(store: Store<WorkbenchStore>) -> impl IntoView {
                     widget(
                         Stack::fill_column(0.0)
                             .surface(SemanticColorRole::Surface)
-                            .border(SemanticColorRole::BorderSoft, 1.0)
+                            .border(SemanticColorRole::BorderSoft, HAIRLINE)
                             .radius(RadiusTier::Md)
                             .min_width(LengthSpec::Px(0.0))
                             .min_height(LengthSpec::Px(0.0)),
@@ -330,14 +332,9 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                 || !store.live_terminal_stderr().get().is_empty()
         },
         move || {
-            widget(
-                Stack::column(space::SM)
-                    .padding_xy(space::XXL, space::XL)
-                    .surface(SemanticColorRole::Surface)
-                    .border(SemanticColorRole::Accent, 1.0)
-                    .radius(RadiusTier::Md)
-                    .min_width(LengthSpec::Px(0.0)),
-            )
+            let mut card = Card::new().kind(CardKind::Outlined);
+            card.style = card.style.clone().gap_step(SpacingStep::Sm);
+            widget(card)
             .children((
                 widget(
                     Stack::bar(space::XS)
@@ -372,10 +369,11 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                     move || !store.live_terminal_stdout().get().is_empty(),
                     move || {
                         widget(
-                            Stack::column(space::XS)
-                                .padding_xy(space::XL, space::LG)
+                            Stack::column(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .padding_step(SpacingStep::Xl, SpacingStep::Lg)
                                 .surface(SemanticColorRole::Subtle)
-                                .border(SemanticColorRole::BorderSoft, 1.0)
+                                .border(SemanticColorRole::BorderSoft, HAIRLINE)
                                 .radius(RadiusTier::Sm)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
@@ -395,10 +393,11 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                     move || !store.live_terminal_stderr().get().is_empty(),
                     move || {
                         widget(
-                            Stack::column(space::XS)
-                                .padding_xy(space::XL, space::LG)
+                            Stack::column(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .padding_step(SpacingStep::Xl, SpacingStep::Lg)
                                 .surface(SemanticColorRole::Subtle)
-                                .border(SemanticColorRole::Danger, 1.0)
+                                .border(SemanticColorRole::Danger, HAIRLINE)
                                 .radius(RadiusTier::Sm)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
@@ -445,14 +444,9 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
             .keyed(|row| row.id.clone())
             .each(move |row| {
                 let row_id = row.id().get_untracked();
-                widget(
-                    Stack::column(space::SM)
-                        .padding_xy(space::XXL, space::XL)
-                        .surface(SemanticColorRole::Surface)
-                        .border(SemanticColorRole::BorderSoft, 1.0)
-                        .radius(RadiusTier::Md)
-                        .min_width(LengthSpec::Px(0.0)),
-                )
+                let mut card = Card::new().kind(CardKind::Outlined);
+                card.style = card.style.clone().gap_step(SpacingStep::Sm);
+                widget(card)
                 .visible(move || {
                     let focus = store.activity_focus_id().get();
                     focus.is_empty() || focus == row_id
@@ -497,10 +491,11 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                         move || !row.stdout().get().is_empty(),
                         move || {
                             widget(
-                                Stack::column(space::XS)
-                                    .padding_xy(space::XL, space::LG)
+                                Stack::column(0.0)
+                                    .gap_step(SpacingStep::Xs)
+                                    .padding_step(SpacingStep::Xl, SpacingStep::Lg)
                                     .surface(SemanticColorRole::Subtle)
-                                    .border(SemanticColorRole::BorderSoft, 1.0)
+                                    .border(SemanticColorRole::BorderSoft, HAIRLINE)
                                     .radius(RadiusTier::Sm)
                                     .min_width(LengthSpec::Px(0.0)),
                             )
@@ -520,10 +515,11 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                         move || !row.stderr().get().is_empty(),
                         move || {
                             widget(
-                                Stack::column(space::XS)
-                                    .padding_xy(space::XL, space::LG)
+                                Stack::column(0.0)
+                                    .gap_step(SpacingStep::Xs)
+                                    .padding_step(SpacingStep::Xl, SpacingStep::Lg)
                                     .surface(SemanticColorRole::Subtle)
-                                    .border(SemanticColorRole::Danger, 1.0)
+                                    .border(SemanticColorRole::Danger, HAIRLINE)
                                     .radius(RadiusTier::Sm)
                                     .min_width(LengthSpec::Px(0.0)),
                             )

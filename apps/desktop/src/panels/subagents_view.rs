@@ -1,15 +1,15 @@
 use std::sync::Arc;
 
-use nana_ui::ButtonKind;
+use nana_ui::{ButtonKind, CardKind};
 use nana_ui::runtime::view::{
     IntoView, Store, StoreList, StorePath, divider, dynamic, empty_state, segmented,
     segmented_option, status_badge, text, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, LengthSpec, SegmentedOptionChosen,
+    Activate, AlignSpec, Button, Card, ControlSize, LengthSpec, SegmentedOptionChosen,
     SemanticColorRole, Stack, StatusTone, Text, Toolbar,
 };
-use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
+use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole, space};
 
 use crate::panels::vertical_fill_scroll;
 use crate::store::{
@@ -119,14 +119,9 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 .keyed(|node| node.subagent_id.clone())
                 .each(move |node| {
                     let subagent_id = node.subagent_id().get_untracked();
-                    widget(
-                        Stack::column(space::SM)
-                            .padding_xy(space::XXL, space::XL)
-                            .surface(SemanticColorRole::Surface)
-                            .border(SemanticColorRole::BorderSoft, 1.0)
-                            .radius(RadiusTier::Md)
-                            .min_width(LengthSpec::Px(0.0)),
-                    )
+                    let mut subagent_card = Card::new().kind(CardKind::Outlined);
+                    subagent_card.style = subagent_card.style.clone().gap_step(SpacingStep::Sm);
+                    widget(subagent_card)
                     .visible(move || {
                         let focus = store.activity_focus_id().get();
                         focus.is_empty() || focus == subagent_id
@@ -216,9 +211,6 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                 )
                             },
                         )),
-                        widget(Text::new("").color(SemanticColorRole::Muted).truncating())
-                            .value(move || format!("父级事件: {}", node.parent_event_id().get()))
-                            .visible(move || !node.parent_event_id().get().is_empty()),
                         text(node.summary()).foreground(Some(SemanticColorRole::Muted)),
                         {
                             let expanded_match_id = node.subagent_id().get_untracked();
@@ -226,10 +218,11 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                 move || store.expanded_subagent_id().get() == expanded_match_id,
                                 move || {
                                     widget(
-                                        Stack::column(space::XS)
-                                            .padding_xy(space::LG, space::MD)
+                                        Stack::column(0.0)
+                                            .gap_step(SpacingStep::Xs)
+                                            .padding_step(SpacingStep::Lg, SpacingStep::Md)
                                             .surface(SemanticColorRole::Subtle)
-                                            .border(SemanticColorRole::BorderSoft, 1.0)
+                                            .border(SemanticColorRole::BorderSoft, HAIRLINE)
                                             .radius(RadiusTier::Sm)
                                             .min_width(LengthSpec::Px(0.0)),
                                     )
@@ -310,25 +303,29 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 .trajectory()
                 .keyed(|row| row.sequence)
                 .each(|row| {
-                    widget(
-                        Stack::bar(space::XS)
-                            .wrap(true)
-                            .align(AlignSpec::Center)
-                            .padding_xy(space::LG, space::XS)
-                            .surface(SemanticColorRole::Surface)
-                            .border(SemanticColorRole::BorderSoft, 1.0)
-                            .radius(RadiusTier::Sm)
-                            .min_width(LengthSpec::Px(0.0)),
+                    let mut traj_card = Card::new().kind(CardKind::Outlined);
+                    traj_card.style = traj_card
+                        .style
+                        .clone()
+                        .padding_step(SpacingStep::Lg, SpacingStep::Xs);
+                    widget(traj_card).children(
+                        widget(
+                            Stack::bar(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .wrap(true)
+                                .align(AlignSpec::Center)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .children((
+                            status_badge(move || Arc::from(format!("#{}", row.sequence().get())))
+                                .tone(StatusTone::Neutral)
+                                .compact(true),
+                            status_badge(move || Arc::<str>::from(row.source_kind().get()))
+                                .tone(StatusTone::Info)
+                                .compact(true),
+                            text(row.summary()).foreground(Some(SemanticColorRole::Text)),
+                        )),
                     )
-                    .children((
-                        status_badge(move || Arc::from(format!("#{}", row.sequence().get())))
-                            .tone(StatusTone::Neutral)
-                            .compact(true),
-                        status_badge(move || Arc::<str>::from(row.source_kind().get()))
-                            .tone(StatusTone::Info)
-                            .compact(true),
-                        text(row.summary()).foreground(Some(SemanticColorRole::Text)),
-                    ))
                 })
                 .gap(space::XS),
         ))

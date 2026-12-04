@@ -258,7 +258,7 @@ impl LiliaDesktopApp {
         store.active_pty_id().set(sid.clone());
         let buf = pty.read_buffer(&sid).unwrap_or_default();
         store.pty_output_text().set(buf);
-        self.show_toast(store, "info", format!("已启动交互终端（{}）", info.shell));
+        self.show_toast(store, "info", "已启动交互终端");
         cx.flush_reactive()?;
         Ok(sid)
     }

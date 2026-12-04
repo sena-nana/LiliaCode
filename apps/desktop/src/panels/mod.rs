@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use nana_ui::runtime::{
     Card, ControlSize, ElevationRole, FlexDirection, IconButton, LengthSpec, LineHeightSpec,
-    ScrollAxes, ScrollView, SemanticColorRole, SettingsCard, TextArea,
+    ScrollAxes, ScrollView, SemanticColorRole, TextArea,
 };
 use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, SquareSize, space};
 use nana_ui::{ButtonKind, CardKind, Icon};
@@ -45,18 +45,6 @@ pub(crate) fn vertical_fill_scroll(label: &'static str) -> ScrollView {
             layout.flex_shrink = Some(1.0);
             layout.allow_shrink = true;
         })
-}
-
-pub(crate) fn settings_card(title: &'static str) -> SettingsCard {
-    let mut card = SettingsCard::new(title);
-    card.style = card
-        .style
-        .clone()
-        .border(SemanticColorRole::BorderSoft, HAIRLINE)
-        .radius(RadiusTier::Lg)
-        .padding_step(SpacingStep::PageTight, SpacingStep::Xxxl);
-    card.style.surface_padding = None;
-    card
 }
 
 pub(crate) fn composer_card() -> Card {
@@ -92,9 +80,11 @@ pub(crate) fn flatten_composer_textarea(area: TextArea) -> TextArea {
     style.control_padding_y = None;
     style = style.padding_step(SpacingStep::Xs, SpacingStep::Xs);
     let layout = Arc::make_mut(&mut style.layout);
-    layout.border_width = Some(0.0);
+    layout.border_width = None;
     layout.line_height = Some(LineHeightSpec::Absolute(ControlSize::Medium.line_height()));
-    layout.min_height = Some(LengthSpec::Px(44.0));
+    layout.min_height = Some(LengthSpec::Px(
+        ControlSize::Medium.line_height() * 2.0 + space::XS,
+    ));
     area.style(style)
 }
 

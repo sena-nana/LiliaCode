@@ -2200,7 +2200,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     settle_host(&mut host, 8);
     click_registered_target(&mut host, target_ids::NEW_TASK);
 
-    // a. 01-initial-workspace.png + accessibility validation
+    // a. 01-initial-workspace.png + accessibility validation + sidebar label text check
     let (size_01, pixels_01, _stats_01) =
         capture_step(&mut host, &out_dir, "01-initial-workspace.png");
     let a11y_nodes = host
@@ -2210,8 +2210,55 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         !a11y_nodes.is_empty(),
         "accessibility tree should not be empty"
     );
+    {
+        let project_label = workspace
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("workspace dir name")
+            .to_owned();
+        let program = host.program();
+        let session = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        let window = program
+            .windows
+            .get(&WindowId::PRIMARY)
+            .expect("primary window");
+        let world = window.document.context().world();
+        let mut stack = vec![session.shell.stable_id()];
+        let mut found_project_text = false;
+        let mut found_task_text = false;
+        while let Some(id) = stack.pop() {
+            if let Some(node) = world.node(id) {
+                if let Some(a11y) = world.accessibility(id) {
+                    if a11y.label.as_deref() == Some(project_label.as_str()) {
+                        assert_eq!(
+                            world.text(id),
+                            Some(project_label.as_str()),
+                            "sidebar project row must keep visible text label"
+                        );
+                        found_project_text = true;
+                    }
+                    if a11y.label.as_deref() == Some("Task #2") {
+                        assert_eq!(
+                            world.text(id),
+                            Some("Task #2"),
+                            "sidebar task row must keep visible text label"
+                        );
+                        found_task_text = true;
+                    }
+                }
+                stack.extend(node.children.iter().copied());
+            }
+        }
+        assert!(found_project_text, "expected sidebar project row text for {project_label}");
+        assert!(found_task_text, "expected sidebar task row text for Task #2");
+    }
 
-    // b. Composer `/` slash command & `@lib` mention popups
+    // b. Composer `/` slash command & `@lib` mention popups + click selection
     click_registered_target(&mut host, target_ids::COMPOSER_INPUT);
     host.type_text(WindowId::PRIMARY, "/").expect("type slash");
     settle_host(&mut host, 12);
@@ -2228,6 +2275,14 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     let (size_02, pixels_02, _) = capture_step(&mut host, &out_dir, "02-composer-slash-popup.png");
     let diff_02 = pixel_diff(size_01, &pixels_01, &pixels_02, 2).expect("diff 02 vs 01");
     assert!(diff_02.changed_pixels > 0, "slash popup must visually render");
+    let a11y_02 = host
+        .validate_accessibility(WindowId::PRIMARY)
+        .expect("accessibility tree on slash popup must satisfy NanaUI contract");
+    let slash_menu_height = a11y_02
+        .iter()
+        .find(|n| n.label.as_deref() == Some("命令与文件补全"))
+        .map(|n| n.bounds.height)
+        .expect("slash popup trigger/node must be present in a11y tree");
 
     send_key(&mut host, "Escape", "Escape");
     settle_host(&mut host, 8);
@@ -2259,9 +2314,36 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     let (_, pixels_03, _) = capture_step(&mut host, &out_dir, "03-composer-mention-popup.png");
     let diff_03 = pixel_diff(size_01, &pixels_01, &pixels_03, 2).expect("diff 03 vs 01");
     assert!(diff_03.changed_pixels > 0, "mention popup must visually render");
+    host.validate_accessibility(WindowId::PRIMARY)
+        .expect("accessibility tree on mention popup must satisfy NanaUI contract");
+    let _ = slash_menu_height;
 
-    send_key(&mut host, "Escape", "Escape");
-    settle_host(&mut host, 8);
+    // Click candidate `lib.rs` from `@lib` popup (`ListItem` label joins label + two spaces + detail)
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            label: Some(String::from("lib.rs  src")),
+            ..Default::default()
+        },
+    )
+    .expect("click lib.rs mention candidate");
+    settle_host(&mut host, 12);
+    {
+        let session = host
+            .program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert!(
+            session
+                .store
+                .draft_prompt()
+                .get_untracked()
+                .contains("@src/lib.rs"),
+            "clicking lib.rs candidate should insert @src/lib.rs into draft_prompt"
+        );
+    }
 
     // c. Native Toast show -> manual dismiss -> simulated clock auto-dismiss
     let (toast_entity, status_host_id) = {
@@ -2317,6 +2399,8 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         assert_eq!(host_active, Some(toast_entity.stable_id()));
     }
     let (_, pixels_04, _) = capture_step(&mut host, &out_dir, "04-toast-visible.png");
+    host.validate_accessibility(WindowId::PRIMARY)
+        .expect("accessibility tree with visible toast must satisfy NanaUI contract");
 
     click_registered_target(&mut host, target_ids::TOAST_DISMISS);
     settle_host(&mut host, 12);
@@ -2430,6 +2514,8 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     let (_, pixels_06, _) = capture_step(&mut host, &out_dir, "06-confirm-dialog.png");
     let diff_06 = pixel_diff(size_01, &pixels_05, &pixels_06, 2).expect("diff 06 vs 05");
     assert!(diff_06.changed_pixels > 0, "ConfirmDialog must visibly render");
+    host.validate_accessibility(WindowId::PRIMARY)
+        .expect("accessibility tree with ConfirmDialog open must satisfy NanaUI contract");
 
     send_key(&mut host, "Escape", "Escape");
     settle_host(&mut host, 12);
@@ -2483,7 +2569,35 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     }
     let (_, _pixels_07, _) = capture_step(&mut host, &out_dir, "07-after-confirm-delete.png");
     host.advance_clock(Duration::from_secs(5));
-    settle_host(&mut host, 12);
+    host.turn_until_quiescent(Duration::from_millis(16), 24);
+    host.present(WindowId::PRIMARY);
+    {
+        let program = host.program();
+        let session = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert!(
+            !session.store.toast_visible().get_untracked(),
+            "subsequent toast (DeleteTask) must also auto-dismiss after simulated clock advance"
+        );
+        let window = program
+            .windows
+            .get(&WindowId::PRIMARY)
+            .expect("primary window");
+        assert_eq!(
+            window
+                .document
+                .context()
+                .world()
+                .overlay_host(status_host_id)
+                .expect("status overlay host")
+                .active,
+            None,
+            "status overlay host must clear after subsequent toast auto-dismiss"
+        );
+    }
 
     // e. Inspector Diff -> click 分栏 (Split diff mode)
     click_registered_target(&mut host, target_ids::TAB_DIFF);
@@ -2527,20 +2641,63 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     let (_, pixels_09, _) = capture_step(&mut host, &out_dir, "09-inspector-diff-split.png");
     let diff_09 = pixel_diff(size_01, &pixels_08, &pixels_09, 2).expect("diff 09 vs 08");
     assert!(diff_09.changed_pixels > 0, "split diff toggle must visibly update frame");
-
-    // f. Inspector Files -> click README.md in tree view -> verify editor renders README.md
     {
-        let program = host.program_mut();
-        let window = program
-            .windows
-            .get_mut(&WindowId::PRIMARY)
-            .expect("primary window");
-        program
+        let program = host.program();
+        let session = program
             .state
             .inner
-            .select_tab(WindowId::PRIMARY, window.document.context_mut(), WorkbenchTab::Files)
-            .expect("select Files tab");
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        let window = program
+            .windows
+            .get(&WindowId::PRIMARY)
+            .expect("primary window");
+        let world = window.document.context().world();
+        let inspector_id = session
+            .targets
+            .mounted_node_id(world, target_ids::INSPECTOR)
+            .expect("INSPECTOR must be mounted");
+        let inspector_box = world.layout_box(inspector_id).expect("INSPECTOR layout box");
+        let mut stack = vec![inspector_id];
+        let mut checked_split_node = false;
+        while let Some(id) = stack.pop() {
+            if let Some(node) = world.node(id) {
+                if let nana_ui::runtime::NodeKind::Element { tag } = &node.kind
+                    && tag == "diff"
+                    && let Some(bounds) = world.layout_box(id)
+                {
+                    assert!(
+                        bounds.width <= inspector_box.width + 1.0,
+                        "split DiffView width ({:.1}) must fit within Inspector ({:.1})",
+                        bounds.width,
+                        inspector_box.width
+                    );
+                    checked_split_node = true;
+                }
+                stack.extend(node.children.iter().copied());
+            }
+        }
+        assert!(checked_split_node, "expected mounted diff-view in split Diff inspector");
     }
+
+    // f. Inspector Files via titlebar `更多工具` -> `工作区文件` -> click README.md
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            label: Some(String::from("更多工具")),
+            ..Default::default()
+        },
+    )
+    .expect("click 更多工具 menu trigger");
+    settle_host(&mut host, 8);
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            label: Some(String::from("工作区文件")),
+            ..Default::default()
+        },
+    )
+    .expect("click 工作区文件 menu item");
     settle_host(&mut host, 12);
     host.click_target(
         WindowId::PRIMARY,
@@ -2574,11 +2731,11 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         WindowId::PRIMARY,
         &Target {
             role: Some(String::from("button")),
-            label: Some(String::from("新建交互终端")),
+            label: Some(String::from("新建终端")),
             ..Default::default()
         },
     )
-    .expect("click 新建交互终端");
+    .expect("click 新建终端");
     settle_host(&mut host, 12);
     let spawned_pty_id = {
         let session = host
@@ -2589,7 +2746,11 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .expect("session");
         assert!(
             !session.store.pty_tabs().is_empty(),
-            "clicking 新建交互终端 should create a PTY tab"
+            "clicking 新建终端 should create a PTY tab"
+        );
+        assert!(
+            !session.store.toast_message().get_untracked().contains("cmd.exe"),
+            "terminal toast should not expose system executable path"
         );
         session.store.pty_tabs().get_untracked()[0]
             .session_id
@@ -2598,6 +2759,49 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     let (_, _pixels_11, _) = capture_step(&mut host, &out_dir, "11-inspector-terminal-pty.png");
     host.validate_accessibility(WindowId::PRIMARY)
         .expect("accessibility tree on Terminal inspector must satisfy NanaUI contract");
+    {
+        let program = host.program();
+        let session = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        let window = program
+            .windows
+            .get(&WindowId::PRIMARY)
+            .expect("primary window");
+        let world = window.document.context().world();
+        let inspector_id = session
+            .targets
+            .mounted_node_id(world, target_ids::INSPECTOR)
+            .expect("INSPECTOR must be mounted");
+        let inspector_box = world.layout_box(inspector_id).expect("INSPECTOR layout box");
+        let toast_box = world
+            .layout_box(session.toast.stable_id())
+            .expect("visible toast must have layout box");
+        assert!(
+            toast_box.x + toast_box.width <= inspector_box.x + 1.0,
+            "toast ({:.1}..{:.1}) must stay inside center canvas and not overlap Inspector ({:.1})",
+            toast_box.x,
+            toast_box.x + toast_box.width,
+            inspector_box.x
+        );
+    }
+    host.advance_clock(Duration::from_secs(5));
+    host.turn_until_quiescent(Duration::from_millis(16), 24);
+    host.present(WindowId::PRIMARY);
+    assert!(
+        !host
+            .program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .toast_visible()
+            .get_untracked(),
+        "PTY toast must auto-dismiss before opening Settings"
+    );
 
     {
         let program = host.program_mut();
@@ -2698,6 +2902,8 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         assert_eq!(session.store.theme_name().get_untracked(), "light");
     }
     let (_, pixels_13, stats_13) = capture_step(&mut host, &out_dir, "13-settings-light.png");
+    host.validate_accessibility(WindowId::PRIMARY)
+        .expect("accessibility tree on Light Settings page must satisfy NanaUI contract");
     let diff_theme = pixel_diff(size_01, &pixels_12, &pixels_13, 2).expect("diff 13 vs 12");
     assert!(diff_theme.changed_pixels > 0, "theme switch must visibly update frame");
     assert!(

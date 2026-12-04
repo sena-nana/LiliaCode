@@ -11,7 +11,7 @@ use nana_ui::runtime::{
     NodePainter, NodeStyle, PaintContext, Painter, SemanticColorRole, Stack, StatusTone, Text,
     TextSubmitted, Toolbar, WhiteSpaceSpec,
 };
-use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
+use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole, space};
 use nana_ui::{ButtonKind, CardKind};
 
 use crate::panels::vertical_fill_scroll;
@@ -20,6 +20,8 @@ use crate::store::{
     WorkbenchStoreStoreFields, WorkbenchTab,
 };
 use crate::view::DesktopMessage;
+
+const SNAPSHOT_FRAME_HEIGHT_PX: f32 = 220.0;
 
 struct SnapshotImagePainter {
     data_uri: Arc<str>,
@@ -66,7 +68,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let nav_bar = widget(Toolbar::new().label("浏览器导航栏").chrome(false)).children((
         widget(
             IconButton::new(tabler::ARROW_LEFT, "后退")
-                .kind(ButtonKind::Ghost)
+                .kind(ButtonKind::Text)
                 .size(ControlSize::Small)
                 .with_tooltip("后退"),
         )
@@ -78,7 +80,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         }),
         widget(
             IconButton::new(tabler::ARROW_RIGHT, "前进")
-                .kind(ButtonKind::Ghost)
+                .kind(ButtonKind::Text)
                 .size(ControlSize::Small)
                 .with_tooltip("前进"),
         )
@@ -90,7 +92,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         }),
         widget(
             IconButton::new(tabler::REFRESH, "刷新")
-                .kind(ButtonKind::Ghost)
+                .kind(ButtonKind::Text)
                 .size(ControlSize::Small)
                 .with_tooltip("刷新页面"),
         )
@@ -151,67 +153,77 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         }),
     ));
 
-    let action_bar = widget(Toolbar::new().label("浏览器页面操作栏").chrome(false))
-        .visible(move || store.browser_available().get() && active_browser_scope(store).is_some())
-        .children((
-        widget(
-            Stack::fill_row(0.0)
-                .grow(1.0)
-                .shrink(1.0)
-                .min_width(LengthSpec::Px(120.0)),
-        )
-        .children(
-            text_input()
-                .label("点击目标选择器")
-                .placeholder("点击目标选择器 / 文本")
-                .model(store.browser_click_target()),
-        ),
-        button("点击")
-            .kind(ButtonKind::Subtle)
-            .disabled(move || store.browser_click_target().get().trim().is_empty())
-            .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::BrowserHostClick);
-            }),
-        widget(
-            Stack::fill_row(0.0)
-                .grow(1.0)
-                .shrink(1.0)
-                .min_width(LengthSpec::Px(110.0)),
-        )
-        .children(
-            text_input()
-                .label("输入目标选择器")
-                .placeholder("输入框选择器")
-                .model(store.browser_type_target()),
-        ),
-        widget(
-            Stack::fill_row(0.0)
-                .grow(1.0)
-                .shrink(1.0)
-                .min_width(LengthSpec::Px(110.0)),
-        )
-        .children(
-            text_input()
-                .label("浏览器输入文本")
-                .placeholder("输入文本")
-                .model(store.browser_type_text()),
-        ),
-        button("输入")
-            .kind(ButtonKind::Subtle)
-            .disabled(move || store.browser_type_target().get().trim().is_empty())
-            .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::BrowserHostType);
-            }),
-        button("上滚")
-            .kind(ButtonKind::Ghost)
-            .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::BrowserHostScroll(0, -400));
-            }),
-        button("下滚")
-            .kind(ButtonKind::Ghost)
-            .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::BrowserHostScroll(0, 400));
-            }),
+    let action_bar = widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xs)
+            .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .visible(move || store.browser_available().get() && active_browser_scope(store).is_some())
+    .children((
+        widget(Stack::bar(space::XS).min_width(LengthSpec::Px(0.0))).children((
+            widget(
+                Stack::fill_row(0.0)
+                    .grow(1.0)
+                    .shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children(
+                text_input()
+                    .label("点击目标选择器")
+                    .placeholder("点击目标选择器 / 文本")
+                    .model(store.browser_click_target()),
+            ),
+            button("点击")
+                .kind(ButtonKind::Subtle)
+                .disabled(move || store.browser_click_target().get().trim().is_empty())
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::BrowserHostClick);
+                }),
+            button("上滚")
+                .kind(ButtonKind::Text)
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::BrowserHostScroll(0, -400));
+                }),
+            button("下滚")
+                .kind(ButtonKind::Text)
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::BrowserHostScroll(0, 400));
+                }),
+        )),
+        widget(Stack::bar(space::XS).min_width(LengthSpec::Px(0.0))).children((
+            widget(
+                Stack::fill_row(0.0)
+                    .grow(1.0)
+                    .shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children(
+                text_input()
+                    .label("输入目标选择器")
+                    .placeholder("输入框选择器")
+                    .model(store.browser_type_target()),
+            ),
+            widget(
+                Stack::fill_row(0.0)
+                    .grow(1.0)
+                    .shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children(
+                text_input()
+                    .label("浏览器输入文本")
+                    .placeholder("输入文本")
+                    .model(store.browser_type_text()),
+            ),
+            button("输入")
+                .kind(ButtonKind::Subtle)
+                .disabled(move || store.browser_type_target().get().trim().is_empty())
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::BrowserHostType);
+                }),
+        )),
     ));
 
     let focus_banner = when(
@@ -287,7 +299,7 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
                         .find(|t| t.key == *active_key)
                         .or_else(|| tabs.first());
                     let Some(tab) = active else {
-                        return when(|| false, || widget(Stack::column(0.0))).into_any();
+                        return ().into_any();
                     };
 
                     let snapshot_image = (!data_uri.is_empty() && *paint_key != 0)
@@ -315,12 +327,12 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
                     let snapshot_frame = snapshot_image.map(|(data_uri, paint_key)| {
                         let mut frame_style = NodeStyle::default()
                             .surface(SemanticColorRole::Subtle)
-                            .border(SemanticColorRole::BorderSoft, 1.0)
+                            .border(SemanticColorRole::BorderSoft, HAIRLINE)
                             .radius(RadiusTier::Sm);
                         {
                             let layout = frame_style.layout_mut();
                             layout.width = Some(LengthSpec::Fill);
-                            layout.height = Some(LengthSpec::Px(220.0));
+                            layout.height = Some(LengthSpec::Px(SNAPSHOT_FRAME_HEIGHT_PX));
                             layout.min_width = Some(LengthSpec::Px(0.0));
                         }
                         let frame = Card::new()
@@ -367,14 +379,9 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
                         })
                     });
 
-                    widget(
-                        Stack::column(space::SM)
-                            .padding_xy(space::XXL, space::LG)
-                            .surface(SemanticColorRole::Surface)
-                            .border(SemanticColorRole::BorderSoft, 1.0)
-                            .radius(RadiusTier::Md)
-                            .min_width(LengthSpec::Px(0.0)),
-                    )
+                    let mut viewport_card = Card::new().kind(CardKind::Outlined);
+                    viewport_card.style = viewport_card.style.clone().gap_step(SpacingStep::Sm);
+                    widget(viewport_card)
                     .children((
                         widget(
                             Stack::bar(space::XS)
@@ -470,14 +477,9 @@ fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView {
                 let resume_scope = scope.clone();
                 let close_scope = scope;
 
-                widget(
-                    Stack::column(space::SM)
-                        .padding_xy(space::XXL, space::XL)
-                        .surface(SemanticColorRole::Surface)
-                        .border(SemanticColorRole::BorderSoft, 1.0)
-                        .radius(RadiusTier::Md)
-                        .min_width(LengthSpec::Px(0.0)),
-                )
+                let mut tab_card = Card::new().kind(CardKind::Outlined);
+                tab_card.style = tab_card.style.clone().gap_step(SpacingStep::Sm);
+                widget(tab_card)
                 .visible(move || {
                     let focus = store.activity_focus_id().get();
                     focus.is_empty() || focus == visible_tab_id
@@ -501,10 +503,6 @@ fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView {
                             ));
                         }),
                         widget(Stack::spacer()),
-                        text(move || {
-                            format!("v{}.{}", tab.lifecycle().get(), tab.page_version().get())
-                        })
-                        .foreground(Some(SemanticColorRole::Muted)),
                         when(
                             move || !tab.screenshot_artifact().get().is_empty(),
                             || {
@@ -620,14 +618,9 @@ fn build_host_requests_section(store: Store<WorkbenchStore>) -> impl IntoView {
             .keyed(|req| req.id)
             .each(|req| {
                 let req_id = req.id().get_untracked();
-                widget(
-                    Stack::column(space::SM)
-                        .padding_xy(space::XXL, space::XL)
-                        .surface(SemanticColorRole::Surface)
-                        .border(SemanticColorRole::Warning, 1.0)
-                        .radius(RadiusTier::Md)
-                        .min_width(LengthSpec::Px(0.0)),
-                )
+                let mut req_card = Card::new().kind(CardKind::Outlined);
+                req_card.style = req_card.style.clone().gap_step(SpacingStep::Sm);
+                widget(req_card)
                 .children((
                     widget(
                         Stack::bar(space::XS)
@@ -640,16 +633,6 @@ fn build_host_requests_section(store: Store<WorkbenchStore>) -> impl IntoView {
                             .compact(true),
                         widget(Text::new("").color(SemanticColorRole::Text).truncating())
                             .value(req.scope_label()),
-                        widget(Stack::spacer()),
-                        text(move || {
-                            format!(
-                                "#{} · v{}.{}",
-                                req.id().get(),
-                                req.lifecycle().get(),
-                                req.page_version().get()
-                            )
-                        })
-                        .foreground(Some(SemanticColorRole::Muted)),
                     )),
                     text(req.detail()).foreground(Some(SemanticColorRole::Muted)),
                     widget(Stack::row(space::SM).min_width(LengthSpec::Px(0.0))).children((

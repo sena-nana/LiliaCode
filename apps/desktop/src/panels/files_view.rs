@@ -12,7 +12,7 @@ use nana_ui::runtime::{
     Stack, StatusTone, Text, TextArea, TextChanged, TextSubmitted, Toolbar, TreeNode,
     TreeSelectionRequested, TreeViewEvent, WhiteSpaceSpec,
 };
-use nana_ui::theme::{RadiusTier, TextWeight, TypeRole, space};
+use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole, space};
 use nana_ui::{ButtonKind, SplitAxis};
 
 use crate::panels::vertical_fill_scroll;
@@ -24,6 +24,7 @@ use crate::view::{DesktopMessage, PendingConfirmAction};
 const WIDE_FILES_THRESHOLD_PX: u32 = 520;
 const WIDE_TREE_WIDTH_PX: f32 = 224.0;
 const COMPACT_TREE_HEIGHT_PX: f32 = 210.0;
+const EDITOR_MIN_HEIGHT_PX: f32 = 220.0;
 
 pub fn language_for_path(path: &str) -> Option<&'static str> {
     let ext = path.rsplit('.').next()?.to_ascii_lowercase();
@@ -187,23 +188,25 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .second(editor_el)
                     .into_any()
             } else {
-                let tree_pane = widget(
+                let tree_content = widget(
                     Stack::column(0.0)
                         .width(LengthSpec::Fill)
-                        .height(LengthSpec::Px(COMPACT_TREE_HEIGHT_PX))
-                        .shrink(0.0)
-                        .min_width(LengthSpec::Px(0.0))
-                        .padding_xy(space::XL, space::LG),
+                        .padding_step(SpacingStep::Xl, SpacingStep::Lg)
+                        .min_width(LengthSpec::Px(0.0)),
                 )
-                .children(widget(vertical_fill_scroll("工作区文件树")).children(tree_el));
+                .children(tree_el);
+                let tree_pane = widget(vertical_fill_scroll("工作区文件树")).children(tree_content);
+                let split_model = SplitPaneModel::new(
+                    SplitAxis::Vertical,
+                    COMPACT_TREE_HEIGHT_PX,
+                    120.0,
+                    420.0,
+                );
 
-                widget(
-                    Stack::fill_column(0.0)
-                        .min_width(LengthSpec::Px(0.0))
-                        .min_height(LengthSpec::Px(0.0)),
-                )
-                .children((tree_pane, divider(), editor_el))
-                .into_any()
+                widget(SplitPane::new(&split_model))
+                    .first(tree_pane)
+                    .second(editor_el)
+                    .into_any()
             }
         },
     );
@@ -366,7 +369,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                         .width(LengthSpec::Fill)
                         .padding_xy(space::XXXL, space::XL)
                         .surface(SemanticColorRole::Surface)
-                        .border(SemanticColorRole::BorderSoft, 1.0)
+                        .border(SemanticColorRole::BorderSoft, HAIRLINE)
                         .radius(RadiusTier::Md)
                         .min_width(LengthSpec::Px(0.0)),
                 )
@@ -406,7 +409,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                     layout.width = Some(LengthSpec::Fill);
                     layout.height = Some(LengthSpec::Fill);
                     layout.min_width = Some(LengthSpec::Px(0.0));
-                    layout.min_height = Some(LengthSpec::Px(220.0));
+                    layout.min_height = Some(LengthSpec::Px(EDITOR_MIN_HEIGHT_PX));
                     layout.flex_grow = Some(1.0);
                     layout.flex_shrink = Some(1.0);
                     layout.text_ext.font_family = Some(String::from("monospace"));

@@ -7,7 +7,7 @@ use nana_ui::runtime::{
     JustifySpec, LengthSpec, NativeMarkdown, NodeStyle, PointerHoverChanged, PositionSpec,
     SemanticColorRole, Stack, Text,
 };
-use nana_ui::theme::{RadiusTier, SquareSize, TypeRole, space, type_scale};
+use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, SquareSize, TextWeight, TypeRole, space, type_scale};
 use nana_ui::{ButtonKind, Icon};
 
 use crate::timeline::{TimelineEntryRow, TimelineRole, TimelineTone};
@@ -17,8 +17,6 @@ use crate::view::DesktopMessage;
 pub(crate) const TIMELINE_RAIL: f32 = 28.0;
 /// Step icon disc on the rail.
 pub(crate) const TIMELINE_NODE: f32 = 22.0;
-/// Vertical breathing room above and below one timeline entry.
-pub(crate) const TIMELINE_ENTRY_PADDING: f32 = 7.0;
 /// Widest a user bubble grows before it wraps.
 pub(crate) const BUBBLE_MAX_WIDTH: f32 = 620.0;
 
@@ -64,7 +62,7 @@ pub fn build_timeline_row(row: TimelineEntryRow) -> impl IntoView {
 fn entry_frame(gap: f32) -> Stack {
     Stack::column(gap)
         .width(LengthSpec::Fill)
-        .padding_xy(0.0, TIMELINE_ENTRY_PADDING)
+        .padding_xy(0.0, space::SM)
         .min_width(LengthSpec::Px(0.0))
         .with_layout(|layout| layout.position = PositionSpec::Relative)
 }
@@ -99,7 +97,7 @@ fn markdown_view(source: &str, role: TimelineRole) -> impl IntoView {
 fn user_row(row: &TimelineEntryRow) -> impl IntoView {
     let reveal = Reveal::new();
     let bubble = Stack::column(0.0)
-        .padding_xy(14.0, 10.0)
+        .padding_step(SpacingStep::Xl, SpacingStep::Md)
         .surface(SemanticColorRole::AccentSoft)
         .width(LengthSpec::Shrink)
         .shrink(1.0)
@@ -124,7 +122,7 @@ fn user_row(row: &TimelineEntryRow) -> impl IntoView {
     let actions = actions_row(row, reveal, true);
 
     reveal
-        .listen(widget(entry_frame(4.0).align(AlignSpec::End).hittable()))
+        .listen(widget(entry_frame(space::XS).align(AlignSpec::End).hittable()))
         .children((
             widget(Stack::bar(0.0).justify(JustifySpec::End))
                 .children(widget(bubble).children(body)),
@@ -144,7 +142,7 @@ fn reply_body(row: &TimelineEntryRow) -> impl IntoView {
     let actions = actions_row(row, reveal, false);
 
     reveal
-        .listen(widget(body_column(6.0).hittable()))
+        .listen(widget(body_column(space::XS).hittable()))
         .children((body, actions))
 }
 
@@ -165,12 +163,12 @@ fn rail_row<B: IntoView>(row: &TimelineEntryRow, line: bool, body: B) -> impl In
                 layout.position = PositionSpec::Absolute;
                 layout.offset_left = Some(LengthSpec::Px(TIMELINE_RAIL / 2.0 - 0.5));
                 layout.offset_top = Some(LengthSpec::Px(0.0));
-                layout.width = Some(LengthSpec::Px(1.0));
+                layout.width = Some(LengthSpec::Px(HAIRLINE));
                 // Percent heights resolve against the content box; the entry's
                 // vertical padding is added so neighbouring steps join cleanly.
                 layout.height = Some(LengthSpec::percent_offset(
                     100.0,
-                    TIMELINE_ENTRY_PADDING * 2.0,
+                    space::SM * 2.0,
                 ));
             }),
     )
@@ -208,7 +206,7 @@ fn rail_row<B: IntoView>(row: &TimelineEntryRow, line: bool, body: B) -> impl In
         Stack::row(0.0)
             .align(AlignSpec::Start)
             .width(LengthSpec::Fill)
-            .padding_xy(0.0, TIMELINE_ENTRY_PADDING)
+            .padding_xy(0.0, space::SM)
             .min_width(LengthSpec::Px(0.0))
             .with_layout(|layout| layout.position = PositionSpec::Relative),
     )
@@ -263,7 +261,8 @@ fn step_body(row: &TimelineEntryRow) -> impl IntoView {
         });
 
     let head = widget(
-        Stack::row(10.0)
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
             .align(AlignSpec::Center)
             .width(LengthSpec::Fill)
             .min_height(LengthSpec::Px(TIMELINE_NODE))
@@ -292,7 +291,7 @@ fn step_body(row: &TimelineEntryRow) -> impl IntoView {
     .children(markdown_view(&row.markdown, role));
 
     reveal
-        .listen(widget(body_column(6.0).hittable()))
+        .listen(widget(body_column(space::XS).hittable()))
         .children((head, detail))
 }
 
@@ -300,8 +299,8 @@ fn title_button(row: &TimelineEntryRow, role: TimelineRole, tone: TimelineTone) 
     let mut button = Button::new(row.title.clone())
         .kind(ButtonKind::Text)
         .size(ControlSize::Small)
-        .icon_size(12.0)
-        .icon_gap(4.0)
+        .icon_size(type_scale::META)
+        .icon_gap(space::XS)
         .disabled(!row.can_expand);
     if row.can_expand {
         button = button.trailing_icon(if row.expanded {
@@ -310,26 +309,28 @@ fn title_button(row: &TimelineEntryRow, role: TimelineRole, tone: TimelineTone) 
             tabler::CHEVRON_RIGHT
         });
     }
-    let mut style = button.style.clone();
+    let weight = match role {
+        TimelineRole::Group => TextWeight::Medium,
+        TimelineRole::Step(kind) if kind.is_process() => TextWeight::Medium,
+        _ => TextWeight::Semibold,
+    };
     let rest = tone.title_role();
+    let mut style = button
+        .style
+        .clone()
+        .type_role(TypeRole::Body)
+        .type_weight(weight);
     style.background = None;
     style.border = None;
     style.foreground = Some(rest);
-    style.interaction = Default::default();
     style.interaction.hovered.foreground = Some(SemanticColorRole::Text);
     style.interaction.disabled.foreground = Some(rest);
     let layout = Arc::make_mut(&mut style.layout);
     layout.padding_left = Some(LengthSpec::Px(0.0));
-    layout.padding_right = Some(LengthSpec::Px(2.0));
+    layout.padding_right = Some(LengthSpec::Px(space::XXS));
     layout.min_height = Some(LengthSpec::Px(TIMELINE_NODE));
     layout.height = Some(LengthSpec::Px(TIMELINE_NODE));
-    layout.border_width = Some(0.0);
-    layout.font_size = Some(type_scale::BODY);
-    layout.font_weight = Some(match role {
-        TimelineRole::Group => 500,
-        TimelineRole::Step(kind) if kind.is_process() => 500,
-        _ => 600,
-    });
+    layout.border_width = None;
     layout.flex_shrink = Some(0.0);
     button.style(style)
 }

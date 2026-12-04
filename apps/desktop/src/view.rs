@@ -6,12 +6,12 @@ use lilia_harness::{BrowserScope, ProviderConnectionTestResult};
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{Store, StorePath, entity_ref, provide, store, widget, with_refs};
 use nana_ui::runtime::{
-    AccessibilityRole, ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, AppContext,
-    Breadcrumb, BreadcrumbItem, BreadcrumbTone, ConfirmDialog, ConfirmIntent, ControlSize,
-    DesktopShell, DialogToggled, DocumentId, Entity, FlexDirection, FrameworkError, Icon,
-    IconButton, JustifySpec, LanguageTag, LengthSpec, MenuItemMark, MountedView, NodeStyle,
-    OverlayHost, PopoverPlacement, PositionSpec, StableNodeId, Stack, TITLE_BAR_HEIGHT, Toast,
-    ToastDismissed, ToastTone, WorkspaceModel, WorkspaceMutation,
+    AccessibilityRole, ActionId, ActionMenu, ActionMenuItem, Activate, AppContext, Breadcrumb,
+    BreadcrumbItem, BreadcrumbTone, ConfirmDialog, ConfirmIntent, ControlSize, DesktopShell,
+    DialogToggled, DocumentId, Entity, FrameworkError, Icon, IconButton, LanguageTag, LayoutBox,
+    LengthSpec, MenuItemMark, MountedView, NodeStyle, OverlayHost, PanelInsets, PopoverAlignment,
+    PopoverPlacement, StableNodeId, Stack, TITLE_BAR_HEIGHT, Toast, ToastDismissed, ToastTone,
+    WorkspaceModel, WorkspaceMutation,
 };
 use nana_ui::theme::{ThemeAppearance, space};
 use nana_ui::{
@@ -24,6 +24,8 @@ use crate::store::{
 };
 
 const TITLE_BREADCRUMB_WIDTH: f32 = 420.0;
+const TOAST_MAX_WIDTH: f32 = 420.0;
+const DEFAULT_TOAST_VIEWPORT: (f32, f32) = (1280.0, 800.0);
 const SIDEBAR_WIDTH_PX: f32 = 240.0;
 pub(crate) const INSPECTOR_MIN_WIDTH_PX: f32 = 300.0;
 pub(crate) const INSPECTOR_MAX_WIDTH_PX: f32 = 820.0;
@@ -344,6 +346,7 @@ pub fn sync_toast_overlay(
     toast: Entity<Toast>,
     store: Store<WorkbenchStore>,
     retrigger: bool,
+    viewport_size: (f32, f32),
 ) -> Result<(), FrameworkError> {
     let Some(status_id) = cx.read(shell, |s| s.status)? else {
         return Ok(());
@@ -358,23 +361,71 @@ pub fn sync_toast_overlay(
         } else {
             Some(Duration::from_secs(4))
         };
-        cx.update_component(toast, |t, _| {
-            t.title = Arc::from(message);
-            t.tone = tone;
-            t.dismissible = true;
-            t.timeout = timeout;
-        })?;
+        let status_box = cx
+            .world()
+            .layout_box(status_id)
+            .filter(|box_rect| box_rect.width > 0.0 && box_rect.height > 0.0)
+            .unwrap_or(LayoutBox {
+                x: 0.0,
+                y: 0.0,
+                width: viewport_size.0,
+                height: viewport_size.1,
+            });
+        let primary_box = cx
+            .read(shell, |s| s.primary)?
+            .and_then(|id| cx.world().layout_box(id))
+            .filter(|box_rect| box_rect.width > 0.0 && box_rect.height > 0.0);
+        let toast_viewport = match primary_box {
+            Some(primary) => LayoutBox {
+                x: primary.x,
+                y: status_box.y,
+                width: primary.width,
+                height: status_box.height,
+            },
+            None => status_box,
+        };
         let active = cx
             .world()
             .overlay_host(status_host.stable_id())
             .and_then(|state| state.active);
         if active == Some(toast.stable_id()) && retrigger {
+            cx.update_component(toast, |t, _| {
+                t.timeout = None;
+            })?;
             let _ = cx.dismiss_overlay(status_host);
+        } else if active.is_none() {
+            cx.update_component(toast, |t, _| {
+                t.timeout = None;
+            })?;
         }
+        cx.update_component(toast, |t, _| {
+            t.title = Arc::from(message);
+            t.tone = tone;
+            t.dismissible = true;
+            t.timeout = timeout;
+            t.place_in(
+                toast_viewport,
+                PopoverAlignment::Center,
+                TOAST_MAX_WIDTH,
+                PanelInsets {
+                    top: TITLE_BAR_HEIGHT + space::MD,
+                    right: space::LG,
+                    bottom: space::PAGE,
+                    left: space::LG,
+                },
+            );
+        })?;
+        let active = cx
+            .world()
+            .overlay_host(status_host.stable_id())
+            .and_then(|state| state.active);
         if active != Some(toast.stable_id()) || retrigger {
             cx.activate_overlay(status_host, toast)?;
         }
     } else {
+        cx.update_component(toast, |t, _| {
+            t.timeout = None;
+        })?;
         let active = cx
             .world()
             .overlay_host(status_host.stable_id())
@@ -575,8 +626,7 @@ pub fn mount_workbench_view_with_handles(
                     .trigger_icon(tabler::DOTS, "更多工具")
                     .bare_trigger(true)
                     .compact_trigger(true)
-                    .placement(PopoverPlacement::Bottom)
-                    .width(196.0),
+                    .placement(PopoverPlacement::Bottom),
             )
             .with(|menu| {
                 for (panel, icon, label) in MORE_PANELS {
@@ -622,18 +672,10 @@ pub fn mount_workbench_view_with_handles(
         let center_stage = build_center_stage(store);
         let right_rail = crate::panels::build_right_rail(store);
 
-        let mut toast_style = NodeStyle::default();
-        {
-            let layout = toast_style.layout_mut();
-            layout.align_self = Some(AlignSpec::Center);
-            layout.margin_top = Some(LengthSpec::Px(TITLE_BAR_HEIGHT + space::MD));
-            layout.max_width = Some(LengthSpec::Percent(60.0));
-        }
         let status_toast = widget(
             Toast::new("", ToastTone::Info)
                 .dismissible(true)
-                .close_label("关闭提示")
-                .style(toast_style),
+                .close_label("关闭提示"),
         )
         .entity_ref(toast_ref)
         .on_cx(|_, _: &ToastDismissed, cx| {
@@ -750,41 +792,12 @@ pub fn mount_workbench_view_with_handles(
     let store = store_slot.get().expect("workbench store initialized");
     cx.flush_reactive()?;
     cx.assemble_toast(toast)?;
-    {
-        let (overlay_id, status_id) = cx.read(shell, |s| (s.overlay, s.status))?;
-        let apply_host = |cx: &mut AppContext, id: StableNodeId, z: i32, status_flow: bool| {
-            cx.update_component(Entity::<OverlayHost>::from_stable_id(id), |host, _| {
-                let layout = host.style.layout_mut();
-                layout.position = PositionSpec::Absolute;
-                layout.offset_top = Some(LengthSpec::Px(0.0));
-                layout.offset_right = Some(LengthSpec::Px(0.0));
-                layout.offset_bottom = Some(LengthSpec::Px(0.0));
-                layout.offset_left = Some(LengthSpec::Px(0.0));
-                layout.width = Some(LengthSpec::Fill);
-                layout.height = Some(LengthSpec::Fill);
-                layout.flex_grow = Some(0.0);
-                layout.flex_shrink = Some(0.0);
-                layout.z_index = Some(z);
-                if status_flow {
-                    layout.direction = Some(FlexDirection::Column);
-                    layout.align_items = AlignSpec::Center;
-                    layout.justify_content = JustifySpec::Start;
-                }
-            })
-        };
-        if let Some(overlay_id) = overlay_id {
-            apply_host(cx, overlay_id, 100, false)?;
-        }
-        if let Some(status_id) = status_id {
-            apply_host(cx, status_id, 200, true)?;
-        }
-        if let Some(close_id) = find_toast_close_button(cx.world(), toast.stable_id()) {
-            targets.register(crate::target_ids::TOAST_DISMISS, close_id);
-        }
+    if let Some(close_id) = find_toast_close_button(cx.world(), toast.stable_id()) {
+        targets.register(crate::target_ids::TOAST_DISMISS, close_id);
     }
     cx.set_breadcrumb_items(breadcrumb, compute_breadcrumb_items(store))?;
     if initial_toast_visible {
-        sync_toast_overlay(cx, shell, toast, store, false)?;
+        sync_toast_overlay(cx, shell, toast, store, false, DEFAULT_TOAST_VIEWPORT)?;
     }
 
     Ok(MountedWorkbenchHandles {
