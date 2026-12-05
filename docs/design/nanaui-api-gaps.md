@@ -82,6 +82,28 @@
 - **`ToastParts` 未暴露关闭按钮句柄**：`Toast` 在内部构造关闭按钮，但未提供公开句柄或 `.close_button(...)` slot，导致测试/调试无法将 `target_ids::TOAST_DISMISS` 直接绑定到 `Toast` 的关闭按钮实体。
 - **`HostTextureRegistry` 与运行时动态 PNG 截屏**：`HostTexture::new(&GpuTexture)` 要求调用方持有 NanaUI 内部 WGPU 设备创建的 `GpuTexture`，而 `ApplicationState` 不向应用暴露 `wgpu::Device` 或 CPU 像素/PNG 上传接口（如 `HostTexture::from_rgba`），且 `Thumbnail` 按列表行 `ControlSize` 固定高度。因此浏览器面板的动态 PNG 文件截屏预览（`panels/browser_view.rs`）继续使用 `SnapshotImagePainter` 配合缓存的 data URI 调用 `PaintContext::image`。
 
+## 下沉评审补充（NanaUI `d404e9314`）
+
+对照 `apps/desktop` 与 `crates/lilia-platform` 的自建实现后，下列能力不含产品语义，其他 NanaUI 应用会原样重写，应由 NanaUI 提供。依据是在该 pin 的源码与文档中检索不到对应入口。
+
+| 优先 | 能力 | Lilia 现状 | NanaUI 现状 | 建议 API |
+| --- | --- | --- | --- | --- |
+| 1 | 稳定调试目标 ID 与实窗调试会话 | `target_ids.rs` 的 `TargetRegistry` / `bind_target` 把语义 ID 映射到 `StableNodeId`；`agent_debug.rs` 在实窗上做点击、输入、观察 | devtools 协议 `Target` 已有 `agent_id` 选择器，但 runtime 没有给 Rust 视图挂 ID 的入口；`AgentSession` 只有离屏实现 | `El::agent_id(..)` 写入 runtime 可查询的索引；devtools 提供可接入 `run_runtime` 实窗的 `AgentSession`，应用只保留产品专属命令 |
+| 2 | 嵌入式输入框与圆形图标按钮 | `panels/mod.rs` 的 `flatten_composer_textarea` 逐字段清除 `TextArea` 的边框、悬停、聚焦和禁用态样式；`composer_send_button` 手改尺寸、圆角和内边距 | `Dropdown::bare_trigger` 是唯一的无底色变体 | `TextArea::bare(true)`；`IconButton::shape(Round)` |
+| 3 | 悬停或聚焦时露出操作 | `timeline_row.rs` 的 `Reveal` 用 `PointerHoverChanged` 与 `FocusWithinChanged` 两个信号控制透明度，保留布局占位 | 只有 `SidebarRow` / `ListItem` 的 `RowToolsRest` | 任意容器可用的 `El::reveal_within(RowToolsRest::Reserve)` |
+| 4 | 终端调色板 | `terminal_view.rs` 自带 16 色浅/深表与 xterm 256 色换算 | `TerminalCell` 只接受 RGBA | `TerminalCell` 接受索引色，`TerminalView` 按主题解析；或公开 `TerminalPalette::for_appearance` |
+| 5 | 统一 diff 头解析 | `diff_view.rs` 从 `@@ -a,b +c,d @@` 推算每行行号 | `DiffLine::{added,removed,context}` 要求调用方给行号 | `DiffHunk::from_unified(header, lines)` |
+| 6 | LSP 坐标转字节区间 | `files_view.rs` 的 `lsp_position_to_byte_span` 把 UTF-16 行列转成字节偏移 | `TextDiagnosticSpan` 只接受字节偏移 | `TextDiagnosticSpan::at_utf16_position(text, line, column)` |
+| 7 | 可收缩填充预设 | `min_width Px(0.0)` 在面板层出现一百多次；`vertical_fill_scroll` 被七个面板共用 | `flex_shrink` 缺省为 0，`Stack::fill_*` 之外的容器都要手写 | `ScrollView::fill(axes)`；`Stack` 上的 `.shrinkable()` 一次写全 `min_width` 与 `flex_shrink` |
+| 8 | 桌面单实例、防休眠、打开外部链接 | `lilia-platform` 的 `launcher.rs` 与 `power.rs` | 移动端有 `set_keep_screen_awake`，桌面端只有 `reveal_in_file_manager` | `nana-window` 提供单实例守卫与启动参数转发、桌面防休眠、`open_external` |
+
+平台层改用 NanaUI 托盘、文件对话框、剪贴板和窗口几何持久化后新暴露的缺口：
+
+- **应用拿不到窗口正在用的剪贴板实例**：`HostServices` 只传给输入路由，`AppContext` 与 `RuntimeProgramContext` 都没有入口。应用侧在 `apps/desktop/src/clipboard.rs` 另持一个 `native_shared_clipboard()`。建议 `RuntimeProgramContext::clipboard()`。
+- **Windows 剪贴板不读位图格式**：后端只在存在已注册的 `PNG` 格式时给出图片，不读 `CF_DIB` / `CF_DIBV5` / `CF_BITMAP`；macOS 同样跳过仅 TIFF 的内容。只放位图的来源无法粘贴为附件。Windows 一侧已由 NanaUI `bb5f3c74c` 补上位图转 `image/png` / `image/rgba8`，Lilia 已推进到该 pin；macOS 的 TIFF 仍缺。
+- **托盘菜单选择没有专属回流通道**：选中的 id 进入与原生菜单栏共用的进程级队列，由 `take_menu_activations()` 取出。应用若同时有菜单栏，必须自己做统一分发。建议托盘事件走 `ApplicationState` 钩子或独立队列。
+- **最大化状态的恢复有前提**：窗口从未移动或缩放就最大化时，下次启动不会恢复最大化。
+
 ## 第一批对 Lilia 的约束
 
 1. 新容器用 `Stack` 预设，不手写 `LayoutStyle` 布局字段。

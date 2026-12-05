@@ -1,11 +1,10 @@
 use lilia_harness::{HarnessError, MigrationRunRecord, RemoteBridgeServer, RemoteControlStatus};
-use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui_platform::WindowId;
 
 use crate::app::{DesktopError, LiliaDesktopApp};
-use crate::messages::{DesktopMessage, SettingsMsg};
+use crate::messages::SettingsMsg;
 use crate::store::{
     MigrationRunRow, RemoteDeviceRow, SettingsStoreStoreFields, ShellStoreStoreFields,
     WorkbenchStore, WorkbenchStoreStoreFields, remote_device_rows_from_status,
@@ -384,33 +383,6 @@ impl LiliaDesktopApp {
         if shell.remote_devices().get_untracked() != devices {
             shell.remote_devices().set(devices);
         }
-    }
-
-    pub fn pick_legacy_db_file(
-        &mut self,
-        context: &RuntimeProgramContext<DesktopMessage>,
-    ) -> Result<(), DesktopError> {
-        let dispatch_ctx = context.clone();
-        std::thread::spawn(move || {
-            let picked = lilia_platform::dialog::pick(lilia_platform::FileDialogRequest {
-                title: Some(String::from("选择旧版 Lilia 数据库 (lilia.db)")),
-                filters: vec![lilia_platform::FileFilter {
-                    name: String::from("SQLite 数据库"),
-                    extensions: vec![
-                        String::from("db"),
-                        String::from("sqlite"),
-                        String::from("sqlite3"),
-                    ],
-                }],
-                ..Default::default()
-            });
-            if let Some(path) = picked.into_iter().next() {
-                dispatch_ctx.dispatch(
-                    SettingsMsg::LegacyDbPicked(path.to_string_lossy().into_owned()).into(),
-                );
-            }
-        });
-        Ok(())
     }
 
     pub fn preview_legacy_import_action(

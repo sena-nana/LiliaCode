@@ -13,7 +13,7 @@ use crate::store::{
 };
 
 #[test]
-fn m7_ui_fixes_track_reply_turn_indices_and_debounce_window_state() {
+fn m7_ui_fixes_track_reply_turn_indices() {
     use std::collections::HashSet;
 
     use crate::timeline::{TimelineRole, timeline_entries_from_harness};
@@ -37,42 +37,6 @@ fn m7_ui_fixes_track_reply_turn_indices_and_debounce_window_state() {
     assert_eq!(entries[3].role(), TimelineRole::Reply);
     assert_eq!(entries[3].user_turn_index, Some(1));
     assert!(entries[3].can_regenerate());
-
-    // 2. Window resize writes are debounced instead of hitting disk on every pixel
-    let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
-    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
-    let doc_id = DocumentId::new(1301).expect("valid doc id");
-    let mut document = RuntimeDocument::new(doc_id);
-    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
-        .expect("mount window");
-
-    let state_file = home.path().join("main-window-state.json");
-    assert!(!state_file.exists());
-
-    app.schedule_window_state_persist(1500.0, 920.0);
-    assert!(
-        !state_file.exists(),
-        "debounced resize must not synchronously write JSON on each pixel"
-    );
-    assert!(app.window_state_flush_deadline().is_some());
-
-    // Explicit flush on close persists immediately with latest scheduled dimensions
-    app.schedule_window_state_persist(1600.0, 980.0);
-    app.flush_window_state();
-    assert!(state_file.exists());
-    assert_eq!(
-        crate::app::read_window_geometry_from_home(home.path()).0,
-        (1600.0, 980.0)
-    );
-    assert!(app.window_state_flush_deadline().is_none());
-
-    app.schedule_window_state_persist(1366.0, 768.0);
-    app.flush_window_state();
-    assert_eq!(
-        crate::app::read_window_geometry_from_home(home.path()).0,
-        (1366.0, 768.0)
-    );
 }
 
 #[test]
@@ -478,23 +442,54 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
         0
     );
 
-    // 3. Clipboard RGBA8 -> valid PNG encoding & persistence
-    let clip_img = lilia_platform::ClipboardImage {
-        width: 2,
-        height: 2,
-        rgba: vec![
+    // 3. Pasting a clipboard PNG or copied files persists them as composer attachments
+    let clipboard = crate::clipboard::host();
+    let clip_png = super::write_sample_png(
+        &workspace.path().join("clip.png"),
+        2,
+        2,
+        &[
             255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
         ],
-    };
-    let saved_img = crate::composer::persist_clipboard_image(home.path(), &clip_img)
-        .expect("persist clipboard png");
-    assert!(saved_img.is_image);
-    assert_eq!(saved_img.mime_type, "image/png");
-    assert_eq!(saved_img.width, Some(2));
-    assert_eq!(saved_img.height, Some(2));
-    let png_bytes = std::fs::read(&saved_img.stored_path).expect("read png");
-    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
-    assert!(png_bytes.windows(4).any(|w| w == b"IEND"));
+    );
+    let mut image_transfer = nana_ui_platform::DataTransfer::external();
+    image_transfer.set_png(clip_png.clone()).expect("png transfer");
+    nana_ui_platform::write_shared_clipboard_transfer(&clipboard, &image_transfer)
+        .expect("seed clipboard png");
+    assert!(
+        app.paste_clipboard_attachments(WindowId::PRIMARY, document.context_mut())
+            .expect("paste clipboard png")
+    );
+    let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+    let pasted = store.conversation().composer_attachments().get_untracked();
+    assert_eq!(pasted.len(), 1);
+    assert!(pasted[0].is_image);
+    assert_eq!(pasted[0].mime_type, "image/png");
+    assert_eq!(pasted[0].width, Some(2));
+    assert_eq!(pasted[0].height, Some(2));
+    assert!(pasted[0].stored_path.contains("attachments"));
+    assert_eq!(
+        std::fs::read(&pasted[0].stored_path).expect("read pasted png"),
+        clip_png
+    );
+
+    let file_transfer = nana_ui_platform::DataTransfer::from_files(
+        nana_ui_platform::TransferOrigin::External,
+        &[workspace.path().join("README.md")],
+    );
+    nana_ui_platform::write_shared_clipboard_transfer(&clipboard, &file_transfer)
+        .expect("seed clipboard files");
+    assert!(
+        app.paste_clipboard_attachments(WindowId::PRIMARY, document.context_mut())
+            .expect("paste clipboard files")
+    );
+    let pasted = store.conversation().composer_attachments().get_untracked();
+    assert_eq!(pasted.len(), 2);
+    assert_eq!(pasted[1].filename, "README.md");
+    for row in pasted {
+        app.remove_composer_attachment(WindowId::PRIMARY, document.context_mut(), &row.id)
+            .expect("remove pasted attachment");
+    }
 
     // 4. @file fuzzy autocomplete & selection inserts @path without duplicating into attachments
     {
@@ -1576,7 +1571,7 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
         .handle_tray_event(
             WindowId::PRIMARY,
             document.context_mut(),
-            lilia_platform::tray::TrayEvent::HideWindow,
+            crate::app::tray::TrayEvent::HideWindow,
         )
         .expect("tray hide");
     assert_eq!(hide_cmds.len(), 2);
@@ -1584,7 +1579,7 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
         .handle_tray_event(
             WindowId::PRIMARY,
             document.context_mut(),
-            lilia_platform::tray::TrayEvent::ShowWindow,
+            crate::app::tray::TrayEvent::ShowWindow,
         )
         .expect("tray show");
     assert_eq!(show_cmds.len(), 3);
@@ -1592,7 +1587,7 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
         .handle_tray_event(
             WindowId::PRIMARY,
             document.context_mut(),
-            lilia_platform::tray::TrayEvent::ToggleKeepAwake,
+            crate::app::tray::TrayEvent::ToggleKeepAwake,
         )
         .expect("tray keep awake");
     assert!(
@@ -1602,11 +1597,21 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
             .shell().remote_keep_awake()
             .get_untracked()
     );
+    let keep_awake_checked = app.tray_menu().into_iter().find_map(|entry| match entry {
+        nana_ui::MenuEntry::Item { id, checked, .. }
+            if crate::app::tray::TrayEvent::from_menu_id(id)
+                == Some(crate::app::tray::TrayEvent::ToggleKeepAwake) =>
+        {
+            Some(checked)
+        }
+        _ => None,
+    });
+    assert_eq!(keep_awake_checked, Some(true));
     let quit_cmds = app
         .handle_tray_event(
             WindowId::PRIMARY,
             document.context_mut(),
-            lilia_platform::tray::TrayEvent::Quit,
+            crate::app::tray::TrayEvent::Quit,
         )
         .expect("tray quit");
     assert_eq!(quit_cmds.len(), 1);

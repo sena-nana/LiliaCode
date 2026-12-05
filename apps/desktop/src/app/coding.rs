@@ -14,6 +14,7 @@ use crate::store::{
     diff_file_rows_from_result, git_status_entries_from_snapshot, git_status_summary_text,
 };
 
+use super::file_dialog::FileDialogPurpose;
 use super::{DesktopError, LiliaDesktopApp, has_bound_workspace};
 
 impl LiliaDesktopApp {
@@ -79,6 +80,13 @@ impl LiliaDesktopApp {
             }
             CodingMsg::ExportTrajectoryJsonl => {
                 self.export_trajectory_jsonl_with_ctx(window_id, cx, context)
+            }
+            CodingMsg::TrajectoryExportPrepared { jsonl, file_name } => {
+                self.request_file_dialog(
+                    window_id,
+                    FileDialogPurpose::TrajectoryExport { jsonl, file_name },
+                );
+                Ok(())
             }
             CodingMsg::TrajectoryExportCompleted { result } => {
                 let Some(session) = self.windows.get(&window_id) else {

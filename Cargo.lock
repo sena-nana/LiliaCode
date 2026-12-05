@@ -176,12 +176,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0348a1c054491f4bfe6ab86a7b6ab1e44e45d899005de92f58b3df180b36ddaf"
 dependencies = [
  "clipboard-win",
- "image",
  "log",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
@@ -920,8 +917,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags",
- "block2 0.6.2",
- "libc",
  "objc2 0.6.4",
 ]
 
@@ -1104,12 +1099,6 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
-
-[[package]]
-name = "fax"
-version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
 
 [[package]]
 name = "fdeflate"
@@ -1945,7 +1934,6 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png",
- "tiff",
  "zune-core",
  "zune-jpeg",
 ]
@@ -2290,10 +2278,7 @@ dependencies = [
 name = "lilia-platform"
 version = "0.1.0"
 dependencies = [
- "arboard",
  "keyring",
- "png",
- "rfd",
  "uuid",
  "windows",
 ]
@@ -3133,7 +3118,7 @@ dependencies = [
 [[package]]
 name = "nana-accesskit-windows"
 version = "0.35.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -3146,7 +3131,7 @@ dependencies = [
 [[package]]
 name = "nana-app-icon"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "flate2",
  "image",
@@ -3156,7 +3141,7 @@ dependencies = [
 [[package]]
 name = "nana-diagnostics"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -3165,7 +3150,7 @@ dependencies = [
 [[package]]
 name = "nana-frame-exchange"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "nana-gpu",
  "nana-wgpu",
@@ -3174,7 +3159,7 @@ dependencies = [
 [[package]]
 name = "nana-gpu"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "nana-diagnostics",
  "nana-wgpu",
@@ -3183,7 +3168,7 @@ dependencies = [
 [[package]]
 name = "nana-icons-tabler"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "nana-ui-core",
 ]
@@ -3191,7 +3176,7 @@ dependencies = [
 [[package]]
 name = "nana-naga"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "arrayvec",
  "bit-set 0.10.0",
@@ -3217,7 +3202,7 @@ dependencies = [
 [[package]]
 name = "nana-naga-types"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
@@ -3229,7 +3214,7 @@ dependencies = [
 [[package]]
 name = "nana-svg-raster"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "resvg",
  "tiny-skia",
@@ -3238,7 +3223,7 @@ dependencies = [
 [[package]]
 name = "nana-text"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "fontdb 0.24.0",
  "harfrust",
@@ -3258,7 +3243,7 @@ dependencies = [
 [[package]]
 name = "nana-ui"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -3285,7 +3270,7 @@ dependencies = [
  "nana-ui-scene",
  "nana-wgpu",
  "nana-window",
- "pollster 1.0.1",
+ "pollster",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -3297,7 +3282,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-charts"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "bytemuck",
  "nana-ui-core",
@@ -3306,7 +3291,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-core"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "nana-diagnostics",
  "serde",
@@ -3316,7 +3301,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-css"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "nana-ui-core",
 ]
@@ -3324,7 +3309,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-devtools"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "image",
  "nana-gpu",
@@ -3334,7 +3319,7 @@ dependencies = [
  "nana-ui-scene",
  "nana-wgpu",
  "png",
- "pollster 1.0.1",
+ "pollster",
  "serde",
  "serde_json",
 ]
@@ -3342,7 +3327,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-diagram"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "nana-ui-charts",
  "nana-ui-core",
@@ -3353,7 +3338,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-input"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "nana-diagnostics",
  "nana-ui-core",
@@ -3362,7 +3347,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-platform"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "arboard",
  "jni 0.21.1",
@@ -3382,7 +3367,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-runtime"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "fancy-regex 0.16.2",
  "fixed_decimal",
@@ -3422,7 +3407,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-scene"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "i_overlay",
  "lyon_tessellation",
@@ -3435,7 +3420,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-view-codegen"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "nana-ui-core",
  "nana-ui-css",
@@ -3448,7 +3433,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-view-macros"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "nana-ui-view-codegen",
  "proc-macro-crate",
@@ -3460,12 +3445,12 @@ dependencies = [
 [[package]]
 name = "nana-ui-view-schema"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 
 [[package]]
 name = "nana-wgpu"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "arrayvec",
  "bitflags",
@@ -3494,7 +3479,7 @@ dependencies = [
 [[package]]
 name = "nana-wgpu-core"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "arrayvec",
  "bit-set 0.10.0",
@@ -3527,7 +3512,7 @@ dependencies = [
 [[package]]
 name = "nana-wgpu-core-deps-apple"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "nana-wgpu-hal",
 ]
@@ -3535,7 +3520,7 @@ dependencies = [
 [[package]]
 name = "nana-wgpu-core-deps-emscripten"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "nana-wgpu-hal",
 ]
@@ -3543,7 +3528,7 @@ dependencies = [
 [[package]]
 name = "nana-wgpu-core-deps-windows-linux-android"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "nana-wgpu-hal",
 ]
@@ -3551,7 +3536,7 @@ dependencies = [
 [[package]]
 name = "nana-wgpu-hal"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -3606,7 +3591,7 @@ dependencies = [
 [[package]]
 name = "nana-wgpu-naga-bridge"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "nana-naga",
  "nana-wgpu-types",
@@ -3615,7 +3600,7 @@ dependencies = [
 [[package]]
 name = "nana-wgpu-types"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -3630,7 +3615,7 @@ dependencies = [
 [[package]]
 name = "nana-window"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=d404e93146e91e5cb0224fe4fe2eefe55cc63dad#d404e93146e91e5cb0224fe4fe2eefe55cc63dad"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d#bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d"
 dependencies = [
  "ashpd",
  "async-channel",
@@ -4277,12 +4262,6 @@ dependencies = [
 
 [[package]]
 name = "pollster"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
-
-[[package]]
-name = "pollster"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bc6355899e1c9462875b6757c79f3caa011a1fdae12bbb1a2e72dd1f234f8336"
@@ -4784,33 +4763,6 @@ dependencies = [
  "svgtypes",
  "tiny-skia",
  "usvg",
-]
-
-[[package]]
-name = "rfd"
-version = "0.17.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20dafead71c16a34e1ff357ddefc8afc11e7d51d6d2b9fbd07eaa48e3e540220"
-dependencies = [
- "block2 0.6.2",
- "dispatch2",
- "js-sys",
- "libc",
- "log",
- "objc2 0.6.4",
- "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-foundation 0.3.2",
- "percent-encoding",
- "pollster 0.4.0",
- "raw-window-handle",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
- "web-sys",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5629,20 +5581,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.5",
-]
-
-[[package]]
-name = "tiff"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
-dependencies = [
- "fax",
- "flate2",
- "half",
- "quick-error",
- "weezl",
- "zune-jpeg",
 ]
 
 [[package]]

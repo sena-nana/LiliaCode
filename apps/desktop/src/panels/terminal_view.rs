@@ -220,7 +220,7 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         .on_cx(move |_, _: &Activate, _| {
                             let text = selected_terminal_text.get_untracked();
                             if !text.is_empty() {
-                                let _ = lilia_platform::clipboard::write_text(text);
+                                let _ = crate::clipboard::write_text(&text);
                             }
                         }),
                         target_ids::TERMINAL_CMD_COPY,

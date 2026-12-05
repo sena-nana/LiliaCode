@@ -182,14 +182,7 @@ impl Session {
         fs::create_dir_all(&home).map_err(|error| {
             XtaskError::io("debug_home_failed", "create isolated LILIA_HOME", error)
         })?;
-        if let Some((width, height, theme)) = viewport {
-            write_json(
-                &home.join("main-window-state.json"),
-                &json!({
-                    "width": width,
-                    "height": height,
-                }),
-            )?;
+        if let Some((_, _, theme)) = viewport {
             fs::write(home.join("appearance.theme"), theme).map_err(|error| {
                 XtaskError::io("debug_theme_failed", "prepare screenshot theme", error)
             })?;
@@ -357,6 +350,9 @@ impl Session {
             .stderr(Stdio::from(stderr));
         if profile == "agent-debug" {
             desktop.env(SECRET_CANARY_ENV, SECRET_CANARY_VALUE);
+        }
+        if let Some((width, height, _)) = viewport {
+            desktop.env("LILIA_AGENT_DEBUG_VIEWPORT", format!("{width}x{height}"));
         }
 
         source::verify_runtime_artifact(&artifact)?;

@@ -88,6 +88,7 @@ pub enum ShellMsg {
     SelectTask(String),
     PickProjectFolder,
     OpenProjectFolder(String),
+    FileDialogFailed,
     NewTaskInProject(String),
     ToggleProjectCollapse(String),
     SetSidebarSearch(String),
@@ -108,7 +109,7 @@ pub enum ShellMsg {
     RemoteToggleKeepAwake,
     RemoteStartPairing,
     RemoteCancelPairing,
-    TrayEventReceived(lilia_platform::tray::TrayEvent),
+    TrayActivated,
     ProjectFolderOpened {
         result: Result<String, String>,
     },
@@ -227,6 +228,10 @@ pub enum CodingMsg {
     },
     SetSubagentsSubtab(&'static str),
     ExportTrajectoryJsonl,
+    TrajectoryExportPrepared {
+        jsonl: String,
+        file_name: String,
+    },
     TrajectoryExportCompleted {
         result: Result<Option<String>, String>,
     },

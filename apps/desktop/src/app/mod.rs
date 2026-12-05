@@ -1,7 +1,8 @@
 mod coding;
+mod file_dialog;
 mod settings;
 mod terminal_browser;
-mod tray;
+pub mod tray;
 mod turn;
 mod workbench;
 
@@ -15,7 +16,6 @@ use lilia_harness::{
     AgentMessage, HarnessError, LiliaHarnessRuntime, LiliaMode, LiliaTrajectoryView, Project,
     RemoteBridgeServer, SubagentNode,
 };
-use lilia_platform::tray::SystemTrayHandle;
 use lilia_storage::LiliaDataPaths;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{
@@ -34,7 +34,6 @@ use nana_ui::{
 };
 use nana_ui_platform::host::WindowCommand;
 use nana_ui_platform::{FileDragKind, InputPayload, PointerPhase, WindowEvent, WindowId};
-use serde::Deserialize;
 use thiserror::Error;
 
 use crate::actions::{build_action_keymap, build_action_registry};
@@ -100,7 +99,6 @@ pub struct WindowSession {
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
 const MIN_VALID_WINDOW_EXTENT: f32 = 100.0;
-const WINDOW_STATE_DEBOUNCE: Duration = Duration::new(0, 500_000_000);
 
 pub(super) fn compute_next_automation_wakeup_from_specs(
     specs: &[lilia_harness::AutomationSpec],
@@ -140,18 +138,16 @@ pub struct LiliaDesktopApp {
     next_task_seq: AtomicU64,
     next_browser_tab_seq: AtomicU64,
     remote_bridge: Arc<std::sync::Mutex<Option<RemoteBridgeServer>>>,
-    tray_handle: Option<SystemTrayHandle>,
+    tray: Option<tray::SystemTray>,
     keep_awake_guard: Option<lilia_platform::power::KeepAwakeGuard>,
     appearance: ThemeAppearance,
     appearance_settings: AppearanceSettings,
     layout_prefs: WorkspaceLayoutPrefs,
     viewport_width_px: f32,
     window_size: (f32, f32),
-    window_position: Option<(f32, f32)>,
-    window_state_dirty: bool,
-    window_state_flush_at: Option<Instant>,
     pending_toasts: VecDeque<(String, String)>,
     pending_confirm_action: Option<PendingConfirmAction>,
+    file_dialogs: file_dialog::PendingFileDialogs,
     automation_tick_at: Option<Instant>,
     automation_tick_in_flight: Arc<AtomicBool>,
     host_textures: HashMap<WindowId, nana_ui::HostTextureRegistry>,
@@ -172,7 +168,6 @@ impl LiliaDesktopApp {
         let appearance = read_appearance_from_home(harness.paths().home());
         let appearance_settings = read_appearance_settings_from_home(harness.paths().home());
         let layout_prefs = read_workspace_layout_prefs_from_home(harness.paths().home());
-        let (window_size, window_position) = read_window_geometry_from_home(harness.paths().home());
         let automation_tick_at = harness
             .list_automations()
             .ok()
@@ -192,18 +187,16 @@ impl LiliaDesktopApp {
             next_task_seq: AtomicU64::new(existing_tasks + 1),
             next_browser_tab_seq: AtomicU64::new(1),
             remote_bridge: Arc::new(std::sync::Mutex::new(remote_bridge)),
-            tray_handle: None,
+            tray: None,
             keep_awake_guard: None,
             appearance,
             appearance_settings,
             layout_prefs,
-            viewport_width_px: window_size.0,
-            window_size,
-            window_position,
-            window_state_dirty: false,
-            window_state_flush_at: None,
+            viewport_width_px: DEFAULT_WINDOW_WIDTH,
+            window_size: (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
             pending_toasts: VecDeque::new(),
             pending_confirm_action: None,
+            file_dialogs: file_dialog::PendingFileDialogs::default(),
             automation_tick_at,
             automation_tick_in_flight: Arc::new(AtomicBool::new(false)),
             host_textures: HashMap::new(),
@@ -563,10 +556,6 @@ impl LiliaDesktopApp {
         self.pending_toasts.push_back((tone.to_owned(), message));
     }
 
-    pub fn window_state_flush_deadline(&self) -> Option<Instant> {
-        self.window_state_flush_at
-    }
-
     pub fn automation_tick_deadline(&self) -> Option<Instant> {
         self.automation_tick_at
     }
@@ -690,122 +679,24 @@ impl LiliaDesktopApp {
         }
     }
 
-    pub fn schedule_window_state_persist(&mut self, width: f32, height: f32) {
-        if !width.is_finite() || !height.is_finite() || width <= 100.0 || height <= 100.0 {
+    pub fn set_viewport_size(&mut self, width: f32, height: f32) {
+        if !width.is_finite()
+            || !height.is_finite()
+            || width <= MIN_VALID_WINDOW_EXTENT
+            || height <= MIN_VALID_WINDOW_EXTENT
+        {
             return;
         }
         self.window_size = (width, height);
         self.viewport_width_px = width;
-        self.window_state_dirty = true;
-        self.window_state_flush_at = Some(Instant::now() + WINDOW_STATE_DEBOUNCE);
-    }
-
-    pub fn schedule_window_position_persist(&mut self, x: f32, y: f32) {
-        if !x.is_finite() || !y.is_finite() {
-            return;
-        }
-        self.window_position = Some((x, y));
-        self.window_state_dirty = true;
-        self.window_state_flush_at = Some(Instant::now() + WINDOW_STATE_DEBOUNCE);
-    }
-
-    pub fn flush_window_state(&mut self) {
-        if !self.window_state_dirty && self.window_state_flush_at.is_none() {
-            return;
-        }
-        self.window_state_dirty = false;
-        self.window_state_flush_at = None;
-        let home = self.harness_read().paths().home().to_path_buf();
-        let _ = write_window_geometry_to_home(
-            &home,
-            self.window_size.0,
-            self.window_size.1,
-            self.window_position,
-        );
-    }
-
-    fn flush_window_state_async(&mut self) {
-        if !self.window_state_dirty && self.window_state_flush_at.is_none() {
-            return;
-        }
-        self.window_state_dirty = false;
-        self.window_state_flush_at = None;
-        let home = self.harness_read().paths().home().to_path_buf();
-        let width = self.window_size.0;
-        let height = self.window_size.1;
-        let position = self.window_position;
-        std::thread::spawn(move || {
-            let _ = write_window_geometry_to_home(&home, width, height, position);
-        });
     }
 }
 
-#[derive(Deserialize)]
-struct MainWindowState {
-    width: Option<f32>,
-    height: Option<f32>,
-    x: Option<f32>,
-    y: Option<f32>,
-}
-
-pub fn read_window_geometry_from_home(home: &Path) -> ((f32, f32), Option<(f32, f32)>) {
-    let default = (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
-    let path = home.join("main-window-state.json");
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return (default, None);
-    };
-    let Ok(state) = serde_json::from_str::<MainWindowState>(&raw) else {
-        return (default, None);
-    };
-    let size = match (state.width, state.height) {
-        (Some(w), Some(h))
-            if w.is_finite()
-                && h.is_finite()
-                && w > MIN_VALID_WINDOW_EXTENT
-                && h > MIN_VALID_WINDOW_EXTENT =>
-        {
-            (w, h)
-        }
-        _ => default,
-    };
-    let pos = match (state.x, state.y) {
-        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x, y)),
-        _ => None,
-    };
-    (size, pos)
-}
-
-pub fn write_window_geometry_to_home(
-    home: &Path,
-    width: f32,
-    height: f32,
-    position: Option<(f32, f32)>,
-) -> std::io::Result<()> {
-    if !width.is_finite()
-        || !height.is_finite()
-        || width <= MIN_VALID_WINDOW_EXTENT
-        || height <= MIN_VALID_WINDOW_EXTENT
-    {
-        return Ok(());
-    }
+fn write_home_file_atomically(home: &Path, name: &str, contents: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(home)?;
-    let path = home.join("main-window-state.json");
-    let tmp = home.join(".main-window-state.json.tmp");
-    let mut payload = serde_json::json!({
-        "width": (width.round() as u32),
-        "height": (height.round() as u32),
-    });
-    if let Some((x, y)) = position
-        && x.is_finite()
-        && y.is_finite()
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("x".to_owned(), serde_json::json!(x.round() as i32));
-        obj.insert("y".to_owned(), serde_json::json!(y.round() as i32));
-    }
-    std::fs::write(&tmp, serde_json::to_string_pretty(&payload)?)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    let tmp = home.join(format!(".{name}.tmp"));
+    std::fs::write(&tmp, contents)?;
+    std::fs::rename(&tmp, home.join(name))
 }
 
 pub(crate) fn read_appearance_settings_from_home(home: &Path) -> AppearanceSettings {
@@ -821,15 +712,10 @@ pub(crate) fn write_appearance_settings_to_home(
     home: &Path,
     settings: &AppearanceSettings,
 ) -> std::io::Result<()> {
-    std::fs::create_dir_all(home)?;
     let json = settings
         .to_json()
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    let path = home.join("appearance-settings.json");
-    let tmp = home.join(".appearance-settings.json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    write_home_file_atomically(home, "appearance-settings.json", &json)
 }
 
 pub(crate) fn read_workspace_layout_prefs_from_home(home: &Path) -> WorkspaceLayoutPrefs {
@@ -844,14 +730,9 @@ pub(crate) fn write_workspace_layout_prefs_to_home(
     home: &Path,
     prefs: &WorkspaceLayoutPrefs,
 ) -> std::io::Result<()> {
-    std::fs::create_dir_all(home)?;
     let json = serde_json::to_string_pretty(prefs)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    let path = home.join("workspace-layout.json");
-    let tmp = home.join(".workspace-layout.json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    write_home_file_atomically(home, "workspace-layout.json", &json)
 }
 
 fn appearance_name(appearance: ThemeAppearance) -> &'static str {
@@ -892,7 +773,6 @@ impl ApplicationState for LiliaDesktopApp {
     }
 
     fn window_closed(&mut self, id: WindowId) {
-        self.flush_window_state();
         if id == WindowId::PRIMARY {
             lilia_platform::launcher::set_launch_request_callback(None);
             let terminal_service = self.harness_read().terminal_service();
@@ -926,6 +806,8 @@ impl ApplicationState for LiliaDesktopApp {
         context: &RuntimeProgramContext<Self::Message>,
     ) -> Result<(), Self::Error> {
         let window_id = context.window_id();
+        let (width, height) = context.geometry().logical_size;
+        self.set_viewport_size(width, height);
         self.host_textures.insert(window_id, window.textures.clone());
         self.gpu_context = Some(context.gpu().clone());
         let textures = window.textures.clone();
@@ -970,20 +852,11 @@ impl ApplicationState for LiliaDesktopApp {
     fn window_event(
         &mut self,
         event: &WindowEvent,
-        _context: &RuntimeProgramContext<Self::Message>,
+        context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
-        if let WindowEvent::Resized { geometry, .. } = event
-            && !geometry.maximized
-            && geometry.logical_size.0 > 100.0
-            && geometry.logical_size.1 > 100.0
-        {
-            self.schedule_window_state_persist(geometry.logical_size.0, geometry.logical_size.1);
-        }
-        if let WindowEvent::Moved { geometry, .. } = event
-            && !geometry.maximized
-            && let Some((x, y)) = geometry.logical_position
-        {
-            self.schedule_window_position_persist(x, y);
+        self.resolve_file_dialog(event, context);
+        if let WindowEvent::Resized { geometry, .. } = event {
+            self.set_viewport_size(geometry.logical_size.0, geometry.logical_size.1);
         }
         RuntimeProgramUpdate::default()
     }
@@ -1092,10 +965,7 @@ impl ApplicationState for LiliaDesktopApp {
     }
 
     fn next_wakeup(&self) -> Option<Instant> {
-        [self.window_state_flush_at, self.automation_tick_at]
-            .into_iter()
-            .flatten()
-            .min()
+        self.automation_tick_at
     }
 
     fn wake(
@@ -1104,13 +974,6 @@ impl ApplicationState for LiliaDesktopApp {
         _windows: &mut HashMap<WindowId, ApplicationWindow>,
         context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
-        if self.window_state_dirty
-            && self
-                .window_state_flush_at
-                .is_some_and(|deadline| now >= deadline)
-        {
-            self.flush_window_state_async();
-        }
         if self
             .automation_tick_at
             .is_some_and(|deadline| now >= deadline)
@@ -1126,7 +989,6 @@ impl ApplicationState for LiliaDesktopApp {
         _windows: &mut HashMap<WindowId, ApplicationWindow>,
         _context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
-        self.flush_window_state();
         let tray_native = self.is_tray_native_active();
         let has_remote_bridge = self
             .remote_bridge
@@ -1168,19 +1030,22 @@ impl ApplicationState for LiliaDesktopApp {
         let cx = window.document.context_mut();
         #[cfg(debug_assertions)]
         if let DesktopMessage::AgentDebug(envelope) = message {
-            return crate::agent_debug::handle_debug_envelope(self, window_id, cx, envelope);
+            let mut update =
+                crate::agent_debug::handle_debug_envelope(self, window_id, cx, envelope);
+            update
+                .window_commands
+                .extend(self.take_file_dialog_commands());
+            return update;
         }
+        let mut update = RuntimeProgramUpdate::redraw(window_id);
         match self.process_desktop_message(window_id, cx, Some(context), message) {
-            Ok(window_commands) => {
-                let mut update = RuntimeProgramUpdate::redraw(window_id);
-                update.window_commands = window_commands;
-                update
-            }
-            Err(err) => {
-                self.record_error_status(window_id, cx, &err);
-                RuntimeProgramUpdate::redraw(window_id)
-            }
+            Ok(window_commands) => update.window_commands = window_commands,
+            Err(err) => self.record_error_status(window_id, cx, &err),
         }
+        update
+            .window_commands
+            .extend(self.take_file_dialog_commands());
+        update
     }
 }
 

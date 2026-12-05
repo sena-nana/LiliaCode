@@ -18,6 +18,7 @@ use crate::store::{
     runtime_tool_rows_from_introspection, user_plugin_rows_from_summaries,
 };
 
+use super::file_dialog::FileDialogPurpose;
 use super::{DesktopError, LiliaDesktopApp};
 
 pub(in crate::app) use capabilities::collect_mcp_server_rows;
@@ -214,10 +215,12 @@ impl LiliaDesktopApp {
                 }
                 Ok(())
             }
-            SettingsMsg::PickLegacyDbFile => match context {
-                Some(ctx) => self.pick_legacy_db_file(ctx),
-                None => Ok(()),
-            },
+            SettingsMsg::PickLegacyDbFile => {
+                if context.is_some() {
+                    self.request_file_dialog(window_id, FileDialogPurpose::LegacyDatabase);
+                }
+                Ok(())
+            }
             SettingsMsg::LegacyDbPicked(path) => {
                 if let Some(session) = self.windows.get(&window_id) {
                     session.store.settings().draft_legacy_db_path().set(path);

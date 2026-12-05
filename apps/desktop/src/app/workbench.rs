@@ -23,9 +23,10 @@ use crate::actions::{
     ACTION_TOGGLE_INSPECTOR, ACTION_TOGGLE_PLAN_MODE, ACTION_TOGGLE_SIDEBAR, ACTION_TOGGLE_THEME,
     mode_for_action_id, tab_for_action_id,
 };
+use crate::clipboard::ClipboardAttachments;
 use crate::composer::{
-    ParsedSlashCommand, apply_mention_selection, parse_slash_command, persist_clipboard_image,
-    persist_file_attachment, skill_rows_from_descriptors,
+    ParsedSlashCommand, apply_mention_selection, parse_slash_command, pasted_image_toast,
+    persist_clipboard_image, persist_file_attachment, skill_rows_from_descriptors,
 };
 use crate::messages::{CodingMsg, ConversationMsg, DesktopMessage, ShellMsg, TaskSelectionPayload};
 use crate::store::{
@@ -48,6 +49,7 @@ use crate::view::{
 };
 
 use super::coding::{collect_workspace_files, project_workspace_root};
+use super::file_dialog::FileDialogPurpose;
 use super::settings::{
     automation_row_from_spec, automation_run_row_from_record, custom_profile_row_from_named,
     memory_row_from_record, migration_run_row_from_record,
@@ -109,24 +111,19 @@ impl LiliaDesktopApp {
             }
             ShellMsg::SelectTask(task_id) => self.select_task(window_id, cx, &task_id)?,
             ShellMsg::PickProjectFolder => {
-                if let Some(dispatch_ctx) = context.cloned() {
-                    std::thread::spawn(move || {
-                        let picked = lilia_platform::dialog::pick(lilia_platform::FileDialogRequest {
-                            title: Some(String::from("选择本地项目目录")),
-                            select_directories: true,
-                            ..Default::default()
-                        });
-                        if let Some(path) = picked.into_iter().next() {
-                            dispatch_ctx.dispatch(
-                                ShellMsg::OpenProjectFolder(path.to_string_lossy().into_owned())
-                                    .into(),
-                            );
-                        }
-                    });
+                if context.is_some() {
+                    self.request_file_dialog(window_id, FileDialogPurpose::ProjectFolder);
                 }
             }
             ShellMsg::OpenProjectFolder(path) => {
                 self.open_project_folder(window_id, cx, &path)?;
+            }
+            ShellMsg::FileDialogFailed => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    self.show_toast(store, "warning", "无法打开系统文件选择窗口");
+                    cx.flush_reactive()?;
+                }
             }
             ShellMsg::NewTaskInProject(project_id) => {
                 self.new_task_in_project(window_id, cx, &project_id)?;
@@ -186,8 +183,8 @@ impl LiliaDesktopApp {
             ShellMsg::RemoteToggleKeepAwake => self.remote_toggle_keep_awake(window_id, cx)?,
             ShellMsg::RemoteStartPairing => self.remote_start_pairing(window_id, cx)?,
             ShellMsg::RemoteCancelPairing => self.remote_cancel_pairing(window_id, cx)?,
-            ShellMsg::TrayEventReceived(tray_event) => {
-                window_commands = self.handle_tray_event(window_id, cx, tray_event)?;
+            ShellMsg::TrayActivated => {
+                window_commands = self.handle_tray_activations(window_id, cx)?;
             }
             ShellMsg::ProjectFolderOpened { result } => {
                 let Some(session) = self.windows.get(&window_id) else {
@@ -1173,93 +1170,82 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let home = self.harness_read().paths().home().to_path_buf();
+        let clipboard = crate::clipboard::host();
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             std::thread::spawn(move || {
-                if let Ok(Some(image)) = lilia_platform::clipboard::read_image() {
-                    let msg = match persist_clipboard_image(&home, &image) {
-                        Ok(row) => ConversationMsg::AttachmentsPrepared {
-                            rows: vec![row],
-                            toast: Some((
-                                "success",
-                                format!("已粘贴剪贴板图片 ({}×{})", image.width, image.height),
-                            )),
-                        },
-                        Err(err) => ConversationMsg::AttachmentsPrepared {
-                            rows: Vec::new(),
-                            toast: Some(("warning", err)),
-                        },
-                    };
-                    dispatch_ctx.dispatch(msg.into());
-                    return;
-                }
-                if let Ok(paths) = lilia_platform::clipboard::read_file_paths()
-                    && !paths.is_empty()
-                {
-                    let mut rows = Vec::new();
-                    let mut last_error: Option<String> = None;
-                    for path in paths {
-                        match persist_file_attachment(&home, &path) {
-                            Ok(row) => rows.push(row),
-                            Err(err) => last_error = Some(err),
+                let (rows, toast) = match crate::clipboard::read_attachments(&clipboard) {
+                    Some(ClipboardAttachments::Png(png)) => {
+                        match persist_clipboard_image(&home, &png) {
+                            Ok(row) => {
+                                let toast = pasted_image_toast(&row);
+                                (vec![row], Some(("success", toast)))
+                            }
+                            Err(err) => (Vec::new(), Some(("warning", err))),
                         }
                     }
-                    let toast = if !rows.is_empty() {
-                        let added = rows.len();
-                        Some((
-                            "success",
-                            if added == 1 {
-                                String::from("已添加 1 个附件")
-                            } else {
-                                format!("已添加 {added} 个附件")
-                            },
-                        ))
-                    } else {
-                        last_error.map(|err| ("warning", err))
-                    };
-                    dispatch_ctx.dispatch(
-                        ConversationMsg::AttachmentsPrepared { rows, toast }.into(),
-                    );
-                    return;
-                }
-                dispatch_ctx.dispatch(
-                    ConversationMsg::AttachmentsPrepared {
-                        rows: Vec::new(),
-                        toast: Some(("info", String::from("剪贴板中没有可粘贴的图片或文件"))),
+                    Some(ClipboardAttachments::Files(paths)) => {
+                        let mut rows = Vec::new();
+                        let mut last_error: Option<String> = None;
+                        for path in paths {
+                            match persist_file_attachment(&home, &path) {
+                                Ok(row) => rows.push(row),
+                                Err(err) => last_error = Some(err),
+                            }
+                        }
+                        let toast = if !rows.is_empty() {
+                            let added = rows.len();
+                            Some((
+                                "success",
+                                if added == 1 {
+                                    String::from("已添加 1 个附件")
+                                } else {
+                                    format!("已添加 {added} 个附件")
+                                },
+                            ))
+                        } else {
+                            last_error.map(|err| ("warning", err))
+                        };
+                        (rows, toast)
                     }
-                    .into(),
-                );
+                    None => (
+                        Vec::new(),
+                        Some(("info", String::from("剪贴板中没有可粘贴的图片或文件"))),
+                    ),
+                };
+                dispatch_ctx.dispatch(ConversationMsg::AttachmentsPrepared { rows, toast }.into());
             });
             return Ok(true);
         }
-        if let Ok(Some(image)) = lilia_platform::clipboard::read_image() {
-            match persist_clipboard_image(&home, &image) {
+        match crate::clipboard::read_attachments(&clipboard) {
+            Some(ClipboardAttachments::Png(png)) => match persist_clipboard_image(&home, &png) {
                 Ok(row) => {
-                    let mut attachments = store.conversation().composer_attachments().get_untracked();
+                    let msg = pasted_image_toast(&row);
+                    let mut attachments =
+                        store.conversation().composer_attachments().get_untracked();
                     attachments.push(row);
                     store.conversation().composer_attachments().set(attachments);
-                    let msg = format!("已粘贴剪贴板图片 ({}×{})", image.width, image.height);
                     self.show_toast(store, "success", msg);
                     cx.flush_reactive()?;
                     self.sync_window_toast(window_id, cx)?;
-                    return Ok(true);
+                    Ok(true)
                 }
                 Err(err) => {
                     self.show_toast(store, "warning", err);
                     cx.flush_reactive()?;
                     self.sync_window_toast(window_id, cx)?;
-                    return Ok(false);
+                    Ok(false)
                 }
+            },
+            Some(ClipboardAttachments::Files(paths)) => {
+                let added = self.attach_composer_files(window_id, cx, paths)?;
+                Ok(added > 0)
+            }
+            None => {
+                self.show_toast(store, "info", "剪贴板中没有可粘贴的图片或文件");
+                let _ = cx.flush_reactive();
+                Ok(false)
             }
         }
-        if let Ok(paths) = lilia_platform::clipboard::read_file_paths()
-            && !paths.is_empty()
-        {
-            let added = self.attach_composer_files(window_id, cx, paths)?;
-            return Ok(added > 0);
-        }
-        self.show_toast(store, "info", "剪贴板中没有可粘贴的图片或文件");
-        let _ = cx.flush_reactive();
-        Ok(false)
     }
 
     pub fn remove_composer_attachment(
@@ -1364,30 +1350,25 @@ impl LiliaDesktopApp {
                     let guard = harness.read().unwrap_or_else(|e| e.into_inner());
                     guard.task_events(&parsed)
                 };
-                let result = match events {
-                    Err(err) => Err(err.to_string()),
+                let message = match events {
+                    Err(err) => CodingMsg::TrajectoryExportCompleted {
+                        result: Err(err.to_string()),
+                    },
                     Ok(events) => {
                         let jsonl = build_trajectory_jsonl(&events, &fallback_rows);
                         if jsonl.is_empty() {
-                            Err(String::from("当前任务暂无可导出的执行轨迹记录"))
+                            CodingMsg::TrajectoryExportCompleted {
+                                result: Err(String::from("当前任务暂无可导出的执行轨迹记录")),
+                            }
                         } else {
-                            let default_name = format!("{safe_task}.jsonl");
-                            let picked = lilia_platform::dialog::save(
-                                lilia_platform::FileDialogRequest {
-                                    title: Some(String::from("导出执行轨迹")),
-                                    ..Default::default()
-                                },
-                                &default_name,
-                            );
-                            match picked.into_iter().next() {
-                                None => Ok(None),
-                                Some(target) => write_atomic_trajectory_file(&target, &jsonl)
-                                    .map(|()| Some(target.to_string_lossy().into_owned())),
+                            CodingMsg::TrajectoryExportPrepared {
+                                jsonl,
+                                file_name: format!("{safe_task}.jsonl"),
                             }
                         }
                     }
                 };
-                dispatch_ctx.dispatch(CodingMsg::TrajectoryExportCompleted { result }.into());
+                dispatch_ctx.dispatch(message.into());
             });
             return Ok(());
         }
@@ -1925,7 +1906,7 @@ impl LiliaDesktopApp {
         };
         let text = entry.copy_text();
         if !text.trim().is_empty() {
-            let _ = lilia_platform::clipboard::write_text(text);
+            let _ = crate::clipboard::write_text(&text);
         }
         self.show_toast(store, "info", "已复制到剪贴板");
         cx.flush_reactive()?;
@@ -2978,7 +2959,7 @@ fn build_trajectory_jsonl(
     jsonl
 }
 
-fn write_atomic_trajectory_file(target: &Path, jsonl: &str) -> Result<(), String> {
+pub(super) fn write_atomic_trajectory_file(target: &Path, jsonl: &str) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|err| format!("创建轨迹导出目录失败: {err}"))?;

@@ -8,7 +8,6 @@ use lilia_harness::{
     format_prompt_with_attachments as harness_format_prompt_with_attachments,
     prepare_clipboard_image_attachment, prepare_file_attachment,
 };
-use lilia_platform::ClipboardImage;
 
 use crate::store::{ComposerAttachmentRow, ComposerSkillRow, WorkspaceFileEntryRow};
 
@@ -61,11 +60,18 @@ pub fn persist_file_attachment(
 
 pub fn persist_clipboard_image(
     home: &Path,
-    image: &ClipboardImage,
+    png_bytes: &[u8],
 ) -> Result<ComposerAttachmentRow, String> {
-    prepare_clipboard_image_attachment(home, image)
+    prepare_clipboard_image_attachment(home, png_bytes)
         .map(|prepared| ComposerAttachmentRow::from_prepared(&prepared))
         .map_err(|err| err.to_string())
+}
+
+pub fn pasted_image_toast(row: &ComposerAttachmentRow) -> String {
+    match (row.width, row.height) {
+        (Some(width), Some(height)) => format!("已粘贴剪贴板图片 ({width}×{height})"),
+        _ => String::from("已粘贴剪贴板图片"),
+    }
 }
 
 pub fn format_attachment_size(size_bytes: u64) -> String {

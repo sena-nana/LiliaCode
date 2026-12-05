@@ -28,12 +28,9 @@ license = "MIT"
 version = "0.1.0"
 
 [workspace.dependencies]
-arboard = "3.6.1"
 base64 = "0.22"
 keyring = "4.1.2"
-png = "0.18.1"
 regex = "1.13.1"
-rfd = "0.17.2"
 rquickjs = "0.15"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
@@ -90,9 +87,9 @@ mutsuki-agent-client = { git = "https://github.com/sena-nana/Mutsuki.git", rev =
 mutsuki-agent-testkit = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "51d007e39de0063e09ddb543e7eeeff4ce0987be", package = "mutsuki-agent-testkit" }
 
 # NanaUI (pinned immutable Git revision)
-nana-ui = { git = "https://github.com/sena-nana/NanaUI.git", rev = "d404e93146e91e5cb0224fe4fe2eefe55cc63dad", features = ["full", "icons-tabler", "view-macro"] }
-nana-ui-platform = { git = "https://github.com/sena-nana/NanaUI.git", rev = "d404e93146e91e5cb0224fe4fe2eefe55cc63dad", package = "nana-ui-platform" }
-nana-ui-devtools = { git = "https://github.com/sena-nana/NanaUI.git", rev = "d404e93146e91e5cb0224fe4fe2eefe55cc63dad", features = ["offscreen", "headless-host"] }
+nana-ui = { git = "https://github.com/sena-nana/NanaUI.git", rev = "bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d", features = ["full", "icons-tabler", "view-macro"] }
+nana-ui-platform = { git = "https://github.com/sena-nana/NanaUI.git", rev = "bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d", package = "nana-ui-platform" }
+nana-ui-devtools = { git = "https://github.com/sena-nana/NanaUI.git", rev = "bb5f3c74cdcf61fbbe09376c02a80f839a6ca80d", features = ["offscreen", "headless-host"] }
 
 [profile.dev]
 debug = "line-tables-only"

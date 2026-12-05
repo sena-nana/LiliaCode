@@ -21,6 +21,7 @@ use crate::store::{
     browser_host_request_rows_from_requests, browser_tab_rows_from_states,
 };
 
+use super::file_dialog::FileDialogPurpose;
 use super::{DesktopError, LiliaDesktopApp};
 
 const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
@@ -1350,26 +1351,14 @@ impl LiliaDesktopApp {
                         return Ok(());
                     }
                     BrowserHostDecision::Upload { paths }
-                } else if let Some(ctx) = context {
-                    let dispatch_ctx = ctx.clone();
-                    std::thread::spawn(move || {
-                        let picked =
-                            lilia_platform::dialog::pick(lilia_platform::FileDialogRequest {
-                                title: Some(String::from("选择要上传的文件")),
-                                multiple,
-                                ..Default::default()
-                            });
-                        let paths: Vec<String> = picked
-                            .into_iter()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .collect();
-                        if !paths.is_empty() {
-                            dispatch_ctx.dispatch(
-                                TerminalBrowserMsg::BrowserUploadFilesPicked { request_id, paths }
-                                    .into(),
-                            );
-                        }
-                    });
+                } else if context.is_some() {
+                    self.request_file_dialog(
+                        window_id,
+                        FileDialogPurpose::BrowserUpload {
+                            request_id,
+                            multiple,
+                        },
+                    );
                     return Ok(());
                 } else {
                     self.show_toast(store, "info", "未选择上传文件，请求保持待处理");

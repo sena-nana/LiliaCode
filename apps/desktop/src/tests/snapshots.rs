@@ -1693,12 +1693,7 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
         }
     }
     let sample_png_path = snap_dir.path().join("browser-preview.png");
-    std::fs::write(
-        &sample_png_path,
-        lilia_platform::clipboard::encode_rgba_png(snap_w, snap_h, &snap_rgba)
-            .expect("encode preview png"),
-    )
-    .expect("write sample browser preview png");
+    super::write_sample_png(&sample_png_path, snap_w, snap_h, &snap_rgba);
     let sample_png_str = sample_png_path.to_string_lossy().into_owned();
     let m9_host_textures = nana_ui::HostTextureRegistry::new();
     let m9_gpu_renderers = snapshots.default_gpu_renderers();
@@ -2013,6 +2008,79 @@ impl nana_ui::ApplicationState for IsolatedDesktopApp {
     ) -> nana_ui::RuntimeProgramUpdate {
         self.inner.update(message, windows, context)
     }
+}
+
+#[test]
+fn file_dialog_outcomes_resolve_pending_requests() {
+    use std::time::Duration;
+
+    use nana_ui::FileDialogError;
+    use nana_ui::runtime::view::StorePath;
+    use nana_ui_devtools::headless::{
+        HeadlessFileDialog, HeadlessHost, HeadlessOptions, headless_geometry,
+    };
+    use nana_ui_platform::WindowId;
+
+    use crate::messages::{SettingsMsg, ShellMsg};
+    use crate::store::{
+        SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStoreStoreFields,
+    };
+
+    type Host = HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>;
+
+    let probe = gpu_probe();
+    assert!(
+        probe.available,
+        "offscreen GPU adapter unavailable: {}",
+        probe.reason.as_deref().unwrap_or("unknown reason")
+    );
+    let snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots");
+    let mut host = Host::new(
+        snapshots.gpu,
+        nana_ui::WindowDescriptor::new("LiliaCode"),
+        headless_geometry((1280.0, 800.0), 1.0),
+        HeadlessOptions::default(),
+    )
+    .expect("create headless host");
+    let settle = |host: &mut Host| {
+        host.turn_until_quiescent(Duration::from_millis(16), 12);
+    };
+    let pending = |host: &Host| host.program().state.inner.pending_file_dialog_count();
+    let store = |host: &Host| {
+        host.program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("primary session")
+            .store
+    };
+    settle(&mut host);
+
+    host.set_file_dialog(HeadlessFileDialog::Fail(FileDialogError::Unavailable));
+    host.update(ShellMsg::PickProjectFolder.into());
+    settle(&mut host);
+    assert_eq!(pending(&host), 0, "a failed dialog must not stay pending");
+    assert_eq!(store(&host).shell().toast_tone().get_untracked(), "warning");
+
+    host.update(SettingsMsg::PickLegacyDbFile.into());
+    settle(&mut host);
+    assert_eq!(pending(&host), 0, "a cancelled dialog must not stay pending");
+    assert_eq!(
+        store(&host).settings().draft_legacy_db_path().get_untracked(),
+        ""
+    );
+
+    let legacy_home = tempfile::tempdir().expect("legacy db dir");
+    let legacy_db = legacy_home.path().join("lilia.db");
+    std::fs::write(&legacy_db, b"").expect("write legacy db placeholder");
+    host.set_file_dialog(HeadlessFileDialog::Select(vec![legacy_db.clone()]));
+    host.update(SettingsMsg::PickLegacyDbFile.into());
+    settle(&mut host);
+    assert_eq!(pending(&host), 0);
+    assert_eq!(
+        store(&host).settings().draft_legacy_db_path().get_untracked(),
+        legacy_db.to_string_lossy()
+    );
 }
 
 #[test]
@@ -2876,10 +2944,8 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
                 browser_rgba[idx + 3] = 255;
             }
         }
-        let png_bytes = lilia_platform::clipboard::encode_rgba_png(bw, bh, &browser_rgba)
-            .expect("encode live browser png");
         let browser_png_path = workspace.path().join(".lilia-browser-live.png");
-        std::fs::write(&browser_png_path, &png_bytes).expect("write live browser png");
+        let png_bytes = super::write_sample_png(&browser_png_path, bw, bh, &browser_rgba);
         let artifact_str = browser_png_path.to_string_lossy().into_owned();
         let tab_key = String::from("proj-1:task-1:tab-1");
         let slot = crate::app::browser_texture_slot_for_tab(&tab_key);
@@ -3558,12 +3624,7 @@ fn stage3_offscreen_snapshots_light_and_dark_all_pass() {
             snap_rgba[idx + 3] = 255;
         }
     }
-    std::fs::write(
-        &sample_png_path,
-        lilia_platform::clipboard::encode_rgba_png(snap_w, snap_h, &snap_rgba)
-            .expect("encode stage3 preview png"),
-    )
-    .expect("write sample browser png");
+    super::write_sample_png(&sample_png_path, snap_w, snap_h, &snap_rgba);
     let stage3_host_textures = nana_ui::HostTextureRegistry::new();
     let stage3_gpu_renderers = snapshots.default_gpu_renderers();
     let stage3_browser_slot = String::from("lilia.browser.preview.stage3");

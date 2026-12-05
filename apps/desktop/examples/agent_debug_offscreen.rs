@@ -6,7 +6,6 @@ mod offscreen_host {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use lilia_storage::LiliaDataPaths;
     use liliacode_host::{LiliaDesktopApp, agent_debug};
     use nana_ui::runtime::SemanticColorRole;
     use nana_ui::{ApplicationState, RuntimeApplication, RuntimeProgramUpdate, WindowDescriptor};
@@ -18,8 +17,16 @@ mod offscreen_host {
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
     fn resolve_initial_window_size() -> (f32, f32) {
-        let paths = LiliaDataPaths::resolve();
-        liliacode_host::app::read_window_geometry_from_home(paths.home()).0
+        std::env::var("LILIA_AGENT_DEBUG_VIEWPORT")
+            .ok()
+            .and_then(|raw| {
+                let (width, height) = raw.split_once('x')?;
+                Some((width.parse::<f32>().ok()?, height.parse::<f32>().ok()?))
+            })
+            .unwrap_or((
+                liliacode_host::app::DEFAULT_WINDOW_WIDTH,
+                liliacode_host::app::DEFAULT_WINDOW_HEIGHT,
+            ))
     }
 
     fn current_clear_color(host: &HeadlessHost<RuntimeApplication<LiliaDesktopApp>>) -> [f32; 4] {

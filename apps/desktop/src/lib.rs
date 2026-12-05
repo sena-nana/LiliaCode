@@ -2,6 +2,7 @@ pub mod actions;
 #[cfg(debug_assertions)]
 pub mod agent_debug;
 pub mod app;
+pub mod clipboard;
 pub mod composer;
 pub mod messages;
 pub mod panels;

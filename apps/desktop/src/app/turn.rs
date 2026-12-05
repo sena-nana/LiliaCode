@@ -25,6 +25,7 @@ use crate::store::{
     ToolsStoreStoreFields, WorkbenchStoreStoreFields,
 };
 
+use super::file_dialog::FileDialogPurpose;
 use super::{ApprovalResolution, DesktopError, LiliaDesktopApp};
 
 impl LiliaDesktopApp {
@@ -37,17 +38,8 @@ impl LiliaDesktopApp {
     ) -> Result<(), DesktopError> {
         match message {
             ConversationMsg::PickComposerAttachments => {
-                if let Some(dispatch_ctx) = context.cloned() {
-                    std::thread::spawn(move || {
-                        let picked = lilia_platform::dialog::pick(lilia_platform::FileDialogRequest {
-                            title: Some(String::from("选择文件或图片附件")),
-                            multiple: true,
-                            ..Default::default()
-                        });
-                        if !picked.is_empty() {
-                            dispatch_ctx.dispatch(ConversationMsg::AttachComposerFiles(picked).into());
-                        }
-                    });
+                if context.is_some() {
+                    self.request_file_dialog(window_id, FileDialogPurpose::ComposerAttachments);
                 }
                 Ok(())
             }

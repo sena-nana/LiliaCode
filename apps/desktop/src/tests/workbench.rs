@@ -63,7 +63,7 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
-    app.schedule_window_state_persist(1440.0, 900.0);
+    app.set_viewport_size(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -346,7 +346,7 @@ fn desktop_tabs_refresh_diff_against_real_git_repo() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
-    app.schedule_window_state_persist(1440.0, 900.0);
+    app.set_viewport_size(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -637,7 +637,7 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
-    app.schedule_window_state_persist(1440.0, 900.0);
+    app.set_viewport_size(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -846,7 +846,7 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
-    app.schedule_window_state_persist(1440.0, 900.0);
+    app.set_viewport_size(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -899,10 +899,8 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
         },
     });
     assert_eq!(sample_row.safe_url, "https://example.test/app");
-    let png_bytes =
-        lilia_platform::clipboard::encode_rgba_png(2, 2, &[255u8; 16]).expect("encode sample png");
     let snap_path = home.path().join("browser-sample.png");
-    std::fs::write(&snap_path, &png_bytes).expect("write sample png");
+    let png_bytes = super::write_sample_png(&snap_path, 2, 2, &[255u8; 16]);
     let decoded = crate::app::decode_browser_png_bytes(&png_bytes).expect("decode valid browser png");
     assert_eq!(decoded.0, 2);
     assert_eq!(decoded.1, 2);
@@ -1141,7 +1139,7 @@ fn inspector_toggle_resize_and_theme_persist_cleanly() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
-    app.schedule_window_state_persist(1440.0, 900.0);
+    app.set_viewport_size(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -1264,7 +1262,7 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
-    app.schedule_window_state_persist(1440.0, 900.0);
+    app.set_viewport_size(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -1870,7 +1868,7 @@ fn activity_panel_drill_down_back_and_width_behavior() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
-    app.schedule_window_state_persist(1440.0, 900.0);
+    app.set_viewport_size(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -1949,7 +1947,7 @@ fn right_workbench_supports_single_panel_toggle_switch_and_close() {
     let viewport = LayoutViewport::new(1440.0, 900.0);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
-    app.schedule_window_state_persist(1440.0, 900.0);
+    app.set_viewport_size(1440.0, 900.0);
     document
         .flush(viewport, &mut shaper)
         .expect("initial flush");
@@ -2234,7 +2232,7 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
-    app.schedule_window_state_persist(1440.0, 900.0);
+    app.set_viewport_size(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -2363,7 +2361,7 @@ fn whole_app_settings_sections_and_provider_presets() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
-    app.schedule_window_state_persist(1440.0, 900.0);
+    app.set_viewport_size(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -2498,7 +2496,7 @@ fn whole_app_workspace_files_explorer_and_diff_split_toggle() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
-    app.schedule_window_state_persist(1440.0, 900.0);
+    app.set_viewport_size(1440.0, 900.0);
     app.open_project_folder(
         WindowId::PRIMARY,
         document.context_mut(),
@@ -2623,7 +2621,7 @@ fn whole_app_toast_notification_and_dismiss() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
-    app.schedule_window_state_persist(1440.0, 900.0);
+    app.set_viewport_size(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -2697,7 +2695,7 @@ fn whole_app_toast_notification_and_dismiss() {
 }
 
 #[test]
-fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects_and_window_state() {
+fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
@@ -2838,12 +2836,6 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects_and_windo
         assert_eq!(session.store.shell().tasks().len(), 0);
         assert_eq!(session.store.shell().projects().len(), 0);
     }
-
-    // 4. Window size state round-trip
-    crate::app::write_window_geometry_to_home(home.path(), 1536.0, 912.0, None)
-        .expect("write window state");
-    let (restored, _) = crate::app::read_window_geometry_from_home(home.path());
-    assert_eq!(restored, (1536.0, 912.0));
 }
 
 fn collect_subtree_ids(
@@ -5059,10 +5051,8 @@ fn b3_browser_host_texture_lru_and_image_viewer_preview_open_close() {
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount");
 
-    let png_bytes =
-        lilia_platform::clipboard::encode_rgba_png(4, 4, &[128u8; 64]).expect("encode png");
     let snap_path = home.path().join("preview.png");
-    std::fs::write(&snap_path, &png_bytes).expect("write png");
+    let png_bytes = super::write_sample_png(&snap_path, 4, 4, &[128u8; 64]);
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
@@ -5189,8 +5179,7 @@ fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
 
     let temp = tempfile::tempdir().expect("temp dir");
     let png_path = temp.path().join("clip.png");
-    let png_bytes = lilia_platform::clipboard::encode_rgba_png(2, 2, &[200u8; 16]).expect("png");
-    std::fs::write(&png_path, &png_bytes).expect("write png");
+    super::write_sample_png(&png_path, 2, 2, &[200u8; 16]);
     let row = crate::composer::persist_file_attachment(temp.path(), &png_path).expect("attach png");
     let chat_att = row.to_chat_attachment();
     assert_eq!(chat_att.kind, ChatAttachmentKind::File);

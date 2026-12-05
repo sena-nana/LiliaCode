@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lilia_contracts::{ChatAttachment, ChatAttachmentKind};
-use lilia_platform::{ClipboardImage, encode_rgba_png};
 use mutsuki_agent_contracts::AgentContentPart;
 use mutsuki_runtime_contracts::{
     ResourceAccess, ResourceId, ResourceLifetime, ResourceRef, ResourceSealState, ResourceSemantic,
@@ -19,7 +18,7 @@ pub const ATTACHMENT_HEADER_SNIFF_BYTES: usize = 64;
 const ATTACHMENTS_SUBDIR: &str = "artifacts/attachments";
 
 /// Product-backed composer attachment holding [`lilia_contracts::ChatAttachment`]
-/// plus optional image dimensions extracted from header metadata or clipboard pixels.
+/// plus optional image dimensions extracted from header metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedChatAttachment {
@@ -119,27 +118,14 @@ pub fn prepare_file_attachment(
     })
 }
 
-/// Encodes a [`ClipboardImage`] to PNG via `lilia_platform::encode_rgba_png` (using the
-/// workspace `png` crate) and stores it under `home/artifacts/attachments`.
+/// Stores PNG bytes taken from the clipboard under `home/artifacts/attachments`.
 pub fn prepare_clipboard_image_attachment(
     home: &Path,
-    image: &ClipboardImage,
+    png_bytes: &[u8],
 ) -> Result<PreparedChatAttachment, HarnessError> {
-    if image.width == 0 || image.height == 0 {
-        return Err(HarnessError::Agent(String::from("剪贴板图片尺寸无效")));
-    }
-    let expected_len = (image.width as usize)
-        .checked_mul(image.height as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| HarnessError::Agent(String::from("剪贴板图片尺寸溢出")))?;
-    if image.rgba.len() != expected_len {
-        return Err(HarnessError::Agent(String::from(
-            "剪贴板图片像素数据不完整",
-        )));
-    }
-
-    let png_bytes = encode_rgba_png(image.width, image.height, &image.rgba)
-        .map_err(|err| HarnessError::Agent(err.to_string()))?;
+    let (width, height) = detect_png_dimensions(png_bytes)
+        .filter(|(width, height)| *width > 0 && *height > 0)
+        .ok_or_else(|| HarnessError::Agent(String::from("剪贴板图片数据无效")))?;
     let size_bytes = png_bytes.len() as u64;
     if size_bytes > MAX_ATTACHMENT_BYTES {
         return Err(HarnessError::Agent(String::from(
@@ -152,7 +138,7 @@ pub fn prepare_clipboard_image_attachment(
     let dir = attachments_dir(home);
     fs::create_dir_all(&dir)?;
     let stored_path = dir.join(&filename);
-    fs::write(&stored_path, &png_bytes)?;
+    fs::write(&stored_path, png_bytes)?;
 
     Ok(PreparedChatAttachment {
         attachment: ChatAttachment {
@@ -165,8 +151,8 @@ pub fn prepare_clipboard_image_attachment(
             mime: Some(String::from("image/png")),
             directory: None,
         },
-        width: Some(image.width),
-        height: Some(image.height),
+        width: Some(width),
+        height: Some(height),
     })
 }
 
@@ -326,11 +312,18 @@ pub fn detect_mime_type_from_header(path: &Path, header: &[u8]) -> &'static str 
     }
 }
 
-pub fn detect_image_dimensions_from_header(header: &[u8]) -> Option<(u32, u32)> {
+fn detect_png_dimensions(header: &[u8]) -> Option<(u32, u32)> {
     if header.len() >= 24 && header.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         let w = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
         let h = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
         return Some((w, h));
+    }
+    None
+}
+
+pub fn detect_image_dimensions_from_header(header: &[u8]) -> Option<(u32, u32)> {
+    if let Some(dimensions) = detect_png_dimensions(header) {
+        return Some(dimensions);
     }
     if header.len() >= 10 && (header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a")) {
         let w = u16::from_le_bytes([header[6], header[7]]) as u32;
@@ -373,13 +366,19 @@ mod tests {
 
     use super::*;
 
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes
+    }
+
     #[test]
     fn prepare_file_attachment_sniffs_64_byte_header_for_large_sparse_file() {
         let temp = tempfile::tempdir().expect("temp dir");
         let src = temp.path().join("huge.png");
         let mut file = fs::File::create(&src).expect("create file");
-        let png = encode_rgba_png(3, 2, &[255u8; 3 * 2 * 4]).expect("png");
-        std::io::Write::write_all(&mut file, &png).expect("write png header");
+        std::io::Write::write_all(&mut file, &png_header(3, 2)).expect("write png header");
         // Extend to 10 MiB to prove header sniffing succeeds without full-file read.
         file.set_len(10 * 1024 * 1024).expect("set_len");
         file.rewind().expect("rewind");
@@ -393,20 +392,18 @@ mod tests {
     }
 
     #[test]
-    fn prepare_clipboard_image_encodes_with_workspace_png_crate() {
+    fn prepare_clipboard_image_stores_png_bytes_and_rejects_other_data() {
         let temp = tempfile::tempdir().expect("temp dir");
-        let img = ClipboardImage {
-            width: 2,
-            height: 2,
-            rgba: vec![255u8; 16],
-        };
+        let png = png_header(2, 2);
         let prepared =
-            prepare_clipboard_image_attachment(temp.path(), &img).expect("prepare clipboard");
+            prepare_clipboard_image_attachment(temp.path(), &png).expect("prepare clipboard");
         assert_eq!(prepared.attachment.mime.as_deref(), Some("image/png"));
         assert_eq!(prepared.width, Some(2));
         assert_eq!(prepared.height, Some(2));
         let stored_bytes = fs::read(&prepared.attachment.path).expect("read stored png");
-        assert!(stored_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(stored_bytes, png);
+        assert!(prepare_clipboard_image_attachment(temp.path(), b"not a png").is_err());
+        assert!(prepare_clipboard_image_attachment(temp.path(), &png_header(0, 2)).is_err());
 
         let parts = attachments_to_content_parts(&[prepared.clone()]);
         assert_eq!(parts.len(), 1);

@@ -1,7 +1,6 @@
-use lilia_platform::tray::{SystemTrayConfig, SystemTrayHandle, TrayEvent};
-use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::StorePath;
+use nana_ui::{MenuEntry, RuntimeProgramContext, Tray, TraySupport};
 use nana_ui_platform::WindowId;
 use nana_ui_platform::host::WindowCommand;
 
@@ -10,6 +9,87 @@ use crate::store::{ShellStoreStoreFields, WorkbenchStoreStoreFields};
 
 use super::{DesktopError, LiliaDesktopApp};
 
+const TRAY_TOOLTIP: &str = "LiliaCode";
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../../assets/icons/32x32.png");
+
+const MENU_SHOW_WINDOW: u32 = 1001;
+const MENU_HIDE_WINDOW: u32 = 1002;
+const MENU_TOGGLE_KEEP_AWAKE: u32 = 1003;
+const MENU_QUIT: u32 = 1004;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayEvent {
+    ShowWindow,
+    HideWindow,
+    ToggleKeepAwake,
+    Quit,
+}
+
+impl TrayEvent {
+    pub(crate) fn from_menu_id(id: u32) -> Option<Self> {
+        match id {
+            MENU_SHOW_WINDOW => Some(Self::ShowWindow),
+            MENU_HIDE_WINDOW => Some(Self::HideWindow),
+            MENU_TOGGLE_KEEP_AWAKE => Some(Self::ToggleKeepAwake),
+            MENU_QUIT => Some(Self::Quit),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct SystemTray {
+    context: Option<RuntimeProgramContext<DesktopMessage>>,
+    native_active: bool,
+    keep_awake_enabled: bool,
+    remote_host_enabled: bool,
+}
+
+impl SystemTray {
+    fn menu(&self) -> Vec<MenuEntry> {
+        vec![
+            MenuEntry::item(MENU_SHOW_WINDOW, "显示 LiliaCode"),
+            MenuEntry::item(MENU_HIDE_WINDOW, "隐藏窗口"),
+            MenuEntry::item(
+                MENU_TOGGLE_KEEP_AWAKE,
+                if self.remote_host_enabled {
+                    "保持唤醒（远程服务运行中）"
+                } else {
+                    "保持唤醒"
+                },
+            )
+            .checked(self.keep_awake_enabled),
+            MenuEntry::Separator,
+            MenuEntry::item(MENU_QUIT, "退出"),
+        ]
+    }
+
+    fn present(&mut self) {
+        let Some(context) = self.context.clone() else {
+            return;
+        };
+        let tray = Tray {
+            tooltip: TRAY_TOOLTIP.to_owned(),
+            icon_png: TRAY_ICON_PNG.to_vec(),
+            menu: self.menu(),
+            primary: Some(MENU_SHOW_WINDOW),
+            double_click: Some(MENU_SHOW_WINDOW),
+            ..Tray::default()
+        };
+        let support = nana_ui::install_tray(&tray, move || {
+            context.dispatch(ShellMsg::TrayActivated.into());
+        });
+        self.native_active = support != TraySupport::Unavailable;
+    }
+}
+
+impl Drop for SystemTray {
+    fn drop(&mut self) {
+        if self.context.is_some() {
+            nana_ui::remove_tray();
+        }
+    }
+}
+
 impl LiliaDesktopApp {
     pub fn start_system_tray(
         &mut self,
@@ -17,35 +97,45 @@ impl LiliaDesktopApp {
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         headless_fallback: bool,
     ) {
-        if self.tray_handle.is_some() {
+        if self.tray.is_some() {
             return;
         }
         let remote = self.harness_read().remote_status().ok();
         let keep_awake_enabled = remote.as_ref().is_some_and(|r| r.keep_awake_enabled);
-        let remote_host_enabled = remote.as_ref().is_some_and(|r| r.host_enabled);
-        let cfg = SystemTrayConfig {
-            tooltip: String::from("LiliaCode"),
+        let mut tray = SystemTray {
+            context: context.filter(|_| !headless_fallback).cloned(),
+            native_active: false,
             keep_awake_enabled,
-            remote_host_enabled,
-            headless_fallback,
+            remote_host_enabled: remote.as_ref().is_some_and(|r| r.host_enabled),
         };
-        let dispatch_ctx = context.cloned();
-        if let Ok(handle) = SystemTrayHandle::start(cfg, move |ev| {
-            if let Some(ctx) = &dispatch_ctx {
-                ctx.dispatch(ShellMsg::TrayEventReceived(ev).into());
-            }
-        }) {
-            let status = handle.status();
-            self.tray_handle = Some(handle);
-            self.set_keep_awake_active(status.keep_awake_enabled);
-            if let Some(session) = self.windows.get(&window_id) {
-                session
-                    .store
-                    .shell()
-                    .remote_keep_awake()
-                    .set(status.keep_awake_enabled);
+        tray.present();
+        self.tray = Some(tray);
+        self.set_keep_awake_active(keep_awake_enabled);
+        if let Some(session) = self.windows.get(&window_id) {
+            session
+                .store
+                .shell()
+                .remote_keep_awake()
+                .set(keep_awake_enabled);
+        }
+    }
+
+    pub(super) fn handle_tray_activations(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<Vec<WindowCommand>, DesktopError> {
+        let mut commands = Vec::new();
+        for event in nana_ui::take_menu_activations()
+            .into_iter()
+            .filter_map(TrayEvent::from_menu_id)
+        {
+            commands.extend(self.handle_tray_event(window_id, cx, event)?);
+            if event == TrayEvent::Quit {
+                break;
             }
         }
+        Ok(commands)
     }
 
     pub fn handle_tray_event(
@@ -103,7 +193,6 @@ impl LiliaDesktopApp {
                 Ok(Vec::new())
             }
             TrayEvent::Quit => {
-                self.flush_window_state();
                 self.shutdown_tray_and_keep_awake();
                 Ok(vec![WindowCommand::Close(window_id)])
             }
@@ -120,28 +209,31 @@ impl LiliaDesktopApp {
         }
     }
 
-    pub(super) fn sync_tray_remote_host_enabled(&self, enabled: bool) {
-        if let Some(tray) = &self.tray_handle {
-            let _ = tray.set_remote_host_enabled(enabled);
+    pub(super) fn sync_tray_remote_host_enabled(&mut self, enabled: bool) {
+        if let Some(tray) = &mut self.tray {
+            tray.remote_host_enabled = enabled;
+            tray.present();
         }
     }
 
-    pub(super) fn sync_tray_keep_awake_checked(&self, checked: bool) {
-        if let Some(tray) = &self.tray_handle {
-            let _ = tray.set_keep_awake_checked(checked);
+    pub(super) fn sync_tray_keep_awake_checked(&mut self, checked: bool) {
+        if let Some(tray) = &mut self.tray {
+            tray.keep_awake_enabled = checked;
+            tray.present();
         }
     }
 
     pub(super) fn is_tray_native_active(&self) -> bool {
-        self.tray_handle
-            .as_ref()
-            .is_some_and(|tray| tray.status().native_active)
+        self.tray.as_ref().is_some_and(|tray| tray.native_active)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tray_menu(&self) -> Vec<MenuEntry> {
+        self.tray.as_ref().map(SystemTray::menu).unwrap_or_default()
     }
 
     pub(super) fn shutdown_tray_and_keep_awake(&mut self) {
         self.keep_awake_guard.take();
-        if let Some(tray) = self.tray_handle.take() {
-            tray.shutdown();
-        }
+        self.tray.take();
     }
 }

@@ -76,7 +76,7 @@
 - **M7.4 全异步非阻塞执行 + 实时流式 + 停止生成**：
   - `LiliaHarnessRuntime::turn_executor()` + `subscribe_session_stream()` + `interrupt_task()`；桌面端后台线程执行对话与审批，实时刷新流式思考与正文增量，支持随时点击「停止生成」。
 - **M7.5 基础项目/会话生命周期与窗口记忆**：
-  - 项目与任务重命名/删除、首轮对话自动命名任务标题、重新生成助手回复、编辑并重发用户消息、窗口调整/关闭时持久化 `$LILIA_HOME/main-window-state.json`。
+  - 项目与任务重命名/删除、首轮对话自动命名任务标题、重新生成助手回复、编辑并重发用户消息、主窗口几何由 NanaUI `persist_key("main")` 持久化到 `$LILIA_HOME/view-state/local-storage.bin`（旧 `main-window-state.json` 只读，仅在新存储无记录时作为初始位置与尺寸）。
 
 ### M8：P1 效率增强、生态接入与桌面壳打磨
 

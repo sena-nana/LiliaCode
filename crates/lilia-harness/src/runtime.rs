@@ -8,7 +8,6 @@ use lilia_contracts::{
     BrowserHostDecision, BrowserHostRequest, BrowserScope, BrowserState, ProductTask, Project,
     ProjectId, TaskId, TimelineProjectionEvent,
 };
-use lilia_platform::ClipboardImage;
 use lilia_plugin_browser::{BrowserBackend, BrowserHostDecisionReceipt, BrowserSessionManager};
 use lilia_plugin_coding::{
     DEFAULT_MAX_DIFF_BYTES, GitCommitResult, GitDiffResult, GitStatusSnapshot, LspFileDiagnostics,
@@ -1050,9 +1049,9 @@ impl LiliaHarnessRuntime {
 
     pub fn prepare_clipboard_image_attachment(
         &self,
-        image: &ClipboardImage,
+        png_bytes: &[u8],
     ) -> Result<PreparedChatAttachment, HarnessError> {
-        prepare_clipboard_image_attachment(self.paths.home(), image)
+        prepare_clipboard_image_attachment(self.paths.home(), png_bytes)
     }
 
     pub fn has_registered_provider(&self) -> bool {

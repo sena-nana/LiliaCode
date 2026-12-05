@@ -7,8 +7,8 @@ use lilia_platform::launcher::{
 use lilia_storage::LiliaDataPaths;
 use liliacode_host::LiliaDesktopApp;
 use nana_ui::{
-    ApplicationIdentity, DiagnosticsConfig, HostedRunError, NanaApplication, RuntimeApplication,
-    WindowDescriptor,
+    ApplicationIdentity, DiagnosticsConfig, FileStore, HostedRunError, NanaApplication,
+    RuntimeApplication, WindowDescriptor, shared_store,
 };
 
 const VALID_MODES: [&str; 4] = ["standard", "code", "minimal", "creator"];
@@ -198,16 +198,44 @@ fn main() -> Result<(), HostedRunError> {
 
     let identity =
         ApplicationIdentity::new("dev.lilia.code", "LiliaCode", env!("CARGO_PKG_VERSION"));
-    let ((width, height), initial_pos) =
-        liliacode_host::app::read_window_geometry_from_home(paths.home());
-    let mut descriptor =
-        WindowDescriptor::new("LiliaCode").initial_size(f64::from(width), f64::from(height));
-    if let Some((x, y)) = initial_pos {
-        descriptor.initial_position = Some((f64::from(x), f64::from(y)));
+    let mut descriptor = WindowDescriptor::new("LiliaCode")
+        .initial_size(
+            f64::from(liliacode_host::app::DEFAULT_WINDOW_WIDTH),
+            f64::from(liliacode_host::app::DEFAULT_WINDOW_HEIGHT),
+        )
+        .persist_key("main");
+    apply_legacy_window_frame(paths.home(), &mut descriptor);
+    let application =
+        NanaApplication::builder(identity).diagnostics(DiagnosticsConfig::default());
+    match FileStore::open(paths.home().join("view-state")) {
+        Ok(store) => application
+            .run_with_store::<RuntimeApplication<LiliaDesktopApp>>(descriptor, shared_store(store)),
+        Err(err) => {
+            eprintln!(
+                "warning: view state store unavailable ({err}); window geometry will not be remembered"
+            );
+            application.run::<RuntimeApplication<LiliaDesktopApp>>(descriptor)
+        }
     }
-    NanaApplication::builder(identity)
-        .diagnostics(DiagnosticsConfig::default())
-        .run::<RuntimeApplication<LiliaDesktopApp>>(descriptor)
+}
+
+fn apply_legacy_window_frame(home: &Path, descriptor: &mut WindowDescriptor) {
+    let Some(legacy) = std::fs::read_to_string(home.join("main-window-state.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    else {
+        return;
+    };
+    let field = |name: &str| legacy.get(name).and_then(serde_json::Value::as_f64);
+    if let (Some(width), Some(height)) = (field("width"), field("height"))
+        && width > 100.0
+        && height > 100.0
+    {
+        descriptor.initial_size = (width, height);
+    }
+    if let (Some(x), Some(y)) = (field("x"), field("y")) {
+        descriptor.initial_position = Some((x, y));
+    }
 }
 
 #[cfg(test)]

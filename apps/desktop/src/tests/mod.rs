@@ -7,6 +7,21 @@ use lilia_harness::{AgentMessage, LiliaMode, LiliaTrajectoryView, PermissionRequ
 
 use crate::store::WorkbenchStore;
 
+pub(super) fn write_sample_png(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Vec<u8> {
+    nana_ui_devtools::offscreen::write_png(
+        path,
+        nana_ui_devtools::offscreen::Size::new(width, height),
+        rgba,
+    )
+    .expect("encode sample png");
+    std::fs::read(path).expect("read sample png")
+}
+
 pub(super) fn sample_grid_snapshot(
     columns: u16,
     rows: u16,
