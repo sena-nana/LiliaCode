@@ -1,50 +1,72 @@
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, UNIX_EPOCH};
-
-use base64::Engine as _;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use lilia_harness::{
     BrowserHostDecision, BrowserHostRequestKind, BrowserOperation, BrowserScope, BrowserState,
     HarnessError, ProjectId, TaskId, is_opaque_browser_resource_ref,
 };
 use nana_ui::RuntimeProgramContext;
-use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
+use nana_ui::runtime::{AppContext, Entity, OverlayHost};
+use nana_ui::{HostTextureRegistry, HostTextureRgba8Format};
 use nana_ui_platform::WindowId;
 
+use crate::messages::{DesktopMessage, TerminalBrowserMsg};
 use crate::store::{
-    BrowserHostRequestRow, BrowserTabRow, PtyTabRow, WorkbenchStore, WorkbenchStoreStoreFields,
+    BrowserHostRequestRow, BrowserTabRow, PtyTabRow, ShellStoreStoreFields, ToolsStoreStoreFields,
+    WorkbenchStore, WorkbenchStoreStoreFields, apply_grid_delta_to_snapshot,
     browser_host_request_rows_from_requests, browser_tab_rows_from_states,
-    format_browser_backend_label,
 };
-use crate::view::DesktopMessage;
 
 use super::{DesktopError, LiliaDesktopApp};
 
 const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const MAX_BROWSER_TEXTURE_CACHE: usize = 8;
 
-struct CachedSnapshot {
-    path: String,
-    modified_nanos: u128,
-    len: u64,
-    data_uri: Arc<str>,
-    paint_key: u64,
+#[derive(Clone, Debug)]
+pub(super) struct CachedBrowserTexture {
+    pub tab_key: String,
+    pub artifact_path: String,
+    pub page_version: u64,
+    pub slot: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
+    pub uploaded_windows: HashSet<WindowId>,
 }
 
-static SNAPSHOT_CACHE: OnceLock<Mutex<Option<CachedSnapshot>>> = OnceLock::new();
-
-pub(crate) fn load_snapshot_data_uri(path: &str) -> Option<(Arc<str>, u64)> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return None;
+pub(crate) fn browser_texture_slot_for_tab(tab_key: &str) -> String {
+    let mut sanitized = String::with_capacity(tab_key.len());
+    for ch in tab_key.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('_');
+        }
     }
-    let fs_path = Path::new(trimmed);
-    let meta = std::fs::metadata(fs_path).ok()?;
+    if sanitized.is_empty() {
+        sanitized.push_str("default");
+    }
+    format!("lilia.browser.tab.{sanitized}")
+}
+
+pub(crate) fn decode_browser_png_bytes(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.len() < PNG_SIGNATURE.len() || !bytes.starts_with(PNG_SIGNATURE) {
+        return Err(String::from("invalid PNG signature"));
+    }
+    if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
+        return Err(String::from("PNG exceeds max snapshot size"));
+    }
+    let decoded = nana_ui::window_icon_from_png(bytes)?;
+    Ok((decoded.width, decoded.height, decoded.rgba))
+}
+
+pub(crate) fn read_and_decode_browser_png(path: &Path) -> Option<(u128, u64, u32, u32, Vec<u8>)> {
+    let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() < PNG_SIGNATURE.len() as u64 || meta.len() > MAX_SNAPSHOT_BYTES
     {
         return None;
@@ -56,43 +78,190 @@ pub(crate) fn load_snapshot_data_uri(path: &str) -> Option<(Arc<str>, u64)> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let len = meta.len();
-
-    let cache = SNAPSHOT_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock()
-        && let Some(entry) = guard.as_ref()
-        && entry.path == trimmed
-        && entry.modified_nanos == modified_nanos
-        && entry.len == len
-    {
-        return Some((Arc::clone(&entry.data_uri), entry.paint_key));
-    }
-
-    let bytes = std::fs::read(fs_path).ok()?;
-    if !bytes.starts_with(PNG_SIGNATURE) {
-        return None;
-    }
-    let mut uri = String::from("data:image/png;base64,");
-    base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut uri);
-    let data_uri: Arc<str> = Arc::from(uri);
-    let mut hasher = DefaultHasher::new();
-    trimmed.hash(&mut hasher);
-    modified_nanos.hash(&mut hasher);
-    len.hash(&mut hasher);
-    let paint_key = hasher.finish();
-
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some(CachedSnapshot {
-            path: trimmed.to_owned(),
-            modified_nanos,
-            len,
-            data_uri: Arc::clone(&data_uri),
-            paint_key,
-        });
-    }
-    Some((data_uri, paint_key))
+    let bytes = std::fs::read(path).ok()?;
+    let (width, height, rgba) = decode_browser_png_bytes(&bytes).ok()?;
+    Some((modified_nanos, len, width, height, rgba))
 }
 
 impl LiliaDesktopApp {
+    pub(super) fn handle_terminal_browser_message(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        message: TerminalBrowserMsg,
+    ) -> Result<(), DesktopError> {
+        match message {
+            TerminalBrowserMsg::SetTerminalSubtab(tab) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .tools()
+                        .terminal_subtab()
+                        .set(tab.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            TerminalBrowserMsg::PtySpawnTab => {
+                self.pty_spawn_tab(window_id, cx, context).map(|_| ())
+            }
+            TerminalBrowserMsg::PtySelectTab(sid) => self.pty_select_tab(window_id, cx, &sid),
+            TerminalBrowserMsg::PtyCloseTab(sid) => self.pty_close_tab(window_id, cx, &sid),
+            TerminalBrowserMsg::PtySendInput { session_id, bytes } => {
+                self.pty_send_input(window_id, cx, &session_id, &bytes)
+            }
+            TerminalBrowserMsg::PtySendInterrupt => {
+                let active_id = self
+                    .windows
+                    .get(&window_id)
+                    .map(|s| s.store.tools().active_pty_id().get_untracked())
+                    .unwrap_or_default();
+                if !active_id.is_empty() {
+                    self.pty_send_input(window_id, cx, &active_id, b"\x03")
+                } else {
+                    Ok(())
+                }
+            }
+            TerminalBrowserMsg::PtyResize {
+                session_id,
+                cols,
+                rows,
+            } => self.pty_resize(window_id, cx, &session_id, cols, rows),
+            TerminalBrowserMsg::PtyWakeup(event) => self.pty_handle_wakeup(window_id, cx, event),
+            TerminalBrowserMsg::LiveTerminalChunkReceived {
+                call_id,
+                is_stderr,
+                text,
+                elapsed_ms,
+            } => self
+                .handle_live_terminal_chunk(window_id, cx, &call_id, is_stderr, &text, elapsed_ms),
+            TerminalBrowserMsg::CancelActiveAgentTerminal => {
+                self.cancel_active_agent_terminal(window_id, cx)
+            }
+            TerminalBrowserMsg::BrowserTakeOver(scope) => {
+                self.browser_take_over(window_id, cx, &scope)
+            }
+            TerminalBrowserMsg::BrowserResumeAgent(scope) => {
+                self.browser_resume_agent(window_id, cx, &scope)
+            }
+            TerminalBrowserMsg::BrowserCloseTab(scope) => {
+                self.browser_close_tab(window_id, cx, &scope)
+            }
+            TerminalBrowserMsg::BrowserRejectHostRequest(request_id) => {
+                self.browser_reject_host_request(window_id, cx, request_id)
+            }
+            TerminalBrowserMsg::BrowserNewTab => self.browser_new_tab(window_id, cx, context),
+            TerminalBrowserMsg::BrowserSelectTab(key) => {
+                self.browser_select_tab(window_id, cx, &key)
+            }
+            TerminalBrowserMsg::BrowserHostNavigate => {
+                self.browser_host_navigate(window_id, cx, context)
+            }
+            TerminalBrowserMsg::BrowserHostBack(scope) => {
+                self.browser_host_back(window_id, cx, context, &scope)
+            }
+            TerminalBrowserMsg::BrowserHostForward(scope) => {
+                self.browser_host_forward(window_id, cx, context, &scope)
+            }
+            TerminalBrowserMsg::BrowserHostReload(scope) => {
+                self.browser_host_reload(window_id, cx, context, &scope)
+            }
+            TerminalBrowserMsg::BrowserHostScreenshot(scope) => {
+                self.browser_host_screenshot(window_id, cx, context, &scope)
+            }
+            TerminalBrowserMsg::BrowserHostClick => self.browser_host_click(window_id, cx, context),
+            TerminalBrowserMsg::BrowserHostType => self.browser_host_type(window_id, cx, context),
+            TerminalBrowserMsg::BrowserHostScroll(x, y) => {
+                self.browser_host_scroll(window_id, cx, context, x, y)
+            }
+            TerminalBrowserMsg::SetBrowserClickTarget(target) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session.store.tools().browser_click_target().set(target);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            TerminalBrowserMsg::SetBrowserTypeTarget(target) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session.store.tools().browser_type_target().set(target);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            TerminalBrowserMsg::BrowserHostResult {
+                scope,
+                result,
+                toast_on_success,
+            } => self.handle_browser_host_result(window_id, cx, &scope, result, toast_on_success),
+            TerminalBrowserMsg::BrowserApproveHostRequest(req_id) => {
+                self.browser_approve_host_request(window_id, cx, context, req_id)
+            }
+            TerminalBrowserMsg::BrowserUploadFilesPicked { request_id, paths } => self
+                .browser_approve_host_request_with_paths(
+                    window_id,
+                    cx,
+                    context,
+                    request_id,
+                    Some(paths),
+                ),
+            TerminalBrowserMsg::BrowserHostDecisionApplied { request_id, result } => {
+                self.handle_browser_host_decision_applied(window_id, cx, request_id, result)
+            }
+            TerminalBrowserMsg::BrowserSnapshotDecoded {
+                tab_key,
+                artifact_path,
+                page_version,
+                modified_nanos,
+                len,
+                slot,
+                width,
+                height,
+                rgba,
+            } => self.handle_browser_snapshot_decoded(
+                window_id,
+                cx,
+                tab_key,
+                artifact_path,
+                page_version,
+                modified_nanos,
+                len,
+                slot,
+                width,
+                height,
+                rgba,
+            ),
+            TerminalBrowserMsg::BrowserSnapshotDecodeFailed {
+                tab_key,
+                artifact_path,
+                page_version,
+            } => {
+                self.browser_pending_decodes
+                    .remove(&(tab_key, artifact_path, page_version));
+                Ok(())
+            }
+            TerminalBrowserMsg::OpenBrowserImagePreview => {
+                self.open_browser_image_preview(window_id, cx).map(|_| ())
+            }
+            TerminalBrowserMsg::CloseBrowserImagePreview => {
+                self.close_browser_image_preview(window_id, cx).map(|_| ())
+            }
+            TerminalBrowserMsg::MarkBrowserImagePreviewClosed => {
+                if let Some(session) = self.windows.get(&window_id)
+                    && session
+                        .store
+                        .tools()
+                        .browser_image_preview_open()
+                        .get_untracked()
+                {
+                    session.store.tools().browser_image_preview_open().set(false);
+                }
+                cx.flush_reactive()?;
+                Ok(())
+            }
+        }
+    }
+
     pub fn browser_take_over(
         &mut self,
         window_id: WindowId,
@@ -103,11 +272,8 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        self.harness.browser_human_takeover(scope)?;
+        self.harness_read().browser_human_takeover(scope)?;
         self.sync_browser_viewport(store, Some(scope));
-        store
-            .status_text()
-            .set(format!("已接管浏览器标签页 `{}`", scope.tab_id));
         cx.flush_reactive()?;
         Ok(())
     }
@@ -122,11 +288,8 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        self.harness.browser_human_resume(scope)?;
+        self.harness_read().browser_human_resume(scope)?;
         self.sync_browser_viewport(store, Some(scope));
-        store
-            .status_text()
-            .set(format!("已恢复代理控制标签页 `{}`", scope.tab_id));
         cx.flush_reactive()?;
         Ok(())
     }
@@ -141,11 +304,8 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        self.harness.browser_close_scope(scope)?;
+        self.harness_read().browser_close_scope(scope)?;
         self.sync_browser_viewport(store, None);
-        store
-            .status_text()
-            .set(format!("已关闭浏览器标签页 `{}`", scope.tab_id));
         cx.flush_reactive()?;
         Ok(())
     }
@@ -160,51 +320,44 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        self.harness
+        self.harness_read()
             .browser_decide_host_request(request_id, BrowserHostDecision::Reject)?;
         self.sync_browser_viewport(store, None);
-        store
-            .status_text()
-            .set(format!("已拒绝网页请求 #{request_id}"));
         cx.flush_reactive()?;
         Ok(())
     }
 
     pub(super) fn sync_browser(&self, store: Store<WorkbenchStore>) {
-        let available = self.harness.browser_available();
-        let backend_label =
-            format_browser_backend_label(available, self.harness.browser_backend_name());
-        if store.browser_available().get_untracked() != available {
-            store.browser_available().set(available);
-        }
-        if store.browser_backend_label().get_untracked() != backend_label {
-            store.browser_backend_label().set(backend_label);
+        let available = self.harness_read().browser_available();
+        if store.tools().browser_available().get_untracked() != available {
+            store.tools().browser_available().set(available);
         }
         let mut tabs: Vec<BrowserTabRow> =
-            browser_tab_rows_from_states(&self.harness.browser_states());
+            browser_tab_rows_from_states(&self.harness_read().browser_states());
         for tab in &mut tabs {
             tab.screenshot_artifact = self.resolve_browser_screenshot_ref(&tab.screenshot_artifact);
         }
-        if store.browser_tabs().get_untracked() != tabs {
-            store.browser_tabs().set(tabs);
+        if store.tools().browser_tabs().get_untracked() != tabs {
+            store.tools().browser_tabs().set(tabs);
         }
-        let requests: Vec<BrowserHostRequestRow> =
-            browser_host_request_rows_from_requests(&self.harness.browser_pending_host_requests());
+        let requests: Vec<BrowserHostRequestRow> = browser_host_request_rows_from_requests(
+            &self.harness_read().browser_pending_host_requests(),
+        );
         let has_host_requests = !requests.is_empty();
-        if store.browser_host_requests().get_untracked() != requests {
-            store.browser_host_requests().set(requests);
+        if store.tools().browser_host_requests().get_untracked() != requests {
+            store.tools().browser_host_requests().set(requests);
         }
-        if has_host_requests && !store.active_tab().get_untracked().is_full_page() {
-            if store.active_right_panel().get_untracked() != crate::store::WorkbenchTab::Browser {
+        if has_host_requests && !store.shell().active_tab().get_untracked().is_full_page() {
+            if store.shell().active_right_panel().get_untracked() != crate::store::WorkbenchTab::Browser {
                 store
-                    .active_right_panel()
+                    .shell().active_right_panel()
                     .set(crate::store::WorkbenchTab::Browser);
             }
-            if store.active_tab().get_untracked() != crate::store::WorkbenchTab::Browser {
-                store.active_tab().set(crate::store::WorkbenchTab::Browser);
+            if store.shell().active_tab().get_untracked() != crate::store::WorkbenchTab::Browser {
+                store.shell().active_tab().set(crate::store::WorkbenchTab::Browser);
             }
-            if !store.inspector_visible().get_untracked() {
-                store.inspector_visible().set(true);
+            if !store.shell().inspector_visible().get_untracked() {
+                store.shell().inspector_visible().set(true);
             }
         }
     }
@@ -224,40 +377,29 @@ impl LiliaDesktopApp {
         let cwd = self
             .active_workspace_root(store)?
             .filter(|dir| dir.is_dir())
-            .unwrap_or_else(|| self.harness.paths().home().to_path_buf());
-        let cols = store.pty_cols().get_untracked().max(40);
-        let rows = store.pty_rows().get_untracked().max(12);
-        let pty = self.harness.pty_sessions();
-        let info = pty
+            .unwrap_or_else(|| self.harness_read().paths().home().to_path_buf());
+        let cols = store.tools().pty_cols().get_untracked().max(40);
+        let rows = store.tools().pty_rows().get_untracked().max(12);
+        let terminal_service = self.harness_read().terminal_service();
+        if let Some(ctx) = context {
+            let dispatch_ctx = ctx.clone();
+            terminal_service.set_wakeup_sink(Some(Arc::new(move |ev| {
+                dispatch_ctx.dispatch(TerminalBrowserMsg::PtyWakeup(ev).into());
+            })));
+        }
+        let info = terminal_service
             .spawn_session(&cwd, None, cols, rows)
             .map_err(|err| DesktopError::Harness(HarnessError::Agent(err.to_string())))?;
         let sid = info.session_id.clone();
 
-        if let Some(ctx) = context
-            && let Ok(sub) = pty.subscribe_output(&sid)
-        {
-            let stop = Arc::new(AtomicBool::new(false));
-            self.pty_reader_stops.insert(sid.clone(), Arc::clone(&stop));
-            let dispatch_ctx = ctx.clone();
-            let thread_sid = sid.clone();
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Acquire) {
-                    match sub.recv_timeout(Duration::from_millis(200)) {
-                        Ok(_chunk) => {
-                            dispatch_ctx
-                                .dispatch(DesktopMessage::PtyOutputUpdated(thread_sid.clone()));
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            });
+        store
+            .tools()
+            .pty_tabs()
+            .set(pty_tab_rows_from_sessions(&terminal_service.list_sessions()));
+        store.tools().active_pty_id().set(sid.clone());
+        if let Ok(snap) = terminal_service.screen_snapshot(&sid) {
+            store.tools().pty_screen().set(snap);
         }
-
-        store.pty_tabs().set(pty_tab_rows_from_manager(&pty));
-        store.active_pty_id().set(sid.clone());
-        let buf = pty.read_buffer(&sid).unwrap_or_default();
-        store.pty_output_text().set(buf);
         self.show_toast(store, "info", "已启动交互终端");
         cx.flush_reactive()?;
         Ok(sid)
@@ -273,11 +415,15 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let pty = self.harness.pty_sessions();
-        store.active_pty_id().set(session_id.to_owned());
-        let buf = pty.read_buffer(session_id).unwrap_or_default();
-        store.pty_output_text().set(buf);
-        store.pty_tabs().set(pty_tab_rows_from_manager(&pty));
+        let terminal_service = self.harness_read().terminal_service();
+        store.tools().active_pty_id().set(session_id.to_owned());
+        if let Ok(snap) = terminal_service.screen_snapshot(session_id) {
+            store.tools().pty_screen().set(snap);
+        }
+        store
+            .tools()
+            .pty_tabs()
+            .set(pty_tab_rows_from_sessions(&terminal_service.list_sessions()));
         cx.flush_reactive()?;
         Ok(())
     }
@@ -288,31 +434,38 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         session_id: &str,
     ) -> Result<(), DesktopError> {
-        if let Some(stop) = self.pty_reader_stops.remove(session_id) {
-            stop.store(true, Ordering::Release);
-        }
-        let pty = self.harness.pty_sessions();
-        let _ = pty.close_session(session_id);
+        let terminal_service = self.harness_read().terminal_service();
+        let _ = terminal_service.close_session(session_id);
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
-        let tabs = pty_tab_rows_from_manager(&pty);
-        let next_active = if store.active_pty_id().get_untracked() == session_id {
+        let tabs = pty_tab_rows_from_sessions(&terminal_service.list_sessions());
+        let next_active = if store.tools().active_pty_id().get_untracked() == session_id {
             tabs.first()
                 .map(|t| t.session_id.clone())
                 .unwrap_or_default()
         } else {
-            store.active_pty_id().get_untracked()
+            store.tools().active_pty_id().get_untracked()
         };
-        store.pty_tabs().set(tabs);
-        store.active_pty_id().set(next_active.clone());
-        let buf = if next_active.is_empty() {
-            String::new()
+        store.tools().pty_tabs().set(tabs);
+        store.tools().active_pty_id().set(next_active.clone());
+        let next_screen = if next_active.is_empty() {
+            lilia_contracts::TerminalGridSnapshot::blank(
+                store.tools().pty_cols().get_untracked(),
+                store.tools().pty_rows().get_untracked(),
+            )
         } else {
-            pty.read_buffer(&next_active).unwrap_or_default()
+            terminal_service
+                .screen_snapshot(&next_active)
+                .unwrap_or_else(|_| {
+                    lilia_contracts::TerminalGridSnapshot::blank(
+                        store.tools().pty_cols().get_untracked(),
+                        store.tools().pty_rows().get_untracked(),
+                    )
+                })
         };
-        store.pty_output_text().set(buf);
+        store.tools().pty_screen().set(next_screen);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -324,31 +477,12 @@ impl LiliaDesktopApp {
         session_id: &str,
         bytes: &[u8],
     ) -> Result<(), DesktopError> {
-        let pty = self.harness.pty_sessions();
-        pty.write_input(session_id, bytes)
+        let terminal_service = self.harness_read().terminal_service();
+        terminal_service
+            .write_input(session_id, bytes)
             .map_err(|err| DesktopError::Harness(HarnessError::Agent(err.to_string())))?;
         self.pty_refresh_output(window_id, cx, session_id)?;
         Ok(())
-    }
-
-    pub fn pty_send_command_line(
-        &mut self,
-        window_id: WindowId,
-        cx: &mut AppContext,
-    ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
-            return Ok(());
-        };
-        let store = session.store;
-        let active_id = store.active_pty_id().get_untracked();
-        if active_id.is_empty() {
-            return Ok(());
-        }
-        let cmd = store.draft_pty_command().get_untracked();
-        store.draft_pty_command().set(String::new());
-        let mut line = cmd.into_bytes();
-        line.extend_from_slice(b"\r\n");
-        self.pty_send_input(window_id, cx, &active_id, &line)
     }
 
     pub fn pty_resize(
@@ -359,15 +493,17 @@ impl LiliaDesktopApp {
         cols: u16,
         rows: u16,
     ) -> Result<(), DesktopError> {
-        let cols = cols.clamp(20, 240);
-        let rows = rows.clamp(6, 120);
-        let pty = self.harness.pty_sessions();
-        let _ = pty.resize(session_id, cols, rows);
+        let (cols, rows) = lilia_harness::clamp_terminal_dimensions(cols, rows);
+        let terminal_service = self.harness_read().terminal_service();
+        let _ = terminal_service.resize(session_id, cols, rows);
         if let Some(session) = self.windows.get(&window_id) {
             let store = session.store;
-            if store.active_pty_id().get_untracked() == session_id {
-                store.pty_cols().set(cols);
-                store.pty_rows().set(rows);
+            if store.tools().active_pty_id().get_untracked() == session_id {
+                store.tools().pty_cols().set(cols);
+                store.tools().pty_rows().set(rows);
+                if let Ok(snap) = terminal_service.screen_snapshot(session_id) {
+                    store.tools().pty_screen().set(snap);
+                }
                 cx.flush_reactive()?;
             }
         }
@@ -384,16 +520,34 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let pty = self.harness.pty_sessions();
-        store.pty_tabs().set(pty_tab_rows_from_manager(&pty));
-        if store.active_pty_id().get_untracked() == session_id {
-            let buf = pty.read_buffer(session_id).unwrap_or_default();
-            if store.pty_output_text().get_untracked() != buf {
-                store.pty_output_text().set(buf);
+        let terminal_service = self.harness_read().terminal_service();
+        store
+            .tools()
+            .pty_tabs()
+            .set(pty_tab_rows_from_sessions(&terminal_service.list_sessions()));
+        if store.tools().active_pty_id().get_untracked() == session_id {
+            if let Ok(delta) = terminal_service.take_screen_delta(session_id) {
+                let mut current = store.tools().pty_screen().get_untracked();
+                if apply_grid_delta_to_snapshot(&mut current, delta) {
+                    store.tools().pty_screen().set(current);
+                } else if let Ok(snap) = terminal_service.screen_snapshot(session_id) {
+                    store.tools().pty_screen().set(snap);
+                }
+            } else if let Ok(snap) = terminal_service.screen_snapshot(session_id) {
+                store.tools().pty_screen().set(snap);
             }
         }
         cx.flush_reactive()?;
         Ok(())
+    }
+
+    pub fn pty_handle_wakeup(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        event: lilia_harness::TerminalWakeupEvent,
+    ) -> Result<(), DesktopError> {
+        self.pty_refresh_output(window_id, cx, &event.session_id)
     }
 
     pub fn cancel_active_agent_terminal(
@@ -401,18 +555,17 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
-        let cancelled = self.harness.terminal_execution_tracker().cancel_all();
+        let cancelled = self.harness_read().terminal_execution_tracker().cancel_all();
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
-        store.agent_terminal_running().set(false);
+        store.tools().agent_terminal_running().set(false);
         let msg = if cancelled > 0 {
             format!("已中止 {cancelled} 个运行中的终端命令")
         } else {
             String::from("已发送命令停止请求")
         };
-        store.status_text().set(msg.clone());
         self.show_toast(store, "info", msg);
         cx.flush_reactive()?;
         Ok(())
@@ -428,17 +581,17 @@ impl LiliaDesktopApp {
         elapsed_ms: u64,
     ) -> Result<(), DesktopError> {
         const MAX_LIVE_TERMINAL_BYTES: usize = 64 * 1024;
-        let Some(session) = self.windows.get(&window_id) else {
+        let Some(session) = self.windows.get_mut(&window_id) else {
             return Ok(());
         };
         let store = session.store;
-        if !call_id.is_empty() && store.live_terminal_call_id().get_untracked() != call_id {
-            store.live_terminal_call_id().set(call_id.to_owned());
-            store.live_terminal_stdout().set(String::new());
-            store.live_terminal_stderr().set(String::new());
+        if !call_id.is_empty() && session.live_terminal_call_id != call_id {
+            session.live_terminal_call_id = call_id.to_owned();
+            store.tools().live_terminal_stdout().set(String::new());
+            store.tools().live_terminal_stderr().set(String::new());
         }
-        store.agent_terminal_running().set(true);
-        store.live_terminal_elapsed_ms().set(elapsed_ms);
+        store.tools().agent_terminal_running().set(true);
+        store.tools().live_terminal_elapsed_ms().set(elapsed_ms);
         let append_capped = |mut buf: String, chunk: &str| -> String {
             buf.push_str(chunk);
             if buf.len() > MAX_LIVE_TERMINAL_BYTES {
@@ -451,11 +604,11 @@ impl LiliaDesktopApp {
             buf
         };
         if is_stderr {
-            let next = append_capped(store.live_terminal_stderr().get_untracked(), text);
-            store.live_terminal_stderr().set(next);
+            let next = append_capped(store.tools().live_terminal_stderr().get_untracked(), text);
+            store.tools().live_terminal_stderr().set(next);
         } else {
-            let next = append_capped(store.live_terminal_stdout().get_untracked(), text);
-            store.live_terminal_stdout().set(next);
+            let next = append_capped(store.tools().live_terminal_stdout().get_untracked(), text);
+            store.tools().live_terminal_stdout().set(next);
         }
         cx.flush_reactive()?;
         Ok(())
@@ -467,8 +620,8 @@ impl LiliaDesktopApp {
         &self,
         store: Store<WorkbenchStore>,
     ) -> Result<BrowserScope, DesktopError> {
-        let pid_raw = store.active_project_id().get_untracked();
-        let tid_raw = store.active_task_id().get_untracked();
+        let pid_raw = store.shell().active_project_id().get_untracked();
+        let tid_raw = store.shell().active_task_id().get_untracked();
         let project_id = if !pid_raw.is_empty() {
             ProjectId::new(pid_raw).map_err(HarnessError::from)?
         } else {
@@ -493,20 +646,95 @@ impl LiliaDesktopApp {
             return String::new();
         }
         if is_opaque_browser_resource_ref(trimmed)
-            && let Ok(path) = self.harness.browser_resolve_screenshot_path(trimmed)
+            && let Ok(path) = self.harness_read().browser_resolve_screenshot_path(trimmed)
         {
             return path.to_string_lossy().into_owned();
         }
         trimmed.to_owned()
     }
 
-    pub(super) fn sync_browser_viewport(
+    pub(super) fn upload_cached_browser_textures_to(
+        &mut self,
+        window_id: WindowId,
+        textures: &HostTextureRegistry,
+    ) {
+        let Some(gpu) = self.gpu_context.as_ref() else {
+            return;
+        };
+        for entry in &mut self.browser_texture_cache {
+            if textures
+                .upload_rgba8(
+                    gpu,
+                    entry.slot.as_str(),
+                    entry.width,
+                    entry.height,
+                    HostTextureRgba8Format::SrgbStraight,
+                    &entry.rgba,
+                )
+                .is_ok()
+            {
+                entry.uploaded_windows.insert(window_id);
+            }
+        }
+    }
+
+    pub(super) fn forget_browser_texture_window(&mut self, window_id: WindowId) {
+        for entry in &mut self.browser_texture_cache {
+            entry.uploaded_windows.remove(&window_id);
+        }
+    }
+
+    fn upload_rgba8_to_all_windows(
         &self,
+        slot: &str,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> HashSet<WindowId> {
+        let mut uploaded = HashSet::new();
+        let Some(gpu) = self.gpu_context.as_ref() else {
+            return uploaded;
+        };
+        for (&window_id, textures) in &self.host_textures {
+            if textures
+                .upload_rgba8(
+                    gpu,
+                    slot,
+                    width,
+                    height,
+                    HostTextureRgba8Format::SrgbStraight,
+                    rgba,
+                )
+                .is_ok()
+            {
+                uploaded.insert(window_id);
+            }
+        }
+        uploaded
+    }
+
+    fn record_browser_texture_lru(&mut self, entry: CachedBrowserTexture) {
+        let slot = entry.slot.clone();
+        self.browser_texture_cache
+            .retain(|existing| existing.tab_key != entry.tab_key);
+        self.browser_texture_cache.push(entry);
+        while self.browser_texture_cache.len() > MAX_BROWSER_TEXTURE_CACHE {
+            let evicted = self.browser_texture_cache.remove(0);
+            if evicted.slot != slot {
+                for textures in self.host_textures.values() {
+                    textures.remove(evicted.slot.as_str());
+                }
+            }
+        }
+    }
+
+    pub(super) fn sync_browser_viewport(
+        &mut self,
         store: Store<WorkbenchStore>,
         preferred_scope: Option<&BrowserScope>,
     ) {
         self.sync_browser(store);
-        let tabs = store.browser_tabs().get_untracked();
+        let tabs = store.tools().browser_tabs().get_untracked();
         let target_key = preferred_scope
             .map(|s| {
                 format!(
@@ -518,25 +746,109 @@ impl LiliaDesktopApp {
             })
             .filter(|k| tabs.iter().any(|t| t.key == *k))
             .or_else(|| {
-                let current = store.active_browser_tab_key().get_untracked();
+                let current = store.tools().active_browser_tab_key().get_untracked();
                 (!current.is_empty() && tabs.iter().any(|t| t.key == current)).then_some(current)
             })
             .or_else(|| tabs.first().map(|t| t.key.clone()))
             .unwrap_or_default();
-        store.active_browser_tab_key().set(target_key.clone());
+        store.tools().active_browser_tab_key().set(target_key.clone());
         if let Some(tab) = tabs.iter().find(|t| t.key == target_key) {
             if !tab.safe_url.is_empty() {
-                store.browser_address_input().set(tab.safe_url.clone());
+                store.tools().browser_address_input().set(tab.safe_url.clone());
             }
-            store
-                .browser_viewport_screenshot()
-                .set(tab.screenshot_artifact.clone());
-            if let Some((data_uri, paint_key)) = load_snapshot_data_uri(&tab.screenshot_artifact) {
-                store.browser_viewport_data_uri().set(data_uri.to_string());
-                store.browser_viewport_paint_key().set(paint_key);
+            let artifact = tab.screenshot_artifact.trim().to_owned();
+            if artifact.is_empty() {
+                store.tools().browser_viewport_slot().set(String::new());
+                store.tools().browser_viewport_size().set(None);
+            } else if let Some(pos) = self.browser_texture_cache.iter().position(|entry| {
+                entry.tab_key == tab.key
+                    && entry.artifact_path == artifact
+                    && entry.page_version == tab.page_version
+            }) {
+                let mut entry = self.browser_texture_cache.remove(pos);
+                let slot = entry.slot.clone();
+                let dims = (entry.width, entry.height);
+                if let Some(gpu) = self.gpu_context.as_ref() {
+                    for (&win_id, textures) in &self.host_textures {
+                        if !entry.uploaded_windows.contains(&win_id)
+                            && textures
+                                .upload_rgba8(
+                                    gpu,
+                                    &slot,
+                                    dims.0,
+                                    dims.1,
+                                    HostTextureRgba8Format::SrgbStraight,
+                                    &entry.rgba,
+                                )
+                                .is_ok()
+                        {
+                            entry.uploaded_windows.insert(win_id);
+                        }
+                    }
+                }
+                self.browser_texture_cache.push(entry);
+                store.tools().browser_viewport_slot().set(slot);
+                store.tools().browser_viewport_size().set(Some(dims));
+            } else if let Some(ctx) = self
+                .windows
+                .values()
+                .find_map(|session| session.program_context.clone())
+            {
+                let decode_key = (tab.key.clone(), artifact.clone(), tab.page_version);
+                if self.browser_pending_decodes.insert(decode_key) {
+                    let tab_key = tab.key.clone();
+                    let page_version = tab.page_version;
+                    let slot = browser_texture_slot_for_tab(&tab_key);
+                    std::thread::spawn(move || {
+                        if let Some((modified_nanos, len, width, height, rgba)) =
+                            read_and_decode_browser_png(Path::new(&artifact))
+                        {
+                            ctx.dispatch(
+                                TerminalBrowserMsg::BrowserSnapshotDecoded {
+                                    tab_key,
+                                    artifact_path: artifact,
+                                    page_version,
+                                    modified_nanos,
+                                    len,
+                                    slot,
+                                    width,
+                                    height,
+                                    rgba,
+                                }
+                                .into(),
+                            );
+                        } else {
+                            ctx.dispatch(
+                                TerminalBrowserMsg::BrowserSnapshotDecodeFailed {
+                                    tab_key,
+                                    artifact_path: artifact,
+                                    page_version,
+                                }
+                                .into(),
+                            );
+                        }
+                    });
+                }
+            } else if let Some((_modified_nanos, _len, width, height, rgba)) =
+                read_and_decode_browser_png(Path::new(&artifact))
+            {
+                let slot = browser_texture_slot_for_tab(&tab.key);
+                let uploaded_windows = self.upload_rgba8_to_all_windows(&slot, width, height, &rgba);
+                self.record_browser_texture_lru(CachedBrowserTexture {
+                    tab_key: tab.key.clone(),
+                    artifact_path: artifact,
+                    page_version: tab.page_version,
+                    slot: slot.clone(),
+                    width,
+                    height,
+                    rgba: Arc::from(rgba),
+                    uploaded_windows,
+                });
+                store.tools().browser_viewport_slot().set(slot);
+                store.tools().browser_viewport_size().set(Some((width, height)));
             } else {
-                store.browser_viewport_data_uri().set(String::new());
-                store.browser_viewport_paint_key().set(0);
+                store.tools().browser_viewport_slot().set(String::new());
+                store.tools().browser_viewport_size().set(None);
             }
             if let (Ok(pid), Ok(tid)) = (ProjectId::new(&tab.project_id), TaskId::new(&tab.task_id))
             {
@@ -546,17 +858,118 @@ impl LiliaDesktopApp {
                     tab_id: tab.tab_id.clone(),
                 };
                 let excerpt = self
-                    .harness
+                    .harness_read()
                     .browser_page_text_excerpt(&scope)
                     .unwrap_or_default();
-                store.browser_page_excerpt().set(excerpt);
+                store.tools().browser_page_excerpt().set(excerpt);
             }
         } else {
-            store.browser_page_excerpt().set(String::new());
-            store.browser_viewport_screenshot().set(String::new());
-            store.browser_viewport_data_uri().set(String::new());
-            store.browser_viewport_paint_key().set(0);
+            store.tools().browser_page_excerpt().set(String::new());
+            store.tools().browser_viewport_slot().set(String::new());
+            store.tools().browser_viewport_size().set(None);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_browser_snapshot_decoded(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        tab_key: String,
+        artifact_path: String,
+        page_version: u64,
+        _modified_nanos: u128,
+        _len: u64,
+        slot: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> Result<(), DesktopError> {
+        self.browser_pending_decodes
+            .remove(&(tab_key.clone(), artifact_path.clone(), page_version));
+        let uploaded_windows = self.upload_rgba8_to_all_windows(&slot, width, height, &rgba);
+        self.record_browser_texture_lru(CachedBrowserTexture {
+            tab_key: tab_key.clone(),
+            artifact_path,
+            page_version,
+            slot: slot.clone(),
+            width,
+            height,
+            rgba: Arc::from(rgba),
+            uploaded_windows,
+        });
+        if let Some(session) = self.windows.get(&window_id) {
+            let store = session.store;
+            if store.tools().active_browser_tab_key().get_untracked() == tab_key {
+                store.tools().browser_viewport_slot().set(slot);
+                store.tools().browser_viewport_size().set(Some((width, height)));
+                cx.flush_reactive()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn open_browser_image_preview(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<bool, DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(false);
+        };
+        if session
+            .store
+            .tools()
+            .browser_viewport_slot()
+            .get_untracked()
+            .is_empty()
+        {
+            return Ok(false);
+        }
+        let Some(overlay_id) = cx.read(session.shell, |s| s.overlay)? else {
+            return Ok(false);
+        };
+        let opened = cx.activate_overlay(
+            Entity::<OverlayHost>::from_stable_id(overlay_id),
+            session.image_viewer,
+        )?;
+        session.store.tools().browser_image_preview_open().set(opened);
+        cx.flush_reactive()?;
+        Ok(opened)
+    }
+
+    pub fn close_browser_image_preview(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<bool, DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(false);
+        };
+        let viewer_id = session.image_viewer.stable_id();
+        let dismissed = if let Some(overlay_id) = cx.read(session.shell, |s| s.overlay)? {
+            let active = cx
+                .world()
+                .overlay_host(overlay_id)
+                .and_then(|state| state.active);
+            if active == Some(viewer_id) {
+                cx.dismiss_overlay(Entity::<OverlayHost>::from_stable_id(overlay_id))?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if session
+            .store
+            .tools()
+            .browser_image_preview_open()
+            .get_untracked()
+        {
+            session.store.tools().browser_image_preview_open().set(false);
+        }
+        cx.flush_reactive()?;
+        Ok(dismissed)
     }
 
     pub fn browser_new_tab(
@@ -592,7 +1005,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        store.active_browser_tab_key().set(key.to_owned());
+        store.tools().active_browser_tab_key().set(key.to_owned());
         self.sync_browser_viewport(store, None);
         cx.flush_reactive()?;
         Ok(())
@@ -602,8 +1015,8 @@ impl LiliaDesktopApp {
         &self,
         store: Store<WorkbenchStore>,
     ) -> Result<BrowserScope, DesktopError> {
-        let tabs = store.browser_tabs().get_untracked();
-        let active_key = store.active_browser_tab_key().get_untracked();
+        let tabs = store.tools().browser_tabs().get_untracked();
+        let active_key = store.tools().active_browser_tab_key().get_untracked();
         if let Some(tab) = tabs
             .iter()
             .find(|t| t.key == active_key)
@@ -659,25 +1072,28 @@ impl LiliaDesktopApp {
     ) -> Result<(), DesktopError> {
         let auto_screenshot = !matches!(operation, BrowserOperation::Screenshot);
         if let Some(ctx) = context {
-            let sessions = self.harness.browser_sessions();
+            let sessions = self.harness_read().browser_sessions();
             let dispatch_ctx = ctx.clone();
             std::thread::spawn(move || {
                 let mut res = sessions.host_execute(&scope, operation);
                 if auto_screenshot && let Ok(state) = res {
                     res = Ok(sessions.host_screenshot(&scope).unwrap_or(state));
                 }
-                dispatch_ctx.dispatch(DesktopMessage::BrowserHostResult {
-                    scope,
-                    result: res.map_err(|err| err.to_string()),
-                    toast_on_success,
-                });
+                dispatch_ctx.dispatch(
+                    TerminalBrowserMsg::BrowserHostResult {
+                        scope,
+                        result: res.map_err(|err| err.to_string()),
+                        toast_on_success,
+                    }
+                    .into(),
+                );
             });
             return Ok(());
         }
-        let mut res = self.harness.browser_host_execute(&scope, operation);
+        let mut res = self.harness_read().browser_host_execute(&scope, operation);
         if auto_screenshot && let Ok(state) = res {
             res = Ok(self
-                .harness
+                .harness_read()
                 .browser_host_screenshot(&scope)
                 .unwrap_or(state));
         }
@@ -706,7 +1122,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let raw_url = store.browser_address_input().get_untracked();
+        let raw_url = store.tools().browser_address_input().get_untracked();
         let trimmed = raw_url.trim();
         if trimmed.is_empty() {
             return Ok(());
@@ -810,7 +1226,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let target = store.browser_click_target().get_untracked();
+        let target = store.tools().browser_click_target().get_untracked();
         let trimmed = target.trim().to_owned();
         if trimmed.is_empty() {
             return Ok(());
@@ -836,8 +1252,8 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let target = store.browser_type_target().get_untracked();
-        let text = store.browser_type_text().get_untracked();
+        let target = store.tools().browser_type_target().get_untracked();
+        let text = store.tools().browser_type_text().get_untracked();
         if target.trim().is_empty() {
             return Ok(());
         }
@@ -901,7 +1317,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let Some(req) = self
-            .harness
+            .harness_read()
             .browser_pending_host_requests()
             .into_iter()
             .find(|r| r.id == request_id)
@@ -911,7 +1327,7 @@ impl LiliaDesktopApp {
         let decision = match req.kind {
             BrowserHostRequestKind::Download { suggested_filename } => {
                 let downloads_dir = self
-                    .harness
+                    .harness_read()
                     .paths()
                     .product_artifacts_root()
                     .join("downloads");
@@ -948,10 +1364,10 @@ impl LiliaDesktopApp {
                             .map(|p| p.to_string_lossy().into_owned())
                             .collect();
                         if !paths.is_empty() {
-                            dispatch_ctx.dispatch(DesktopMessage::BrowserUploadFilesPicked {
-                                request_id,
-                                paths,
-                            });
+                            dispatch_ctx.dispatch(
+                                TerminalBrowserMsg::BrowserUploadFilesPicked { request_id, paths }
+                                    .into(),
+                            );
                         }
                     });
                     return Ok(());
@@ -972,23 +1388,23 @@ impl LiliaDesktopApp {
             }
         };
         if let Some(ctx) = context {
-            let sessions = self.harness.browser_sessions();
+            let sessions = self.harness_read().browser_sessions();
             let dispatch_ctx = ctx.clone();
             std::thread::spawn(move || {
                 let result = sessions
                     .decide_host_request(request_id, decision)
                     .map(|_| ())
                     .map_err(|err| err.to_string());
-                dispatch_ctx
-                    .dispatch(DesktopMessage::BrowserHostDecisionApplied { request_id, result });
+                dispatch_ctx.dispatch(
+                    TerminalBrowserMsg::BrowserHostDecisionApplied { request_id, result }.into(),
+                );
             });
             return Ok(());
         }
-        self.harness
+        self.harness_read()
             .browser_decide_host_request(request_id, decision)?;
         self.sync_browser_viewport(store, None);
         let msg = format!("已批准网页请求 #{request_id}");
-        store.status_text().set(msg.clone());
         self.show_toast(store, "success", msg);
         cx.flush_reactive()?;
         Ok(())
@@ -1009,7 +1425,6 @@ impl LiliaDesktopApp {
         match result {
             Ok(()) => {
                 let msg = format!("已批准网页请求 #{request_id}");
-                store.status_text().set(msg.clone());
                 self.show_toast(store, "success", msg);
             }
             Err(err) => {
@@ -1021,12 +1436,11 @@ impl LiliaDesktopApp {
     }
 }
 
-pub(super) fn pty_tab_rows_from_manager(
-    manager: &lilia_harness::PtySessionManager,
+pub(super) fn pty_tab_rows_from_sessions(
+    sessions: &[lilia_harness::PtySessionInfo],
 ) -> Vec<PtyTabRow> {
-    manager
-        .list_sessions()
-        .into_iter()
+    sessions
+        .iter()
         .enumerate()
         .map(|(idx, info)| {
             let short_shell = Path::new(&info.shell)
@@ -1034,10 +1448,10 @@ pub(super) fn pty_tab_rows_from_manager(
                 .and_then(|s| s.to_str())
                 .unwrap_or("shell");
             PtyTabRow {
-                session_id: info.session_id,
+                session_id: info.session_id.clone(),
                 title: format!("{short_shell} #{}", idx + 1),
                 cwd: info.cwd.to_string_lossy().into_owned(),
-                shell: info.shell,
+                shell: info.shell.clone(),
                 alive: info.alive,
             }
         })

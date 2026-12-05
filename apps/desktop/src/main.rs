@@ -10,7 +10,6 @@ use nana_ui::{
     ApplicationIdentity, DiagnosticsConfig, HostedRunError, NanaApplication, RuntimeApplication,
     WindowDescriptor,
 };
-use serde::Deserialize;
 
 const VALID_MODES: [&str; 4] = ["standard", "code", "minimal", "creator"];
 
@@ -18,14 +17,6 @@ const VALID_MODES: [&str; 4] = ["standard", "code", "minimal", "creator"];
 enum CliAction {
     Help,
     Launch(LaunchRequest),
-}
-
-#[derive(Deserialize)]
-struct MainWindowState {
-    width: Option<f64>,
-    height: Option<f64>,
-    x: Option<f64>,
-    y: Option<f64>,
 }
 
 fn format_help_text() -> &'static str {
@@ -177,30 +168,6 @@ where
     Ok(CliAction::Launch(request))
 }
 
-fn resolve_initial_window_geometry(paths: &LiliaDataPaths) -> ((f64, f64), Option<(f64, f64)>) {
-    let default = (1280.0_f64, 800.0_f64);
-    let path = paths.home().join("main-window-state.json");
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return (default, None);
-    };
-    let Ok(state) = serde_json::from_str::<MainWindowState>(&raw) else {
-        return (default, None);
-    };
-    let size = match (state.width, state.height) {
-        (Some(width), Some(height))
-            if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 =>
-        {
-            (width, height)
-        }
-        _ => default,
-    };
-    let pos = match (state.x, state.y) {
-        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x, y)),
-        _ => None,
-    };
-    (size, pos)
-}
-
 fn main() -> Result<(), HostedRunError> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let launch_request = match parse_cli_args(std::env::args_os().skip(1), &cwd) {
@@ -231,10 +198,12 @@ fn main() -> Result<(), HostedRunError> {
 
     let identity =
         ApplicationIdentity::new("dev.lilia.code", "LiliaCode", env!("CARGO_PKG_VERSION"));
-    let ((width, height), initial_pos) = resolve_initial_window_geometry(&paths);
-    let mut descriptor = WindowDescriptor::new("LiliaCode").initial_size(width, height);
+    let ((width, height), initial_pos) =
+        liliacode_host::app::read_window_geometry_from_home(paths.home());
+    let mut descriptor =
+        WindowDescriptor::new("LiliaCode").initial_size(f64::from(width), f64::from(height));
     if let Some((x, y)) = initial_pos {
-        descriptor.initial_position = Some((x, y));
+        descriptor.initial_position = Some((f64::from(x), f64::from(y)));
     }
     NanaApplication::builder(identity)
         .diagnostics(DiagnosticsConfig::default())

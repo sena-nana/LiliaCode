@@ -2,9 +2,33 @@ mod m8_m10;
 mod snapshots;
 mod workbench;
 
+use lilia_contracts::{TerminalCellColor, TerminalGridCell, TerminalGridSnapshot};
 use lilia_harness::{AgentMessage, LiliaMode, LiliaTrajectoryView, PermissionRequest};
 
 use crate::store::WorkbenchStore;
+
+pub(super) fn sample_grid_snapshot(
+    columns: u16,
+    rows: u16,
+    spans: &[(u16, u16, &str, TerminalCellColor)],
+) -> TerminalGridSnapshot {
+    let mut snapshot = TerminalGridSnapshot::blank(columns, rows);
+    for &(row, start_col, text, foreground) in spans {
+        for (offset, ch) in text.chars().enumerate() {
+            let col = usize::from(start_col) + offset;
+            if usize::from(row) < usize::from(rows) && col < usize::from(columns) {
+                let idx = usize::from(row) * usize::from(columns) + col;
+                snapshot.cells[idx] = TerminalGridCell {
+                    text: ch.to_string(),
+                    width: 1,
+                    foreground,
+                    ..TerminalGridCell::default()
+                };
+            }
+        }
+    }
+    snapshot
+}
 
 pub(super) fn sample_permission_request() -> PermissionRequest {
     serde_json::from_value(serde_json::json!({
@@ -48,7 +72,7 @@ pub(super) fn populated_sample_store() -> WorkbenchStore {
         Some(&view),
         true,
     );
-    store.draft_prompt = String::from("Continue refactoring");
+    store.conversation.draft_prompt = String::from("Continue refactoring");
     store
 }
 

@@ -3,15 +3,18 @@ pub mod actions;
 pub mod agent_debug;
 pub mod app;
 pub mod composer;
+pub mod messages;
 pub mod panels;
 pub mod store;
 pub mod target_ids;
-pub mod terminal_screen;
 pub mod timeline;
 pub mod view;
 
 pub use app::LiliaDesktopApp;
-pub use view::DesktopMessage;
+pub use messages::{
+    CodingMsg, ConversationMsg, DesktopMessage, PendingConfirmAction, SettingsMsg, ShellMsg,
+    TerminalBrowserMsg,
+};
 
 #[cfg(test)]
 mod tests;

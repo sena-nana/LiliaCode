@@ -1,0 +1,524 @@
+use std::path::PathBuf;
+
+use lilia_harness::{BrowserScope, ProviderConnectionTestResult};
+use nana_ui::runtime::{ActionId, StableNodeId};
+use nana_ui::settings::AppearanceEvent;
+use nana_ui::theme::ThemeAppearance;
+
+use crate::store::{SettingsSection, WorkbenchTab};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingConfirmAction {
+    DeleteProject(String),
+    DeleteTask(String),
+    GitDiscardFile(String),
+    GitRevertHunk { path: String, hunk_index: usize },
+    DeleteWorkspaceFile(String),
+    DeleteProviderProfile(String),
+    DeleteMcpServer { name: String, scope: String },
+    DeleteHookRule { id: String, scope: String },
+    DeleteGlobalSkill(String),
+    DeleteMemory(String),
+    DeleteAutomation(String),
+    DeleteCustomProfile(String),
+    UninstallPlugin(String),
+    RemoteRevokeDevice(String),
+}
+
+#[derive(Debug)]
+pub struct GitRefreshPayload {
+    pub is_repo: bool,
+    pub branch: String,
+    pub summary: String,
+    pub truncated: bool,
+    pub entries: Vec<crate::store::GitStatusEntryRow>,
+    pub files: Vec<crate::store::DiffFileRow>,
+    pub staged_truncated: bool,
+    pub staged_files: Vec<crate::store::DiffFileRow>,
+}
+
+#[derive(Debug)]
+pub struct TaskSelectionPayload {
+    pub projects: Vec<lilia_harness::Project>,
+    pub tasks: Vec<lilia_harness::ProductTask>,
+    pub project_id: String,
+    pub task_id: String,
+    pub plan_mode: bool,
+    pub messages: Vec<lilia_harness::AgentMessage>,
+    pub trajectory: Option<lilia_harness::LiliaTrajectoryView>,
+    pub subagents: Vec<lilia_harness::SubagentNode>,
+    pub interactions: Vec<lilia_harness::InteractionRequest>,
+}
+
+#[derive(Debug)]
+pub struct M10SettingsPayload {
+    pub memories: Vec<crate::store::MemoryItemRow>,
+    pub automations: Vec<crate::store::AutomationItemRow>,
+    pub automation_runs: Vec<crate::store::AutomationRunRow>,
+    pub migration_runs: Vec<crate::store::MigrationRunRow>,
+    pub custom_profiles: Vec<crate::store::CustomProfileRow>,
+}
+
+#[derive(Debug)]
+pub struct ProvidersSyncPayload {
+    pub rows: Vec<crate::store::ProviderProfileRow>,
+    pub env_rows: Vec<crate::store::DetectedEnvProviderRow>,
+    pub provider_ready: bool,
+    pub web_search_cfg: Option<(String, String, String, u32, bool)>,
+}
+
+#[derive(Debug)]
+pub enum ShellMsg {
+    RequestConfirm(PendingConfirmAction),
+    ConfirmPendingAction,
+    CancelPendingAction,
+    CloseCommandPalette,
+    MarkCommandPaletteClosed,
+    CommandPaletteSearch(String),
+    CommandPaletteSelect(ActionId),
+    DispatchAction(ActionId),
+    SelectTab(WorkbenchTab),
+    OpenActivityDetail {
+        tab: WorkbenchTab,
+        focus_id: Option<String>,
+    },
+    ToggleRightPanel(WorkbenchTab),
+    CloseRightPanel,
+    SelectProject(String),
+    SelectTask(String),
+    PickProjectFolder,
+    OpenProjectFolder(String),
+    NewTaskInProject(String),
+    ToggleProjectCollapse(String),
+    SetSidebarSearch(String),
+    ToggleDiffLayout,
+    DismissToast,
+    DismissToastNode(StableNodeId),
+    SetTheme(ThemeAppearance),
+    ApplyAppearanceEvent(AppearanceEvent),
+    ToggleSidebar,
+    ToggleInspector,
+    ApplyLaunchRequest(lilia_platform::launcher::LaunchRequest),
+    StartRenameProject(String),
+    StartRenameTask(String),
+    CommitRename,
+    CommitRenameWithDraft(String),
+    CancelRename,
+    RemoteToggleHost,
+    RemoteToggleKeepAwake,
+    RemoteStartPairing,
+    RemoteCancelPairing,
+    TrayEventReceived(lilia_platform::tray::TrayEvent),
+    ProjectFolderOpened {
+        result: Result<String, String>,
+    },
+    TaskSelectionLoaded(Box<TaskSelectionPayload>),
+}
+
+#[derive(Debug)]
+pub enum ConversationMsg {
+    PickComposerAttachments,
+    AttachComposerFiles(Vec<PathBuf>),
+    PasteClipboardAttachments,
+    RemoveComposerAttachment(String),
+    SelectMentionFile(String),
+    ExecuteSlashCommand(String),
+    SubmitPrompt,
+    StreamReasoningDelta {
+        task_id: String,
+        delta: String,
+    },
+    StreamTextDelta {
+        task_id: String,
+        delta: String,
+    },
+    StreamStatusNote {
+        task_id: String,
+        note: String,
+    },
+    TurnFinished {
+        task_id: String,
+        status_note: Option<String>,
+        error: Option<String>,
+        cancelled: bool,
+    },
+    StopGeneration,
+    TogglePlanMode,
+    CompactActiveSession,
+    ForkActiveSession,
+    TimelineToggleExpand(String),
+    TimelineInspect(String),
+    TimelineQuote(String),
+    TimelineCopy(String),
+    TimelineRetry(String),
+    TimelineRegenerate(String),
+    TimelineFork(String),
+    TimelineStartEdit(String),
+    CancelEditUserMessage,
+    ToggleAskUserOption {
+        interaction_id: String,
+        question_id: String,
+        value: String,
+        multi_select: bool,
+    },
+    SetAskUserFreeText {
+        key: String,
+        value: String,
+    },
+    SetPlanRevisionFeedback {
+        interaction_id: String,
+        value: String,
+    },
+    SubmitAskUser {
+        interaction_id: String,
+    },
+    ApprovePlan {
+        interaction_id: String,
+    },
+    RevisePlan {
+        interaction_id: String,
+    },
+    CancelInteraction {
+        interaction_id: String,
+    },
+    ResolveApproval {
+        session_id: String,
+        turn_id: String,
+        action_id: String,
+        version: u64,
+        approved: bool,
+    },
+    UseSkillInComposer(String),
+    SkillPromptLoaded {
+        skill_name: String,
+        prompt: String,
+    },
+    AttachmentsPrepared {
+        rows: Vec<crate::store::ComposerAttachmentRow>,
+        toast: Option<(&'static str, String)>,
+    },
+}
+
+#[derive(Debug)]
+pub enum CodingMsg {
+    SelectWorkspaceFile(String),
+    RefreshWorkspaceFiles,
+    RefreshDiff,
+    MarkWorkspaceFileDirty,
+    ReplaceSelectedFileContent(String),
+    SaveWorkspaceFile,
+    ToggleNewFileForm,
+    CreateWorkspaceFile,
+    SetDiffViewStaged(bool),
+    GitStageFile(String),
+    GitUnstageFile(String),
+    GitStageHunk {
+        path: String,
+        hunk_index: usize,
+    },
+    GitUnstageHunk {
+        path: String,
+        hunk_index: usize,
+    },
+    GitCommitChanges,
+    LspDiagnosticsUpdated {
+        project_id: String,
+        diagnostics: Vec<crate::store::LspDiagnosticRow>,
+    },
+    SetSubagentsSubtab(&'static str),
+    ExportTrajectoryJsonl,
+    TrajectoryExportCompleted {
+        result: Result<Option<String>, String>,
+    },
+    AbortSubagent(String),
+    ToggleSubagentTranscript(String),
+    WorkspaceFilesLoaded {
+        project_id: String,
+        files: Vec<crate::store::WorkspaceFileEntryRow>,
+    },
+    WorkspaceFileLoaded {
+        project_id: String,
+        rel_path: String,
+        content: String,
+        truncated: bool,
+        readonly: bool,
+        language: String,
+        diagnostics: Option<Vec<crate::store::LspDiagnosticRow>>,
+    },
+    WorkspaceFileLoadFailed {
+        error: String,
+    },
+    WorkspaceFileSaved {
+        project_id: String,
+        rel_path: String,
+        diagnostics: Option<Vec<crate::store::LspDiagnosticRow>>,
+        result: Result<(), String>,
+    },
+    WorkspaceFileCreated {
+        project_id: String,
+        rel_path: String,
+        files: Vec<crate::store::WorkspaceFileEntryRow>,
+        result: Result<(), String>,
+    },
+    WorkspaceFileDeleted {
+        project_id: String,
+        rel_path: String,
+        files: Vec<crate::store::WorkspaceFileEntryRow>,
+        result: Result<(), String>,
+    },
+    GitStateRefreshed {
+        project_id: String,
+        result: Result<Box<GitRefreshPayload>, String>,
+    },
+    GitActionCompleted {
+        project_id: String,
+        toast_tone: &'static str,
+        toast_msg: String,
+        git: Result<Box<GitRefreshPayload>, String>,
+    },
+}
+
+#[derive(Debug)]
+pub enum TerminalBrowserMsg {
+    SetTerminalSubtab(&'static str),
+    PtySpawnTab,
+    PtySelectTab(String),
+    PtyCloseTab(String),
+    PtySendInput {
+        session_id: String,
+        bytes: Vec<u8>,
+    },
+    PtySendInterrupt,
+    PtyResize {
+        session_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    PtyWakeup(lilia_harness::TerminalWakeupEvent),
+    LiveTerminalChunkReceived {
+        call_id: String,
+        is_stderr: bool,
+        text: String,
+        elapsed_ms: u64,
+    },
+    CancelActiveAgentTerminal,
+    BrowserTakeOver(BrowserScope),
+    BrowserResumeAgent(BrowserScope),
+    BrowserCloseTab(BrowserScope),
+    BrowserRejectHostRequest(u64),
+    BrowserNewTab,
+    BrowserSelectTab(String),
+    BrowserHostNavigate,
+    BrowserHostBack(BrowserScope),
+    BrowserHostForward(BrowserScope),
+    BrowserHostReload(BrowserScope),
+    BrowserHostScreenshot(BrowserScope),
+    BrowserHostClick,
+    BrowserHostType,
+    BrowserHostScroll(i32, i32),
+    SetBrowserClickTarget(String),
+    SetBrowserTypeTarget(String),
+    BrowserHostResult {
+        scope: BrowserScope,
+        result: Result<lilia_harness::BrowserState, String>,
+        toast_on_success: Option<String>,
+    },
+    BrowserApproveHostRequest(u64),
+    BrowserUploadFilesPicked {
+        request_id: u64,
+        paths: Vec<String>,
+    },
+    BrowserHostDecisionApplied {
+        request_id: u64,
+        result: Result<(), String>,
+    },
+    BrowserSnapshotDecoded {
+        tab_key: String,
+        artifact_path: String,
+        page_version: u64,
+        modified_nanos: u128,
+        len: u64,
+        slot: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    BrowserSnapshotDecodeFailed {
+        tab_key: String,
+        artifact_path: String,
+        page_version: u64,
+    },
+    OpenBrowserImagePreview,
+    CloseBrowserImagePreview,
+    MarkBrowserImagePreviewClosed,
+}
+
+#[derive(Debug)]
+pub enum SettingsMsg {
+    SelectSettingsSection(SettingsSection),
+    ApplyProviderPreset(&'static str),
+    SetDraftProtocolFamily(String),
+    RefreshRuntime,
+    ScaffoldPlugin,
+    ValidatePlugin(String),
+    ReloadPlugin(String),
+    SaveProviderProfile,
+    EditProviderProfile(String),
+    SetDefaultProvider(String),
+    TestProviderConnection(Option<String>),
+    ProviderConnectionTested {
+        label: String,
+        result: ProviderConnectionTestResult,
+    },
+    ImportEnvProvider(String),
+    ResetProviderForm,
+    SetDraftMcpTransport(&'static str),
+    SaveMcpServer,
+    EditMcpServer {
+        name: String,
+        scope: String,
+    },
+    CancelEditMcpServer,
+    ToggleMcpServer {
+        name: String,
+        scope: String,
+        enabled: bool,
+    },
+    SetDraftHookEvent(&'static str),
+    SaveHookRule,
+    EditHookRule {
+        id: String,
+        scope: String,
+    },
+    CancelEditHookRule,
+    ToggleHookRule {
+        id: String,
+        scope: String,
+        enabled: bool,
+    },
+    CreateGlobalSkill,
+    EditGlobalSkill(String),
+    CancelEditGlobalSkill,
+    SelectWebSearchProvider(String),
+    SetWebSearchMaxResults(String),
+    SaveWebSearchConfig,
+    ClearWebSearchApiKey,
+    SetDraftPluginKind(&'static str),
+    SetDraftMemoryScope(&'static str),
+    SaveMemory,
+    EditMemory(String),
+    CancelEditMemory,
+    SaveAutomation,
+    EditAutomation(String),
+    CancelEditAutomation,
+    ToggleAutomation {
+        id: String,
+        enabled: bool,
+    },
+    RunAutomationNow(String),
+    ManualAutomationRunCompleted {
+        id: String,
+        name: String,
+        result: Result<lilia_harness::AutomationRunRecord, String>,
+    },
+    AutomationTickCompleted {
+        runs: Vec<lilia_harness::AutomationRunRecord>,
+        error: Option<String>,
+    },
+    SetDraftProfileBaseMode(&'static str),
+    SaveCustomProfile,
+    EditCustomProfile(String),
+    CancelEditCustomProfile,
+    ActivateCustomProfile(String),
+    DeactivateCustomProfile,
+    SetDraftLegacyDbPath(String),
+    PickLegacyDbFile,
+    LegacyDbPicked(String),
+    PreviewLegacyImport,
+    ExecuteLegacyImport,
+    PluginOperationCompleted {
+        toast_tone: &'static str,
+        toast_msg: String,
+        introspection: Option<lilia_harness::RuntimeIntrospection>,
+        error: Option<String>,
+    },
+    McpRowsLoaded {
+        rows: Vec<crate::store::McpServerRow>,
+        toast: Option<(&'static str, String)>,
+        clear_draft: bool,
+    },
+    ProvidersSynced {
+        payload: Box<ProvidersSyncPayload>,
+        toast: Option<(&'static str, String)>,
+        reset_form: bool,
+        error: Option<String>,
+    },
+    LegacyImportPreviewReady {
+        result: Result<(String, String), String>,
+    },
+    LegacyImportCompleted {
+        result: Result<(String, Box<M10SettingsPayload>), String>,
+    },
+    M10SettingsLoaded(Box<M10SettingsPayload>),
+    PluginScaffoldCompleted {
+        toast_msg: String,
+        introspection: Option<lilia_harness::RuntimeIntrospection>,
+        error: Option<String>,
+    },
+    M10OperationCompleted {
+        payload: Box<M10SettingsPayload>,
+        toast: Option<(&'static str, String)>,
+        clear_memory_draft: bool,
+        clear_automation_draft: bool,
+        refresh_scheduler: bool,
+        error: Option<String>,
+    },
+    RemoteSynced {
+        status: Option<lilia_harness::RemoteControlStatus>,
+        keep_awake_changed: Option<bool>,
+        host_enabled_changed: Option<bool>,
+        toast: Option<(&'static str, String)>,
+        error: Option<String>,
+    },
+}
+
+#[derive(Debug)]
+pub enum DesktopMessage {
+    Shell(ShellMsg),
+    Conversation(ConversationMsg),
+    Coding(CodingMsg),
+    TerminalBrowser(TerminalBrowserMsg),
+    Settings(SettingsMsg),
+    #[cfg(debug_assertions)]
+    AgentDebug(crate::agent_debug::DebugRequestEnvelope),
+}
+
+impl From<ShellMsg> for DesktopMessage {
+    fn from(msg: ShellMsg) -> Self {
+        Self::Shell(msg)
+    }
+}
+
+impl From<ConversationMsg> for DesktopMessage {
+    fn from(msg: ConversationMsg) -> Self {
+        Self::Conversation(msg)
+    }
+}
+
+impl From<CodingMsg> for DesktopMessage {
+    fn from(msg: CodingMsg) -> Self {
+        Self::Coding(msg)
+    }
+}
+
+impl From<TerminalBrowserMsg> for DesktopMessage {
+    fn from(msg: TerminalBrowserMsg) -> Self {
+        Self::TerminalBrowser(msg)
+    }
+}
+
+impl From<SettingsMsg> for DesktopMessage {
+    fn from(msg: SettingsMsg) -> Self {
+        Self::Settings(msg)
+    }
+}

@@ -10,7 +10,12 @@ use serde_json::{Value, json};
 
 use crate::{Result, XtaskError, repo_root, run as run_command};
 
-pub const AGENT_DEBUG_PROTOCOL_V2: &str = "lilia-agent-debug-v2";
+pub(crate) use lilia_contracts as contracts;
+
+pub use contracts::{
+    AGENT_DEBUG_PROTOCOL_V2, AgentDebugObservation, AgentDebugRequest, AgentDebugResponse,
+    AgentDebugUiSnapshot,
+};
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -25,22 +30,61 @@ const V2_TABS: &[(&str, &[&str])] = &[
             "lilia.task-session.timeline",
             "lilia.task-session.composer.input",
             "lilia.task-session.composer.send",
+            "lilia.task-session.composer.mode-menu",
+            "lilia.workbench.tab.diff",
+            "lilia.workbench.tab.terminal",
+            "lilia.workbench.more-panels",
+            "lilia.workbench.tab.settings",
         ],
     ),
-    ("diff", &["lilia.diff.refresh"]),
-    ("files", &["lilia.files.refresh"]),
-    ("terminal", &[]),
-    ("subagents", &[]),
-    ("browser", &[]),
+    (
+        "diff",
+        &[
+            "lilia.task-session.inspector",
+            "lilia.diff.refresh",
+            "lilia.task-session.inspector.close",
+            "lilia.diff.view.unstaged",
+            "lilia.diff.view.staged",
+        ],
+    ),
+    (
+        "files",
+        &[
+            "lilia.task-session.inspector",
+            "lilia.files.refresh",
+            "lilia.files.new-toggle",
+        ],
+    ),
+    (
+        "terminal",
+        &[
+            "lilia.task-session.inspector",
+            "lilia.terminal.subtab.interactive",
+            "lilia.terminal.subtab.agent",
+        ],
+    ),
+    (
+        "subagents",
+        &[
+            "lilia.task-session.inspector",
+            "lilia.subagents.subtab.list",
+            "lilia.subagents.subtab.trajectory",
+        ],
+    ),
+    (
+        "browser",
+        &[
+            "lilia.task-session.inspector",
+            "lilia.browser.nav.new-tab",
+            "lilia.browser.nav.address",
+        ],
+    ),
     (
         "settings",
         &[
-            "lilia.settings.provider.save",
-            "lilia.settings.remote.toggle",
-            "lilia.settings.remote.start-pairing",
-            "lilia.settings.remote.cancel-pairing",
-            "lilia.plugins.refresh",
-            "lilia.plugins.scaffold",
+            "lilia.settings.back",
+            "lilia.settings.appearance.section",
+            "lilia.settings.layout.sidebar",
         ],
     ),
 ];
@@ -346,6 +390,15 @@ impl Session {
         request(&self.address, payload)
     }
 
+    pub fn send(&self, payload: &AgentDebugRequest) -> Result<AgentDebugResponse> {
+        let encoded = serde_json::to_value(payload)
+            .map_err(|error| XtaskError::failure("agent_debug_serialize_failed", error.to_string()))?;
+        let raw = self.request(&encoded)?;
+        serde_json::from_value(raw).map_err(|error| {
+            XtaskError::failure("agent_debug_response_invalid", error.to_string())
+        })
+    }
+
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
@@ -358,10 +411,9 @@ impl Session {
         if !self.capture_enabled {
             return Ok(());
         }
-        let response = self.request(&json!({
-            "command": "capture",
-            "path": output.display().to_string(),
-        }))?;
+        let response = self.send(&AgentDebugRequest::Capture {
+            path: output.display().to_string(),
+        })?;
         require_ok(&response, "capture")?;
         if !output.is_file() || output.metadata().map(|value| value.len()).unwrap_or(0) == 0 {
             return Err(XtaskError::failure(
@@ -372,11 +424,13 @@ impl Session {
         let image = image::open(output)
             .map_err(|error| XtaskError::failure("capture_image_invalid", error.to_string()))?;
         validate_capture_content(&image)?;
-        write_json(&output.with_extension("window.json"), &response)
+        let value = serde_json::to_value(&response)
+            .map_err(|error| XtaskError::failure("artifact_serialize_failed", error.to_string()))?;
+        write_json(&output.with_extension("window.json"), &value)
     }
 
     pub(crate) fn quit(&mut self) -> Result {
-        let reply = self.request(&json!({ "command": "quit" }))?;
+        let reply = self.send(&AgentDebugRequest::Quit)?;
         require_ok(&reply, "quit")?;
         let deadline = Instant::now() + QUIT_TIMEOUT;
         loop {
@@ -451,32 +505,30 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
     session.verify_runtime_artifact()?;
 
     // 1) Initial observe + ui-snapshot + desktop.png
-    let observe = session.request(&json!({ "command": "observe" }))?;
+    let observe = session.send(&AgentDebugRequest::Observe)?;
     require_ok(&observe, "observe")?;
-    if observe.get("protocol").and_then(Value::as_str) != Some(AGENT_DEBUG_PROTOCOL_V2) {
+    if observe.protocol.as_deref() != Some(AGENT_DEBUG_PROTOCOL_V2) {
         return Err(XtaskError::failure(
             "agent_debug_protocol_mismatch",
             format!(
                 "expected protocol `{AGENT_DEBUG_PROTOCOL_V2}`, got {:?}",
-                observe.get("protocol")
+                observe.protocol
             ),
         ));
     }
-    write_json(&session.run_dir.join("observe.json"), &observe)?;
+    write_value(&session.run_dir.join("observe.json"), &observe)?;
     let ui_before = wait_ui(&session)?;
-    write_json(&session.run_dir.join("ui-before.json"), &ui_before)?;
+    write_value(&session.run_dir.join("ui-before.json"), &ui_before)?;
     session.capture(&session.run_dir.join("desktop.png"))?;
 
     // 2) Create task via lilia.workbench.new-task
     let task_created = ui_click(&session, "lilia.workbench.new-task")?;
-    let task_count = task_created
-        .pointer("/observation/taskCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let project_count = task_created
-        .pointer("/observation/projectCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let task_obs = task_created
+        .observation
+        .as_ref()
+        .ok_or_else(|| XtaskError::failure("agent_debug_missing_observation", "new-task"))?;
+    let task_count = task_obs.task_count;
+    let project_count = task_obs.project_count;
     if task_count < 1 || project_count < 1 {
         return Err(XtaskError::failure(
             "agent_debug_new_task_failed",
@@ -485,19 +537,21 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
             ),
         ));
     }
-    write_json(&session.run_dir.join("task-created.json"), &task_created)?;
+    write_value(&session.run_dir.join("task-created.json"), &task_created)?;
 
-    // 3) Switch modes Code -> Creator -> Standard
+    // 3) Switch modes Code -> Creator -> Standard via real composer mode menu
     let mut mode_steps = Vec::new();
     for (expected_mode, target_id) in [
         ("code", "lilia.workbench.mode.code"),
         ("creator", "lilia.workbench.mode.creator"),
         ("standard", "lilia.workbench.mode.standard"),
     ] {
+        ui_click(&session, "lilia.task-session.composer.mode-menu")?;
         let reply = ui_click(&session, target_id)?;
         let active_mode = reply
-            .pointer("/observation/activeMode")
-            .and_then(Value::as_str);
+            .observation
+            .as_ref()
+            .map(|obs| obs.active_mode.as_str());
         if active_mode != Some(expected_mode) {
             return Err(XtaskError::failure(
                 "agent_debug_mode_mismatch",
@@ -509,7 +563,7 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
         mode_steps.push(json!({
             "targetId": target_id,
             "expectedMode": expected_mode,
-            "observation": reply["observation"],
+            "observation": reply.observation,
         }));
     }
     write_json(
@@ -517,81 +571,114 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
         &Value::Array(mode_steps),
     )?;
 
-    // 4) Sweep all 7 v2 tabs
+    // 4) Sweep all 7 v2 tabs via real visible controls (opening `more-panels` menu for hidden panels)
     for &(tab, expected_targets) in V2_TABS {
         let tab_target = format!("lilia.workbench.tab.{tab}");
-        let reply = ui_click(&session, &tab_target)?;
-        let active_tab = reply
-            .pointer("/observation/activeTab")
-            .and_then(Value::as_str);
+        let reply = if tab == "conversation" {
+            let reply = session.send(&AgentDebugRequest::Observe)?;
+            require_ok(&reply, "observe conversation tab")?;
+            reply
+        } else if matches!(tab, "files" | "subagents" | "browser") {
+            ui_click(&session, "lilia.workbench.more-panels")?;
+            ui_click(&session, &tab_target)?
+        } else {
+            ui_click(&session, &tab_target)?
+        };
+        let active_tab = reply.observation.as_ref().map(|obs| obs.active_tab.as_str());
         if active_tab != Some(tab) {
             return Err(XtaskError::failure(
                 "agent_debug_tab_mismatch",
                 format!("clicked {tab_target}, expected activeTab={tab}, got {active_tab:?}"),
             ));
         }
-        let snapshot = session.request(&json!({ "command": "ui-snapshot" }))?;
-        require_ok(&snapshot, "ui-snapshot")?;
-        assert_snapshot_contains(&snapshot, &tab_target)?;
+        let snapshot_resp = session.send(&AgentDebugRequest::UiSnapshot)?;
+        require_ok(&snapshot_resp, "ui-snapshot")?;
+        let snapshot = snapshot_resp
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| XtaskError::failure("agent_debug_missing_snapshot", "ui-snapshot"))?;
+        if matches!(tab, "diff" | "terminal") {
+            assert_snapshot_contains(snapshot, &tab_target)?;
+        }
         for required_target in expected_targets {
-            assert_snapshot_contains(&snapshot, required_target)?;
+            assert_snapshot_contains(snapshot, required_target)?;
         }
         write_json(
             &session.run_dir.join(format!("tab-{tab}.json")),
             &json!({
                 "tab": tab,
-                "observation": reply["observation"],
-                "snapshot": snapshot["snapshot"],
+                "observation": reply.observation,
+                "snapshot": snapshot,
             }),
         )?;
         session.capture(&session.run_dir.join(format!("tab-{tab}.png")))?;
+        if tab == "subagents" {
+            ui_click(&session, "lilia.subagents.subtab.trajectory")?;
+            let traj_resp = session.send(&AgentDebugRequest::UiSnapshot)?;
+            require_ok(&traj_resp, "ui-snapshot subagents trajectory")?;
+            let traj_snapshot = traj_resp
+                .snapshot
+                .as_ref()
+                .ok_or_else(|| XtaskError::failure("agent_debug_missing_snapshot", "trajectory"))?;
+            assert_snapshot_contains(traj_snapshot, "lilia.subagents.export")?;
+            session.capture(&session.run_dir.join("tab-subagents-trajectory.png"))?;
+        }
     }
 
-    // 5) Remote Control UI on settings tab
-    let toggle = ui_click(&session, "lilia.settings.remote.toggle")?;
-    if toggle.pointer("/observation/remoteHostEnabled") != Some(&Value::Bool(true)) {
-        return Err(XtaskError::failure(
-            "agent_debug_remote_toggle_failed",
-            format!(
-                "expected remoteHostEnabled == true, got {:?}",
-                toggle.pointer("/observation/remoteHostEnabled")
-            ),
-        ));
-    }
-    let start_pairing = ui_click(&session, "lilia.settings.remote.start-pairing")?;
-    if start_pairing.pointer("/observation/remotePairingActive") != Some(&Value::Bool(true)) {
-        return Err(XtaskError::failure(
-            "agent_debug_remote_pairing_failed",
-            format!(
-                "expected remotePairingActive == true, got {:?}",
-                start_pairing.pointer("/observation/remotePairingActive")
-            ),
-        ));
-    }
-    let cancel_pairing = ui_click(&session, "lilia.settings.remote.cancel-pairing")?;
-    if cancel_pairing.pointer("/observation/remotePairingActive") != Some(&Value::Bool(false)) {
-        return Err(XtaskError::failure(
-            "agent_debug_remote_cancel_failed",
-            format!(
-                "expected remotePairingActive == false, got {:?}",
-                cancel_pairing.pointer("/observation/remotePairingActive")
-            ),
-        ));
-    }
+    // 5) Settings sections (Providers -> Extensions -> Remote Control UI)
+    ui_click(&session, "lilia.settings.section.providers")?;
+    let providers_resp = session.send(&AgentDebugRequest::UiSnapshot)?;
+    require_ok(&providers_resp, "ui-snapshot providers")?;
+    assert_snapshot_contains(
+        providers_resp
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| XtaskError::failure("agent_debug_missing_snapshot", "providers"))?,
+        "lilia.settings.provider.save",
+    )?;
+
+    ui_click(&session, "lilia.settings.section.extensions")?;
+    let extensions_resp = session.send(&AgentDebugRequest::UiSnapshot)?;
+    require_ok(&extensions_resp, "ui-snapshot extensions")?;
+    let extensions_snapshot = extensions_resp
+        .snapshot
+        .as_ref()
+        .ok_or_else(|| XtaskError::failure("agent_debug_missing_snapshot", "extensions"))?;
+    assert_snapshot_contains(extensions_snapshot, "lilia.plugins.refresh")?;
+    assert_snapshot_contains(extensions_snapshot, "lilia.plugins.scaffold")?;
+
+    ui_click(&session, "lilia.settings.section.remote")?;
+    let remote_resp = session.send(&AgentDebugRequest::UiSnapshot)?;
+    require_ok(&remote_resp, "ui-snapshot remote")?;
+    let remote_snapshot = remote_resp
+        .snapshot
+        .as_ref()
+        .ok_or_else(|| XtaskError::failure("agent_debug_missing_snapshot", "remote"))?;
+    assert_snapshot_contains(remote_snapshot, "lilia.settings.remote.toggle")?;
+    assert_snapshot_contains(remote_snapshot, "lilia.settings.remote.start-pairing")?;
+    assert_snapshot_contains(remote_snapshot, "lilia.settings.remote.cancel-pairing")?;
+
+    ui_click(&session, "lilia.settings.remote.toggle")?;
+    let toggle = wait_observation(&session, |obs| obs.remote_host_enabled)?;
+    ui_click(&session, "lilia.settings.remote.start-pairing")?;
+    let start_pairing = wait_observation(&session, |obs| obs.remote_pairing_active)?;
+    ui_click(&session, "lilia.settings.remote.cancel-pairing")?;
+    let cancel_pairing = wait_observation(&session, |obs| !obs.remote_pairing_active)?;
     write_json(
         &session.run_dir.join("remote.json"),
         &json!({
-            "toggle": toggle["observation"],
-            "startPairing": start_pairing["observation"],
-            "cancelPairing": cancel_pairing["observation"],
+            "toggle": toggle.observation,
+            "startPairing": start_pairing.observation,
+            "cancelPairing": cancel_pairing.observation,
         }),
     )?;
 
-    // 6) Return to conversation & test Chinese multiline draft input
-    let back_to_conv = ui_click(&session, "lilia.workbench.tab.conversation")?;
+    // 6) Return to conversation via real Settings back control & test Chinese multiline draft input
+    let back_to_conv = ui_click(&session, "lilia.settings.back")?;
     if back_to_conv
-        .pointer("/observation/activeTab")
-        .and_then(Value::as_str)
+        .observation
+        .as_ref()
+        .map(|obs| obs.active_tab.as_str())
         != Some("conversation")
     {
         return Err(XtaskError::failure(
@@ -605,8 +692,9 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
         "中文草稿\n第二行",
     )?;
     let draft_length = composer
-        .pointer("/observation/draftLength")
-        .and_then(Value::as_u64)
+        .observation
+        .as_ref()
+        .map(|obs| obs.draft_length)
         .unwrap_or(0);
     if draft_length == 0 {
         return Err(XtaskError::failure(
@@ -614,17 +702,17 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
             "expected draftLength > 0 after ui-input",
         ));
     }
-    write_json(&session.run_dir.join("composer.json"), &composer)?;
+    write_value(&session.run_dir.join("composer.json"), &composer)?;
 
     // 7) Switch theme light and dark via set-theme
     let light_png = session.run_dir.join("task-light.png");
     let light = set_theme(&session, "light")?;
-    write_json(&session.run_dir.join("task-light.json"), &light)?;
+    write_value(&session.run_dir.join("task-light.json"), &light)?;
     session.capture(&light_png)?;
 
     let dark_png = session.run_dir.join("task-dark.png");
     let dark = set_theme(&session, "dark")?;
-    write_json(&session.run_dir.join("task-dark.json"), &dark)?;
+    write_value(&session.run_dir.join("task-dark.json"), &dark)?;
     session.capture(&dark_png)?;
 
     if capture_enabled {
@@ -651,20 +739,20 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
     }
 
     // Collect runtime errors and close cleanly before checking logs and JSON artifacts.
-    let final_observe = session.request(&json!({ "command": "observe" }))?;
+    let final_observe = session.send(&AgentDebugRequest::Observe)?;
     require_ok(&final_observe, "observe final errors")?;
     let debug_errors = final_observe
-        .pointer("/observation/errors")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-    write_json(&session.run_dir.join("errors.json"), &debug_errors)?;
-    if debug_errors
-        .as_array()
-        .is_some_and(|items| !items.is_empty())
-    {
+        .observation
+        .as_ref()
+        .map(|obs| obs.errors.clone())
+        .unwrap_or_default();
+    let debug_errors_json = serde_json::to_value(&debug_errors)
+        .map_err(|error| XtaskError::failure("artifact_serialize_failed", error.to_string()))?;
+    write_json(&session.run_dir.join("errors.json"), &debug_errors_json)?;
+    if !debug_errors.is_empty() {
         return Err(XtaskError::failure(
             "agent_debug_runtime_errors",
-            format!("desktop reported debug errors: {debug_errors}"),
+            format!("desktop reported debug errors: {debug_errors:?}"),
         ));
     }
 
@@ -752,15 +840,15 @@ fn scan_secret_canary(run_dir: &Path, canary: &str) -> Result<Value> {
     }))
 }
 
-fn set_theme(session: &Session, theme: &str) -> Result<Value> {
-    let response = session.request(&json!({
-        "command": "set-theme",
-        "theme": theme,
-    }))?;
+fn set_theme(session: &Session, theme: &str) -> Result<AgentDebugResponse> {
+    let response = session.send(&AgentDebugRequest::SetTheme {
+        theme: theme.to_owned(),
+    })?;
     require_ok(&response, &format!("set-theme {theme}"))?;
     let actual = response
-        .pointer("/observation/theme")
-        .and_then(Value::as_str);
+        .observation
+        .as_ref()
+        .map(|obs| obs.theme.as_str());
     if actual != Some(theme) {
         return Err(XtaskError::failure(
             "agent_debug_theme_mismatch",
@@ -770,15 +858,15 @@ fn set_theme(session: &Session, theme: &str) -> Result<Value> {
     Ok(response)
 }
 
-pub(crate) fn ui_click(session: &Session, target: &str) -> Result<Value> {
+pub(crate) fn ui_click(session: &Session, target: &str) -> Result<AgentDebugResponse> {
     wait_target(session, target)?;
-    let response = session.request(&json!({
-        "command": "ui-click",
-        "targetId": target,
-    }))?;
-    if response["ok"] != true {
-        let ui = session.request(&json!({ "command": "ui-snapshot" })).ok();
-        let state = session.request(&json!({ "command": "observe" })).ok();
+    let response = session.send(&AgentDebugRequest::UiClick {
+        target_id: target.to_owned(),
+        path: None,
+    })?;
+    if !response.ok {
+        let ui = session.send(&AgentDebugRequest::UiSnapshot).ok();
+        let state = session.send(&AgentDebugRequest::Observe).ok();
         let _ = write_json(
             &session.run_dir.join("ui-click-failure.json"),
             &json!({
@@ -794,26 +882,21 @@ pub(crate) fn ui_click(session: &Session, target: &str) -> Result<Value> {
     Ok(response)
 }
 
-fn ui_input(session: &Session, target: &str, text: &str) -> Result<Value> {
+fn ui_input(session: &Session, target: &str, text: &str) -> Result<AgentDebugResponse> {
     wait_target(session, target)?;
-    let response = session.request(&json!({
-        "command": "ui-input",
-        "targetId": target,
-        "text": text,
-    }))?;
+    let response = session.send(&AgentDebugRequest::UiInput {
+        target_id: target.to_owned(),
+        text: text.to_owned(),
+    })?;
     require_ok(&response, target)?;
     Ok(response)
 }
 
-pub(crate) fn assert_snapshot_contains(snapshot: &Value, target_id: &str) -> Result {
-    let found = snapshot
-        .pointer("/snapshot/targets")
-        .and_then(Value::as_array)
-        .is_some_and(|targets| {
-            targets
-                .iter()
-                .any(|entry| entry["id"].as_str() == Some(target_id))
-        });
+pub(crate) fn assert_snapshot_contains(
+    snapshot: &AgentDebugUiSnapshot,
+    target_id: &str,
+) -> Result {
+    let found = snapshot.targets.iter().any(|entry| entry.id == target_id);
     if !found {
         return Err(XtaskError::failure(
             "ui_target_not_visible",
@@ -823,15 +906,15 @@ pub(crate) fn assert_snapshot_contains(snapshot: &Value, target_id: &str) -> Res
     Ok(())
 }
 
-fn wait_ui(session: &Session) -> Result<Value> {
+fn wait_ui(session: &Session) -> Result<AgentDebugResponse> {
     let deadline = Instant::now() + RESPONSE_TIMEOUT;
     loop {
-        let response = session.request(&json!({ "command": "ui-snapshot" }))?;
+        let response = session.send(&AgentDebugRequest::UiSnapshot)?;
         require_ok(&response, "observe mounted UI")?;
         if response
-            .pointer("/snapshot/targets")
-            .and_then(Value::as_array)
-            .is_some_and(|targets| !targets.is_empty())
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| !snapshot.targets.is_empty())
         {
             return Ok(response);
         }
@@ -845,20 +928,20 @@ fn wait_ui(session: &Session) -> Result<Value> {
     }
 }
 
-pub(crate) fn wait_target(session: &Session, target: &str) -> Result<Value> {
+pub(crate) fn wait_target(session: &Session, target: &str) -> Result<AgentDebugResponse> {
     let deadline = Instant::now() + RESPONSE_TIMEOUT;
     loop {
-        let response = session.request(&json!({ "command": "ui-snapshot" }))?;
+        let response = session.send(&AgentDebugRequest::UiSnapshot)?;
         require_ok(&response, "observe target")?;
         if response
-            .pointer("/snapshot/targets")
-            .and_then(Value::as_array)
-            .is_some_and(|targets| targets.iter().any(|entry| entry["id"] == target))
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.targets.iter().any(|entry| entry.id == target))
         {
             return Ok(response);
         }
         if Instant::now() >= deadline {
-            write_json(&session.run_dir.join("ui-failure.json"), &response)?;
+            let _ = write_value(&session.run_dir.join("ui-failure.json"), &response);
             let _ = session.capture(&session.run_dir.join("ui-failure.png"));
             return Err(XtaskError::failure(
                 "ui_target_not_visible",
@@ -871,17 +954,17 @@ pub(crate) fn wait_target(session: &Session, target: &str) -> Result<Value> {
 
 pub(crate) fn wait_observation(
     session: &Session,
-    predicate: impl Fn(&Value) -> bool,
-) -> Result<Value> {
+    predicate: impl Fn(&AgentDebugObservation) -> bool,
+) -> Result<AgentDebugResponse> {
     let deadline = Instant::now() + RESPONSE_TIMEOUT;
     loop {
-        let response = session.request(&json!({ "command": "observe" }))?;
+        let response = session.send(&AgentDebugRequest::Observe)?;
         require_ok(&response, "observe product state")?;
-        if predicate(&response) {
+        if response.observation.as_ref().is_some_and(&predicate) {
             return Ok(response);
         }
         if Instant::now() >= deadline {
-            write_json(&session.run_dir.join("state-failure.json"), &response)?;
+            let _ = write_value(&session.run_dir.join("state-failure.json"), &response);
             let _ = session.capture(&session.run_dir.join("state-failure.png"));
             return Err(XtaskError::failure(
                 "ui_action_no_effect",
@@ -892,15 +975,22 @@ pub(crate) fn wait_observation(
     }
 }
 
-pub(crate) fn require_ok(response: &Value, command: &str) -> Result {
-    if response.get("ok").and_then(Value::as_bool) == Some(true) {
+pub(crate) fn require_ok(response: &AgentDebugResponse, command: &str) -> Result {
+    if response.ok {
         Ok(())
     } else {
+        let detail = serde_json::to_string(response).unwrap_or_else(|_| String::from("<invalid>"));
         Err(XtaskError::failure(
             "agent_debug_command_failed",
-            format!("{command}: {response}"),
+            format!("{command}: {detail}"),
         ))
     }
+}
+
+fn write_value<T: serde::Serialize>(path: &Path, value: &T) -> Result {
+    let encoded = serde_json::to_value(value)
+        .map_err(|error| XtaskError::failure("artifact_serialize_failed", error.to_string()))?;
+    write_json(path, &encoded)
 }
 
 /// A readiness timeout on its own hides the reason the desktop never came up, so
@@ -1111,14 +1201,15 @@ mod tests {
 
     #[test]
     fn snapshot_assertion_checks_exact_target_presence() {
-        let snapshot = json!({
-            "ok": true,
-            "snapshot": {
-                "targets": [
-                    { "id": "lilia.workbench.tab.settings", "kind": "tab", "visible": true, "enabled": true }
-                ]
-            }
-        });
+        let snapshot = AgentDebugUiSnapshot {
+            targets: vec![contracts::AgentDebugSnapshotTarget {
+                id: String::from("lilia.workbench.tab.settings"),
+                kind: contracts::AgentDebugTargetKind::Tab,
+                visible: true,
+                enabled: true,
+                node_id: None,
+            }],
+        };
         assert_snapshot_contains(&snapshot, "lilia.workbench.tab.settings").unwrap();
         assert_eq!(
             assert_snapshot_contains(&snapshot, "lilia.settings.remote.toggle")

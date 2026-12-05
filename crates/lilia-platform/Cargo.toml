@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 arboard = { workspace = true }
 keyring = { workspace = true }
+png = { workspace = true }
 rfd = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

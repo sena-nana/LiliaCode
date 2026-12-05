@@ -13,38 +13,13 @@ mod offscreen_host {
     use nana_ui_devtools::headless::{HeadlessHost, HeadlessOptions, headless_geometry};
     use nana_ui_devtools::offscreen::OffscreenSnapshots;
     use nana_ui_platform::WindowId;
-    use serde::Deserialize;
     use serde_json::{Value, json};
 
-    const DEFAULT_WIDTH: f32 = 1280.0;
-    const DEFAULT_HEIGHT: f32 = 800.0;
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-    #[derive(Deserialize)]
-    struct MainWindowState {
-        width: Option<f32>,
-        height: Option<f32>,
-    }
-
     fn resolve_initial_window_size() -> (f32, f32) {
-        let default = (DEFAULT_WIDTH, DEFAULT_HEIGHT);
-        let path = LiliaDataPaths::resolve()
-            .home()
-            .join("main-window-state.json");
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return default;
-        };
-        let Ok(state) = serde_json::from_str::<MainWindowState>(&raw) else {
-            return default;
-        };
-        match (state.width, state.height) {
-            (Some(width), Some(height))
-                if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 =>
-            {
-                (width, height)
-            }
-            _ => default,
-        }
+        let paths = LiliaDataPaths::resolve();
+        liliacode_host::app::read_window_geometry_from_home(paths.home()).0
     }
 
     fn current_clear_color(host: &HeadlessHost<RuntimeApplication<LiliaDesktopApp>>) -> [f32; 4] {
@@ -190,7 +165,7 @@ mod offscreen_host {
             "capture" => (handle_capture(host, request), false),
             "ui-input-frame" | "resize-panel-frame" => (handle_frame_probe(host, request), false),
             _ => {
-                let reply = {
+                let mut reply = {
                     let program = host.program_mut();
                     let Some(window) = program.windows.get_mut(&WindowId::PRIMARY) else {
                         return (
@@ -212,6 +187,13 @@ mod offscreen_host {
                     reply
                 };
                 settle_host(host, 8);
+                if matches!(command, "ui-click" | "ui-input" | "set-theme")
+                    && reply.get("ok").and_then(Value::as_bool) == Some(true)
+                    && let Ok(observation) =
+                        agent_debug::build_observation(&host.program().state, WindowId::PRIMARY)
+                {
+                    reply["observation"] = observation;
+                }
                 (reply, false)
             }
         }

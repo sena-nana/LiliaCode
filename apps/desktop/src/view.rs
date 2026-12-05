@@ -1,32 +1,38 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lilia_harness::{BrowserScope, ProviderConnectionTestResult};
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
     Store, StorePath, button, entity_ref, provide, store, widget, with_refs,
 };
 use nana_ui::runtime::{
-    ActionId, ActionMenu, ActionMenuItem, Activate, AppContext, Breadcrumb, BreadcrumbItem,
-    BreadcrumbTone, CommandPalette, CommandPaletteEvent, CommandPaletteItem, ConfirmDialog,
-    ConfirmIntent, ControlSize, DesktopShell, DialogToggled, DocumentId, Entity, FrameworkError,
-    Icon, IconButton, LanguageTag, LayoutBox, LengthSpec, MenuItemMark, MountedView, NodeStyle,
-    OverlayChanged, OverlayClosing, OverlayHost, PanelInsets, PopoverAlignment, PopoverPlacement,
-    Stack, TITLE_BAR_HEIGHT, Toast, ToastDismissed, ToastTone, WorkspaceModel, WorkspaceMutation,
+    ActionMenu, ActionMenuItem, Activate, AppContext, Breadcrumb, BreadcrumbItem, BreadcrumbTone,
+    CommandPalette, CommandPaletteEvent, CommandPaletteItem, ConfirmDialog, ConfirmIntent,
+    ControlSize, DesktopShell, DialogToggled, DocumentId, Entity, FrameworkError, Icon, IconButton,
+    ImageViewer, ImageViewerContent, ImageViewerEvent, LanguageTag, LayoutBox, LengthSpec,
+    MenuItemMark, MountedView, NodeStyle, OverlayChanged, OverlayClosing, OverlayHost, PanelInsets,
+    PopoverAlignment, PopoverPlacement, PositionSpec, Stack, TITLE_BAR_HEIGHT, ToastStack,
+    ToastTone, WorkspaceModel, WorkspaceMutation,
 };
 use nana_ui::theme::{ThemeAppearance, space};
 use nana_ui::{
     ButtonKind, Icon as BuiltinIcon, RegionId, RegionRole, RegionState, WorkspaceLayout,
 };
 
+pub use crate::messages::{
+    CodingMsg, ConversationMsg, DesktopMessage, PendingConfirmAction, SettingsMsg, ShellMsg,
+    TerminalBrowserMsg,
+};
 use crate::panels::{build_center_stage, build_left_rail};
 use crate::store::{
-    SettingsSection, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, effective_right_panel,
+    SettingsStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkbenchTab, effective_right_panel,
 };
 
 const TITLE_BREADCRUMB_WIDTH: f32 = 420.0;
 const TOAST_MAX_WIDTH: f32 = 420.0;
+const TOAST_MAX_HEIGHT: f32 = 360.0;
+const TOAST_STACK_Z_INDEX: i32 = 100;
 const DEFAULT_TOAST_VIEWPORT: (f32, f32) = (1280.0, 800.0);
 const SIDEBAR_WIDTH_PX: f32 = 240.0;
 pub(crate) const INSPECTOR_MIN_WIDTH_PX: f32 = 300.0;
@@ -36,295 +42,50 @@ pub(crate) fn default_detail_width_for_viewport(viewport_width_px: f32) -> u32 {
     (viewport_width_px * 0.44).clamp(400.0, 660.0).round() as u32
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PendingConfirmAction {
-    DeleteProject(String),
-    DeleteTask(String),
-    GitDiscardFile(String),
-    GitRevertHunk { path: String, hunk_index: usize },
-    DeleteWorkspaceFile(String),
-    DeleteProviderProfile(String),
-    DeleteMcpServer { name: String, scope: String },
-    DeleteHookRule { id: String, scope: String },
-    DeleteGlobalSkill(String),
-    DeleteMemory(String),
-    DeleteAutomation(String),
-    DeleteCustomProfile(String),
-    RemoteRevokeDevice(String),
+#[derive(Clone, Default)]
+pub struct DesktopDispatcher {
+    context:
+        std::sync::Arc<std::sync::Mutex<Option<nana_ui::RuntimeProgramContext<DesktopMessage>>>>,
+    pending: std::sync::Arc<std::sync::Mutex<Vec<DesktopMessage>>>,
 }
 
-#[derive(Debug)]
-pub enum DesktopMessage {
-    RequestConfirm(PendingConfirmAction),
-    ConfirmPendingAction,
-    CancelPendingAction,
-    OpenCommandPalette,
-    CloseCommandPalette,
-    CommandPaletteSearch(String),
-    CommandPaletteSelect(ActionId),
-    DispatchAction(ActionId),
-    SelectTab(WorkbenchTab),
-    OpenActivityDetail {
-        tab: WorkbenchTab,
-        focus_id: Option<String>,
-    },
-    ToggleRightPanel(WorkbenchTab),
-    CloseRightPanel,
-    SelectProject(String),
-    SelectTask(String),
-    PickProjectFolder,
-    OpenProjectFolder(String),
-    NewTaskInProject(String),
-    ToggleProjectCollapse(String),
-    SelectSettingsSection(SettingsSection),
-    ApplyProviderPreset(&'static str),
-    SelectWorkspaceFile(String),
-    RefreshWorkspaceFiles,
-    ToggleDiffLayout,
-    DismissToast,
-    PickComposerAttachments,
-    AttachComposerFiles(Vec<PathBuf>),
-    PasteClipboardAttachments,
-    RemoveComposerAttachment(String),
-    SelectMentionFile(String),
-    ExecuteSlashCommand(String),
-    SetTheme(ThemeAppearance),
-    ToggleSidebar,
-    ToggleInspector,
-    ResizeInspector(f32),
-    RefreshDiff,
-    RefreshRuntime,
-    ScaffoldPlugin,
-    ValidatePlugin(String),
-    ReloadPlugin(String),
-    SaveProviderProfile,
-    EditProviderProfile(String),
-    DeleteProviderProfile(String),
-    SetDefaultProvider(String),
-    TestProviderConnection(Option<String>),
-    ProviderConnectionTested {
-        label: String,
-        result: ProviderConnectionTestResult,
-    },
-    ImportEnvProvider(String),
-    ResetProviderForm,
-    SubmitPrompt,
-    StreamReasoningDelta {
-        task_id: String,
-        delta: String,
-    },
-    StreamTextDelta {
-        task_id: String,
-        delta: String,
-    },
-    StreamStatusNote {
-        task_id: String,
-        note: String,
-    },
-    TurnFinished {
-        task_id: String,
-        status_note: Option<String>,
-        error: Option<String>,
-        cancelled: bool,
-    },
-    StopGeneration,
-    TogglePlanMode,
-    CompactActiveSession,
-    ForkActiveSession,
-    TimelineToggleExpand(String),
-    TimelineInspect(String),
-    TimelineQuote(String),
-    TimelineCopy(String),
-    TimelineRetry(String),
-    TimelineRegenerate(String),
-    TimelineFork(String),
-    TimelineStartEdit(String),
-    CancelEditUserMessage,
-    ToggleAskUserOption {
-        interaction_id: String,
-        question_id: String,
-        value: String,
-        multi_select: bool,
-    },
-    SetAskUserFreeText {
-        key: String,
-        value: String,
-    },
-    SubmitAskUser {
-        interaction_id: String,
-    },
-    ApprovePlan {
-        interaction_id: String,
-    },
-    RevisePlan {
-        interaction_id: String,
-    },
-    CancelInteraction {
-        interaction_id: String,
-    },
-    ApplyLaunchRequest(lilia_platform::launcher::LaunchRequest),
-    StartRenameProject(String),
-    StartRenameTask(String),
-    CommitRename,
-    CancelRename,
-    DeleteProject(String),
-    DeleteTask(String),
-    ResolveApproval {
-        session_id: String,
-        turn_id: String,
-        action_id: String,
-        version: u64,
-        approved: bool,
-    },
-    BrowserTakeOver(BrowserScope),
-    BrowserResumeAgent(BrowserScope),
-    BrowserCloseTab(BrowserScope),
-    BrowserRejectHostRequest(u64),
-    RemoteToggleHost,
-    RemoteStartPairing,
-    RemoteCancelPairing,
-    RemoteRevokeDevice(String),
-    SetDraftMcpTransport(&'static str),
-    SaveMcpServer,
-    EditMcpServer(String),
-    ToggleMcpServer {
-        name: String,
-        scope: String,
-        enabled: bool,
-    },
-    DeleteMcpServer {
-        name: String,
-        scope: String,
-    },
-    SetDraftHookEvent(&'static str),
-    SaveHookRule,
-    ToggleHookRule {
-        id: String,
-        scope: String,
-        enabled: bool,
-    },
-    DeleteHookRule {
-        id: String,
-        scope: String,
-    },
-    CreateGlobalSkill,
-    DeleteGlobalSkill(String),
-    UseSkillInComposer(String),
-    SelectWebSearchProvider(&'static str),
-    SaveWebSearchConfig,
-    // M9 Files editor
-    MarkWorkspaceFileDirty,
-    SaveWorkspaceFile,
-    ToggleNewFileForm,
-    CreateWorkspaceFile,
-    DeleteWorkspaceFile(String),
-    // M9 Diff review & commit
-    SetDiffViewStaged(bool),
-    GitStageFile(String),
-    GitUnstageFile(String),
-    GitDiscardFile(String),
-    GitStageHunk {
-        path: String,
-        hunk_index: usize,
-    },
-    GitUnstageHunk {
-        path: String,
-        hunk_index: usize,
-    },
-    GitRevertHunk {
-        path: String,
-        hunk_index: usize,
-    },
-    GitCommitChanges,
-    // M9 Dual-Track Terminal
-    SetTerminalSubtab(&'static str),
-    PtySpawnTab,
-    PtySelectTab(String),
-    PtyCloseTab(String),
-    PtySendInput {
-        session_id: String,
-        bytes: Vec<u8>,
-    },
-    PtySendCommandLine,
-    PtySendInterrupt,
-    PtyResize {
-        session_id: String,
-        cols: u16,
-        rows: u16,
-    },
-    PtyOutputUpdated(String),
-    LiveTerminalChunkReceived {
-        call_id: String,
-        is_stderr: bool,
-        text: String,
-        elapsed_ms: u64,
-    },
-    CancelActiveAgentTerminal,
-    // M9 Browser controls & HostRequest approve
-    BrowserNewTab,
-    BrowserSelectTab(String),
-    BrowserHostNavigate,
-    BrowserHostBack(BrowserScope),
-    BrowserHostForward(BrowserScope),
-    BrowserHostReload(BrowserScope),
-    BrowserHostScreenshot(BrowserScope),
-    BrowserHostClick,
-    BrowserHostType,
-    BrowserHostScroll(i32, i32),
-    BrowserHostResult {
-        scope: BrowserScope,
-        result: Result<lilia_harness::BrowserState, String>,
-        toast_on_success: Option<String>,
-    },
-    BrowserApproveHostRequest(u64),
-    BrowserUploadFilesPicked {
-        request_id: u64,
-        paths: Vec<String>,
-    },
-    BrowserHostDecisionApplied {
-        request_id: u64,
-        result: Result<(), String>,
-    },
-    // M10 Subagent abort, Trajectory, LSP Diagnostics, Memories, Automations, Legacy Import, System Tray
-    SetSubagentsSubtab(&'static str),
-    ExportTrajectoryJsonl,
-    LspDiagnosticsUpdated {
-        project_id: String,
-        diagnostics: Vec<crate::store::LspDiagnosticRow>,
-    },
-    AbortSubagent(String),
-    ToggleSubagentTranscript(String),
-    SetDraftPluginKind(&'static str),
-    SetDraftMemoryScope(&'static str),
-    SaveMemory,
-    EditMemory(String),
-    CancelEditMemory,
-    DeleteMemory(String),
-    SaveAutomation,
-    EditAutomation(String),
-    CancelEditAutomation,
-    ToggleAutomation {
-        id: String,
-        enabled: bool,
-    },
-    RunAutomationNow(String),
-    DeleteAutomation(String),
-    AutomationTickCompleted {
-        runs: Vec<lilia_harness::AutomationRunRecord>,
-        error: Option<String>,
-    },
-    SetDraftProfileBaseMode(&'static str),
-    SaveCustomProfile,
-    EditCustomProfile(String),
-    ActivateCustomProfile(String),
-    DeleteCustomProfile(String),
-    PickLegacyDbFile,
-    LegacyDbPicked(String),
-    PreviewLegacyImport,
-    ExecuteLegacyImport,
-    TrayEventReceived(lilia_platform::tray::TrayEvent),
-    #[cfg(debug_assertions)]
-    AgentDebug(crate::agent_debug::DebugRequestEnvelope),
+impl DesktopDispatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_context(&self, context: nana_ui::RuntimeProgramContext<DesktopMessage>) {
+        if let Ok(mut guard) = self.context.lock() {
+            *guard = Some(context.clone());
+        }
+        let queued: Vec<DesktopMessage> = if let Ok(mut pending) = self.pending.lock() {
+            std::mem::take(&mut *pending)
+        } else {
+            Vec::new()
+        };
+        for message in queued {
+            context.dispatch(message);
+        }
+    }
+
+    pub fn dispatch(&self, message: DesktopMessage) {
+        if let Ok(guard) = self.context.lock()
+            && let Some(context) = guard.as_ref()
+        {
+            context.dispatch(message);
+            return;
+        }
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.push(message);
+        }
+    }
+
+    pub fn take_pending(&self) -> Vec<DesktopMessage> {
+        self.pending
+            .lock()
+            .map(|mut pending| std::mem::take(&mut *pending))
+            .unwrap_or_default()
+    }
 }
 
 pub struct MountedWorkbenchHandles {
@@ -332,10 +93,12 @@ pub struct MountedWorkbenchHandles {
     pub store: Store<WorkbenchStore>,
     pub breadcrumb: Entity<Breadcrumb>,
     pub shell: Entity<DesktopShell>,
-    pub toast: Entity<Toast>,
+    pub toast_stack: Entity<ToastStack>,
     pub confirm_dialog: Entity<ConfirmDialog>,
     pub command_palette: Entity<CommandPalette>,
+    pub image_viewer: Entity<ImageViewer>,
     pub targets: crate::target_ids::TargetRegistry,
+    pub dispatcher: DesktopDispatcher,
 }
 
 pub fn toast_tone_from_str(tone: &str) -> ToastTone {
@@ -347,101 +110,24 @@ pub fn toast_tone_from_str(tone: &str) -> ToastTone {
     }
 }
 
-pub fn sync_toast_overlay(
-    cx: &mut AppContext,
-    shell: Entity<DesktopShell>,
-    toast: Entity<Toast>,
-    store: Store<WorkbenchStore>,
-    retrigger: bool,
-    viewport_size: (f32, f32),
-) -> Result<(), FrameworkError> {
-    let Some(status_id) = cx.read(shell, |s| s.status)? else {
-        return Ok(());
-    };
-    let status_host = Entity::<OverlayHost>::from_stable_id(status_id);
-    let visible = store.toast_visible().get_untracked();
-    if visible {
-        let message = store.toast_message().get_untracked();
-        let tone = toast_tone_from_str(&store.toast_tone().get_untracked());
-        let timeout = if tone == ToastTone::Danger {
-            None
-        } else {
-            Some(Duration::from_secs(4))
-        };
-        let status_box = cx
-            .world()
-            .layout_box(status_id)
-            .filter(|box_rect| box_rect.width > 0.0 && box_rect.height > 0.0)
-            .unwrap_or(LayoutBox {
-                x: 0.0,
-                y: 0.0,
-                width: viewport_size.0,
-                height: viewport_size.1,
-            });
-        let primary_box = cx
-            .read(shell, |s| s.primary)?
-            .and_then(|id| cx.world().layout_box(id))
-            .filter(|box_rect| box_rect.width > 0.0 && box_rect.height > 0.0);
-        let toast_viewport = match primary_box {
-            Some(primary) => LayoutBox {
-                x: primary.x,
-                y: status_box.y,
-                width: primary.width,
-                height: status_box.height,
-            },
-            None => status_box,
-        };
-        let active = cx
-            .world()
-            .overlay_host(status_host.stable_id())
-            .and_then(|state| state.active);
-        if active == Some(toast.stable_id()) && retrigger {
-            cx.update_component(toast, |t, _| {
-                t.timeout = None;
-            })?;
-            let _ = cx.dismiss_overlay(status_host);
-        } else if active.is_none() {
-            cx.update_component(toast, |t, _| {
-                t.timeout = None;
-            })?;
-        }
-        cx.update_component(toast, |t, _| {
-            t.title = Arc::from(message);
-            t.tone = tone;
-            t.dismissible = true;
-            t.timeout = timeout;
-            t.place_in(
-                toast_viewport,
-                PopoverAlignment::Center,
-                TOAST_MAX_WIDTH,
-                PanelInsets {
-                    top: TITLE_BAR_HEIGHT + space::MD,
-                    right: space::LG,
-                    bottom: space::PAGE,
-                    left: space::LG,
-                },
-            );
-        })?;
-        let active = cx
-            .world()
-            .overlay_host(status_host.stable_id())
-            .and_then(|state| state.active);
-        if active != Some(toast.stable_id()) || retrigger {
-            cx.activate_overlay(status_host, toast)?;
-        }
-    } else {
-        cx.update_component(toast, |t, _| {
-            t.timeout = None;
-        })?;
-        let active = cx
-            .world()
-            .overlay_host(status_host.stable_id())
-            .and_then(|state| state.active);
-        if active.is_some() {
-            cx.dismiss_overlay(status_host)?;
-        }
-    }
-    Ok(())
+pub fn place_toast_stack(stack: &mut ToastStack, viewport: (f32, f32)) {
+    stack.place_in(
+        LayoutBox {
+            x: 0.0,
+            y: 0.0,
+            width: viewport.0,
+            height: viewport.1,
+        },
+        PopoverAlignment::End,
+        TOAST_MAX_WIDTH,
+        PanelInsets {
+            top: TITLE_BAR_HEIGHT + space::MD,
+            right: space::LG,
+            bottom: space::PAGE,
+            left: space::LG,
+        },
+        TOAST_MAX_HEIGHT,
+    );
 }
 
 pub fn workspace_model_state(
@@ -478,24 +164,25 @@ pub fn workspace_model_state(
 }
 
 pub fn compute_breadcrumb_items(store: Store<WorkbenchStore>) -> Vec<BreadcrumbItem> {
-    let active_tab = store.active_tab().get_untracked();
+    let shell = store.shell();
+    let active_tab = shell.active_tab().get_untracked();
     if active_tab == WorkbenchTab::Settings {
-        let section = store.active_settings_section().get_untracked();
+        let section = store.settings().active_settings_section().get_untracked();
         return vec![
             BreadcrumbItem::new("设置").tone(BreadcrumbTone::Parent),
             BreadcrumbItem::new(section.label_zh()).tone(BreadcrumbTone::Current),
         ];
     }
 
-    let project_id = store.active_project_id().get_untracked();
-    let task_id = store.active_task_id().get_untracked();
-    let project_name = store
+    let project_id = shell.active_project_id().get_untracked();
+    let task_id = shell.active_task_id().get_untracked();
+    let project_name = shell
         .projects()
         .get_untracked()
         .into_iter()
         .find(|row| row.id == project_id)
         .map(|row| row.name);
-    let task_title = store
+    let task_title = shell
         .tasks()
         .get_untracked()
         .into_iter()
@@ -530,345 +217,428 @@ pub fn mount_workbench_view_with_handles(
     cx.set_default_language(LanguageTag::new("zh-CN"));
     let store_slot = std::cell::Cell::new(None);
     let initial_inspector_visible =
-        initial_state.inspector_visible && !initial_state.active_tab.is_full_page();
-    let initial_toast_visible = initial_state.toast_visible;
+        initial_state.shell.inspector_visible && !initial_state.shell.active_tab.is_full_page();
+    let initial_workspace_corners = initial_state
+        .shell
+        .appearance_settings
+        .workspace_corners_enabled();
     let initial_model = workspace_model_state(
-        initial_state.sidebar_visible,
+        initial_state.shell.sidebar_visible,
         initial_inspector_visible,
-        initial_state.inspector_width_px as f32,
+        initial_state.shell.inspector_width_px as f32,
     );
     let targets = crate::target_ids::TargetRegistry::new();
     let provide_targets = targets.clone();
+    let dispatcher = DesktopDispatcher::new();
+    let provide_dispatcher = dispatcher.clone();
 
-    let (mounted, (breadcrumb, shell, toast, confirm_dialog, command_palette)) =
+    let (mounted, (breadcrumb, shell, toast_stack, confirm_dialog, (command_palette, image_viewer))) =
         cx.mount_view_root(document, || {
             provide(provide_targets);
+            provide(provide_dispatcher);
             let store = store(initial_state);
             store_slot.set(Some(store));
+            let shell_store = store.shell();
+            let tools_store = store.tools();
 
             let breadcrumb_ref = entity_ref::<Breadcrumb>();
             let shell_ref = entity_ref::<DesktopShell>();
-            let toast_ref = entity_ref::<Toast>();
+            let toast_stack_ref = entity_ref::<ToastStack>();
             let confirm_ref = entity_ref::<ConfirmDialog>();
             let palette_ref = entity_ref::<CommandPalette>();
+            let image_viewer_ref = entity_ref::<ImageViewer>();
 
-        let sidebar_toggle = widget(
-            IconButton::new(BuiltinIcon::Sidebar, "")
-                .kind(ButtonKind::Text)
-                .size(ControlSize::Small),
-        )
-        .label(move || {
-            if store.sidebar_visible().get() {
-                Arc::<str>::from("隐藏会话栏")
-            } else {
-                Arc::<str>::from("显示会话栏")
-            }
-        })
-        .tooltip(move || {
-            if store.sidebar_visible().get() {
-                Some(Arc::<str>::from("隐藏会话栏"))
-            } else {
-                Some(Arc::<str>::from("显示会话栏"))
-            }
-        })
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::ToggleSidebar);
-        });
-
-        let title_leading = widget(Stack::row(space::XS)).children(sidebar_toggle);
-        let title_center = widget(Breadcrumb::new()).entity_ref(breadcrumb_ref);
-
-        let is_panel_open = move |panel: WorkbenchTab| {
-            store.inspector_visible().get()
-                && !store.active_tab().get().is_full_page()
-                && effective_right_panel(store) == panel
-        };
-
-        let diff_toggle = crate::target_ids::bind_target(
-            widget(
-                IconButton::new(tabler::FILE_DIFF, "代码变更")
+            let sidebar_toggle = widget(
+                IconButton::new(BuiltinIcon::Sidebar, "")
                     .kind(ButtonKind::Text)
-                    .size(ControlSize::Small)
-                    .with_tooltip("代码变更"),
+                    .size(ControlSize::Small),
             )
-            .bind(move |button| {
-                button.kind = if is_panel_open(WorkbenchTab::Diff) {
-                    ButtonKind::Selected
+            .label(move || {
+                if shell_store.sidebar_visible().get() {
+                    Arc::<str>::from("隐藏会话栏")
                 } else {
-                    ButtonKind::Text
-                };
+                    Arc::<str>::from("显示会话栏")
+                }
+            })
+            .tooltip(move || {
+                if shell_store.sidebar_visible().get() {
+                    Some(Arc::<str>::from("隐藏会话栏"))
+                } else {
+                    Some(Arc::<str>::from("显示会话栏"))
+                }
             })
             .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::ToggleRightPanel(WorkbenchTab::Diff));
-            }),
-            crate::target_ids::TAB_DIFF,
-        );
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::ToggleSidebar));
+            });
 
-        let terminal_toggle = crate::target_ids::bind_target(
-            widget(
-                IconButton::new(tabler::TERMINAL_2, "终端")
-                    .kind(ButtonKind::Text)
-                    .size(ControlSize::Small)
-                    .with_tooltip("终端"),
+            let title_leading = widget(Stack::row(space::XS)).children(sidebar_toggle);
+            let title_center = widget(Breadcrumb::new()).entity_ref(breadcrumb_ref);
+
+            let is_panel_open = move |panel: WorkbenchTab| {
+                shell_store.inspector_visible().get()
+                    && !shell_store.active_tab().get().is_full_page()
+                    && effective_right_panel(store) == panel
+            };
+
+            let diff_toggle = crate::target_ids::bind_target(
+                widget(
+                    IconButton::new(tabler::FILE_DIFF, "代码变更")
+                        .kind(ButtonKind::Text)
+                        .size(ControlSize::Small)
+                        .with_tooltip("代码变更"),
+                )
+                .bind(move |button| {
+                    button.kind = if is_panel_open(WorkbenchTab::Diff) {
+                        ButtonKind::Selected
+                    } else {
+                        ButtonKind::Text
+                    };
+                })
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::ToggleRightPanel(WorkbenchTab::Diff)));
+                }),
+                crate::target_ids::TAB_DIFF,
+            );
+
+            let terminal_toggle = crate::target_ids::bind_target(
+                widget(
+                    IconButton::new(tabler::TERMINAL_2, "终端")
+                        .kind(ButtonKind::Text)
+                        .size(ControlSize::Small)
+                        .with_tooltip("终端"),
+                )
+                .bind(move |button| {
+                    button.kind = if is_panel_open(WorkbenchTab::Terminal) {
+                        ButtonKind::Selected
+                    } else {
+                        ButtonKind::Text
+                    };
+                })
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::ToggleRightPanel(WorkbenchTab::Terminal)));
+                }),
+                crate::target_ids::TAB_TERMINAL,
+            );
+
+            let more_menu = {
+                const MORE_PANELS: [(WorkbenchTab, Icon, &str); 3] = [
+                    (WorkbenchTab::Files, tabler::FILES, "工作区文件"),
+                    (WorkbenchTab::Subagents, tabler::CPU, "子代理与轨迹"),
+                    (WorkbenchTab::Browser, tabler::WORLD, "浏览器"),
+                ];
+                crate::target_ids::bind_target(
+                    widget(
+                        ActionMenu::new()
+                            .trigger_icon(tabler::DOTS, "更多工具")
+                            .bare_trigger(true)
+                            .compact_trigger(true)
+                            .placement(PopoverPlacement::Bottom),
+                    )
+                    .with(|menu| {
+                        for (panel, icon, label) in MORE_PANELS {
+                            menu.add(crate::target_ids::bind_target(
+                                widget(ActionMenuItem::new(label).leading(icon))
+                                    .bind(move |item| {
+                                        item.mark = MenuItemMark::Check(is_panel_open(panel));
+                                    })
+                                    .on_cx(move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::ToggleRightPanel(panel)));
+                                    }),
+                                crate::target_ids::tab_target_id(panel),
+                            ));
+                        }
+                        menu.add(crate::target_ids::bind_target(
+                            widget(ActionMenuItem::new("切换外观").leading(tabler::SUN))
+                                .bind(move |item| {
+                                    let is_dark = shell_store.theme_name().get() == "dark";
+                                    item.label = Arc::from(if is_dark {
+                                        "切换浅色外观"
+                                    } else {
+                                        "切换深色外观"
+                                    });
+                                    item.leading =
+                                        Some(if is_dark { tabler::SUN } else { tabler::MOON });
+                                })
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    let next = if shell_store.theme_name().get_untracked() == "dark"
+                                    {
+                                        ThemeAppearance::Light
+                                    } else {
+                                        ThemeAppearance::Dark
+                                    };
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::SetTheme(next)));
+                                }),
+                            crate::target_ids::THEME_TOGGLE,
+                        ));
+                    }),
+                    crate::target_ids::MORE_PANELS_MENU,
+                )
+            };
+
+            let title_trailing =
+                widget(Stack::row(space::XS).align(nana_ui::runtime::AlignSpec::Center))
+                    .visible(move || !shell_store.active_tab().get().is_full_page())
+                    .children((diff_toggle, terminal_toggle, more_menu));
+
+            let left_rail = build_left_rail(store);
+            let center_stage = build_center_stage(store);
+            let right_rail = crate::panels::build_right_rail(store);
+
+            let mut initial_toast_stack = ToastStack::new().max_visible(3).label("通知");
+            initial_toast_stack.style.layout_mut().z_index = Some(TOAST_STACK_Z_INDEX);
+            place_toast_stack(&mut initial_toast_stack, DEFAULT_TOAST_VIEWPORT);
+            let toast_stack = widget(initial_toast_stack).entity_ref(toast_stack_ref);
+
+            let confirm_dialog = widget(
+                ConfirmDialog::new("", "")
+                    .danger(true)
+                    .cancel_label("取消"),
             )
-            .bind(move |button| {
-                button.kind = if is_panel_open(WorkbenchTab::Terminal) {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Text
-                };
+            .entity_ref(confirm_ref)
+            .open(move || shell_store.confirm_open().get())
+            .bind(move |dialog| {
+                dialog.title = Arc::from(shell_store.confirm_title().get());
+                dialog.message = Arc::from(shell_store.confirm_message().get());
+                dialog.confirm_label = Some(Arc::from(shell_store.confirm_action_label().get()));
+                dialog.danger = shell_store.confirm_danger().get();
             })
-            .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::ToggleRightPanel(WorkbenchTab::Terminal));
-            }),
-            crate::target_ids::TAB_TERMINAL,
-        );
+            .cancel(crate::target_ids::bind_target(
+                button("取消").kind(ButtonKind::Ghost),
+                crate::target_ids::CONFIRM_DIALOG_CANCEL,
+            ))
+            .confirm(crate::target_ids::bind_target(
+                button(move || shell_store.confirm_action_label().get()).kind(move || {
+                    if shell_store.confirm_danger().get() {
+                        ButtonKind::Danger
+                    } else {
+                        ButtonKind::Primary
+                    }
+                }),
+                crate::target_ids::CONFIRM_DIALOG_CONFIRM,
+            ))
+            .on_cx(|_, intent: &ConfirmIntent, cx| match intent {
+                ConfirmIntent::Confirm { .. } => {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::ConfirmPendingAction));
+                }
+                ConfirmIntent::Cancel | ConfirmIntent::Secondary => {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::CancelPendingAction));
+                }
+            })
+            .on_cx(move |_, toggled: &DialogToggled, cx| {
+                if !toggled.open && shell_store.confirm_open().get_untracked() {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::CancelPendingAction));
+                }
+            });
 
-        let more_menu = {
-            const MORE_PANELS: [(WorkbenchTab, Icon, &str); 3] = [
-                (WorkbenchTab::Files, tabler::FILES, "工作区文件"),
-                (WorkbenchTab::Subagents, tabler::CPU, "子代理与轨迹"),
-                (WorkbenchTab::Browser, tabler::WORLD, "浏览器"),
-            ];
-            widget(
-                ActionMenu::new()
-                    .trigger_icon(tabler::DOTS, "更多工具")
-                    .bare_trigger(true)
-                    .compact_trigger(true)
-                    .placement(PopoverPlacement::Bottom),
-            )
-            .with(|menu| {
-                for (panel, icon, label) in MORE_PANELS {
-                    menu.add(
-                        widget(ActionMenuItem::new(label).leading(icon))
-                            .bind(move |item| {
-                                item.mark = MenuItemMark::Check(is_panel_open(panel));
+            let command_palette = crate::target_ids::bind_target(
+                widget(
+                    CommandPalette::new("命令面板", Vec::<CommandPaletteItem>::new())
+                        .placeholder("搜索命令、视图或操作")
+                        .empty_label("没有匹配的命令")
+                        .filtered_items(true),
+                )
+                .entity_ref(palette_ref)
+                .on_cx(|_, ev: &CommandPaletteEvent, cx| match ev {
+                    CommandPaletteEvent::Search(query) => {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::CommandPaletteSearch(query.clone())));
+                    }
+                    CommandPaletteEvent::Select(action) => {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::CommandPaletteSelect(action.clone())));
+                    }
+                    CommandPaletteEvent::Dismiss => {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::CloseCommandPalette));
+                    }
+                    CommandPaletteEvent::Navigate(_) => {}
+                }),
+                crate::target_ids::COMMAND_PALETTE,
+            );
+
+            let mut shell_style = NodeStyle::default();
+            {
+                let layout = shell_style.layout_mut();
+                layout.flex_grow = Some(1.0);
+                layout.flex_shrink = Some(1.0);
+                layout.min_height = Some(LengthSpec::Px(0.0));
+                layout.min_width = Some(LengthSpec::Px(0.0));
+            }
+
+            let image_viewer = crate::target_ids::bind_target(
+                widget(ImageViewer::new(ImageViewerContent::None).close_label("关闭预览"))
+                    .entity_ref(image_viewer_ref)
+                    .bind(move |viewer| {
+                        let slot = tools_store.browser_viewport_slot().get();
+                        let size = tools_store.browser_viewport_size().get();
+                        let tabs = tools_store.browser_tabs().get();
+                        let active_key = tools_store.active_browser_tab_key().get();
+                        let active = tabs
+                            .iter()
+                            .find(|t| t.key == active_key)
+                            .or_else(|| tabs.first());
+                        viewer.content = if slot.is_empty() {
+                            ImageViewerContent::None
+                        } else {
+                            ImageViewerContent::host_texture(slot.as_str())
+                        };
+                        viewer.intrinsic_size = size;
+                        viewer.name = active.map(|t| {
+                            Arc::from(if t.title.trim().is_empty() {
+                                "网页截图"
+                            } else {
+                                t.title.as_str()
                             })
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::ToggleRightPanel(panel));
-                            }),
+                        });
+                        viewer.metadata = active.and_then(|t| {
+                            (!t.safe_url.trim().is_empty())
+                                .then(|| Arc::from(t.safe_url.as_str()))
+                        });
+                    })
+                    .on_cx(|_, ev: &ImageViewerEvent, cx| match ev {
+                        ImageViewerEvent::Close | ImageViewerEvent::Outside => {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                TerminalBrowserMsg::CloseBrowserImagePreview,
+                            ));
+                        }
+                        ImageViewerEvent::Interaction
+                        | ImageViewerEvent::Previous
+                        | ImageViewerEvent::Next => {}
+                    }),
+                crate::target_ids::BROWSER_IMAGE_VIEWER,
+            );
+
+            let shell = widget(
+                DesktopShell::from_model(initial_model)
+                    .title("LiliaCode")
+                    .title_center_width(TITLE_BREADCRUMB_WIDTH)
+                    .title_window_controls(false)
+                    .workspace_corners(initial_workspace_corners)
+                    .style(shell_style),
+            )
+            .entity_ref(shell_ref)
+            .bind(move |shell| {
+                let sidebar_visible = shell_store.sidebar_visible().get();
+                let inspector_visible = shell_store.inspector_visible().get()
+                    && !shell_store.active_tab().get().is_full_page();
+                let inspector_width = (shell_store.inspector_width_px().get() as f32)
+                    .clamp(INSPECTOR_MIN_WIDTH_PX, INSPECTOR_MAX_WIDTH_PX);
+                shell.workspace_corners = shell_store
+                    .appearance_settings()
+                    .get()
+                    .workspace_corners_enabled();
+
+                let current_sidebar_visible = shell
+                    .model
+                    .layout()
+                    .region(&RegionId::Resources)
+                    .is_some_and(|r| !r.hidden_value());
+                if current_sidebar_visible != sidebar_visible {
+                    shell.model.update(
+                        WorkspaceMutation::SetRegionVisible(RegionId::Resources, sidebar_visible),
+                        Duration::ZERO,
                     );
                 }
-                menu.add(
-                    widget(ActionMenuItem::new("切换外观").leading(tabler::SUN))
-                        .bind(move |item| {
-                            let is_dark = store.theme_name().get() == "dark";
-                            item.label = Arc::from(if is_dark {
-                                "切换浅色外观"
-                            } else {
-                                "切换深色外观"
-                            });
-                            item.leading = Some(if is_dark { tabler::SUN } else { tabler::MOON });
-                        })
-                        .on_cx(move |_, _: &Activate, cx| {
-                            let next = if store.theme_name().get_untracked() == "dark" {
-                                ThemeAppearance::Light
-                            } else {
-                                ThemeAppearance::Dark
-                            };
-                            cx.dispatch_program_all(DesktopMessage::SetTheme(next));
-                        }),
-                );
+
+                let current_inspector_visible = shell
+                    .model
+                    .layout()
+                    .region(&RegionId::Inspector)
+                    .is_some_and(|r| !r.hidden_value());
+                if current_inspector_visible != inspector_visible {
+                    shell.model.update(
+                        WorkspaceMutation::SetRegionVisible(
+                            RegionId::Inspector,
+                            inspector_visible,
+                        ),
+                        Duration::ZERO,
+                    );
+                }
+
+                let current_inspector_width = shell
+                    .model
+                    .layout()
+                    .region(&RegionId::Inspector)
+                    .and_then(|r| r.size_value())
+                    .unwrap_or(inspector_width);
+                if (current_inspector_width - inspector_width).abs() > 0.5 {
+                    shell.model.update(
+                        WorkspaceMutation::SetRegionSize(RegionId::Inspector, inspector_width),
+                        Duration::ZERO,
+                    );
+                }
             })
-        };
+            .title_leading(title_leading)
+            .title_center(title_center)
+            .title_trailing(title_trailing)
+            .navigation(left_rail)
+            .primary(center_stage)
+            .inspector(right_rail)
+            .overlay(confirm_dialog)
+            .overlay(command_palette)
+            .overlay(image_viewer);
 
-        let title_trailing =
-            widget(Stack::row(space::XS).align(nana_ui::runtime::AlignSpec::Center))
-                .visible(move || !store.active_tab().get().is_full_page())
-                .children((diff_toggle, terminal_toggle, more_menu));
-
-        let left_rail = build_left_rail(store);
-        let center_stage = build_center_stage(store);
-        let right_rail = crate::panels::build_right_rail(store);
-
-        let status_toast = widget(
-            Toast::new("", ToastTone::Info)
-                .dismissible(true)
-                .close_label("关闭提示"),
-        )
-        .entity_ref(toast_ref)
-        .on_cx(|_, _: &ToastDismissed, cx| {
-            cx.dispatch_program_all(DesktopMessage::DismissToast);
-        });
-
-        let confirm_dialog = widget(
-            ConfirmDialog::new("", "")
-                .danger(true)
-                .cancel_label("取消"),
-        )
-        .entity_ref(confirm_ref)
-        .open(move || store.confirm_open().get())
-        .bind(move |dialog| {
-            dialog.title = Arc::from(store.confirm_title().get());
-            dialog.message = Arc::from(store.confirm_message().get());
-            dialog.confirm_label = Some(Arc::from(store.confirm_action_label().get()));
-            dialog.danger = store.confirm_danger().get();
-        })
-        .cancel(crate::target_ids::bind_target(
-            button("取消").kind(ButtonKind::Ghost),
-            crate::target_ids::CONFIRM_DIALOG_CANCEL,
-        ))
-        .confirm(crate::target_ids::bind_target(
-            button(move || store.confirm_action_label().get()).kind(move || {
-                if store.confirm_danger().get() {
-                    ButtonKind::Danger
-                } else {
-                    ButtonKind::Primary
-                }
-            }),
-            crate::target_ids::CONFIRM_DIALOG_CONFIRM,
-        ))
-        .on_cx(|_, intent: &ConfirmIntent, cx| match intent {
-            ConfirmIntent::Confirm { .. } => {
-                cx.dispatch_program_all(DesktopMessage::ConfirmPendingAction);
-            }
-            ConfirmIntent::Cancel | ConfirmIntent::Secondary => {
-                cx.dispatch_program_all(DesktopMessage::CancelPendingAction);
-            }
-        })
-        .on_cx(move |_, toggled: &DialogToggled, cx| {
-            if !toggled.open && store.confirm_open().get_untracked() {
-                cx.dispatch_program_all(DesktopMessage::CancelPendingAction);
-            }
-        });
-
-        let command_palette = crate::target_ids::bind_target(
-            widget(
-                CommandPalette::new("命令面板", Vec::<CommandPaletteItem>::new())
-                    .placeholder("搜索命令、视图或操作")
-                    .empty_label("没有匹配的命令")
-                    .filtered_items(true),
+            let root = widget(
+                Stack::fill_column(0.0).with_layout(|layout| {
+                    layout.position = PositionSpec::Relative;
+                }),
             )
-            .entity_ref(palette_ref)
-            .on_cx(|_, ev: &CommandPaletteEvent, cx| match ev {
-                CommandPaletteEvent::Search(query) => {
-                    cx.dispatch_program_all(DesktopMessage::CommandPaletteSearch(query.clone()));
-                }
-                CommandPaletteEvent::Select(action) => {
-                    cx.dispatch_program_all(DesktopMessage::CommandPaletteSelect(action.clone()));
-                }
-                CommandPaletteEvent::Dismiss => {
-                    cx.dispatch_program_all(DesktopMessage::CloseCommandPalette);
-                }
-                CommandPaletteEvent::Navigate(_) => {}
-            }),
-            crate::target_ids::COMMAND_PALETTE,
-        );
+            .children((shell, toast_stack));
 
-        let mut shell_style = NodeStyle::default();
-        {
-            let layout = shell_style.layout_mut();
-            layout.flex_grow = Some(1.0);
-            layout.flex_shrink = Some(1.0);
-            layout.min_height = Some(LengthSpec::Px(0.0));
-            layout.min_width = Some(LengthSpec::Px(0.0));
-        }
-
-        let shell = widget(
-            DesktopShell::from_model(initial_model)
-                .title("LiliaCode")
-                .title_center_width(TITLE_BREADCRUMB_WIDTH)
-                .title_window_controls(false)
-                .workspace_corners(true)
-                .style(shell_style),
-        )
-        .entity_ref(shell_ref)
-        .bind(move |shell| {
-            let sidebar_visible = store.sidebar_visible().get();
-            let inspector_visible =
-                store.inspector_visible().get() && !store.active_tab().get().is_full_page();
-            let inspector_width = (store.inspector_width_px().get() as f32)
-                .clamp(INSPECTOR_MIN_WIDTH_PX, INSPECTOR_MAX_WIDTH_PX);
-
-            let current_sidebar_visible = shell
-                .model
-                .layout()
-                .region(&RegionId::Resources)
-                .is_some_and(|r| !r.hidden_value());
-            if current_sidebar_visible != sidebar_visible {
-                shell.model.update(
-                    WorkspaceMutation::SetRegionVisible(RegionId::Resources, sidebar_visible),
-                    Duration::ZERO,
-                );
-            }
-
-            let current_inspector_visible = shell
-                .model
-                .layout()
-                .region(&RegionId::Inspector)
-                .is_some_and(|r| !r.hidden_value());
-            if current_inspector_visible != inspector_visible {
-                shell.model.update(
-                    WorkspaceMutation::SetRegionVisible(RegionId::Inspector, inspector_visible),
-                    Duration::ZERO,
-                );
-            }
-
-            let current_inspector_width = shell
-                .model
-                .layout()
-                .region(&RegionId::Inspector)
-                .and_then(|r| r.size_value())
-                .unwrap_or(inspector_width);
-            if (current_inspector_width - inspector_width).abs() > 0.5 {
-                shell.model.update(
-                    WorkspaceMutation::SetRegionSize(RegionId::Inspector, inspector_width),
-                    Duration::ZERO,
-                );
-            }
-        })
-        .title_leading(title_leading)
-        .title_center(title_center)
-        .title_trailing(title_trailing)
-        .navigation(left_rail)
-        .primary(center_stage)
-        .inspector(right_rail)
-        .overlay(confirm_dialog)
-        .overlay(command_palette)
-        .status(status_toast);
-
-        with_refs(
-            shell,
-            (
-                breadcrumb_ref,
-                shell_ref,
-                toast_ref,
-                confirm_ref,
-                palette_ref,
-            ),
-        )
-    })?;
+            with_refs(
+                root,
+                (
+                    breadcrumb_ref,
+                    shell_ref,
+                    toast_stack_ref,
+                    confirm_ref,
+                    (palette_ref, image_viewer_ref),
+                ),
+            )
+        })?;
 
     let store = store_slot.get().expect("workbench store initialized");
     cx.flush_reactive()?;
     if let Some(overlay_id) = cx.read(shell, |s| s.overlay)? {
         let overlay_host = Entity::<OverlayHost>::from_stable_id(overlay_id);
         let palette_id = command_palette.stable_id();
-        cx.on(overlay_host, move |_, closing: &OverlayClosing, _| {
-            if closing.root == palette_id && store.command_palette_open().get_untracked() {
-                store.command_palette_open().set(false);
+        let image_viewer_id = image_viewer.stable_id();
+        cx.on(overlay_host, move |_, closing: &OverlayClosing, view_cx| {
+            if closing.root == palette_id && store.shell().command_palette_open().get_untracked() {
+                view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::MarkCommandPaletteClosed));
+            }
+            if closing.root == image_viewer_id
+                && store.tools().browser_image_preview_open().get_untracked()
+            {
+                view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    TerminalBrowserMsg::MarkBrowserImagePreviewClosed,
+                ));
             }
         })?;
-        cx.on(overlay_host, move |_, changed: &OverlayChanged, _| {
-            if changed.active != Some(palette_id) && store.command_palette_open().get_untracked() {
-                store.command_palette_open().set(false);
+        cx.on(overlay_host, move |_, changed: &OverlayChanged, view_cx| {
+            if changed.active != Some(palette_id)
+                && store.shell().command_palette_open().get_untracked()
+            {
+                view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::MarkCommandPaletteClosed));
+            }
+            if changed.active != Some(image_viewer_id)
+                && store.tools().browser_image_preview_open().get_untracked()
+            {
+                view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    TerminalBrowserMsg::MarkBrowserImagePreviewClosed,
+                ));
             }
         })?;
     }
-    cx.assemble_toast(toast)?;
     cx.set_breadcrumb_items(breadcrumb, compute_breadcrumb_items(store))?;
-    if initial_toast_visible {
-        sync_toast_overlay(cx, shell, toast, store, false, DEFAULT_TOAST_VIEWPORT)?;
-    }
 
     Ok(MountedWorkbenchHandles {
         mounted,
         store,
         breadcrumb,
         shell,
-        toast,
+        toast_stack,
         confirm_dialog,
         command_palette,
+        image_viewer,
         targets,
+        dispatcher,
     })
 }

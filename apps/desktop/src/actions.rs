@@ -74,16 +74,6 @@ pub fn tab_for_action_id(action: &ActionId) -> Option<WorkbenchTab> {
     }
 }
 
-pub fn shortcut_for_action_id(action_id: &str) -> &'static str {
-    match action_id {
-        ACTION_NEW_TASK => "Ctrl+N",
-        ACTION_TOGGLE_SIDEBAR => "Ctrl+B",
-        ACTION_TOGGLE_INSPECTOR => "Ctrl+\\",
-        ACTION_STOP_GENERATION => "Esc",
-        _ => "",
-    }
-}
-
 pub fn build_action_keymap() -> Keymap {
     let primary = KeyModifiers::primary();
     Keymap::new([

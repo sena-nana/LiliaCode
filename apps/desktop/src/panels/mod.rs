@@ -4,7 +4,7 @@ pub mod diff_view;
 pub mod files_view;
 pub mod left_rail;
 pub mod right_rail;
-pub mod settings_view;
+pub mod settings;
 pub mod status_bar;
 pub mod subagents_view;
 pub mod terminal_view;
@@ -16,7 +16,7 @@ pub use diff_view::build_diff_view;
 pub use files_view::build_files_view;
 pub use left_rail::build_left_rail;
 pub use right_rail::build_right_rail;
-pub use settings_view::build_settings_view;
+pub use settings::build_settings_view;
 pub use status_bar::build_composer_status_bar;
 pub use subagents_view::build_subagents_view;
 pub use terminal_view::build_terminal_view;
@@ -26,11 +26,10 @@ use nana_ui::runtime::{
     AlignSpec, Card, ControlSize, ElevationRole, FlexDirection, IconButton, JustifySpec,
     LengthSpec, ScrollAxes, ScrollView, SemanticColorRole, Stack, TextArea,
 };
-use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, SquareSize};
+use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, SquareSize, ThemeToken};
 use nana_ui::{ButtonKind, CardKind, Icon};
 
 pub(crate) const CHAT_CONTENT_MAX_WIDTH: f32 = 760.0;
-pub(crate) const TIMELINE_RAIL: f32 = 28.0;
 
 pub(crate) fn vertical_fill_scroll(label: &'static str) -> ScrollView {
     ScrollView::new(ScrollAxes::Vertical)
@@ -44,6 +43,10 @@ pub(crate) fn vertical_fill_scroll(label: &'static str) -> ScrollView {
             layout.flex_shrink = Some(1.0);
             layout.allow_shrink = true;
         })
+}
+
+pub(crate) fn vertical_fill_scroll_gutter(label: &'static str) -> ScrollView {
+    vertical_fill_scroll(label).gutter_theme(ThemeToken::PanelPaddingX)
 }
 
 pub(crate) fn outlined_item_card(gap: impl Into<SpacingStep>) -> Card {

@@ -72,6 +72,7 @@ use crate::subagent::{
     SubagentSpawnRequest, SubagentToolHook, SubagentTranscriptEntry, project_subagent_tree,
     tool_descriptors as subagent_tool_descriptors, tools_plugin as subagent_tools_plugin,
 };
+use crate::terminal::LiliaPtyTerminalService;
 use crate::trajectory::{LiliaTrajectoryView, pending_approvals_from_events};
 
 pub const DEFAULT_MAX_WORKSPACE_READ_BYTES: usize = 512 * 1024;
@@ -279,6 +280,7 @@ pub struct LiliaAgentEngine {
     terminal_execution_tracker: Arc<TerminalExecutionTracker>,
     terminal_stream_broadcaster: Arc<TerminalStreamBroadcaster>,
     pty_sessions: Arc<PtySessionManager>,
+    terminal_service: Arc<LiliaPtyTerminalService>,
     creator_plugin_runtime: Arc<CreatorPluginRuntime>,
     subagent_manager: Arc<SubagentManager>,
     memory_service: Option<Arc<MemoryService>>,
@@ -399,6 +401,7 @@ impl LiliaAgentEngine {
         let terminal_execution_tracker = Arc::new(TerminalExecutionTracker::new());
         let terminal_stream_broadcaster = Arc::new(TerminalStreamBroadcaster::new());
         let pty_sessions = Arc::new(PtySessionManager::new());
+        let terminal_service = Arc::new(LiliaPtyTerminalService::new(Arc::clone(&pty_sessions)));
         let creator_plugin_runtime = Arc::new(CreatorPluginRuntime::new());
         let web_plugin_config = config.web_plugin_config.clone().unwrap_or_else(|| {
             let paths = LiliaDataPaths::from_home(&lilia_home);
@@ -927,6 +930,7 @@ impl LiliaAgentEngine {
             terminal_execution_tracker,
             terminal_stream_broadcaster,
             pty_sessions,
+            terminal_service,
             creator_plugin_runtime,
             subagent_manager,
             memory_service: config.memory_service,
@@ -1006,6 +1010,10 @@ impl LiliaAgentEngine {
 
     pub fn pty_sessions(&self) -> Arc<PtySessionManager> {
         Arc::clone(&self.pty_sessions)
+    }
+
+    pub fn terminal_service(&self) -> Arc<LiliaPtyTerminalService> {
+        Arc::clone(&self.terminal_service)
     }
 
     pub fn creator_plugin_runtime(&self) -> Arc<CreatorPluginRuntime> {

@@ -99,17 +99,17 @@ fn offscreen_snapshots_render_diff_and_settings_tabs_in_light_and_dark_themes() 
                 .expect("install builtin theme");
             let mut shaper = NanaTextShaper::default();
             let mut initial = populated_sample_store();
-            initial.active_tab = tab;
-            initial.git_is_repo = true;
-            initial.git_branch = String::from("main");
-            initial.git_status_summary =
+            initial.shell.active_tab = tab;
+            initial.tools.git_is_repo = true;
+            initial.tools.git_branch = String::from("main");
+            initial.tools.git_status_summary =
                 String::from("Branch: main · 0 staged · 1 unstaged · 0 untracked");
-            initial.git_entries.push(crate::store::GitStatusEntryRow {
+            initial.tools.git_entries.push(crate::store::GitStatusEntryRow {
                 id: String::from("unstaged:src/lib.rs"),
                 bucket: String::from("Unstaged"),
                 path: String::from("src/lib.rs"),
             });
-            initial.diff_files.push(crate::store::DiffFileRow {
+            initial.tools.diff_files.push(crate::store::DiffFileRow {
                 path: String::from("src/lib.rs"),
                 is_binary: false,
                 hunk_count: 1,
@@ -132,7 +132,7 @@ fn offscreen_snapshots_render_diff_and_settings_tabs_in_light_and_dark_themes() 
                     ],
                 }],
             });
-            initial.providers.push(crate::store::ProviderProfileRow {
+            initial.settings.providers.push(crate::store::ProviderProfileRow {
                 id: String::from("openai-main"),
                 label: String::from("OpenAI Main"),
                 protocol_family: String::from("openai.chat-completions"),
@@ -198,10 +198,10 @@ fn offscreen_snapshots_render_plugins_tab_in_light_and_dark_themes() {
             .expect("install builtin theme");
         let mut shaper = NanaTextShaper::default();
         let mut initial = populated_sample_store();
-        initial.active_tab = crate::store::WorkbenchTab::Settings;
-        initial.active_settings_section = crate::store::SettingsSection::Extensions;
-        initial.runtime_active_mode = String::from("creator");
-        initial.runtime_scopes = vec![
+        initial.shell.active_tab = crate::store::WorkbenchTab::Settings;
+        initial.settings.active_settings_section = crate::store::SettingsSection::Extensions;
+        initial.settings.runtime_active_mode = String::from("creator");
+        initial.settings.runtime_scopes = vec![
             crate::store::RuntimeScopeRow {
                 scope_id: String::from("scope-root-1"),
                 plugin_id: String::from("lilia.plugin.creator"),
@@ -215,7 +215,7 @@ fn offscreen_snapshots_render_plugins_tab_in_light_and_dark_themes() {
                 state: String::from("Active"),
             },
         ];
-        initial.runtime_tools = vec![
+        initial.settings.runtime_tools = vec![
             crate::store::RuntimeToolRow {
                 name: String::from("creator.inspect_runtime"),
             },
@@ -223,10 +223,10 @@ fn offscreen_snapshots_render_plugins_tab_in_light_and_dark_themes() {
                 name: String::from("creator.scaffold_plugin"),
             },
         ];
-        initial.runtime_context_providers = vec![crate::store::ContextProviderRow {
+        initial.settings.runtime_context_providers = vec![crate::store::ContextProviderRow {
             id: String::from("lilia.context.plugins"),
         }];
-        initial.user_plugins = vec![
+        initial.settings.user_plugins = vec![
             crate::store::UserPluginRow {
                 plugin_id: String::from("demo-helper"),
                 name: String::from("Demo Helper"),
@@ -306,11 +306,9 @@ fn offscreen_snapshots_render_browser_and_remote_settings_in_light_and_dark_them
                 .expect("install builtin theme");
             let mut shaper = NanaTextShaper::default();
             let mut initial = populated_sample_store();
-            initial.active_tab = tab;
-            initial.browser_available = false;
-            initial.browser_backend_label =
-                String::from("Unavailable (no native WebSurface attached)");
-            initial.browser_tabs = vec![crate::store::BrowserTabRow {
+            initial.shell.active_tab = tab;
+            initial.tools.browser_available = false;
+            initial.tools.browser_tabs = vec![crate::store::BrowserTabRow {
                 key: String::from("proj-demo:task-demo:tab-1"),
                 project_id: String::from("proj-demo"),
                 task_id: String::from("task-demo"),
@@ -325,7 +323,7 @@ fn offscreen_snapshots_render_browser_and_remote_settings_in_light_and_dark_them
                 targets: Vec::new(),
                 screenshot_artifact: String::from("resource://browser/screenshots/demo.png"),
             }];
-            initial.browser_host_requests = vec![crate::store::BrowserHostRequestRow {
+            initial.tools.browser_host_requests = vec![crate::store::BrowserHostRequestRow {
                 id: 7,
                 scope_label: String::from("proj-demo:task-demo:tab-1"),
                 kind_label: String::from("下载"),
@@ -333,13 +331,13 @@ fn offscreen_snapshots_render_browser_and_remote_settings_in_light_and_dark_them
                 lifecycle: 1,
                 page_version: 3,
             }];
-            initial.remote_host_enabled = true;
-            initial.remote_state_label = String::from("pairing");
-            initial.remote_pc_name = String::from("Lilia Workstation");
-            initial.remote_pairing_uri = String::from(
+            initial.shell.remote_host_enabled = true;
+            initial.shell.remote_state_label = String::from("pairing");
+            initial.shell.remote_pc_name = String::from("Lilia Workstation");
+            initial.shell.remote_pairing_uri = String::from(
                 "lilia-remote://pair?v=1&ticket=t1&endpoint=ep1&name=Lilia&bridge=http%3A%2F%2F127.0.0.1%3A41478",
             );
-            initial.remote_devices = vec![crate::store::RemoteDeviceRow {
+            initial.shell.remote_devices = vec![crate::store::RemoteDeviceRow {
                 device_id: String::from("android-pixel-9"),
                 device_name: String::from("Pixel 9"),
                 paired_at_unix_ms: 1_700_000_000_000,
@@ -458,10 +456,10 @@ fn offscreen_snapshots_render_signature_timeline_in_light_and_dark_themes() {
     );
 
     let mut store = WorkbenchStore::initial(LiliaMode::Code);
-    store.active_project_id = String::from("proj-sig");
-    store.active_task_id = String::from("task-sig");
-    store.provider_ready = true;
-    store.timeline_entries = vec![
+    store.shell.active_project_id = String::from("proj-sig");
+    store.shell.active_task_id = String::from("task-sig");
+    store.settings.provider_ready = true;
+    store.conversation.timeline_entries = vec![
         TimelineEntryRow::user(
             "sig-user-1",
             "请帮我检查 `apps/desktop` 的对话时间线布局，确保气泡、步骤轨和 Markdown 渲染清晰。",
@@ -513,7 +511,7 @@ fn offscreen_snapshots_render_signature_timeline_in_light_and_dark_themes() {
     .enumerate()
     {
         let mut themed_store = store.clone();
-        themed_store.theme_name = String::from(theme_name);
+        themed_store.shell.theme_name = String::from(theme_name);
 
         let doc_id = DocumentId::new(1130 + index as u64).expect("valid document id");
         let mut document = RuntimeDocument::new(doc_id);
@@ -587,11 +585,11 @@ fn offscreen_snapshots_render_activity_overview_and_detail_modes() {
     );
 
     let mut base = populated_sample_store();
-    base.inspector_visible = true;
-    base.git_is_repo = true;
-    base.git_branch = String::from("main");
-    base.git_status_summary = String::from("Branch: main · 1 staged · 1 unstaged · 0 untracked");
-    base.git_entries = vec![
+    base.shell.inspector_visible = true;
+    base.tools.git_is_repo = true;
+    base.tools.git_branch = String::from("main");
+    base.tools.git_status_summary = String::from("Branch: main · 1 staged · 1 unstaged · 0 untracked");
+    base.tools.git_entries = vec![
         crate::store::GitStatusEntryRow {
             id: String::from("staged:apps/desktop/src/panels/right_rail.rs"),
             bucket: String::from("Staged"),
@@ -603,7 +601,7 @@ fn offscreen_snapshots_render_activity_overview_and_detail_modes() {
             path: String::from("apps/desktop/src/view.rs"),
         },
     ];
-    base.diff_files = vec![crate::store::DiffFileRow {
+    base.tools.diff_files = vec![crate::store::DiffFileRow {
         path: String::from("apps/desktop/src/view.rs"),
         is_binary: false,
         hunk_count: 1,
@@ -622,13 +620,13 @@ fn offscreen_snapshots_render_activity_overview_and_detail_modes() {
                     kind: String::from("added"),
                     prefix: String::from("+"),
                     text: String::from(
-                        "    .visible(move || !store.active_tab().get().is_full_page())",
+                        "    .visible(move || !store.shell().active_tab().get().is_full_page())",
                     ),
                 },
             ],
         }],
     }];
-    base.terminal_records = vec![crate::store::TerminalRecordRow {
+    base.tools.terminal_records = vec![crate::store::TerminalRecordRow {
         id: String::from("term-msg-1"),
         call_summary: String::from("terminal.exec (cargo check -p lilia-desktop)"),
         exit_label: String::from("exit 0"),
@@ -637,20 +635,14 @@ fn offscreen_snapshots_render_activity_overview_and_detail_modes() {
         stderr: String::new(),
         duration_label: String::from("3812 ms"),
     }];
-    base.subagents = vec![crate::store::SubagentRow {
+    base.tools.subagents = vec![crate::store::SubagentRow {
         subagent_id: String::from("agent-verify-ui"),
         parent_event_id: String::from("evt-3"),
         status: String::from("completed"),
         summary: String::from("已验证桌面布局与主题对比度"),
         event_count: 4,
     }];
-    base.domain_items = vec![crate::store::DomainItemRow {
-        id: String::from("milestone:m-ui"),
-        kind: String::from("Milestone"),
-        title: String::from("右侧活动面板重构"),
-        status: String::from("active"),
-    }];
-    base.runtime_tools = vec![
+    base.settings.runtime_tools = vec![
         crate::store::RuntimeToolRow {
             name: String::from("workspace.read_file"),
         },
@@ -658,7 +650,7 @@ fn offscreen_snapshots_render_activity_overview_and_detail_modes() {
             name: String::from("coding.git_diff"),
         },
     ];
-    base.timeline_entries = vec![
+    base.conversation.timeline_entries = vec![
         TimelineEntryRow::user("u1", "请帮我检查并重构右侧工作面板的交互。"),
         TimelineEntryRow::step(
             "s1",
@@ -724,11 +716,11 @@ fn offscreen_snapshots_render_activity_overview_and_detail_modes() {
     .enumerate()
     {
         let mut store = base.clone();
-        store.theme_name = String::from(theme_name);
-        store.active_tab = tab;
-        store.inspector_width_px = width;
+        store.shell.theme_name = String::from(theme_name);
+        store.shell.active_tab = tab;
+        store.shell.inspector_width_px = width;
         if tab == crate::store::WorkbenchTab::Diff {
-            store.activity_focus_id = String::from("apps/desktop/src/view.rs");
+            store.shell.activity_focus_id = String::from("apps/desktop/src/view.rs");
         }
 
         let doc_id = DocumentId::new(1150 + idx as u64).expect("doc id");
@@ -805,9 +797,9 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
     let empty_base = WorkbenchStore::initial(LiliaMode::Standard);
 
     let mut overview_base = populated_sample_store();
-    overview_base.active_project_id = String::from("proj-lilia");
-    overview_base.active_task_id = String::from("task-layout");
-    overview_base.projects = vec![
+    overview_base.shell.active_project_id = String::from("proj-lilia");
+    overview_base.shell.active_task_id = String::from("task-layout");
+    overview_base.shell.projects = vec![
         ProjectRow {
             id: String::from("proj-lilia"),
             name: String::from("LiliaCode"),
@@ -819,7 +811,7 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             workspace_path: String::from("D:/PROJECT/workspace/NanaUI"),
         },
     ];
-    overview_base.tasks = vec![
+    overview_base.shell.tasks = vec![
         TaskRow {
             id: String::from("task-layout"),
             project_id: String::from("proj-lilia"),
@@ -839,7 +831,7 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             status: String::from("Completed"),
         },
     ];
-    overview_base.providers = vec![
+    overview_base.settings.providers = vec![
         ProviderProfileRow {
             id: String::from("openai-main"),
             label: String::from("OpenAI Main"),
@@ -863,13 +855,13 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             is_local_keyless: false,
         },
     ];
-    overview_base.inspector_visible = true;
-    overview_base.inspector_width_px = 320;
-    overview_base.git_is_repo = true;
-    overview_base.git_branch = String::from("feat/whole-app-redesign");
-    overview_base.git_status_summary =
+    overview_base.shell.inspector_visible = true;
+    overview_base.shell.inspector_width_px = 320;
+    overview_base.tools.git_is_repo = true;
+    overview_base.tools.git_branch = String::from("feat/whole-app-redesign");
+    overview_base.tools.git_status_summary =
         String::from("feat/whole-app-redesign · 1 个暂存 · 2 个未暂存 · 0 个未跟踪");
-    overview_base.git_entries = vec![
+    overview_base.tools.git_entries = vec![
         GitStatusEntryRow {
             id: String::from("staged:apps/desktop/src/view.rs"),
             bucket: String::from("Staged"),
@@ -886,7 +878,7 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             path: String::from("apps/desktop/src/panels/files_view.rs"),
         },
     ];
-    overview_base.diff_files = vec![DiffFileRow {
+    overview_base.tools.diff_files = vec![DiffFileRow {
         path: String::from("apps/desktop/src/view.rs"),
         is_binary: false,
         hunk_count: 1,
@@ -925,7 +917,7 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             ],
         }],
     }];
-    overview_base.workspace_files = vec![
+    overview_base.tools.workspace_files = vec![
         WorkspaceFileEntryRow {
             path: String::from("Cargo.toml"),
             name: String::from("Cargo.toml"),
@@ -983,11 +975,11 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             depth: 3,
         },
     ];
-    overview_base.selected_file_path = String::from("apps/desktop/src/view.rs");
-    overview_base.selected_file_content = String::from(
+    overview_base.tools.selected_file_path = String::from("apps/desktop/src/view.rs");
+    overview_base.tools.selected_file_content = String::from(
         "pub(crate) fn default_detail_width_for_viewport(viewport_width_px: f32) -> u32 {\n    (viewport_width_px * 0.44).clamp(380.0, 640.0).round() as u32\n}\n",
     );
-    overview_base.terminal_records = vec![TerminalRecordRow {
+    overview_base.tools.terminal_records = vec![TerminalRecordRow {
         id: String::from("term-1"),
         call_summary: String::from("cargo check -p lilia-desktop"),
         exit_label: String::from("exit 0"),
@@ -996,14 +988,14 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
         stderr: String::new(),
         duration_label: String::from("4120 ms"),
     }];
-    overview_base.subagents = vec![SubagentRow {
+    overview_base.tools.subagents = vec![SubagentRow {
         subagent_id: String::from("redesign-work-surface"),
         parent_event_id: String::from("evt-12"),
         status: String::from("completed"),
         summary: String::from("已完成宽版 DiffView 与 Files 浏览器装配"),
         event_count: 6,
     }];
-    overview_base.runtime_tools = vec![
+    overview_base.settings.runtime_tools = vec![
         RuntimeToolRow {
             name: String::from("workspace.read_file"),
         },
@@ -1011,7 +1003,7 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             name: String::from("coding.git_diff"),
         },
     ];
-    overview_base.timeline_entries = vec![
+    overview_base.conversation.timeline_entries = vec![
         TimelineEntryRow::user(
             "u1",
             "请对 LiliaCode 桌面端执行全应用布局重构：接入项目树、2 列设置、宽版 Diff/Files 工作面与全局状态栏。",
@@ -1039,70 +1031,69 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             "已完成 Claude Desktop 风格重构：\n\n- 右侧栏重做为带圆角阴影的独立浮动卡片，并内置内容标签栏\n- 输入框与下方状态条精简对齐，保持单行发送栏不换行\n- 设置页与活动面板全面采用分类卡片组编排",
         ),
     ];
-    overview_base.toast_visible = true;
-    overview_base.toast_tone = String::from("success");
-    overview_base.toast_message = String::from("已打开项目 LiliaCode");
+    overview_base.shell.toast_visible = true;
+    overview_base.shell.toast_tone = String::from("success");
+    overview_base.shell.toast_message = String::from("已打开项目 LiliaCode");
 
     let mut diff_wide_dark = overview_base.clone();
-    diff_wide_dark.theme_name = String::from("dark");
-    diff_wide_dark.active_tab = WorkbenchTab::Diff;
-    diff_wide_dark.active_right_panel = WorkbenchTab::Diff;
-    diff_wide_dark.inspector_width_px = 634;
-    diff_wide_dark.diff_split_layout = false;
-    diff_wide_dark.activity_focus_id = String::from("apps/desktop/src/view.rs");
-    diff_wide_dark.toast_visible = false;
+    diff_wide_dark.shell.theme_name = String::from("dark");
+    diff_wide_dark.shell.active_tab = WorkbenchTab::Diff;
+    diff_wide_dark.shell.active_right_panel = WorkbenchTab::Diff;
+    diff_wide_dark.shell.inspector_width_px = 634;
+    diff_wide_dark.shell.diff_split_layout = false;
+    diff_wide_dark.shell.activity_focus_id = String::from("apps/desktop/src/view.rs");
+    diff_wide_dark.shell.toast_visible = false;
 
     let mut files_wide_dark = overview_base.clone();
-    files_wide_dark.theme_name = String::from("dark");
-    files_wide_dark.active_tab = WorkbenchTab::Files;
-    files_wide_dark.active_right_panel = WorkbenchTab::Files;
-    files_wide_dark.inspector_width_px = 634;
-    files_wide_dark.toast_visible = false;
+    files_wide_dark.shell.theme_name = String::from("dark");
+    files_wide_dark.shell.active_tab = WorkbenchTab::Files;
+    files_wide_dark.shell.active_right_panel = WorkbenchTab::Files;
+    files_wide_dark.shell.inspector_width_px = 634;
+    files_wide_dark.shell.toast_visible = false;
 
     let mut multi_cards_dark = overview_base.clone();
-    multi_cards_dark.theme_name = String::from("dark");
-    multi_cards_dark.active_tab = WorkbenchTab::Terminal;
-    multi_cards_dark.active_right_panel = WorkbenchTab::Terminal;
-    multi_cards_dark.inspector_width_px = 634;
-    multi_cards_dark.diff_split_layout = false;
-    multi_cards_dark.toast_visible = false;
+    multi_cards_dark.shell.theme_name = String::from("dark");
+    multi_cards_dark.shell.active_tab = WorkbenchTab::Terminal;
+    multi_cards_dark.shell.active_right_panel = WorkbenchTab::Terminal;
+    multi_cards_dark.shell.inspector_width_px = 634;
+    multi_cards_dark.shell.diff_split_layout = false;
+    multi_cards_dark.shell.toast_visible = false;
 
     let mut settings_appearance_dark = overview_base.clone();
-    settings_appearance_dark.theme_name = String::from("dark");
-    settings_appearance_dark.active_tab = WorkbenchTab::Settings;
-    settings_appearance_dark.active_settings_section = SettingsSection::Appearance;
-    settings_appearance_dark.inspector_visible = false;
-    settings_appearance_dark.toast_visible = false;
+    settings_appearance_dark.shell.theme_name = String::from("dark");
+    settings_appearance_dark.shell.active_tab = WorkbenchTab::Settings;
+    settings_appearance_dark.settings.active_settings_section = SettingsSection::Appearance;
+    settings_appearance_dark.shell.inspector_visible = false;
+    settings_appearance_dark.shell.toast_visible = false;
 
     let mut settings_providers_dark = overview_base.clone();
-    settings_providers_dark.theme_name = String::from("dark");
-    settings_providers_dark.active_tab = WorkbenchTab::Settings;
-    settings_providers_dark.active_settings_section = SettingsSection::Providers;
-    settings_providers_dark.inspector_visible = false;
-    settings_providers_dark.toast_visible = false;
-    settings_providers_dark.draft_provider_id = String::from("openai-main");
-    settings_providers_dark.draft_protocol_family = String::from("openai.chat-completions");
-    settings_providers_dark.draft_endpoint = String::from("https://api.openai.com/v1");
-    settings_providers_dark.draft_model = String::from("gpt-4o-mini");
-    settings_providers_dark.draft_credential_key = String::from("provider.openai-main");
+    settings_providers_dark.shell.theme_name = String::from("dark");
+    settings_providers_dark.shell.active_tab = WorkbenchTab::Settings;
+    settings_providers_dark.settings.active_settings_section = SettingsSection::Providers;
+    settings_providers_dark.shell.inspector_visible = false;
+    settings_providers_dark.shell.toast_visible = false;
+    settings_providers_dark.settings.draft_provider_id = String::from("openai-main");
+    settings_providers_dark.settings.draft_protocol_family = String::from("openai.chat-completions");
+    settings_providers_dark.settings.draft_endpoint = String::from("https://api.openai.com/v1");
+    settings_providers_dark.settings.draft_model = String::from("gpt-4o-mini");
 
     let mut plugins_dark = overview_base.clone();
-    plugins_dark.theme_name = String::from("dark");
-    plugins_dark.active_tab = WorkbenchTab::Settings;
-    plugins_dark.active_settings_section = SettingsSection::Extensions;
-    plugins_dark.inspector_visible = false;
-    plugins_dark.toast_visible = false;
-    plugins_dark.runtime_active_mode = String::from("creator");
-    plugins_dark.runtime_scopes = vec![RuntimeScopeRow {
+    plugins_dark.shell.theme_name = String::from("dark");
+    plugins_dark.shell.active_tab = WorkbenchTab::Settings;
+    plugins_dark.settings.active_settings_section = SettingsSection::Extensions;
+    plugins_dark.shell.inspector_visible = false;
+    plugins_dark.shell.toast_visible = false;
+    plugins_dark.settings.runtime_active_mode = String::from("creator");
+    plugins_dark.settings.runtime_scopes = vec![RuntimeScopeRow {
         scope_id: String::from("scope-workspace"),
         plugin_id: String::from("lilia-plugin-workspace"),
         generation: 2,
         state: String::from("active"),
     }];
-    plugins_dark.runtime_context_providers = vec![ContextProviderRow {
+    plugins_dark.settings.runtime_context_providers = vec![ContextProviderRow {
         id: String::from("lilia.context.plugins"),
     }];
-    plugins_dark.user_plugins = vec![
+    plugins_dark.settings.user_plugins = vec![
         UserPluginRow {
             plugin_id: String::from("rust-workspace-helper"),
             name: String::from("Rust Workspace Helper"),
@@ -1122,16 +1113,16 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
     ];
 
     let mut empty_dark = empty_base.clone();
-    empty_dark.theme_name = String::from("dark");
+    empty_dark.shell.theme_name = String::from("dark");
     let mut empty_light = empty_base;
-    empty_light.theme_name = String::from("light");
+    empty_light.shell.theme_name = String::from("light");
 
     let mut overview_dark = overview_base.clone();
-    overview_dark.theme_name = String::from("dark");
-    overview_dark.active_right_panel = WorkbenchTab::Diff;
+    overview_dark.shell.theme_name = String::from("dark");
+    overview_dark.shell.active_right_panel = WorkbenchTab::Diff;
     let mut overview_light = overview_base;
-    overview_light.theme_name = String::from("light");
-    overview_light.active_right_panel = WorkbenchTab::Diff;
+    overview_light.shell.theme_name = String::from("light");
+    overview_light.shell.active_right_panel = WorkbenchTab::Diff;
 
     let mut snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots");
     let showcase_dir =
@@ -1262,9 +1253,9 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
     .enumerate()
     {
         let mut store = showcase_cases[2].2.clone();
-        store.theme_name = String::from(theme_name);
-        store.active_tab = WorkbenchTab::Diff;
-        store.inspector_width_px = crate::view::default_detail_width_for_viewport(960.0);
+        store.shell.theme_name = String::from(theme_name);
+        store.shell.active_tab = WorkbenchTab::Diff;
+        store.shell.inspector_width_px = crate::view::default_detail_width_for_viewport(960.0);
 
         let doc_id = DocumentId::new(1190 + idx as u64).expect("doc id");
         let mut document = RuntimeDocument::new(doc_id);
@@ -1322,14 +1313,14 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
 
     // Case 1: Conversation with Plan Mode, AskUser card, PlanReview card, Composer attachments & right rail
     let mut rich_conv = populated_sample_store();
-    rich_conv.active_tab = crate::store::WorkbenchTab::Conversation;
-    rich_conv.inspector_visible = true;
-    rich_conv.plan_mode_enabled = true;
-    rich_conv.approvals.clear();
-    rich_conv.pending_approval_count = 0;
-    rich_conv.draft_prompt = String::from("请结合 @src/app.rs 完善重构计划");
+    rich_conv.shell.active_tab = crate::store::WorkbenchTab::Conversation;
+    rich_conv.shell.inspector_visible = true;
+    rich_conv.conversation.plan_mode_enabled = true;
+    rich_conv.conversation.approvals.clear();
+    rich_conv.conversation.pending_approval_count = 0;
+    rich_conv.conversation.draft_prompt = String::from("请结合 @src/app.rs 完善重构计划");
     rich_conv
-        .composer_attachments
+        .conversation.composer_attachments
         .push(crate::store::ComposerAttachmentRow {
             id: String::from("att-1"),
             filename: String::from("architecture.png"),
@@ -1341,7 +1332,7 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
             height: Some(720),
         });
     rich_conv
-        .composer_attachments
+        .conversation.composer_attachments
         .push(crate::store::ComposerAttachmentRow {
             id: String::from("att-2"),
             filename: String::from("src/app.rs"),
@@ -1353,7 +1344,7 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
             height: None,
         });
     rich_conv
-        .pending_plan_reviews
+        .conversation.pending_plan_reviews
         .push(crate::store::PlanReviewCardRow {
             session_id: String::from("sess-1"),
             turn_id: String::from("turn-1"),
@@ -1375,7 +1366,7 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
             risks: vec![String::from("需确保弹窗遮罩不阻断正常焦点切换")],
         });
     rich_conv
-        .pending_ask_users
+        .conversation.pending_ask_users
         .push(crate::store::AskUserCardRow {
             session_id: String::from("sess-1"),
             turn_id: String::from("turn-2"),
@@ -1402,14 +1393,14 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
             }],
         });
     rich_conv
-        .ask_user_selected
+        .conversation.ask_user_selected
         .push(String::from("ask-1::provider::tavily"));
 
     // Case 2: Settings -> MCP Servers section
     let mut mcp_store = populated_sample_store();
-    mcp_store.active_tab = crate::store::WorkbenchTab::Settings;
-    mcp_store.active_settings_section = crate::store::SettingsSection::Mcp;
-    mcp_store.mcp_servers.push(crate::store::McpServerRow {
+    mcp_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
+    mcp_store.settings.active_settings_section = crate::store::SettingsSection::Mcp;
+    mcp_store.settings.mcp_servers.push(crate::store::McpServerRow {
         name: String::from("filesystem"),
         transport: String::from("stdio"),
         command: String::from("npx"),
@@ -1421,7 +1412,7 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
         scope: String::from("global"),
         has_auth_token: false,
     });
-    mcp_store.mcp_servers.push(crate::store::McpServerRow {
+    mcp_store.settings.mcp_servers.push(crate::store::McpServerRow {
         name: String::from("github-remote"),
         transport: String::from("http"),
         command: String::new(),
@@ -1436,17 +1427,17 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
 
     // Case 3: Settings -> Skills section
     let mut skills_store = populated_sample_store();
-    skills_store.active_tab = crate::store::WorkbenchTab::Settings;
-    skills_store.active_settings_section = crate::store::SettingsSection::Skills;
+    skills_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
+    skills_store.settings.active_settings_section = crate::store::SettingsSection::Skills;
     skills_store
-        .discovered_skills
+        .conversation.discovered_skills
         .push(crate::store::ComposerSkillRow {
             name: String::from("code-audit"),
             description: String::from("逐文件检查边界、安全与测试覆盖"),
             source: String::from("工作区"),
             path: String::from(".agents/skills/code-audit/SKILL.md"),
         });
-    skills_store.hook_rules.push(crate::store::HookRuleRow {
+    skills_store.settings.hook_rules.push(crate::store::HookRuleRow {
         id: String::from("guard-force-push"),
         event: String::from("PreToolUse"),
         matcher: String::from("terminal.*"),
@@ -1458,12 +1449,12 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
 
     // Case 4: Settings Web Search section
     let mut websearch_store = populated_sample_store();
-    websearch_store.active_tab = crate::store::WorkbenchTab::Settings;
-    websearch_store.active_settings_section = crate::store::SettingsSection::WebSearch;
-    websearch_store.web_search_provider = String::from("tavily");
-    websearch_store.web_search_endpoint = String::from("https://api.tavily.com/search");
-    websearch_store.web_search_max_results = String::from("5");
-    websearch_store.web_search_has_key = true;
+    websearch_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
+    websearch_store.settings.active_settings_section = crate::store::SettingsSection::WebSearch;
+    websearch_store.settings.web_search_provider = String::from("tavily");
+    websearch_store.settings.web_search_endpoint = String::from("https://api.tavily.com/search");
+    websearch_store.settings.web_search_max_results = String::from("5");
+    websearch_store.settings.web_search_has_key = true;
 
     let cases = [
         ("m8-conversation-rich", rich_conv),
@@ -1489,7 +1480,7 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
                 .expect("theme");
             let mut shaper = NanaTextShaper::default();
             let mut themed = store.clone();
-            themed.theme_name = theme_name.to_owned();
+            themed.shell.theme_name = theme_name.to_owned();
             let (_mounted, _store) =
                 mount_workbench_view(document.context_mut(), doc_id, themed).expect("mount");
             let viewport = LayoutViewport::new(size.width as f32, size.height as f32);
@@ -1560,11 +1551,11 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
 
     // Case 1: M9 Files syntax-highlighted editor
     let mut files_store = populated_sample_store();
-    files_store.active_tab = crate::store::WorkbenchTab::Files;
-    files_store.inspector_visible = true;
-    files_store.inspector_width_px = 680;
-    files_store.active_right_panel = crate::store::WorkbenchTab::Files;
-    files_store.workspace_files = vec![
+    files_store.shell.active_tab = crate::store::WorkbenchTab::Files;
+    files_store.shell.inspector_visible = true;
+    files_store.shell.inspector_width_px = 680;
+    files_store.shell.active_right_panel = crate::store::WorkbenchTab::Files;
+    files_store.tools.workspace_files = vec![
         crate::store::WorkspaceFileEntryRow {
             path: String::from("src"),
             name: String::from("src"),
@@ -1580,23 +1571,23 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
             depth: 1,
         },
     ];
-    files_store.selected_file_path = String::from("src/lib.rs");
-    files_store.selected_file_language = String::from("rust");
-    files_store.selected_file_dirty = true;
-    files_store.selected_file_content =
+    files_store.tools.selected_file_path = String::from("src/lib.rs");
+    files_store.tools.selected_file_language = String::from("rust");
+    files_store.tools.selected_file_dirty = true;
+    files_store.tools.selected_file_content =
         String::from("pub fn greet(name: &str) -> String {\n    format!(\"Hello, {name}!\")\n}\n");
 
     // Case 2: M9 Diff interactive hunk/file review & commit
     let mut diff_store = populated_sample_store();
-    diff_store.active_tab = crate::store::WorkbenchTab::Diff;
-    diff_store.inspector_visible = true;
-    diff_store.inspector_width_px = 680;
-    diff_store.active_right_panel = crate::store::WorkbenchTab::Diff;
-    diff_store.git_is_repo = true;
-    diff_store.git_branch = String::from("main");
-    diff_store.git_status_summary = String::from("1 已暂存 · 1 未暂存");
-    diff_store.draft_commit_message = String::from("feat: add hunk review controls");
-    diff_store.git_entries = vec![
+    diff_store.shell.active_tab = crate::store::WorkbenchTab::Diff;
+    diff_store.shell.inspector_visible = true;
+    diff_store.shell.inspector_width_px = 680;
+    diff_store.shell.active_right_panel = crate::store::WorkbenchTab::Diff;
+    diff_store.tools.git_is_repo = true;
+    diff_store.tools.git_branch = String::from("main");
+    diff_store.tools.git_status_summary = String::from("1 已暂存 · 1 未暂存");
+    diff_store.tools.draft_commit_message = String::from("feat: add hunk review controls");
+    diff_store.tools.git_entries = vec![
         crate::store::GitStatusEntryRow {
             id: String::from("staged:src/lib.rs"),
             bucket: String::from("Staged"),
@@ -1608,7 +1599,7 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
             path: String::from("src/app.rs"),
         },
     ];
-    diff_store.diff_files = vec![crate::store::DiffFileRow {
+    diff_store.tools.diff_files = vec![crate::store::DiffFileRow {
         path: String::from("src/app.rs"),
         is_binary: false,
         hunk_count: 1,
@@ -1640,24 +1631,45 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
 
     // Case 3: M9 Dual-Track Interactive PTY TerminalView
     let mut term_store = populated_sample_store();
-    term_store.active_tab = crate::store::WorkbenchTab::Terminal;
-    term_store.inspector_visible = true;
-    term_store.inspector_width_px = 680;
-    term_store.active_right_panel = crate::store::WorkbenchTab::Terminal;
-    term_store.terminal_subtab = String::from("interactive");
-    term_store.pty_tabs = vec![crate::store::PtyTabRow {
+    term_store.shell.active_tab = crate::store::WorkbenchTab::Terminal;
+    term_store.shell.inspector_visible = true;
+    term_store.shell.inspector_width_px = 680;
+    term_store.shell.active_right_panel = crate::store::WorkbenchTab::Terminal;
+    term_store.tools.terminal_subtab = String::from("interactive");
+    term_store.tools.pty_tabs = vec![crate::store::PtyTabRow {
         session_id: String::from("pty-1"),
         title: String::from("powershell #1"),
         cwd: String::from("G:\\LiliaCode"),
         shell: String::from("powershell.exe"),
         alive: true,
     }];
-    term_store.active_pty_id = String::from("pty-1");
-    term_store.pty_output_text = String::from(
-        "PS G:\\LiliaCode> cargo test -p lilia-desktop\r\n\x1b[32mtest result: ok. 42 passed; 0 failed\x1b[0m\r\nPS G:\\LiliaCode> ",
+    term_store.tools.active_pty_id = String::from("pty-1");
+    term_store.tools.pty_screen = super::sample_grid_snapshot(
+        80,
+        24,
+        &[
+            (
+                0,
+                0,
+                "PS G:\\LiliaCode> cargo test -p lilia-desktop",
+                lilia_contracts::TerminalCellColor::Default,
+            ),
+            (
+                1,
+                0,
+                "test result: ok. 42 passed; 0 failed",
+                lilia_contracts::TerminalCellColor::Indexed(2),
+            ),
+            (
+                2,
+                0,
+                "PS G:\\LiliaCode> ",
+                lilia_contracts::TerminalCellColor::Default,
+            ),
+        ],
     );
 
-    // Case 4: M9 Browser navigation bar + real PNG snapshot viewport + Approve/Reject HostRequest
+    // Case 4: M9 Browser navigation bar + real HostTexture RGBA8 snapshot viewport + Approve/Reject HostRequest
     let snap_dir = tempfile::tempdir().expect("temp snapshot dir");
     let snap_w: u32 = 320;
     let snap_h: u32 = 180;
@@ -1683,23 +1695,38 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
     let sample_png_path = snap_dir.path().join("browser-preview.png");
     std::fs::write(
         &sample_png_path,
-        crate::composer::encode_rgba_png(snap_w, snap_h, &snap_rgba).expect("encode preview png"),
+        lilia_platform::clipboard::encode_rgba_png(snap_w, snap_h, &snap_rgba)
+            .expect("encode preview png"),
     )
     .expect("write sample browser preview png");
     let sample_png_str = sample_png_path.to_string_lossy().into_owned();
+    let m9_host_textures = nana_ui::HostTextureRegistry::new();
+    let m9_gpu_renderers = snapshots.default_gpu_renderers();
+    let m9_browser_slot = String::from("lilia.browser.preview.m9");
+    snapshots
+        .upload_rgba8_texture(
+            &m9_host_textures,
+            m9_browser_slot.clone(),
+            snap_w,
+            snap_h,
+            nana_ui::HostTextureRgba8Format::SrgbStraight,
+            &snap_rgba,
+        )
+        .expect("upload m9 browser rgba8");
 
     let mut browser_store = populated_sample_store();
-    browser_store.active_tab = crate::store::WorkbenchTab::Browser;
-    browser_store.inspector_visible = true;
-    browser_store.inspector_width_px = 680;
-    browser_store.active_right_panel = crate::store::WorkbenchTab::Browser;
-    browser_store.browser_available = true;
-    browser_store.browser_address_input = String::from("https://example.org/docs");
-    browser_store.active_browser_tab_key = String::from("proj-1:task-1:tab-1");
-    browser_store.browser_page_excerpt =
+    browser_store.shell.active_tab = crate::store::WorkbenchTab::Browser;
+    browser_store.shell.inspector_visible = true;
+    browser_store.shell.inspector_width_px = 680;
+    browser_store.shell.active_right_panel = crate::store::WorkbenchTab::Browser;
+    browser_store.tools.browser_available = true;
+    browser_store.tools.browser_address_input = String::from("https://example.org/docs");
+    browser_store.tools.active_browser_tab_key = String::from("proj-1:task-1:tab-1");
+    browser_store.tools.browser_page_excerpt =
         String::from("Example Documentation — Native CDP Browser Session");
-    browser_store.browser_viewport_screenshot = sample_png_str.clone();
-    browser_store.browser_tabs = vec![crate::store::BrowserTabRow {
+    browser_store.tools.browser_viewport_slot = m9_browser_slot;
+    browser_store.tools.browser_viewport_size = Some((snap_w, snap_h));
+    browser_store.tools.browser_tabs = vec![crate::store::BrowserTabRow {
         key: String::from("proj-1:task-1:tab-1"),
         project_id: String::from("proj-1"),
         task_id: String::from("task-1"),
@@ -1714,7 +1741,7 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
         targets: Vec::new(),
         screenshot_artifact: sample_png_str,
     }];
-    browser_store.browser_host_requests = vec![crate::store::BrowserHostRequestRow {
+    browser_store.tools.browser_host_requests = vec![crate::store::BrowserHostRequestRow {
         id: 7,
         scope_label: String::from("proj-1:task-1:tab-1"),
         kind_label: String::from("下载"),
@@ -1725,14 +1752,14 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
 
     // Case 5: M10 Settings -> Legacy Import Wizard + Migration History
     let mut import_store = populated_sample_store();
-    import_store.active_tab = crate::store::WorkbenchTab::Settings;
-    import_store.active_settings_section = crate::store::SettingsSection::DataImport;
-    import_store.draft_legacy_db_path = String::from("C:\\Users\\demo\\.lilia\\db\\lilia.db");
-    import_store.legacy_preview_ready = true;
-    import_store.legacy_preview_summary = String::from(
+    import_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
+    import_store.settings.active_settings_section = crate::store::SettingsSection::DataImport;
+    import_store.settings.draft_legacy_db_path = String::from("C:\\Users\\demo\\.lilia\\db\\lilia.db");
+    import_store.settings.legacy_preview_ready = true;
+    import_store.settings.legacy_preview_summary = String::from(
         "检测到：3 个项目 · 14 个任务 · 14 个会话 · 128 条消息 · 9 条记忆 · 2 个自动化",
     );
-    import_store.migration_runs = vec![crate::store::MigrationRunRow {
+    import_store.settings.migration_runs = vec![crate::store::MigrationRunRow {
         run_id: String::from("mig-1"),
         source_path: String::from("C:\\Users\\demo\\.lilia\\db\\lilia.db"),
         status: String::from("completed"),
@@ -1742,9 +1769,9 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
 
     // Case 6: M10 Settings -> Memories
     let mut mem_store = populated_sample_store();
-    mem_store.active_tab = crate::store::WorkbenchTab::Settings;
-    mem_store.active_settings_section = crate::store::SettingsSection::Memories;
-    mem_store.memories = vec![crate::store::MemoryItemRow {
+    mem_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
+    mem_store.settings.active_settings_section = crate::store::SettingsSection::Memories;
+    mem_store.settings.memories = vec![crate::store::MemoryItemRow {
         id: String::from("mem-1"),
         scope: String::from("project"),
         title: String::from("NanaUI 布局约定"),
@@ -1756,9 +1783,9 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
     }];
 
     let mut auto_store = populated_sample_store();
-    auto_store.active_tab = crate::store::WorkbenchTab::Settings;
-    auto_store.active_settings_section = crate::store::SettingsSection::Automations;
-    auto_store.automations = vec![crate::store::AutomationItemRow {
+    auto_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
+    auto_store.settings.active_settings_section = crate::store::SettingsSection::Automations;
+    auto_store.settings.automations = vec![crate::store::AutomationItemRow {
         id: String::from("auto-1"),
         name: String::from("每日依赖安全巡检"),
         prompt: String::from("检查 Cargo.lock 中过期或存在漏洞的依赖并输出摘要"),
@@ -1766,7 +1793,7 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
         enabled: true,
         last_run_label: String::from("最近执行：2026-12-02 09:00 · 成功"),
     }];
-    auto_store.automation_runs = vec![crate::store::AutomationRunRow {
+    auto_store.settings.automation_runs = vec![crate::store::AutomationRunRow {
         run_id: String::from("run-1"),
         automation_id: String::from("auto-1"),
         status: String::from("succeeded"),
@@ -1775,10 +1802,10 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
     }];
 
     let mut profiles_store = populated_sample_store();
-    profiles_store.active_tab = crate::store::WorkbenchTab::Settings;
-    profiles_store.active_settings_section = crate::store::SettingsSection::Profiles;
-    profiles_store.active_profile_name = String::from("rust-reviewer");
-    profiles_store.custom_profiles = vec![
+    profiles_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
+    profiles_store.settings.active_settings_section = crate::store::SettingsSection::Profiles;
+    profiles_store.conversation.active_profile_name = String::from("rust-reviewer");
+    profiles_store.conversation.custom_profiles = vec![
         crate::store::CustomProfileRow {
             name: String::from("rust-reviewer"),
             base_mode: String::from("code"),
@@ -1823,7 +1850,7 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
                 .expect("theme");
             let mut shaper = NanaTextShaper::default();
             let mut themed = store.clone();
-            themed.theme_name = theme_name.to_owned();
+            themed.shell.theme_name = theme_name.to_owned();
             let (_mounted, _store) =
                 mount_workbench_view(document.context_mut(), doc_id, themed).expect("mount");
             let viewport = LayoutViewport::new(size.width as f32, size.height as f32);
@@ -1851,14 +1878,20 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
                     document.scene(),
                     size,
                     clear,
-                    None,
-                    None,
+                    Some(&m9_host_textures),
+                    Some(&m9_gpu_renderers),
                 )
                 .expect("write M9/M10 snapshot PNG");
                 assert!(written.is_file());
             }
             let image = snapshots
-                .paint_image(document.scene(), size, clear, None, None)
+                .paint_image(
+                    document.scene(),
+                    size,
+                    clear,
+                    Some(&m9_host_textures),
+                    Some(&m9_gpu_renderers),
+                )
                 .expect("paint M9/M10 snapshot");
             let pixels = image.pixels();
             assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);
@@ -1998,7 +2031,10 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     use nana_ui_devtools::offscreen::write_painter_png;
     use nana_ui_platform::{InputModifiers, KeyState, WindowId};
 
-    use crate::store::{WorkbenchStoreStoreFields, WorkbenchTab};
+    use crate::store::{
+        ConversationStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields,
+        WorkbenchStoreStoreFields, WorkbenchTab,
+    };
     use crate::target_ids;
     use crate::view::PendingConfirmAction;
 
@@ -2195,7 +2231,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .active_project_id()
+            .shell().active_project_id()
             .get_untracked();
         program
             .state
@@ -2209,6 +2245,19 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     }
     settle_host(&mut host, 8);
     click_registered_target(&mut host, target_ids::NEW_TASK);
+    {
+        let program = host.program_mut();
+        let window = program
+            .windows
+            .get_mut(&WindowId::PRIMARY)
+            .expect("primary window");
+        program
+            .state
+            .inner
+            .dismiss_toast(WindowId::PRIMARY, window.document.context_mut())
+            .expect("clear setup toasts");
+    }
+    settle_host(&mut host, 6);
 
     // a. 01-initial-workspace.png + accessibility validation + sidebar label text check
     let (size_01, pixels_01, _stats_01) =
@@ -2268,7 +2317,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         assert!(found_task_text, "expected sidebar task row text for Task #2");
     }
 
-    // b. Composer `/` slash command & `@lib` mention popups + click selection
+    // b. Composer `/` slash command & `@lib` mention via native TextArea::completions
     click_registered_target(&mut host, target_ids::COMPOSER_INPUT);
     host.type_text(WindowId::PRIMARY, "/").expect("type slash");
     settle_host(&mut host, 12);
@@ -2279,32 +2328,16 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .inner
             .window_session(WindowId::PRIMARY)
             .expect("session");
-        assert!(session.store.draft_prompt().get_untracked().starts_with('/'));
-        assert!(!session.store.composer_popup_dismissed().get_untracked());
+        assert!(session.store.conversation().draft_prompt().get_untracked().starts_with('/'));
     }
     let (size_02, pixels_02, _) = capture_step(&mut host, &out_dir, "02-composer-slash-popup.png");
     let diff_02 = pixel_diff(size_01, &pixels_01, &pixels_02, 2).expect("diff 02 vs 01");
     assert!(diff_02.changed_pixels > 0, "slash popup must visually render");
-    let a11y_02 = host
-        .validate_accessibility(WindowId::PRIMARY)
+    host.validate_accessibility(WindowId::PRIMARY)
         .expect("accessibility tree on slash popup must satisfy NanaUI contract");
-    let slash_menu_height = a11y_02
-        .iter()
-        .find(|n| n.label.as_deref() == Some("命令与文件补全"))
-        .map(|n| n.bounds.height)
-        .expect("slash popup trigger/node must be present in a11y tree");
 
     send_key(&mut host, "Escape", "Escape");
     settle_host(&mut host, 8);
-    {
-        let session = host
-            .program()
-            .state
-            .inner
-            .window_session(WindowId::PRIMARY)
-            .expect("session");
-        assert!(session.store.composer_popup_dismissed().get_untracked());
-    }
 
     // Clear `/` via real Backspace key, then type `@lib`
     send_key(&mut host, "Backspace", "Backspace");
@@ -2318,25 +2351,16 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .inner
             .window_session(WindowId::PRIMARY)
             .expect("session");
-        assert_eq!(session.store.draft_prompt().get_untracked(), "@lib");
-        assert!(!session.store.composer_popup_dismissed().get_untracked());
+        assert_eq!(session.store.conversation().draft_prompt().get_untracked(), "@lib");
     }
     let (_, pixels_03, _) = capture_step(&mut host, &out_dir, "03-composer-mention-popup.png");
     let diff_03 = pixel_diff(size_01, &pixels_01, &pixels_03, 2).expect("diff 03 vs 01");
     assert!(diff_03.changed_pixels > 0, "mention popup must visually render");
     host.validate_accessibility(WindowId::PRIMARY)
         .expect("accessibility tree on mention popup must satisfy NanaUI contract");
-    let _ = slash_menu_height;
 
-    // Click candidate `lib.rs` from `@lib` popup (`ListItem` label joins label + two spaces + detail)
-    host.click_target(
-        WindowId::PRIMARY,
-        &Target {
-            label: Some(String::from("lib.rs  src")),
-            ..Default::default()
-        },
-    )
-    .expect("click lib.rs mention candidate");
+    // Accept `@lib` completion via Tab key
+    send_key(&mut host, "Tab", "Tab");
     settle_host(&mut host, 12);
     {
         let session = host
@@ -2348,34 +2372,14 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         assert!(
             session
                 .store
-                .draft_prompt()
+                .conversation().draft_prompt()
                 .get_untracked()
                 .contains("@src/lib.rs"),
-            "clicking lib.rs candidate should insert @src/lib.rs into draft_prompt"
+            "accepting lib.rs completion should insert @src/lib.rs into draft_prompt"
         );
     }
 
-    // c. Native Toast show -> manual dismiss -> simulated clock auto-dismiss
-    let (toast_entity, status_host_id) = {
-        let program = host.program();
-        let session = program
-            .state
-            .inner
-            .window_session(WindowId::PRIMARY)
-            .expect("session");
-        let window = program
-            .windows
-            .get(&WindowId::PRIMARY)
-            .expect("primary window");
-        let status_host_id = window
-            .document
-            .context()
-            .read(session.shell, |shell| shell.status)
-            .expect("read shell")
-            .expect("status overlay host");
-        (session.toast, status_host_id)
-    };
-
+    // c. Native ToastStack show -> manual dismiss -> simulated clock auto-dismiss
     host.click_target(
         WindowId::PRIMARY,
         &Target {
@@ -2393,20 +2397,9 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .inner
             .window_session(WindowId::PRIMARY)
             .expect("session");
-        assert!(session.store.plan_mode_enabled().get_untracked());
-        assert!(session.store.toast_visible().get_untracked());
-        let window = program
-            .windows
-            .get(&WindowId::PRIMARY)
-            .expect("primary window");
-        let host_active = window
-            .document
-            .context()
-            .world()
-            .overlay_host(status_host_id)
-            .expect("status overlay host")
-            .active;
-        assert_eq!(host_active, Some(toast_entity.stable_id()));
+        assert!(session.store.conversation().plan_mode_enabled().get_untracked());
+        assert!(session.store.shell().toast_visible().get_untracked());
+        assert_eq!(session.active_toasts.len(), 1);
     }
     let (_, pixels_04, _) = capture_step(&mut host, &out_dir, "04-toast-visible.png");
     host.validate_accessibility(WindowId::PRIMARY)
@@ -2429,19 +2422,8 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .inner
             .window_session(WindowId::PRIMARY)
             .expect("session");
-        assert!(!session.store.toast_visible().get_untracked());
-        let window = program
-            .windows
-            .get(&WindowId::PRIMARY)
-            .expect("primary window");
-        let host_active = window
-            .document
-            .context()
-            .world()
-            .overlay_host(status_host_id)
-            .expect("status overlay host")
-            .active;
-        assert_eq!(host_active, None);
+        assert!(!session.store.shell().toast_visible().get_untracked());
+        assert!(session.active_toasts.is_empty());
     }
     let (_, pixels_05, _) = capture_step(&mut host, &out_dir, "05-toast-dismissed.png");
     let diff_05 = pixel_diff(size_02, &pixels_04, &pixels_05, 2).expect("diff 05 vs 04");
@@ -2465,7 +2447,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .toast_visible()
+            .shell().toast_visible()
             .get_untracked()
     );
     host.advance_clock(Duration::from_secs(5));
@@ -2479,23 +2461,10 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .window_session(WindowId::PRIMARY)
             .expect("session");
         assert!(
-            !session.store.toast_visible().get_untracked(),
+            !session.store.shell().toast_visible().get_untracked(),
             "toast should auto-dismiss after simulated clock advance"
         );
-        let window = program
-            .windows
-            .get(&WindowId::PRIMARY)
-            .expect("primary window");
-        assert_eq!(
-            window
-                .document
-                .context()
-                .world()
-                .overlay_host(status_host_id)
-                .expect("status overlay host")
-                .active,
-            None
-        );
+        assert!(session.active_toasts.is_empty());
     }
 
     // d. ConfirmDialog: RequestConfirm(DeleteTask) -> Escape cancel -> re-open -> click CONFIRM
@@ -2507,8 +2476,8 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .window_session(WindowId::PRIMARY)
             .expect("session");
         (
-            session.store.active_task_id().get_untracked(),
-            session.store.tasks().len(),
+            session.store.shell().active_task_id().get_untracked(),
+            session.store.shell().tasks().len(),
         )
     };
     assert!(initial_task_count >= 2);
@@ -2544,8 +2513,8 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .inner
             .window_session(WindowId::PRIMARY)
             .expect("session");
-        assert!(!session.store.confirm_open().get_untracked());
-        assert_eq!(session.store.tasks().len(), initial_task_count);
+        assert!(!session.store.shell().confirm_open().get_untracked());
+        assert_eq!(session.store.shell().tasks().len(), initial_task_count);
     }
 
     {
@@ -2582,8 +2551,8 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .inner
             .window_session(WindowId::PRIMARY)
             .expect("session");
-        assert!(!session.store.confirm_open().get_untracked());
-        assert_eq!(session.store.tasks().len(), initial_task_count - 1);
+        assert!(!session.store.shell().confirm_open().get_untracked());
+        assert_eq!(session.store.shell().tasks().len(), initial_task_count - 1);
     }
     let (_, _pixels_07, _) = capture_step(&mut host, &out_dir, "07-after-confirm-delete.png");
     host.advance_clock(Duration::from_secs(5));
@@ -2597,23 +2566,12 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .window_session(WindowId::PRIMARY)
             .expect("session");
         assert!(
-            !session.store.toast_visible().get_untracked(),
+            !session.store.shell().toast_visible().get_untracked(),
             "subsequent toast (DeleteTask) must also auto-dismiss after simulated clock advance"
         );
-        let window = program
-            .windows
-            .get(&WindowId::PRIMARY)
-            .expect("primary window");
-        assert_eq!(
-            window
-                .document
-                .context()
-                .world()
-                .overlay_host(status_host_id)
-                .expect("status overlay host")
-                .active,
-            None,
-            "status overlay host must clear after subsequent toast auto-dismiss"
+        assert!(
+            session.active_toasts.is_empty(),
+            "ToastStack must clear after subsequent toast auto-dismiss"
         );
     }
 
@@ -2627,9 +2585,9 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .inner
             .window_session(WindowId::PRIMARY)
             .expect("session");
-        assert!(session.store.inspector_visible().get_untracked());
-        assert_eq!(session.store.active_tab().get_untracked(), WorkbenchTab::Diff);
-        assert!(!session.store.diff_split_layout().get_untracked());
+        assert!(session.store.shell().inspector_visible().get_untracked());
+        assert_eq!(session.store.shell().active_tab().get_untracked(), WorkbenchTab::Diff);
+        assert!(!session.store.shell().diff_split_layout().get_untracked());
     }
     let (_, pixels_08, _) = capture_step(&mut host, &out_dir, "08-inspector-diff.png");
     host.validate_accessibility(WindowId::PRIMARY)
@@ -2652,7 +2610,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .window_session(WindowId::PRIMARY)
             .expect("session");
         assert!(
-            session.store.diff_split_layout().get_untracked(),
+            session.store.shell().diff_split_layout().get_untracked(),
             "clicking 分栏 should enable diff_split_layout"
         );
     }
@@ -2734,13 +2692,58 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .window_session(WindowId::PRIMARY)
             .expect("session");
         assert_eq!(
-            session.store.selected_file_path().get_untracked(),
+            session.store.tools().selected_file_path().get_untracked(),
             "README.md"
         );
     }
     let (_, _pixels_10, _) = capture_step(&mut host, &out_dir, "10-inspector-files-editor.png");
     host.validate_accessibility(WindowId::PRIMARY)
         .expect("accessibility tree on Files inspector must satisfy NanaUI contract");
+
+    // Expand FindReplaceBar in Files and highlight matches
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            role: Some(String::from("button")),
+            label: Some(String::from("查找替换")),
+            ..Default::default()
+        },
+    )
+    .expect("click 查找替换 toggle");
+    settle_host(&mut host, 8);
+    {
+        let program = host.program_mut();
+        let session = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        let window = program
+            .windows
+            .get_mut(&WindowId::PRIMARY)
+            .expect("primary window");
+        let find_bar_id = session
+            .targets
+            .mounted_node_id(window.document.context().world(), target_ids::FILES_FIND_REPLACE)
+            .expect("FILES_FIND_REPLACE mounted");
+        let find_bar = nana_ui::runtime::Entity::<nana_ui::runtime::FindReplaceBar>::from_stable_id(
+            find_bar_id,
+        );
+        window
+            .document
+            .context_mut()
+            .update_component(find_bar, |_, cx| {
+                cx.emit(nana_ui::runtime::FindReplaceEvent::QueryChanged(String::from(
+                    "LiliaCode",
+                )));
+            })
+            .expect("emit FindReplaceEvent::QueryChanged");
+    }
+    settle_host(&mut host, 10);
+    let (_, _pixels_10b, _) =
+        capture_step(&mut host, &out_dir, "10b-inspector-files-find-replace.png");
+    host.validate_accessibility(WindowId::PRIMARY)
+        .expect("accessibility tree on Files FindReplaceBar must satisfy NanaUI contract");
 
     // g. Inspector Terminal -> spawn PTY -> verify -> close PTY cleanly
     click_registered_target(&mut host, target_ids::TAB_TERMINAL);
@@ -2763,14 +2766,14 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .window_session(WindowId::PRIMARY)
             .expect("session");
         assert!(
-            !session.store.pty_tabs().is_empty(),
+            !session.store.tools().pty_tabs().is_empty(),
             "clicking 新建终端 should create a PTY tab"
         );
         assert!(
-            !session.store.toast_message().get_untracked().contains("cmd.exe"),
+            !session.store.shell().toast_message().get_untracked().contains("cmd.exe"),
             "terminal toast should not expose system executable path"
         );
-        session.store.pty_tabs().get_untracked()[0]
+        session.store.tools().pty_tabs().get_untracked()[0]
             .session_id
             .clone()
     };
@@ -2794,16 +2797,24 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .mounted_node_id(world, target_ids::INSPECTOR)
             .expect("INSPECTOR must be mounted");
         let inspector_box = world.layout_box(inspector_id).expect("INSPECTOR layout box");
+        let toast_entity = session
+            .active_toasts
+            .last()
+            .copied()
+            .expect("visible toast in ToastStack");
         let toast_box = world
-            .layout_box(session.toast.stable_id())
+            .layout_box(toast_entity.stable_id())
             .expect("visible toast must have layout box");
         assert!(
-            toast_box.x + toast_box.width <= inspector_box.x + 1.0,
-            "toast ({:.1}..{:.1}) must stay inside center canvas and not overlap Inspector ({:.1})",
+            toast_box.x >= 0.0
+                && toast_box.x + toast_box.width <= 1280.0
+                && toast_box.y >= nana_ui::runtime::TITLE_BAR_HEIGHT,
+            "toast ({:.1}..{:.1}, y={:.1}) must sit inside the window top-right corner below titlebar",
             toast_box.x,
             toast_box.x + toast_box.width,
-            inspector_box.x
+            toast_box.y
         );
+        assert!(inspector_box.width > 0.0);
     }
     host.advance_clock(Duration::from_secs(5));
     host.turn_until_quiescent(Duration::from_millis(16), 24);
@@ -2816,7 +2827,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .toast_visible()
+            .shell().toast_visible()
             .get_untracked(),
         "PTY toast must auto-dismiss before opening Settings"
     );
@@ -2839,6 +2850,177 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     }
     settle_host(&mut host, 8);
 
+    // g2. Inspector Browser (live HostTexture screenshot + ImageViewer zoom) & Subagents via more-panels menu
+    click_registered_target(&mut host, target_ids::MORE_PANELS_MENU);
+    settle_host(&mut host, 8);
+    click_registered_target(&mut host, target_ids::TAB_BROWSER);
+    {
+        let bw: u32 = 320;
+        let bh: u32 = 180;
+        let mut browser_rgba = vec![0u8; (bw * bh * 4) as usize];
+        for y in 0..bh {
+            for x in 0..bw {
+                let idx = ((y * bw + x) * 4) as usize;
+                let header = y < 34;
+                let card = (24..296).contains(&x) && (50..158).contains(&y);
+                let (r, g, b) = if header {
+                    (38, 99, 235)
+                } else if card {
+                    (244, 246, 250)
+                } else {
+                    (226, 232, 240)
+                };
+                browser_rgba[idx] = r;
+                browser_rgba[idx + 1] = g;
+                browser_rgba[idx + 2] = b;
+                browser_rgba[idx + 3] = 255;
+            }
+        }
+        let png_bytes = lilia_platform::clipboard::encode_rgba_png(bw, bh, &browser_rgba)
+            .expect("encode live browser png");
+        let browser_png_path = workspace.path().join(".lilia-browser-live.png");
+        std::fs::write(&browser_png_path, &png_bytes).expect("write live browser png");
+        let artifact_str = browser_png_path.to_string_lossy().into_owned();
+        let tab_key = String::from("proj-1:task-1:tab-1");
+        let slot = crate::app::browser_texture_slot_for_tab(&tab_key);
+
+        let program = host.program_mut();
+        let window = program
+            .windows
+            .get_mut(&WindowId::PRIMARY)
+            .expect("primary window");
+        let session = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        session.store.tools().browser_available().set(true);
+        session.store.tools().browser_tabs().set(vec![crate::store::BrowserTabRow {
+            key: tab_key.clone(),
+            project_id: String::from("proj-1"),
+            task_id: String::from("task-1"),
+            tab_id: String::from("tab-1"),
+            safe_url: String::from("https://example.org/docs"),
+            title: String::from("Example Docs"),
+            control_label: String::from("Agent"),
+            is_human_control: false,
+            lifecycle: 1,
+            page_version: 1,
+            target_count: 4,
+            targets: Vec::new(),
+            screenshot_artifact: artifact_str.clone(),
+        }]);
+        session
+            .store
+            .tools()
+            .active_browser_tab_key()
+            .set(tab_key.clone());
+        session
+            .store
+            .tools()
+            .browser_address_input()
+            .set(String::from("https://example.org/docs"));
+        session
+            .store
+            .tools()
+            .browser_page_excerpt()
+            .set(String::from("Example Documentation — Native CDP Browser Session"));
+        program
+            .state
+            .inner
+            .process_desktop_message(
+                WindowId::PRIMARY,
+                window.document.context_mut(),
+                None,
+                crate::messages::TerminalBrowserMsg::BrowserSnapshotDecoded {
+                    tab_key,
+                    artifact_path: artifact_str,
+                    page_version: 1,
+                    modified_nanos: 1,
+                    len: png_bytes.len() as u64,
+                    slot,
+                    width: bw,
+                    height: bh,
+                    rgba: browser_rgba,
+                }
+                .into(),
+            )
+            .expect("upload browser HostTexture screenshot");
+    }
+    settle_host(&mut host, 12);
+    let (size_11b, pixels_11b, _) = capture_step(&mut host, &out_dir, "11b-inspector-browser.png");
+    assert!(
+        !host
+            .program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .tools()
+            .browser_viewport_slot()
+            .get_untracked()
+            .is_empty(),
+        "Browser viewport HostTexture slot must be populated"
+    );
+    host.validate_accessibility(WindowId::PRIMARY)
+        .expect("accessibility tree on Browser inspector must satisfy NanaUI contract");
+
+    click_registered_target(&mut host, target_ids::BROWSER_IMAGE_ZOOM);
+    settle_host(&mut host, 12);
+    assert!(
+        host.program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .tools()
+            .browser_image_preview_open()
+            .get_untracked(),
+        "ImageViewer overlay must open when clicking BROWSER_IMAGE_ZOOM"
+    );
+    let (_, pixels_11b2, _) = capture_step(&mut host, &out_dir, "11b2-inspector-browser-zoom.png");
+    let diff_11b2 = pixel_diff(size_11b, &pixels_11b, &pixels_11b2, 2).expect("diff 11b2 vs 11b");
+    assert!(
+        diff_11b2.changed_pixels > 500,
+        "Opening ImageViewer zoom overlay must visibly change rendered pixels"
+    );
+    host.validate_accessibility(WindowId::PRIMARY)
+        .expect("accessibility tree on Browser ImageViewer zoom must satisfy NanaUI contract");
+
+    {
+        let program = host.program_mut();
+        let window = program
+            .windows
+            .get_mut(&WindowId::PRIMARY)
+            .expect("primary window");
+        program
+            .state
+            .inner
+            .close_browser_image_preview(WindowId::PRIMARY, window.document.context_mut())
+            .expect("close browser image preview");
+    }
+    settle_host(&mut host, 8);
+
+    click_registered_target(&mut host, target_ids::MORE_PANELS_MENU);
+    settle_host(&mut host, 8);
+    click_registered_target(&mut host, target_ids::TAB_SUBAGENTS);
+    settle_host(&mut host, 12);
+    let (_, _pixels_11c, _) = capture_step(&mut host, &out_dir, "11c-inspector-subagents.png");
+    host.validate_accessibility(WindowId::PRIMARY)
+        .expect("accessibility tree on Subagents inspector must satisfy NanaUI contract");
+
+    click_registered_target(&mut host, target_ids::SUBAGENTS_SUBTAB_TRAJECTORY);
+    settle_host(&mut host, 12);
+    let (_, _pixels_11d, _) = capture_step(
+        &mut host,
+        &out_dir,
+        "11d-inspector-subagents-trajectory.png",
+    );
+    host.validate_accessibility(WindowId::PRIMARY)
+        .expect("accessibility tree on Subagents trajectory must satisfy NanaUI contract");
+
     // h. Settings (Dark -> 外观 -> 浅色 Light theme)
     host.click_target(
         WindowId::PRIMARY,
@@ -2857,7 +3039,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .window_session(WindowId::PRIMARY)
             .expect("session");
         assert_eq!(
-            session.store.active_tab().get_untracked(),
+            session.store.shell().active_tab().get_untracked(),
             WorkbenchTab::Settings
         );
         let window = program
@@ -2917,7 +3099,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .inner
             .window_session(WindowId::PRIMARY)
             .expect("session");
-        assert_eq!(session.store.theme_name().get_untracked(), "light");
+        assert_eq!(session.store.shell().theme_name().get_untracked(), "light");
     }
     let (_, pixels_13, stats_13) = capture_step(&mut host, &out_dir, "13-settings-light.png");
     host.validate_accessibility(WindowId::PRIMARY)
@@ -2950,13 +3132,13 @@ fn offscreen_snapshots_stage1_components_in_light_and_dark_themes() {
 
     // Case 1: Long Diff inside DiffView without nested ScrollView
     let mut long_diff_store = populated_sample_store();
-    long_diff_store.active_tab = crate::store::WorkbenchTab::Diff;
-    long_diff_store.inspector_visible = true;
-    long_diff_store.inspector_width_px = 640;
-    long_diff_store.active_right_panel = crate::store::WorkbenchTab::Diff;
-    long_diff_store.git_is_repo = true;
-    long_diff_store.git_branch = String::from("feat/stage1");
-    long_diff_store.git_entries = vec![crate::store::GitStatusEntryRow {
+    long_diff_store.shell.active_tab = crate::store::WorkbenchTab::Diff;
+    long_diff_store.shell.inspector_visible = true;
+    long_diff_store.shell.inspector_width_px = 640;
+    long_diff_store.shell.active_right_panel = crate::store::WorkbenchTab::Diff;
+    long_diff_store.tools.git_is_repo = true;
+    long_diff_store.tools.git_branch = String::from("feat/stage1");
+    long_diff_store.tools.git_entries = vec![crate::store::GitStatusEntryRow {
         id: String::from("unstaged:src/diff_target.rs"),
         bucket: String::from("Unstaged"),
         path: String::from("src/diff_target.rs"),
@@ -2993,7 +3175,7 @@ fn offscreen_snapshots_stage1_components_in_light_and_dark_themes() {
             text: format!("verify_invariant({i});"),
         })
         .collect();
-    long_diff_store.diff_files = vec![crate::store::DiffFileRow {
+    long_diff_store.tools.diff_files = vec![crate::store::DiffFileRow {
         path: String::from("src/diff_target.rs"),
         is_binary: false,
         hunk_count: 2,
@@ -3013,25 +3195,25 @@ fn offscreen_snapshots_stage1_components_in_light_and_dark_themes() {
 
     // Case 2: Files readonly/truncated TextArea + LSP Diagnostics
     let mut files_diag_store = populated_sample_store();
-    files_diag_store.active_tab = crate::store::WorkbenchTab::Files;
-    files_diag_store.inspector_visible = true;
-    files_diag_store.inspector_width_px = 640;
-    files_diag_store.active_right_panel = crate::store::WorkbenchTab::Files;
-    files_diag_store.workspace_files = vec![crate::store::WorkspaceFileEntryRow {
+    files_diag_store.shell.active_tab = crate::store::WorkbenchTab::Files;
+    files_diag_store.shell.inspector_visible = true;
+    files_diag_store.shell.inspector_width_px = 640;
+    files_diag_store.shell.active_right_panel = crate::store::WorkbenchTab::Files;
+    files_diag_store.tools.workspace_files = vec![crate::store::WorkspaceFileEntryRow {
         path: String::from("src/main.rs"),
         name: String::from("main.rs"),
         parent_path: String::new(),
         is_dir: false,
         depth: 0,
     }];
-    files_diag_store.selected_file_path = String::from("src/main.rs");
-    files_diag_store.selected_file_language = String::from("rust");
-    files_diag_store.selected_file_readonly = true;
-    files_diag_store.selected_file_truncated = true;
-    files_diag_store.selected_file_content = String::from(
+    files_diag_store.tools.selected_file_path = String::from("src/main.rs");
+    files_diag_store.tools.selected_file_language = String::from("rust");
+    files_diag_store.tools.selected_file_readonly = true;
+    files_diag_store.tools.selected_file_truncated = true;
+    files_diag_store.tools.selected_file_content = String::from(
         "fn main() {\n    let broken_symbol = missing_fn();\n    let warning_val = 42;\n}\n",
     );
-    files_diag_store.lsp_diagnostics = vec![
+    files_diag_store.tools.lsp_diagnostics = vec![
         crate::store::LspDiagnosticRow {
             path: String::from("src/main.rs"),
             line: 2,
@@ -3050,13 +3232,12 @@ fn offscreen_snapshots_stage1_components_in_light_and_dark_themes() {
 
     // Case 3: AskUser + Streaming NativeMarkdown + Composer Autocomplete Popover
     let mut conv_store = populated_sample_store();
-    conv_store.is_generating = true;
-    conv_store.generating_task_id = String::from("task-demo");
-    conv_store.streaming_reply_text =
+    conv_store.conversation.is_generating = true;
+    conv_store.conversation.generating_task_id = String::from("task-demo");
+    conv_store.conversation.streaming_reply_text =
         String::from("## 正在生成方案\n\n- 保持 `NativeMarkdown` 节点稳定\n- 选择下方选项继续");
-    conv_store.draft_prompt = String::from("/");
-    conv_store.composer_popup_selected = 1;
-    conv_store.pending_ask_users = vec![crate::store::AskUserCardRow {
+    conv_store.conversation.draft_prompt = String::from("/");
+    conv_store.conversation.pending_ask_users = vec![crate::store::AskUserCardRow {
         session_id: String::from("sess-1"),
         turn_id: String::from("turn-1"),
         version: 1,
@@ -3081,26 +3262,44 @@ fn offscreen_snapshots_stage1_components_in_light_and_dark_themes() {
             allow_free_text: true,
         }],
     }];
-    conv_store.ask_user_selected = vec![String::from("ask-stage1::q1::check")];
+    conv_store.conversation.ask_user_selected = vec![String::from("ask-stage1::q1::check")];
 
     // Case 4: Terminal ANSI 16 colors in Light & Dark themes
     let mut term_ansi_store = populated_sample_store();
-    term_ansi_store.active_tab = crate::store::WorkbenchTab::Terminal;
-    term_ansi_store.inspector_visible = true;
-    term_ansi_store.inspector_width_px = 640;
-    term_ansi_store.active_right_panel = crate::store::WorkbenchTab::Terminal;
-    term_ansi_store.terminal_subtab = String::from("interactive");
-    term_ansi_store.pty_tabs = vec![crate::store::PtyTabRow {
+    term_ansi_store.shell.active_tab = crate::store::WorkbenchTab::Terminal;
+    term_ansi_store.shell.inspector_visible = true;
+    term_ansi_store.shell.inspector_width_px = 640;
+    term_ansi_store.shell.active_right_panel = crate::store::WorkbenchTab::Terminal;
+    term_ansi_store.tools.terminal_subtab = String::from("interactive");
+    term_ansi_store.tools.pty_tabs = vec![crate::store::PtyTabRow {
         session_id: String::from("pty-ansi"),
         title: String::from("ansi-palette"),
         cwd: String::from("G:\\LiliaCode"),
         shell: String::from("pwsh.exe"),
         alive: true,
     }];
-    term_ansi_store.active_pty_id = String::from("pty-ansi");
-    term_ansi_store.pty_output_text = String::from(
-        "\x1b[30mBLK \x1b[31mRED \x1b[32mGRN \x1b[33mYLW \x1b[34mBLU \x1b[35mMAG \x1b[36mCYN \x1b[37mWHT\x1b[0m\r\n\
-         \x1b[90mBBLK \x1b[91mBRED \x1b[92mBGRN \x1b[93mBYLW \x1b[94mBBLU \x1b[95mBMAG \x1b[96mBCYN \x1b[97mBWHT\x1b[0m\r\n",
+    term_ansi_store.tools.active_pty_id = String::from("pty-ansi");
+    term_ansi_store.tools.pty_screen = super::sample_grid_snapshot(
+        80,
+        24,
+        &[
+            (0, 0, "BLK ", lilia_contracts::TerminalCellColor::Indexed(0)),
+            (0, 4, "RED ", lilia_contracts::TerminalCellColor::Indexed(1)),
+            (0, 8, "GRN ", lilia_contracts::TerminalCellColor::Indexed(2)),
+            (0, 12, "YLW ", lilia_contracts::TerminalCellColor::Indexed(3)),
+            (0, 16, "BLU ", lilia_contracts::TerminalCellColor::Indexed(4)),
+            (0, 20, "MAG ", lilia_contracts::TerminalCellColor::Indexed(5)),
+            (0, 24, "CYN ", lilia_contracts::TerminalCellColor::Indexed(6)),
+            (0, 28, "WHT", lilia_contracts::TerminalCellColor::Indexed(7)),
+            (1, 0, "BBLK ", lilia_contracts::TerminalCellColor::Indexed(8)),
+            (1, 5, "BRED ", lilia_contracts::TerminalCellColor::Indexed(9)),
+            (1, 10, "BGRN ", lilia_contracts::TerminalCellColor::Indexed(10)),
+            (1, 15, "BYLW ", lilia_contracts::TerminalCellColor::Indexed(11)),
+            (1, 20, "BBLU ", lilia_contracts::TerminalCellColor::Indexed(12)),
+            (1, 25, "BMAG ", lilia_contracts::TerminalCellColor::Indexed(13)),
+            (1, 30, "BCYN ", lilia_contracts::TerminalCellColor::Indexed(14)),
+            (1, 35, "BWHT", lilia_contracts::TerminalCellColor::Indexed(15)),
+        ],
     );
 
     let cases = [
@@ -3127,7 +3326,7 @@ fn offscreen_snapshots_stage1_components_in_light_and_dark_themes() {
                 .expect("install theme");
             let mut shaper = NanaTextShaper::default();
             let mut themed = base_store.clone();
-            themed.theme_name = theme_name.to_owned();
+            themed.shell.theme_name = theme_name.to_owned();
             let (_mounted, _store) =
                 mount_workbench_view(document.context_mut(), doc_id, themed).expect("mount");
             let viewport = LayoutViewport::new(size.width as f32, size.height as f32);
@@ -3200,15 +3399,15 @@ fn stage2_offscreen_snapshots_light_and_dark_all_pass() {
 
     // Case 1: Settings WebSearch (Select control + SettingsGroup::footer)
     let mut web_search_store = populated_sample_store();
-    web_search_store.active_tab = crate::store::WorkbenchTab::Settings;
-    web_search_store.active_settings_section = crate::store::SettingsSection::WebSearch;
-    web_search_store.web_search_provider = String::from("tavily");
+    web_search_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
+    web_search_store.settings.active_settings_section = crate::store::SettingsSection::WebSearch;
+    web_search_store.settings.web_search_provider = String::from("tavily");
 
     // Case 2: Settings Automations (NumberInput unit, TextArea, Switch a11y, footer)
     let mut auto_store = populated_sample_store();
-    auto_store.active_tab = crate::store::WorkbenchTab::Settings;
-    auto_store.active_settings_section = crate::store::SettingsSection::Automations;
-    auto_store.automations.push(crate::store::AutomationItemRow {
+    auto_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
+    auto_store.settings.active_settings_section = crate::store::SettingsSection::Automations;
+    auto_store.settings.automations.push(crate::store::AutomationItemRow {
         id: String::from("auto-stage2"),
         name: String::from("每日质量巡检"),
         prompt: String::from("运行 cargo xtask verify 并汇报结果"),
@@ -3219,32 +3418,32 @@ fn stage2_offscreen_snapshots_light_and_dark_all_pass() {
 
     // Case 3: Sidebar AncestorActive + Flat Composer TextArea + InteractionRequestCard
     let mut conv_stage2 = populated_sample_store();
-    conv_stage2.sidebar_visible = true;
-    conv_stage2.projects = vec![crate::store::ProjectRow {
+    conv_stage2.shell.sidebar_visible = true;
+    conv_stage2.shell.projects = vec![crate::store::ProjectRow {
         id: String::from("proj-demo"),
         name: String::from("LiliaCode"),
         workspace_path: String::from("G:\\LiliaCode"),
     }];
-    conv_stage2.tasks = vec![crate::store::TaskRow {
+    conv_stage2.shell.tasks = vec![crate::store::TaskRow {
         id: String::from("task-demo"),
         project_id: String::from("proj-demo"),
         title: String::from("Stage 2 Alignment"),
         status: String::from("idle"),
     }];
-    conv_stage2.active_project_id = String::from("proj-demo");
-    conv_stage2.active_task_id = String::from("task-demo");
-    conv_stage2.draft_prompt = String::from("检查扁平化输入框与无重复标题卡片");
+    conv_stage2.shell.active_project_id = String::from("proj-demo");
+    conv_stage2.shell.active_task_id = String::from("task-demo");
+    conv_stage2.conversation.draft_prompt = String::from("检查扁平化输入框与无重复标题卡片");
 
     // Case 4: ConfirmDialog + Toast visible
     let mut modal_store = populated_sample_store();
-    modal_store.confirm_open = true;
-    modal_store.confirm_title = String::from("确认删除会话");
-    modal_store.confirm_message = String::from("删除后将移除本地会话记录。");
-    modal_store.confirm_action_label = String::from("删除会话");
-    modal_store.confirm_danger = true;
-    modal_store.toast_visible = true;
-    modal_store.toast_tone = String::from("warning");
-    modal_store.toast_message = String::from("请确认危险操作");
+    modal_store.shell.confirm_open = true;
+    modal_store.shell.confirm_title = String::from("确认删除会话");
+    modal_store.shell.confirm_message = String::from("删除后将移除本地会话记录。");
+    modal_store.shell.confirm_action_label = String::from("删除会话");
+    modal_store.shell.confirm_danger = true;
+    modal_store.shell.toast_visible = true;
+    modal_store.shell.toast_tone = String::from("warning");
+    modal_store.shell.toast_message = String::from("请确认危险操作");
 
     let cases = [
         ("stage2-settings-websearch", web_search_store),
@@ -3270,7 +3469,7 @@ fn stage2_offscreen_snapshots_light_and_dark_all_pass() {
                 .expect("install theme");
             let mut shaper = NanaTextShaper::default();
             let mut themed = base_store.clone();
-            themed.theme_name = theme_name.to_owned();
+            themed.shell.theme_name = theme_name.to_owned();
             let (_mounted, _store) =
                 mount_workbench_view(document.context_mut(), doc_id, themed).expect("mount");
             let viewport = LayoutViewport::new(size.width as f32, size.height as f32);
@@ -3361,31 +3560,41 @@ fn stage3_offscreen_snapshots_light_and_dark_all_pass() {
     }
     std::fs::write(
         &sample_png_path,
-        crate::composer::encode_rgba_png(snap_w, snap_h, &snap_rgba)
+        lilia_platform::clipboard::encode_rgba_png(snap_w, snap_h, &snap_rgba)
             .expect("encode stage3 preview png"),
     )
     .expect("write sample browser png");
-    let (browser_data_uri, browser_paint_key) =
-        crate::app::load_snapshot_data_uri(&sample_png_str).expect("load sample browser png");
+    let stage3_host_textures = nana_ui::HostTextureRegistry::new();
+    let stage3_gpu_renderers = snapshots.default_gpu_renderers();
+    let stage3_browser_slot = String::from("lilia.browser.preview.stage3");
+    snapshots
+        .upload_rgba8_texture(
+            &stage3_host_textures,
+            stage3_browser_slot.clone(),
+            snap_w,
+            snap_h,
+            nana_ui::HostTextureRgba8Format::SrgbStraight,
+            &snap_rgba,
+        )
+        .expect("upload stage3 browser rgba8");
 
     // Case 1: CommandPalette active over populated workbench
     let mut palette_store = populated_sample_store();
-    palette_store.command_palette_open = true;
+    palette_store.shell.command_palette_open = true;
 
     // Case 2: Browser view with snapshot preview + Chinese host request
     let mut browser_store = populated_sample_store();
-    browser_store.active_tab = crate::store::WorkbenchTab::Browser;
-    browser_store.inspector_visible = true;
-    browser_store.inspector_width_px = 680;
-    browser_store.active_right_panel = crate::store::WorkbenchTab::Browser;
-    browser_store.browser_available = true;
-    browser_store.browser_address_input = String::from("https://example.org/docs");
-    browser_store.active_browser_tab_key = String::from("proj-demo:task-demo:tab-1");
-    browser_store.browser_page_excerpt = String::from("示例页面正文摘录");
-    browser_store.browser_viewport_screenshot = sample_png_str.clone();
-    browser_store.browser_viewport_data_uri = browser_data_uri.to_string();
-    browser_store.browser_viewport_paint_key = browser_paint_key;
-    browser_store.browser_tabs = vec![crate::store::BrowserTabRow {
+    browser_store.shell.active_tab = crate::store::WorkbenchTab::Browser;
+    browser_store.shell.inspector_visible = true;
+    browser_store.shell.inspector_width_px = 680;
+    browser_store.shell.active_right_panel = crate::store::WorkbenchTab::Browser;
+    browser_store.tools.browser_available = true;
+    browser_store.tools.browser_address_input = String::from("https://example.org/docs");
+    browser_store.tools.active_browser_tab_key = String::from("proj-demo:task-demo:tab-1");
+    browser_store.tools.browser_page_excerpt = String::from("示例页面正文摘录");
+    browser_store.tools.browser_viewport_slot = stage3_browser_slot;
+    browser_store.tools.browser_viewport_size = Some((snap_w, snap_h));
+    browser_store.tools.browser_tabs = vec![crate::store::BrowserTabRow {
         key: String::from("proj-demo:task-demo:tab-1"),
         project_id: String::from("proj-demo"),
         task_id: String::from("task-demo"),
@@ -3400,7 +3609,7 @@ fn stage3_offscreen_snapshots_light_and_dark_all_pass() {
         targets: Vec::new(),
         screenshot_artifact: sample_png_str,
     }];
-    browser_store.browser_host_requests = vec![crate::store::BrowserHostRequestRow {
+    browser_store.tools.browser_host_requests = vec![crate::store::BrowserHostRequestRow {
         id: 1,
         scope_label: String::from("proj-demo:task-demo:tab-1"),
         kind_label: String::from("下载"),
@@ -3431,7 +3640,7 @@ fn stage3_offscreen_snapshots_light_and_dark_all_pass() {
                 .expect("install theme");
             let mut shaper = NanaTextShaper::default();
             let mut themed = base_store.clone();
-            themed.theme_name = theme_name.to_owned();
+            themed.shell.theme_name = theme_name.to_owned();
             let handles = crate::view::mount_workbench_view_with_handles(
                 document.context_mut(),
                 doc_id,
@@ -3497,14 +3706,20 @@ fn stage3_offscreen_snapshots_light_and_dark_all_pass() {
                     document.scene(),
                     size,
                     clear,
-                    None,
-                    None,
+                    Some(&stage3_host_textures),
+                    Some(&stage3_gpu_renderers),
                 )
                 .expect("write Stage 3 snapshot PNG");
                 assert!(written.is_file());
             }
             let image = snapshots
-                .paint_image(document.scene(), size, clear, None, None)
+                .paint_image(
+                    document.scene(),
+                    size,
+                    clear,
+                    Some(&stage3_host_textures),
+                    Some(&stage3_gpu_renderers),
+                )
                 .expect("paint Stage 3 snapshot");
             let pixels = image.pixels();
             assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);

@@ -15,7 +15,7 @@ pub mod tray;
 
 mod error;
 
-pub use clipboard::ClipboardImage;
+pub use clipboard::{ClipboardImage, encode_rgba_png};
 pub use credential::{
     CredentialEntry, DEFAULT_CREDENTIAL_SERVICE, delete_secret, has_secret, read_secret,
     store_secret,

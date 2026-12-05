@@ -1,0 +1,1139 @@
+use lilia_harness::{
+    HarnessError, LiliaHarnessRuntime, LiliaMode, LiliaProfileSpec, LiliaProviderProfile,
+    NamedCustomProfile, ProviderConnectionTestResult, WebSearchConfig, WebSearchProviderKind,
+    default_credential_key_for_provider, delete_search_api_key, test_provider_connection,
+};
+use nana_ui::RuntimeProgramContext;
+use nana_ui::runtime::AppContext;
+use nana_ui::runtime::view::{Store, StorePath};
+use nana_ui_platform::WindowId;
+
+use crate::app::{DesktopError, LiliaDesktopApp};
+use crate::messages::{DesktopMessage, ProvidersSyncPayload, SettingsMsg};
+use crate::store::{
+    ConversationStoreStoreFields, CustomProfileRow, ProviderTestStatus, SettingsStoreStoreFields,
+    WebSearchSettingsState, WorkbenchStore, WorkbenchStoreStoreFields,
+    detected_env_rows_from_harness, provider_rows_from_profiles,
+};
+
+impl LiliaDesktopApp {
+    pub fn save_provider_profile(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let settings = store.settings();
+        let id = settings.draft_provider_id().get_untracked();
+        let trimmed_id = id.trim().to_owned();
+        if trimmed_id.is_empty() {
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "请输入模型服务标识",
+            ))));
+        }
+        let protocol_family = settings.draft_protocol_family().get_untracked();
+        let endpoint = settings.draft_endpoint().get_untracked();
+        let trimmed_endpoint = endpoint.trim();
+        if !(trimmed_endpoint.starts_with("http://") || trimmed_endpoint.starts_with("https://")) {
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "接口地址必须以 http:// 或 https:// 开头",
+            ))));
+        }
+        let model = settings.draft_model().get_untracked();
+        let api_key = settings.draft_api_key().get_untracked();
+        let trimmed_api_key = api_key.trim();
+        let editing_id = settings.editing_provider_id().get_untracked();
+        let editing_trimmed = editing_id.trim().to_owned();
+        let is_default = settings.draft_provider_is_default().get_untracked();
+        let protocol_owned = if protocol_family.trim().is_empty() {
+            String::from("openai.chat-completions")
+        } else {
+            protocol_family.trim().to_owned()
+        };
+        let endpoint_owned = endpoint.trim().to_owned();
+        let model_owned = model.trim().to_owned();
+        let api_key_owned = trimmed_api_key.to_owned();
+
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                let mut credential_key = if !editing_trimmed.is_empty() && trimmed_id == editing_trimmed {
+                    guard
+                        .list_provider_profiles()
+                        .ok()
+                        .and_then(|existing| {
+                            existing
+                                .into_iter()
+                                .find(|p| p.id == editing_trimmed)
+                                .map(|p| p.credential_key)
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                if credential_key.is_empty() && !api_key_owned.is_empty() {
+                    credential_key = default_credential_key_for_provider(&trimmed_id);
+                }
+                let profile = LiliaProviderProfile {
+                    id: trimmed_id.clone(),
+                    label: trimmed_id.clone(),
+                    protocol_family: protocol_owned,
+                    endpoint: endpoint_owned,
+                    model: model_owned,
+                    credential_key,
+                    is_default,
+                };
+                let res = guard.save_provider_profile_with_secret(
+                    profile,
+                    (!api_key_owned.is_empty()).then_some(api_key_owned.as_str()),
+                );
+                let payload = collect_providers_sync_payload(&guard).unwrap_or_else(|_| {
+                    ProvidersSyncPayload {
+                        rows: Vec::new(),
+                        env_rows: Vec::new(),
+                        provider_ready: false,
+                        web_search_cfg: None,
+                    }
+                });
+                drop(guard);
+                let msg = match res {
+                    Ok(_) => SettingsMsg::ProvidersSynced {
+                        payload: Box::new(payload),
+                        toast: Some(("success", format!("已保存模型服务 `{trimmed_id}`"))),
+                        reset_form: true,
+                        error: None,
+                    },
+                    Err(err) => SettingsMsg::ProvidersSynced {
+                        payload: Box::new(payload),
+                        toast: None,
+                        reset_form: false,
+                        error: Some(err.to_string()),
+                    },
+                };
+                dispatch_ctx.dispatch(msg.into());
+            });
+            return Ok(());
+        }
+
+        // Changing ID while editing must allocate a distinct credential key instead of overwriting the old profile's secret.
+        let mut credential_key = if !editing_trimmed.is_empty() && trimmed_id == editing_trimmed {
+            self.harness_read()
+                .list_provider_profiles()
+                .ok()
+                .and_then(|existing| {
+                    existing
+                        .into_iter()
+                        .find(|p| p.id == editing_trimmed)
+                        .map(|p| p.credential_key)
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if credential_key.is_empty() && !trimmed_api_key.is_empty() {
+            credential_key = default_credential_key_for_provider(&trimmed_id);
+        }
+
+        let profile = LiliaProviderProfile {
+            id: trimmed_id.clone(),
+            label: trimmed_id.clone(),
+            protocol_family: protocol_owned,
+            endpoint: endpoint_owned,
+            model: model_owned,
+            credential_key,
+            is_default,
+        };
+        let _saved = self.harness_read().save_provider_profile_with_secret(
+            profile,
+            (!trimmed_api_key.is_empty()).then_some(trimmed_api_key),
+        )?;
+
+        Self::clear_provider_draft_fields(store);
+        self.sync_providers(store)?;
+
+        self.show_toast(store, "success", format!("已保存模型服务 `{trimmed_id}`"));
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(in crate::app) fn clear_provider_draft_fields(store: Store<WorkbenchStore>) {
+        let settings = store.settings();
+        settings.draft_api_key().set(String::new());
+        settings.editing_provider_id().set(String::new());
+        settings.draft_provider_id().set(String::new());
+        settings
+            .draft_protocol_family()
+            .set(String::from("openai.chat-completions"));
+        settings.draft_endpoint().set(String::new());
+        settings.draft_model().set(String::new());
+        settings.draft_provider_is_default().set(false);
+        settings
+            .provider_test_state()
+            .set(ProviderTestStatus::Idle);
+    }
+
+    pub fn edit_provider_profile(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        provider_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let settings = store.settings();
+        let profiles = self.harness_read().list_provider_profiles()?;
+        let Some(profile) = profiles.into_iter().find(|p| p.id == provider_id) else {
+            return Ok(());
+        };
+        settings.editing_provider_id().set(profile.id.clone());
+        settings.draft_provider_id().set(profile.id);
+        settings
+            .draft_protocol_family()
+            .set(profile.protocol_family);
+        settings.draft_endpoint().set(profile.endpoint);
+        settings.draft_model().set(profile.model);
+        settings.draft_api_key().set(String::new());
+        settings
+            .draft_provider_is_default()
+            .set(profile.is_default);
+        settings
+            .provider_test_state()
+            .set(ProviderTestStatus::Idle);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn reset_provider_form(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        Self::clear_provider_draft_fields(store);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn delete_provider_profile(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        provider_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let reset_form = store.settings().editing_provider_id().get_untracked() == provider_id;
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
+            let harness = self.harness_arc();
+            let id_owned = provider_id.to_owned();
+            std::thread::spawn(move || {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                let res = guard.delete_provider_profile(&id_owned);
+                let payload = collect_providers_sync_payload(&guard).unwrap_or_else(|_| {
+                    ProvidersSyncPayload {
+                        rows: Vec::new(),
+                        env_rows: Vec::new(),
+                        provider_ready: false,
+                        web_search_cfg: None,
+                    }
+                });
+                drop(guard);
+                let msg = match res {
+                    Ok(_) => SettingsMsg::ProvidersSynced {
+                        payload: Box::new(payload),
+                        toast: Some(("info", format!("已删除模型服务 `{id_owned}`"))),
+                        reset_form,
+                        error: None,
+                    },
+                    Err(err) => SettingsMsg::ProvidersSynced {
+                        payload: Box::new(payload),
+                        toast: None,
+                        reset_form: false,
+                        error: Some(err.to_string()),
+                    },
+                };
+                dispatch_ctx.dispatch(msg.into());
+            });
+            return Ok(());
+        }
+        let _ = self.harness_read().delete_provider_profile(provider_id)?;
+        if reset_form {
+            Self::clear_provider_draft_fields(store);
+        }
+        self.sync_providers(store)?;
+        self.show_toast(store, "info", format!("已删除模型服务 `{provider_id}`"));
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn set_default_provider(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        provider_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
+            let harness = self.harness_arc();
+            let id_owned = provider_id.to_owned();
+            std::thread::spawn(move || {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                let res = guard.set_default_provider_profile(&id_owned);
+                let payload = collect_providers_sync_payload(&guard).unwrap_or_else(|_| {
+                    ProvidersSyncPayload {
+                        rows: Vec::new(),
+                        env_rows: Vec::new(),
+                        provider_ready: false,
+                        web_search_cfg: None,
+                    }
+                });
+                drop(guard);
+                let msg = match res {
+                    Ok(_) => SettingsMsg::ProvidersSynced {
+                        payload: Box::new(payload),
+                        toast: Some(("success", format!("已切换默认模型服务 `{id_owned}`"))),
+                        reset_form: false,
+                        error: None,
+                    },
+                    Err(err) => SettingsMsg::ProvidersSynced {
+                        payload: Box::new(payload),
+                        toast: None,
+                        reset_form: false,
+                        error: Some(err.to_string()),
+                    },
+                };
+                dispatch_ctx.dispatch(msg.into());
+            });
+            return Ok(());
+        }
+        let _ = self
+            .harness_read()
+            .set_default_provider_profile(provider_id)?;
+        self.sync_providers(store)?;
+        self.show_toast(
+            store,
+            "success",
+            format!("已切换默认模型服务 `{provider_id}`"),
+        );
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn import_env_provider(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        env_var: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
+            let harness = self.harness_arc();
+            let env_owned = env_var.to_owned();
+            std::thread::spawn(move || {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                let res = guard.import_env_provider(&env_owned);
+                let payload = collect_providers_sync_payload(&guard).unwrap_or_else(|_| {
+                    ProvidersSyncPayload {
+                        rows: Vec::new(),
+                        env_rows: Vec::new(),
+                        provider_ready: false,
+                        web_search_cfg: None,
+                    }
+                });
+                drop(guard);
+                let msg = match res {
+                    Ok(_) => SettingsMsg::ProvidersSynced {
+                        payload: Box::new(payload),
+                        toast: Some((
+                            "success",
+                            format!("已从 {env_owned} 导入凭据到钥匙串"),
+                        )),
+                        reset_form: false,
+                        error: None,
+                    },
+                    Err(err) => SettingsMsg::ProvidersSynced {
+                        payload: Box::new(payload),
+                        toast: None,
+                        reset_form: false,
+                        error: Some(err.to_string()),
+                    },
+                };
+                dispatch_ctx.dispatch(msg.into());
+            });
+            return Ok(());
+        }
+        let _ = self.harness_read().import_env_provider(env_var)?;
+        self.sync_providers(store)?;
+        self.show_toast(store, "success", format!("已从 {env_var} 导入凭据到钥匙串"));
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn apply_provider_preset(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        preset: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let settings = store.settings();
+        let (id, protocol, endpoint, model) = match preset {
+            "openai" => (
+                "openai-main",
+                "openai.chat-completions",
+                "https://api.openai.com/v1",
+                "gpt-4o-mini",
+            ),
+            "anthropic" => (
+                "anthropic-main",
+                "anthropic.messages",
+                "https://api.anthropic.com/v1",
+                "claude-sonnet-4-20250514",
+            ),
+            "deepseek" => (
+                "deepseek-main",
+                "openai.chat-completions",
+                "https://api.deepseek.com/v1",
+                "deepseek-chat",
+            ),
+            "ollama" => (
+                "ollama-local",
+                "openai.chat-completions",
+                "http://127.0.0.1:11434/v1",
+                "qwen2.5-coder:7b",
+            ),
+            _ => ("custom-provider", "openai.chat-completions", "", ""),
+        };
+        settings.editing_provider_id().set(String::new());
+        settings.draft_provider_id().set(id.to_owned());
+        settings.draft_protocol_family().set(protocol.to_owned());
+        settings.draft_endpoint().set(endpoint.to_owned());
+        settings.draft_model().set(model.to_owned());
+        settings.draft_api_key().set(String::new());
+        settings
+            .provider_test_state()
+            .set(ProviderTestStatus::Idle);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(in crate::app) fn sync_providers(
+        &self,
+        store: Store<WorkbenchStore>,
+    ) -> Result<(), DesktopError> {
+        let settings = store.settings();
+        let guard = self.harness_read();
+        let providers = guard.list_provider_profiles()?;
+        let rows = provider_rows_from_profiles(&providers);
+        if settings.providers().get_untracked() != rows {
+            settings.providers().set(rows);
+        }
+        let env_rows = detected_env_rows_from_harness(&guard.detect_env_providers());
+        if settings.detected_env_providers().get_untracked() != env_rows {
+            settings.detected_env_providers().set(env_rows);
+        }
+        let provider_ready = guard.has_registered_provider();
+        if settings.provider_ready().get_untracked() != provider_ready {
+            settings.provider_ready().set(provider_ready);
+        }
+        Ok(())
+    }
+
+    pub(in crate::app) fn start_test_provider_connection(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        target_id: Option<String>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let settings = store.settings();
+        let (profile, secret_override, label) = if let Some(id) = target_id {
+            let profiles = self.harness_read().list_provider_profiles()?;
+            let Some(found) = profiles.into_iter().find(|p| p.id == id) else {
+                return Err(DesktopError::Harness(HarnessError::Agent(format!(
+                    "未找到模型服务 `{id}`"
+                ))));
+            };
+            let label = found.label.clone();
+            (found, None, label)
+        } else {
+            let id = settings.draft_provider_id().get_untracked().trim().to_owned();
+            let protocol_family = settings
+                .draft_protocol_family()
+                .get_untracked()
+                .trim()
+                .to_owned();
+            let endpoint = settings.draft_endpoint().get_untracked().trim().to_owned();
+            let model = settings.draft_model().get_untracked().trim().to_owned();
+            let editing_id = settings.editing_provider_id().get_untracked();
+            let editing_trimmed = editing_id.trim();
+            let credential_key = if !editing_trimmed.is_empty() && id == editing_trimmed {
+                self.harness_read()
+                    .list_provider_profiles()
+                    .ok()
+                    .and_then(|existing| {
+                        existing
+                            .into_iter()
+                            .find(|p| p.id == editing_trimmed)
+                            .map(|p| p.credential_key)
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let api_key = settings.draft_api_key().get_untracked();
+            let secret_override = (!api_key.trim().is_empty()).then(|| api_key.trim().to_owned());
+            let label = if id.is_empty() {
+                String::from("当前配置")
+            } else {
+                id.clone()
+            };
+            let profile = LiliaProviderProfile {
+                id: if id.is_empty() {
+                    String::from("draft")
+                } else {
+                    id
+                },
+                label: label.clone(),
+                protocol_family: if protocol_family.is_empty() {
+                    String::from("openai.chat-completions")
+                } else {
+                    protocol_family
+                },
+                endpoint,
+                model: if model.is_empty() {
+                    String::from("default")
+                } else {
+                    model
+                },
+                credential_key,
+                is_default: false,
+            };
+            (profile, secret_override, label)
+        };
+
+        settings
+            .provider_test_state()
+            .set(ProviderTestStatus::Testing(format!("正在测试 `{label}` 连接...")));
+        cx.flush_reactive()?;
+
+        let dispatch_ctx = context.clone();
+        std::thread::spawn(move || {
+            let result = match test_provider_connection(&profile, secret_override.as_deref()) {
+                Ok(res) => res,
+                Err(err) => ProviderConnectionTestResult {
+                    ok: false,
+                    latency_ms: 0,
+                    status_code: None,
+                    message: err.to_string(),
+                },
+            };
+            dispatch_ctx.dispatch(SettingsMsg::ProviderConnectionTested { label, result }.into());
+        });
+        Ok(())
+    }
+
+    pub(in crate::app) fn handle_provider_connection_tested(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        label: &str,
+        result: ProviderConnectionTestResult,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let summary = format!("{label}: {}", result.message);
+        store.settings().provider_test_state().set(if result.ok {
+            ProviderTestStatus::Ok(summary.clone())
+        } else {
+            ProviderTestStatus::Err(summary.clone())
+        });
+        self.show_toast(
+            store,
+            if result.ok { "success" } else { "warning" },
+            summary,
+        );
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(in crate::app) fn load_web_search_settings_state(&self) -> WebSearchSettingsState {
+        let guard = self.harness_read();
+        let cfg = guard.load_web_search_config().unwrap_or_default();
+        let has_api_key = guard.has_web_search_api_key(&cfg);
+        WebSearchSettingsState {
+            provider: cfg.provider.as_str().to_owned(),
+            endpoint_override: cfg.endpoint_override.unwrap_or_default(),
+            max_results: cfg.max_results,
+            has_api_key,
+        }
+    }
+
+    pub(in crate::app) fn sync_web_search(&self, store: Store<WorkbenchStore>) {
+        let cfg = self.load_web_search_settings_state();
+        let settings = store.settings();
+        if settings.web_search_provider().get_untracked() != cfg.provider {
+            settings.web_search_provider().set(cfg.provider);
+        }
+        if settings.web_search_endpoint().get_untracked() != cfg.endpoint_override {
+            settings.web_search_endpoint().set(cfg.endpoint_override);
+        }
+        let max_str = cfg.max_results.to_string();
+        if settings.web_search_max_results().get_untracked() != max_str {
+            settings.web_search_max_results().set(max_str);
+        }
+        if settings.web_search_has_key().get_untracked() != cfg.has_api_key {
+            settings.web_search_has_key().set(cfg.has_api_key);
+        }
+    }
+
+    pub fn select_web_search_provider(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        provider: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let settings = session.store.settings();
+        let provider_kind = WebSearchProviderKind::from_str_id(provider).ok_or_else(|| {
+            DesktopError::Harness(HarnessError::Agent(format!(
+                "不支持的搜索提供方: {provider}"
+            )))
+        })?;
+        let guard = self.harness_read();
+        let mut cfg = guard.load_web_search_config().unwrap_or_default();
+        if cfg.provider != provider_kind {
+            cfg.provider = provider_kind;
+            cfg.credential_key = None;
+        }
+        let has_key = guard.has_web_search_api_key(&cfg);
+        drop(guard);
+        settings
+            .web_search_provider()
+            .set(provider_kind.as_str().to_owned());
+        settings.web_search_has_key().set(has_key);
+        settings.web_search_api_key().set(String::new());
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn save_web_search_config_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let settings = store.settings();
+        let provider_raw = settings.web_search_provider().get_untracked();
+        let endpoint = settings.web_search_endpoint().get_untracked();
+        let max_results_raw = settings.web_search_max_results().get_untracked();
+        let api_key = settings.web_search_api_key().get_untracked();
+
+        let provider_kind = WebSearchProviderKind::from_str_id(&provider_raw).ok_or_else(|| {
+            DesktopError::Harness(HarnessError::Agent(format!(
+                "不支持的搜索提供方: {provider_raw}"
+            )))
+        })?;
+        let trimmed_endpoint = endpoint.trim();
+        if !trimmed_endpoint.is_empty()
+            && !(trimmed_endpoint.starts_with("http://") || trimmed_endpoint.starts_with("https://"))
+        {
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "自定义搜索地址必须以 http:// 或 https:// 开头",
+            ))));
+        }
+        let max_results = max_results_raw
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| {
+                DesktopError::Harness(HarnessError::Agent(String::from(
+                    "最大结果数必须为 1 到 20 之间的整数",
+                )))
+            })?
+            .clamp(1, 20);
+        let endpoint_override = (!trimmed_endpoint.is_empty()).then(|| trimmed_endpoint.to_owned());
+        let cfg = WebSearchConfig {
+            provider: provider_kind,
+            credential_key: None,
+            endpoint_override,
+            max_results,
+            timeout_ms: WebSearchConfig::default().timeout_ms,
+        };
+
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
+            let harness = self.harness_arc();
+            let api_key_owned = (!api_key.trim().is_empty()).then_some(api_key);
+            std::thread::spawn(move || {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                let res = guard.save_web_search_config(cfg, api_key_owned.as_deref());
+                let payload = collect_providers_sync_payload(&guard).unwrap_or_else(|_| {
+                    ProvidersSyncPayload {
+                        rows: Vec::new(),
+                        env_rows: Vec::new(),
+                        provider_ready: false,
+                        web_search_cfg: None,
+                    }
+                });
+                drop(guard);
+                let msg = match res {
+                    Ok(_) => SettingsMsg::ProvidersSynced {
+                        payload: Box::new(payload),
+                        toast: Some(("success", String::from("已保存联网搜索配置并更新引擎"))),
+                        reset_form: false,
+                        error: None,
+                    },
+                    Err(err) => SettingsMsg::ProvidersSynced {
+                        payload: Box::new(payload),
+                        toast: None,
+                        reset_form: false,
+                        error: Some(err.to_string()),
+                    },
+                };
+                dispatch_ctx.dispatch(msg.into());
+            });
+            return Ok(());
+        }
+
+        let guard = self.harness_read();
+        let saved = guard.save_web_search_config(
+            cfg,
+            (!api_key.trim().is_empty()).then_some(api_key.as_str()),
+        )?;
+        let has_key = guard.has_web_search_api_key(&saved);
+        drop(guard);
+
+        settings.web_search_api_key().set(String::new());
+        settings
+            .web_search_provider()
+            .set(saved.provider.as_str().to_owned());
+        settings
+            .web_search_endpoint()
+            .set(saved.endpoint_override.unwrap_or_default());
+        settings
+            .web_search_max_results()
+            .set(saved.max_results.to_string());
+        settings.web_search_has_key().set(has_key);
+        self.show_toast(store, "success", "已保存联网搜索配置并更新引擎");
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn clear_web_search_api_key(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let settings = store.settings();
+        let provider_raw = settings.web_search_provider().get_untracked();
+        let provider_kind = WebSearchProviderKind::from_str_id(&provider_raw).ok_or_else(|| {
+            DesktopError::Harness(HarnessError::Agent(format!(
+                "不支持的搜索提供方: {provider_raw}"
+            )))
+        })?;
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                let saved_cfg = guard.load_web_search_config().unwrap_or_default();
+                let cred_key = resolve_search_credential_key(&saved_cfg, provider_kind);
+                let res = cred_key
+                    .as_deref()
+                    .map(delete_search_api_key)
+                    .transpose()
+                    .map_err(|err| err.to_string());
+                let payload = collect_providers_sync_payload(&guard).unwrap_or_else(|_| {
+                    ProvidersSyncPayload {
+                        rows: Vec::new(),
+                        env_rows: Vec::new(),
+                        provider_ready: false,
+                        web_search_cfg: None,
+                    }
+                });
+                drop(guard);
+                let msg = match res {
+                    Ok(_) => SettingsMsg::ProvidersSynced {
+                        payload: Box::new(payload),
+                        toast: Some(("info", String::from("已清除联网搜索凭据"))),
+                        reset_form: false,
+                        error: None,
+                    },
+                    Err(err) => SettingsMsg::ProvidersSynced {
+                        payload: Box::new(payload),
+                        toast: None,
+                        reset_form: false,
+                        error: Some(err),
+                    },
+                };
+                dispatch_ctx.dispatch(msg.into());
+            });
+            return Ok(());
+        }
+        let saved_cfg = self
+            .harness_read()
+            .load_web_search_config()
+            .unwrap_or_default();
+        let cred_key = resolve_search_credential_key(&saved_cfg, provider_kind);
+        if let Some(key) = cred_key {
+            delete_search_api_key(&key)
+                .map_err(|err| DesktopError::Harness(HarnessError::Agent(err.to_string())))?;
+        }
+        settings.web_search_api_key().set(String::new());
+        settings.web_search_has_key().set(false);
+        self.show_toast(store, "info", "已清除联网搜索凭据");
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(in crate::app) fn sync_custom_profiles(&self, store: Store<WorkbenchStore>) {
+        let conv = store.conversation();
+        let guard = self.harness_read();
+        let active_profile_id = guard.active_profile_spec().profile_id.clone();
+        let active_name = active_profile_id
+            .strip_prefix("lilia.profile.custom.")
+            .unwrap_or_default()
+            .to_owned();
+        if conv.active_profile_name().get_untracked() != active_name {
+            conv.active_profile_name().set(active_name);
+        }
+        let rows: Vec<CustomProfileRow> = guard
+            .list_custom_profiles()
+            .map(|list| {
+                list.iter()
+                    .map(|p| custom_profile_row_from_named(p, &active_profile_id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if conv.custom_profiles().get_untracked() != rows {
+            conv.custom_profiles().set(rows);
+        }
+    }
+
+    fn reset_custom_profile_form(store: Store<WorkbenchStore>) {
+        let settings = store.settings();
+        settings.draft_editing_profile_name().set(String::new());
+        settings.draft_profile_name().set(String::new());
+        settings
+            .draft_profile_base_mode()
+            .set(String::from("standard"));
+        settings.draft_profile_model_id().set(String::new());
+        settings.draft_profile_instructions().set(String::new());
+    }
+
+    pub fn save_custom_profile_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let conv = store.conversation();
+        let settings = store.settings();
+        let name = settings.draft_profile_name().get_untracked();
+        let trimmed_name = name.trim().to_owned();
+        if trimmed_name.is_empty() {
+            return Err(DesktopError::Harness(HarnessError::Profile(String::from(
+                "请输入自定义配置名称",
+            ))));
+        }
+        let editing_name = settings.draft_editing_profile_name().get_untracked();
+        let editing_trimmed = editing_name.trim().to_owned();
+        let was_active = if !editing_trimmed.is_empty() {
+            conv.active_profile_name().get_untracked() == editing_trimmed
+        } else {
+            conv.active_profile_name().get_untracked() == trimmed_name
+        };
+
+        let base_mode = match settings
+            .draft_profile_base_mode()
+            .get_untracked()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "minimal" => LiliaMode::Minimal,
+            "code" => LiliaMode::Code,
+            "creator" => LiliaMode::Creator,
+            _ => LiliaMode::Standard,
+        };
+        let model_override = settings.draft_profile_model_id().get_untracked();
+        let instructions_raw = settings.draft_profile_instructions().get_untracked();
+
+        let mut spec = LiliaProfileSpec::default_for_mode(base_mode);
+        if !model_override.trim().is_empty() {
+            spec.model_id = model_override.trim().to_owned();
+        }
+        let custom_lines: Vec<String> = instructions_raw
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !custom_lines.is_empty() {
+            spec.system_instructions = custom_lines;
+        }
+        self.harness_read()
+            .save_custom_profile(&trimmed_name, &spec)?;
+        if !editing_trimmed.is_empty() && editing_trimmed != trimmed_name {
+            let _ = self.harness_read().delete_custom_profile(&editing_trimmed);
+        }
+        if was_active {
+            let activated = self
+                .harness_write()
+                .activate_custom_profile(&trimmed_name)?;
+            conv.active_mode()
+                .set(activated.mode.as_str().to_owned());
+            let _ = self.sync_runtime_introspection(store);
+        }
+
+        Self::reset_custom_profile_form(store);
+        self.sync_custom_profiles(store);
+        self.show_toast(
+            store,
+            "success",
+            format!("已保存自定义配置 `{trimmed_name}`"),
+        );
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn edit_custom_profile_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        name: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let settings = session.store.settings();
+        let spec = self.harness_read().load_custom_profile(name)?;
+        settings.draft_editing_profile_name().set(name.to_owned());
+        settings.draft_profile_name().set(name.to_owned());
+        settings
+            .draft_profile_base_mode()
+            .set(spec.mode.as_str().to_owned());
+        settings.draft_profile_model_id().set(spec.model_id);
+        settings
+            .draft_profile_instructions()
+            .set(spec.system_instructions.join("\n"));
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn cancel_edit_custom_profile_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        Self::reset_custom_profile_form(session.store);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn activate_custom_profile_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        name: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let spec = self.harness_write().activate_custom_profile(name)?;
+        store
+            .conversation()
+            .active_mode()
+            .set(spec.mode.as_str().to_owned());
+        self.sync_custom_profiles(store);
+        let _ = self.sync_runtime_introspection(store);
+        self.show_toast(store, "success", format!("已启用自定义配置 `{name}`"));
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn deactivate_custom_profile_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let target_mode = self.harness_read().active_profile_spec().mode;
+        self.harness_write().switch_mode(target_mode)?;
+        store
+            .conversation()
+            .active_mode()
+            .set(target_mode.as_str().to_owned());
+        self.sync_custom_profiles(store);
+        let _ = self.sync_runtime_introspection(store);
+        self.show_toast(store, "info", "已停用自定义配置，恢复内建模式");
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn delete_custom_profile_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        name: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let conv = store.conversation();
+        let settings = store.settings();
+        let was_active = conv.active_profile_name().get_untracked() == name;
+        self.harness_read().delete_custom_profile(name)?;
+        if was_active {
+            self.harness_write().switch_mode(LiliaMode::Standard)?;
+            conv.active_mode().set(String::from("standard"));
+        }
+        if settings.draft_editing_profile_name().get_untracked() == name
+            || settings.draft_profile_name().get_untracked() == name
+        {
+            Self::reset_custom_profile_form(store);
+        }
+        self.sync_custom_profiles(store);
+        let _ = self.sync_runtime_introspection(store);
+        self.show_toast(store, "info", format!("已删除自定义配置 `{name}`"));
+        cx.flush_reactive()?;
+        Ok(())
+    }
+}
+
+pub(in crate::app) fn custom_profile_row_from_named(
+    profile: &NamedCustomProfile,
+    active_profile_id: &str,
+) -> CustomProfileRow {
+    let instruction_preview = profile
+        .spec
+        .system_instructions
+        .first()
+        .cloned()
+        .unwrap_or_default();
+    CustomProfileRow {
+        name: profile.name.clone(),
+        base_mode: profile.spec.mode.as_str().to_owned(),
+        model_id: profile.spec.model_id.clone(),
+        instruction_preview,
+        is_active: profile.spec.profile_id == active_profile_id,
+    }
+}
+
+pub(in crate::app) fn collect_providers_sync_payload(
+    harness: &LiliaHarnessRuntime,
+) -> Result<ProvidersSyncPayload, String> {
+    let providers = harness
+        .list_provider_profiles()
+        .map_err(|err| err.to_string())?;
+    let rows = provider_rows_from_profiles(&providers);
+    let env_rows = detected_env_rows_from_harness(&harness.detect_env_providers());
+    let provider_ready = harness.has_registered_provider();
+    let cfg = harness.load_web_search_config().unwrap_or_default();
+    let has_key = harness.has_web_search_api_key(&cfg);
+    Ok(ProvidersSyncPayload {
+        rows,
+        env_rows,
+        provider_ready,
+        web_search_cfg: Some((
+            cfg.provider.as_str().to_owned(),
+            cfg.endpoint_override.unwrap_or_default(),
+            cfg.max_results.to_string(),
+            cfg.max_results as u32,
+            has_key,
+        )),
+    })
+}
+
+pub(in crate::app) fn apply_providers_sync_payload(
+    store: Store<WorkbenchStore>,
+    payload: ProvidersSyncPayload,
+) {
+    let settings = store.settings();
+    if settings.providers().get_untracked() != payload.rows {
+        settings.providers().set(payload.rows);
+    }
+    if settings.detected_env_providers().get_untracked() != payload.env_rows {
+        settings.detected_env_providers().set(payload.env_rows);
+    }
+    if settings.provider_ready().get_untracked() != payload.provider_ready {
+        settings.provider_ready().set(payload.provider_ready);
+    }
+    if let Some((provider, endpoint_override, max_str, _max_u32, has_key)) = payload.web_search_cfg
+    {
+        settings.web_search_api_key().set(String::new());
+        if settings.web_search_provider().get_untracked() != provider {
+            settings.web_search_provider().set(provider);
+        }
+        if settings.web_search_endpoint().get_untracked() != endpoint_override {
+            settings.web_search_endpoint().set(endpoint_override);
+        }
+        if settings.web_search_max_results().get_untracked() != max_str {
+            settings.web_search_max_results().set(max_str);
+        }
+        if settings.web_search_has_key().get_untracked() != has_key {
+            settings.web_search_has_key().set(has_key);
+        }
+    }
+}
+
+fn resolve_search_credential_key(
+    saved_cfg: &WebSearchConfig,
+    provider_kind: WebSearchProviderKind,
+) -> Option<String> {
+    if saved_cfg.provider == provider_kind {
+        saved_cfg
+            .credential_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned)
+            .or_else(|| provider_kind.default_credential_key().map(str::to_owned))
+    } else {
+        provider_kind.default_credential_key().map(str::to_owned)
+    }
+}

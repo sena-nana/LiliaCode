@@ -973,6 +973,28 @@ impl<'a> LiliaTaskBridge<'a> {
         self.engine.trajectory(binding.agent_session.as_str())
     }
 
+    pub fn task_timeline_projection(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<lilia_contracts::TimelineProjectionEvent>, HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        let bindings = self.product_store.list_bindings_for_task(task_id)?;
+        let Some(binding) = bindings.first() else {
+            return Ok(Vec::new());
+        };
+        let session = self.engine.get_session(binding.agent_session.as_str())?;
+        let trajectory = LiliaTrajectoryView::from_events(
+            binding.agent_session.as_str(),
+            &session.events,
+        );
+        Ok(crate::timeline_projection::project_trajectory_to_timeline_events(
+            task_id,
+            &binding.agent_session,
+            &session.messages,
+            Some(&trajectory),
+        ))
+    }
+
     pub fn task_events(&self, task_id: &TaskId) -> Result<Vec<AgentEventEnvelope>, HarnessError> {
         let _ = self.product_store.get_task(task_id)?;
         let bindings = self.product_store.list_bindings_for_task(task_id)?;

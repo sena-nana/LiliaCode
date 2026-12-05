@@ -1,0 +1,791 @@
+use std::sync::Arc;
+
+use nana_ui::icons_tabler as tabler;
+use nana_ui::runtime::view::{
+    IntoView, Store, StoreList, StorePath, callout, dynamic, group_row_on_line, segmented,
+    segmented_option, select, settings_group, settings_row, status_badge, switch, text,
+    text_input, when, widget,
+};
+use nana_ui::runtime::{
+    Activate, AlignSpec, LengthSpec, NumberChanged, NumberInput, SegmentedOptionChosen,
+    SelectChanged, SelectOption, SemanticColorRole, Stack, StatusTone, TextInput,
+};
+use nana_ui::theme::{SpacingRole, SpacingStep};
+
+use crate::messages::{PendingConfirmAction, SettingsMsg, ShellMsg};
+use crate::panels::outlined_item_card;
+use crate::store::{
+    ConversationStoreStoreFields, CustomProfileRowStoreFields, DetectedEnvProviderRowStoreFields,
+    ProviderProfileRowStoreFields, ProviderTestStatus, SettingsStoreStoreFields,
+    WorkbenchStore, WorkbenchStoreStoreFields, mode_label_zh,
+};
+use crate::target_ids::{self, bind_target, bind_target_dynamic};
+
+use super::{
+    danger_small_button, is_http_url, list_section_column, primary_small_button, reactive_tag,
+    section_heading, settings_empty_card, settings_footer_bar, settings_form_footer,
+    settings_item_header, settings_row_actions_bar, settings_section_column, subtle_small_button,
+};
+
+pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoView {
+    let settings = store.settings();
+    let presets = bind_target(
+        widget(
+            Stack::row(0.0)
+                .gap_step(SpacingRole::Buttons)
+                .wrap(true)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((
+            bind_target(
+                subtle_small_button("OpenAI"),
+                target_ids::SETTINGS_PRESET_OPENAI,
+            )
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ApplyProviderPreset("openai")));
+            }),
+            bind_target(
+                subtle_small_button("Anthropic"),
+                target_ids::SETTINGS_PRESET_ANTHROPIC,
+            )
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ApplyProviderPreset("anthropic")));
+            }),
+            bind_target(
+                subtle_small_button("DeepSeek"),
+                target_ids::SETTINGS_PRESET_DEEPSEEK,
+            )
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ApplyProviderPreset("deepseek")));
+            }),
+            bind_target(
+                subtle_small_button("Ollama 本地"),
+                target_ids::SETTINGS_PRESET_OLLAMA,
+            )
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ApplyProviderPreset("ollama")));
+            }),
+            bind_target(
+                subtle_small_button("自定义"),
+                target_ids::SETTINGS_PRESET_CUSTOM,
+            )
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ApplyProviderPreset("custom")));
+            }),
+        )),
+        target_ids::SETTINGS_PROVIDER_PRESETS,
+    );
+
+    let env_card = when(
+        move || !settings.detected_env_providers().is_empty(),
+        move || {
+            widget(list_section_column()).children((
+                section_heading("环境变量检测"),
+                settings
+                    .detected_env_providers()
+                    .keyed(|row| row.env_var.clone())
+                    .each(move |env_row| {
+                        let import_var = env_row.env_var().get_untracked();
+                        let target = format!(
+                            "{}{}",
+                            target_ids::SETTINGS_PROVIDER_IMPORT_ENV_PREFIX,
+                            import_var
+                        );
+                        widget(outlined_item_card(SpacingStep::Xs)).children(
+                            widget(
+                                Stack::bar(0.0)
+                                    .gap_step(SpacingStep::Sm)
+                                    .wrap(true)
+                                    .align(AlignSpec::Center)
+                                    .min_width(LengthSpec::Px(0.0)),
+                            )
+                            .children((
+                                widget(
+                                    Stack::column(0.0)
+                                        .gap_step(SpacingStep::Xxs)
+                                        .min_width(LengthSpec::Px(0.0)),
+                                )
+                                .children((
+                                    text(env_row.env_var())
+                                        .foreground(Some(SemanticColorRole::Text)),
+                                    text(move || {
+                                        format!(
+                                            "检测到 {} 环境变量，可直接导入钥匙串",
+                                            env_row.label().get()
+                                        )
+                                    })
+                                    .foreground(Some(SemanticColorRole::Muted)),
+                                )),
+                                widget(Stack::spacer()),
+                                bind_target_dynamic(subtle_small_button("导入到钥匙串"), target)
+                                    .on_cx(move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ImportEnvProvider(import_var.clone())));
+                                    }),
+                            )),
+                        )
+                    }),
+            ))
+        },
+    );
+
+    let status_and_preset_card = settings_group(
+        Some(String::from("当前状态与快速预设")),
+        vec![
+            group_row_on_line(
+                settings_row("服务状态").control(
+                    status_badge(move || {
+                        if settings.provider_ready().get() {
+                            Arc::from("已就绪")
+                        } else {
+                            Arc::from("未配置")
+                        }
+                    })
+                    .tone(move || {
+                        if settings.provider_ready().get() {
+                            StatusTone::Success
+                        } else {
+                            StatusTone::Warning
+                        }
+                    })
+                    .compact(true),
+                ),
+            ),
+            group_row_on_line(
+                settings_row("快速预设")
+                    .hint("选择模板可自动填入接口地址与默认模型")
+                    .stacked(true)
+                    .control(presets),
+            ),
+        ],
+    );
+
+    let provider_list = widget(list_section_column()).children((
+        section_heading("已保存的模型服务"),
+        settings_empty_card(
+            move || settings.providers().is_empty(),
+            "暂未配置模型服务",
+            "在下方新增或选择预设并保存，即可启用智能代理对话。",
+        ),
+        settings
+            .providers()
+            .keyed(|provider| provider.id.clone())
+            .each(move |provider| {
+                let id_val = provider.id().get_untracked();
+                let default_id = id_val.clone();
+                let edit_id = id_val.clone();
+                let test_id = id_val.clone();
+                let delete_id = id_val.clone();
+
+                let default_target =
+                    format!("{}{}", target_ids::SETTINGS_PROVIDER_DEFAULT_PREFIX, id_val);
+                let edit_target =
+                    format!("{}{}", target_ids::SETTINGS_PROVIDER_EDIT_PREFIX, id_val);
+                let test_target =
+                    format!("{}{}", target_ids::SETTINGS_PROVIDER_TEST_PREFIX, id_val);
+                let delete_target =
+                    format!("{}{}", target_ids::SETTINGS_PROVIDER_DELETE_PREFIX, id_val);
+
+                widget(outlined_item_card(SpacingStep::Xs)).children((
+                    widget(settings_item_header()).children((
+                        text(provider.id()).foreground(Some(SemanticColorRole::Text)),
+                        widget(Stack::spacer()),
+                        reactive_tag(move || provider.protocol_family().get()),
+                        status_badge(move || {
+                            if provider.has_credential().get() {
+                                Arc::from("已配置密钥")
+                            } else if provider.is_local_keyless().get() {
+                                Arc::from("本地免密钥")
+                            } else {
+                                Arc::from("未配置密钥")
+                            }
+                        })
+                        .tone(move || {
+                            if provider.has_credential().get()
+                                || provider.is_local_keyless().get()
+                            {
+                                StatusTone::Success
+                            } else {
+                                StatusTone::Warning
+                            }
+                        })
+                        .compact(true),
+                        when(
+                            move || provider.is_default().get(),
+                            || status_badge("默认").tone(StatusTone::Success).compact(true),
+                        ),
+                    )),
+                    text(move || {
+                        format!("{} · {}", provider.model().get(), provider.endpoint().get())
+                    })
+                    .foreground(Some(SemanticColorRole::Muted)),
+                    widget(settings_row_actions_bar()).children((
+                        when(
+                            move || !provider.is_default().get(),
+                            move || {
+                                let default_id = default_id.clone();
+                                bind_target_dynamic(
+                                    subtle_small_button("设为默认"),
+                                    default_target.clone(),
+                                )
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDefaultProvider(default_id.clone())));
+                                })
+                            },
+                        ),
+                        bind_target_dynamic(subtle_small_button("编辑"), edit_target).on_cx(
+                            move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::EditProviderProfile(edit_id.clone())));
+                            },
+                        ),
+                        bind_target_dynamic(subtle_small_button("测试连接"), test_target)
+                            .disabled(move || settings.provider_test_state().get().is_testing())
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::TestProviderConnection(Some(test_id.clone()))));
+                            }),
+                        bind_target_dynamic(danger_small_button("删除"), delete_target).on_cx(
+                            move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(
+                                        PendingConfirmAction::DeleteProviderProfile(
+                                            delete_id.clone(),
+                                        ),
+                                    )));
+                            },
+                        ),
+                    )),
+                ))
+            }),
+    ));
+
+    let form_card = dynamic(
+        move || !settings.editing_provider_id().get().trim().is_empty(),
+        move |is_editing| {
+            let is_editing = *is_editing;
+            let protocol_select = bind_target(
+                select()
+                    .label("协议类型")
+                    .options(vec![
+                        SelectOption::new("openai.chat-completions", "OpenAI 对话接口"),
+                        SelectOption::new("openai.responses", "OpenAI 响应接口"),
+                        SelectOption::new("anthropic.messages", "Anthropic 消息接口"),
+                    ])
+                    .value(move || Some(Arc::from(settings.draft_protocol_family().get())))
+                    .on_cx(move |_, event: &SelectChanged, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftProtocolFamily(event.value.to_string())));
+                    }),
+                target_ids::SETTINGS_PROVIDER_PROTOCOL,
+            );
+
+            let test_callout = dynamic(
+                move || settings.provider_test_state().get(),
+                |state| match state {
+                    ProviderTestStatus::Idle => ().into_any(),
+                    ProviderTestStatus::Testing(msg) => {
+                        callout(tabler::REFRESH, StatusTone::Info, msg.clone())
+                            .quiet()
+                            .into_any()
+                    }
+                    ProviderTestStatus::Ok(msg) => {
+                        callout(tabler::CIRCLE_CHECK, StatusTone::Success, msg.clone())
+                            .quiet()
+                            .into_any()
+                    }
+                    ProviderTestStatus::Err(msg) => {
+                        callout(tabler::ALERT_TRIANGLE, StatusTone::Warning, msg.clone())
+                            .quiet()
+                            .into_any()
+                    }
+                },
+            );
+
+            settings_group(
+                Some(String::from(if is_editing {
+                    "编辑模型服务"
+                } else {
+                    "新增模型服务"
+                })),
+                vec![
+                    group_row_on_line(
+                        settings_row("服务标识")
+                            .stacked(true)
+                            .error(move || {
+                                let raw = settings.draft_provider_id().get();
+                                let trimmed = raw.trim();
+                                (!trimmed.is_empty() && trimmed.contains(char::is_whitespace))
+                                    .then(|| Arc::from("服务标识不能包含空白字符"))
+                            })
+                            .control(bind_target(
+                                text_input()
+                                    .placeholder("唯一标识（如 openai-main）")
+                                    .model(settings.draft_provider_id()),
+                                target_ids::SETTINGS_PROVIDER_ID,
+                            )),
+                    ),
+                    group_row_on_line(
+                        settings_row("协议类型")
+                            .stacked(true)
+                            .control(protocol_select),
+                    ),
+                    group_row_on_line(
+                        settings_row("接口地址")
+                            .stacked(true)
+                            .error(move || {
+                                let raw = settings.draft_endpoint().get();
+                                let trimmed = raw.trim();
+                                (!trimmed.is_empty() && !is_http_url(trimmed)).then(|| {
+                                    Arc::from("接口地址必须以 http:// 或 https:// 开头")
+                                })
+                            })
+                            .control(bind_target(
+                                text_input()
+                                    .placeholder("如 https://api.openai.com/v1")
+                                    .model(settings.draft_endpoint()),
+                                target_ids::SETTINGS_PROVIDER_ENDPOINT,
+                            )),
+                    ),
+                    group_row_on_line(
+                        settings_row("模型名称").stacked(true).control(bind_target(
+                            text_input()
+                                .placeholder("如 gpt-4o-mini 或 claude-sonnet-4-20250514")
+                                .model(settings.draft_model()),
+                            target_ids::SETTINGS_PROVIDER_MODEL,
+                        )),
+                    ),
+                    group_row_on_line(
+                        settings_row("访问密钥")
+                            .hint(if is_editing {
+                                "留空表示沿用系统钥匙串中已保存的密钥"
+                            } else {
+                                "保存时写入系统钥匙串，不以明文落盘"
+                            })
+                            .stacked(true)
+                            .control(bind_target(
+                                widget(TextInput::new("").secure(true))
+                                    .placeholder("输入访问密钥（可选）")
+                                    .model(settings.draft_api_key()),
+                                target_ids::SETTINGS_PROVIDER_API_KEY,
+                            )),
+                    ),
+                    group_row_on_line(
+                        settings_row("设为默认模型服务").control(bind_target(
+                            switch("").model(settings.draft_provider_is_default()),
+                            target_ids::SETTINGS_PROVIDER_IS_DEFAULT,
+                        )),
+                    ),
+                ],
+            )
+            .footer(
+                widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Sm)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    test_callout,
+                    widget(settings_footer_bar()).children((
+                        is_editing.then(|| {
+                            bind_target(
+                                subtle_small_button("取消编辑"),
+                                target_ids::SETTINGS_PROVIDER_CANCEL_EDIT,
+                            )
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ResetProviderForm));
+                            })
+                        }),
+                        bind_target(
+                            subtle_small_button("测试连接"),
+                            target_ids::SETTINGS_PROVIDER_TEST,
+                        )
+                        .disabled(move || {
+                            settings.provider_test_state().get().is_testing()
+                                || !is_http_url(&settings.draft_endpoint().get())
+                        })
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::TestProviderConnection(None)));
+                        }),
+                        bind_target(
+                            primary_small_button(if is_editing {
+                                "保存更改"
+                            } else {
+                                "保存模型服务"
+                            }),
+                            target_ids::SETTINGS_PROVIDER_SAVE,
+                        )
+                        .disabled(move || {
+                            let id = settings.draft_provider_id().get();
+                            let endpoint = settings.draft_endpoint().get();
+                            let model = settings.draft_model().get();
+                            id.trim().is_empty()
+                                || id.trim().contains(char::is_whitespace)
+                                || !is_http_url(&endpoint)
+                                || model.trim().is_empty()
+                        })
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SaveProviderProfile));
+                        }),
+                    )),
+                )),
+            )
+        },
+    );
+
+    widget(settings_section_column()).children((
+        status_and_preset_card,
+        provider_list,
+        env_card,
+        form_card,
+    ))
+}
+
+pub(super) fn build_web_search_card(store: Store<WorkbenchStore>) -> impl IntoView {
+    let settings = store.settings();
+    let provider_select = bind_target(
+        select()
+            .label("搜索提供方")
+            .options(vec![
+                SelectOption::new("duckduckgo", "DuckDuckGo（免密钥）"),
+                SelectOption::new("tavily", "Tavily 搜索"),
+                SelectOption::new("brave", "Brave 搜索"),
+                SelectOption::new("serper", "Serper 搜索"),
+                SelectOption::new("searxng", "SearXNG（自托管）"),
+            ])
+            .value(move || Some(Arc::from(settings.web_search_provider().get())))
+            .on_cx(|_, event: &SelectChanged, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SelectWebSearchProvider(event.value.to_string())));
+            }),
+        target_ids::SETTINGS_WEB_SEARCH_PROVIDER,
+    );
+
+    settings_group(
+        Some(String::from("联网搜索引擎")),
+        vec![
+            group_row_on_line(
+                settings_row("当前提供方")
+                    .hint("控制内置联网检索工具使用的搜索服务")
+                    .control(provider_select),
+            ),
+            group_row_on_line(
+                settings_row("凭据状态").control(
+                    widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingStep::Sm)
+                            .align(AlignSpec::Center)
+                            .wrap(true),
+                    )
+                    .children((
+                        status_badge(move || {
+                            if settings.web_search_has_key().get() {
+                                Arc::from("已配置密钥")
+                            } else {
+                                Arc::from("未配置密钥")
+                            }
+                        })
+                        .tone(move || {
+                            if settings.web_search_has_key().get() {
+                                StatusTone::Success
+                            } else {
+                                StatusTone::Neutral
+                            }
+                        })
+                        .compact(true),
+                        when(
+                            move || settings.web_search_has_key().get(),
+                            || {
+                                bind_target(
+                                    subtle_small_button("清除密钥"),
+                                    target_ids::SETTINGS_WEB_SEARCH_CLEAR_KEY,
+                                )
+                                .on_cx(|_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ClearWebSearchApiKey));
+                                })
+                            },
+                        ),
+                    )),
+                ),
+            ),
+            group_row_on_line(
+                settings_row("访问密钥")
+                    .hint("保存时写入系统钥匙串，不落盘明文")
+                    .stacked(true)
+                    .control(bind_target(
+                        widget(TextInput::new("").secure(true))
+                            .placeholder("输入搜索服务访问密钥（可选）")
+                            .model(settings.web_search_api_key()),
+                        target_ids::SETTINGS_WEB_SEARCH_API_KEY,
+                    )),
+            ),
+            group_row_on_line(
+                settings_row("自定义接口地址")
+                    .hint("适用于自托管 SearXNG 或企业代理地址，留空使用默认地址")
+                    .stacked(true)
+                    .error(move || {
+                        let raw = settings.web_search_endpoint().get();
+                        let trimmed = raw.trim();
+                        (!trimmed.is_empty() && !is_http_url(trimmed))
+                            .then(|| Arc::from("接口地址必须以 http:// 或 https:// 开头"))
+                    })
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("如 https://search.example.com/search")
+                            .model(settings.web_search_endpoint()),
+                        target_ids::SETTINGS_WEB_SEARCH_ENDPOINT,
+                    )),
+            ),
+            group_row_on_line(
+                settings_row("默认返回条数")
+                    .hint("每次检索返回的结果数量（1~20）")
+                    .stacked(true)
+                    .control(bind_target(
+                        widget(
+                            NumberInput::new(5.0)
+                                .range(1.0, 20.0)
+                                .step(1.0)
+                                .label("默认返回条数"),
+                        )
+                        .placeholder("5")
+                        .value(move || {
+                            settings
+                                .web_search_max_results()
+                                .get()
+                                .trim()
+                                .parse::<f64>()
+                                .unwrap_or(5.0)
+                                .clamp(1.0, 20.0)
+                        })
+                        .on_cx(|_, ev: &NumberChanged, cx| {
+                            let rounded = ev.value.round().clamp(1.0, 20.0) as u32;
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetWebSearchMaxResults(rounded.to_string())));
+                        }),
+                        target_ids::SETTINGS_WEB_SEARCH_MAX_RESULTS,
+                    )),
+            ),
+        ],
+    )
+    .footer(
+        widget(settings_footer_bar()).children(
+            bind_target(
+                primary_small_button("保存搜索配置"),
+                target_ids::SETTINGS_WEB_SEARCH_SAVE,
+            )
+            .disabled(move || {
+                let raw = settings.web_search_endpoint().get();
+                let trimmed = raw.trim();
+                !trimmed.is_empty() && !is_http_url(trimmed)
+            })
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SaveWebSearchConfig));
+            }),
+        ),
+    )
+}
+
+pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl IntoView {
+    let conv = store.conversation();
+    let settings = store.settings();
+    let active_card = settings_group(
+        Some(String::from("当前运行配置")),
+        vec![group_row_on_line(
+            settings_row("生效模式").control(
+                widget(
+                    Stack::row(0.0)
+                        .gap_step(SpacingStep::Sm)
+                        .align(AlignSpec::Center)
+                        .wrap(true),
+                )
+                .children((
+                    reactive_tag(move || format!("{}模式", mode_label_zh(&conv.active_mode().get()))),
+                    when(
+                        move || !conv.active_profile_name().get().is_empty(),
+                        move || {
+                            widget(
+                                Stack::row(0.0)
+                                    .gap_step(SpacingStep::Xs)
+                                    .align(AlignSpec::Center),
+                            )
+                            .children((
+                                status_badge(move || {
+                                    Arc::<str>::from(format!(
+                                        "已启用配置：{}",
+                                        conv.active_profile_name().get()
+                                    ))
+                                })
+                                .tone(StatusTone::Success)
+                                .compact(true),
+                                bind_target(
+                                    subtle_small_button("停用并恢复内建"),
+                                    target_ids::SETTINGS_PROFILE_DEACTIVATE,
+                                )
+                                .on_cx(|_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::DeactivateCustomProfile));
+                                }),
+                            ))
+                        },
+                    ),
+                )),
+            ),
+        )],
+    );
+
+    let list_section = widget(list_section_column()).children((
+        section_heading("已保存的自定义配置"),
+        settings_empty_card(
+            move || conv.custom_profiles().is_empty(),
+            "暂无自定义配置",
+            "可在下方创建带专属模型与系统指令的工作模式配置。",
+        ),
+        conv.custom_profiles()
+            .keyed(|row| row.name.clone())
+            .each(|row| {
+                let name_val = row.name().get_untracked();
+                let activate_name = name_val.clone();
+                let edit_name = name_val.clone();
+                let delete_name = name_val.clone();
+
+                let activate_target =
+                    format!("{}{}", target_ids::SETTINGS_PROFILE_ACTIVATE_PREFIX, name_val);
+                let edit_target =
+                    format!("{}{}", target_ids::SETTINGS_PROFILE_EDIT_PREFIX, name_val);
+                let delete_target =
+                    format!("{}{}", target_ids::SETTINGS_PROFILE_DELETE_PREFIX, name_val);
+
+                widget(outlined_item_card(SpacingStep::Xs)).children((
+                    widget(settings_item_header()).children((
+                        text(row.name()).foreground(Some(SemanticColorRole::Text)),
+                        widget(Stack::spacer()),
+                        reactive_tag(move || mode_label_zh(&row.base_mode().get()).to_owned()),
+                        when(
+                            move || row.is_active().get(),
+                            || status_badge("已启用").tone(StatusTone::Success).compact(true),
+                        ),
+                    )),
+                    when(
+                        move || !row.model_id().get().is_empty(),
+                        move || {
+                            text(move || format!("覆盖模型：{}", row.model_id().get()))
+                                .foreground(Some(SemanticColorRole::Muted))
+                        },
+                    ),
+                    when(
+                        move || !row.instruction_preview().get().is_empty(),
+                        move || {
+                            text(row.instruction_preview())
+                                .foreground(Some(SemanticColorRole::Muted))
+                        },
+                    ),
+                    widget(settings_row_actions_bar()).children((
+                        bind_target_dynamic(subtle_small_button("启用"), activate_target)
+                            .disabled(move || row.is_active().get())
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ActivateCustomProfile(activate_name.clone())));
+                            }),
+                        bind_target_dynamic(subtle_small_button("编辑"), edit_target).on_cx(
+                            move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::EditCustomProfile(edit_name.clone())));
+                            },
+                        ),
+                        bind_target_dynamic(danger_small_button("删除"), delete_target).on_cx(
+                            move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(
+                                        PendingConfirmAction::DeleteCustomProfile(
+                                            delete_name.clone(),
+                                        ),
+                                    )));
+                            },
+                        ),
+                    )),
+                ))
+            }),
+    ));
+
+    let form_card = dynamic(
+        move || !settings.draft_editing_profile_name().get().trim().is_empty(),
+        move |is_editing| {
+            let is_editing = *is_editing;
+            let base_mode_pills = bind_target(
+                segmented().label("基础模式").children((
+                    segmented_option("标准")
+                        .selected(move || settings.draft_profile_base_mode().get() == "standard")
+                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftProfileBaseMode("standard")));
+                        }),
+                    segmented_option("代码")
+                        .selected(move || settings.draft_profile_base_mode().get() == "code")
+                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftProfileBaseMode("code")));
+                        }),
+                    segmented_option("创作")
+                        .selected(move || settings.draft_profile_base_mode().get() == "creator")
+                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftProfileBaseMode("creator")));
+                        }),
+                    segmented_option("极简")
+                        .selected(move || settings.draft_profile_base_mode().get() == "minimal")
+                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftProfileBaseMode("minimal")));
+                        }),
+                )),
+                target_ids::SETTINGS_PROFILE_BASE_MODE,
+            );
+
+            settings_group(
+                Some(String::from(if is_editing {
+                    "编辑自定义配置"
+                } else {
+                    "新增自定义配置"
+                })),
+                vec![
+                    group_row_on_line(
+                        settings_row("配置名称")
+                            .stacked(true)
+                            .error(move || {
+                                let raw = settings.draft_profile_name().get();
+                                let trimmed = raw.trim();
+                                (!trimmed.is_empty()
+                                    && (trimmed.contains('/') || trimmed.contains('\\')))
+                                .then(|| Arc::from("配置名称不能包含路径分隔符"))
+                            })
+                            .control(bind_target(
+                                text_input()
+                                    .placeholder("配置名称（如 rust-architect）")
+                                    .model(settings.draft_profile_name()),
+                                target_ids::SETTINGS_PROFILE_NAME,
+                            )),
+                    ),
+                    group_row_on_line(settings_row("基础模式").control(base_mode_pills)),
+                    group_row_on_line(
+                        settings_row("覆盖模型（可选）").stacked(true).control(bind_target(
+                            text_input()
+                                .placeholder("留空沿用基础模式默认模型")
+                                .model(settings.draft_profile_model_id()),
+                            target_ids::SETTINGS_PROFILE_MODEL,
+                        )),
+                    ),
+                    group_row_on_line(
+                        settings_row("系统指令（每行一条）").stacked(true).control(
+                            bind_target(
+                                widget(nana_ui::runtime::TextArea::new("").auto_grow(2, 5))
+                                    .placeholder("例如：请始终使用中文总结变更并附上验证命令")
+                                    .model(settings.draft_profile_instructions()),
+                                target_ids::SETTINGS_PROFILE_INSTRUCTIONS,
+                            ),
+                        ),
+                    ),
+                ],
+            )
+            .footer(settings_form_footer(
+                is_editing,
+                target_ids::SETTINGS_PROFILE_CANCEL_EDIT,
+                || SettingsMsg::CancelEditCustomProfile.into(),
+                target_ids::SETTINGS_PROFILE_SAVE,
+                "保存自定义配置",
+                move || {
+                    let raw = settings.draft_profile_name().get();
+                    let trimmed = raw.trim();
+                    trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\')
+                },
+                || SettingsMsg::SaveCustomProfile.into(),
+            ))
+        },
+    );
+
+    widget(settings_section_column()).children((active_card, list_section, form_card))
+}

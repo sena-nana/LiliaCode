@@ -10,6 +10,52 @@ pub struct ClipboardImage {
     pub rgba: Vec<u8>,
 }
 
+impl ClipboardImage {
+    /// Encodes this RGBA8 bitmap as a standard 8-bit RGBA PNG byte vector.
+    pub fn to_png_bytes(&self) -> PlatformResult<Vec<u8>> {
+        encode_rgba_png(self.width, self.height, &self.rgba)
+    }
+}
+
+/// Encodes an RGBA8 pixel buffer into a standard 8-bit RGBA PNG using the workspace `png` crate.
+pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> PlatformResult<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return Err(PlatformError::rejected(
+            "png_invalid_dimensions",
+            "PNG dimensions must be non-zero",
+        ));
+    }
+    let row_bytes = (width as usize).checked_mul(4).ok_or_else(|| {
+        PlatformError::rejected("png_dimension_overflow", "PNG width overflow")
+    })?;
+    let expected = row_bytes.checked_mul(height as usize).ok_or_else(|| {
+        PlatformError::rejected("png_dimension_overflow", "PNG size overflow")
+    })?;
+    if rgba.len() != expected {
+        return Err(PlatformError::rejected(
+            "png_buffer_mismatch",
+            format!(
+                "RGBA buffer length mismatch: expected {expected} bytes, got {}",
+                rgba.len()
+            ),
+        ));
+    }
+
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|err| PlatformError::transient("png_encode_header_failed", err))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|err| PlatformError::transient("png_encode_data_failed", err))?;
+    }
+    Ok(out)
+}
+
 /// `Ok(None)` means the clipboard holds no value of the requested kind, which
 /// is a normal outcome rather than a failure.
 pub fn read_text() -> PlatformResult<Option<String>> {
@@ -60,4 +106,35 @@ fn invalid_image(dimension: &str) -> PlatformError {
         "clipboard_image_invalid",
         format!("clipboard image {dimension} is unsupported"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_rgba_png_produces_valid_decodable_png() {
+        let rgba = vec![
+            255, 0, 0, 255, // red
+            0, 255, 0, 255, // green
+            0, 0, 255, 255, // blue
+            255, 255, 255, 255, // white
+        ];
+        let encoded = encode_rgba_png(2, 2, &rgba).expect("encode 2x2 png");
+        assert!(encoded.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let decoder = png::Decoder::new(std::io::Cursor::new(&encoded));
+        let mut reader = decoder.read_info().expect("read png header");
+        let mut decoded = vec![0; reader.output_buffer_size().expect("buffer size")];
+        let info = reader.next_frame(&mut decoded).expect("decode png frame");
+        assert_eq!(info.width, 2);
+        assert_eq!(info.height, 2);
+        assert_eq!(&decoded[..info.buffer_size()], rgba.as_slice());
+    }
+
+    #[test]
+    fn encode_rgba_png_rejects_mismatched_buffer() {
+        let err = encode_rgba_png(2, 2, &[0u8; 4]).expect_err("must reject short buffer");
+        assert!(err.to_string().contains("mismatch"));
+    }
 }

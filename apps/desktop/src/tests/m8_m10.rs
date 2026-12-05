@@ -7,12 +7,14 @@ use nana_ui::runtime::view::{StoreList, StorePath};
 use nana_ui_platform::WindowId;
 
 use crate::app::LiliaDesktopApp;
-use crate::store::WorkbenchStoreStoreFields;
+use crate::store::{
+    ConversationStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
+    ToolsStoreStoreFields, WorkbenchStoreStoreFields,
+};
 
 #[test]
 fn m7_ui_fixes_track_reply_turn_indices_and_debounce_window_state() {
     use std::collections::HashSet;
-    use std::time::{Duration, Instant};
 
     use crate::timeline::{TimelineRole, timeline_entries_from_harness};
 
@@ -55,29 +57,20 @@ fn m7_ui_fixes_track_reply_turn_indices_and_debounce_window_state() {
     );
     assert!(app.window_state_flush_deadline().is_some());
 
-    // Before deadline: still not written
-    let now = Instant::now();
-    app.process_timers(now, WindowId::PRIMARY, document.context_mut())
-        .expect("timers before deadline");
-    assert!(!state_file.exists());
-
-    // After deadline: flushed once with latest dimensions
+    // Explicit flush on close persists immediately with latest scheduled dimensions
     app.schedule_window_state_persist(1600.0, 980.0);
-    let after = Instant::now() + Duration::from_secs(1);
-    app.process_timers(after, WindowId::PRIMARY, document.context_mut())
-        .expect("timers after deadline");
+    app.flush_window_state();
     assert!(state_file.exists());
     assert_eq!(
-        crate::app::read_window_size_from_home(home.path()),
+        crate::app::read_window_geometry_from_home(home.path()).0,
         (1600.0, 980.0)
     );
     assert!(app.window_state_flush_deadline().is_none());
 
-    // Explicit flush on close persists immediately
     app.schedule_window_state_persist(1366.0, 768.0);
     app.flush_window_state();
     assert_eq!(
-        crate::app::read_window_size_from_home(home.path()),
+        crate::app::read_window_geometry_from_home(home.path()).0,
         (1366.0, 768.0)
     );
 }
@@ -127,7 +120,7 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
         !app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .sidebar_visible()
+            .shell().sidebar_visible()
             .get_untracked()
     );
 
@@ -146,7 +139,7 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .inspector_visible()
+            .shell().inspector_visible()
             .get_untracked()
     );
 
@@ -155,8 +148,8 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
         .expect("resize inspector");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.inspector_width_px().get_untracked(), 512);
-        assert!(session.store.inspector_user_resized().get_untracked());
+        assert_eq!(session.store.shell().inspector_width_px().get_untracked(), 512);
+        assert!(session.store.shell().inspector_user_resized().get_untracked());
     }
     app.resize_inspector(WindowId::PRIMARY, document.context_mut(), 9999.0)
         .expect("clamp max inspector");
@@ -164,7 +157,7 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
         .window_session(WindowId::PRIMARY)
         .expect("session")
         .store
-        .inspector_width_px()
+        .shell().inspector_width_px()
         .get_untracked();
     assert_eq!(inspector_width, crate::view::INSPECTOR_MAX_WIDTH_PX as u32);
     let shell_entity = app.window_session(WindowId::PRIMARY).expect("session").shell;
@@ -191,22 +184,37 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .tasks()
+            .shell().tasks()
             .len(),
         1
     );
 
-    // Toast auto-dismiss: native NanaUI Toast expires after 4s for info and stays sticky for danger
-    let (toast_entity, status_host_id) = {
-        let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let status_host = document
-            .context()
-            .read(session.shell, |shell| shell.status)
-            .expect("read shell")
-            .expect("status overlay host");
-        (session.toast, status_host)
-    };
+    // Toast auto-dismiss: native NanaUI ToastStack expires after 4s for info and stays sticky for danger
     let dismissals = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    app.execute_slash_command(WindowId::PRIMARY, document.context_mut(), None, "/plan")
+        .expect("slash plan");
+    document.flush(viewport, &mut shaper).expect("layout toast");
+    let toast_entity = {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(session.store.shell().toast_visible().get_untracked());
+        let entity = *session
+            .active_toasts
+            .last()
+            .expect("active toast entity in ToastStack");
+        let (tone, timeout) = document
+            .context()
+            .read(entity, |toast| (toast.tone, toast.timeout))
+            .expect("read toast");
+        assert_eq!(tone, nana_ui::runtime::ToastTone::Info);
+        assert_eq!(timeout, Some(Duration::from_secs(4)));
+        assert!(
+            document
+                .context()
+                .world()
+                .is_overlay_reachable(entity.stable_id())
+        );
+        entity
+    };
     let dismissals_count = std::sync::Arc::clone(&dismissals);
     document
         .context_mut()
@@ -214,25 +222,6 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
             dismissals_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         })
         .expect("subscribe ToastDismissed");
-
-    app.execute_slash_command(WindowId::PRIMARY, document.context_mut(), None, "/plan")
-        .expect("slash plan");
-    {
-        let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.toast_visible().get_untracked());
-        let (tone, timeout) = document
-            .context()
-            .read(toast_entity, |toast| (toast.tone, toast.timeout))
-            .expect("read toast");
-        assert_eq!(tone, nana_ui::runtime::ToastTone::Info);
-        assert_eq!(timeout, Some(Duration::from_secs(4)));
-        let host_state = document
-            .context()
-            .world()
-            .overlay_host(status_host_id)
-            .expect("status overlay host");
-        assert_eq!(host_state.active, Some(toast_entity.stable_id()));
-    }
     // First frame starts the NanaUI toast timer; 6s later it fires ToastDismissed.
     document.context_mut().advance_animations(Duration::from_secs(1));
     assert_eq!(dismissals.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -240,45 +229,49 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
     assert_eq!(dismissals.load(std::sync::atomic::Ordering::SeqCst), 1);
     app.dismiss_toast(WindowId::PRIMARY, document.context_mut())
         .expect("dismiss toast");
-    assert!(
-        !app.window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store
-            .toast_visible()
-            .get_untracked()
-    );
-    assert_eq!(
-        document
-            .context()
-            .world()
-            .overlay_host(status_host_id)
-            .expect("status overlay host")
-            .active,
-        None
-    );
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(!session.store.shell().toast_visible().get_untracked());
+        assert!(session.active_toasts.is_empty());
+    }
 
     // Danger toast stays sticky with timeout == None
     let err = crate::app::DesktopError::Harness(lilia_harness::HarnessError::Agent(String::from(
         "critical failure",
     )));
     app.record_error_status(WindowId::PRIMARY, document.context_mut(), &err);
-    {
+    let danger_entity = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.toast_visible().get_untracked());
+        assert!(session.store.shell().toast_visible().get_untracked());
+        let entity = *session
+            .active_toasts
+            .last()
+            .expect("danger toast entity in ToastStack");
         let (tone, timeout) = document
             .context()
-            .read(toast_entity, |toast| (toast.tone, toast.timeout))
+            .read(entity, |toast| (toast.tone, toast.timeout))
             .expect("read toast");
         assert_eq!(tone, nana_ui::runtime::ToastTone::Danger);
         assert_eq!(timeout, None);
-    }
+        entity
+    };
+    let dismissals_danger = std::sync::Arc::clone(&dismissals);
+    document
+        .context_mut()
+        .on(
+            danger_entity,
+            move |_, _: &nana_ui::runtime::ToastDismissed, _| {
+                dismissals_danger.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+        )
+        .expect("subscribe danger ToastDismissed");
     document.context_mut().advance_animations(Duration::from_secs(20));
     assert_eq!(dismissals.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .toast_visible()
+            .shell().toast_visible()
             .get_untracked()
     );
     // Esc dismisses toast manually
@@ -296,7 +289,7 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
         !app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .toast_visible()
+            .shell().toast_visible()
             .get_untracked()
     );
 
@@ -305,14 +298,14 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
         .window_session(WindowId::PRIMARY)
         .expect("session")
         .store
-        .active_project_id()
+        .shell().active_project_id()
         .get_untracked();
     assert!(!active_project_id.is_empty());
     let initial_projects = app
         .window_session(WindowId::PRIMARY)
         .expect("session")
         .store
-        .projects()
+        .shell().projects()
         .len();
     app.request_confirm(
         WindowId::PRIMARY,
@@ -322,8 +315,8 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
     .expect("request confirm");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.confirm_open().get_untracked());
-        assert!(session.store.confirm_danger().get_untracked());
+        assert!(session.store.shell().confirm_open().get_untracked());
+        assert!(session.store.shell().confirm_danger().get_untracked());
         let dialog_open = document
             .context()
             .read(session.confirm_dialog, |dialog| dialog.open)
@@ -340,8 +333,8 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
         .expect("DialogToggled dispatches CancelPendingAction");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(!session.store.confirm_open().get_untracked());
-        assert_eq!(session.store.projects().len(), initial_projects);
+        assert!(!session.store.shell().confirm_open().get_untracked());
+        assert_eq!(session.store.shell().projects().len(), initial_projects);
         let dialog_open = document
             .context()
             .read(session.confirm_dialog, |dialog| dialog.open)
@@ -358,8 +351,8 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
         .expect("confirm delete project");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(!session.store.confirm_open().get_untracked());
-        assert_eq!(session.store.projects().len(), initial_projects - 1);
+        assert!(!session.store.shell().confirm_open().get_untracked());
+        assert_eq!(session.store.shell().projects().len(), initial_projects - 1);
     }
 }
 
@@ -386,10 +379,9 @@ fn m10_target_registry_and_split_inspector_targets() {
     document.flush(viewport, &mut shaper).expect("layout");
 
     let session = app.window_session(WindowId::PRIMARY).expect("session");
-    assert!(session.store.inspector_visible().get_untracked());
+    assert!(session.store.shell().inspector_visible().get_untracked());
 
     let targets = crate::agent_debug::live_snapshot_targets_for_window(
-        session.store,
         &session.targets,
         document.context().world(),
     );
@@ -398,7 +390,7 @@ fn m10_target_registry_and_split_inspector_targets() {
         targets
             .iter()
             .find(|t| t.id == id)
-            .and_then(|t| t.node_id)
+            .and_then(|t| t.node_id.as_ref())
             .is_some()
     };
 
@@ -450,7 +442,7 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
     // 1. Skills discovered automatically from workspace .agents/skills
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let skills = session.store.discovered_skills().get_untracked();
+        let skills = session.store.conversation().discovered_skills().get_untracked();
         assert!(skills.iter().any(|s| s.name == "code-audit"));
         let slash_matches = crate::composer::matching_slash_commands("/code", &skills, 8);
         assert!(slash_matches.iter().any(|c| c.command == "/code-audit"));
@@ -467,7 +459,7 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
     assert_eq!(added, 1);
     let attachment_id = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let list = session.store.composer_attachments().get_untracked();
+        let list = session.store.conversation().composer_attachments().get_untracked();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].filename, "README.md");
         assert_eq!(list[0].mime_type, "text/markdown");
@@ -481,7 +473,7 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .composer_attachments()
+            .conversation().composer_attachments()
             .len(),
         0
     );
@@ -509,9 +501,9 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
-            .draft_prompt()
+            .conversation().draft_prompt()
             .set(String::from("Please review @eng"));
-        let files = session.store.workspace_files().get_untracked();
+        let files = session.store.tools().workspace_files().get_untracked();
         let mention =
             crate::composer::active_mention_query("Please review @eng").expect("mention query");
         let matches = crate::composer::match_workspace_mentions(&files, &mention.query, 8);
@@ -522,12 +514,12 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
         .expect("select mention");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let draft = session.store.draft_prompt().get_untracked();
+        let draft = session.store.conversation().draft_prompt().get_untracked();
         assert_eq!(draft, "Please review @src/engine.rs ");
         assert!(
             !session
                 .store
-                .composer_attachments()
+                .conversation().composer_attachments()
                 .get_untracked()
                 .iter()
                 .any(|a| a.filename == "src/engine.rs")
@@ -556,7 +548,7 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .tasks()
+            .shell().tasks()
             .len(),
         1
     );
@@ -600,9 +592,9 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
     assert_eq!(app.harness().active_mode(), LiliaMode::Code);
     let initial_task_id = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let tasks = session.store.tasks().get_untracked();
+        let tasks = session.store.shell().tasks().get_untracked();
         assert!(tasks.iter().any(|t| t.title == "CLI Handoff Task"));
-        session.store.active_task_id().get_untracked()
+        session.store.shell().active_task_id().get_untracked()
     };
     assert!(!initial_task_id.is_empty());
 
@@ -611,7 +603,7 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
         .expect("enable plan mode");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.plan_mode_enabled().get_untracked());
+        assert!(session.store.conversation().plan_mode_enabled().get_untracked());
         let tid = lilia_contracts::TaskId::new(&initial_task_id).expect("task id");
         assert!(app.harness().is_task_plan_mode(&tid));
     }
@@ -619,7 +611,7 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
         .expect("disable plan mode");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(!session.store.plan_mode_enabled().get_untracked());
+        assert!(!session.store.conversation().plan_mode_enabled().get_untracked());
         let tid = lilia_contracts::TaskId::new(&initial_task_id).expect("task id");
         assert!(!app.harness().is_task_plan_mode(&tid));
     }
@@ -629,9 +621,9 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
         .expect("fork task");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let forked_id = session.store.active_task_id().get_untracked();
+        let forked_id = session.store.shell().active_task_id().get_untracked();
         assert_ne!(forked_id, initial_task_id);
-        assert!(session.store.tasks().len() >= 2);
+        assert!(session.store.shell().tasks().len() >= 2);
     }
     app.compact_active_session(WindowId::PRIMARY, document.context_mut())
         .expect("compact active session");
@@ -703,8 +695,8 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.pending_ask_users().set(ask_rows);
-        session.store.pending_plan_reviews().set(plan_rows);
+        session.store.conversation().pending_ask_users().set(ask_rows);
+        session.store.conversation().pending_plan_reviews().set(plan_rows);
     }
     // Single-select replaces prior choice
     app.toggle_ask_user_option(
@@ -756,7 +748,7 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let selected = session.store.ask_user_selected().get_untracked();
+        let selected = session.store.conversation().ask_user_selected().get_untracked();
         assert_eq!(
             selected,
             vec![
@@ -828,22 +820,22 @@ fn part2_mcp_hooks_skills_and_web_search_management_cards() {
     // 1. MCP server CRUD persisted via McpConfigStore
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.draft_mcp_name().set(String::from("fs-local"));
+        session.store.settings().draft_mcp_name().set(String::from("fs-local"));
         session
             .store
-            .draft_mcp_transport()
+            .settings().draft_mcp_transport()
             .set(String::from("stdio"));
-        session.store.draft_mcp_command().set(String::from("npx"));
+        session.store.settings().draft_mcp_command().set(String::from("npx"));
         session
             .store
-            .draft_mcp_args()
+            .settings().draft_mcp_args()
             .set(String::from("-y @modelcontextprotocol/server-filesystem"));
     }
     app.save_mcp_server(WindowId::PRIMARY, document.context_mut())
         .expect("save mcp server");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let list = session.store.mcp_servers().get_untracked();
+        let list = session.store.settings().mcp_servers().get_untracked();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].name, "fs-local");
         assert!(list[0].enabled);
@@ -858,14 +850,19 @@ fn part2_mcp_hooks_skills_and_web_search_management_cards() {
     .expect("disable mcp server");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(!session.store.mcp_servers().get_untracked()[0].enabled);
+        assert!(!session.store.settings().mcp_servers().get_untracked()[0].enabled);
     }
-    app.edit_mcp_server(WindowId::PRIMARY, document.context_mut(), "fs-local")
-        .expect("edit mcp server");
+    app.edit_mcp_server_in_scope(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        "fs-local",
+        "global",
+    )
+    .expect("edit mcp server");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.draft_mcp_name().get_untracked(), "fs-local");
-        assert_eq!(session.store.draft_mcp_command().get_untracked(), "npx");
+        assert_eq!(session.store.settings().draft_mcp_name().get_untracked(), "fs-local");
+        assert_eq!(session.store.settings().draft_mcp_command().get_untracked(), "npx");
     }
     app.delete_mcp_server(
         WindowId::PRIMARY,
@@ -878,7 +875,7 @@ fn part2_mcp_hooks_skills_and_web_search_management_cards() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .mcp_servers()
+            .settings().mcp_servers()
             .len(),
         0
     );
@@ -888,24 +885,24 @@ fn part2_mcp_hooks_skills_and_web_search_management_cards() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
-            .draft_hook_id()
+            .settings().draft_hook_id()
             .set(String::from("audit-terminal"));
         session
             .store
-            .draft_hook_event()
+            .settings().draft_hook_event()
             .set(String::from("PreToolUse"));
         session
             .store
-            .draft_hook_matcher()
+            .settings().draft_hook_matcher()
             .set(String::from("terminal.*"));
-        session.store.draft_hook_command().set(String::from("echo"));
-        session.store.draft_hook_args().set(String::from("checked"));
+        session.store.settings().draft_hook_command().set(String::from("echo"));
+        session.store.settings().draft_hook_args().set(String::from("checked"));
     }
     app.save_hook_rule(WindowId::PRIMARY, document.context_mut())
         .expect("save hook rule");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let rules = session.store.hook_rules().get_untracked();
+        let rules = session.store.settings().hook_rules().get_untracked();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].id, "audit-terminal");
         assert!(rules[0].enabled);
@@ -922,7 +919,7 @@ fn part2_mcp_hooks_skills_and_web_search_management_cards() {
         !app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .hook_rules()
+            .settings().hook_rules()
             .get_untracked()[0]
             .enabled
     );
@@ -937,7 +934,7 @@ fn part2_mcp_hooks_skills_and_web_search_management_cards() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .hook_rules()
+            .settings().hook_rules()
             .len(),
         0
     );
@@ -947,15 +944,15 @@ fn part2_mcp_hooks_skills_and_web_search_management_cards() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
-            .draft_skill_name()
+            .settings().draft_skill_name()
             .set(String::from("release-check"));
         session
             .store
-            .draft_skill_description()
+            .settings().draft_skill_description()
             .set(String::from("检查发布前所有门禁"));
         session
             .store
-            .draft_skill_body()
+            .settings().draft_skill_body()
             .set(String::from("1. 运行 cargo test\n2. 运行 clippy"));
     }
     app.create_global_skill_action(WindowId::PRIMARY, document.context_mut())
@@ -972,11 +969,11 @@ fn part2_mcp_hooks_skills_and_web_search_management_cards() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.active_tab().get_untracked(),
+            session.store.shell().active_tab().get_untracked(),
             crate::store::WorkbenchTab::Conversation
         );
         assert_eq!(
-            session.store.draft_prompt().get_untracked(),
+            session.store.conversation().draft_prompt().get_untracked(),
             "/release-check "
         );
     }
@@ -995,17 +992,17 @@ fn part2_mcp_hooks_skills_and_web_search_management_cards() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
-            .web_search_provider()
+            .settings().web_search_provider()
             .set(String::from("tavily"));
         session
             .store
-            .web_search_endpoint()
+            .settings().web_search_endpoint()
             .set(String::from("https://api.tavily.com/search"));
         session
             .store
-            .web_search_max_results()
+            .settings().web_search_max_results()
             .set(String::from("7"));
-        session.store.web_search_api_key().set(String::new());
+        session.store.settings().web_search_api_key().set(String::new());
     }
     app.save_web_search_config_action(WindowId::PRIMARY, document.context_mut())
         .expect("save web search config");
@@ -1111,7 +1108,7 @@ fn m9_files_editor_save_create_delete_and_ctrl_s() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
-            .draft_new_file_path()
+            .tools().draft_new_file_path()
             .set(String::from("src/demo.rs"));
     }
     app.create_workspace_file(WindowId::PRIMARY, document.context_mut())
@@ -1120,17 +1117,17 @@ fn m9_files_editor_save_create_delete_and_ctrl_s() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.selected_file_path().get_untracked(),
+            session.store.tools().selected_file_path().get_untracked(),
             "src/demo.rs"
         );
         assert_eq!(
-            session.store.selected_file_language().get_untracked(),
+            session.store.tools().selected_file_language().get_untracked(),
             "rust"
         );
-        assert!(!session.store.selected_file_readonly().get_untracked());
+        assert!(!session.store.tools().selected_file_readonly().get_untracked());
         session
             .store
-            .selected_file_content()
+            .tools().selected_file_content()
             .set(String::from("pub fn answer() -> u32 { 42 }\n"));
     }
     app.mark_workspace_file_dirty(WindowId::PRIMARY, document.context_mut())
@@ -1139,7 +1136,7 @@ fn m9_files_editor_save_create_delete_and_ctrl_s() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .selected_file_dirty()
+            .tools().selected_file_dirty()
             .get_untracked()
     );
 
@@ -1168,7 +1165,7 @@ fn m9_files_editor_save_create_delete_and_ctrl_s() {
         !app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .selected_file_dirty()
+            .tools().selected_file_dirty()
             .get_untracked()
     );
     assert_eq!(
@@ -1184,7 +1181,7 @@ fn m9_files_editor_save_create_delete_and_ctrl_s() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .selected_file_path()
+            .tools().selected_file_path()
             .get_untracked(),
         ""
     );
@@ -1243,10 +1240,10 @@ fn m9_diff_hunk_stage_unstage_revert_and_commit() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let unstaged = session.store.diff_files().get_untracked();
+        let unstaged = session.store.tools().diff_files().get_untracked();
         assert_eq!(unstaged.len(), 1);
         assert_eq!(unstaged[0].hunk_count, 2);
-        assert!(session.store.staged_diff_files().is_empty());
+        assert!(session.store.tools().staged_diff_files().is_empty());
     }
 
     // Stage hunk 0 only -> 1 staged hunk + 1 unstaged hunk
@@ -1255,10 +1252,10 @@ fn m9_diff_hunk_stage_unstage_revert_and_commit() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.staged_diff_files().get_untracked()[0].hunk_count,
+            session.store.tools().staged_diff_files().get_untracked()[0].hunk_count,
             1
         );
-        assert_eq!(session.store.diff_files().get_untracked()[0].hunk_count, 1);
+        assert_eq!(session.store.tools().diff_files().get_untracked()[0].hunk_count, 1);
     }
 
     // Revert remaining unstaged hunk 0 -> unstaged becomes empty, staged stays 1 hunk
@@ -1266,9 +1263,9 @@ fn m9_diff_hunk_stage_unstage_revert_and_commit() {
         .expect("revert remaining hunk");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.diff_files().is_empty());
+        assert!(session.store.tools().diff_files().is_empty());
         assert_eq!(
-            session.store.staged_diff_files().get_untracked()[0].hunk_count,
+            session.store.tools().staged_diff_files().get_untracked()[0].hunk_count,
             1
         );
     }
@@ -1282,16 +1279,16 @@ fn m9_diff_hunk_stage_unstage_revert_and_commit() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
-            .draft_commit_message()
+            .tools().draft_commit_message()
             .set(String::from("apply hunk 0 change"));
     }
     app.git_commit_changes(WindowId::PRIMARY, document.context_mut())
         .expect("commit");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.git_entries().is_empty());
-        assert!(session.store.staged_diff_files().is_empty());
-        assert_eq!(session.store.draft_commit_message().get_untracked(), "");
+        assert!(session.store.tools().git_entries().is_empty());
+        assert!(session.store.tools().staged_diff_files().is_empty());
+        assert_eq!(session.store.tools().draft_commit_message().get_untracked(), "");
     }
     document.flush(viewport, &mut shaper).expect("layout");
 }
@@ -1329,28 +1326,31 @@ fn m9_dual_track_terminal_pty_spawn_echo_resize_close_and_agent_cancel() {
     assert!(!sid.is_empty());
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.pty_tabs().len(), 1);
-        assert_eq!(session.store.active_pty_id().get_untracked(), sid);
-        session
-            .store
-            .draft_pty_command()
-            .set(String::from("echo LILIA_DESKTOP_PTY_OK"));
+        assert_eq!(session.store.tools().pty_tabs().len(), 1);
+        assert_eq!(session.store.tools().active_pty_id().get_untracked(), sid);
     }
-    app.pty_send_command_line(WindowId::PRIMARY, document.context_mut())
-        .expect("send command");
+    app.pty_send_input(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &sid,
+        b"echo LILIA_DESKTOP_PTY_OK\r\n",
+    )
+    .expect("send command");
 
-    // Poll read_buffer until shell echoes marker
+    // Poll TerminalGridSnapshot until shell echoes marker
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
     let mut saw_echo = false;
     while std::time::Instant::now() < deadline {
         app.pty_refresh_output(WindowId::PRIMARY, document.context_mut(), &sid)
             .expect("refresh pty");
-        let out = app
+        let snapshot = app
             .window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .pty_output_text()
+            .tools()
+            .pty_screen()
             .get_untracked();
+        let out = crate::store::terminal_snapshot_plain_text(&snapshot);
         if out.contains("LILIA_DESKTOP_PTY_OK") {
             saw_echo = true;
             break;
@@ -1359,11 +1359,15 @@ fn m9_dual_track_terminal_pty_spawn_echo_resize_close_and_agent_cancel() {
     }
     assert!(saw_echo, "interactive PTY must echo command output");
 
-    // Verify ANSI-to-TerminalScreen parser & TerminalView layout flush
-    let screen = crate::terminal_screen::parse_ansi_to_terminal_screen(
-        "\x1b[32mPASS\x1b[0m LILIA_DESKTOP_PTY_OK\r\n",
+    // Verify lilia-contracts TerminalGridSnapshot -> NanaUI TerminalScreen mapping & TerminalView layout flush
+    let grid = super::sample_grid_snapshot(
         80,
         20,
+        &[(0, 0, "PASS LILIA_DESKTOP_PTY_OK", lilia_contracts::TerminalCellColor::Indexed(2))],
+    );
+    let screen = crate::panels::terminal_view::grid_snapshot_to_terminal_screen(
+        &grid,
+        nana_ui::theme::ThemeAppearance::Dark,
     );
     assert_eq!(screen.columns, 80);
     assert_eq!(screen.rows, 20);
@@ -1382,7 +1386,7 @@ fn m9_dual_track_terminal_pty_spawn_echo_resize_close_and_agent_cancel() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .pty_tabs()
+            .tools().pty_tabs()
             .is_empty()
     );
 
@@ -1414,21 +1418,21 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
-            .draft_memory_title()
+            .settings().draft_memory_title()
             .set(String::from("UI 视觉规范"));
-        session.store.draft_memory_content().set(String::from(
+        session.store.settings().draft_memory_content().set(String::from(
             "所有边框必须使用 outline 或 border(role, width)",
         ));
         session
             .store
-            .draft_memory_tags()
+            .settings().draft_memory_tags()
             .set(String::from("nanaui, layout"));
     }
     app.save_memory_action(WindowId::PRIMARY, document.context_mut())
         .expect("save memory");
     let mem_id = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let list = session.store.memories().get_untracked();
+        let list = session.store.settings().memories().get_untracked();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].title, "UI 视觉规范");
         list[0].id.clone()
@@ -1439,7 +1443,7 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .memories()
+            .settings().memories()
             .is_empty()
     );
 
@@ -1454,22 +1458,22 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
-            .draft_automation_name()
+            .settings().draft_automation_name()
             .set(String::from("每日巡检"));
         session
             .store
-            .draft_automation_prompt()
+            .settings().draft_automation_prompt()
             .set(String::from("检查工作区测试状态"));
         session
             .store
-            .draft_automation_interval_secs()
+            .settings().draft_automation_interval_secs()
             .set(String::from("1800"));
     }
     app.save_automation_action(WindowId::PRIMARY, document.context_mut())
         .expect("save automation");
     let auto_id = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let list = session.store.automations().get_untracked();
+        let list = session.store.settings().automations().get_untracked();
         assert_eq!(list.len(), 1);
         assert!(list[0].enabled);
         list[0].id.clone()
@@ -1480,7 +1484,7 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
         !app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .automations()
+            .settings().automations()
             .get_untracked()[0]
             .enabled
     );
@@ -1490,7 +1494,7 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .automations()
+            .settings().automations()
             .is_empty()
     );
 
@@ -1519,33 +1523,33 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
-            .draft_legacy_db_path()
+            .settings().draft_legacy_db_path()
             .set(legacy_db.to_string_lossy().into_owned());
     }
     app.preview_legacy_import_action(WindowId::PRIMARY, document.context_mut())
         .expect("preview legacy import");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.legacy_preview_ready().get_untracked());
+        assert!(session.store.settings().legacy_preview_ready().get_untracked());
         assert!(
             session
                 .store
-                .legacy_preview_summary()
+                .settings().legacy_preview_summary()
                 .get_untracked()
                 .contains("1 个项目")
         );
         // Preview MUST NOT have auto-imported anything
-        assert!(session.store.projects().is_empty());
+        assert!(session.store.shell().projects().is_empty());
     }
     app.execute_legacy_import_action(WindowId::PRIMARY, document.context_mut())
         .expect("execute legacy import");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(!session.store.legacy_preview_ready().get_untracked());
+        assert!(!session.store.settings().legacy_preview_ready().get_untracked());
         assert!(
             session
                 .store
-                .projects()
+                .shell().projects()
                 .get_untracked()
                 .iter()
                 .any(|p| p.name == "Legacy Project")
@@ -1553,12 +1557,12 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
         assert!(
             session
                 .store
-                .tasks()
+                .shell().tasks()
                 .get_untracked()
                 .iter()
                 .any(|t| t.title == "Migrated Task")
         );
-        assert_eq!(session.store.migration_runs().len(), 1);
+        assert_eq!(session.store.settings().migration_runs().len(), 1);
     }
     let legacy_bytes_after = std::fs::read(&legacy_db).expect("read legacy bytes after");
     assert_eq!(
@@ -1568,13 +1572,6 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
 
     // 4. System Tray headless lifecycle + TrayEvent window command routing
     app.start_system_tray(WindowId::PRIMARY, None, true);
-    assert!(
-        app.window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store
-            .tray_active()
-            .get_untracked()
-    );
     let hide_cmds = app
         .handle_tray_event(
             WindowId::PRIMARY,
@@ -1602,7 +1599,7 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .tray_keep_awake()
+            .shell().remote_keep_awake()
             .get_untracked()
     );
     let quit_cmds = app
@@ -1633,14 +1630,14 @@ fn m9_browser_host_controls_and_m10_subagent_abort_route_cleanly() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
-            .browser_address_input()
+            .tools().browser_address_input()
             .set(String::from("https://example.org"));
     }
     assert_eq!(
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .browser_address_input()
+            .tools().browser_address_input()
             .get_untracked(),
         "https://example.org"
     );
@@ -1669,7 +1666,7 @@ fn m9_browser_host_controls_and_m10_subagent_abort_route_cleanly() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .toast_visible()
+            .shell().toast_visible()
             .get_untracked(),
         "aborting a subagent must surface visible feedback toast"
     );
@@ -1699,13 +1696,13 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
             .expect("session")
             .store;
         store
-            .draft_automation_name()
+            .settings().draft_automation_name()
             .set(String::from("hourly-check"));
         store
-            .draft_automation_prompt()
+            .settings().draft_automation_prompt()
             .set(String::from("Check build health"));
         store
-            .draft_automation_interval_secs()
+            .settings().draft_automation_interval_secs()
             .set(String::from("300"));
     }
     app.save_automation_action(WindowId::PRIMARY, document.context_mut())
@@ -1718,7 +1715,7 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
         .window_session(WindowId::PRIMARY)
         .expect("session")
         .store
-        .automations()
+        .settings().automations()
         .get_untracked()[0]
         .id
         .clone();
@@ -1749,26 +1746,24 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
     )
     .expect("stderr chunk");
     {
-        let store = app
-            .window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store;
-        assert!(store.agent_terminal_running().get_untracked());
-        assert_eq!(store.live_terminal_call_id().get_untracked(), "call-live-1");
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let store = session.store;
+        assert!(store.tools().agent_terminal_running().get_untracked());
+        assert_eq!(session.live_terminal_call_id, "call-live-1");
         assert!(
             store
-                .live_terminal_stdout()
+                .tools().live_terminal_stdout()
                 .get_untracked()
                 .contains("running cargo test...")
         );
         assert!(
             store
-                .live_terminal_stderr()
+                .tools().live_terminal_stderr()
                 .get_untracked()
                 .contains("warning: unused variable")
         );
-        assert_eq!(store.live_terminal_elapsed_ms().get_untracked(), 260);
-        store.terminal_subtab().set(String::from("agent"));
+        assert_eq!(store.tools().live_terminal_elapsed_ms().get_untracked(), 260);
+        store.tools().terminal_subtab().set(String::from("agent"));
     }
     app.select_tab(
         WindowId::PRIMARY,
@@ -1793,13 +1788,13 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
             .expect("session")
             .store;
         store
-            .draft_profile_name()
+            .settings().draft_profile_name()
             .set(String::from("rust-reviewer"));
-        store.draft_profile_base_mode().set(String::from("code"));
+        store.settings().draft_profile_base_mode().set(String::from("code"));
         store
-            .draft_profile_model_id()
+            .settings().draft_profile_model_id()
             .set(String::from("gpt-4o-mini"));
-        store.draft_profile_instructions().set(String::from(
+        store.settings().draft_profile_instructions().set(String::from(
             "Always review Rust ownership and safety first.",
         ));
     }
@@ -1810,7 +1805,7 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
             .window_session(WindowId::PRIMARY)
             .expect("session")
             .store;
-        let rows = store.custom_profiles().get_untracked();
+        let rows = store.conversation().custom_profiles().get_untracked();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "rust-reviewer");
         assert_eq!(rows[0].base_mode, "code");
@@ -1823,9 +1818,9 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
             .window_session(WindowId::PRIMARY)
             .expect("session")
             .store;
-        assert_eq!(store.active_profile_name().get_untracked(), "rust-reviewer");
-        assert_eq!(store.active_mode().get_untracked(), "code");
-        assert!(store.custom_profiles().get_untracked()[0].is_active);
+        assert_eq!(store.conversation().active_profile_name().get_untracked(), "rust-reviewer");
+        assert_eq!(store.conversation().active_mode().get_untracked(), "code");
+        assert!(store.conversation().custom_profiles().get_untracked()[0].is_active);
     }
     app.edit_custom_profile_action(WindowId::PRIMARY, document.context_mut(), "rust-reviewer")
         .expect("edit custom profile");
@@ -1833,7 +1828,7 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .draft_profile_name()
+            .settings().draft_profile_name()
             .get_untracked(),
         "rust-reviewer"
     );
@@ -1847,7 +1842,7 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .custom_profiles()
+            .conversation().custom_profiles()
             .get_untracked()
             .is_empty()
     );

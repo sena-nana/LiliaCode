@@ -1,0 +1,633 @@
+mod capabilities;
+mod memory_auto;
+mod providers;
+mod system;
+
+use lilia_harness::RuntimeIntrospection;
+use nana_ui::RuntimeProgramContext;
+use nana_ui::runtime::AppContext;
+use nana_ui::runtime::view::{Store, StorePath};
+use nana_ui_platform::WindowId;
+
+use crate::messages::{DesktopMessage, SettingsMsg};
+use crate::store::{
+    ContextProviderRow, ConversationStoreStoreFields, RuntimeScopeRow, RuntimeToolRow,
+    SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, UserPluginRow,
+    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    context_provider_rows_from_introspection, runtime_scope_rows_from_introspection,
+    runtime_tool_rows_from_introspection, user_plugin_rows_from_summaries,
+};
+
+use super::{DesktopError, LiliaDesktopApp};
+
+pub(in crate::app) use capabilities::collect_mcp_server_rows;
+pub(in crate::app) use memory_auto::{
+    apply_m10_settings_payload, automation_row_from_spec, automation_run_row_from_record,
+    collect_m10_settings_payload, memory_row_from_record,
+};
+pub(in crate::app) use providers::{
+    apply_providers_sync_payload, collect_providers_sync_payload, custom_profile_row_from_named,
+};
+pub(in crate::app) use system::migration_run_row_from_record;
+
+impl LiliaDesktopApp {
+    pub(super) fn handle_settings_message(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        message: SettingsMsg,
+    ) -> Result<(), DesktopError> {
+        match message {
+            SettingsMsg::SelectSettingsSection(section) => {
+                self.select_settings_section(window_id, cx, section)
+            }
+            SettingsMsg::ApplyProviderPreset(preset) => {
+                self.apply_provider_preset(window_id, cx, preset)
+            }
+            SettingsMsg::SetDraftProtocolFamily(protocol) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .draft_protocol_family()
+                        .set(protocol);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::RefreshRuntime => self.refresh_runtime(window_id, cx),
+            SettingsMsg::ScaffoldPlugin => self.scaffold_plugin(window_id, cx),
+            SettingsMsg::ValidatePlugin(plugin_id) => {
+                self.validate_plugin(window_id, cx, &plugin_id)
+            }
+            SettingsMsg::ReloadPlugin(plugin_id) => self.reload_plugin(window_id, cx, &plugin_id),
+            SettingsMsg::SaveProviderProfile => self.save_provider_profile(window_id, cx),
+            SettingsMsg::EditProviderProfile(provider_id) => {
+                self.edit_provider_profile(window_id, cx, &provider_id)
+            }
+            SettingsMsg::SetDefaultProvider(provider_id) => {
+                self.set_default_provider(window_id, cx, &provider_id)
+            }
+            SettingsMsg::TestProviderConnection(target_id) => match context {
+                Some(ctx) => self.start_test_provider_connection(window_id, cx, ctx, target_id),
+                None => Ok(()),
+            },
+            SettingsMsg::ProviderConnectionTested { label, result } => {
+                self.handle_provider_connection_tested(window_id, cx, &label, result)
+            }
+            SettingsMsg::ImportEnvProvider(env_var) => {
+                self.import_env_provider(window_id, cx, &env_var)
+            }
+            SettingsMsg::ResetProviderForm => self.reset_provider_form(window_id, cx),
+            SettingsMsg::SetDraftMcpTransport(transport) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .draft_mcp_transport()
+                        .set(transport.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::SaveMcpServer => self.save_mcp_server(window_id, cx),
+            SettingsMsg::EditMcpServer { name, scope } => {
+                self.edit_mcp_server_in_scope(window_id, cx, &name, &scope)
+            }
+            SettingsMsg::CancelEditMcpServer => self.cancel_edit_mcp_server(window_id, cx),
+            SettingsMsg::ToggleMcpServer {
+                name,
+                scope,
+                enabled,
+            } => self.toggle_mcp_server(window_id, cx, &name, &scope, enabled),
+            SettingsMsg::SetDraftHookEvent(event) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .draft_hook_event()
+                        .set(event.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::SaveHookRule => self.save_hook_rule(window_id, cx),
+            SettingsMsg::EditHookRule { id, scope } => {
+                self.edit_hook_rule(window_id, cx, &id, &scope)
+            }
+            SettingsMsg::CancelEditHookRule => self.cancel_edit_hook_rule(window_id, cx),
+            SettingsMsg::ToggleHookRule { id, scope, enabled } => {
+                self.toggle_hook_rule(window_id, cx, &id, &scope, enabled)
+            }
+            SettingsMsg::CreateGlobalSkill => self.create_global_skill_action(window_id, cx),
+            SettingsMsg::EditGlobalSkill(name) => {
+                self.edit_global_skill_action(window_id, cx, &name)
+            }
+            SettingsMsg::CancelEditGlobalSkill => self.cancel_edit_global_skill_action(window_id, cx),
+            SettingsMsg::SelectWebSearchProvider(provider) => {
+                self.select_web_search_provider(window_id, cx, &provider)
+            }
+            SettingsMsg::SetWebSearchMaxResults(value) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session.store.settings().web_search_max_results().set(value);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::SaveWebSearchConfig => self.save_web_search_config_action(window_id, cx),
+            SettingsMsg::ClearWebSearchApiKey => self.clear_web_search_api_key(window_id, cx),
+            SettingsMsg::SetDraftPluginKind(kind) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .draft_plugin_kind()
+                        .set(kind.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::SetDraftMemoryScope(scope) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .draft_memory_scope()
+                        .set(scope.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::SaveMemory => self.save_memory_action(window_id, cx),
+            SettingsMsg::EditMemory(id) => self.edit_memory_action(window_id, cx, &id),
+            SettingsMsg::CancelEditMemory => self.cancel_edit_memory_action(window_id, cx),
+            SettingsMsg::SaveAutomation => self.save_automation_action(window_id, cx),
+            SettingsMsg::EditAutomation(id) => self.edit_automation_action(window_id, cx, &id),
+            SettingsMsg::CancelEditAutomation => self.cancel_edit_automation_action(window_id, cx),
+            SettingsMsg::ToggleAutomation { id, enabled } => {
+                self.toggle_automation_action(window_id, cx, &id, enabled)
+            }
+            SettingsMsg::RunAutomationNow(id) => {
+                self.run_automation_now_action(window_id, cx, context, &id)
+            }
+            SettingsMsg::ManualAutomationRunCompleted { id, name, result } => {
+                self.handle_manual_automation_run_completed(window_id, cx, &id, &name, result)
+            }
+            SettingsMsg::AutomationTickCompleted { runs, error } => {
+                self.handle_automation_tick_completed(window_id, cx, runs, error)
+            }
+            SettingsMsg::SetDraftProfileBaseMode(mode) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .draft_profile_base_mode()
+                        .set(mode.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::SaveCustomProfile => self.save_custom_profile_action(window_id, cx),
+            SettingsMsg::EditCustomProfile(name) => {
+                self.edit_custom_profile_action(window_id, cx, &name)
+            }
+            SettingsMsg::CancelEditCustomProfile => {
+                self.cancel_edit_custom_profile_action(window_id, cx)
+            }
+            SettingsMsg::ActivateCustomProfile(name) => {
+                self.activate_custom_profile_action(window_id, cx, &name)
+            }
+            SettingsMsg::DeactivateCustomProfile => {
+                self.deactivate_custom_profile_action(window_id, cx)
+            }
+            SettingsMsg::SetDraftLegacyDbPath(path) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let settings = session.store.settings();
+                    if settings.draft_legacy_db_path().get_untracked() != path {
+                        settings.draft_legacy_db_path().set(path);
+                        settings.legacy_preview_ready().set(false);
+                        settings.legacy_preview_summary().set(String::new());
+                        settings.legacy_preview_warnings().set(String::new());
+                        let _ = cx.flush_reactive();
+                    }
+                }
+                Ok(())
+            }
+            SettingsMsg::PickLegacyDbFile => match context {
+                Some(ctx) => self.pick_legacy_db_file(ctx),
+                None => Ok(()),
+            },
+            SettingsMsg::LegacyDbPicked(path) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session.store.settings().draft_legacy_db_path().set(path);
+                }
+                self.preview_legacy_import_action(window_id, cx)
+            }
+            SettingsMsg::PreviewLegacyImport => self.preview_legacy_import_action(window_id, cx),
+            SettingsMsg::ExecuteLegacyImport => self.execute_legacy_import_action(window_id, cx),
+            SettingsMsg::PluginOperationCompleted {
+                toast_tone,
+                toast_msg,
+                introspection,
+                error,
+            } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    if let Some(intro) = introspection {
+                        Self::apply_runtime_introspection(store, &intro);
+                    }
+                    let _ = self.sync_extensions_config_lightweight(store);
+                    if let Some(err) = error {
+                        self.show_toast(store, "error", err);
+                    } else if !toast_msg.is_empty() {
+                        self.show_toast(store, toast_tone, toast_msg);
+                    }
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::McpRowsLoaded {
+                rows,
+                toast,
+                clear_draft,
+            } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    let settings = store.settings();
+                    if clear_draft {
+                        Self::reset_mcp_form_fields(store);
+                    }
+                    if settings.mcp_servers().get_untracked() != rows {
+                        settings.mcp_servers().set(rows);
+                    }
+                    if let Some((tone, msg)) = toast {
+                        self.show_toast(store, tone, msg);
+                    }
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::ProvidersSynced {
+                payload,
+                toast,
+                reset_form,
+                error,
+            } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    apply_providers_sync_payload(store, *payload);
+                    if reset_form {
+                        Self::clear_provider_draft_fields(store);
+                    }
+                    if let Some(err) = error {
+                        self.show_toast(store, "error", err);
+                    } else if let Some((tone, msg)) = toast {
+                        self.show_toast(store, tone, msg);
+                    }
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::LegacyImportPreviewReady { result } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    let settings = store.settings();
+                    match result {
+                        Ok((summary, warnings)) => {
+                            settings.legacy_preview_ready().set(true);
+                            settings.legacy_preview_summary().set(summary);
+                            settings.legacy_preview_warnings().set(warnings);
+                            self.show_toast(store, "info", "预览完成，请确认后执行导入");
+                        }
+                        Err(err) => {
+                            self.show_toast(store, "error", err);
+                        }
+                    }
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::LegacyImportCompleted { result } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    match result {
+                        Ok((msg, m10)) => {
+                            store.settings().legacy_preview_ready().set(false);
+                            self.sync_store_from_harness(store, None, None, Some(msg.clone()))?;
+                            apply_m10_settings_payload(store, *m10);
+                            self.show_toast(store, "success", msg);
+                            self.sync_breadcrumb(window_id, cx)?;
+                        }
+                        Err(err) => {
+                            self.show_toast(store, "error", err);
+                        }
+                    }
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::M10SettingsLoaded(payload) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    apply_m10_settings_payload(session.store, *payload);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::PluginScaffoldCompleted {
+                toast_msg,
+                introspection,
+                error,
+            } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    if let Some(intro) = introspection {
+                        Self::apply_runtime_introspection(store, &intro);
+                    }
+                    if let Some(err) = error {
+                        self.show_toast(store, "error", err);
+                    } else {
+                        let settings = store.settings();
+                        settings.draft_plugin_id().set(String::new());
+                        settings.draft_plugin_name().set(String::new());
+                        settings.draft_plugin_description().set(String::new());
+                        settings.draft_plugin_kind().set(String::from("process"));
+                        if !toast_msg.is_empty() {
+                            self.show_toast(store, "success", toast_msg);
+                        }
+                    }
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::M10OperationCompleted {
+                payload,
+                toast,
+                clear_memory_draft,
+                clear_automation_draft,
+                refresh_scheduler,
+                error,
+            } => {
+                if refresh_scheduler {
+                    self.refresh_automation_scheduler();
+                }
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    apply_m10_settings_payload(store, *payload);
+                    if clear_memory_draft {
+                        Self::clear_memory_draft(store);
+                    }
+                    if clear_automation_draft {
+                        Self::clear_automation_draft(store);
+                    }
+                    if let Some(err) = error {
+                        self.show_toast(store, "error", err);
+                    } else if let Some((tone, msg)) = toast {
+                        self.show_toast(store, tone, msg);
+                    }
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::RemoteSynced {
+                status,
+                keep_awake_changed,
+                host_enabled_changed,
+                toast,
+                error,
+            } => {
+                if let Some(next) = host_enabled_changed {
+                    self.sync_tray_remote_host_enabled(next);
+                }
+                if let Some(next) = keep_awake_changed {
+                    self.set_keep_awake_active(next);
+                    self.sync_tray_keep_awake_checked(next);
+                }
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    if let Some(status) = status.as_ref() {
+                        Self::apply_remote_status(store, status);
+                    }
+                    if let Some(err) = error {
+                        self.show_toast(store, "error", err);
+                    } else if let Some((tone, msg)) = toast {
+                        self.show_toast(store, tone, msg);
+                    }
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn sync_extensions_config_lightweight(
+        &self,
+        store: Store<WorkbenchStore>,
+    ) -> Result<(), DesktopError> {
+        let workspace = self.active_workspace_root(store)?;
+        let guard = self.harness_read();
+        guard.set_active_workspace_root(workspace);
+        let settings = store.settings();
+        let hooks = self.load_hook_rule_rows();
+        if settings.hook_rules().get_untracked() != hooks {
+            settings.hook_rules().set(hooks);
+        }
+        let skills = guard
+            .list_skills()
+            .map(|list| crate::composer::skill_rows_from_descriptors(&list))
+            .unwrap_or_default();
+        let conv = store.conversation();
+        if conv.discovered_skills().get_untracked() != skills {
+            conv.discovered_skills().set(skills);
+        }
+        Ok(())
+    }
+
+    pub fn refresh_runtime(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
+            let workspace = self.active_workspace_root(store)?;
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                guard.set_active_workspace_root(workspace);
+                let introspection = guard.inspect_runtime().ok();
+                let mcp_rows = collect_mcp_server_rows(&guard);
+                drop(guard);
+                dispatch_ctx.dispatch(
+                    SettingsMsg::McpRowsLoaded {
+                        rows: mcp_rows,
+                        toast: None,
+                        clear_draft: false,
+                    }
+                    .into(),
+                );
+                dispatch_ctx.dispatch(
+                    SettingsMsg::PluginOperationCompleted {
+                        toast_tone: "info",
+                        toast_msg: String::from("已刷新运行环境与扩展配置"),
+                        introspection,
+                        error: None,
+                    }
+                    .into(),
+                );
+            });
+            return Ok(());
+        }
+        let introspection = self.harness_read().inspect_runtime()?;
+        Self::apply_runtime_introspection(store, &introspection);
+        self.sync_extensions_config(store)?;
+        self.show_toast(store, "info", "已刷新运行环境与扩展配置");
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn select_settings_section(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        section: SettingsSection,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let shell = store.shell();
+        let settings = store.settings();
+        if shell.active_tab().get_untracked() != WorkbenchTab::Settings {
+            shell.active_tab().set(WorkbenchTab::Settings);
+        }
+        if settings.active_settings_section().get_untracked() != section {
+            settings.active_settings_section().set(section);
+        }
+        if !shell.activity_focus_id().get_untracked().is_empty() {
+            shell.activity_focus_id().set(String::new());
+        }
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
+            self.sync_remote(store)?;
+            let needs_extensions = matches!(
+                section,
+                SettingsSection::Mcp
+                    | SettingsSection::Skills
+                    | SettingsSection::Hooks
+                    | SettingsSection::Extensions
+                    | SettingsSection::Telemetry
+            );
+            let workspace = self.active_workspace_root(store)?;
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                guard.set_active_workspace_root(workspace);
+                if let Ok(providers) = collect_providers_sync_payload(&guard) {
+                    dispatch_ctx.dispatch(
+                        SettingsMsg::ProvidersSynced {
+                            payload: Box::new(providers),
+                            toast: None,
+                            reset_form: false,
+                            error: None,
+                        }
+                        .into(),
+                    );
+                }
+                let m10 = collect_m10_settings_payload(&guard);
+                dispatch_ctx.dispatch(SettingsMsg::M10SettingsLoaded(Box::new(m10)).into());
+                if needs_extensions {
+                    let mcp_rows = collect_mcp_server_rows(&guard);
+                    let introspection = guard.inspect_runtime().ok();
+                    dispatch_ctx.dispatch(
+                        SettingsMsg::McpRowsLoaded {
+                            rows: mcp_rows,
+                            toast: None,
+                            clear_draft: false,
+                        }
+                        .into(),
+                    );
+                    if introspection.is_some() {
+                        dispatch_ctx.dispatch(
+                            SettingsMsg::PluginOperationCompleted {
+                                toast_tone: "info",
+                                toast_msg: String::new(),
+                                introspection,
+                                error: None,
+                            }
+                            .into(),
+                        );
+                    }
+                }
+            });
+            self.sync_breadcrumb(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        self.sync_providers(store)?;
+        self.sync_remote(store)?;
+        self.sync_web_search(store);
+        self.sync_custom_profiles(store);
+        self.sync_m10_settings_data(store);
+        if matches!(
+            section,
+            SettingsSection::Mcp
+                | SettingsSection::Skills
+                | SettingsSection::Hooks
+                | SettingsSection::Extensions
+                | SettingsSection::Telemetry
+        ) {
+            self.sync_runtime_introspection(store)?;
+            self.sync_extensions_config(store)?;
+        }
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(in crate::app) fn sync_runtime_introspection(
+        &self,
+        store: Store<WorkbenchStore>,
+    ) -> Result<(), DesktopError> {
+        let introspection = self
+            .harness_read()
+            .inspect_runtime()
+            .map_err(DesktopError::from)?;
+        Self::apply_runtime_introspection(store, &introspection);
+        Ok(())
+    }
+
+    pub(super) fn apply_runtime_introspection(
+        store: Store<WorkbenchStore>,
+        introspection: &RuntimeIntrospection,
+    ) {
+        let settings = store.settings();
+        if settings.runtime_active_mode().get_untracked() != introspection.active_mode {
+            settings
+                .runtime_active_mode()
+                .set(introspection.active_mode.clone());
+        }
+        let scopes: Vec<RuntimeScopeRow> = runtime_scope_rows_from_introspection(introspection);
+        if settings.runtime_scopes().get_untracked() != scopes {
+            settings.runtime_scopes().set(scopes);
+        }
+        let tools: Vec<RuntimeToolRow> = runtime_tool_rows_from_introspection(introspection);
+        if settings.runtime_tools().get_untracked() != tools {
+            settings.runtime_tools().set(tools);
+        }
+        let context_providers: Vec<ContextProviderRow> =
+            context_provider_rows_from_introspection(introspection);
+        if settings.runtime_context_providers().get_untracked() != context_providers {
+            settings
+                .runtime_context_providers()
+                .set(context_providers);
+        }
+        let user_plugins: Vec<UserPluginRow> =
+            user_plugin_rows_from_summaries(&introspection.user_plugins);
+        if settings.user_plugins().get_untracked() != user_plugins {
+            settings.user_plugins().set(user_plugins);
+        }
+    }
+}

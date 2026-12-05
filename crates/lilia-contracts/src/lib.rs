@@ -4,6 +4,7 @@
 //! AgentKit *reference* types (session / profile / artifact ids). It does not own
 //! Agent Runtime wire payloads or Host UI types.
 
+mod agent_debug;
 mod artifact;
 mod assistant;
 mod attachment;
@@ -30,6 +31,11 @@ mod task;
 mod terminal;
 mod workflow;
 
+pub use agent_debug::{
+    AGENT_DEBUG_CONTRACT_JSON, AGENT_DEBUG_PROTOCOL_V2, AgentDebugCaptureResult,
+    AgentDebugObservation, AgentDebugRequest, AgentDebugResponse, AgentDebugSnapshotTarget,
+    AgentDebugTargetKind, AgentDebugTheme, AgentDebugUiSnapshot,
+};
 pub use artifact::{
     ArtifactMaterializationStatus, ArtifactRetention, ProductArtifact, ProjectAsset,
     ProjectAssetKind, ProjectAssetProposalStatus,
@@ -94,8 +100,12 @@ pub use project::{
 };
 pub use projection::{
     ArtifactProjection, PRODUCT_TIMELINE_STORE_ID, PendingProjection, PendingProjectionStatus,
-    ProductApprovalDecision, ProjectionEventId, TIMELINE_UI_CACHE_KIND, TimelineProjectionCommand,
+    ProductApprovalDecision, ProjectionEventId, TIMELINE_CONTRACT_JSON, TIMELINE_UI_CACHE_KIND,
+    TimelineContract, TimelineDisplayLimits, TimelinePayloadPolicy, TimelineProjectionCommand,
     TimelineProjectionCursor, TimelineProjectionEvent, TimelineProjectionPage, TodoProjection,
+    is_running_timeline_status, is_terminal_timeline_status, is_tool_window_kind,
+    normalize_timeline_status, sanitize_timeline_payload, timeline_action_kind_for_event,
+    timeline_contract, truncate_timeline_text,
 };
 pub use revision::{ExpectedRevision, ProductRevision};
 pub use secret::Secret;
@@ -110,7 +120,11 @@ pub use task::{
     ProductTaskMoveOutcome, ProductTaskPriority, ProductTaskReorderEntry,
     ProductTaskReorderOutcome, ProductTaskStatus, TaskDependencyGraph, TaskDependencyRule,
 };
-pub use terminal::{TERMINAL_GRID_CONTRACT_JSON, TerminalCellColor, TerminalGridCell};
+pub use terminal::{
+    TERMINAL_GRID_CONTRACT_JSON, TerminalCellColor, TerminalCursorShape, TerminalGridCell,
+    TerminalGridCursor, TerminalGridDelta, TerminalGridPosition, TerminalGridRowDelta,
+    TerminalGridSnapshot,
+};
 pub use workflow::{
     AssignmentStatus, LiliaAgentWorkflow, LiliaReviewTarget, ProductAssignment, ProductWorkflow,
     ProductWorkflowRun, ProductWorkflowRunStatus, ProductWorkflowStatus,

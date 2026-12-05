@@ -1,0 +1,567 @@
+use std::sync::Arc;
+
+use nana_ui::icons_tabler as tabler;
+use nana_ui::runtime::view::{
+    IntoView, Store, StoreList, StorePath, callout, dynamic, group_row_on_line, settings_group,
+    settings_row, status_badge, switch, text, when, widget,
+};
+use nana_ui::runtime::{
+    Activate, AlignSpec, BrowseRequested, LengthSpec, PathField, QrCode, SemanticColorRole, Stack,
+    StatusTone, TextChanged, ToggleChanged,
+};
+use nana_ui::theme::{SpacingRole, SpacingStep};
+
+use crate::messages::{PendingConfirmAction, SettingsMsg, ShellMsg};
+use crate::panels::outlined_item_card;
+use crate::store::{
+    ContextProviderRowStoreFields, ConversationStoreStoreFields, MigrationRunRowStoreFields,
+    RemoteDeviceRowStoreFields, RuntimeScopeRowStoreFields, RuntimeToolRowStoreFields,
+    SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    mode_label_zh,
+};
+use crate::target_ids::{self, bind_target, bind_target_dynamic};
+
+use super::{
+    danger_small_button, list_section_column, primary_small_button, reactive_tag, section_heading,
+    settings_empty_card, settings_footer_bar, settings_item_header, settings_section_column,
+    subtle_small_button,
+};
+
+fn remote_state_label_zh(state: &str) -> &'static str {
+    match state {
+        "disabled" => "未启用",
+        "pairing" => "配对中",
+        "ready" => "就绪",
+        _ => "未知状态",
+    }
+}
+
+pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
+    let shell = store.shell();
+    let host_card = settings_group(
+        Some(String::from("远程主机控制")),
+        vec![
+            group_row_on_line(
+                settings_row("远程访问")
+                    .hint("允许已配对移动端连接并查看任务进度")
+                    .control(
+                        widget(
+                            Stack::row(0.0)
+                                .gap_step(SpacingStep::Sm)
+                                .align(AlignSpec::Center),
+                        )
+                        .children((
+                            status_badge(move || {
+                                if shell.remote_host_enabled().get() {
+                                    Arc::from("已启用")
+                                } else {
+                                    Arc::from("已停用")
+                                }
+                            })
+                            .tone(move || {
+                                if shell.remote_host_enabled().get() {
+                                    StatusTone::Success
+                                } else {
+                                    StatusTone::Neutral
+                                }
+                            })
+                            .compact(true),
+                            bind_target(
+                                switch("")
+                                    .checked(move || shell.remote_host_enabled().get())
+                                    .on_cx(move |_, ev: &ToggleChanged, cx| {
+                                        if ev.checked
+                                            != shell.remote_host_enabled().get_untracked()
+                                        {
+                                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RemoteToggleHost));
+                                        }
+                                    }),
+                                target_ids::SETTINGS_REMOTE_TOGGLE,
+                            ),
+                        )),
+                    ),
+            ),
+            group_row_on_line(
+                settings_row("保持系统唤醒")
+                    .hint("远程连接期间阻止计算机自动休眠")
+                    .control(bind_target(
+                        switch("")
+                            .checked(move || shell.remote_keep_awake().get())
+                            .on_cx(move |_, ev: &ToggleChanged, cx| {
+                                if ev.checked != shell.remote_keep_awake().get_untracked() {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RemoteToggleKeepAwake));
+                                }
+                            }),
+                        target_ids::SETTINGS_REMOTE_KEEP_AWAKE,
+                    )),
+            ),
+            group_row_on_line(
+                settings_row("连接状态").control(
+                    text(move || {
+                        String::from(remote_state_label_zh(&shell.remote_state_label().get()))
+                    })
+                    .foreground(Some(SemanticColorRole::Muted)),
+                ),
+            ),
+            group_row_on_line(
+                settings_row("主机名称").control(
+                    text(move || shell.remote_pc_name().get())
+                        .foreground(Some(SemanticColorRole::Muted)),
+                ),
+            ),
+        ],
+    );
+
+    let pairing_qr = dynamic(
+        move || shell.remote_pairing_uri().get(),
+        |uri| {
+            if uri.is_empty() {
+                ().into_any()
+            } else {
+                let qr_view = match QrCode::encode(uri.as_bytes(), QrCode::DEFAULT_SIZE) {
+                    Ok(qr) => widget(qr.label("远程配对二维码")).into_any(),
+                    Err(_) => callout(
+                        tabler::ALERT_TRIANGLE,
+                        StatusTone::Warning,
+                        "无法生成二维码",
+                    )
+                    .quiet()
+                    .into_any(),
+                };
+                widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    qr_view,
+                    text(uri.clone()).foreground(Some(SemanticColorRole::Muted)),
+                ))
+                .into_any()
+            }
+        },
+    );
+
+    let pairing_card = settings_group(
+        Some(String::from("设备配对")),
+        vec![group_row_on_line(
+            settings_row("扫码配对")
+                .hint("生成一次性配对二维码以连接移动客户端")
+                .stacked(true)
+                .control(
+                    widget(
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Sm)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        widget(
+                            Stack::row(0.0)
+                                .gap_step(SpacingRole::Buttons)
+                                .wrap(true)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .children((
+                            bind_target(
+                                primary_small_button("开始配对"),
+                                target_ids::SETTINGS_REMOTE_START_PAIRING,
+                            )
+                            .disabled(move || {
+                                !shell.remote_host_enabled().get()
+                                    || !shell.remote_pairing_uri().get().is_empty()
+                            })
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RemoteStartPairing));
+                            }),
+                            bind_target(
+                                subtle_small_button("取消配对"),
+                                target_ids::SETTINGS_REMOTE_CANCEL_PAIRING,
+                            )
+                            .disabled(move || shell.remote_pairing_uri().get().is_empty())
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RemoteCancelPairing));
+                            }),
+                        )),
+                        pairing_qr,
+                    )),
+                ),
+        )],
+    );
+
+    let devices_section = widget(list_section_column()).children((
+        section_heading("已配对设备"),
+        settings_empty_card(
+            move || shell.remote_devices().is_empty(),
+            "暂无已配对设备",
+            "点击上方“开始配对”后使用移动端扫码接入。",
+        ),
+        shell
+            .remote_devices()
+            .keyed(|device| device.device_id.clone())
+            .each(|device| {
+                let id_val = device.device_id().get_untracked();
+                let revoke_id = id_val.clone();
+                let revoke_target =
+                    format!("{}{}", target_ids::SETTINGS_REMOTE_REVOKE_PREFIX, id_val);
+
+                widget(outlined_item_card(SpacingStep::Xs)).children(
+                    widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Sm)
+                            .wrap(true)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        text(device.device_name()).foreground(Some(SemanticColorRole::Text)),
+                        widget(Stack::spacer()),
+                        bind_target_dynamic(danger_small_button("撤销"), revoke_target).on_cx(
+                            move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(
+                                        PendingConfirmAction::RemoteRevokeDevice(revoke_id.clone()),
+                                    )));
+                            },
+                        ),
+                    )),
+                )
+            }),
+    ));
+
+    widget(settings_section_column()).children((host_card, pairing_card, devices_section))
+}
+
+pub(super) fn build_legacy_import_card(store: Store<WorkbenchStore>) -> impl IntoView {
+    let settings = store.settings();
+    let wizard_card = settings_group(
+        Some(String::from("旧版数据导入")),
+        vec![
+            group_row_on_line(
+                settings_row("旧版数据库路径")
+                    .hint("选择旧版 Lilia 数据库文件，支持先预览条目后再导入当前工作区")
+                    .stacked(true)
+                    .control(
+                        widget(
+                            Stack::bar(0.0)
+                                .gap_step(SpacingRole::Buttons)
+                                .wrap(true)
+                                .align(AlignSpec::Center)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .children((
+                            bind_target(
+                                widget(
+                                    PathField::new("")
+                                        .placeholder("选择或输入旧版数据库路径...")
+                                        .label("旧版数据库路径"),
+                                )
+                                .bind(move |field| {
+                                    let next: Arc<str> =
+                                        Arc::from(settings.draft_legacy_db_path().get());
+                                    if field.value != next {
+                                        field.value = next;
+                                    }
+                                })
+                                .on_cx(move |_, event: &TextChanged, cx| {
+                                    let next = event.value.to_string();
+                                    if settings.draft_legacy_db_path().get_untracked() != next {
+                                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftLegacyDbPath(next)));
+                                    }
+                                })
+                                .on_cx(|_, _: &BrowseRequested, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::PickLegacyDbFile));
+                                }),
+                                target_ids::SETTINGS_IMPORT_PATH,
+                            ),
+                            bind_target(
+                                subtle_small_button("预览导入"),
+                                target_ids::SETTINGS_IMPORT_PREVIEW,
+                            )
+                            .disabled(move || {
+                                settings.draft_legacy_db_path().get().trim().is_empty()
+                            })
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::PreviewLegacyImport));
+                            }),
+                        )),
+                    ),
+            ),
+            group_row_on_line(
+                settings_row("导入预览与确认").stacked(true).control(
+                    widget(
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Sm)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        when(
+                            move || !settings.legacy_preview_ready().get(),
+                            || {
+                                text("请先选择旧版数据库并点击“预览导入”，核对条目数量后再确认执行。")
+                                    .foreground(Some(SemanticColorRole::Muted))
+                            },
+                        ),
+                        when(
+                            move || settings.legacy_preview_ready().get(),
+                            move || {
+                                widget(
+                                    Stack::column(0.0)
+                                        .gap_step(SpacingStep::Sm)
+                                        .min_width(LengthSpec::Px(0.0)),
+                                )
+                                .children((
+                                    callout(
+                                        tabler::INFO_CIRCLE,
+                                        StatusTone::Info,
+                                        move || settings.legacy_preview_summary().get(),
+                                    )
+                                    .quiet(),
+                                    when(
+                                        move || !settings.legacy_preview_warnings().get().is_empty(),
+                                        move || {
+                                            callout(
+                                                tabler::ALERT_TRIANGLE,
+                                                StatusTone::Warning,
+                                                move || settings.legacy_preview_warnings().get(),
+                                            )
+                                            .quiet()
+                                        },
+                                    ),
+                                    widget(settings_footer_bar()).children(
+                                        bind_target(
+                                            primary_small_button("确认执行导入"),
+                                            target_ids::SETTINGS_IMPORT_EXECUTE,
+                                        )
+                                        .on_cx(|_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ExecuteLegacyImport));
+                                        }),
+                                    ),
+                                ))
+                            },
+                        ),
+                    )),
+                ),
+            ),
+        ],
+    );
+
+    let history_section = widget(list_section_column()).children((
+        section_heading("历史导入记录"),
+        settings_empty_card(
+            move || settings.migration_runs().is_empty(),
+            "暂无导入记录",
+            "每次执行旧数据导入后都会在此留下可追溯摘要。",
+        ),
+        settings
+            .migration_runs()
+            .keyed(|run| run.run_id.clone())
+            .each(|run| {
+                widget(outlined_item_card(SpacingStep::Xs)).children((
+                    widget(settings_item_header()).children((
+                        text(move || nana_ui::path::display_path(&run.source_path().get(), false))
+                            .foreground(Some(SemanticColorRole::Text)),
+                        widget(Stack::spacer()),
+                        status_badge(move || Arc::<str>::from(run.status().get()))
+                            .tone(move || match run.status().get().as_str() {
+                                "已完成" => StatusTone::Success,
+                                "失败" => StatusTone::Danger,
+                                _ => StatusTone::Info,
+                            })
+                            .compact(true),
+                    )),
+                    text(move || {
+                        let err = run.error().get();
+                        if err.is_empty() {
+                            run.summary().get()
+                        } else {
+                            format!("{} · {}", run.summary().get(), err)
+                        }
+                    })
+                    .foreground(Some(SemanticColorRole::Muted)),
+                ))
+            }),
+    ));
+
+    widget(settings_section_column()).children((wizard_card, history_section))
+}
+
+pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoView {
+    let conv = store.conversation();
+    let settings = store.settings();
+    let cache_card = settings_group(
+        Some(String::from("上下文缓存统计")),
+        vec![
+            group_row_on_line(
+                settings_row("缓存命中率").control(
+                    status_badge(move || Arc::<str>::from(settings.cache_hit_label().get()))
+                        .tone(StatusTone::Info)
+                        .compact(true),
+                ),
+            ),
+            group_row_on_line(
+                settings_row("累计总词元").control(
+                    text(move || format!("{}", settings.total_tokens().get()))
+                        .foreground(Some(SemanticColorRole::Muted)),
+                ),
+            ),
+            group_row_on_line(
+                settings_row("累计缓存读取词元").control(
+                    text(move || format!("{}", settings.cache_read_tokens().get()))
+                        .foreground(Some(SemanticColorRole::Muted)),
+                ),
+            ),
+            group_row_on_line(
+                settings_row("累计缓存创建词元").control(
+                    text(move || format!("{}", settings.cache_creation_tokens().get()))
+                        .foreground(Some(SemanticColorRole::Muted)),
+                ),
+            ),
+        ],
+    );
+
+    let runtime_card = settings_group(
+        Some(String::from("运行环境状态")),
+        vec![
+            group_row_on_line(
+                settings_row("当前工作模式").control(
+                    status_badge(move || {
+                        Arc::<str>::from(mode_label_zh(&conv.active_mode().get()))
+                    })
+                    .tone(StatusTone::Info)
+                    .compact(true),
+                ),
+            ),
+            group_row_on_line(
+                settings_row("模型服务状态").control(
+                    status_badge(move || {
+                        if settings.provider_ready().get() {
+                            Arc::from("已就绪")
+                        } else {
+                            Arc::from("未配置")
+                        }
+                    })
+                    .tone(move || {
+                        if settings.provider_ready().get() {
+                            StatusTone::Success
+                        } else {
+                            StatusTone::Warning
+                        }
+                    })
+                    .compact(true),
+                ),
+            ),
+            group_row_on_line(
+                settings_row("已挂载能力").control(
+                    text(move || {
+                        format!(
+                            "{} 个运行实例 · {} 个工具 · {} 个扩展",
+                            settings.runtime_scopes().len(),
+                            settings.runtime_tools().len(),
+                            settings.user_plugins().len()
+                        )
+                    })
+                    .foreground(Some(SemanticColorRole::Muted)),
+                ),
+            ),
+        ],
+    );
+
+    let scopes_section = widget(list_section_column()).children((
+        section_heading("扩展运行实例"),
+        settings_empty_card(
+            move || settings.runtime_scopes().is_empty(),
+            "暂无运行实例记录",
+            "扩展激活后的运行状态将在此处列出。",
+        ),
+        settings
+            .runtime_scopes()
+            .keyed(|scope| scope.scope_id.clone())
+            .each(|scope| {
+                widget(outlined_item_card(SpacingStep::Xs)).children(
+                    widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Sm)
+                            .wrap(true)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        text(scope.plugin_id()).foreground(Some(SemanticColorRole::Text)),
+                        widget(Stack::spacer()),
+                        status_badge(move || match scope.state().get().as_str() {
+                            "Active" => Arc::from("运行中"),
+                            "Disposed" => Arc::from("已释放"),
+                            "FailedDirty" => Arc::from("异常"),
+                            other => Arc::from(other.to_string()),
+                        })
+                        .tone(move || match scope.state().get().as_str() {
+                            "Active" => StatusTone::Success,
+                            "Disposed" => StatusTone::Neutral,
+                            "FailedDirty" => StatusTone::Danger,
+                            _ => StatusTone::Info,
+                        })
+                        .compact(true),
+                    )),
+                )
+            }),
+    ));
+
+    let capabilities_card = settings_group(
+        Some(String::from("已注册工具与上下文来源")),
+        vec![
+            group_row_on_line(
+                settings_row("工具列表")
+                    .stacked(true)
+                    .control(
+                        widget(
+                            Stack::row(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .wrap(true)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .children((
+                            when(
+                                move || settings.runtime_tools().is_empty(),
+                                || text("暂无已注册工具").foreground(Some(SemanticColorRole::Muted)),
+                            ),
+                            settings
+                                .runtime_tools()
+                                .keyed(|tool| tool.name.clone())
+                                .each(|tool| reactive_tag(move || tool.name().get())),
+                        )),
+                    ),
+            ),
+            group_row_on_line(
+                settings_row("上下文提供方")
+                    .stacked(true)
+                    .control(
+                        widget(
+                            Stack::row(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .wrap(true)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .children((
+                            when(
+                                move || settings.runtime_context_providers().is_empty(),
+                                || {
+                                    text("暂无上下文提供方")
+                                        .foreground(Some(SemanticColorRole::Muted))
+                                },
+                            ),
+                            settings
+                                .runtime_context_providers()
+                                .keyed(|ctx| ctx.id.clone())
+                                .each(|ctx| reactive_tag(move || ctx.id().get())),
+                        )),
+                    ),
+            ),
+        ],
+    );
+
+    widget(settings_section_column()).children((
+        cache_card,
+        runtime_card,
+        scopes_section,
+        capabilities_card,
+    ))
+}

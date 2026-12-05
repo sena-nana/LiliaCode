@@ -6,22 +6,29 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lilia_harness::{BrowserScope, ProjectId, TaskId};
+pub use lilia_contracts::{
+    AGENT_DEBUG_PROTOCOL_V2, AgentDebugObservation, AgentDebugRequest, AgentDebugResponse,
+    AgentDebugSnapshotTarget, AgentDebugTargetKind, AgentDebugTheme, AgentDebugUiSnapshot,
+};
 use nana_ui::runtime::view::{StoreList, StorePath};
-use nana_ui::runtime::{ActionId, AppContext, StableNodeId, UiWorld};
+use nana_ui::runtime::{
+    AccessibilityAction, AccessibilityActionRequest, AccessibilityRole, AppContext, StableNodeId,
+    TextSelection, UiWorld,
+};
 use nana_ui::theme::ThemeAppearance;
 use nana_ui::{RuntimeProgramContext, RuntimeProgramUpdate};
 use nana_ui_platform::WindowId;
 use nana_ui_platform::host::WindowCommand;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::actions::{ACTION_NEW_TASK, action_id_for_mode};
-use crate::app::{ApprovalResolution, LiliaDesktopApp};
-use crate::store::{WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, effective_right_panel};
+use crate::app::{DesktopError, LiliaDesktopApp};
+use crate::store::{
+    ConversationStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
+    ToolsStoreStoreFields, WorkbenchStoreStoreFields,
+};
 use crate::target_ids::{self, TargetRegistry};
 use crate::view::DesktopMessage;
 
-pub const AGENT_DEBUG_PROTOCOL_V2: &str = "lilia-agent-debug-v2";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 static OFFSCREEN_HOST_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -31,48 +38,15 @@ pub fn mark_offscreen_host_active() {
 
 #[derive(Debug)]
 pub struct DebugRequestEnvelope {
-    pub request: Value,
-    pub responder: mpsc::Sender<Value>,
+    pub request: AgentDebugRequest,
+    pub responder: mpsc::Sender<AgentDebugResponse>,
 }
 
 pub struct PendingFrameProbe {
     pub window_id: WindowId,
     pub started: Instant,
-    pub responder: mpsc::Sender<Value>,
-    pub observation: Value,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SnapshotTarget {
-    pub id: String,
-    pub kind: &'static str,
-    pub visible: bool,
-    pub enabled: bool,
-    pub node_id: Option<StableNodeId>,
-}
-
-impl SnapshotTarget {
-    fn new(id: impl Into<String>, kind: &'static str, enabled: bool) -> Self {
-        Self {
-            id: id.into(),
-            kind,
-            visible: true,
-            enabled,
-            node_id: None,
-        }
-    }
-
-    pub fn to_json(&self) -> Value {
-        let mut map = serde_json::Map::new();
-        map.insert(String::from("id"), json!(self.id));
-        map.insert(String::from("kind"), json!(self.kind));
-        map.insert(String::from("visible"), json!(self.visible));
-        map.insert(String::from("enabled"), json!(self.enabled));
-        if let Some(node_id) = self.node_id {
-            map.insert(String::from("nodeId"), json!(format!("{node_id:?}")));
-        }
-        Value::Object(map)
-    }
+    pub responder: mpsc::Sender<AgentDebugResponse>,
+    pub observation: AgentDebugObservation,
 }
 
 pub fn maybe_start_listener(context: &RuntimeProgramContext<DesktopMessage>) -> bool {
@@ -131,24 +105,17 @@ fn handle_client_stream(mut stream: TcpStream, context: RuntimeProgramContext<De
         Ok(_) => {}
     }
 
-    let response = match serde_json::from_str::<Value>(line.trim()) {
+    let response = match serde_json::from_str::<AgentDebugRequest>(line.trim()) {
         Ok(request) => {
             let (tx, rx) = mpsc::channel();
             context.dispatch(DesktopMessage::AgentDebug(DebugRequestEnvelope {
                 request,
                 responder: tx,
             }));
-            rx.recv_timeout(REQUEST_TIMEOUT).unwrap_or_else(|_| {
-                json!({
-                    "ok": false,
-                    "error": "agent debug request timed out",
-                })
-            })
+            rx.recv_timeout(REQUEST_TIMEOUT)
+                .unwrap_or_else(|_| AgentDebugResponse::err("agent debug request timed out"))
         }
-        Err(err) => json!({
-            "ok": false,
-            "error": format!("invalid agent debug JSON request: {err}"),
-        }),
+        Err(err) => AgentDebugResponse::err(format!("invalid agent debug JSON request: {err}")),
     };
 
     if let Ok(encoded) = serde_json::to_string(&response) {
@@ -157,283 +124,146 @@ fn handle_client_stream(mut stream: TcpStream, context: RuntimeProgramContext<De
     }
 }
 
-pub fn live_snapshot_targets(
-    store: nana_ui::runtime::view::Store<WorkbenchStore>,
-) -> Vec<SnapshotTarget> {
-    let mut targets = Vec::new();
-
-    for mode in lilia_harness::LiliaMode::ALL {
-        targets.push(SnapshotTarget::new(
-            target_ids::mode_target_id(mode),
-            "button",
-            true,
-        ));
-    }
-    targets.push(SnapshotTarget::new(target_ids::THEME_LIGHT, "button", true));
-    targets.push(SnapshotTarget::new(target_ids::THEME_DARK, "button", true));
-    targets.push(SnapshotTarget::new(target_ids::NEW_TASK, "button", true));
-    targets.push(SnapshotTarget::new(
-        target_ids::PROJECT_OPEN,
-        "button",
-        true,
-    ));
-
-    for project in store.projects().get_untracked() {
-        targets.push(SnapshotTarget::new(
-            target_ids::project_target_id(&project.id),
-            "button",
-            true,
-        ));
-    }
-    for task in store.tasks().get_untracked() {
-        targets.push(SnapshotTarget::new(
-            target_ids::task_target_id(&task.id),
-            "button",
-            true,
-        ));
-    }
-
-    for tab in WorkbenchTab::ALL {
-        targets.push(SnapshotTarget::new(
-            target_ids::tab_target_id(tab),
-            "tab",
-            true,
-        ));
-    }
-    targets.push(SnapshotTarget::new(
-        target_ids::INSPECTOR_TOGGLE,
-        "button",
-        true,
-    ));
-
-    let active_tab = store.active_tab().get_untracked();
-    if !active_tab.is_full_page() {
-        targets.push(SnapshotTarget::new(target_ids::TIMELINE, "list", true));
-        targets.push(SnapshotTarget::new(
-            target_ids::COMPOSER_INPUT,
-            "text-input",
-            true,
-        ));
-        let active_generating = store.is_generating().get_untracked()
-            && store.generating_task_id().get_untracked()
-                == store.active_task_id().get_untracked();
-        if active_generating {
-            targets.push(SnapshotTarget::new(
-                target_ids::STREAMING_REPLY_ROW,
-                "panel",
-                true,
-            ));
-            targets.push(SnapshotTarget::new(
-                target_ids::COMPOSER_STOP,
-                "button",
-                true,
-            ));
-        } else {
-            let blocked = crate::store::has_blocking_interaction_untracked(store);
-            let has_payload = !store.draft_prompt().get_untracked().trim().is_empty()
-                || !store.composer_attachments().is_empty();
-            targets.push(SnapshotTarget::new(
-                target_ids::COMPOSER_SEND,
-                "button",
-                !blocked && has_payload,
-            ));
-        }
-        for approval in store.approvals().get_untracked() {
-            targets.push(SnapshotTarget::new(
-                target_ids::approval_approve_target_id(&approval.action_id),
-                "button",
-                true,
-            ));
-            targets.push(SnapshotTarget::new(
-                target_ids::approval_deny_target_id(&approval.action_id),
-                "button",
-                true,
-            ));
-        }
-
-        if store.inspector_visible().get_untracked() {
-            targets.push(SnapshotTarget::new(target_ids::INSPECTOR, "panel", true));
-            match effective_right_panel(store) {
-                WorkbenchTab::Diff => {
-                    let enabled = !store.active_project_id().get_untracked().is_empty();
-                    targets.push(SnapshotTarget::new(
-                        target_ids::DIFF_REFRESH,
-                        "button",
-                        enabled,
-                    ));
-                }
-                WorkbenchTab::Files => {
-                    let enabled = !store.active_project_id().get_untracked().is_empty();
-                    targets.push(SnapshotTarget::new(
-                        target_ids::FILES_REFRESH,
-                        "button",
-                        enabled,
-                    ));
-                }
-                WorkbenchTab::Browser => {
-                    for tab in store.browser_tabs().get_untracked() {
-                        targets.push(SnapshotTarget::new(
-                            target_ids::browser_takeover_target_id(&tab.tab_id),
-                            "button",
-                            !tab.is_human_control,
-                        ));
-                        targets.push(SnapshotTarget::new(
-                            target_ids::browser_resume_target_id(&tab.tab_id),
-                            "button",
-                            tab.is_human_control,
-                        ));
-                        targets.push(SnapshotTarget::new(
-                            target_ids::browser_close_target_id(&tab.tab_id),
-                            "button",
-                            true,
-                        ));
-                    }
-                }
-                _ => {}
+fn infer_target_kind(id: &str, world: &UiWorld, node: StableNodeId) -> AgentDebugTargetKind {
+    if let Some(a11y) = world.accessibility(node) {
+        match a11y.role {
+            AccessibilityRole::Dialog | AccessibilityRole::AlertDialog => {
+                return AgentDebugTargetKind::Dialog;
             }
+            AccessibilityRole::Tab => return AgentDebugTargetKind::Tab,
+            AccessibilityRole::TextInput | AccessibilityRole::Search => {
+                return AgentDebugTargetKind::TextInput;
+            }
+            AccessibilityRole::List | AccessibilityRole::Tree => {
+                return AgentDebugTargetKind::List;
+            }
+            AccessibilityRole::Region
+            | AccessibilityRole::Complementary
+            | AccessibilityRole::Main
+            | AccessibilityRole::Form => return AgentDebugTargetKind::Panel,
+            AccessibilityRole::Switch => return AgentDebugTargetKind::Switch,
+            AccessibilityRole::Checkbox => return AgentDebugTargetKind::Checkbox,
+            AccessibilityRole::Slider => return AgentDebugTargetKind::Slider,
+            AccessibilityRole::ComboBox => return AgentDebugTargetKind::Combobox,
+            AccessibilityRole::Button
+            | AccessibilityRole::MenuItem
+            | AccessibilityRole::ListItem
+            | AccessibilityRole::TreeItem => return AgentDebugTargetKind::Button,
+            _ => {}
         }
+    }
+    if id == target_ids::COMMAND_PALETTE || id == target_ids::BROWSER_IMAGE_VIEWER {
+        AgentDebugTargetKind::Dialog
+    } else if id == target_ids::TIMELINE || id == target_ids::FILES_TREE {
+        AgentDebugTargetKind::List
+    } else if id == target_ids::INSPECTOR
+        || id == target_ids::STREAMING_REPLY_ROW
+        || id == target_ids::DIFF_VIEW
+        || id == target_ids::TERMINAL_PTY_VIEW
+        || id == target_ids::SETTINGS_APPEARANCE_SECTION
+    {
+        AgentDebugTargetKind::Panel
+    } else if id.ends_with(".input")
+        || id == target_ids::SIDEBAR_SEARCH
+        || id == target_ids::FILES_EDITOR
+    {
+        AgentDebugTargetKind::TextInput
+    } else if id.starts_with("lilia.workbench.tab.") {
+        AgentDebugTargetKind::Tab
     } else {
-        let save_enabled = !store.draft_provider_id().get_untracked().trim().is_empty()
-            && !store
-                .draft_protocol_family()
-                .get_untracked()
-                .trim()
-                .is_empty()
-            && !store.draft_endpoint().get_untracked().trim().is_empty()
-            && !store.draft_model().get_untracked().trim().is_empty();
-        targets.push(SnapshotTarget::new(
-            target_ids::SETTINGS_PROVIDER_SAVE,
-            "button",
-            save_enabled,
-        ));
-        targets.push(SnapshotTarget::new(
-            target_ids::SETTINGS_REMOTE_TOGGLE,
-            "button",
-            true,
-        ));
-        let host_enabled = store.remote_host_enabled().get_untracked();
-        let pairing_empty = store.remote_pairing_uri().get_untracked().is_empty();
-        targets.push(SnapshotTarget::new(
-            target_ids::SETTINGS_REMOTE_START_PAIRING,
-            "button",
-            host_enabled && pairing_empty,
-        ));
-        targets.push(SnapshotTarget::new(
-            target_ids::SETTINGS_REMOTE_CANCEL_PAIRING,
-            "button",
-            !pairing_empty,
-        ));
-        for device in store.remote_devices().get_untracked() {
-            targets.push(SnapshotTarget::new(
-                target_ids::remote_revoke_target_id(&device.device_id),
-                "button",
-                true,
-            ));
-        }
-        targets.push(SnapshotTarget::new(
-            target_ids::PLUGINS_REFRESH,
-            "button",
-            true,
-        ));
-        let scaffold_enabled = !store.draft_plugin_id().get_untracked().trim().is_empty()
-            && !store.draft_plugin_name().get_untracked().trim().is_empty()
-            && !store
-                .draft_plugin_description()
-                .get_untracked()
-                .trim()
-                .is_empty();
-        targets.push(SnapshotTarget::new(
-            target_ids::PLUGINS_SCAFFOLD,
-            "button",
-            scaffold_enabled,
-        ));
+        AgentDebugTargetKind::Button
     }
-
-    if store.toast_visible().get_untracked() {
-        targets.push(SnapshotTarget::new(
-            target_ids::TOAST_DISMISS,
-            "button",
-            true,
-        ));
-    }
-
-    if store.confirm_open().get_untracked() {
-        targets.push(SnapshotTarget::new(
-            target_ids::CONFIRM_DIALOG_CONFIRM,
-            "button",
-            true,
-        ));
-        targets.push(SnapshotTarget::new(
-            target_ids::CONFIRM_DIALOG_CANCEL,
-            "button",
-            true,
-        ));
-    }
-
-    if store.command_palette_open().get_untracked() {
-        targets.push(SnapshotTarget::new(
-            target_ids::COMMAND_PALETTE,
-            "dialog",
-            true,
-        ));
-    }
-
-    targets
 }
 
 pub fn live_snapshot_targets_for_window(
-    store: nana_ui::runtime::view::Store<WorkbenchStore>,
     registry: &TargetRegistry,
     world: &UiWorld,
-) -> Vec<SnapshotTarget> {
-    let mut targets = live_snapshot_targets(store);
-    for target in &mut targets {
-        if let Some(node_id) = registry.mounted_node_id(world, &target.id) {
-            target.node_id = Some(node_id);
-        }
-    }
-    targets
+) -> Vec<AgentDebugSnapshotTarget> {
+    registry
+        .mounted_target_entries(world)
+        .into_iter()
+        .map(|(id, node_id, enabled)| AgentDebugSnapshotTarget {
+            kind: infer_target_kind(&id, world, node_id),
+            id,
+            visible: true,
+            enabled,
+            node_id: Some(format!("{node_id:?}")),
+        })
+        .collect()
 }
 
-pub fn build_observation(app: &LiliaDesktopApp, window_id: WindowId) -> Result<Value, String> {
+pub fn build_observation_typed(
+    app: &LiliaDesktopApp,
+    window_id: WindowId,
+) -> Result<AgentDebugObservation, String> {
     let Some(session) = app.window_session(window_id) else {
         return Err(String::from("window session is not mounted"));
     };
     let store = session.store;
-    let draft = store.draft_prompt().get_untracked();
-    let pairing_uri = store.remote_pairing_uri().get_untracked();
-    Ok(json!({
-        "activeMode": store.active_mode().get_untracked(),
-        "activeTab": store.active_tab().get_untracked().as_str(),
-        "activeSettingsSection": store.active_settings_section().get_untracked().as_str(),
-        "theme": store.theme_name().get_untracked(),
-        "activeProjectId": store.active_project_id().get_untracked(),
-        "activeTaskId": store.active_task_id().get_untracked(),
-        "projectCount": store.projects().len(),
-        "taskCount": store.tasks().len(),
-        "messageCount": store.messages().len(),
-        "timelineEventCount": store.timeline_event_count().get_untracked(),
-        "pendingApprovalCount": store.pending_approval_count().get_untracked(),
-        "providerReady": store.provider_ready().get_untracked(),
-        "cacheHitLabel": store.cache_hit_label().get_untracked(),
-        "draftLength": draft.chars().count(),
-        "inspectorVisible": store.inspector_visible().get_untracked(),
-        "inspectorWidthPx": store.inspector_width_px().get_untracked(),
-        "activityFocusId": store.activity_focus_id().get_untracked(),
-        "diffSplitLayout": store.diff_split_layout().get_untracked(),
-        "workspaceFileCount": store.workspace_files().len(),
-        "toastVisible": store.toast_visible().get_untracked(),
-        "browserAvailable": store.browser_available().get_untracked(),
-        "browserTabCount": store.browser_tabs().len(),
-        "remoteHostEnabled": store.remote_host_enabled().get_untracked(),
-        "remoteState": store.remote_state_label().get_untracked(),
-        "remotePairingActive": !pairing_uri.is_empty(),
-        "remoteDeviceCount": store.remote_devices().len(),
-        "pluginCount": store.user_plugins().len(),
-        "runtimeScopeCount": store.runtime_scopes().len(),
-        "statusText": store.status_text().get_untracked(),
-        "errors": app.debug_errors(),
-    }))
+    let shell = store.shell();
+    let conversation = store.conversation();
+    let tools = store.tools();
+    let settings = store.settings();
+    let draft = conversation.draft_prompt().get_untracked();
+    let pairing_uri = shell.remote_pairing_uri().get_untracked();
+    Ok(AgentDebugObservation {
+        active_mode: conversation.active_mode().get_untracked(),
+        active_tab: shell.active_tab().get_untracked().as_str().to_owned(),
+        active_settings_section: settings
+            .active_settings_section()
+            .get_untracked()
+            .as_str()
+            .to_owned(),
+        theme: shell.theme_name().get_untracked(),
+        active_project_id: shell.active_project_id().get_untracked(),
+        active_task_id: shell.active_task_id().get_untracked(),
+        project_count: shell.projects().len(),
+        task_count: shell.tasks().len(),
+        timeline_entry_count: conversation.timeline_entries().len(),
+        timeline_event_count: conversation.timeline_event_count().get_untracked(),
+        pending_approval_count: conversation.pending_approval_count().get_untracked(),
+        provider_ready: settings.provider_ready().get_untracked(),
+        cache_hit_label: settings.cache_hit_label().get_untracked(),
+        draft_length: draft.chars().count(),
+        inspector_visible: shell.inspector_visible().get_untracked(),
+        inspector_width_px: shell.inspector_width_px().get_untracked(),
+        activity_focus_id: shell.activity_focus_id().get_untracked(),
+        diff_split_layout: shell.diff_split_layout().get_untracked(),
+        workspace_file_count: tools.workspace_files().len(),
+        toast_visible: shell.toast_visible().get_untracked(),
+        toast_message: shell.toast_message().get_untracked(),
+        browser_available: tools.browser_available().get_untracked(),
+        browser_tab_count: tools.browser_tabs().len(),
+        remote_host_enabled: shell.remote_host_enabled().get_untracked(),
+        remote_state: shell.remote_state_label().get_untracked(),
+        remote_pairing_active: !pairing_uri.is_empty(),
+        remote_device_count: shell.remote_devices().len(),
+        plugin_count: settings.user_plugins().len(),
+        runtime_scope_count: settings.runtime_scopes().len(),
+        errors: app.debug_errors().to_vec(),
+    })
+}
+
+pub fn build_observation(app: &LiliaDesktopApp, window_id: WindowId) -> Result<Value, String> {
+    let obs = build_observation_typed(app, window_id)?;
+    serde_json::to_value(&obs).map_err(|err| err.to_string())
+}
+
+pub fn prepare_frame_probe_typed(
+    app: &mut LiliaDesktopApp,
+    window_id: WindowId,
+    cx: &mut AppContext,
+    request: &AgentDebugRequest,
+) -> Result<AgentDebugObservation, String> {
+    match request {
+        AgentDebugRequest::UiInputFrame { target_id, text } => {
+            apply_composer_input(app, window_id, cx, target_id, text)
+        }
+        AgentDebugRequest::ResizePanelFrame { extent } => {
+            apply_panel_resize(app, window_id, cx, extent)
+        }
+        _ => Err(String::from("unsupported frame probe command")),
+    }
 }
 
 pub fn prepare_frame_probe_request(
@@ -442,12 +272,10 @@ pub fn prepare_frame_probe_request(
     cx: &mut AppContext,
     request: &Value,
 ) -> Result<Value, String> {
-    let command = request.get("command").and_then(Value::as_str).unwrap_or("");
-    match command {
-        "ui-input-frame" => apply_composer_input(app, window_id, cx, request),
-        "resize-panel-frame" => apply_panel_resize(app, window_id, cx, request),
-        other => Err(format!("unsupported frame probe command `{other}`")),
-    }
+    let parsed: AgentDebugRequest = serde_json::from_value(request.clone())
+        .map_err(|err| format!("invalid agent debug JSON request: {err}"))?;
+    let obs = prepare_frame_probe_typed(app, window_id, cx, &parsed)?;
+    serde_json::to_value(&obs).map_err(|err| err.to_string())
 }
 
 pub fn handle_debug_envelope(
@@ -456,22 +284,20 @@ pub fn handle_debug_envelope(
     cx: &mut AppContext,
     envelope: DebugRequestEnvelope,
 ) -> RuntimeProgramUpdate {
-    let command = envelope
-        .request
-        .get("command")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if command == "quit" {
-        let _ = envelope.responder.send(json!({ "ok": true }));
+    if matches!(envelope.request, AgentDebugRequest::Quit) {
+        let _ = envelope.responder.send(AgentDebugResponse::ok());
         return RuntimeProgramUpdate {
             window_commands: vec![WindowCommand::Close(WindowId::PRIMARY)],
             ..RuntimeProgramUpdate::default()
         };
     }
 
-    if matches!(command, "ui-input-frame" | "resize-panel-frame") {
+    if matches!(
+        envelope.request,
+        AgentDebugRequest::UiInputFrame { .. } | AgentDebugRequest::ResizePanelFrame { .. }
+    ) {
         let started = Instant::now();
-        let prep_result = prepare_frame_probe_request(app, window_id, cx, &envelope.request);
+        let prep_result = prepare_frame_probe_typed(app, window_id, cx, &envelope.request);
         match prep_result {
             Ok(observation) => {
                 app.push_pending_frame_probe(PendingFrameProbe {
@@ -483,17 +309,75 @@ pub fn handle_debug_envelope(
                 return RuntimeProgramUpdate::redraw(window_id);
             }
             Err(error) => {
-                let _ = envelope
-                    .responder
-                    .send(json!({ "ok": false, "error": error }));
+                let _ = envelope.responder.send(AgentDebugResponse::err(error));
                 return RuntimeProgramUpdate::default();
             }
         }
     }
 
-    let reply = handle_sync_request(app, window_id, cx, &envelope.request);
+    let reply = handle_typed_request(app, window_id, cx, &envelope.request);
     let _ = envelope.responder.send(reply);
     RuntimeProgramUpdate::redraw(window_id)
+}
+
+pub fn handle_typed_request(
+    app: &mut LiliaDesktopApp,
+    window_id: WindowId,
+    cx: &mut AppContext,
+    request: &AgentDebugRequest,
+) -> AgentDebugResponse {
+    match request {
+        AgentDebugRequest::Observe => match build_observation_typed(app, window_id) {
+            Ok(observation) => AgentDebugResponse::ok()
+                .with_protocol(AGENT_DEBUG_PROTOCOL_V2)
+                .with_observation(observation),
+            Err(error) => AgentDebugResponse::err(error),
+        },
+        AgentDebugRequest::UiSnapshot => {
+            let Some(session) = app.window_session(window_id) else {
+                return AgentDebugResponse::err("window session is not mounted");
+            };
+            let targets = live_snapshot_targets_for_window(&session.targets, cx.world());
+            AgentDebugResponse::ok().with_snapshot(AgentDebugUiSnapshot { targets })
+        }
+        AgentDebugRequest::UiClick { target_id, path } => {
+            match execute_ui_click(app, window_id, cx, target_id, path.as_deref()) {
+                Ok(observation) => AgentDebugResponse::ok().with_observation(observation),
+                Err(error) => AgentDebugResponse::err(error),
+            }
+        }
+        AgentDebugRequest::UiInput { target_id, text } => {
+            match apply_composer_input(app, window_id, cx, target_id, text) {
+                Ok(observation) => AgentDebugResponse::ok().with_observation(observation),
+                Err(error) => AgentDebugResponse::err(error),
+            }
+        }
+        AgentDebugRequest::SetTheme { theme } => {
+            let appearance = match AgentDebugTheme::parse(theme) {
+                Some(AgentDebugTheme::Light) => ThemeAppearance::Light,
+                Some(AgentDebugTheme::Dark) => ThemeAppearance::Dark,
+                None => {
+                    return AgentDebugResponse::err(format!(
+                        "unsupported theme `{theme}`; expected `light` or `dark`"
+                    ));
+                }
+            };
+            if let Err(err) = app.set_theme(window_id, cx, appearance) {
+                app.record_error_status(window_id, cx, &err);
+                return AgentDebugResponse::err(err.to_string());
+            }
+            match build_observation_typed(app, window_id) {
+                Ok(observation) => AgentDebugResponse::ok().with_observation(observation),
+                Err(error) => AgentDebugResponse::err(error),
+            }
+        }
+        AgentDebugRequest::UiInputFrame { .. }
+        | AgentDebugRequest::ResizePanelFrame { .. }
+        | AgentDebugRequest::Capture { .. }
+        | AgentDebugRequest::Quit => {
+            AgentDebugResponse::err("command is not supported in sync debug path")
+        }
+    }
 }
 
 pub fn handle_sync_request(
@@ -502,146 +386,109 @@ pub fn handle_sync_request(
     cx: &mut AppContext,
     request: &Value,
 ) -> Value {
-    let Some(command) = request.get("command").and_then(Value::as_str) else {
-        return json!({
-            "ok": false,
-            "error": "missing `command` string field",
-        });
+    let resp = match serde_json::from_value::<AgentDebugRequest>(request.clone()) {
+        Ok(parsed) => handle_typed_request(app, window_id, cx, &parsed),
+        Err(err) => AgentDebugResponse::err(format!("invalid agent debug JSON request: {err}")),
     };
-
-    match command {
-        "observe" => match build_observation(app, window_id) {
-            Ok(observation) => json!({
-                "ok": true,
-                "protocol": AGENT_DEBUG_PROTOCOL_V2,
-                "observation": observation,
-            }),
-            Err(error) => json!({ "ok": false, "error": error }),
-        },
-        "ui-snapshot" => {
-            let Some(session) = app.window_session(window_id) else {
-                return json!({ "ok": false, "error": "window session is not mounted" });
-            };
-            let targets: Vec<Value> = live_snapshot_targets_for_window(
-                session.store,
-                &session.targets,
-                cx.world(),
-            )
-            .into_iter()
-            .map(|target| target.to_json())
-            .collect();
-            json!({
-                "ok": true,
-                "snapshot": {
-                    "targets": targets,
-                },
-            })
-        }
-        "ui-click" => match execute_ui_click(app, window_id, cx, request) {
-            Ok(observation) => json!({
-                "ok": true,
-                "observation": observation,
-            }),
-            Err(error) => json!({
-                "ok": false,
-                "error": error,
-            }),
-        },
-        "ui-input" => match apply_composer_input(app, window_id, cx, request) {
-            Ok(observation) => json!({
-                "ok": true,
-                "observation": observation,
-            }),
-            Err(error) => json!({
-                "ok": false,
-                "error": error,
-            }),
-        },
-        "set-theme" => {
-            let Some(theme_raw) = request.get("theme").and_then(Value::as_str) else {
-                return json!({
-                    "ok": false,
-                    "error": "missing `theme` string field",
-                });
-            };
-            let appearance = match theme_raw {
-                "light" => ThemeAppearance::Light,
-                "dark" => ThemeAppearance::Dark,
-                other => {
-                    return json!({
-                        "ok": false,
-                        "error": format!("unsupported theme `{other}`; expected `light` or `dark`"),
-                    });
-                }
-            };
-            if let Err(err) = app.set_theme(window_id, cx, appearance) {
-                app.record_error_status(window_id, cx, &err);
-                return json!({
-                    "ok": false,
-                    "error": err.to_string(),
-                });
-            }
-            match build_observation(app, window_id) {
-                Ok(observation) => json!({
-                    "ok": true,
-                    "observation": observation,
-                }),
-                Err(error) => json!({ "ok": false, "error": error }),
-            }
-        }
-        other => json!({
+    serde_json::to_value(&resp).unwrap_or_else(|err| {
+        serde_json::json!({
             "ok": false,
-            "error": format!("unsupported agent-debug command `{other}`"),
-        }),
+            "error": err.to_string(),
+        })
+    })
+}
+
+fn drain_queued_messages(
+    app: &mut LiliaDesktopApp,
+    window_id: WindowId,
+    cx: &mut AppContext,
+) -> Result<(), DesktopError> {
+    let Some(session) = app.window_session(window_id) else {
+        return Ok(());
+    };
+    let dispatcher = session.dispatcher.clone();
+    let context = session.program_context.clone();
+    for _ in 0..8 {
+        let mut messages = Vec::new();
+        for boxed in cx.take_program_messages() {
+            if let Ok(msg) = boxed.downcast::<DesktopMessage>() {
+                messages.push(*msg);
+            }
+        }
+        messages.extend(dispatcher.take_pending());
+        if messages.is_empty() {
+            break;
+        }
+        for msg in messages {
+            let _ = app.process_desktop_message(window_id, cx, context.as_ref(), msg)?;
+        }
+        cx.flush_reactive()?;
     }
+    Ok(())
+}
+
+fn resolve_mounted_enabled_node(
+    app: &LiliaDesktopApp,
+    window_id: WindowId,
+    cx: &AppContext,
+    target_id: &str,
+) -> Result<(nana_ui::runtime::DocumentId, StableNodeId), String> {
+    let session = app
+        .window_session(window_id)
+        .ok_or_else(|| String::from("window session is not mounted"))?;
+    let node = session
+        .targets
+        .mounted_node_id(cx.world(), target_id)
+        .ok_or_else(|| format!("target `{target_id}` is not visible or does not exist"))?;
+    if cx.world().is_disabled_in_chain(node) {
+        return Err(format!("target `{target_id}` is currently disabled"));
+    }
+    Ok((session.document, node))
 }
 
 fn apply_composer_input(
     app: &mut LiliaDesktopApp,
     window_id: WindowId,
     cx: &mut AppContext,
-    request: &Value,
-) -> Result<Value, String> {
-    let target_id = request
-        .get("targetId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| String::from("missing `targetId` string field"))?;
-    if target_id != target_ids::COMPOSER_INPUT {
-        return Err(format!(
-            "target `{target_id}` does not accept text input; expected `{}`",
-            target_ids::COMPOSER_INPUT
-        ));
+    target_id: &str,
+    text: &str,
+) -> Result<AgentDebugObservation, String> {
+    let (document, node) = resolve_mounted_enabled_node(app, window_id, cx, target_id)?;
+    let handled = cx
+        .apply_accessibility_action(
+            document,
+            AccessibilityActionRequest {
+                target: node,
+                action: AccessibilityAction::SetValue(text.to_owned()),
+            },
+        )
+        .map_err(|err| err.to_string())?;
+    if !handled {
+        return Err(format!("target `{target_id}` does not accept text input"));
     }
-    let text = request
-        .get("text")
-        .and_then(Value::as_str)
-        .ok_or_else(|| String::from("missing `text` string field"))?;
-
-    let store = app
-        .window_session(window_id)
-        .map(|session| session.store)
-        .ok_or_else(|| String::from("window session is not mounted"))?;
-    if store.active_tab().get_untracked().is_full_page() {
-        return Err(format!(
-            "target `{}` is not currently visible",
-            target_ids::COMPOSER_INPUT
-        ));
-    }
-    store.draft_prompt().set(text.to_owned());
+    // `SetValue` keeps `caret(0)` when replacing an empty editor; advance the caret to
+    // the end explicitly via `SetSelection` so completion triggers reflect the typed tail.
+    let _ = cx.apply_accessibility_action(
+        document,
+        AccessibilityActionRequest {
+            target: node,
+            action: AccessibilityAction::SetSelection(TextSelection::caret(text.len())),
+        },
+    );
     cx.flush_reactive().map_err(|err| err.to_string())?;
-    build_observation(app, window_id)
+    drain_queued_messages(app, window_id, cx).map_err(|err| {
+        app.record_error_status(window_id, cx, &err);
+        err.to_string()
+    })?;
+    build_observation_typed(app, window_id)
 }
 
 fn apply_panel_resize(
     app: &mut LiliaDesktopApp,
     window_id: WindowId,
     cx: &mut AppContext,
-    request: &Value,
-) -> Result<Value, String> {
-    let extent_str = request
-        .get("extent")
-        .and_then(Value::as_str)
-        .ok_or_else(|| String::from("missing `extent` string field"))?;
+    extent_str: &str,
+) -> Result<AgentDebugObservation, String> {
     let px = extent_str
         .trim()
         .parse::<f32>()
@@ -650,143 +497,44 @@ fn apply_panel_resize(
         app.record_error_status(window_id, cx, &err);
         err.to_string()
     })?;
-    build_observation(app, window_id)
+    build_observation_typed(app, window_id)
 }
 
 fn execute_ui_click(
     app: &mut LiliaDesktopApp,
     window_id: WindowId,
     cx: &mut AppContext,
-    request: &Value,
-) -> Result<Value, String> {
-    let target_id = request
-        .get("targetId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| String::from("missing `targetId` string field"))?;
-    let store = app
-        .window_session(window_id)
-        .map(|session| session.store)
-        .ok_or_else(|| String::from("window session is not mounted"))?;
-    let targets = live_snapshot_targets(store);
-    let target = targets
-        .iter()
-        .find(|candidate| candidate.id == target_id)
-        .ok_or_else(|| format!("target `{target_id}` is not visible or does not exist"))?;
-    if !target.enabled {
-        return Err(format!("target `{target_id}` is currently disabled"));
-    }
+    target_id: &str,
+    path: Option<&str>,
+) -> Result<AgentDebugObservation, String> {
+    let (document, node) = resolve_mounted_enabled_node(app, window_id, cx, target_id)?;
 
-    let result = if let Some(tab) = target_ids::tab_for_target_id(target_id) {
-        app.select_tab(window_id, cx, tab)
-    } else if let Some(mode) = target_ids::mode_for_target_id(target_id) {
-        let action_id = ActionId::new(action_id_for_mode(mode));
-        app.dispatch_window_action(window_id, cx, &action_id)
-    } else if let Some(appearance) = target_ids::theme_for_target_id(target_id) {
-        app.set_theme(window_id, cx, appearance)
-    } else if target_id == target_ids::NEW_TASK {
-        app.dispatch_window_action(window_id, cx, &ActionId::new(ACTION_NEW_TASK))
-    } else if target_id == target_ids::PROJECT_OPEN {
-        if let Some(path) = request.get("path").and_then(Value::as_str) {
-            app.open_project_folder(window_id, cx, path)
-        } else {
-            Ok(())
-        }
-    } else if let Some(project_id) = target_id.strip_prefix(target_ids::PROJECT_PREFIX) {
-        app.select_project(window_id, cx, project_id)
-    } else if let Some(task_id) = target_id.strip_prefix(target_ids::TASK_PREFIX) {
-        app.select_task(window_id, cx, task_id)
-    } else if target_id == target_ids::COMPOSER_SEND {
-        app.submit_prompt(window_id, cx)
-    } else if target_id == target_ids::INSPECTOR_TOGGLE {
-        app.toggle_inspector(window_id, cx)
-    } else if target_id == target_ids::DIFF_REFRESH {
-        app.refresh_diff(window_id, cx)
-    } else if target_id == target_ids::FILES_REFRESH {
-        app.refresh_workspace_files(window_id, cx)
-    } else if target_id == target_ids::CONFIRM_DIALOG_CONFIRM {
-        app.confirm_pending_action(window_id, cx)
-    } else if target_id == target_ids::CONFIRM_DIALOG_CANCEL {
-        app.cancel_pending_action(window_id, cx)
-    } else if target_id == target_ids::TOAST_DISMISS {
-        app.dismiss_toast(window_id, cx)
-    } else if target_id == target_ids::PLUGINS_REFRESH {
-        app.refresh_runtime(window_id, cx)
-    } else if target_id == target_ids::PLUGINS_SCAFFOLD {
-        app.scaffold_plugin(window_id, cx)
-    } else if target_id == target_ids::SETTINGS_PROVIDER_SAVE {
-        app.save_provider_profile(window_id, cx)
-    } else if target_id == target_ids::SETTINGS_REMOTE_TOGGLE {
-        app.remote_toggle_host(window_id, cx)
-    } else if target_id == target_ids::SETTINGS_REMOTE_START_PAIRING {
-        app.remote_start_pairing(window_id, cx)
-    } else if target_id == target_ids::SETTINGS_REMOTE_CANCEL_PAIRING {
-        app.remote_cancel_pairing(window_id, cx)
-    } else if let Some(device_id) =
-        target_id.strip_prefix(target_ids::SETTINGS_REMOTE_REVOKE_PREFIX)
+    if target_id == target_ids::PROJECT_OPEN
+        && let Some(path) = path
     {
-        app.remote_revoke_device(window_id, cx, device_id)
-    } else if let Some(tab_id) = target_id.strip_prefix(target_ids::BROWSER_TAKEOVER_PREFIX) {
-        let scope = find_browser_scope(store, tab_id)?;
-        app.browser_take_over(window_id, cx, &scope)
-    } else if let Some(tab_id) = target_id.strip_prefix(target_ids::BROWSER_RESUME_PREFIX) {
-        let scope = find_browser_scope(store, tab_id)?;
-        app.browser_resume_agent(window_id, cx, &scope)
-    } else if let Some(tab_id) = target_id.strip_prefix(target_ids::BROWSER_CLOSE_PREFIX) {
-        let scope = find_browser_scope(store, tab_id)?;
-        app.browser_close_tab(window_id, cx, &scope)
-    } else if let Some(action_id) = target_id.strip_prefix(target_ids::APPROVAL_APPROVE_PREFIX) {
-        let resolution = find_approval_resolution(store, action_id, true)?;
-        app.resolve_approval(window_id, cx, resolution)
-    } else if let Some(action_id) = target_id.strip_prefix(target_ids::APPROVAL_DENY_PREFIX) {
-        let resolution = find_approval_resolution(store, action_id, false)?;
-        app.resolve_approval(window_id, cx, resolution)
-    } else {
-        return Err(format!("target `{target_id}` is not clickable"));
-    };
-
-    if let Err(err) = result {
-        app.record_error_status(window_id, cx, &err);
-        return Err(err.to_string());
+        app.open_project_folder(window_id, cx, path).map_err(|err| {
+            app.record_error_status(window_id, cx, &err);
+            err.to_string()
+        })?;
+        return build_observation_typed(app, window_id);
     }
 
-    build_observation(app, window_id)
-}
-
-fn find_browser_scope(
-    store: nana_ui::runtime::view::Store<WorkbenchStore>,
-    tab_id: &str,
-) -> Result<BrowserScope, String> {
-    let row = store
-        .browser_tabs()
-        .get_untracked()
-        .into_iter()
-        .find(|tab| tab.tab_id == tab_id)
-        .ok_or_else(|| format!("browser tab `{tab_id}` not found"))?;
-    let project_id = ProjectId::new(&row.project_id).map_err(|err| err.to_string())?;
-    let task_id = TaskId::new(&row.task_id).map_err(|err| err.to_string())?;
-    Ok(BrowserScope {
-        project_id,
-        task_id,
-        tab_id: row.tab_id,
-    })
-}
-
-fn find_approval_resolution(
-    store: nana_ui::runtime::view::Store<WorkbenchStore>,
-    action_id: &str,
-    approved: bool,
-) -> Result<ApprovalResolution, String> {
-    let row = store
-        .approvals()
-        .get_untracked()
-        .into_iter()
-        .find(|approval| approval.action_id == action_id)
-        .ok_or_else(|| format!("approval action `{action_id}` not found"))?;
-    Ok(ApprovalResolution {
-        session_id: row.session_id,
-        turn_id: row.turn_id,
-        action_id: row.action_id,
-        version: row.version,
-        approved,
-    })
+    let handled = cx
+        .apply_accessibility_action(
+            document,
+            AccessibilityActionRequest {
+                target: node,
+                action: AccessibilityAction::Click,
+            },
+        )
+        .map_err(|err| err.to_string())?;
+    if !handled {
+        return Err(format!("target `{target_id}` is not clickable"));
+    }
+    cx.flush_reactive().map_err(|err| err.to_string())?;
+    drain_queued_messages(app, window_id, cx).map_err(|err| {
+        app.record_error_status(window_id, cx, &err);
+        err.to_string()
+    })?;
+    build_observation_typed(app, window_id)
 }

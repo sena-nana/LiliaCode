@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use lilia_contracts::{
     BrowserHostDecision, BrowserHostRequest, BrowserScope, BrowserState, ProductTask, Project,
-    ProjectId, TaskId,
+    ProjectId, TaskId, TimelineProjectionEvent,
 };
+use lilia_platform::ClipboardImage;
 use lilia_plugin_browser::{BrowserBackend, BrowserHostDecisionReceipt, BrowserSessionManager};
 use lilia_plugin_coding::{
     DEFAULT_MAX_DIFF_BYTES, GitCommitResult, GitDiffResult, GitStatusSnapshot, LspFileDiagnostics,
@@ -57,6 +58,9 @@ use mutsuki_runtime_host::{PluginLifetime, PluginScopeManager, ScopeId, ScopeSna
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::attachments::{
+    PreparedChatAttachment, prepare_clipboard_image_attachment, prepare_file_attachment,
+};
 use crate::automation_service::{
     AutomationExecutionOutput, AutomationRunRecord, AutomationService, AutomationSpec,
     SaveAutomationInput, now_unix_ms as automation_now_unix_ms,
@@ -88,6 +92,7 @@ use crate::remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer, Shar
 use crate::session_store::SqliteSessionPersistence;
 use crate::subagent::{SubagentExecutionResult, SubagentNode, SubagentSpawnRequest};
 use crate::task_bridge::{LiliaTaskBridge, PreparedTaskTurn};
+use crate::terminal::LiliaPtyTerminalService;
 use crate::trajectory::LiliaTrajectoryView;
 
 #[derive(Debug, Error)]
@@ -1029,6 +1034,27 @@ impl LiliaHarnessRuntime {
         self.task_bridge().task_messages(task_id)
     }
 
+    pub fn task_timeline_projection(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<TimelineProjectionEvent>, HarnessError> {
+        self.task_bridge().task_timeline_projection(task_id)
+    }
+
+    pub fn prepare_file_attachment(
+        &self,
+        source_path: &Path,
+    ) -> Result<PreparedChatAttachment, HarnessError> {
+        prepare_file_attachment(self.paths.home(), source_path)
+    }
+
+    pub fn prepare_clipboard_image_attachment(
+        &self,
+        image: &ClipboardImage,
+    ) -> Result<PreparedChatAttachment, HarnessError> {
+        prepare_clipboard_image_attachment(self.paths.home(), image)
+    }
+
     pub fn has_registered_provider(&self) -> bool {
         self.engine.has_registered_provider()
     }
@@ -1412,6 +1438,10 @@ impl LiliaHarnessRuntime {
 
     pub fn pty_sessions(&self) -> Arc<PtySessionManager> {
         self.engine.pty_sessions()
+    }
+
+    pub fn terminal_service(&self) -> Arc<LiliaPtyTerminalService> {
+        self.engine.terminal_service()
     }
 
     pub fn task_subagents(&self, task_id: &TaskId) -> Result<Vec<SubagentNode>, HarnessError> {
@@ -2196,6 +2226,10 @@ impl LiliaTurnExecutor {
 
     pub fn pty_sessions(&self) -> Arc<PtySessionManager> {
         self.engine.pty_sessions()
+    }
+
+    pub fn terminal_service(&self) -> Arc<LiliaPtyTerminalService> {
+        self.engine.terminal_service()
     }
 
     pub fn task_subagents(&self, task_id: &TaskId) -> Result<Vec<SubagentNode>, HarnessError> {

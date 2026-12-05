@@ -3,24 +3,25 @@ use std::sync::Arc;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StorePath, divider, dynamic, heading_row, heading_tools, status_badge, when,
-    widget,
+    IntoView, Store, StoreList, StorePath, computed, divider, dynamic, heading_row, heading_tools,
+    status_badge, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, ControlSize, Icon, IconButton, IconGlyph, LengthSpec, OverflowSpec,
-    SemanticColorRole, Stack, StatusTone, Text,
+    Activate, AlignSpec, Icon, IconButton, IconGlyph, LengthSpec, OverflowSpec, SemanticColorRole,
+    Stack, StatusTone, Text,
 };
 use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
 
+use crate::messages::{CodingMsg, ShellMsg};
 use crate::panels::{
     build_browser_view, build_diff_view, build_files_view, build_subagents_view,
     build_terminal_view,
 };
 use crate::store::{
-    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, effective_right_panel,
+    ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkbenchTab, effective_right_panel,
 };
 use crate::target_ids::{self, bind_target};
-use crate::view::DesktopMessage;
 
 pub fn build_right_rail(store: Store<WorkbenchStore>) -> impl IntoView {
     let content = dynamic(
@@ -87,39 +88,32 @@ fn tab_title_and_icon(tab: WorkbenchTab) -> (&'static str, Icon) {
 fn panel_badge_text_and_tone(
     store: Store<WorkbenchStore>,
     tab: WorkbenchTab,
-) -> Option<(String, StatusTone)> {
+) -> Option<(Arc<str>, StatusTone)> {
+    let tools = store.tools();
     match tab {
         WorkbenchTab::Diff => {
-            let count = store
-                .git_entries()
-                .get()
-                .len()
-                .max(store.diff_files().get().len());
-            (count > 0).then(|| (format!("{count} 项"), StatusTone::Info))
+            let count = tools.git_entries().len().max(tools.diff_files().len());
+            (count > 0).then(|| (Arc::from(format!("{count} 项")), StatusTone::Info))
         }
         WorkbenchTab::Files => {
-            let count = store.workspace_files().get().len();
-            (count > 0).then(|| (format!("{count} 项"), StatusTone::Neutral))
+            let count = tools.workspace_files().len();
+            (count > 0).then(|| (Arc::from(format!("{count} 项")), StatusTone::Neutral))
         }
         WorkbenchTab::Terminal => {
-            let count = store
-                .pty_tabs()
-                .get()
-                .len()
-                .max(store.terminal_records().get().len());
-            (count > 0).then(|| (format!("{count} 项"), StatusTone::Neutral))
+            let count = tools.pty_tabs().len().max(tools.terminal_records().len());
+            (count > 0).then(|| (Arc::from(format!("{count} 项")), StatusTone::Neutral))
         }
         WorkbenchTab::Subagents => {
-            let count = store.subagents().get().len();
-            (count > 0).then(|| (format!("{count} 个"), StatusTone::Info))
+            let count = tools.subagents().len();
+            (count > 0).then(|| (Arc::from(format!("{count} 个")), StatusTone::Info))
         }
         WorkbenchTab::Browser => {
-            let pending = store.browser_host_requests().get().len();
+            let pending = tools.browser_host_requests().len();
             if pending > 0 {
-                Some((format!("{pending} 待确认"), StatusTone::Warning))
+                Some((Arc::from(format!("{pending} 待确认")), StatusTone::Warning))
             } else {
-                let count = store.browser_tabs().get().len();
-                (count > 0).then(|| (format!("{count} 标签"), StatusTone::Neutral))
+                let count = tools.browser_tabs().len();
+                (count > 0).then(|| (Arc::from(format!("{count} 标签")), StatusTone::Neutral))
             }
         }
         WorkbenchTab::Conversation | WorkbenchTab::Settings => None,
@@ -127,6 +121,7 @@ fn panel_badge_text_and_tone(
 }
 
 fn build_panel_header(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> impl IntoView {
+    let shell = store.shell();
     let (title, icon) = tab_title_and_icon(tab);
     let icon_view = widget(
         IconGlyph::new(icon)
@@ -139,21 +134,25 @@ fn build_panel_header(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> impl I
         Text::new(title)
             .role(TypeRole::Body)
             .weight(TextWeight::Semibold)
-            .color(SemanticColorRole::Text),
-    );
+            .color(SemanticColorRole::Text)
+            .truncating(),
+    )
+    .flex_shrink(1.0)
+    .min_width(LengthSpec::Px(0.0));
 
+    let badge_state = computed(move || panel_badge_text_and_tone(store, tab));
     let badge = when(
-        move || panel_badge_text_and_tone(store, tab).is_some(),
+        move || badge_state.get().is_some(),
         move || {
             status_badge(move || {
-                Arc::from(
-                    panel_badge_text_and_tone(store, tab)
-                        .map(|(label, _)| label)
-                        .unwrap_or_default(),
-                )
+                badge_state
+                    .get()
+                    .map(|(label, _)| label)
+                    .unwrap_or_else(|| Arc::from(""))
             })
             .tone(move || {
-                panel_badge_text_and_tone(store, tab)
+                badge_state
+                    .get()
                     .map(|(_, tone)| tone)
                     .unwrap_or(StatusTone::Neutral)
             })
@@ -168,44 +167,38 @@ fn build_panel_header(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> impl I
             ("刷新变更", target_ids::DIFF_REFRESH)
         };
         bind_target(
-            widget(
-                IconButton::new(tabler::REFRESH, tooltip)
-                    .kind(ButtonKind::Text)
-                    .size(ControlSize::Small)
-                    .with_tooltip(tooltip),
-            ),
+            widget(IconButton::tool(tabler::REFRESH, tooltip).kind(ButtonKind::Text)),
             target_id,
         )
-        .disabled(move || store.active_project_id().get().is_empty())
+        .disabled(move || shell.active_project_id().get().is_empty())
         .on_cx(move |_, _: &Activate, cx| {
             let msg = if tab == WorkbenchTab::Files {
-                DesktopMessage::RefreshWorkspaceFiles
+                CodingMsg::RefreshWorkspaceFiles
             } else {
-                DesktopMessage::RefreshDiff
+                CodingMsg::RefreshDiff
             };
-            cx.dispatch_program_all(msg);
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(msg));
         })
     });
 
-    let close_btn = widget(
-        IconButton::new(tabler::X, "关闭工作台")
-            .kind(ButtonKind::Text)
-            .size(ControlSize::Small)
-            .with_tooltip("关闭工作台"),
+    let close_btn = bind_target(
+        widget(IconButton::tool(tabler::X, "关闭工作台").kind(ButtonKind::Text)),
+        target_ids::INSPECTOR_CLOSE,
     )
     .on_cx(|_, _: &Activate, cx| {
-        cx.dispatch_program_all(DesktopMessage::CloseRightPanel);
+        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::CloseRightPanel));
     });
 
     let heading_title = widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Sm)
             .align(AlignSpec::Center)
+            .shrink(1.0)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((title_view, badge));
 
-    let tools = heading_tools((refresh_btn, close_btn)).inline();
+    let tools = heading_tools((refresh_btn, close_btn));
 
     widget(
         Stack::row(0.0)

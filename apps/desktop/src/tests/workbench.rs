@@ -8,7 +8,7 @@ use nana_ui_platform::WindowId;
 
 use crate::actions::{ACTION_MODE_CODE, ACTION_NEW_TASK, build_action_registry};
 use crate::app::LiliaDesktopApp;
-use crate::store::{WorkbenchStore, WorkbenchStoreStoreFields};
+use crate::store::{WorkbenchStore, ConversationStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStoreStoreFields};
 use crate::view::mount_workbench_view;
 
 use super::{populated_sample_store, run_git};
@@ -29,25 +29,25 @@ fn reactive_workbench_mounts_and_updates_store_cleanly() {
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
-    assert_eq!(store.active_mode().get_untracked(), "standard");
-    assert_eq!(store.projects().len(), 0);
-    assert_eq!(store.tasks().len(), 0);
-    assert_eq!(store.messages().len(), 0);
-    assert_eq!(store.approvals().len(), 0);
-    assert_eq!(store.trajectory().len(), 0);
-    assert_eq!(store.pending_approval_count().get_untracked(), 0);
-    assert!(!store.provider_ready().get_untracked());
-    assert_eq!(store.cache_hit_label().get_untracked(), "--");
+    assert_eq!(store.conversation().active_mode().get_untracked(), "standard");
+    assert_eq!(store.shell().projects().len(), 0);
+    assert_eq!(store.shell().tasks().len(), 0);
+    assert_eq!(store.conversation().timeline_entries().len(), 0);
+    assert_eq!(store.conversation().approvals().len(), 0);
+    assert_eq!(store.tools().trajectory().len(), 0);
+    assert_eq!(store.conversation().pending_approval_count().get_untracked(), 0);
+    assert!(!store.settings().provider_ready().get_untracked());
+    assert_eq!(store.settings().cache_hit_label().get_untracked(), "--");
 
     let registry = build_action_registry();
     let ctx = KeyContext::new(["workbench"]);
     assert!(registry.is_available(&ActionId::new(ACTION_MODE_CODE), &ctx));
     assert!(registry.is_available(&ActionId::new(ACTION_NEW_TASK), &ctx));
 
-    store.active_mode().set(String::from("code"));
+    store.conversation().active_mode().set(String::from("code"));
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
-    assert_eq!(store.active_mode().get_untracked(), "code");
+    assert_eq!(store.conversation().active_mode().get_untracked(), "code");
 }
 
 #[test]
@@ -63,13 +63,14 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
+    app.schedule_window_state_persist(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.projects().len(), 0);
-        assert_eq!(session.store.tasks().len(), 0);
+        assert_eq!(session.store.shell().projects().len(), 0);
+        assert_eq!(session.store.shell().tasks().len(), 0);
     }
 
     app.dispatch_window_action(
@@ -82,13 +83,13 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
 
     let (created_project_id, created_task_id) = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.projects().len(), 1);
-        assert_eq!(session.store.tasks().len(), 1);
-        let project_id = session.store.active_project_id().get_untracked();
-        let task_id = session.store.active_task_id().get_untracked();
+        assert_eq!(session.store.shell().projects().len(), 1);
+        assert_eq!(session.store.shell().tasks().len(), 1);
+        let project_id = session.store.shell().active_project_id().get_untracked();
+        let task_id = session.store.shell().active_task_id().get_untracked();
         assert!(!project_id.is_empty());
         assert!(!task_id.is_empty());
-        assert_eq!(session.store.pending_approval_count().get_untracked(), 0);
+        assert_eq!(session.store.conversation().pending_approval_count().get_untracked(), 0);
         (project_id, task_id)
     };
 
@@ -104,7 +105,7 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .active_mode()
+            .conversation().active_mode()
             .get_untracked(),
         "code"
     );
@@ -127,14 +128,14 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
     let reopened_session = reopened_app
         .window_session(WindowId::PRIMARY)
         .expect("reopened session");
-    assert_eq!(reopened_session.store.projects().len(), 1);
-    assert_eq!(reopened_session.store.tasks().len(), 1);
+    assert_eq!(reopened_session.store.shell().projects().len(), 1);
+    assert_eq!(reopened_session.store.shell().tasks().len(), 1);
     assert_eq!(
-        reopened_session.store.active_project_id().get_untracked(),
+        reopened_session.store.shell().active_project_id().get_untracked(),
         created_project_id
     );
     assert_eq!(
-        reopened_session.store.active_task_id().get_untracked(),
+        reopened_session.store.shell().active_task_id().get_untracked(),
         created_task_id
     );
 
@@ -167,15 +168,15 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
             .window_session(WindowId::PRIMARY)
             .expect("session");
         assert_eq!(
-            session.store.active_project_id().get_untracked(),
+            session.store.shell().active_project_id().get_untracked(),
             second_project.id.as_str()
         );
         assert_eq!(
-            session.store.active_task_id().get_untracked(),
+            session.store.shell().active_task_id().get_untracked(),
             second_task.id.as_str()
         );
-        assert_eq!(session.store.pending_approval_count().get_untracked(), 0);
-        assert_eq!(session.store.trajectory().len(), 0);
+        assert_eq!(session.store.conversation().pending_approval_count().get_untracked(), 0);
+        assert_eq!(session.store.tools().trajectory().len(), 0);
     }
 
     let empty_project = reopened_app
@@ -198,11 +199,11 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
             .window_session(WindowId::PRIMARY)
             .expect("session");
         assert_eq!(
-            session.store.active_project_id().get_untracked(),
+            session.store.shell().active_project_id().get_untracked(),
             empty_project.id.as_str()
         );
-        assert_eq!(session.store.active_task_id().get_untracked(), "");
-        assert_eq!(session.store.trajectory().len(), 0);
+        assert_eq!(session.store.shell().active_task_id().get_untracked(), "");
+        assert_eq!(session.store.tools().trajectory().len(), 0);
     }
 }
 
@@ -228,12 +229,12 @@ fn prompt_submission_with_missing_provider_fails_cleanly_without_corrupting_time
 
     let task_id = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(!session.store.provider_ready().get_untracked());
+        assert!(!session.store.settings().provider_ready().get_untracked());
         session
             .store
-            .draft_prompt()
+            .conversation().draft_prompt()
             .set(String::from("Inspect workspace"));
-        session.store.active_task_id().get_untracked()
+        session.store.shell().active_task_id().get_untracked()
     };
 
     let err = app
@@ -241,20 +242,20 @@ fn prompt_submission_with_missing_provider_fails_cleanly_without_corrupting_time
         .expect_err("missing provider must fail cleanly");
     assert!(err.to_string().contains("尚未配置模型服务"));
 
-    let session = app.window_session(WindowId::PRIMARY).expect("session");
-    session.store.status_text().set(err.to_string());
+    app.record_error_status(WindowId::PRIMARY, document.context_mut(), &err);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
-    assert_eq!(session.store.messages().len(), 0);
+    let session = app.window_session(WindowId::PRIMARY).expect("session");
+    assert_eq!(session.store.conversation().timeline_entries().len(), 0);
     assert_eq!(
-        session.store.draft_prompt().get_untracked(),
+        session.store.conversation().draft_prompt().get_untracked(),
         "Inspect workspace"
     );
     assert!(
         session
             .store
-            .status_text()
+            .shell().toast_message()
             .get_untracked()
             .contains("尚未配置模型服务")
     );
@@ -282,15 +283,15 @@ fn approval_card_and_cache_telemetry_project_cleanly_into_store() {
         .flush(LayoutViewport::new(1280.0, 800.0), &mut shaper)
         .expect("layout flush");
 
-    assert!(store.provider_ready().get_untracked());
-    assert_eq!(store.messages().len(), 2);
-    let messages = store.messages().get_untracked();
-    assert_eq!(messages[0].role_label, "User");
-    assert_eq!(messages[1].role_label, "Assistant");
+    assert!(store.settings().provider_ready().get_untracked());
+    assert_eq!(store.conversation().timeline_entries().len(), 2);
+    let entries = store.conversation().timeline_entries().get_untracked();
+    assert_eq!(entries[0].role_kind, "user");
+    assert_eq!(entries[1].role_kind, "reply");
 
-    assert_eq!(store.approvals().len(), 1);
-    assert_eq!(store.pending_approval_count().get_untracked(), 1);
-    let approval = store.approvals().get_untracked().pop().expect("approval");
+    assert_eq!(store.conversation().approvals().len(), 1);
+    assert_eq!(store.conversation().pending_approval_count().get_untracked(), 1);
+    let approval = store.conversation().approvals().get_untracked().pop().expect("approval");
     assert_eq!(approval.session_id, "sess-1");
     assert_eq!(approval.turn_id, "turn-1");
     assert_eq!(approval.action_id, "act-1");
@@ -298,10 +299,10 @@ fn approval_card_and_cache_telemetry_project_cleanly_into_store() {
     assert_eq!(approval.summary, "Write README.md");
     assert_eq!(approval.version, 2);
 
-    assert_eq!(store.total_tokens().get_untracked(), 300);
-    assert_eq!(store.cache_read_tokens().get_untracked(), 200);
-    assert_eq!(store.cache_creation_tokens().get_untracked(), 40);
-    assert_eq!(store.cache_hit_label().get_untracked(), "80.0%");
+    assert_eq!(store.settings().total_tokens().get_untracked(), 300);
+    assert_eq!(store.settings().cache_read_tokens().get_untracked(), 200);
+    assert_eq!(store.settings().cache_creation_tokens().get_untracked(), 40);
+    assert_eq!(store.settings().cache_hit_label().get_untracked(), "80.0%");
 }
 
 #[test]
@@ -345,22 +346,23 @@ fn desktop_tabs_refresh_diff_against_real_git_repo() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
+    app.schedule_window_state_persist(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.active_tab().get_untracked(),
+            session.store.shell().active_tab().get_untracked(),
             crate::store::WorkbenchTab::Conversation
         );
         assert_eq!(
-            session.store.active_project_id().get_untracked(),
+            session.store.shell().active_project_id().get_untracked(),
             project.id.as_str()
         );
-        assert!(session.store.git_is_repo().get_untracked());
-        assert_eq!(session.store.diff_files().len(), 1);
-        assert_eq!(session.store.diff_files().get_untracked()[0].path, "lib.rs");
+        assert!(session.store.tools().git_is_repo().get_untracked());
+        assert_eq!(session.store.tools().diff_files().len(), 1);
+        assert_eq!(session.store.tools().diff_files().get_untracked()[0].path, "lib.rs");
     }
 
     app.select_tab(
@@ -374,7 +376,7 @@ fn desktop_tabs_refresh_diff_against_real_git_repo() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .active_tab()
+            .shell().active_tab()
             .get_untracked(),
         crate::store::WorkbenchTab::Diff
     );
@@ -389,7 +391,7 @@ fn desktop_tabs_refresh_diff_against_real_git_repo() {
     document.flush(viewport, &mut shaper).expect("layout flush");
 
     let session = app.window_session(WindowId::PRIMARY).expect("session");
-    let files = session.store.diff_files().get_untracked();
+    let files = session.store.tools().diff_files().get_untracked();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, "lib.rs");
     assert!(
@@ -402,7 +404,7 @@ fn desktop_tabs_refresh_diff_against_real_git_repo() {
     assert!(
         session
             .store
-            .git_entries()
+            .tools().git_entries()
             .get_untracked()
             .iter()
             .any(|entry| entry.bucket == "Untracked" && entry.path == "extra.txt")
@@ -420,7 +422,7 @@ fn desktop_tabs_refresh_diff_against_real_git_repo() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .active_tab()
+            .shell().active_tab()
             .get_untracked(),
         crate::store::WorkbenchTab::Terminal
     );
@@ -451,22 +453,18 @@ fn desktop_save_provider_profile_writes_non_secret_providers_json() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
-            .draft_provider_id()
+            .settings().draft_provider_id()
             .set(String::from("openai-main"));
         session
             .store
-            .draft_protocol_family()
+            .settings().draft_protocol_family()
             .set(String::from("openai.chat-completions"));
         session
             .store
-            .draft_endpoint()
+            .settings().draft_endpoint()
             .set(String::from("https://api.openai.com/v1"));
-        session.store.draft_model().set(String::from("gpt-4o-mini"));
-        session
-            .store
-            .draft_credential_key()
-            .set(String::from("provider.openai-main"));
-        session.store.draft_provider_is_default().set(true);
+        session.store.settings().draft_model().set(String::from("gpt-4o-mini"));
+        session.store.settings().draft_provider_is_default().set(true);
     }
 
     app.save_provider_profile(WindowId::PRIMARY, document.context_mut())
@@ -474,15 +472,14 @@ fn desktop_save_provider_profile_writes_non_secret_providers_json() {
     document.flush(viewport, &mut shaper).expect("layout flush");
 
     let session = app.window_session(WindowId::PRIMARY).expect("session");
-    let providers = session.store.providers().get_untracked();
+    let providers = session.store.settings().providers().get_untracked();
     assert_eq!(providers.len(), 1);
     assert_eq!(providers[0].id, "openai-main");
     assert_eq!(providers[0].protocol_family, "openai.chat-completions");
     assert_eq!(providers[0].endpoint, "https://api.openai.com/v1");
     assert_eq!(providers[0].model, "gpt-4o-mini");
-    assert_eq!(providers[0].credential_key, "provider.openai-main");
     assert!(providers[0].is_default);
-    assert_eq!(session.store.draft_provider_id().get_untracked(), "");
+    assert_eq!(session.store.settings().draft_provider_id().get_untracked(), "");
 
     let raw_json =
         std::fs::read_to_string(home.path().join("providers.json")).expect("read providers.json");
@@ -490,28 +487,21 @@ fn desktop_save_provider_profile_writes_non_secret_providers_json() {
     assert!(!raw_json.contains("api_key"));
     assert!(!raw_json.contains("sk-"));
 
-    // Reject raw secret entered into credential_key.
+    // Reject empty/invalid endpoint on save.
     session
         .store
-        .draft_provider_id()
+        .settings().draft_provider_id()
         .set(String::from("bad-provider"));
     session
         .store
-        .draft_protocol_family()
+        .settings().draft_protocol_family()
         .set(String::from("openai.chat-completions"));
-    session
-        .store
-        .draft_endpoint()
-        .set(String::from("https://api.openai.com/v1"));
-    session.store.draft_model().set(String::from("gpt-4o-mini"));
-    session
-        .store
-        .draft_credential_key()
-        .set(String::from("sk-secret-value"));
+    session.store.settings().draft_endpoint().set(String::from("not-a-url"));
+    session.store.settings().draft_model().set(String::from("gpt-4o-mini"));
     let err = app
         .save_provider_profile(WindowId::PRIMARY, document.context_mut())
-        .expect_err("must reject raw secret in credential_key");
-    assert!(err.to_string().contains("credential_key"));
+        .expect_err("must reject invalid endpoint");
+    assert!(err.to_string().contains("http"));
 }
 
 #[test]
@@ -595,12 +585,7 @@ fn desktop_syncs_subagents_terminal_records_and_domain_summary() {
     .expect("select subagents tab");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
-    let session = app.window_session(WindowId::PRIMARY).expect("session");
-    assert_eq!(session.store.domain_memory_count().get_untracked(), 1);
-    assert_eq!(session.store.domain_milestone_count().get_untracked(), 1);
-    assert_eq!(session.store.domain_workflow_count().get_untracked(), 1);
-    assert_eq!(session.store.domain_asset_count().get_untracked(), 1);
-    assert_eq!(session.store.domain_items().len(), 3);
+    let _session = app.window_session(WindowId::PRIMARY).expect("session");
 
     // Verify SubagentRow and TerminalRecordRow projection helpers cleanly.
     let subagent_rows = crate::store::subagent_rows_from_nodes(&[SubagentNode {
@@ -652,6 +637,7 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
+    app.schedule_window_state_persist(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -668,21 +654,21 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.active_tab().get_untracked(),
+            session.store.shell().active_tab().get_untracked(),
             crate::store::WorkbenchTab::Settings
         );
         assert_eq!(
-            session.store.active_settings_section().get_untracked(),
+            session.store.settings().active_settings_section().get_untracked(),
             crate::store::SettingsSection::Extensions
         );
         assert_eq!(
-            session.store.runtime_active_mode().get_untracked(),
+            session.store.settings().runtime_active_mode().get_untracked(),
             "creator"
         );
         assert!(
             session
                 .store
-                .runtime_tools()
+                .settings().runtime_tools()
                 .get_untracked()
                 .iter()
                 .any(|tool| tool.name == "creator.inspect_runtime")
@@ -690,24 +676,24 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
         assert!(
             session
                 .store
-                .runtime_context_providers()
+                .settings().runtime_context_providers()
                 .get_untracked()
                 .iter()
                 .any(|provider| provider.id == "lilia.context.plugins")
         );
-        assert_eq!(session.store.user_plugins().len(), 0);
+        assert_eq!(session.store.settings().user_plugins().len(), 0);
 
         session
             .store
-            .draft_plugin_id()
+            .settings().draft_plugin_id()
             .set(String::from("demo-helper"));
         session
             .store
-            .draft_plugin_name()
+            .settings().draft_plugin_name()
             .set(String::from("Demo Helper"));
         session
             .store
-            .draft_plugin_description()
+            .settings().draft_plugin_description()
             .set(String::from("Rust-only workspace helper plugin"));
     }
 
@@ -722,10 +708,10 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.draft_plugin_id().get_untracked(), "");
-        assert_eq!(session.store.draft_plugin_name().get_untracked(), "");
-        assert_eq!(session.store.draft_plugin_description().get_untracked(), "");
-        let plugins = session.store.user_plugins().get_untracked();
+        assert_eq!(session.store.settings().draft_plugin_id().get_untracked(), "");
+        assert_eq!(session.store.settings().draft_plugin_name().get_untracked(), "");
+        assert_eq!(session.store.settings().draft_plugin_description().get_untracked(), "");
+        let plugins = session.store.settings().user_plugins().get_untracked();
         assert_eq!(plugins.len(), 1);
         assert_eq!(plugins[0].plugin_id, "demo-helper");
         assert!(plugins[0].valid);
@@ -739,7 +725,7 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .status_text()
+            .shell().toast_message()
             .get_untracked()
             .contains("扩展 `demo-helper` 校验通过")
     );
@@ -749,7 +735,7 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
     document.flush(viewport, &mut shaper).expect("layout flush");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let scopes = session.store.runtime_scopes().get_untracked();
+        let scopes = session.store.settings().runtime_scopes().get_untracked();
         assert!(scopes.iter().any(|scope| {
             scope.plugin_id == "demo-helper" && scope.generation == 1 && scope.state == "Active"
         }));
@@ -760,7 +746,7 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
     document.flush(viewport, &mut shaper).expect("layout flush");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let scopes = session.store.runtime_scopes().get_untracked();
+        let scopes = session.store.settings().runtime_scopes().get_untracked();
         let demo_scopes: Vec<_> = scopes
             .iter()
             .filter(|scope| scope.plugin_id == "demo-helper")
@@ -771,9 +757,9 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
         assert!(
             session
                 .store
-                .status_text()
+                .shell().toast_message()
                 .get_untracked()
-                .contains("已热重载扩展 `demo-helper`")
+                .contains("已重载扩展 `demo-helper`")
         );
     }
 
@@ -807,7 +793,7 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
     document.flush(viewport, &mut shaper).expect("layout flush");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let plugins = session.store.user_plugins().get_untracked();
+        let plugins = session.store.settings().user_plugins().get_untracked();
         let bad = plugins
             .iter()
             .find(|p| p.plugin_id == "bad-web-plugin")
@@ -822,9 +808,9 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .status_text()
+            .shell().toast_message()
             .get_untracked()
-            .contains("校验失败")
+            .contains("校验未通过")
     );
 
     assert!(
@@ -835,7 +821,7 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
         !app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .runtime_scopes()
+            .settings().runtime_scopes()
             .get_untracked()
             .iter()
             .any(|scope| scope.plugin_id == "bad-web-plugin")
@@ -860,6 +846,7 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
+    app.schedule_window_state_persist(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -874,15 +861,15 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.active_tab().get_untracked(),
+            session.store.shell().active_tab().get_untracked(),
             crate::store::WorkbenchTab::Browser
         );
         assert_eq!(
-            session.store.browser_available().get_untracked(),
+            session.store.tools().browser_available().get_untracked(),
             app.harness().browser_available()
         );
-        assert!(session.store.browser_tabs().is_empty());
-        assert!(session.store.browser_host_requests().is_empty());
+        assert!(session.store.tools().browser_tabs().is_empty());
+        assert!(session.store.tools().browser_host_requests().is_empty());
     }
 
     // Verify BrowserSessionManager fails loudly when unavailable and URL redaction + WebSurfaceRequest helper work.
@@ -913,18 +900,14 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
     });
     assert_eq!(sample_row.safe_url, "https://example.test/app");
     let png_bytes =
-        crate::composer::encode_rgba_png(2, 2, &[255u8; 16]).expect("encode sample png");
+        lilia_platform::clipboard::encode_rgba_png(2, 2, &[255u8; 16]).expect("encode sample png");
     let snap_path = home.path().join("browser-sample.png");
     std::fs::write(&snap_path, &png_bytes).expect("write sample png");
-    let (data_uri, paint_key) =
-        crate::app::load_snapshot_data_uri(&snap_path.to_string_lossy())
-            .expect("decode valid png snapshot");
-    assert!(data_uri.starts_with("data:image/png;base64,"));
-    assert_ne!(paint_key, 0);
-    assert!(
-        crate::app::load_snapshot_data_uri(&home.path().join("missing.png").to_string_lossy())
-            .is_none()
-    );
+    let decoded = crate::app::decode_browser_png_bytes(&png_bytes).expect("decode valid browser png");
+    assert_eq!(decoded.0, 2);
+    assert_eq!(decoded.1, 2);
+    assert_eq!(decoded.2.len(), 16);
+    assert!(crate::app::decode_browser_png_bytes(b"not-a-png").is_err());
 
     let host_row = crate::store::BrowserHostRequestRow::from_request(&BrowserHostRequest {
         id: 42,
@@ -950,15 +933,15 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(!session.store.remote_host_enabled().get_untracked());
+        assert!(!session.store.shell().remote_host_enabled().get_untracked());
         assert_eq!(
-            session.store.remote_state_label().get_untracked(),
+            session.store.shell().remote_state_label().get_untracked(),
             "disabled"
         );
         assert!(
             session
                 .store
-                .remote_pairing_uri()
+                .shell().remote_pairing_uri()
                 .get_untracked()
                 .is_empty()
         );
@@ -970,8 +953,8 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
     document.flush(viewport, &mut shaper).expect("layout flush");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.remote_host_enabled().get_untracked());
-        assert_eq!(session.store.remote_state_label().get_untracked(), "ready");
+        assert!(session.store.shell().remote_host_enabled().get_untracked());
+        assert_eq!(session.store.shell().remote_state_label().get_untracked(), "ready");
     }
 
     // Start pairing and assert lilia-remote://pair?v=1&... URI.
@@ -981,10 +964,10 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
     let pairing_uri = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.remote_state_label().get_untracked(),
+            session.store.shell().remote_state_label().get_untracked(),
             "pairing"
         );
-        let uri = session.store.remote_pairing_uri().get_untracked();
+        let uri = session.store.shell().remote_pairing_uri().get_untracked();
         assert!(
             uri.starts_with("lilia-remote://pair?v=1&"),
             "unexpected pairing uri: {uri}"
@@ -1023,11 +1006,11 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
         assert!(
             session
                 .store
-                .remote_pairing_uri()
+                .shell().remote_pairing_uri()
                 .get_untracked()
                 .is_empty()
         );
-        let devices = session.store.remote_devices().get_untracked();
+        let devices = session.store.shell().remote_devices().get_untracked();
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].device_id, "android-pixel-9");
         assert_eq!(devices[0].device_name, "Pixel 9 Pro");
@@ -1052,18 +1035,18 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
         let session = reopened_app
             .window_session(WindowId::PRIMARY)
             .expect("reopened session");
-        assert!(session.store.remote_host_enabled().get_untracked());
-        assert_eq!(session.store.remote_state_label().get_untracked(), "ready");
+        assert!(session.store.shell().remote_host_enabled().get_untracked());
+        assert_eq!(session.store.shell().remote_state_label().get_untracked(), "ready");
         assert!(
             session
                 .store
-                .remote_pairing_uri()
+                .shell().remote_pairing_uri()
                 .get_untracked()
                 .is_empty()
         );
-        assert_eq!(session.store.remote_devices().len(), 1);
+        assert_eq!(session.store.shell().remote_devices().len(), 1);
         assert_eq!(
-            session.store.remote_devices().get_untracked()[0].device_id,
+            session.store.shell().remote_devices().get_untracked()[0].device_id,
             "android-pixel-9"
         );
     }
@@ -1083,7 +1066,7 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
             .window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .remote_devices()
+            .shell().remote_devices()
             .is_empty()
     );
 }
@@ -1158,14 +1141,15 @@ fn inspector_toggle_resize_and_theme_persist_cleanly() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
+    app.schedule_window_state_persist(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.theme_name().get_untracked(), "light");
-        assert!(!session.store.inspector_visible().get_untracked());
-        assert_eq!(session.store.inspector_width_px().get_untracked(), 460);
+        assert_eq!(session.store.shell().theme_name().get_untracked(), "light");
+        assert!(!session.store.shell().inspector_visible().get_untracked());
+        assert_eq!(session.store.shell().inspector_width_px().get_untracked(), 460);
     }
 
     app.toggle_inspector(WindowId::PRIMARY, document.context_mut())
@@ -1175,7 +1159,7 @@ fn inspector_toggle_resize_and_theme_persist_cleanly() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .inspector_visible()
+            .shell().inspector_visible()
             .get_untracked()
     );
 
@@ -1186,7 +1170,7 @@ fn inspector_toggle_resize_and_theme_persist_cleanly() {
         !app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .inspector_visible()
+            .shell().inspector_visible()
             .get_untracked()
     );
 
@@ -1198,7 +1182,7 @@ fn inspector_toggle_resize_and_theme_persist_cleanly() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .inspector_width_px()
+            .shell().inspector_width_px()
             .get_untracked(),
         crate::view::INSPECTOR_MIN_WIDTH_PX as u32
     );
@@ -1208,7 +1192,7 @@ fn inspector_toggle_resize_and_theme_persist_cleanly() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .inspector_width_px()
+            .shell().inspector_width_px()
             .get_untracked(),
         640
     );
@@ -1218,7 +1202,7 @@ fn inspector_toggle_resize_and_theme_persist_cleanly() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .inspector_width_px()
+            .shell().inspector_width_px()
             .get_untracked(),
         crate::view::INSPECTOR_MAX_WIDTH_PX as u32
     );
@@ -1229,7 +1213,7 @@ fn inspector_toggle_resize_and_theme_persist_cleanly() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .inspector_width_px()
+            .shell().inspector_width_px()
             .get_untracked(),
         368
     );
@@ -1250,7 +1234,7 @@ fn inspector_toggle_resize_and_theme_persist_cleanly() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .theme_name()
+            .shell().theme_name()
             .get_untracked(),
         "dark"
     );
@@ -1280,6 +1264,7 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
+    app.schedule_window_state_persist(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -1310,11 +1295,16 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
         .iter()
         .filter_map(|item| item["id"].as_str())
         .collect();
-    assert!(target_ids.contains(&crate::target_ids::TAB_FILES));
+    assert!(target_ids.contains(&crate::target_ids::TAB_DIFF));
+    assert!(target_ids.contains(&crate::target_ids::TAB_TERMINAL));
+    assert!(target_ids.contains(&crate::target_ids::MORE_PANELS_MENU));
     assert!(target_ids.contains(&crate::target_ids::TAB_SETTINGS));
-    assert!(target_ids.contains(&crate::target_ids::PROJECT_OPEN));
-    assert!(target_ids.contains(&crate::target_ids::THEME_LIGHT));
+    assert!(target_ids.contains(&crate::target_ids::STATUS_PROJECT_OPEN));
+    assert!(target_ids.contains(&crate::target_ids::COMPOSER_MODE_MENU));
     assert!(target_ids.contains(&crate::target_ids::COMPOSER_INPUT));
+    // Sidebar section tools (`PROJECT_OPEN`) hide when the section header is not hovered.
+    assert!(!target_ids.contains(&crate::target_ids::PROJECT_OPEN));
+    assert!(!target_ids.contains(&crate::target_ids::TAB_FILES));
     assert!(!target_ids.contains(&crate::target_ids::INSPECTOR));
     assert!(!target_ids.contains(&crate::target_ids::SETTINGS_PROVIDER_SAVE));
 
@@ -1350,11 +1340,12 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
         document.context_mut(),
         &serde_json::json!({
             "command": "ui-click",
-            "targetId": crate::target_ids::INSPECTOR_TOGGLE,
+            "targetId": crate::target_ids::TAB_DIFF,
         }),
     );
     assert_eq!(toggle_res["ok"], true);
     assert_eq!(toggle_res["observation"]["inspectorVisible"], true);
+    document.flush(viewport, &mut shaper).expect("layout flush");
 
     let while_open = crate::agent_debug::handle_sync_request(
         &mut app,
@@ -1369,6 +1360,7 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
         .filter_map(|item| item["id"].as_str())
         .collect();
     assert!(while_open_ids.contains(&crate::target_ids::INSPECTOR));
+    assert!(while_open_ids.contains(&crate::target_ids::INSPECTOR_CLOSE));
 
     let toggle_close_res = crate::agent_debug::handle_sync_request(
         &mut app,
@@ -1376,11 +1368,12 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
         document.context_mut(),
         &serde_json::json!({
             "command": "ui-click",
-            "targetId": crate::target_ids::INSPECTOR_TOGGLE,
+            "targetId": crate::target_ids::INSPECTOR_CLOSE,
         }),
     );
     assert_eq!(toggle_close_res["ok"], true);
     assert_eq!(toggle_close_res["observation"]["inspectorVisible"], false);
+    document.flush(viewport, &mut shaper).expect("layout flush");
 
     let after_toggle = crate::agent_debug::handle_sync_request(
         &mut app,
@@ -1396,6 +1389,18 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
         .collect();
     assert!(!after_toggle_ids.contains(&crate::target_ids::INSPECTOR));
 
+    let more_menu_res = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({
+            "command": "ui-click",
+            "targetId": crate::target_ids::MORE_PANELS_MENU,
+        }),
+    );
+    assert_eq!(more_menu_res["ok"], true);
+    document.flush(viewport, &mut shaper).expect("layout flush");
+
     let files_res = crate::agent_debug::handle_sync_request(
         &mut app,
         WindowId::PRIMARY,
@@ -1407,6 +1412,7 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
     );
     assert_eq!(files_res["ok"], true);
     assert_eq!(files_res["observation"]["activeTab"], "files");
+    document.flush(viewport, &mut shaper).expect("layout flush");
     let files_snapshot = crate::agent_debug::handle_sync_request(
         &mut app,
         WindowId::PRIMARY,
@@ -1432,6 +1438,21 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
     );
     assert_eq!(settings_res["ok"], true);
     assert_eq!(settings_res["observation"]["activeTab"], "settings");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+    let settings_snapshot = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({ "command": "ui-snapshot" }),
+    );
+    let settings_target_ids: Vec<&str> = settings_snapshot["snapshot"]["targets"]
+        .as_array()
+        .expect("targets")
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert!(settings_target_ids.contains(&crate::target_ids::SETTINGS_BACK));
+    assert!(settings_target_ids.contains(&"lilia.settings.section.remote"));
 
     let theme_res = crate::agent_debug::handle_sync_request(
         &mut app,
@@ -1480,22 +1501,23 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
         WindowId::PRIMARY,
         document.context_mut(),
         crate::agent_debug::DebugRequestEnvelope {
-            request: serde_json::json!({
-                "command": "resize-panel-frame",
-                "extent": "368",
-            }),
+            request: lilia_contracts::AgentDebugRequest::ResizePanelFrame {
+                extent: String::from("368"),
+            },
             responder: tx,
         },
     );
     app.complete_pending_frame_probes(WindowId::PRIMARY);
     let resize_reply = rx.recv().expect("frame reply");
-    assert_eq!(resize_reply["ok"], true);
-    assert!(
-        resize_reply["durationMs"]
-            .as_f64()
-            .is_some_and(|ms| ms >= 0.0)
+    assert!(resize_reply.ok);
+    assert!(resize_reply.duration_ms.is_some_and(|ms| ms >= 0.0));
+    assert_eq!(
+        resize_reply
+            .observation
+            .as_ref()
+            .map(|o| o.inspector_width_px),
+        Some(368)
     );
-    assert_eq!(resize_reply["observation"]["inspectorWidthPx"], 368);
 }
 
 #[test]
@@ -1597,7 +1619,7 @@ fn performance_fixture_v2_seeds_and_loads_persisted_events() {
         .expect("mount");
     let session = app.window_session(WindowId::PRIMARY).expect("session");
     assert_eq!(
-        session.store.timeline_event_count().get_untracked(),
+        session.store.conversation().timeline_event_count().get_untracked(),
         event_count
     );
 }
@@ -1794,7 +1816,7 @@ fn desktop_app_handles_timeline_expand_quote_and_copy_messages() {
             .window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .timeline_entries()
+            .conversation().timeline_entries()
             .get_untracked();
         assert_eq!(entries.len(), 3);
         assert!(!entries[1].expanded);
@@ -1809,7 +1831,7 @@ fn desktop_app_handles_timeline_expand_quote_and_copy_messages() {
             .window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .timeline_entries()
+            .conversation().timeline_entries()
             .get_untracked();
         assert!(entries[1].expanded);
     }
@@ -1819,7 +1841,7 @@ fn desktop_app_handles_timeline_expand_quote_and_copy_messages() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.draft_prompt().get_untracked(),
+            session.store.conversation().draft_prompt().get_untracked(),
             "> 已查看 Cargo.toml，配置正常。\n\n"
         );
     }
@@ -1829,7 +1851,7 @@ fn desktop_app_handles_timeline_expand_quote_and_copy_messages() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.status_text().get_untracked(),
+            session.store.shell().toast_message().get_untracked(),
             "已复制到剪贴板"
         );
     }
@@ -1848,14 +1870,15 @@ fn activity_panel_drill_down_back_and_width_behavior() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
+    app.schedule_window_state_persist(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(!session.store.inspector_visible().get_untracked());
-        assert_eq!(session.store.inspector_width_px().get_untracked(), 460);
-        assert!(session.store.activity_focus_id().get_untracked().is_empty());
+        assert!(!session.store.shell().inspector_visible().get_untracked());
+        assert_eq!(session.store.shell().inspector_width_px().get_untracked(), 460);
+        assert!(session.store.shell().activity_focus_id().get_untracked().is_empty());
     }
 
     app.open_activity_detail(
@@ -1869,20 +1892,20 @@ fn activity_panel_drill_down_back_and_width_behavior() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.inspector_visible().get_untracked());
+        assert!(session.store.shell().inspector_visible().get_untracked());
         assert_eq!(
-            session.store.active_tab().get_untracked(),
+            session.store.shell().active_tab().get_untracked(),
             crate::store::WorkbenchTab::Diff
         );
         assert_eq!(
-            session.store.activity_focus_id().get_untracked(),
+            session.store.shell().activity_focus_id().get_untracked(),
             "src/main.rs"
         );
         assert_eq!(
-            session.store.inspector_width_px().get_untracked(),
+            session.store.shell().inspector_width_px().get_untracked(),
             crate::view::default_detail_width_for_viewport(1440.0)
         );
-        assert_eq!(session.store.inspector_width_px().get_untracked(), 634);
+        assert_eq!(session.store.shell().inspector_width_px().get_untracked(), 634);
     }
 
     app.close_right_panel(WindowId::PRIMARY, document.context_mut())
@@ -1891,9 +1914,9 @@ fn activity_panel_drill_down_back_and_width_behavior() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(!session.store.inspector_visible().get_untracked());
+        assert!(!session.store.shell().inspector_visible().get_untracked());
         assert_eq!(
-            session.store.active_tab().get_untracked(),
+            session.store.shell().active_tab().get_untracked(),
             crate::store::WorkbenchTab::Conversation
         );
     }
@@ -1909,8 +1932,8 @@ fn activity_panel_drill_down_back_and_width_behavior() {
     .expect("open terminal detail");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.inspector_user_resized().get_untracked());
-        assert_eq!(session.store.inspector_width_px().get_untracked(), 460);
+        assert!(session.store.shell().inspector_user_resized().get_untracked());
+        assert_eq!(session.store.shell().inspector_width_px().get_untracked(), 460);
     }
 }
 
@@ -1926,6 +1949,7 @@ fn right_workbench_supports_single_panel_toggle_switch_and_close() {
     let viewport = LayoutViewport::new(1440.0, 900.0);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
+    app.schedule_window_state_persist(1440.0, 900.0);
     document
         .flush(viewport, &mut shaper)
         .expect("initial flush");
@@ -1939,12 +1963,12 @@ fn right_workbench_supports_single_panel_toggle_switch_and_close() {
     document.flush(viewport, &mut shaper).expect("flush diff");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.inspector_visible().get_untracked());
+        assert!(session.store.shell().inspector_visible().get_untracked());
         assert_eq!(
-            session.store.active_right_panel().get_untracked(),
+            session.store.shell().active_right_panel().get_untracked(),
             crate::store::WorkbenchTab::Diff
         );
-        assert_eq!(session.store.inspector_width_px().get_untracked(), 634);
+        assert_eq!(session.store.shell().inspector_width_px().get_untracked(), 634);
     }
 
     app.toggle_right_panel(
@@ -1958,13 +1982,13 @@ fn right_workbench_supports_single_panel_toggle_switch_and_close() {
         .expect("flush switched panel");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.inspector_visible().get_untracked());
+        assert!(session.store.shell().inspector_visible().get_untracked());
         assert_eq!(
-            session.store.active_right_panel().get_untracked(),
+            session.store.shell().active_right_panel().get_untracked(),
             crate::store::WorkbenchTab::Terminal
         );
         assert_eq!(
-            session.store.active_tab().get_untracked(),
+            session.store.shell().active_tab().get_untracked(),
             crate::store::WorkbenchTab::Terminal
         );
     }
@@ -1980,9 +2004,9 @@ fn right_workbench_supports_single_panel_toggle_switch_and_close() {
         .expect("flush closed panel");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(!session.store.inspector_visible().get_untracked());
+        assert!(!session.store.shell().inspector_visible().get_untracked());
         assert_eq!(
-            session.store.active_tab().get_untracked(),
+            session.store.shell().active_tab().get_untracked(),
             crate::store::WorkbenchTab::Conversation
         );
     }
@@ -2003,10 +2027,10 @@ fn blocking_interaction_disables_composer_send_until_resolved() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.draft_prompt().set(String::from("执行任务"));
+        session.store.conversation().draft_prompt().set(String::from("执行任务"));
         session
             .store
-            .approvals()
+            .conversation().approvals()
             .set(vec![crate::store::ApprovalRow {
                 session_id: String::from("s1"),
                 turn_id: String::from("t1"),
@@ -2034,7 +2058,7 @@ fn blocking_interaction_disables_composer_send_until_resolved() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.approvals().set(Vec::new());
+        session.store.conversation().approvals().set(Vec::new());
     }
     document.flush(viewport, &mut shaper).expect("flush clear");
 
@@ -2070,7 +2094,7 @@ fn timeline_inspect_routes_artifact_steps_to_activity_detail() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.timeline_entries().set(vec![
+        session.store.conversation().timeline_entries().set(vec![
             TimelineEntryRow::step(
                 "step-edit",
                 StepKind::Edit,
@@ -2110,7 +2134,7 @@ fn timeline_inspect_routes_artifact_steps_to_activity_detail() {
         ]);
         session
             .store
-            .terminal_records()
+            .tools().terminal_records()
             .set(vec![crate::store::TerminalRecordRow {
                 id: String::from("term-msg-1"),
                 call_summary: String::from("cargo check"),
@@ -2132,8 +2156,8 @@ fn timeline_inspect_routes_artifact_steps_to_activity_detail() {
             .expect("inspect timeline step");
         document.flush(viewport, &mut shaper).expect("layout flush");
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.inspector_visible().get_untracked());
-        assert_eq!(session.store.active_tab().get_untracked(), expected_tab);
+        assert!(session.store.shell().inspector_visible().get_untracked());
+        assert_eq!(session.store.shell().active_tab().get_untracked(), expected_tab);
     }
 }
 
@@ -2210,6 +2234,7 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
+    app.schedule_window_state_persist(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -2220,15 +2245,15 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
 
     let project_id = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.projects().len(), 1);
-        let pid = session.store.active_project_id().get_untracked();
+        assert_eq!(session.store.shell().projects().len(), 1);
+        let pid = session.store.shell().active_project_id().get_untracked();
         assert!(!pid.is_empty());
-        assert!(session.store.git_is_repo().get_untracked());
-        assert!(session.store.toast_visible().get_untracked());
-        assert_eq!(session.store.toast_tone().get_untracked(), "success");
+        assert!(session.store.tools().git_is_repo().get_untracked());
+        assert!(session.store.shell().toast_visible().get_untracked());
+        assert_eq!(session.store.shell().toast_tone().get_untracked(), "success");
         let file_paths: Vec<String> = session
             .store
-            .workspace_files()
+            .tools().workspace_files()
             .get_untracked()
             .into_iter()
             .map(|entry| entry.path)
@@ -2245,7 +2270,7 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .projects()
+            .shell().projects()
             .len(),
         1
     );
@@ -2256,7 +2281,7 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
         .window_session(WindowId::PRIMARY)
         .expect("session")
         .store
-        .active_task_id()
+        .shell().active_task_id()
         .get_untracked();
     assert!(!first_task_id.is_empty());
 
@@ -2265,10 +2290,10 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
     document.flush(viewport, &mut shaper).expect("layout flush");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let tasks = session.store.tasks().get_untracked();
+        let tasks = session.store.shell().tasks().get_untracked();
         assert_eq!(tasks.len(), 2);
         assert!(tasks.iter().all(|t| t.project_id == project_id));
-        let active_task = session.store.active_task_id().get_untracked();
+        let active_task = session.store.shell().active_task_id().get_untracked();
         assert_ne!(active_task, first_task_id);
     }
 
@@ -2279,7 +2304,7 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .collapsed_project_ids()
+            .shell().collapsed_project_ids()
             .get_untracked(),
         vec![project_id.clone()]
     );
@@ -2291,7 +2316,7 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .collapsed_project_ids()
+            .shell().collapsed_project_ids()
             .get_untracked()
             .is_empty()
     );
@@ -2299,7 +2324,7 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
     // Verify sidebar search filters cleanly across matching and non-matching queries.
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.sidebar_search().set(String::from("任务"));
+        session.store.shell().sidebar_search().set(String::from("任务"));
     }
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
@@ -2308,7 +2333,7 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
-            .sidebar_search()
+            .shell().sidebar_search()
             .set(String::from("unmatched-filter-xyz"));
     }
     document.context_mut().flush_reactive().expect("flush");
@@ -2317,7 +2342,7 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .sidebar_search()
+            .shell().sidebar_search()
             .get_untracked(),
         "unmatched-filter-xyz"
     );
@@ -2338,6 +2363,7 @@ fn whole_app_settings_sections_and_provider_presets() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
+    app.schedule_window_state_persist(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -2361,11 +2387,11 @@ fn whole_app_settings_sections_and_provider_presets() {
         document.flush(viewport, &mut shaper).expect("layout flush");
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.active_tab().get_untracked(),
+            session.store.shell().active_tab().get_untracked(),
             WorkbenchTab::Settings
         );
         assert_eq!(
-            session.store.active_settings_section().get_untracked(),
+            session.store.settings().active_settings_section().get_untracked(),
             section
         );
         let labels: Vec<String> = compute_breadcrumb_items(session.store)
@@ -2419,13 +2445,13 @@ fn whole_app_settings_sections_and_provider_presets() {
             .expect("apply provider preset");
         document.flush(viewport, &mut shaper).expect("layout flush");
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.draft_provider_id().get_untracked(), id);
+        assert_eq!(session.store.settings().draft_provider_id().get_untracked(), id);
         assert_eq!(
-            session.store.draft_protocol_family().get_untracked(),
+            session.store.settings().draft_protocol_family().get_untracked(),
             protocol
         );
-        assert_eq!(session.store.draft_endpoint().get_untracked(), endpoint);
-        assert_eq!(session.store.draft_model().get_untracked(), model);
+        assert_eq!(session.store.settings().draft_endpoint().get_untracked(), endpoint);
+        assert_eq!(session.store.settings().draft_model().get_untracked(), model);
     }
 }
 
@@ -2472,6 +2498,7 @@ fn whole_app_workspace_files_explorer_and_diff_split_toggle() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
+    app.schedule_window_state_persist(1440.0, 900.0);
     app.open_project_folder(
         WindowId::PRIMARY,
         document.context_mut(),
@@ -2489,7 +2516,7 @@ fn whole_app_workspace_files_explorer_and_diff_split_toggle() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let paths: Vec<String> = session
             .store
-            .workspace_files()
+            .tools().workspace_files()
             .get_untracked()
             .into_iter()
             .map(|row| row.path)
@@ -2522,23 +2549,23 @@ fn whole_app_workspace_files_explorer_and_diff_split_toggle() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.active_tab().get_untracked(),
+            session.store.shell().active_tab().get_untracked(),
             WorkbenchTab::Files
         );
-        assert!(session.store.inspector_visible().get_untracked());
-        assert_eq!(session.store.inspector_width_px().get_untracked(), 634);
+        assert!(session.store.shell().inspector_visible().get_untracked());
+        assert_eq!(session.store.shell().inspector_width_px().get_untracked(), 634);
         assert_eq!(
-            session.store.selected_file_path().get_untracked(),
+            session.store.tools().selected_file_path().get_untracked(),
             "src/lib.rs"
         );
         assert!(
             session
                 .store
-                .selected_file_content()
+                .tools().selected_file_content()
                 .get_untracked()
                 .contains("pub fn answer() -> u32")
         );
-        assert!(!session.store.selected_file_truncated().get_untracked());
+        assert!(!session.store.tools().selected_file_truncated().get_untracked());
     }
 
     assert!(
@@ -2558,7 +2585,7 @@ fn whole_app_workspace_files_explorer_and_diff_split_toggle() {
         !app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .diff_split_layout()
+            .shell().diff_split_layout()
             .get_untracked()
     );
     app.toggle_diff_layout(WindowId::PRIMARY, document.context_mut())
@@ -2568,7 +2595,7 @@ fn whole_app_workspace_files_explorer_and_diff_split_toggle() {
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .diff_split_layout()
+            .shell().diff_split_layout()
             .get_untracked()
     );
     app.toggle_diff_layout(WindowId::PRIMARY, document.context_mut())
@@ -2578,7 +2605,7 @@ fn whole_app_workspace_files_explorer_and_diff_split_toggle() {
         !app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .diff_split_layout()
+            .shell().diff_split_layout()
             .get_untracked()
     );
 }
@@ -2596,6 +2623,7 @@ fn whole_app_toast_notification_and_dismiss() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
+    app.schedule_window_state_persist(1440.0, 900.0);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -2603,7 +2631,7 @@ fn whole_app_toast_notification_and_dismiss() {
         !app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .toast_visible()
+            .shell().toast_visible()
             .get_untracked()
     );
 
@@ -2616,12 +2644,12 @@ fn whole_app_toast_notification_and_dismiss() {
     document.flush(viewport, &mut shaper).expect("layout flush");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.toast_visible().get_untracked());
-        assert_eq!(session.store.toast_tone().get_untracked(), "success");
+        assert!(session.store.shell().toast_visible().get_untracked());
+        assert_eq!(session.store.shell().toast_tone().get_untracked(), "success");
         assert!(
             session
                 .store
-                .toast_message()
+                .shell().toast_message()
                 .get_untracked()
                 .contains("已打开项目")
         );
@@ -2634,7 +2662,7 @@ fn whole_app_toast_notification_and_dismiss() {
         !app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .toast_visible()
+            .shell().toast_visible()
             .get_untracked()
     );
 
@@ -2645,12 +2673,12 @@ fn whole_app_toast_notification_and_dismiss() {
     document.flush(viewport, &mut shaper).expect("layout flush");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.toast_visible().get_untracked());
-        assert_eq!(session.store.toast_tone().get_untracked(), "success");
+        assert!(session.store.shell().toast_visible().get_untracked());
+        assert_eq!(session.store.shell().toast_tone().get_untracked(), "success");
         assert!(
             session
                 .store
-                .toast_message()
+                .shell().toast_message()
                 .get_untracked()
                 .contains("openai-main")
         );
@@ -2663,7 +2691,7 @@ fn whole_app_toast_notification_and_dismiss() {
         !app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .toast_visible()
+            .shell().toast_visible()
             .get_untracked()
     );
 }
@@ -2689,15 +2717,15 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects_and_windo
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.draft_provider_id().get_untracked(),
+            session.store.settings().draft_provider_id().get_untracked(),
             "ollama-local"
         );
         assert_eq!(
-            session.store.draft_endpoint().get_untracked(),
+            session.store.settings().draft_endpoint().get_untracked(),
             "http://127.0.0.1:11434/v1"
         );
         assert_eq!(
-            session.store.draft_model().get_untracked(),
+            session.store.settings().draft_model().get_untracked(),
             "qwen2.5-coder:7b"
         );
     }
@@ -2705,9 +2733,9 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects_and_windo
         .expect("save ollama");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.provider_ready().get_untracked());
-        assert_eq!(session.store.providers().len(), 1);
-        assert!(session.store.providers().get_untracked()[0].is_local_keyless);
+        assert!(session.store.settings().provider_ready().get_untracked());
+        assert_eq!(session.store.settings().providers().len(), 1);
+        assert!(session.store.settings().providers().get_untracked()[0].is_local_keyless);
     }
 
     // 2. Saving a keyed provider stores secret in Keychain, never leaks to providers.json,
@@ -2716,31 +2744,31 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects_and_windo
     let secret_sample = "sk-never-write-this-to-disk-998877";
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.draft_provider_id().set(unique_id.clone());
+        session.store.settings().draft_provider_id().set(unique_id.clone());
         session
             .store
-            .draft_protocol_family()
+            .settings().draft_protocol_family()
             .set(String::from("openai.chat-completions"));
         session
             .store
-            .draft_endpoint()
+            .settings().draft_endpoint()
             .set(String::from("https://api.openai.com/v1"));
-        session.store.draft_model().set(String::from("gpt-4o-mini"));
+        session.store.settings().draft_model().set(String::from("gpt-4o-mini"));
         session
             .store
-            .draft_api_key()
+            .settings().draft_api_key()
             .set(String::from(secret_sample));
-        session.store.draft_provider_is_default().set(true);
+        session.store.settings().draft_provider_is_default().set(true);
     }
     app.save_provider_profile(WindowId::PRIMARY, document.context_mut())
         .expect("save keyed provider");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert!(
-            session.store.draft_api_key().get_untracked().is_empty(),
+            session.store.settings().draft_api_key().get_untracked().is_empty(),
             "draft_api_key must be cleared immediately after saving"
         );
-        assert_eq!(session.store.providers().len(), 2);
+        assert_eq!(session.store.settings().providers().len(), 2);
     }
     let providers_json =
         std::fs::read_to_string(home.path().join("providers.json")).expect("providers.json");
@@ -2759,8 +2787,8 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects_and_windo
     let (project_id, task_id) = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         (
-            session.store.active_project_id().get_untracked(),
-            session.store.active_task_id().get_untracked(),
+            session.store.shell().active_project_id().get_untracked(),
+            session.store.shell().active_task_id().get_untracked(),
         )
     };
     app.start_rename_project(WindowId::PRIMARY, document.context_mut(), &project_id)
@@ -2769,7 +2797,7 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects_and_windo
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
-            .rename_draft()
+            .shell().rename_draft()
             .set(String::from("Renamed Desktop Project"));
     }
     app.commit_rename(WindowId::PRIMARY, document.context_mut())
@@ -2777,7 +2805,7 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects_and_windo
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.projects().get_untracked()[0].name,
+            session.store.shell().projects().get_untracked()[0].name,
             "Renamed Desktop Project"
         );
     }
@@ -2788,7 +2816,7 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects_and_windo
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
-            .rename_draft()
+            .shell().rename_draft()
             .set(String::from("Renamed Desktop Task"));
     }
     app.commit_rename(WindowId::PRIMARY, document.context_mut())
@@ -2796,7 +2824,7 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects_and_windo
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.tasks().get_untracked()[0].title,
+            session.store.shell().tasks().get_untracked()[0].title,
             "Renamed Desktop Task"
         );
     }
@@ -2807,13 +2835,14 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects_and_windo
         .expect("delete project");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.tasks().len(), 0);
-        assert_eq!(session.store.projects().len(), 0);
+        assert_eq!(session.store.shell().tasks().len(), 0);
+        assert_eq!(session.store.shell().projects().len(), 0);
     }
 
     // 4. Window size state round-trip
-    crate::app::write_window_size_to_home(home.path(), 1536.0, 912.0).expect("write window state");
-    let restored = crate::app::read_window_size_from_home(home.path());
+    crate::app::write_window_geometry_to_home(home.path(), 1536.0, 912.0, None)
+        .expect("write window state");
+    let (restored, _) = crate::app::read_window_geometry_from_home(home.path());
     assert_eq!(restored, (1536.0, 912.0));
 }
 
@@ -2852,13 +2881,13 @@ fn stage1_diff_long_content_scrolls_inside_diff_view_without_nested_scroll() {
     let viewport = LayoutViewport::new(1280.0, 800.0);
 
     let mut initial = populated_sample_store();
-    initial.active_tab = crate::store::WorkbenchTab::Diff;
-    initial.inspector_visible = true;
-    initial.inspector_width_px = 640;
-    initial.active_right_panel = crate::store::WorkbenchTab::Diff;
-    initial.git_is_repo = true;
-    initial.git_branch = String::from("main");
-    initial.git_entries.push(crate::store::GitStatusEntryRow {
+    initial.shell.active_tab = crate::store::WorkbenchTab::Diff;
+    initial.shell.inspector_visible = true;
+    initial.shell.inspector_width_px = 640;
+    initial.shell.active_right_panel = crate::store::WorkbenchTab::Diff;
+    initial.tools.git_is_repo = true;
+    initial.tools.git_branch = String::from("main");
+    initial.tools.git_entries.push(crate::store::GitStatusEntryRow {
         id: String::from("unstaged:src/long.rs"),
         bucket: String::from("Unstaged"),
         path: String::from("src/long.rs"),
@@ -2875,7 +2904,7 @@ fn stage1_diff_long_content_scrolls_inside_diff_view_without_nested_scroll() {
             text: format!("let value_{idx} = compute_step({idx});"),
         })
         .collect();
-    initial.diff_files.push(crate::store::DiffFileRow {
+    initial.tools.diff_files.push(crate::store::DiffFileRow {
         path: String::from("src/long.rs"),
         is_binary: false,
         hunk_count: 1,
@@ -2978,23 +3007,23 @@ fn stage1_files_readonly_truncated_textarea_and_lsp_diagnostics() {
     let viewport = LayoutViewport::new(1280.0, 800.0);
 
     let mut initial = populated_sample_store();
-    initial.active_tab = crate::store::WorkbenchTab::Files;
-    initial.inspector_visible = true;
-    initial.inspector_width_px = 640;
-    initial.active_right_panel = crate::store::WorkbenchTab::Files;
-    initial.workspace_files = vec![crate::store::WorkspaceFileEntryRow {
+    initial.shell.active_tab = crate::store::WorkbenchTab::Files;
+    initial.shell.inspector_visible = true;
+    initial.shell.inspector_width_px = 640;
+    initial.shell.active_right_panel = crate::store::WorkbenchTab::Files;
+    initial.tools.workspace_files = vec![crate::store::WorkspaceFileEntryRow {
         path: String::from("src/main.rs"),
         name: String::from("main.rs"),
         parent_path: String::new(),
         is_dir: false,
         depth: 0,
     }];
-    initial.selected_file_path = String::from("src/main.rs");
-    initial.selected_file_language = String::from("rust");
-    initial.selected_file_readonly = true;
-    initial.selected_file_truncated = true;
-    initial.selected_file_content = normalized.clone();
-    initial.lsp_diagnostics = vec![crate::store::LspDiagnosticRow {
+    initial.tools.selected_file_path = String::from("src/main.rs");
+    initial.tools.selected_file_language = String::from("rust");
+    initial.tools.selected_file_readonly = true;
+    initial.tools.selected_file_truncated = true;
+    initial.tools.selected_file_content = normalized.clone();
+    initial.tools.lsp_diagnostics = vec![crate::store::LspDiagnosticRow {
         path: String::from("src/main.rs"),
         line: 2,
         character: 9,
@@ -3004,8 +3033,11 @@ fn stage1_files_readonly_truncated_textarea_and_lsp_diagnostics() {
 
     let (mounted, store) =
         mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
-    document.context_mut().flush_reactive().expect("flush");
-    document.flush(viewport, &mut shaper).expect("layout");
+    for _ in 0..3 {
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(viewport, &mut shaper).expect("layout");
+    }
+    document.context_mut().flush_reactive().expect("flush virtual");
 
     let areas: Vec<_> = find_entities::<TextArea>(document.context(), mounted.roots())
         .into_iter()
@@ -3044,7 +3076,7 @@ fn stage1_files_readonly_truncated_textarea_and_lsp_diagnostics() {
     assert_eq!(diags[0].message, "未使用的变量");
 
     // Reactive diagnostic update mutates the same TextArea in place.
-    store.lsp_diagnostics().push(crate::store::LspDiagnosticRow {
+    store.tools().lsp_diagnostics().push(crate::store::LspDiagnosticRow {
         path: String::from("src/main.rs"),
         line: 1,
         character: 4,
@@ -3074,8 +3106,7 @@ fn stage1_files_readonly_truncated_textarea_and_lsp_diagnostics() {
 
 #[test]
 fn stage1_ask_user_option_toggle_preserves_text_input_focus_and_value() {
-    use nana_ui::ButtonKind;
-    use nana_ui::runtime::{Button, TextInput};
+    use nana_ui::runtime::{Chip, TextInput};
 
     let home = tempfile::tempdir().expect("temp home");
     let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
@@ -3090,7 +3121,7 @@ fn stage1_ask_user_option_toggle_preserves_text_input_focus_and_value() {
         .expect("mount window");
 
     let store = app.window_session(WindowId::PRIMARY).expect("session").store;
-    store.pending_ask_users().set(vec![crate::store::AskUserCardRow {
+    store.conversation().pending_ask_users().set(vec![crate::store::AskUserCardRow {
         session_id: String::from("sess-ask"),
         turn_id: String::from("turn-ask"),
         version: 1,
@@ -3168,17 +3199,17 @@ fn stage1_ask_user_option_toggle_preserves_text_input_focus_and_value() {
         .expect("read TextInput");
     assert_eq!(value_after, "保留的自定义说明");
 
-    let staging_kind = find_entities::<Button>(document.context(), &roots)
+    let staging_selected = find_entities::<Chip>(document.context(), &roots)
         .into_iter()
         .find_map(|(_, e)| {
             document
                 .context()
-                .read(e, |b| (b.label == "Staging").then_some(b.kind))
+                .read(e, |c| (c.label.as_ref() == "Staging").then_some(c.selected))
                 .ok()
                 .flatten()
         })
-        .expect("Staging button");
-    assert_eq!(staging_kind, ButtonKind::Selected);
+        .expect("Staging chip");
+    assert!(staging_selected);
 
     app.toggle_ask_user_option(
         WindowId::PRIMARY,
@@ -3191,22 +3222,22 @@ fn stage1_ask_user_option_toggle_preserves_text_input_focus_and_value() {
     .expect("switch to prod");
     document.flush(viewport, &mut shaper).expect("layout");
     assert_eq!(document.context().world().focused(doc_id), Some(input_id));
-    let prod_kind = find_entities::<Button>(document.context(), &roots)
+    let prod_selected = find_entities::<Chip>(document.context(), &roots)
         .into_iter()
         .find_map(|(_, e)| {
             document
                 .context()
-                .read(e, |b| (b.label == "Production").then_some(b.kind))
+                .read(e, |c| (c.label.as_ref() == "Production").then_some(c.selected))
                 .ok()
                 .flatten()
         })
-        .expect("Production button");
-    assert_eq!(prod_kind, ButtonKind::Selected);
+        .expect("Production chip");
+    assert!(prod_selected);
 }
 
 #[test]
 fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
-    use nana_ui::runtime::{Button, ListItem, NativeMarkdown, Popover, SidebarRow};
+    use nana_ui::runtime::{NativeMarkdown, SidebarRow, TextArea};
 
     let doc_id = DocumentId::new(1084).expect("valid document id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -3214,24 +3245,24 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
     let viewport = LayoutViewport::new(1280.0, 800.0);
 
     let mut initial = populated_sample_store();
-    initial.projects = vec![crate::store::ProjectRow {
+    initial.shell.projects = vec![crate::store::ProjectRow {
         id: String::from("proj-1"),
         name: String::from("Alpha Project"),
         workspace_path: String::from("G:\\Alpha"),
     }];
-    initial.tasks = vec![crate::store::TaskRow {
+    initial.shell.tasks = vec![crate::store::TaskRow {
         id: String::from("task-1"),
         project_id: String::from("proj-1"),
         title: String::from("Initial Task"),
         status: String::from("idle"),
     }];
-    initial.active_project_id = String::from("proj-1");
-    initial.active_task_id = String::from("task-1");
-    initial.is_generating = true;
-    initial.generating_task_id = String::from("task-1");
-    initial.streaming_reply_text = String::from("Streaming chunk 1");
-    initial.draft_prompt = String::from("/");
-    initial.timeline_entries = vec![crate::timeline::TimelineEntryRow::step(
+    initial.shell.active_project_id = String::from("proj-1");
+    initial.shell.active_task_id = String::from("task-1");
+    initial.conversation.is_generating = true;
+    initial.conversation.generating_task_id = String::from("task-1");
+    initial.conversation.streaming_reply_text = String::from("Streaming chunk 1");
+    initial.conversation.draft_prompt = String::from("/");
+    initial.conversation.timeline_entries = vec![crate::timeline::TimelineEntryRow::step(
         "step-1",
         crate::timeline::StepKind::Run,
         crate::timeline::TimelineTone::Settled,
@@ -3243,8 +3274,11 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
 
     let (mounted, store) =
         mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
-    document.context_mut().flush_reactive().expect("flush");
-    document.flush(viewport, &mut shaper).expect("layout");
+    for _ in 0..3 {
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(viewport, &mut shaper).expect("layout");
+    }
+    document.context_mut().flush_reactive().expect("flush virtual");
 
     // 1. Streaming NativeMarkdown updates in place without rebuilding node.
     let stream_md_before = find_entities::<NativeMarkdown>(document.context(), mounted.roots())
@@ -3257,7 +3291,7 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
         })
         .expect("streaming NativeMarkdown");
     store
-        .streaming_reply_text()
+        .conversation().streaming_reply_text()
         .set(String::from("Streaming chunk 1\n\nStreaming chunk 2"));
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
@@ -3271,89 +3305,72 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
         .expect("read updated markdown");
     assert!(updated_plain.contains("Streaming chunk 2"));
 
-    // 2. Autocomplete Popover keeps zero-height point anchor and updates ListItem selection in place.
-    let popover_id = find_entities::<Popover>(document.context(), mounted.roots())
+    // 2. Composer TextArea::completions updates in place without rebuilding the TextArea node.
+    let composer_before = find_entities::<TextArea>(document.context(), mounted.roots())
         .into_iter()
         .find(|(_, e)| {
             document
                 .context()
-                .read(*e, |p| p.trigger.as_ref() == "命令与文件补全")
+                .read(*e, |ta| !ta.completions.is_empty())
                 .unwrap_or(false)
         })
-        .expect("autocomplete Popover")
-        .0;
-    let popover_box = document
+        .expect("composer TextArea with completions");
+    let slash_labels: Vec<String> = document
         .context()
-        .world()
-        .layout_box(popover_id)
-        .expect("Popover box");
-    assert!(
-        popover_box.height <= 0.01,
-        "autocomplete anchor height should be 0.0, got {}",
-        popover_box.height
-    );
-    let items_before: Vec<_> = find_entities::<ListItem>(document.context(), &[popover_id])
-        .into_iter()
-        .collect();
-    assert!(items_before.len() >= 2);
-    assert!(
-        document
-            .context()
-            .read(items_before[0].1, |li| li.selected)
-            .expect("item 0")
-    );
-    assert!(
-        !document
-            .context()
-            .read(items_before[1].1, |li| li.selected)
-            .expect("item 1")
-    );
+        .read(composer_before.1, |ta| {
+            ta.completions.iter().map(|c| c.label.clone()).collect()
+        })
+        .expect("read slash completions");
+    assert!(slash_labels.iter().any(|l| l == "/plan"));
 
-    store.composer_popup_selected().set(1);
+    store.conversation().draft_prompt().set(String::from("/m"));
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
+    let composer_after = find_entities::<TextArea>(document.context(), mounted.roots())
+        .into_iter()
+        .find(|(id, _)| *id == composer_before.0)
+        .expect("composer TextArea must keep StableNodeId when completions update");
+    let filtered_labels: Vec<String> = document
+        .context()
+        .read(composer_after.1, |ta| {
+            ta.completions.iter().map(|c| c.label.clone()).collect()
+        })
+        .expect("read filtered completions");
+    assert!(!filtered_labels.is_empty());
+    assert!(filtered_labels.len() <= slash_labels.len());
+    assert!(filtered_labels.iter().any(|l| l.starts_with("/m")));
+    assert!(filtered_labels.iter().all(|l| l.to_ascii_lowercase().contains('m')));
 
-    let items_after = find_entities::<ListItem>(document.context(), &[popover_id]);
-    assert_eq!(
-        items_after.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-        items_before.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-        "autocomplete ListItems must not rebuild when selection index changes"
-    );
-    assert!(
-        !document
-            .context()
-            .read(items_after[0].1, |li| li.selected)
-            .expect("item 0 after")
-    );
-    assert!(
-        document
-            .context()
-            .read(items_after[1].1, |li| li.selected)
-            .expect("item 1 after")
-    );
-
-    // 3. Timeline row expand updates in place without rebuilding row controls.
-    let step_btn_before = find_entities::<Button>(document.context(), mounted.roots())
+    // 3. Timeline row text/disclosure updates in place without rebuilding row controls.
+    document
+        .context_mut()
+        .flush_reactive()
+        .expect("materialize virtual timeline rows");
+    let step_text_before = find_entities::<nana_ui::runtime::Text>(document.context(), mounted.roots())
         .into_iter()
         .find(|(_, e)| {
             document
                 .context()
-                .read(*e, |b| b.label == "运行")
+                .read(*e, |t| t.value == "运行")
                 .unwrap_or(false)
         })
-        .expect("timeline step button")
+        .expect("timeline step title")
         .0;
-    let mut next_timeline = store.timeline_entries().get_untracked();
+    let mut next_timeline = store.conversation().timeline_entries().get_untracked();
     next_timeline[0].expanded = true;
-    store.timeline_entries().set(next_timeline);
+    store.conversation().timeline_entries().set(next_timeline);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
-    let step_btn_after = find_entities::<Button>(document.context(), mounted.roots())
+    document
+        .context_mut()
+        .flush_reactive()
+        .expect("flush virtual timeline rows after expand");
+    let step_text_after = find_entities::<nana_ui::runtime::Text>(document.context(), mounted.roots())
         .into_iter()
-        .find(|(id, _)| *id == step_btn_before);
+        .find(|(id, _)| *id == step_text_before);
     assert!(
-        step_btn_after.is_some(),
-        "timeline row button must keep StableNodeId when expanded toggles"
+        step_text_after.is_some(),
+        "timeline row title must keep StableNodeId when expanded toggles"
     );
 
     // 4. Sidebar project and task rename update SidebarRow labels in place without subtree rebuild.
@@ -3376,12 +3393,12 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
         })
         .expect("Initial Task SidebarRow");
 
-    store.projects().set(vec![crate::store::ProjectRow {
+    store.shell().projects().set(vec![crate::store::ProjectRow {
         id: String::from("proj-1"),
         name: String::from("Beta Project"),
         workspace_path: String::from("G:\\Alpha"),
     }]);
-    store.tasks().set(vec![crate::store::TaskRow {
+    store.shell().tasks().set(vec![crate::store::TaskRow {
         id: String::from("task-1"),
         project_id: String::from("proj-1"),
         title: String::from("Renamed Task"),
@@ -3421,20 +3438,24 @@ fn stage1_terminal_switches_ansi_palette_with_theme_automatically() {
     let viewport = LayoutViewport::new(1280.0, 800.0);
 
     let mut initial = populated_sample_store();
-    initial.active_tab = crate::store::WorkbenchTab::Terminal;
-    initial.inspector_visible = true;
-    initial.inspector_width_px = 640;
-    initial.active_right_panel = crate::store::WorkbenchTab::Terminal;
-    initial.terminal_subtab = String::from("interactive");
-    initial.pty_tabs = vec![crate::store::PtyTabRow {
+    initial.shell.active_tab = crate::store::WorkbenchTab::Terminal;
+    initial.shell.inspector_visible = true;
+    initial.shell.inspector_width_px = 640;
+    initial.shell.active_right_panel = crate::store::WorkbenchTab::Terminal;
+    initial.tools.terminal_subtab = String::from("interactive");
+    initial.tools.pty_tabs = vec![crate::store::PtyTabRow {
         session_id: String::from("pty-theme"),
         title: String::from("pwsh"),
         cwd: String::from("G:\\LiliaCode"),
         shell: String::from("pwsh.exe"),
         alive: true,
     }];
-    initial.active_pty_id = String::from("pty-theme");
-    initial.pty_output_text = String::from("\x1b[37mhello\x1b[0m");
+    initial.tools.active_pty_id = String::from("pty-theme");
+    initial.tools.pty_screen = super::sample_grid_snapshot(
+        80,
+        24,
+        &[(0, 0, "hello", lilia_contracts::TerminalCellColor::Indexed(7))],
+    );
 
     let (mounted, _store) =
         mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
@@ -3452,7 +3473,7 @@ fn stage1_terminal_switches_ansi_palette_with_theme_automatically() {
         .expect("dark fg");
     assert_eq!(
         dark_fg,
-        Some(crate::terminal_screen::ansi_basic_color(7, false, false))
+        Some(crate::panels::terminal_view::ansi_basic_color(7, false, false))
     );
 
     document
@@ -3468,7 +3489,7 @@ fn stage1_terminal_switches_ansi_palette_with_theme_automatically() {
         .expect("light fg");
     assert_eq!(
         light_fg,
-        Some(crate::terminal_screen::ansi_basic_color(7, false, true))
+        Some(crate::panels::terminal_view::ansi_basic_color(7, false, true))
     );
 }
 
@@ -3555,7 +3576,7 @@ fn stage2_sidebar_parent_project_shows_ancestor_active_when_task_selected() {
     let viewport = LayoutViewport::new(1280.0, 800.0);
 
     let mut initial = populated_sample_store();
-    initial.projects = vec![
+    initial.shell.projects = vec![
         crate::store::ProjectRow {
             id: String::from("proj-1"),
             name: String::from("Alpha Project"),
@@ -3567,19 +3588,22 @@ fn stage2_sidebar_parent_project_shows_ancestor_active_when_task_selected() {
             workspace_path: String::from("G:\\Beta"),
         },
     ];
-    initial.tasks = vec![crate::store::TaskRow {
+    initial.shell.tasks = vec![crate::store::TaskRow {
         id: String::from("task-1"),
         project_id: String::from("proj-1"),
         title: String::from("Active Task"),
         status: String::from("idle"),
     }];
-    initial.active_project_id = String::from("proj-1");
-    initial.active_task_id = String::from("task-1");
+    initial.shell.active_project_id = String::from("proj-1");
+    initial.shell.active_task_id = String::from("task-1");
 
     let (mounted, store) =
         mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
-    document.context_mut().flush_reactive().expect("flush");
-    document.flush(viewport, &mut shaper).expect("layout");
+    for _ in 0..3 {
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(viewport, &mut shaper).expect("layout");
+    }
+    document.context_mut().flush_reactive().expect("flush virtual");
 
     let read_state = |doc: &RuntimeDocument, label: &str| -> SidebarRowState {
         find_entities::<SidebarRow>(doc.context(), mounted.roots())
@@ -3600,7 +3624,7 @@ fn stage2_sidebar_parent_project_shows_ancestor_active_when_task_selected() {
     assert_eq!(read_state(&document, "Beta Project"), SidebarRowState::Idle);
     assert_eq!(read_state(&document, "Active Task"), SidebarRowState::Active);
 
-    store.active_task_id().set(String::new());
+    store.shell().active_task_id().set(String::new());
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
     assert_eq!(read_state(&document, "Alpha Project"), SidebarRowState::Active);
@@ -3618,9 +3642,9 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
     let viewport = LayoutViewport::new(1280.0, 800.0);
 
     let mut initial = populated_sample_store();
-    initial.active_tab = crate::store::WorkbenchTab::Settings;
-    initial.active_settings_section = crate::store::SettingsSection::WebSearch;
-    initial.automations.push(crate::store::AutomationItemRow {
+    initial.shell.active_tab = crate::store::WorkbenchTab::Settings;
+    initial.settings.active_settings_section = crate::store::SettingsSection::WebSearch;
+    initial.settings.automations.push(crate::store::AutomationItemRow {
         id: String::from("auto-1"),
         name: String::from("Nightly Check"),
         prompt: String::from("Run cargo check"),
@@ -3628,7 +3652,7 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
         enabled: true,
         last_run_label: String::new(),
     });
-    initial.mcp_servers.push(crate::store::McpServerRow {
+    initial.settings.mcp_servers.push(crate::store::McpServerRow {
         name: String::from("filesystem"),
         scope: String::from("global"),
         transport: String::from("stdio"),
@@ -3640,7 +3664,7 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
         requires_approval: false,
         has_auth_token: false,
     });
-    initial.hook_rules.push(crate::store::HookRuleRow {
+    initial.settings.hook_rules.push(crate::store::HookRuleRow {
         id: String::from("guard-push"),
         scope: String::from("project"),
         event: String::from("PreToolUse"),
@@ -3652,10 +3676,13 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
 
     let (mounted, store) =
         mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
-    document.context_mut().flush_reactive().expect("flush");
-    document.flush(viewport, &mut shaper).expect("layout");
+    for _ in 0..3 {
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(viewport, &mut shaper).expect("layout");
+    }
+    document.context_mut().flush_reactive().expect("flush virtual");
 
-    // 1. WebSearch uses Select with 7 options and SelectChanged updates state
+    // 1. WebSearch uses Select with 5 options and SelectChanged updates state
     let select_entity = find_entities::<Select>(document.context(), mounted.roots())
         .into_iter()
         .next()
@@ -3664,8 +3691,8 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
     document
         .context()
         .read(select_entity, |sel| {
-            assert_eq!(sel.options.len(), 7);
-            assert_eq!(sel.label.as_deref(), Some("搜索引擎"));
+            assert_eq!(sel.options.len(), 5);
+            assert_eq!(sel.label.as_deref(), Some("搜索提供方"));
         })
         .expect("read Select");
     document
@@ -3676,6 +3703,20 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
             })
         })
         .expect("emit SelectChanged");
+    let dispatched_tavily = document
+        .context_mut()
+        .take_program_messages()
+        .into_iter()
+        .any(|msg| {
+            matches!(
+                msg.downcast::<crate::view::DesktopMessage>().as_deref(),
+                Ok(crate::view::DesktopMessage::Settings(
+                    crate::messages::SettingsMsg::SelectWebSearchProvider(provider)
+                )) if provider == "tavily"
+            )
+        });
+    assert!(dispatched_tavily, "SelectChanged must dispatch SelectWebSearchProvider");
+    store.settings().web_search_provider().set(String::from("tavily"));
     document.context_mut().flush_reactive().expect("flush");
     assert_eq!(
         document
@@ -3685,24 +3726,40 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
         Some(String::from("tavily"))
     );
 
-    // 2. Automations: NumberInput.unit("秒"), TextArea for prompt, accessible Switch name
+    let web_search_count_input = find_entities::<NumberInput>(document.context(), mounted.roots())
+        .into_iter()
+        .next()
+        .expect("WebSearch max results NumberInput")
+        .1;
+    document
+        .context()
+        .read(web_search_count_input, |num| {
+            assert_eq!(num.label.as_deref(), Some("默认返回条数"));
+            assert_eq!(num.value(), 5.0);
+        })
+        .expect("read WebSearch NumberInput");
+
+    // 2. Automations: stacked TextInput for interval, TextArea for prompt, accessible Switch name
     store
-        .active_settings_section()
+        .settings().active_settings_section()
         .set(crate::store::SettingsSection::Automations);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
 
-    let number_entity = find_entities::<NumberInput>(document.context(), mounted.roots())
+    let interval_inputs: Vec<String> =
+        find_entities::<nana_ui::runtime::TextInput>(document.context(), mounted.roots())
         .into_iter()
-        .next()
-        .expect("Automations interval NumberInput")
-        .1;
-    document
-        .context()
-        .read(number_entity, |num| {
-            assert_eq!(num.unit.as_deref(), Some("秒"));
+        .filter_map(|(_, e)| {
+            document
+                .context()
+                .read(e, |ti| ti.placeholder.to_string())
+                .ok()
         })
-        .expect("read NumberInput unit");
+        .collect();
+    assert!(
+        interval_inputs.iter().any(|p| p == "如 3600"),
+        "Automations interval TextInput must be present, got {interval_inputs:?}"
+    );
 
     let prompt_area = find_entities::<TextArea>(document.context(), mounted.roots())
         .into_iter()
@@ -3725,26 +3782,23 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
         })
         .expect("emit TextChanged");
     assert_eq!(
-        store.draft_automation_prompt().get_untracked(),
+        store.settings().draft_automation_prompt().get_untracked(),
         "Line 1\nLine 2"
     );
 
-    let auto_switch_names: Vec<Option<String>> =
-        find_entities::<Switch>(document.context(), mounted.roots())
+    let auto_toggle_labels: Vec<String> =
+        find_entities::<nana_ui::runtime::Button>(document.context(), mounted.roots())
             .into_iter()
             .filter_map(|(_, e)| {
                 document
                     .context()
-                    .read(e, |sw| sw.accessible_name.as_deref().map(str::to_owned))
+                    .read(e, |b| b.label.to_string())
                     .ok()
             })
             .collect();
     assert!(
-        auto_switch_names
-            .iter()
-            .flatten()
-            .any(|name| name.contains("Nightly Check")),
-        "automation Switch must carry semantic accessible_name, got {auto_switch_names:?}"
+        auto_toggle_labels.iter().any(|label| label == "暂停"),
+        "automation row should render pause/enable toggle button, got {auto_toggle_labels:?}"
     );
 
     // Every TextInput / TextArea / NumberInput SettingsRow is stacked so control never squeezes label/hint
@@ -3775,28 +3829,29 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
         }
     }
 
-    // 3. MCP & Hooks switches carry semantic accessible_name
-    for (section, expected_sub) in [
-        (crate::store::SettingsSection::Mcp, "filesystem"),
-        (crate::store::SettingsSection::Hooks, "guard-push"),
+    // 3. MCP & Hooks cards render enable/disable toggle buttons, and MCP form mounts Switch
+    for section in [
+        crate::store::SettingsSection::Mcp,
+        crate::store::SettingsSection::Hooks,
     ] {
-        store.active_settings_section().set(section);
+        store.settings().active_settings_section().set(section);
         document.context_mut().flush_reactive().expect("flush");
         document.flush(viewport, &mut shaper).expect("layout");
-        let names: Vec<String> = find_entities::<Switch>(document.context(), mounted.roots())
-            .into_iter()
-            .filter_map(|(_, e)| {
-                document
-                    .context()
-                    .read(e, |sw| sw.accessible_name.as_deref().map(str::to_owned))
-                    .ok()
-                    .flatten()
-            })
-            .collect();
+        let button_labels: Vec<String> =
+            find_entities::<nana_ui::runtime::Button>(document.context(), mounted.roots())
+                .into_iter()
+                .filter_map(|(_, e)| document.context().read(e, |b| b.label.to_string()).ok())
+                .collect();
         assert!(
-            names.iter().any(|n| n.contains(expected_sub)),
-            "{section:?} Switch must carry accessible_name with `{expected_sub}`, got {names:?}"
+            button_labels.iter().any(|l| l == "停用" || l == "启用"),
+            "{section:?} row must render toggle button, got {button_labels:?}"
         );
+        if section == crate::store::SettingsSection::Mcp {
+            assert!(
+                !find_entities::<Switch>(document.context(), mounted.roots()).is_empty(),
+                "MCP form must mount Switch for requires_approval"
+            );
+        }
     }
 
     // 4. Profiles & Skills use TextArea for multiline instructions/body
@@ -3804,7 +3859,7 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
         crate::store::SettingsSection::Profiles,
         crate::store::SettingsSection::Skills,
     ] {
-        store.active_settings_section().set(section);
+        store.settings().active_settings_section().set(section);
         document.context_mut().flush_reactive().expect("flush");
         document.flush(viewport, &mut shaper).expect("layout");
         let areas = find_entities::<TextArea>(document.context(), mounted.roots());
@@ -3825,7 +3880,7 @@ fn stage2_interaction_cards_dedup_header_and_confirm_dialog_targets_bind_buttons
     let viewport = LayoutViewport::new(1280.0, 800.0);
 
     let mut initial = populated_sample_store();
-    initial.pending_plan_reviews.push(crate::store::PlanReviewCardRow {
+    initial.conversation.pending_plan_reviews.push(crate::store::PlanReviewCardRow {
         session_id: String::from("sess-1"),
         turn_id: String::from("turn-1"),
         version: 1,
@@ -3836,7 +3891,7 @@ fn stage2_interaction_cards_dedup_header_and_confirm_dialog_targets_bind_buttons
         risks: Vec::new(),
         plan_markdown: String::new(),
     });
-    initial.pending_ask_users.push(crate::store::AskUserCardRow {
+    initial.conversation.pending_ask_users.push(crate::store::AskUserCardRow {
         session_id: String::from("sess-1"),
         turn_id: String::from("turn-1"),
         version: 1,
@@ -3850,11 +3905,11 @@ fn stage2_interaction_cards_dedup_header_and_confirm_dialog_targets_bind_buttons
             allow_free_text: true,
         }],
     });
-    initial.confirm_open = true;
-    initial.confirm_title = String::from("确认删除");
-    initial.confirm_message = String::from("此操作不可撤销");
-    initial.confirm_action_label = String::from("确认删除");
-    initial.confirm_danger = true;
+    initial.shell.confirm_open = true;
+    initial.shell.confirm_title = String::from("确认删除");
+    initial.shell.confirm_message = String::from("此操作不可撤销");
+    initial.shell.confirm_action_label = String::from("确认删除");
+    initial.shell.confirm_danger = true;
 
     let handles = crate::view::mount_workbench_view_with_handles(
         document.context_mut(),
@@ -4052,7 +4107,7 @@ fn stage3_command_palette_shortcuts_filter_execute_escape_and_confirm_coordinati
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .active_mode()
+            .conversation().active_mode()
             .get_untracked(),
         "code"
     );
@@ -4104,7 +4159,7 @@ fn stage3_command_palette_shortcuts_filter_execute_escape_and_confirm_coordinati
         .window_session(WindowId::PRIMARY)
         .expect("session")
         .store
-        .active_project_id()
+        .shell().active_project_id()
         .get_untracked();
     app.request_confirm(
         WindowId::PRIMARY,
@@ -4133,8 +4188,8 @@ fn stage3_command_palette_shortcuts_filter_execute_escape_and_confirm_coordinati
     );
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.confirm_open().get_untracked());
-        assert!(!session.store.command_palette_open().get_untracked());
+        assert!(session.store.shell().confirm_open().get_untracked());
+        assert!(!session.store.shell().command_palette_open().get_untracked());
     }
     assert_eq!(
         document
@@ -4163,7 +4218,7 @@ fn stage3_command_palette_shortcuts_filter_execute_escape_and_confirm_coordinati
         app.window_session(WindowId::PRIMARY)
             .expect("session")
             .store
-            .command_palette_open()
+            .shell().command_palette_open()
             .get_untracked()
     );
     app.request_confirm(
@@ -4175,8 +4230,8 @@ fn stage3_command_palette_shortcuts_filter_execute_escape_and_confirm_coordinati
     document.flush(viewport, &mut shaper).expect("layout");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.confirm_open().get_untracked());
-        assert!(!session.store.command_palette_open().get_untracked());
+        assert!(session.store.shell().confirm_open().get_untracked());
+        assert!(!session.store.shell().command_palette_open().get_untracked());
     }
     assert_eq!(
         document
@@ -4191,7 +4246,7 @@ fn stage3_command_palette_shortcuts_filter_execute_escape_and_confirm_coordinati
 #[test]
 fn stage3_browser_cleanup_and_localized_copy() {
     use lilia_harness::{BrowserHostRequest, BrowserHostRequestKind, BrowserScope, ProjectId};
-    use nana_ui::runtime::{EmptyState, SegmentedOption, TextInput};
+    use nana_ui::runtime::{EmptyState, TextInput};
 
     let home = tempfile::tempdir().expect("temp home");
     let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
@@ -4247,12 +4302,12 @@ fn stage3_browser_cleanup_and_localized_copy() {
     let viewport = LayoutViewport::new(1280.0, 800.0);
 
     let mut initial = populated_sample_store();
-    initial.active_tab = crate::store::WorkbenchTab::Browser;
-    initial.inspector_visible = true;
-    initial.active_right_panel = crate::store::WorkbenchTab::Browser;
-    initial.browser_available = true;
-    initial.active_browser_tab_key = String::from("proj-demo:task-demo:tab-1");
-    initial.browser_tabs = vec![crate::store::BrowserTabRow {
+    initial.shell.active_tab = crate::store::WorkbenchTab::Browser;
+    initial.shell.inspector_visible = true;
+    initial.shell.active_right_panel = crate::store::WorkbenchTab::Browser;
+    initial.tools.browser_available = true;
+    initial.tools.active_browser_tab_key = String::from("proj-demo:task-demo:tab-1");
+    initial.tools.browser_tabs = vec![crate::store::BrowserTabRow {
         key: String::from("proj-demo:task-demo:tab-1"),
         project_id: String::from("proj-demo"),
         task_id: String::from("task-demo"),
@@ -4267,12 +4322,15 @@ fn stage3_browser_cleanup_and_localized_copy() {
         targets: Vec::new(),
         screenshot_artifact: String::new(),
     }];
-    initial.browser_host_requests = vec![download_row];
+    initial.tools.browser_host_requests = vec![download_row];
 
     let (mounted, store) =
         mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
-    document.context_mut().flush_reactive().expect("flush");
-    document.flush(viewport, &mut shaper).expect("layout");
+    for _ in 0..3 {
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(viewport, &mut shaper).expect("layout");
+    }
+    document.context_mut().flush_reactive().expect("flush virtual");
 
     let empty_titles: Vec<String> =
         find_entities::<EmptyState>(document.context(), mounted.roots())
@@ -4299,19 +4357,894 @@ fn stage3_browser_cleanup_and_localized_copy() {
 
     // Settings -> Hooks displays readable Chinese event labels while preserving stored enum key
     store
-        .active_tab()
+        .shell().active_tab()
         .set(crate::store::WorkbenchTab::Settings);
     store
-        .active_settings_section()
+        .settings().active_settings_section()
         .set(crate::store::SettingsSection::Hooks);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
-    let hook_option_labels: Vec<String> =
-        find_entities::<SegmentedOption>(document.context(), mounted.roots())
-            .into_iter()
-            .filter_map(|(_, e)| document.context().read(e, |opt| opt.label.to_string()).ok())
-            .collect();
-    assert!(hook_option_labels.iter().any(|l| l == "工具执行前"));
-    assert!(hook_option_labels.iter().any(|l| l == "会话开始"));
-    assert_eq!(store.draft_hook_event().get_untracked(), "PreToolUse");
+    let hook_option_labels: Vec<String> = find_entities::<nana_ui::runtime::Select>(
+        document.context(),
+        mounted.roots(),
+    )
+    .into_iter()
+    .flat_map(|(_, e)| {
+        document
+            .context()
+            .read(e, |sel| {
+                sel.options
+                    .iter()
+                    .map(|opt| opt.label.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    })
+    .collect();
+    assert!(hook_option_labels.iter().any(|l| l == "工具调用前"));
+    assert!(hook_option_labels.iter().any(|l| l == "会话开始时"));
+    assert_eq!(store.settings().draft_hook_event().get_untracked(), "PreToolUse");
+}
+
+#[test]
+fn stage_a_textarea_completions_and_accepted_event() {
+    use nana_ui::runtime::{
+        AccessibilityAction, AccessibilityActionRequest, Entity, TextArea, TextSelection,
+    };
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(1501).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        session.store.tools().workspace_files().set(vec![
+            crate::store::WorkspaceFileEntryRow {
+                path: String::from("src/lib.rs"),
+                name: String::from("lib.rs"),
+                parent_path: String::from("src"),
+                is_dir: false,
+                depth: 1,
+            },
+            crate::store::WorkspaceFileEntryRow {
+                path: String::from("README.md"),
+                name: String::from("README.md"),
+                parent_path: String::new(),
+                is_dir: false,
+                depth: 0,
+            },
+        ]);
+    }
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let composer_node = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .targets
+        .mounted_node_id(document.context().world(), crate::target_ids::COMPOSER_INPUT)
+        .expect("composer input mounted");
+    let composer_entity = Entity::<TextArea>::from_stable_id(composer_node);
+
+    // 1) `@lib` mention completion populates TextArea::completions and inserts `@src/lib.rs `
+    assert!(
+        document
+            .context_mut()
+            .apply_accessibility_action(
+                doc_id,
+                AccessibilityActionRequest {
+                    target: composer_node,
+                    action: AccessibilityAction::Focus,
+                },
+            )
+            .expect("focus composer")
+    );
+    assert!(
+        document
+            .context_mut()
+            .apply_accessibility_action(
+                doc_id,
+                AccessibilityActionRequest {
+                    target: composer_node,
+                    action: AccessibilityAction::SetValue(String::from("@lib")),
+                },
+            )
+            .expect("set @lib")
+    );
+    let _ = document
+        .context_mut()
+        .apply_accessibility_action(
+            doc_id,
+            AccessibilityActionRequest {
+                target: composer_node,
+                action: AccessibilityAction::SetSelection(TextSelection::caret("@lib".len())),
+            },
+        )
+        .expect("caret to end of @lib");
+    document.context_mut().flush_reactive().expect("flush");
+    let mention_labels: Vec<String> = document
+        .context()
+        .read(composer_entity, |ta| {
+            ta.completions.iter().map(|c| c.label.clone()).collect()
+        })
+        .expect("read mention completions");
+    assert!(mention_labels.iter().any(|l| l == "lib.rs"));
+    assert!(
+        document
+            .context_mut()
+            .accept_focused_text_completion(doc_id, Some(0))
+            .expect("accept @lib")
+    );
+    document.context_mut().flush_reactive().expect("flush");
+    assert_eq!(
+        app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .conversation().draft_prompt()
+            .get_untracked(),
+        "@src/lib.rs "
+    );
+
+    // 2) `/pl` slash completion emits TextCompletionAccepted -> ExecuteSlashCommand("/plan")
+    assert!(
+        document
+            .context_mut()
+            .apply_accessibility_action(
+                doc_id,
+                AccessibilityActionRequest {
+                    target: composer_node,
+                    action: AccessibilityAction::SetValue(String::from("/pl")),
+                },
+            )
+            .expect("set /pl")
+    );
+    let _ = document
+        .context_mut()
+        .apply_accessibility_action(
+            doc_id,
+            AccessibilityActionRequest {
+                target: composer_node,
+                action: AccessibilityAction::SetSelection(TextSelection::caret("/pl".len())),
+            },
+        )
+        .expect("caret to end of /pl");
+    document.context_mut().flush_reactive().expect("flush");
+    let slash_labels: Vec<String> = document
+        .context()
+        .read(composer_entity, |ta| {
+            ta.completions.iter().map(|c| c.label.clone()).collect()
+        })
+        .expect("read slash completions");
+    assert!(slash_labels.iter().any(|l| l == "/plan"));
+    assert!(
+        document
+            .context_mut()
+            .accept_focused_text_completion(doc_id, Some(0))
+            .expect("accept /plan")
+    );
+    let queued = document.context_mut().take_program_messages();
+    let mut saw_plan = false;
+    for boxed in queued {
+        if let Ok(msg) = boxed.downcast::<crate::view::DesktopMessage>()
+            && let crate::view::DesktopMessage::Conversation(
+                crate::messages::ConversationMsg::ExecuteSlashCommand(cmd),
+            ) = *msg
+        {
+            assert_eq!(cmd, "/plan");
+            app.execute_slash_command(WindowId::PRIMARY, document.context_mut(), None, &cmd)
+                .expect("execute /plan");
+            saw_plan = true;
+        }
+    }
+    assert!(saw_plan, "TextCompletionAccepted must emit ExecuteSlashCommand");
+    let session = app.window_session(WindowId::PRIMARY).expect("session");
+    assert!(session.store.conversation().plan_mode_enabled().get_untracked());
+    assert!(session.store.conversation().draft_prompt().get_untracked().is_empty());
+}
+
+#[test]
+fn stage_a_diff_view_hunk_only_unified_and_split() {
+    use nana_ui::runtime::{DiffLayout, DiffReviewActions, DiffView, Entity};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let workspace = tempfile::tempdir().expect("temp git workspace");
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(workspace.path())
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test User"]);
+    std::fs::create_dir_all(workspace.path().join("src")).expect("create src");
+    std::fs::write(workspace.path().join("src/lib.rs"), "let base = 1;\n").expect("write base");
+    run_git(&["add", "src/lib.rs"]);
+    run_git(&["commit", "-m", "init"]);
+    std::fs::write(workspace.path().join("src/lib.rs"), "let staged = 2;\n").expect("write staged");
+    run_git(&["add", "src/lib.rs"]);
+    std::fs::write(workspace.path().join("src/lib.rs"), "let unstaged = 3;\n").expect("write unstaged");
+
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(1502).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    app.open_project_folder(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &workspace.path().to_string_lossy(),
+    )
+    .expect("open project");
+    app.open_activity_detail(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        crate::store::WorkbenchTab::Diff,
+        Some(String::from("src/lib.rs")),
+    )
+    .expect("open diff detail");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let diff_node = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .targets
+        .mounted_node_id(document.context().world(), crate::target_ids::DIFF_VIEW)
+        .expect("DIFF_VIEW must be mounted");
+    let (actions, allow_accept, accept_label, reject_label, layout) = document
+        .context()
+        .read(Entity::<DiffView>::from_stable_id(diff_node), |dv| {
+            (
+                dv.review_actions,
+                dv.allow_accept,
+                dv.accept_label.as_deref().unwrap_or_default().to_string(),
+                dv.reject_label.as_deref().unwrap_or_default().to_string(),
+                dv.layout,
+            )
+        })
+        .expect("read unstaged unified DiffView");
+    assert_eq!(actions, DiffReviewActions::HunkOnly);
+    assert!(allow_accept);
+    assert_eq!(accept_label, "暂存块");
+    assert_eq!(reject_label, "还原块");
+    assert_eq!(layout, DiffLayout::Unified);
+
+    // Toggle to Split layout
+    app.toggle_diff_layout(WindowId::PRIMARY, document.context_mut())
+        .expect("toggle split layout");
+    document.flush(viewport, &mut shaper).expect("layout");
+    let diff_node_split = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .targets
+        .mounted_node_id(document.context().world(), crate::target_ids::DIFF_VIEW)
+        .expect("DIFF_VIEW mounted in split");
+    let split_layout = document
+        .context()
+        .read(Entity::<DiffView>::from_stable_id(diff_node_split), |dv| dv.layout)
+        .expect("read split DiffView");
+    assert_eq!(split_layout, DiffLayout::Split);
+
+    // Switch to Staged diff view -> HunkOnly with allow_accept(false) and "取消暂存块"
+    app.set_diff_view_staged(WindowId::PRIMARY, document.context_mut(), true)
+        .expect("switch to staged diff");
+    document.flush(viewport, &mut shaper).expect("layout");
+    let diff_node_staged = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .targets
+        .mounted_node_id(document.context().world(), crate::target_ids::DIFF_VIEW)
+        .expect("DIFF_VIEW mounted in staged");
+    let (staged_actions, staged_allow_accept, staged_reject, staged_layout) = document
+        .context()
+        .read(Entity::<DiffView>::from_stable_id(diff_node_staged), |dv| {
+            (
+                dv.review_actions,
+                dv.allow_accept,
+                dv.reject_label.as_deref().unwrap_or_default().to_string(),
+                dv.layout,
+            )
+        })
+        .expect("read staged DiffView");
+    assert_eq!(staged_actions, DiffReviewActions::HunkOnly);
+    assert!(!staged_allow_accept);
+    assert_eq!(staged_reject, "取消暂存块");
+    assert_eq!(staged_layout, DiffLayout::Split);
+}
+
+#[test]
+fn stage_a_settings_page_and_appearance_section_persistence() {
+    use nana_ui::runtime::{AppearanceSection, Entity, SettingsPage, SettingsSidebar};
+    use nana_ui::settings::AppearanceEvent;
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(1503).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    app.select_tab(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        crate::store::WorkbenchTab::Settings,
+    )
+    .expect("open settings");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let world = document.context().world();
+        assert!(!find_entities::<SettingsPage>(document.context(), session.mounted.roots()).is_empty());
+        assert!(
+            !find_entities::<SettingsSidebar>(document.context(), session.mounted.roots()).is_empty()
+        );
+        assert!(
+            !find_entities::<AppearanceSection>(document.context(), session.mounted.roots())
+                .is_empty()
+        );
+        for target in [
+            crate::target_ids::SETTINGS_BACK,
+            crate::target_ids::SETTINGS_APPEARANCE_SECTION,
+            crate::target_ids::SETTINGS_APPEARANCE_THEME,
+            crate::target_ids::SETTINGS_LAYOUT_SIDEBAR,
+            crate::target_ids::SETTINGS_LAYOUT_INSPECTOR,
+        ] {
+            assert!(
+                session.targets.mounted_node_id(world, target).is_some(),
+                "expected `{target}` mounted in Settings Appearance view"
+            );
+        }
+        let sec_id = session
+            .targets
+            .mounted_node_id(world, crate::target_ids::SETTINGS_APPEARANCE_SECTION)
+            .expect("appearance section id");
+        assert!(
+            document
+                .context()
+                .read(Entity::<AppearanceSection>::from_stable_id(sec_id), |s| {
+                    s.appearance.workspace_corners_enabled()
+                })
+                .expect("read appearance section")
+        );
+    }
+
+    // Persist AppearanceEvent & WorkspaceLayoutPrefs across restart
+    app.apply_appearance_event_action(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        AppearanceEvent::WorkspaceCorners(false),
+    )
+    .expect("disable workspace corners");
+    app.toggle_sidebar(WindowId::PRIMARY, document.context_mut())
+        .expect("hide sidebar");
+    assert!(home.path().join("appearance-settings.json").exists());
+    assert!(home.path().join("workspace-layout.json").exists());
+
+    let reopened = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    let mut app2 = LiliaDesktopApp::from_harness(reopened).expect("create second app");
+    let doc_id2 = DocumentId::new(1504).expect("valid doc id 2");
+    let mut document2 = RuntimeDocument::new(doc_id2);
+    app2.mount_window(WindowId::PRIMARY, document2.context_mut(), doc_id2)
+        .expect("mount second window");
+    let session2 = app2.window_session(WindowId::PRIMARY).expect("session2");
+    assert!(
+        !session2
+            .store
+            .shell().appearance_settings()
+            .get_untracked()
+            .workspace_corners_enabled()
+    );
+    assert!(!session2.store.shell().sidebar_visible().get_untracked());
+}
+
+#[test]
+fn stage_a_files_find_replace_bar_search_and_replace() {
+    use nana_ui::runtime::{Entity, FindReplaceBar, FindReplaceEvent, TextArea};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(1505).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        session.store.shell().active_project_id().set(String::from("proj-demo"));
+        session.store.shell().inspector_visible().set(true);
+        session
+            .store
+            .shell().active_right_panel()
+            .set(crate::store::WorkbenchTab::Files);
+        session
+            .store
+            .shell().active_tab()
+            .set(crate::store::WorkbenchTab::Files);
+        session.store.tools().workspace_files().set(vec![
+            crate::store::WorkspaceFileEntryRow {
+                path: String::from("src/lib.rs"),
+                name: String::from("lib.rs"),
+                parent_path: String::from("src"),
+                is_dir: false,
+                depth: 1,
+            },
+        ]);
+        session
+            .store
+            .tools().selected_file_path()
+            .set(String::from("src/lib.rs"));
+        session
+            .store
+            .tools().selected_file_content()
+            .set(String::from("fn alpha() {}\nfn beta() {}\nfn alpha_two() {}\n"));
+        session.store.tools().selected_file_readonly().set(false);
+        session.store.tools().selected_file_truncated().set(false);
+    }
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let (find_bar_id, editor_id) = {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let world = document.context().world();
+        (
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::FILES_FIND_REPLACE)
+                .expect("FILES_FIND_REPLACE mounted"),
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::FILES_EDITOR)
+                .expect("FILES_EDITOR mounted"),
+        )
+    };
+    let find_bar = Entity::<FindReplaceBar>::from_stable_id(find_bar_id);
+    let editor = Entity::<TextArea>::from_stable_id(editor_id);
+
+    document
+        .context_mut()
+        .update_component(find_bar, |_, cx| {
+            cx.emit(FindReplaceEvent::Expanded(true));
+            cx.emit(FindReplaceEvent::QueryChanged(String::from("alpha")));
+            cx.emit(FindReplaceEvent::ReplacementChanged(String::from("gamma")));
+        })
+        .expect("emit find query");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let (feedback, highlight_count) = (
+        document
+            .context()
+            .read(find_bar, |bar| bar.feedback.to_string())
+            .expect("read find feedback"),
+        document
+            .context()
+            .read(editor, |ta| ta.match_spans.len())
+            .expect("read editor highlights"),
+    );
+    assert_eq!(feedback, "第 1 / 2 处");
+    assert_eq!(highlight_count, 2);
+
+    document
+        .context_mut()
+        .update_component(find_bar, |_, cx| {
+            cx.emit(FindReplaceEvent::ReplaceAll);
+        })
+        .expect("emit replace all");
+    for boxed in document.context_mut().take_program_messages() {
+        if let Ok(msg) = boxed.downcast::<crate::view::DesktopMessage>() {
+            let _ = app
+                .process_desktop_message(WindowId::PRIMARY, document.context_mut(), None, *msg)
+                .expect("process mark dirty");
+        }
+    }
+    document.context_mut().flush_reactive().expect("flush");
+    let session = app.window_session(WindowId::PRIMARY).expect("session");
+    assert_eq!(
+        session.store.tools().selected_file_content().get_untracked(),
+        "fn gamma() {}\nfn beta() {}\nfn gamma_two() {}\n"
+    );
+    assert!(session.store.tools().selected_file_dirty().get_untracked());
+}
+
+#[test]
+fn stage_a_agent_debug_mounted_targets_and_ui_input_generalization() {
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(1506).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    // 1) Closed menus must NOT fabricate visible menu items in ui-snapshot; opening menu reveals them.
+    let snap_closed = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({ "command": "ui-snapshot" }),
+    );
+    let ids_closed: Vec<&str> = snap_closed["snapshot"]["targets"]
+        .as_array()
+        .expect("targets")
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert!(!ids_closed.contains(&crate::target_ids::MODE_CODE));
+    assert!(!ids_closed.contains(&crate::target_ids::TAB_FILES));
+
+    let open_mode = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({
+            "command": "ui-click",
+            "targetId": crate::target_ids::COMPOSER_MODE_MENU,
+        }),
+    );
+    assert_eq!(open_mode["ok"], true);
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let click_code = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({
+            "command": "ui-click",
+            "targetId": crate::target_ids::MODE_CODE,
+        }),
+    );
+    assert_eq!(click_code["ok"], true);
+    assert_eq!(click_code["observation"]["activeMode"], "code");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    // 2) ui-input works on non-composer bound inputs (e.g. SIDEBAR_SEARCH) and rejects non-inputs.
+    let search_res = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({
+            "command": "ui-input",
+            "targetId": crate::target_ids::SIDEBAR_SEARCH,
+            "text": "my-project",
+        }),
+    );
+    assert_eq!(search_res["ok"], true);
+    assert_eq!(
+        app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .shell().sidebar_search()
+            .get_untracked(),
+        "my-project"
+    );
+    let bad_input = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({
+            "command": "ui-input",
+            "targetId": crate::target_ids::NEW_TASK,
+            "text": "invalid",
+        }),
+    );
+    assert_eq!(bad_input["ok"], false);
+    assert!(
+        bad_input["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("does not accept text input"))
+    );
+
+    // 3) COMPOSER_STOP mounts and dispatches StopGeneration via ui-click when active task is generating.
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        session.store.shell().active_task_id().set(String::from("task-1"));
+        session.store.conversation().is_generating().set(true);
+        session.store.conversation().generating_task_id().set(String::from("task-1"));
+    }
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+    let stop_res = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({
+            "command": "ui-click",
+            "targetId": crate::target_ids::COMPOSER_STOP,
+        }),
+    );
+    assert_eq!(stop_res["ok"], true);
+}
+
+#[test]
+fn b3_terminal_grid_snapshot_delta_and_wakeup_preserve_modes_and_sgr() {
+    use lilia_contracts::{
+        TerminalCellColor, TerminalGridCursor, TerminalGridDelta, TerminalGridPosition,
+        TerminalGridRowDelta, TerminalGridSnapshot,
+    };
+
+    let mut snap = TerminalGridSnapshot::blank(20, 4);
+    snap.application_cursor = true;
+    snap.bracketed_paste = true;
+    let delta = TerminalGridDelta {
+        columns: 20,
+        rows: 4,
+        revision: 1,
+        full_reset: false,
+        changed_rows: vec![TerminalGridRowDelta {
+            row: 1,
+            cells: (0..20)
+                .map(|c| lilia_contracts::TerminalGridCell {
+                    text: if c == 0 {
+                        String::from("A")
+                    } else {
+                        String::from(" ")
+                    },
+                    width: 1,
+                    foreground: if c == 0 {
+                        TerminalCellColor::Rgb([10, 200, 30])
+                    } else {
+                        TerminalCellColor::Default
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+        }],
+        cursor: Some(TerminalGridCursor {
+            position: TerminalGridPosition { row: 1, column: 1 },
+            shape: lilia_contracts::TerminalCursorShape::Bar,
+            visible: true,
+        }),
+        application_cursor: true,
+        bracketed_paste: true,
+        alternate_screen: true,
+    };
+    crate::store::apply_grid_delta_to_snapshot(&mut snap, delta);
+    assert_eq!(snap.revision, 1);
+    assert!(snap.alternate_screen);
+    assert_eq!(
+        crate::store::terminal_snapshot_plain_text(&snap).trim(),
+        "A"
+    );
+
+    let ui_screen =
+        crate::panels::terminal_view::grid_snapshot_to_terminal_screen(&snap, ThemeAppearance::Dark);
+    assert!(ui_screen.application_cursor);
+    assert!(ui_screen.bracketed_paste);
+    assert_eq!(ui_screen.cells[20].text.as_ref(), "A");
+    assert_eq!(
+        ui_screen.cells[20].foreground,
+        Some([10.0 / 255.0, 200.0 / 255.0, 30.0 / 255.0, 1.0])
+    );
+}
+
+#[test]
+fn b3_browser_host_texture_lru_and_image_viewer_preview_open_close() {
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(1901).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+
+    let png_bytes =
+        lilia_platform::clipboard::encode_rgba_png(4, 4, &[128u8; 64]).expect("encode png");
+    let snap_path = home.path().join("preview.png");
+    std::fs::write(&snap_path, &png_bytes).expect("write png");
+
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        session.store.tools().browser_tabs().set(vec![crate::store::BrowserTabRow {
+            key: String::from("tab-1"),
+            project_id: String::from("p1"),
+            task_id: String::from("t1"),
+            tab_id: String::from("tab-1"),
+            safe_url: String::from("https://example.test"),
+            title: String::from("Preview"),
+            control_label: String::from("Agent"),
+            is_human_control: false,
+            lifecycle: 1,
+            page_version: 1,
+            target_count: 0,
+            targets: Vec::new(),
+            screenshot_artifact: snap_path.to_string_lossy().into_owned(),
+        }]);
+        session
+            .store
+            .tools()
+            .active_browser_tab_key()
+            .set(String::from("tab-1"));
+    }
+
+    // Deliver decoded RGBA8 bytes through TerminalBrowserMsg and verify ImageViewer zoom open/close.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        crate::messages::TerminalBrowserMsg::BrowserSnapshotDecoded {
+            tab_key: String::from("tab-1"),
+            artifact_path: snap_path.to_string_lossy().into_owned(),
+            page_version: 1,
+            modified_nanos: 1,
+            len: png_bytes.len() as u64,
+            slot: String::from("lilia.browser.preview.tab-1"),
+            width: 4,
+            height: 4,
+            rgba: vec![128u8; 64],
+        }
+        .into(),
+    )
+    .expect("apply decoded browser snapshot");
+
+    let session = app.window_session(WindowId::PRIMARY).expect("session");
+    assert_eq!(
+        session.store.tools().browser_viewport_slot().get_untracked(),
+        "lilia.browser.preview.tab-1"
+    );
+    assert_eq!(
+        session.store.tools().browser_viewport_size().get_untracked(),
+        Some((4, 4))
+    );
+
+    app.open_browser_image_preview(WindowId::PRIMARY, document.context_mut())
+        .expect("open browser image preview");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+    assert!(
+        app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .tools()
+            .browser_image_preview_open()
+            .get_untracked()
+    );
+
+    app.close_browser_image_preview(WindowId::PRIMARY, document.context_mut())
+        .expect("close browser image preview");
+    assert!(
+        !app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .tools()
+            .browser_image_preview_open()
+            .get_untracked()
+    );
+}
+
+#[test]
+fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
+    use lilia_contracts::{
+        AGENT_DEBUG_PROTOCOL_V2, AgentDebugRequest, AgentSessionRef, ChatAttachmentKind,
+        ProjectionEventId, TaskId, TimelineProjectionEvent,
+    };
+
+    // 1) Timeline projection + ChatAttachment roundtrip
+    let events = vec![
+        TimelineProjectionEvent {
+            id: ProjectionEventId::from_session_sequence("sess-1", 1),
+            task_id: TaskId::new("task-1").expect("task"),
+            agent_session: AgentSessionRef::new("sess-1").expect("session"),
+            sequence: 1,
+            turn_id: Some(String::from("turn-1")),
+            kind: String::from("user_message"),
+            status: String::from("settled"),
+            title: String::from("我"),
+            summary: None,
+            payload: serde_json::json!({ "role": "user", "markdown": "hello" }),
+            projected: true,
+        },
+        TimelineProjectionEvent {
+            id: ProjectionEventId::from_session_sequence("sess-1", 2),
+            task_id: TaskId::new("task-1").expect("task"),
+            agent_session: AgentSessionRef::new("sess-1").expect("session"),
+            sequence: 2,
+            turn_id: Some(String::from("turn-1")),
+            kind: String::from("assistant_message"),
+            status: String::from("settled"),
+            title: String::from("Lilia"),
+            summary: None,
+            payload: serde_json::json!({ "role": "reply", "markdown": "world" }),
+            projected: true,
+        },
+    ];
+    let entries = crate::timeline::timeline_entries_from_projection_events(
+        &events,
+        &std::collections::HashSet::new(),
+    );
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].role_kind, "user");
+    assert_eq!(entries[1].role_kind, "reply");
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let png_path = temp.path().join("clip.png");
+    let png_bytes = lilia_platform::clipboard::encode_rgba_png(2, 2, &[200u8; 16]).expect("png");
+    std::fs::write(&png_path, &png_bytes).expect("write png");
+    let row = crate::composer::persist_file_attachment(temp.path(), &png_path).expect("attach png");
+    let chat_att = row.to_chat_attachment();
+    assert_eq!(chat_att.kind, ChatAttachmentKind::File);
+    assert_eq!(chat_att.mime.as_deref(), Some("image/png"));
+
+    // 2) AgentDebug typed lilia-contracts roundtrip
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(1902).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+    let resp = crate::agent_debug::handle_typed_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &AgentDebugRequest::Observe,
+    );
+    assert!(resp.ok);
+    assert_eq!(resp.protocol.as_deref(), Some(AGENT_DEBUG_PROTOCOL_V2));
+    assert!(resp.observation.is_some());
+
+    // 3) Exact min(next_run_at_ms) automation wakeup scheduling
+    let disabled_only = vec![lilia_harness::AutomationSpec {
+        id: String::from("a-disabled"),
+        name: String::from("Disabled"),
+        prompt: String::from("noop"),
+        interval_secs: 60,
+        project_id: None,
+        task_id: None,
+        enabled: false,
+        version: 1,
+        last_run_at_ms: None,
+        next_run_at_ms: Some(u64::MAX),
+    }];
+    assert!(crate::app::compute_next_automation_wakeup_from_specs(&disabled_only).is_none());
+
+    let future_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_millis() as u64
+        + 5_000;
+    let enabled = vec![lilia_harness::AutomationSpec {
+        id: String::from("a-enabled"),
+        name: String::from("Enabled"),
+        prompt: String::from("check"),
+        interval_secs: 60,
+        project_id: None,
+        task_id: None,
+        enabled: true,
+        version: 1,
+        last_run_at_ms: None,
+        next_run_at_ms: Some(future_ms),
+    }];
+    assert!(crate::app::compute_next_automation_wakeup_from_specs(&enabled).is_some());
 }

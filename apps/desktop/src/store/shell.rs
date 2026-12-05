@@ -1,0 +1,194 @@
+use lilia_harness::{
+    PairedDeviceSummary, ProductTask, ProductTaskStatus, Project, RemoteControlStatus,
+};
+use nana_ui::runtime::view::Store;
+use nana_ui::settings::AppearanceSettings;
+use serde::{Deserialize, Serialize};
+
+use super::WorkbenchTab;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceLayoutPrefs {
+    #[serde(default = "default_true")]
+    pub sidebar_visible: bool,
+    #[serde(default)]
+    pub inspector_visible: bool,
+    #[serde(default)]
+    pub diff_split_layout: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for WorkspaceLayoutPrefs {
+    fn default() -> Self {
+        Self {
+            sidebar_visible: true,
+            inspector_visible: false,
+            diff_split_layout: false,
+        }
+    }
+}
+
+const DEFAULT_INSPECTOR_WIDTH_PX: u32 = 460;
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct ProjectRow {
+    pub id: String,
+    pub name: String,
+    pub workspace_path: String,
+}
+
+impl ProjectRow {
+    pub fn from_project(project: &Project) -> Self {
+        Self {
+            id: project.id.as_str().to_owned(),
+            name: project.name.clone(),
+            workspace_path: project
+                .workspace_path
+                .clone()
+                .unwrap_or_else(|| String::from("未绑定工作区")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct TaskRow {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    pub status: String,
+}
+
+impl TaskRow {
+    pub fn from_task(task: &ProductTask) -> Self {
+        Self {
+            id: task.id.as_str().to_owned(),
+            project_id: task
+                .project_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned())
+                .unwrap_or_default(),
+            title: task.title.clone(),
+            status: task_status_label(task.status).to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct RemoteDeviceRow {
+    pub device_id: String,
+    pub device_name: String,
+    pub paired_at_unix_ms: u64,
+    pub last_seen_unix_ms: u64,
+}
+
+impl RemoteDeviceRow {
+    pub fn from_summary(summary: &PairedDeviceSummary) -> Self {
+        Self {
+            device_id: summary.device_id.clone(),
+            device_name: summary.device_name.clone(),
+            paired_at_unix_ms: summary.paired_at_unix_ms,
+            last_seen_unix_ms: summary.last_seen_unix_ms,
+        }
+    }
+}
+
+pub fn remote_device_rows_from_status(status: &RemoteControlStatus) -> Vec<RemoteDeviceRow> {
+    status
+        .paired_devices
+        .iter()
+        .map(RemoteDeviceRow::from_summary)
+        .collect()
+}
+
+pub fn task_status_label(status: ProductTaskStatus) -> &'static str {
+    match status {
+        ProductTaskStatus::Draft => "Draft",
+        ProductTaskStatus::Waiting => "Waiting",
+        ProductTaskStatus::Running => "Running",
+        ProductTaskStatus::Blocked => "Blocked",
+        ProductTaskStatus::Done => "Done",
+        ProductTaskStatus::Cancelled => "Cancelled",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Store)]
+pub struct ShellStore {
+    pub active_tab: WorkbenchTab,
+    pub theme_name: String,
+    pub appearance_settings: AppearanceSettings,
+    pub sidebar_visible: bool,
+    pub sidebar_search: String,
+    pub collapsed_project_ids: Vec<String>,
+    pub diff_split_layout: bool,
+    pub inspector_visible: bool,
+    pub active_right_panel: WorkbenchTab,
+    pub inspector_width_px: u32,
+    pub inspector_user_resized: bool,
+    pub activity_focus_id: String,
+    pub active_project_id: String,
+    pub active_task_id: String,
+    pub projects: Vec<ProjectRow>,
+    pub tasks: Vec<TaskRow>,
+    pub renaming_project_id: String,
+    pub renaming_task_id: String,
+    pub rename_draft: String,
+    pub toast_message: String,
+    pub toast_tone: String,
+    pub toast_visible: bool,
+    pub confirm_open: bool,
+    pub confirm_title: String,
+    pub confirm_message: String,
+    pub confirm_action_label: String,
+    pub confirm_danger: bool,
+    pub command_palette_open: bool,
+    pub remote_host_enabled: bool,
+    pub remote_keep_awake: bool,
+    pub remote_state_label: String,
+    pub remote_pc_name: String,
+    pub remote_pairing_uri: String,
+    pub remote_devices: Vec<RemoteDeviceRow>,
+}
+
+impl ShellStore {
+    pub fn initial() -> Self {
+        Self {
+            active_tab: WorkbenchTab::Conversation,
+            theme_name: String::from("dark"),
+            appearance_settings: AppearanceSettings::default(),
+            sidebar_visible: true,
+            sidebar_search: String::new(),
+            collapsed_project_ids: Vec::new(),
+            diff_split_layout: false,
+            inspector_visible: false,
+            active_right_panel: WorkbenchTab::Diff,
+            inspector_width_px: DEFAULT_INSPECTOR_WIDTH_PX,
+            inspector_user_resized: false,
+            activity_focus_id: String::new(),
+            active_project_id: String::new(),
+            active_task_id: String::new(),
+            projects: Vec::new(),
+            tasks: Vec::new(),
+            renaming_project_id: String::new(),
+            renaming_task_id: String::new(),
+            rename_draft: String::new(),
+            toast_message: String::new(),
+            toast_tone: String::from("info"),
+            toast_visible: false,
+            confirm_open: false,
+            confirm_title: String::new(),
+            confirm_message: String::new(),
+            confirm_action_label: String::from("确认"),
+            confirm_danger: true,
+            command_palette_open: false,
+            remote_host_enabled: false,
+            remote_keep_awake: false,
+            remote_state_label: String::from("disabled"),
+            remote_pc_name: String::from("Lilia PC"),
+            remote_pairing_uri: String::new(),
+            remote_devices: Vec::new(),
+        }
+    }
+}

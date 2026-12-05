@@ -1,29 +1,167 @@
 use std::sync::Arc;
 
+use lilia_contracts::{
+    TerminalCellColor, TerminalCursorShape as ContractCursorShape, TerminalGridSnapshot,
+};
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Signal, Store, StoreList, StorePath, button, divider, dynamic, empty_state,
-    segmented, segmented_option, status_badge, text, text_input, theme_signal, when, widget,
+    IntoView, Signal, Store, StoreList, StorePath, callout, divider, dynamic, empty_state,
+    segmented, segmented_option, signal, status_badge, text, theme_signal, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, ControlSize, FileTab, FileTabEvent, LengthSpec,
-    SegmentedOptionChosen, SemanticColorRole, Stack, StatusTone, TerminalEvent, TerminalView, Text,
-    TextSubmitted, Toolbar, WhiteSpaceSpec,
+    SegmentedOptionChosen, SemanticColorRole, Stack, StatusTone, TerminalCell, TerminalCursor,
+    TerminalCursorShape, TerminalEvent, TerminalPosition, TerminalScreen, TerminalView, Text,
+    Toolbar, WhiteSpaceSpec,
 };
 use nana_ui::theme::{
-    CompiledTheme, HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole,
+    CompiledTheme, HAIRLINE, RadiusTier, SpacingStep, TextWeight, ThemeAppearance, TypeRole,
 };
 
+use crate::messages::{ShellMsg, TerminalBrowserMsg};
 use crate::panels::{outlined_item_card, vertical_fill_scroll};
 use crate::store::{
-    PtyTabRowStoreFields, TerminalRecordRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
-    WorkbenchTab,
+    PtyTabRowStoreFields, ShellStoreStoreFields, TerminalRecordRowStoreFields,
+    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
 };
-use crate::terminal_screen::parse_ansi_to_terminal_screen_for_theme;
-use crate::view::DesktopMessage;
+use crate::target_ids::{self, bind_target};
 
 const TERMINAL_PANE_MIN_HEIGHT_PX: f32 = 220.0;
+
+pub fn ansi_basic_color(index: u16, bright: bool, is_light: bool) -> [f32; 4] {
+    if is_light {
+        return match (index, bright) {
+            (0, false) => [0.10, 0.11, 0.14, 1.0],
+            (1, false) => [0.76, 0.16, 0.14, 1.0],
+            (2, false) => [0.08, 0.46, 0.22, 1.0],
+            (3, false) => [0.56, 0.36, 0.02, 1.0],
+            (4, false) => [0.05, 0.39, 0.78, 1.0],
+            (5, false) => [0.54, 0.19, 0.68, 1.0],
+            (6, false) => [0.04, 0.44, 0.54, 1.0],
+            (7, false) => [0.32, 0.35, 0.41, 1.0],
+            (0, true) => [0.38, 0.42, 0.48, 1.0],
+            (1, true) => [0.69, 0.12, 0.12, 1.0],
+            (2, true) => [0.06, 0.40, 0.18, 1.0],
+            (3, true) => [0.48, 0.30, 0.00, 1.0],
+            (4, true) => [0.03, 0.31, 0.67, 1.0],
+            (5, true) => [0.44, 0.15, 0.58, 1.0],
+            (6, true) => [0.02, 0.36, 0.46, 1.0],
+            _ => [0.12, 0.14, 0.18, 1.0],
+        };
+    }
+    match (index, bright) {
+        (0, false) => [0.15, 0.16, 0.19, 1.0],
+        (1, false) => [0.88, 0.35, 0.35, 1.0],
+        (2, false) => [0.34, 0.78, 0.48, 1.0],
+        (3, false) => [0.89, 0.72, 0.30, 1.0],
+        (4, false) => [0.35, 0.62, 0.94, 1.0],
+        (5, false) => [0.76, 0.46, 0.88, 1.0],
+        (6, false) => [0.30, 0.78, 0.82, 1.0],
+        (7, false) => [0.84, 0.86, 0.90, 1.0],
+        (0, true) => [0.46, 0.49, 0.54, 1.0],
+        (1, true) => [0.96, 0.48, 0.48, 1.0],
+        (2, true) => [0.48, 0.88, 0.59, 1.0],
+        (3, true) => [0.96, 0.84, 0.44, 1.0],
+        (4, true) => [0.52, 0.75, 0.98, 1.0],
+        (5, true) => [0.87, 0.62, 0.96, 1.0],
+        (6, true) => [0.48, 0.89, 0.92, 1.0],
+        _ => [0.97, 0.98, 0.99, 1.0],
+    }
+}
+
+fn ansi_256_color(code: u8, is_light: bool) -> [f32; 4] {
+    match code {
+        0..=7 => ansi_basic_color(u16::from(code), false, is_light),
+        8..=15 => ansi_basic_color(u16::from(code - 8), true, is_light),
+        16..=231 => {
+            let v = code - 16;
+            let r = v / 36;
+            let g = (v % 36) / 6;
+            let b = v % 6;
+            let scale = |c: u8| {
+                if c == 0 {
+                    0.0
+                } else {
+                    (55.0 + f32::from(c) * 40.0) / 255.0
+                }
+            };
+            [scale(r), scale(g), scale(b), 1.0]
+        }
+        232..=255 => {
+            let gray = (8.0 + f32::from(code - 232) * 10.0) / 255.0;
+            [gray, gray, gray, 1.0]
+        }
+    }
+}
+
+fn resolve_terminal_color(color: TerminalCellColor, is_light: bool) -> Option<[f32; 4]> {
+    match color {
+        TerminalCellColor::Default => None,
+        TerminalCellColor::Indexed(code) => Some(ansi_256_color(code, is_light)),
+        TerminalCellColor::Rgb([r, g, b]) => Some([
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+            1.0,
+        ]),
+    }
+}
+
+pub fn grid_snapshot_to_terminal_screen(
+    snapshot: &TerminalGridSnapshot,
+    appearance: ThemeAppearance,
+) -> TerminalScreen {
+    let columns = snapshot.columns.max(1);
+    let rows = snapshot.rows.max(1);
+    let total = usize::from(columns) * usize::from(rows);
+    let is_light = appearance == ThemeAppearance::Light;
+
+    let mut cells: Vec<TerminalCell> = snapshot
+        .cells
+        .iter()
+        .take(total)
+        .map(|cell| {
+            let cell_width = cell.width.min(2);
+            TerminalCell {
+                text: Arc::from(cell.text.as_str()),
+                width: cell_width,
+                foreground: resolve_terminal_color(cell.foreground, is_light),
+                background: resolve_terminal_color(cell.background, is_light),
+                bold: cell.bold,
+                underline: cell.underline,
+                dim: cell.dim,
+                italic: cell.italic,
+                inverse: cell.inverse,
+            }
+        })
+        .collect();
+    if cells.len() < total {
+        cells.resize_with(total, TerminalCell::default);
+    }
+
+    let cursor = snapshot.cursor.map(|cur| TerminalCursor {
+        position: TerminalPosition {
+            row: cur.position.row.min(rows.saturating_sub(1)),
+            column: cur.position.column.min(columns.saturating_sub(1)),
+        },
+        shape: match cur.shape {
+            ContractCursorShape::Block => TerminalCursorShape::Block,
+            ContractCursorShape::Bar => TerminalCursorShape::Bar,
+            ContractCursorShape::Underline => TerminalCursorShape::Underline,
+        },
+        visible: cur.visible,
+    });
+
+    TerminalScreen {
+        columns,
+        rows,
+        cells: cells.into(),
+        cursor,
+        application_cursor: snapshot.application_cursor,
+        bracketed_paste: snapshot.bracketed_paste,
+    }
+}
 
 fn terminal_output_text(role: SemanticColorRole) -> Text {
     let mut output = Text::new("").role(TypeRole::Meta).color(role);
@@ -38,37 +176,90 @@ fn terminal_output_text(role: SemanticColorRole) -> Text {
 }
 
 pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
+    let tools = store.tools();
     let theme = theme_signal();
+    let selected_terminal_text = signal(String::new());
     let subtab_bar = widget(Toolbar::new().label("终端工具栏").chrome(false)).children((
         segmented().label("终端视图").children((
-            segmented_option("交互终端")
-                .selected(move || store.terminal_subtab().get() != "agent")
-                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                    cx.dispatch_program_all(DesktopMessage::SetTerminalSubtab("interactive"));
-                }),
-            segmented_option("代理命令记录")
-                .selected(move || store.terminal_subtab().get() == "agent")
-                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                    cx.dispatch_program_all(DesktopMessage::SetTerminalSubtab("agent"));
-                }),
+            bind_target(
+                segmented_option("交互终端")
+                    .selected(move || tools.terminal_subtab().get() != "agent")
+                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::SetTerminalSubtab("interactive")));
+                    }),
+                target_ids::TERMINAL_SUBTAB_INTERACTIVE,
+            ),
+            bind_target(
+                segmented_option("代理命令记录")
+                    .selected(move || tools.terminal_subtab().get() == "agent")
+                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::SetTerminalSubtab("agent")));
+                    }),
+                target_ids::TERMINAL_SUBTAB_AGENT,
+            ),
         )),
         widget(Stack::spacer()),
         when(
-            move || store.terminal_subtab().get() != "agent" && !store.pty_tabs().is_empty(),
-            || {
+            move || tools.terminal_subtab().get() != "agent" && !tools.active_pty_id().get().is_empty(),
+            move || {
                 widget(
-                    Button::new("新建终端")
-                        .kind(ButtonKind::Subtle)
-                        .size(ControlSize::Small)
-                        .icon(tabler::PLUS),
+                    Stack::row(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .align(AlignSpec::Center)
+                        .shrink(0.0),
                 )
-                .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(DesktopMessage::PtySpawnTab);
-                })
+                .children((
+                    bind_target(
+                        widget(
+                            Button::new("复制")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small)
+                                .icon(tabler::COPY),
+                        )
+                        .disabled(move || selected_terminal_text.get().is_empty())
+                        .on_cx(move |_, _: &Activate, _| {
+                            let text = selected_terminal_text.get_untracked();
+                            if !text.is_empty() {
+                                let _ = lilia_platform::clipboard::write_text(text);
+                            }
+                        }),
+                        target_ids::TERMINAL_CMD_COPY,
+                    ),
+                    bind_target(
+                        widget(
+                            Button::new("Ctrl+C")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                TerminalBrowserMsg::PtySendInterrupt,
+                            ));
+                        }),
+                        target_ids::TERMINAL_CMD_INTERRUPT,
+                    ),
+                ))
             },
         ),
         when(
-            move || store.terminal_subtab().get() == "agent",
+            move || tools.terminal_subtab().get() != "agent" && !tools.pty_tabs().is_empty(),
+            || {
+                bind_target(
+                    widget(
+                        Button::new("新建终端")
+                            .kind(ButtonKind::Subtle)
+                            .size(ControlSize::Small)
+                            .icon(tabler::PLUS),
+                    )
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::PtySpawnTab));
+                    }),
+                    target_ids::TERMINAL_NEW_TAB,
+                )
+            },
+        ),
+        when(
+            move || tools.terminal_subtab().get() == "agent",
             move || {
                 widget(
                     Stack::row(0.0)
@@ -78,21 +269,24 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
                 .children((
                     when(
-                        move || store.agent_terminal_running().get() || store.is_generating().get(),
+                        move || tools.agent_terminal_running().get(),
                         || {
-                            widget(
-                                Button::new("停止命令")
-                                    .kind(ButtonKind::Danger)
-                                    .size(ControlSize::Small)
-                                    .icon(tabler::PLAYER_STOP),
+                            bind_target(
+                                widget(
+                                    Button::new("停止命令")
+                                        .kind(ButtonKind::Danger)
+                                        .size(ControlSize::Small)
+                                        .icon(tabler::PLAYER_STOP),
+                                )
+                                .on_cx(|_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::CancelActiveAgentTerminal));
+                                }),
+                                target_ids::TERMINAL_STOP_AGENT,
                             )
-                            .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::CancelActiveAgentTerminal);
-                            })
                         },
                     ),
                     status_badge(move || {
-                        let count = store.terminal_records().len();
+                        let count = tools.terminal_records().len();
                         Arc::from(format!("{count} 条记录"))
                     })
                     .tone(StatusTone::Neutral)
@@ -103,12 +297,12 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
     ));
 
     let body = dynamic(
-        move || store.terminal_subtab().get() == "agent",
+        move || tools.terminal_subtab().get() == "agent",
         move |is_agent| {
             if *is_agent {
                 build_agent_records_track(store).into_any()
             } else {
-                build_interactive_pty_track(store, theme).into_any()
+                build_interactive_pty_track(store, theme, selected_terminal_text).into_any()
             }
         },
     )
@@ -124,9 +318,12 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
 fn build_interactive_pty_track(
     store: Store<WorkbenchStore>,
     theme: Signal<Arc<CompiledTheme>>,
+    selected_terminal_text: Signal<String>,
 ) -> impl IntoView {
+    let tools = store.tools();
+
     let tab_strip = when(
-        move || !store.pty_tabs().is_empty(),
+        move || !tools.pty_tabs().is_empty(),
         move || {
             widget(
                 Stack::bar(0.0)
@@ -137,40 +334,48 @@ fn build_interactive_pty_track(
                     .surface(SemanticColorRole::Subtle)
                     .min_width(LengthSpec::Px(0.0)),
             )
-            .children(store.pty_tabs().keyed(|tab| tab.session_id.clone()).each(
+            .children(tools.pty_tabs().keyed(|tab| tab.session_id.clone()).each(
                 move |tab| {
                     let select_id = tab.session_id().get_untracked();
                     let active_check_id = select_id.clone();
                     let close_id = select_id.clone();
-                    let title = tab.title().get_untracked();
-                    widget(
-                        FileTab::new(title)
-                            .icon(tabler::TERMINAL)
-                            .close_label("关闭终端"),
+                    let target_sid = select_id.clone();
+                    bind_target(
+                        widget(
+                            FileTab::new(tab.title().get_untracked())
+                                .icon(tabler::TERMINAL)
+                                .close_label("关闭终端"),
+                        )
+                        .bind(move |ft| {
+                            let title = tab.title().get();
+                            let alive = tab.alive().get();
+                            let display_title = if alive {
+                                title
+                            } else {
+                                format!("{title} (已退出)")
+                            };
+                            ft.label = Arc::from(display_title);
+                            ft.selected = tools.active_pty_id().get() == active_check_id;
+                        })
+                        .on_cx(move |_, event: &FileTabEvent, cx| match event {
+                            FileTabEvent::Activate => {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::PtySelectTab(select_id.clone())));
+                            }
+                            FileTabEvent::Close => {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::PtyCloseTab(close_id.clone())));
+                            }
+                        }),
+                        target_ids::terminal_pty_tab_target_id(&target_sid),
                     )
-                    .bind(move |ft| {
-                        ft.selected = store.active_pty_id().get() == active_check_id;
-                    })
-                    .on_cx(move |_, event: &FileTabEvent, cx| match event {
-                        FileTabEvent::Activate => {
-                            cx.dispatch_program_all(DesktopMessage::PtySelectTab(
-                                select_id.clone(),
-                            ));
-                        }
-                        FileTabEvent::Close => {
-                            cx.dispatch_program_all(DesktopMessage::PtyCloseTab(
-                                close_id.clone(),
-                            ));
-                        }
-                    })
                 },
             ))
         },
     );
 
     let terminal_stage = dynamic(
-        move || store.active_pty_id().get(),
+        move || tools.active_pty_id().get(),
         move |active_id| {
+            selected_terminal_text.set(String::new());
             if active_id.is_empty() {
                 return widget(
                     Stack::fill_column(0.0)
@@ -179,35 +384,31 @@ fn build_interactive_pty_track(
                         .align(AlignSpec::Center)
                         .min_width(LengthSpec::Px(0.0)),
                 )
-                .children((
+                .children(
                     empty_state("尚未打开交互终端")
                         .message(Some(Arc::from(
                             "点击“新建终端”在当前工作区启动持久交互式 Shell 会话，支持实时输入与调整尺寸。",
                         )))
-                        .compact(true),
-                    widget(
-                        Button::new("新建终端")
-                            .kind(ButtonKind::Primary)
-                            .size(ControlSize::Medium)
-                            .icon(tabler::TERMINAL),
-                    )
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(DesktopMessage::PtySpawnTab);
-                    }),
-                ))
+                        .compact(true)
+                        .action(bind_target(
+                            widget(
+                                Button::new("新建终端")
+                                    .kind(ButtonKind::Primary)
+                                    .size(ControlSize::Medium)
+                                    .icon(tabler::TERMINAL),
+                            )
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::PtySpawnTab));
+                            }),
+                            target_ids::TERMINAL_EMPTY_NEW_TAB,
+                        )),
+                )
                 .into_any();
             }
 
-            let initial_output = store.pty_output_text().get_untracked();
-            let initial_cols = store.pty_cols().get_untracked();
-            let initial_rows = store.pty_rows().get_untracked();
+            let initial_snapshot = tools.pty_screen().get_untracked();
             let initial_appearance = theme.get_untracked().appearance();
-            let screen = parse_ansi_to_terminal_screen_for_theme(
-                &initial_output,
-                initial_cols,
-                initial_rows,
-                initial_appearance,
-            );
+            let screen = grid_snapshot_to_terminal_screen(&initial_snapshot, initial_appearance);
             let mut view = TerminalView::new(screen);
             {
                 let layout = view.style.layout_mut();
@@ -219,108 +420,62 @@ fn build_interactive_pty_track(
                 layout.flex_shrink = Some(1.0);
             }
             let event_session_id = active_id.clone();
-            let mut cached_key = (
-                initial_output,
-                initial_cols,
-                initial_rows,
-                initial_appearance,
+            let mut cached_snapshot = initial_snapshot;
+            let mut cached_appearance = initial_appearance;
+            let terminal_widget = bind_target(
+                widget(view)
+                    .bind(move |tv| {
+                        let snapshot = tools.pty_screen().get();
+                        let appearance = theme.get().appearance();
+                        if snapshot != cached_snapshot || appearance != cached_appearance {
+                            tv.screen = grid_snapshot_to_terminal_screen(&snapshot, appearance);
+                            cached_snapshot = snapshot;
+                            cached_appearance = appearance;
+                        }
+                    })
+                    .on_cx(move |tv, event: &TerminalEvent, cx| match event {
+                        TerminalEvent::Input(bytes) => {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::PtySendInput {
+                                    session_id: event_session_id.clone(),
+                                    bytes: bytes.clone(),
+                                }));
+                        }
+                        TerminalEvent::Resize { columns, rows } => {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::PtyResize {
+                                    session_id: event_session_id.clone(),
+                                    cols: *columns,
+                                    rows: *rows,
+                                }));
+                        }
+                        TerminalEvent::SelectionChanged(sel) => {
+                            let text = if sel.is_some() {
+                                tv.selected_text()
+                            } else {
+                                String::new()
+                            };
+                            selected_terminal_text.set(text);
+                        }
+                    }),
+                target_ids::TERMINAL_PTY_VIEW,
             );
-            let terminal_widget = widget(view)
-                .bind(move |tv| {
-                    let output = store.pty_output_text().get();
-                    let cols = store.pty_cols().get();
-                    let rows = store.pty_rows().get();
-                    let appearance = theme.get().appearance();
-                    if output != cached_key.0
-                        || cols != cached_key.1
-                        || rows != cached_key.2
-                        || appearance != cached_key.3
-                    {
-                        tv.screen = parse_ansi_to_terminal_screen_for_theme(
-                            &output, cols, rows, appearance,
-                        );
-                        cached_key = (output, cols, rows, appearance);
-                    }
-                })
-                .on_cx(move |_, event: &TerminalEvent, cx| match event {
-                TerminalEvent::Input(bytes) => {
-                    cx.dispatch_program_all(DesktopMessage::PtySendInput {
-                        session_id: event_session_id.clone(),
-                        bytes: bytes.clone(),
-                    });
-                }
-                TerminalEvent::Resize { columns, rows } => {
-                    cx.dispatch_program_all(DesktopMessage::PtyResize {
-                        session_id: event_session_id.clone(),
-                        cols: *columns,
-                        rows: *rows,
-                    });
-                }
-                TerminalEvent::SelectionChanged(_) => {}
-            });
-
-            let cmd_bar = widget(
-                Stack::bar(0.0)
-                    .gap_step(SpacingStep::Sm)
-                    .align(AlignSpec::Center)
-                    .padding_step(SpacingStep::Xl, SpacingStep::Sm)
-                    .surface(SemanticColorRole::Subtle)
-                    .min_width(LengthSpec::Px(0.0)),
-            )
-            .children((
-                widget(
-                    Stack::fill_row(0.0)
-                        .grow(1.0)
-                        .shrink(1.0)
-                        .min_width(LengthSpec::Px(0.0)),
-                )
-                .children(
-                    text_input()
-                        .label("终端命令输入框")
-                        .placeholder("输入命令按 Enter 发送到当前终端...")
-                        .model(store.draft_pty_command())
-                        .on_cx(|_, _: &TextSubmitted, cx| {
-                            cx.dispatch_program_all(DesktopMessage::PtySendCommandLine);
-                        }),
-                ),
-                button("发送")
-                    .kind(ButtonKind::Primary)
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(DesktopMessage::PtySendCommandLine);
-                    }),
-                button("Ctrl+C")
-                    .kind(ButtonKind::Subtle)
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(DesktopMessage::PtySendInterrupt);
-                    }),
-            ));
 
             widget(
                 Stack::fill_column(0.0)
+                    .padding_step(SpacingStep::Md, SpacingStep::Md)
                     .min_width(LengthSpec::Px(0.0))
                     .min_height(LengthSpec::Px(0.0)),
             )
-            .children((
+            .children(
                 widget(
                     Stack::fill_column(0.0)
-                        .padding_step(SpacingStep::Md, SpacingStep::Md)
+                        .surface(SemanticColorRole::Surface)
+                        .border(SemanticColorRole::BorderSoft, HAIRLINE)
+                        .radius(RadiusTier::Md)
                         .min_width(LengthSpec::Px(0.0))
                         .min_height(LengthSpec::Px(0.0)),
                 )
-                .children(
-                    widget(
-                        Stack::fill_column(0.0)
-                            .surface(SemanticColorRole::Surface)
-                            .border(SemanticColorRole::BorderSoft, HAIRLINE)
-                            .radius(RadiusTier::Md)
-                            .min_width(LengthSpec::Px(0.0))
-                            .min_height(LengthSpec::Px(0.0)),
-                    )
-                    .children(terminal_widget),
-                ),
-                divider(),
-                cmd_bar,
-            ))
+                .children(terminal_widget),
+            )
             .into_any()
         },
     )
@@ -335,41 +490,47 @@ fn build_interactive_pty_track(
 }
 
 fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
-    let focus_banner = when(
-        move || !store.activity_focus_id().get().is_empty(),
+    let shell = store.shell();
+    let tools = store.tools();
+    let focus_banner = callout(
+        tabler::FILTER,
+        StatusTone::Info,
         move || {
-            widget(
-                Stack::bar(0.0)
-                    .gap_step(SpacingStep::Xs)
-                    .align(AlignSpec::Center)
-                    .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
-                    .surface(SemanticColorRole::Subtle)
-                    .min_width(LengthSpec::Px(0.0)),
-            )
-            .children((
-                widget(Text::new("").color(SemanticColorRole::Text).truncating())
-                    .value(move || format!("仅看命令 #{}", store.activity_focus_id().get())),
-                widget(Stack::spacer()),
-                widget(
-                    Button::new("查看全部")
-                        .kind(ButtonKind::Text)
-                        .size(ControlSize::Small),
-                )
-                .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(DesktopMessage::OpenActivityDetail {
-                        tab: WorkbenchTab::Terminal,
-                        focus_id: None,
-                    });
-                }),
-            ))
+            let focus = shell.activity_focus_id().get();
+            if focus.is_empty() {
+                String::new()
+            } else {
+                let summary = tools
+                    .terminal_records()
+                    .get()
+                    .into_iter()
+                    .find(|r| r.id == focus)
+                    .map(|r| localize_command_summary(&r.call_summary))
+                    .unwrap_or_else(|| String::from("已筛选命令记录"));
+                format!("仅看命令：{summary}")
+            }
         },
-    );
+    )
+    .trailing(bind_target(
+        widget(
+            Button::new("查看全部")
+                .kind(ButtonKind::Text)
+                .size(ControlSize::Small),
+        )
+        .on_cx(|_, _: &Activate, cx| {
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::OpenActivityDetail {
+                    tab: WorkbenchTab::Terminal,
+                    focus_id: None,
+                }));
+        }),
+        target_ids::TERMINAL_FOCUS_CLEAR,
+    ));
 
     let live_stream_card = when(
         move || {
-            store.agent_terminal_running().get()
-                || !store.live_terminal_stdout().get().is_empty()
-                || !store.live_terminal_stderr().get().is_empty()
+            tools.agent_terminal_running().get()
+                || !tools.live_terminal_stdout().get().is_empty()
+                || !tools.live_terminal_stderr().get().is_empty()
         },
         move || {
             widget(outlined_item_card(SpacingStep::Sm))
@@ -393,7 +554,7 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                     ),
                     widget(Stack::spacer()),
                     text(move || {
-                        let ms = store.live_terminal_elapsed_ms().get();
+                        let ms = tools.live_terminal_elapsed_ms().get();
                         if ms == 0 {
                             String::from("运行中")
                         } else if ms < 1000 {
@@ -405,18 +566,15 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                     .foreground(Some(SemanticColorRole::Muted)),
                 )),
                 when(
-                    move || !store.live_terminal_stdout().get().is_empty(),
+                    move || !tools.live_terminal_stdout().get().is_empty(),
                     move || {
                         widget(
                             Stack::column(0.0)
                                 .gap_step(SpacingStep::Xs)
-                                .padding_step(SpacingStep::Xl, SpacingStep::Lg)
-                                .surface(SemanticColorRole::Subtle)
-                                .border(SemanticColorRole::BorderSoft, HAIRLINE)
-                                .radius(RadiusTier::Sm)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
                         .children((
+                            divider(),
                             widget(
                                 Text::new("标准输出（实时）")
                                     .role(TypeRole::Hint)
@@ -424,23 +582,20 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                                     .color(SemanticColorRole::Muted),
                             ),
                             widget(terminal_output_text(SemanticColorRole::Text))
-                                .value(store.live_terminal_stdout()),
+                                .value(tools.live_terminal_stdout()),
                         ))
                     },
                 ),
                 when(
-                    move || !store.live_terminal_stderr().get().is_empty(),
+                    move || !tools.live_terminal_stderr().get().is_empty(),
                     move || {
                         widget(
                             Stack::column(0.0)
                                 .gap_step(SpacingStep::Xs)
-                                .padding_step(SpacingStep::Xl, SpacingStep::Lg)
-                                .surface(SemanticColorRole::Subtle)
-                                .border(SemanticColorRole::Danger, HAIRLINE)
-                                .radius(RadiusTier::Sm)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
                         .children((
+                            divider(),
                             widget(
                                 Text::new("标准错误（实时）")
                                     .role(TypeRole::Hint)
@@ -448,13 +603,26 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                                     .color(SemanticColorRole::Danger),
                             ),
                             widget(terminal_output_text(SemanticColorRole::Danger))
-                                .value(store.live_terminal_stderr()),
+                                .value(tools.live_terminal_stderr()),
                         ))
                     },
                 ),
             ))
         },
     );
+
+    let has_visible_records = move || {
+        let focus = shell.activity_focus_id().get();
+        if focus.is_empty() {
+            !tools.terminal_records().is_empty()
+        } else {
+            tools
+                .terminal_records()
+                .get()
+                .iter()
+                .any(|row| row.id == focus)
+        }
+    };
 
     let list_body = widget(
         Stack::column(0.0)
@@ -466,27 +634,52 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
         live_stream_card,
         when(
             move || {
-                store.terminal_records().is_empty()
-                    && !store.agent_terminal_running().get()
-                    && store.live_terminal_stdout().get().is_empty()
-                    && store.live_terminal_stderr().get().is_empty()
+                !has_visible_records()
+                    && !tools.agent_terminal_running().get()
+                    && tools.live_terminal_stdout().get().is_empty()
+                    && tools.live_terminal_stderr().get().is_empty()
             },
-            || {
-                empty_state("暂无代理命令执行记录")
-                    .message(Some(Arc::from(
-                        "已批准的代理终端命令输出与耗时记录将显示在此处。",
-                    )))
-                    .compact(true)
+            move || {
+                let is_filtered = !shell.activity_focus_id().get().is_empty();
+                let base = empty_state(if is_filtered {
+                    "未找到聚焦的命令记录"
+                } else {
+                    "暂无代理命令执行记录"
+                })
+                .message(Some(Arc::from(if is_filtered {
+                    "当前筛选条件未匹配到命令记录，可查看全部记录。"
+                } else {
+                    "已批准的代理终端命令输出与耗时记录将显示在此处。"
+                })))
+                .compact(true);
+                if is_filtered {
+                    base.action(
+                        widget(
+                            Button::new("查看全部")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::OpenActivityDetail {
+                                    tab: WorkbenchTab::Terminal,
+                                    focus_id: None,
+                                }));
+                        }),
+                    )
+                    .into_any()
+                } else {
+                    base.into_any()
+                }
             },
         ),
-        store
+        tools
             .terminal_records()
             .keyed(|row| row.id.clone())
             .each(move |row| {
                 let row_id = row.id().get_untracked();
                 widget(outlined_item_card(SpacingStep::Sm))
                 .visible(move || {
-                    let focus = store.activity_focus_id().get();
+                    let focus = shell.activity_focus_id().get();
                     focus.is_empty() || focus == row_id
                 })
                 .children((
@@ -504,19 +697,14 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                                 .color(SemanticColorRole::Text)
                                 .truncating(),
                         )
-                        .value(move || {
-                            let summary = row.call_summary().get();
-                            if let Some(rest) = summary.strip_prefix("terminal.exec") {
-                                format!("终端命令{rest}")
-                            } else {
-                                summary
-                            }
-                        }),
+                        .flex_shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0))
+                        .value(move || localize_command_summary(&row.call_summary().get())),
                         widget(Stack::spacer()),
-                        text(row.duration_label())
+                        text(move || localize_duration_label(&row.duration_label().get()))
                             .foreground(Some(SemanticColorRole::Muted))
                             .visible(move || !row.duration_label().get().is_empty()),
-                        status_badge(move || Arc::<str>::from(row.exit_label().get()))
+                        status_badge(move || Arc::<str>::from(localize_exit_label(&row.exit_label().get())))
                             .tone(move || {
                                 if row.is_error().get() {
                                     StatusTone::Danger
@@ -532,13 +720,10 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                             widget(
                                 Stack::column(0.0)
                                     .gap_step(SpacingStep::Xs)
-                                    .padding_step(SpacingStep::Xl, SpacingStep::Lg)
-                                    .surface(SemanticColorRole::Subtle)
-                                    .border(SemanticColorRole::BorderSoft, HAIRLINE)
-                                    .radius(RadiusTier::Sm)
                                     .min_width(LengthSpec::Px(0.0)),
                             )
                             .children((
+                                divider(),
                                 widget(
                                     Text::new("标准输出")
                                         .role(TypeRole::Hint)
@@ -556,13 +741,10 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                             widget(
                                 Stack::column(0.0)
                                     .gap_step(SpacingStep::Xs)
-                                    .padding_step(SpacingStep::Xl, SpacingStep::Lg)
-                                    .surface(SemanticColorRole::Subtle)
-                                    .border(SemanticColorRole::Danger, HAIRLINE)
-                                    .radius(RadiusTier::Sm)
                                     .min_width(LengthSpec::Px(0.0)),
                             )
                             .children((
+                                divider(),
                                 widget(
                                     Text::new("标准错误")
                                         .role(TypeRole::Hint)
@@ -587,4 +769,38 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
         focus_banner,
         widget(vertical_fill_scroll("代理终端记录")).children(list_body),
     ))
+}
+
+fn localize_command_summary(summary: &str) -> String {
+    if let Some(rest) = summary.strip_prefix("terminal.exec") {
+        format!("终端命令{rest}")
+    } else {
+        summary.to_owned()
+    }
+}
+
+fn localize_exit_label(label: &str) -> String {
+    match label {
+        "Timed out" => String::from("已超时"),
+        "recorded" => String::from("已记录"),
+        "trajectory" => String::from("轨迹记录"),
+        "exit --" => String::from("退出码 --"),
+        _ => {
+            if let Some(code) = label.strip_prefix("exit ") {
+                format!("退出码 {code}")
+            } else {
+                label.to_owned()
+            }
+        }
+    }
+}
+
+fn localize_duration_label(label: &str) -> String {
+    if label == "truncated" {
+        String::from("输出已截断")
+    } else if let Some(prefix) = label.strip_suffix(" · truncated") {
+        format!("{prefix} · 已截断")
+    } else {
+        label.to_owned()
+    }
 }

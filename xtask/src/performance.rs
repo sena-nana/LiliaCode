@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::agent_debug::{Session, require_ok, wait_observation};
+use crate::agent_debug::{
+    AgentDebugRequest, AgentDebugResponse, AgentDebugUiSnapshot, Session, require_ok,
+    wait_observation,
+};
 use crate::{Result, XtaskError, output};
 
 const SAMPLES: usize = 30;
@@ -107,27 +110,25 @@ pub fn run_with_capture(capture_enabled: bool) -> Result {
     let timeline_started = Instant::now();
     act(
         &session,
-        serde_json::json!({
-            "command": "ui-click",
-            "targetId": "lilia.project.v2-perf-project"
-        }),
+        &AgentDebugRequest::UiClick {
+            target_id: String::from("lilia.project.v2-perf-project"),
+            path: None,
+        },
     )?;
     act(
         &session,
-        serde_json::json!({
-            "command": "ui-click",
-            "targetId": "lilia.task.v2-perf-task"
-        }),
+        &AgentDebugRequest::UiClick {
+            target_id: String::from("lilia.task.v2-perf-task"),
+            path: None,
+        },
     )?;
-    let observation = wait_observation(&session, |value| {
-        value
-            .pointer("/observation/timelineEventCount")
-            .and_then(Value::as_u64)
-            == Some(EXPECTED_TIMELINE_EVENTS)
+    let observation = wait_observation(&session, |obs| {
+        obs.timeline_event_count as u64 == EXPECTED_TIMELINE_EVENTS
     })?;
     let timeline_count = observation
-        .pointer("/observation/timelineEventCount")
-        .and_then(Value::as_u64)
+        .observation
+        .as_ref()
+        .map(|obs| obs.timeline_event_count as u64)
         .unwrap_or_default();
     if timeline_count != EXPECTED_TIMELINE_EVENTS {
         return Err(XtaskError::failure(
@@ -142,11 +143,10 @@ pub fn run_with_capture(capture_enabled: bool) -> Result {
     for index in 0..SAMPLES {
         let response = act(
             &session,
-            serde_json::json!({
-                "command": "ui-input-frame",
-                "targetId": "lilia.task-session.composer.input",
-                "text": format!("固定性能输入 {index}")
-            }),
+            &AgentDebugRequest::UiInputFrame {
+                target_id: String::from("lilia.task-session.composer.input"),
+                text: format!("固定性能输入 {index}"),
+            },
         )?;
         composer.push(duration_ms(&response, "composer input-frame")?);
     }
@@ -154,10 +154,10 @@ pub fn run_with_capture(capture_enabled: bool) -> Result {
     if !inspector_visible(&session)? {
         act(
             &session,
-            serde_json::json!({
-                "command": "ui-click",
-                "targetId": "lilia.task-session.inspector.toggle"
-            }),
+            &AgentDebugRequest::UiClick {
+                target_id: String::from("lilia.workbench.tab.diff"),
+                path: None,
+            },
         )?;
     }
     if !inspector_visible(&session)? {
@@ -171,11 +171,10 @@ pub fn run_with_capture(capture_enabled: bool) -> Result {
     for index in 0..SAMPLES {
         let response = act(
             &session,
-            serde_json::json!({
-                "command": "resize-panel-frame",
+            &AgentDebugRequest::ResizePanelFrame {
                 // 调试协议的字段一律是字符串，数字会在边界解析处被拒。
-                "extent": if index % 2 == 0 { "368" } else { "352" }
-            }),
+                extent: String::from(if index % 2 == 0 { "368" } else { "352" }),
+            },
         )?;
         resize.push(duration_ms(&response, "panel resize-frame")?);
     }
@@ -285,26 +284,23 @@ pub fn run_with_capture(capture_enabled: bool) -> Result {
 }
 
 fn inspector_visible(session: &Session) -> Result<bool> {
-    let observed = act(session, serde_json::json!({ "command": "observe" }))?;
-    if observed.pointer("/observation/inspectorVisible") != Some(&Value::Bool(true)) {
+    let observed = act(session, &AgentDebugRequest::Observe)?;
+    if !observed
+        .observation
+        .as_ref()
+        .is_some_and(|obs| obs.inspector_visible)
+    {
         return Ok(false);
     }
-    let snapshot = act(session, serde_json::json!({ "command": "ui-snapshot" }))?;
-    Ok(snapshot_has_target(
-        &snapshot,
-        "lilia.task-session.inspector",
-    ))
+    let snapshot_resp = act(session, &AgentDebugRequest::UiSnapshot)?;
+    Ok(snapshot_resp
+        .snapshot
+        .as_ref()
+        .is_some_and(|snap| snapshot_has_target(snap, "lilia.task-session.inspector")))
 }
 
-fn snapshot_has_target(snapshot: &Value, target: &str) -> bool {
-    snapshot
-        .pointer("/snapshot/targets")
-        .and_then(Value::as_array)
-        .is_some_and(|targets| {
-            targets
-                .iter()
-                .any(|entry| entry["id"].as_str() == Some(target))
-        })
+fn snapshot_has_target(snapshot: &AgentDebugUiSnapshot, target: &str) -> bool {
+    snapshot.targets.iter().any(|entry| entry.id == target)
 }
 
 fn startup_evidence(session: &Session) -> Result<Value> {
@@ -329,16 +325,14 @@ fn startup_evidence(session: &Session) -> Result<Value> {
     }))
 }
 
-fn act(session: &Session, request: Value) -> Result<Value> {
-    let command = request
-        .get("command")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let response = session.request(&request)?;
-    if let Err(error) = require_ok(&response, command) {
-        let state = session
-            .request(&serde_json::json!({ "command": "ui-snapshot" }))
-            .ok();
+fn act(session: &Session, request: &AgentDebugRequest) -> Result<AgentDebugResponse> {
+    let command = serde_json::to_value(request)
+        .ok()
+        .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| String::from("unknown"));
+    let response = session.send(request)?;
+    if let Err(error) = require_ok(&response, &command) {
+        let state = session.send(&AgentDebugRequest::UiSnapshot).ok();
         let _ = std::fs::write(
             session.run_dir.join("ui-failure.json"),
             serde_json::to_vec_pretty(
@@ -352,10 +346,9 @@ fn act(session: &Session, request: Value) -> Result<Value> {
     Ok(response)
 }
 
-fn duration_ms(response: &Value, label: &str) -> Result<f64> {
+fn duration_ms(response: &AgentDebugResponse, label: &str) -> Result<f64> {
     response
-        .get("durationMs")
-        .and_then(Value::as_f64)
+        .duration_ms
         .filter(|duration| duration.is_finite() && *duration >= 0.0)
         .ok_or_else(|| XtaskError::failure("performance_duration_missing", label))
 }
@@ -500,12 +493,11 @@ mod tests {
     #[test]
     fn frame_duration_rejects_invalid_measurements() {
         assert_eq!(
-            duration_ms(&serde_json::json!({ "durationMs": 0.0 }), "frame").unwrap(),
+            duration_ms(&AgentDebugResponse::ok().with_duration_ms(0.0), "frame").unwrap(),
             0.0
         );
-        assert!(duration_ms(&serde_json::json!({ "durationMs": -1.0 }), "frame").is_err());
-        assert!(duration_ms(&serde_json::json!({ "durationMs": null }), "frame").is_err());
-        assert!(duration_ms(&serde_json::json!({}), "frame").is_err());
+        assert!(duration_ms(&AgentDebugResponse::ok().with_duration_ms(-1.0), "frame").is_err());
+        assert!(duration_ms(&AgentDebugResponse::ok(), "frame").is_err());
     }
 
     #[test]
@@ -520,14 +512,15 @@ mod tests {
 
     #[test]
     fn snapshot_has_target_detects_inspector_visibility() {
-        let with_inspector = serde_json::json!({
-            "ok": true,
-            "snapshot": {
-                "targets": [
-                    { "id": "lilia.task-session.inspector", "kind": "panel" }
-                ]
-            }
-        });
+        let with_inspector = AgentDebugUiSnapshot {
+            targets: vec![crate::agent_debug::contracts::AgentDebugSnapshotTarget {
+                id: String::from("lilia.task-session.inspector"),
+                kind: crate::agent_debug::contracts::AgentDebugTargetKind::Panel,
+                visible: true,
+                enabled: true,
+                node_id: None,
+            }],
+        };
         assert!(snapshot_has_target(
             &with_inspector,
             "lilia.task-session.inspector"

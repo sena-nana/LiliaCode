@@ -1,4 +1,5 @@
 pub mod ask_user;
+pub mod attachments;
 pub mod automation_service;
 pub mod compact;
 pub mod context_cache;
@@ -14,12 +15,20 @@ pub mod runtime;
 pub mod session_store;
 pub mod subagent;
 pub mod task_bridge;
+pub mod terminal;
+pub mod timeline_projection;
 pub mod trajectory;
 
 pub use ask_user::{
     ASK_USER_TOOL_NAME, AskUserAnswer, AskUserForm, AskUserOption, AskUserQuestion,
     AskUserResponsePayload, ask_user_tool_descriptor, build_ask_user_resolution,
     cancel_interaction_resolution, parse_ask_user_form, pending_interactions_from_events,
+};
+pub use attachments::{
+    ATTACHMENT_HEADER_SNIFF_BYTES, MAX_ATTACHMENT_BYTES, PreparedChatAttachment,
+    attachments_dir, attachments_to_content_parts, detect_image_dimensions_from_header,
+    detect_mime_type_from_header, format_attachment_size, format_prompt_with_attachments,
+    prepare_clipboard_image_attachment, prepare_file_attachment, read_header_magic_bytes,
 };
 pub use automation_service::{
     AutomationExecutionOutput, AutomationRunRecord, AutomationService, AutomationSpec,
@@ -144,6 +153,12 @@ pub use subagent::{
     project_subagent_tree,
 };
 pub use task_bridge::{LiliaTaskBridge, PreparedTaskTurn};
+pub use terminal::{
+    DEFAULT_TERMINAL_SCROLLBACK_ROWS, LiliaPtyTerminalService, TerminalEmulator,
+    TerminalWakeupEvent, TerminalWakeupSink, TerminalWakeupSubscription,
+    clamp_terminal_dimensions, parse_ansi_to_grid_snapshot,
+};
+pub use timeline_projection::{TimelineStepKind, project_trajectory_to_timeline_events};
 pub use trajectory::{LiliaTrajectoryView, pending_approvals_from_events};
 
 #[cfg(test)]

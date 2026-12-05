@@ -76,6 +76,20 @@ impl LiliaTrajectoryView {
     ) -> Vec<AgentMessage> {
         derive_model_messages(events, turn_id, transcript)
     }
+
+    pub fn project_timeline_events(
+        &self,
+        task_id: &lilia_contracts::TaskId,
+        agent_session: &lilia_contracts::AgentSessionRef,
+        messages: &[AgentMessage],
+    ) -> Vec<lilia_contracts::TimelineProjectionEvent> {
+        crate::timeline_projection::project_trajectory_to_timeline_events(
+            task_id,
+            agent_session,
+            messages,
+            Some(self),
+        )
+    }
 }
 
 /// Extracts unresolved [`PermissionRequest`]s when the latest turn state is `waiting_approval`.
