@@ -19,6 +19,14 @@ pub const PAIRING_URI_HOST: &str = "pair";
 /// Default display name for a PC remote host when no custom name is configured.
 pub const DEFAULT_PC_NAME: &str = "Lilia PC";
 
+/// Default LAN/service HTTP port used by the remote bridge and local service daemon.
+pub const DEFAULT_REMOTE_PORT: u16 = 41478;
+
+/// Returns [`DEFAULT_REMOTE_PORT`] for `#[serde(default = ...)]`.
+pub const fn default_remote_port() -> u16 {
+    DEFAULT_REMOTE_PORT
+}
+
 /// Default pairing ticket lifetime (10 minutes).
 pub const DEFAULT_PAIRING_TTL_MS: u64 = 600_000;
 
@@ -336,6 +344,8 @@ pub struct RemoteControlStatus {
     pub keep_awake_enabled: bool,
     #[serde(default)]
     pub require_hmac: bool,
+    #[serde(default = "default_remote_port")]
+    pub configured_port: u16,
     pub endpoint_id: String,
     pub paired_devices: Vec<PairedDeviceSummary>,
     pub active_pairing: Option<ActivePairingView>,

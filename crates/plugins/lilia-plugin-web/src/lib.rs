@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock};
 
 pub use error::WebError;
 pub use fetch::{
-    DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_MAX_FETCH_BYTES, WebFetchLimits, WebFetchRequest,
+    DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_MAX_FETCH_BYTES, WebCitation, WebFetchLimits, WebFetchRequest,
     WebFetchResult, fetch_url,
 };
 pub use html::{
@@ -901,8 +901,235 @@ mod tests {
         let out2 = res2.output.expect("out2");
         assert_eq!(out2["provider"], "tavily");
         assert_eq!(out2["results"][0]["title"], "After Hot Reload (Tavily)");
+        assert_eq!(out2["citations"][0]["title"], "After Hot Reload (Tavily)");
+        assert_eq!(out2["citations"][0]["url"], "https://example.org/after");
 
         stop.store(true, Ordering::Release);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn auto_mode_honors_endpoint_override_falls_through_on_429_tries_ddg_lite_and_emits_citations() {
+        let (base_url, stop, handle) = start_test_http_server(|method, target, _headers, _body| {
+            if target.starts_with("/rate-limited") && method == "POST" {
+                (429, "application/json".into(), r#"{"error":"rate limited"}"#.into(), vec![])
+            } else if target.starts_with("/rate-limited") && method == "GET" {
+                // Brave endpoint also returns 429 -> should fall through to Exa or keyless
+                (429, "application/json".into(), r#"{"error":"brave 429"}"#.into(), vec![])
+            } else if target.starts_with("/tavily-override") && method == "POST" {
+                let resp = json!({
+                    "results": [{
+                        "title": "Tavily Override Hit",
+                        "url": "https://example.org/tavily-override",
+                        "content": "Custom proxy snippet"
+                    }]
+                })
+                .to_string();
+                (200, "application/json".into(), resp, vec![])
+            } else if target.starts_with("/ddg-err") {
+                (503, "text/plain".into(), "ddg html down".into(), vec![])
+            } else if target.starts_with("/ddg-lite") {
+                let html = r#"
+                    <table>
+                      <tr><td><a class="result-link" href="https://lite.example.org/rust">Lite Rust Guide</a></td></tr>
+                      <tr><td class="result-snippet">Served by DuckDuckGo Lite fallback</td></tr>
+                    </table>
+                "#;
+                (200, "text/html".into(), html.into(), vec![])
+            } else if target.starts_with("/wiki") {
+                let resp = json!({
+                    "query": {
+                        "search": [{
+                            "title": "Fallback Wiki",
+                            "snippet": "Should not reach wiki when DDG Lite succeeds"
+                        }]
+                    }
+                })
+                .to_string();
+                (200, "application/json".into(), resp, vec![])
+            } else if target.starts_with("/article") {
+                let html = "<html><head><title>Fetched Article</title></head><body><p>Structured citation content.</p></body></html>";
+                (200, "text/html".into(), html.into(), vec![])
+            } else {
+                (404, "text/plain".into(), "not found".into(), vec![])
+            }
+        });
+
+        // 1. Auto mode uses SearXNG endpoint_override without leaking paid API keys to SearXNG
+        let leaked_headers = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let leaked_srv = Arc::clone(&leaked_headers);
+        let (searx_base, searx_stop, searx_handle) =
+            start_test_http_server(move |method, target, headers, body| {
+                leaked_srv
+                    .lock()
+                    .unwrap()
+                    .push((format!("{method} {target}"), body.to_owned()));
+                assert!(
+                    !headers.contains_key("x-subscription-token")
+                        && !headers.contains_key("x-api-key")
+                        && !body.contains("t-key"),
+                    "paid API keys must never be sent to SearXNG endpoint_override"
+                );
+                let resp = json!({
+                    "results": [{
+                        "title": "SearXNG Auto Hit",
+                        "url": "https://example.org/searxng-auto",
+                        "content": "Safe SearXNG result"
+                    }]
+                })
+                .to_string();
+                (200, "application/json".into(), resp, vec![])
+            });
+        let creds_paid = Arc::new(
+            InMemoryWebCredentialResolver::new()
+                .with_secret("web.search.tavily", "t-key")
+                .with_secret("web.search.brave", "b-key")
+                .with_secret("web.search.exa", "e-key"),
+        );
+        let cfg_auto_searx = WebPluginConfig::new()
+            .with_credentials(creds_paid)
+            .with_search_config(WebSearchConfig {
+                provider: WebSearchProviderKind::Auto,
+                endpoint_override: Some(format!("{searx_base}/searxng")),
+                test_tavily_endpoint: Some(format!("{base_url}/rate-limited")),
+                test_brave_endpoint: Some(format!("{base_url}/rate-limited")),
+                ..WebSearchConfig::default()
+            })
+            .with_loopback_allowed_for_tests();
+        let out_searx = execute_tool_request(
+            &cfg_auto_searx,
+            &AgentToolExecuteRequest {
+                call_id: None,
+                name: WEB_SEARCH_TOOL_NAME.into(),
+                input: json!({ "query": "rust" }),
+                session_id: None,
+                approval: None,
+                context: None,
+                permission_mode: AgentPermissionMode::Ask,
+            },
+        )
+        .expect("auto mode falls through to searxng safely");
+        assert_eq!(out_searx["provider"], "searxng");
+        assert_eq!(out_searx["results"][0]["title"], "SearXNG Auto Hit");
+        searx_stop.store(true, Ordering::Release);
+        let _ = searx_handle.join();
+
+        // Explicit SearXNG respects caller's strict SsrfPolicy (rejects loopback)
+        let strict_searx_err = search_web(
+            &WebSearchRequest {
+                query: "rust".into(),
+                max_results: None,
+                provider: Some(WebSearchProviderKind::Searxng),
+            },
+            &WebSearchConfig {
+                provider: WebSearchProviderKind::Searxng,
+                endpoint_override: Some(format!("{base_url}/searxng")),
+                ..WebSearchConfig::default()
+            },
+            &InMemoryWebCredentialResolver::new(),
+            SsrfPolicy::strict(),
+        )
+        .unwrap_err();
+        assert_eq!(strict_searx_err.code(), "web.ssrf_blocked");
+
+        // 2. Auto mode falls through on 429 -> DDG HTML error -> DDG Lite (before Wikipedia!)
+        let creds_429 = Arc::new(
+            InMemoryWebCredentialResolver::new()
+                .with_secret("web.search.tavily", "t-key")
+                .with_secret("web.search.brave", "b-key"),
+        );
+        let cfg_fallthrough = WebPluginConfig::new()
+            .with_credentials(creds_429)
+            .with_search_config(WebSearchConfig {
+                provider: WebSearchProviderKind::Auto,
+                test_tavily_endpoint: Some(format!("{base_url}/rate-limited")),
+                test_brave_endpoint: Some(format!("{base_url}/rate-limited")),
+                test_fallback_ddg_endpoint: Some(format!("{base_url}/ddg-err")),
+                test_fallback_ddg_lite_endpoint: Some(format!("{base_url}/ddg-lite")),
+                test_fallback_wiki_endpoint: Some(format!("{base_url}/wiki")),
+                ..WebSearchConfig::default()
+            })
+            .with_loopback_allowed_for_tests();
+        let out_lite = execute_tool_request(
+            &cfg_fallthrough,
+            &AgentToolExecuteRequest {
+                call_id: None,
+                name: WEB_SEARCH_TOOL_NAME.into(),
+                input: json!({ "query": "rust" }),
+                session_id: None,
+                approval: None,
+                context: None,
+                permission_mode: AgentPermissionMode::Ask,
+            },
+        )
+        .expect("auto falls through 429 -> ddg lite");
+        assert_eq!(out_lite["provider"], "duckduckgo");
+        assert_eq!(out_lite["results"][0]["title"], "Lite Rust Guide");
+        assert_eq!(
+            out_lite["citations"][0]["url"],
+            "https://lite.example.org/rust"
+        );
+
+        // 3. web_fetch attaches structured citations
+        let fetched = execute_tool_request(
+            &cfg_fallthrough,
+            &AgentToolExecuteRequest {
+                call_id: None,
+                name: WEB_FETCH_TOOL_NAME.into(),
+                input: json!({ "url": format!("{base_url}/article") }),
+                session_id: None,
+                approval: None,
+                context: None,
+                permission_mode: AgentPermissionMode::Ask,
+            },
+        )
+        .expect("web_fetch succeeds");
+        assert_eq!(fetched["citations"][0]["title"], "Fetched Article");
+        assert_eq!(
+            fetched["citations"][0]["url"],
+            format!("{base_url}/article")
+        );
+        assert!(
+            fetched["citations"][0]["snippet"]
+                .as_str()
+                .unwrap()
+                .contains("Structured citation content")
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn ddg_parser_ignores_style_script_and_picks_earliest_closing_snippet_tag() {
+        let html = r#"
+        <html>
+        <head>
+          <style>.result__a { color: blue; } .result__snippet { font-size: 12px; }</style>
+          <script>const x = "result__a";</script>
+        </head>
+        <body>
+          <nav><a href="/home">Nav</a></nav>
+          <article class="result__a">Fake non-anchor</article>
+          <div class="result">
+            <a class="result__a" href="https://example.com/one">First Result</a>
+            <div class="result__snippet">Snippet inside div</div>
+            <a class="other" href="https://example.com/other">Trailing link</a>
+          </div>
+          <div class="result">
+            <a class="result__a" href="https://example.com/two">Second Result</a>
+            <p class="result__snippet">Paragraph snippet</p>
+            <span>Noise</span>
+          </div>
+        </body>
+        </html>"#;
+        let hits = parse_duckduckgo_html(html, 5);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "First Result");
+        assert_eq!(hits[0].url, "https://example.com/one");
+        assert_eq!(hits[0].snippet, "Snippet inside div");
+        assert_eq!(hits[1].title, "Second Result");
+        assert_eq!(hits[1].url, "https://example.com/two");
+        assert_eq!(hits[1].snippet, "Paragraph snippet");
     }
 }

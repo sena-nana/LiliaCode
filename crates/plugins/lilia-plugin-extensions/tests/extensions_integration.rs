@@ -761,3 +761,685 @@ fn hooks_post_tool_use_failure_pre_tool_use_ask_and_scoped_message_buffer_work()
         vec!["sub-b notice"]
     );
 }
+
+#[test]
+fn skill_frontmatter_preservation_disabled_toggle_warnings_scoped_delete_and_policy_work() {
+    use lilia_plugin_extensions::{
+        create_global_skill, delete_skill, load_skills_config, save_skill, set_skill_enabled,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+
+    // 1. Write a global skill with allowed-tools, command, and custom frontmatter keys
+    let global_skill_dir = home.join("skills").join("reviewer");
+    fs::create_dir_all(&global_skill_dir).unwrap();
+    fs::write(
+        global_skill_dir.join("SKILL.md"),
+        "---\nname: reviewer\ndescription: Initial desc\ncommand: /rev\nallowed-tools:\n  - workspace.read_file\n  - coding.*\ncustom_tag: security-v2\n---\n\nInitial instructions\n",
+    )
+    .unwrap();
+
+    // Editing via create_global_skill preserves allowed-tools, command, and custom_tag
+    let updated = create_global_skill(&home, "reviewer", "Updated desc", "Updated body")
+        .expect("update global skill");
+    assert_eq!(updated.description, "Updated desc");
+    assert_eq!(updated.slash_command, "/rev");
+    assert_eq!(
+        updated.allowed_tools,
+        vec!["workspace.read_file".to_owned(), "coding.*".to_owned()]
+    );
+    assert_eq!(
+        updated.metadata.get("custom_tag").map(String::as_str),
+        Some("security-v2")
+    );
+
+    // 2. Malformed SKILL.md emits parse warnings instead of silently disappearing
+    let broken_dir = ws.join(".lilia").join("skills").join("broken");
+    fs::create_dir_all(&broken_dir).unwrap();
+    fs::write(broken_dir.join("SKILL.md"), "no frontmatter here").unwrap();
+
+    // Also add a valid workspace skill
+    let ws_skill = save_skill(
+        Some(&home),
+        Some(&ws),
+        SkillScope::Workspace,
+        "ws-only",
+        "Workspace skill",
+        "Run workspace audit",
+        Some(&["workspace.read_file".to_owned()]),
+        None,
+    )
+    .expect("save workspace skill");
+    assert_eq!(ws_skill.scope, SkillScope::Workspace);
+
+    let report = SkillRegistry::discover_with_report(Some(&home), Some(&ws)).expect("discover");
+    assert_eq!(report.warnings.len(), 1);
+    assert_eq!(report.warnings[0].scope, SkillScope::Workspace);
+    assert!(report.warnings[0].path.ends_with("SKILL.md"));
+    assert_eq!(report.registry.len(), 2);
+
+    // 3. Active skill allowed-tools policy enforcement helper
+    let policy = report
+        .registry
+        .active_allowed_tools_policy(&["reviewer".to_owned(), "ws-only".to_owned()]);
+    assert!(policy.restricted);
+    assert!(policy.allows_tool("workspace.read_file"));
+    assert!(!policy.allows_tool("workspace.write_file"));
+    assert!(
+        report
+            .registry
+            .enforce_active_skills_tool(&["reviewer".to_owned()], "coding.get_diff")
+            .is_ok()
+    );
+    assert!(
+        report
+            .registry
+            .enforce_active_skills_tool(&["reviewer".to_owned()], "terminal.exec")
+            .is_err()
+    );
+
+    // 4. disabled_skills persisted toggle in $LILIA_HOME/config/skills.json
+    let cfg = set_skill_enabled(&home, "reviewer", false).expect("disable reviewer");
+    assert_eq!(cfg.disabled_skills, vec!["reviewer".to_owned()]);
+    assert_eq!(
+        load_skills_config(&home).unwrap().disabled_skills,
+        vec!["reviewer".to_owned()]
+    );
+    let report_after_disable =
+        SkillRegistry::discover_with_report(Some(&home), Some(&ws)).expect("discover disabled");
+    assert!(report_after_disable.registry.get("reviewer").is_none());
+    assert!(report_after_disable.registry.get("ws-only").is_some());
+    assert!(
+        report_after_disable
+            .all_skills
+            .iter()
+            .any(|s| s.name == "reviewer" && !s.enabled)
+    );
+
+    // Re-enable
+    set_skill_enabled(&home, "reviewer", true).expect("re-enable reviewer");
+    assert!(
+        SkillRegistry::discover(Some(&home), Some(&ws))
+            .unwrap()
+            .get("reviewer")
+            .is_some()
+    );
+
+    // 5. Explicitly scope-qualified deletion does not delete wrong scope
+    assert!(
+        !delete_skill(Some(&home), Some(&ws), SkillScope::Global, "ws-only")
+            .expect("global delete of workspace skill is false")
+    );
+    assert!(
+        SkillRegistry::discover(Some(&home), Some(&ws))
+            .unwrap()
+            .get("ws-only")
+            .is_some()
+    );
+    assert!(
+        delete_skill(Some(&home), Some(&ws), SkillScope::Workspace, "ws-only")
+            .expect("workspace delete removes ws-only")
+    );
+    assert!(
+        SkillRegistry::discover(Some(&home), Some(&ws))
+            .unwrap()
+            .get("ws-only")
+            .is_none()
+    );
+}
+
+#[test]
+fn hooks_extended_events_claude_settings_import_dry_run_and_scope_change_work() {
+    use lilia_plugin_extensions::{
+        HookConfigStore, HookPayload, import_claude_settings_hooks, test_hook_dry_run,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    let scripts = dir.path().join("scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    fs::create_dir_all(ws.join(".claude")).unwrap();
+
+    let (cmd, args) = write_hook_script(
+        &scripts,
+        "new_events_hook",
+        r#"{"decision":"allow","injected_message":"event-ok"}"#,
+    );
+    let cmd_str = if args.is_empty() {
+        cmd.clone()
+    } else {
+        format!(
+            "{} {}",
+            cmd,
+            args.iter()
+                .map(|a| if a.contains(' ') {
+                    format!("\"{a}\"")
+                } else {
+                    a.clone()
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    };
+
+    // 1. .claude/settings.json discovery & import including new lifecycle events
+    let claude_settings_path = ws.join(".claude").join("settings.json");
+    fs::write(
+        &claude_settings_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "hooks": {
+                "UserPromptSubmit": [{
+                    "hooks": [{ "type": "command", "command": cmd_str }]
+                }],
+                "PermissionRequest": [{
+                    "matcher": "terminal.*",
+                    "hooks": [{ "type": "command", "command": cmd_str }]
+                }],
+                "SubagentStart": [{
+                    "hooks": [{ "type": "command", "command": cmd_str }]
+                }],
+                "SubagentStop": [{
+                    "hooks": [{ "type": "command", "command": cmd_str }]
+                }],
+                "Stop": [{
+                    "hooks": [{ "type": "command", "command": cmd_str }]
+                }],
+                "Notification": [{
+                    "hooks": [{ "type": "command", "command": cmd_str }]
+                }],
+                "PreCompact": [{
+                    "hooks": [{ "type": "command", "command": cmd_str }]
+                }]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let imported = import_claude_settings_hooks(&claude_settings_path, HookScope::Project)
+        .expect("import claude settings");
+    assert_eq!(imported.len(), 7);
+
+    let store = HookConfigStore::new(&home, Some(ws.clone()));
+    let merged = store.load_merged().expect("load merged with .claude/settings.json");
+    assert_eq!(merged.len(), 7);
+
+    let engine = HookEngine::from_store(&store).expect("engine from store");
+    assert_eq!(
+        engine
+            .run_user_prompt_submit(Some("s1"), Some("t1"), "hi")
+            .unwrap()
+            .injected_messages,
+        vec!["event-ok"]
+    );
+    assert_eq!(
+        engine
+            .run_permission_request(Some("s1"), Some("t1"), "terminal.exec", serde_json::json!({}))
+            .unwrap()
+            .injected_messages,
+        vec!["event-ok"]
+    );
+    assert_eq!(
+        engine
+            .run_subagent_start(Some("s1"), "sub-1", serde_json::json!({}))
+            .unwrap()
+            .injected_messages,
+        vec!["event-ok"]
+    );
+    assert_eq!(
+        engine
+            .run_subagent_stop(Some("s1"), "sub-1", serde_json::json!({}))
+            .unwrap()
+            .injected_messages,
+        vec!["event-ok"]
+    );
+    assert_eq!(
+        engine
+            .run_stop(Some("s1"), Some("t1"), serde_json::json!({}))
+            .unwrap()
+            .injected_messages,
+        vec!["event-ok"]
+    );
+    assert_eq!(
+        engine
+            .run_notification(Some("s1"), "ping")
+            .unwrap()
+            .injected_messages,
+        vec!["event-ok"]
+    );
+    assert_eq!(
+        engine
+            .run_pre_compact(Some("s1"), serde_json::json!({}))
+            .unwrap()
+            .injected_messages,
+        vec!["event-ok"]
+    );
+
+    // 2. test_hook_dry_run preview & live execution
+    let perm_rule = imported
+        .iter()
+        .find(|r| r.event == HookEvent::PermissionRequest)
+        .unwrap();
+    let sample_payload = HookPayload {
+        event: HookEvent::PermissionRequest,
+        session_id: Some("s1".into()),
+        turn_id: Some("t1".into()),
+        tool_name: Some("terminal.exec".into()),
+        tool_input: Some(serde_json::json!({"command":"ls"})),
+        tool_output: None,
+        workspace_root: Some(ws.to_string_lossy().into_owned()),
+        metadata: serde_json::json!({}),
+    };
+    let preview =
+        test_hook_dry_run(perm_rule, &sample_payload, Some(&ws), false).expect("dry run preview");
+    assert!(preview.valid && preview.matched && !preview.executed);
+    let executed =
+        test_hook_dry_run(perm_rule, &sample_payload, Some(&ws), true).expect("dry run exec");
+    assert!(executed.executed);
+    assert_eq!(executed.decision, Some(HookDecisionKind::Allow));
+    assert_eq!(executed.injected_message.as_deref(), Some("event-ok"));
+
+    // 3. Scope change on edit removes cleanly from old scope
+    let rule = HookRule {
+        id: "movable-hook".into(),
+        event: HookEvent::Stop,
+        matcher: None,
+        matcher_kind: HookMatcherKind::Glob,
+        command: cmd,
+        args,
+        timeout_ms: 5_000,
+        enabled: true,
+        env: BTreeMap::new(),
+        cwd: None,
+        scope: HookScope::Global,
+    };
+    store.upsert_hook(HookScope::Global, rule.clone()).unwrap();
+    assert!(
+        store
+            .load_scope(HookScope::Global)
+            .unwrap()
+            .iter()
+            .any(|r| r.id == "movable-hook")
+    );
+
+    store
+        .upsert_hook_with_previous_scope(
+            Some(HookScope::Global),
+            Some("movable-hook"),
+            HookScope::Project,
+            rule,
+        )
+        .expect("move hook from global to project");
+    assert!(
+        !store
+            .load_scope(HookScope::Global)
+            .unwrap()
+            .iter()
+            .any(|r| r.id == "movable-hook")
+    );
+    assert!(
+        store
+            .load_scope(HookScope::Project)
+            .unwrap()
+            .iter()
+            .any(|r| r.id == "movable-hook")
+    );
+}
+
+#[test]
+fn skill_frontmatter_roundtrip_source_dir_preservation_disabled_filter_and_policy_intersection() {
+    use lilia_plugin_extensions::{parse_skill_markdown, save_skill};
+
+    let dir = tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+
+    // 1. Create a workspace skill inside `.agents/skills/agent-skill/SKILL.md` with multiline `|`/`|+`/`>+`
+    //    blocks, blank lines, relative indentation, and escaped `\\n`.
+    let agent_skill_dir = ws.join(".agents/skills/agent-skill");
+    fs::create_dir_all(&agent_skill_dir).unwrap();
+    let agent_skill_path = agent_skill_dir.join("SKILL.md");
+    fs::write(
+        &agent_skill_path,
+        concat!(
+            "---\n",
+            "name: agent-skill\n",
+            "description: \"Line one\\nLiteral\\\\nTwo\"\n",
+            "command: /agentcmd\n",
+            "notes: |+\n",
+            "  first line\n",
+            "\n",
+            "    indented line\n",
+            "\n",
+            "summary: >+\n",
+            "  alpha\n",
+            "  beta\n",
+            "\n",
+            "  gamma\n",
+            "overridable_block: |\n",
+            "  old child line 1\n",
+            "  old child line 2\n",
+            "overridable_list:\n",
+            "  - old_a\n",
+            "  - old_b\n",
+            "---\n",
+            "Original body.\n",
+        ),
+    )
+    .unwrap();
+
+    let parsed = parse_skill_markdown(
+        &agent_skill_path,
+        &fs::read_to_string(&agent_skill_path).unwrap(),
+        SkillScope::Workspace,
+    )
+    .expect("parse complex YAML frontmatter");
+    assert_eq!(parsed.description, "Line one\nLiteral\\nTwo");
+    assert_eq!(
+        parsed.metadata.get("notes").map(String::as_str),
+        Some("first line\n\n  indented line\n\n")
+    );
+    assert_eq!(
+        parsed.metadata.get("summary").map(String::as_str),
+        Some("alpha beta\ngamma\n")
+    );
+
+    // Override `overridable_block` and `overridable_list` with multiline + YAML metacharacters,
+    // editing the `.agents/skills` file in-place (not creating a shadowed `.lilia/skills` copy).
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "overridable_block".to_owned(),
+        "new: line1\nnew # line2".to_owned(),
+    );
+    overrides.insert("overridable_list".to_owned(), "single [value]".to_owned());
+    let saved = save_skill(
+        Some(&home),
+        Some(&ws),
+        SkillScope::Workspace,
+        "agent-skill",
+        "Updated: desc #1\nsecond line",
+        "Updated body.",
+        None,
+        Some(&overrides),
+    )
+    .expect("save updated .agents skill");
+    assert_eq!(saved.path, agent_skill_path);
+    assert!(!ws.join(".lilia/skills/agent-skill/SKILL.md").exists());
+
+    let raw_saved = fs::read_to_string(&agent_skill_path).unwrap();
+    assert!(!raw_saved.contains("old child line"));
+    assert!(!raw_saved.contains("old_a"));
+
+    let reloaded = SkillRegistry::discover(Some(&home), Some(&ws)).expect("rediscover");
+    let found = reloaded
+        .get("agentcmd")
+        .expect("match by slash_command");
+    assert_eq!(found.name, "agent-skill");
+    assert_eq!(found.description, "Updated: desc #1\nsecond line");
+    assert_eq!(
+        found.metadata.get("overridable_block").map(String::as_str),
+        Some("new: line1\nnew # line2")
+    );
+    assert_eq!(
+        found.metadata.get("overridable_list").map(String::as_str),
+        Some("single [value]")
+    );
+
+    // 2. SkillRegistry::from_skills filters `enabled == false` and matches name OR slash_command
+    let mut disabled = found.clone();
+    disabled.name = "disabled-skill".into();
+    disabled.slash_command = "/disabled-cmd".into();
+    disabled.enabled = false;
+
+    let mut broad = found.clone();
+    broad.name = "broad-skill".into();
+    broad.slash_command = "/broad".into();
+    broad.allowed_tools = vec!["workspace.*".into(), "coding.*".into()];
+
+    let mut narrow = found.clone();
+    narrow.name = "narrow-skill".into();
+    narrow.slash_command = "/narrow".into();
+    narrow.allowed_tools = vec!["*.read_file".into()];
+
+    let reg = SkillRegistry::from_skills(vec![disabled, broad, narrow]);
+    assert!(reg.get("disabled-skill").is_none());
+    assert!(reg.get("/disabled-cmd").is_none());
+    assert!(reg.get("/broad").is_some());
+
+    // Order-independent intersection of `["workspace.*", "coding.*"]` AND `["*.read_file"]`
+    let p_ab = reg.active_allowed_tools_policy(&["broad-skill".into(), "narrow-skill".into()]);
+    let p_ba = reg.active_allowed_tools_policy(&["narrow-skill".into(), "broad-skill".into()]);
+    for p in [&p_ab, &p_ba] {
+        assert!(p.restricted);
+        assert!(p.allows_tool("workspace.read_file"));
+        assert!(p.allows_tool("coding.read_file"));
+        assert!(!p.allows_tool("workspace.write_file"));
+        assert!(!p.allows_tool("terminal.read_file"));
+    }
+}
+
+#[test]
+fn hooks_dry_run_event_check_local_settings_ids_regex_and_decision_explicit_work() {
+    use lilia_plugin_extensions::{HookPayload, import_claude_settings_hooks, test_hook_dry_run};
+
+    let dir = tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    let scripts = dir.path().join("scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    fs::create_dir_all(ws.join(".claude")).unwrap();
+
+    let (empty_json_cmd, empty_json_args) =
+        write_hook_script(&scripts, "empty_json", r#"{"injected_message":"note-only"}"#);
+    let (explicit_perm_cmd, explicit_perm_args) = write_hook_script(
+        &scripts,
+        "explicit_perm",
+        r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"blocked by policy"}}"#,
+    );
+
+    let store = HookConfigStore::new(&home, Some(ws.clone()));
+
+    // 1. Validate & save new hook BEFORE removing old hook in upsert_hook_with_previous_scope
+    let valid_rule = HookRule {
+        id: "keep-me".into(),
+        event: HookEvent::PreToolUse,
+        matcher: Some("*".into()),
+        matcher_kind: HookMatcherKind::Glob,
+        command: empty_json_cmd.clone(),
+        args: empty_json_args.clone(),
+        timeout_ms: 5_000,
+        enabled: true,
+        env: BTreeMap::new(),
+        cwd: None,
+        scope: HookScope::Global,
+    };
+    store.upsert_hook(HookScope::Global, valid_rule.clone()).unwrap();
+    let invalid_replacement = HookRule {
+        id: "broken-new".into(),
+        command: "   ".into(), // invalid!
+        ..valid_rule.clone()
+    };
+    let err = store
+        .upsert_hook_with_previous_scope(
+            Some(HookScope::Global),
+            Some("keep-me"),
+            HookScope::Project,
+            invalid_replacement,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "extensions.invalid_hook_config");
+    assert!(
+        store
+            .load_scope(HookScope::Global)
+            .unwrap()
+            .iter()
+            .any(|r| r.id == "keep-me"),
+        "old hook must not be removed when new hook fails validation"
+    );
+
+    // 2. Distinguish .claude/settings.local.json vs .claude/settings.json IDs + regex matchers
+    let settings_json = ws.join(".claude/settings.json");
+    let settings_local_json = ws.join(".claude/settings.local.json");
+    let cmd_line = if empty_json_args.is_empty() {
+        empty_json_cmd.clone()
+    } else {
+        format!(
+            "{} {}",
+            empty_json_cmd,
+            empty_json_args
+                .iter()
+                .map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() })
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    };
+    fs::write(
+        &settings_json,
+        serde_json::to_string_pretty(&json!({
+            "hooks": {
+                "PreToolUse": [
+                    { "matcher": "Edit.*", "hooks": [{ "type": "command", "command": cmd_line }] },
+                    { "matcher": "mcp__.*", "hooks": [{ "type": "command", "command": cmd_line }] }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &settings_local_json,
+        serde_json::to_string_pretty(&json!({
+            "hooks": {
+                "PreToolUse": [
+                    { "matcher": "Bash\\(.*\\)", "hooks": [{ "type": "command", "command": cmd_line }] },
+                    { "matcher": "[EW]rite", "hooks": [{ "type": "command", "command": cmd_line }] }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let imported_shared = import_claude_settings_hooks(&settings_json, HookScope::Project).unwrap();
+    let imported_local =
+        import_claude_settings_hooks(&settings_local_json, HookScope::Project).unwrap();
+    assert_eq!(imported_shared.len(), 2);
+    assert_eq!(imported_local.len(), 2);
+    assert!(imported_shared.iter().all(|r| r.matcher_kind == HookMatcherKind::Regex));
+    assert!(imported_local.iter().all(|r| r.matcher_kind == HookMatcherKind::Regex));
+    assert!(imported_shared[0].matches(Some("EditFile")).unwrap());
+    assert!(imported_shared[1].matches(Some("mcp__github__create_issue")).unwrap());
+    assert!(imported_local[0].matches(Some("Bash(ls)")).unwrap());
+    assert!(imported_local[1].matches(Some("Write")).unwrap());
+    assert!(imported_local[1].matches(Some("Erite")).unwrap());
+    assert_ne!(imported_shared[0].id, imported_local[0].id);
+
+    let merged_proj = store.load_scope(HookScope::Project).unwrap();
+    assert_eq!(merged_proj.len(), 4);
+
+    // Toggle & remove external Claude settings hook cleanly
+    let local_id = imported_local[0].id.clone();
+    let disabled = store
+        .set_hook_enabled(HookScope::Project, &local_id, false)
+        .expect("disable external local claude hook");
+    assert!(!disabled.enabled);
+    assert!(
+        !store
+            .load_scope(HookScope::Project)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == local_id)
+            .unwrap()
+            .enabled
+    );
+    assert!(store.remove_hook(HookScope::Project, &local_id).unwrap());
+    assert!(
+        !store
+            .load_scope(HookScope::Project)
+            .unwrap()
+            .iter()
+            .any(|r| r.id == local_id)
+    );
+
+    // 3. test_hook_dry_run enforces normalized.event == payload.event
+    let post_rule = HookRule {
+        id: "post-only".into(),
+        event: HookEvent::PostToolUse,
+        matcher: Some("*".into()),
+        matcher_kind: HookMatcherKind::Glob,
+        command: empty_json_cmd.clone(),
+        args: empty_json_args.clone(),
+        timeout_ms: 5_000,
+        enabled: true,
+        env: BTreeMap::new(),
+        cwd: None,
+        scope: HookScope::Project,
+    };
+    let pre_payload = HookPayload {
+        event: HookEvent::PreToolUse,
+        session_id: None,
+        turn_id: None,
+        tool_name: Some("workspace.read_file".into()),
+        tool_input: None,
+        tool_output: None,
+        workspace_root: None,
+        metadata: json!({}),
+    };
+    let dry = test_hook_dry_run(&post_rule, &pre_payload, None, true).unwrap();
+    assert!(!dry.matched);
+    assert!(!dry.executed);
+
+    // 4. decision_explicit flag on HookExecutionOutcome & SingleHookResult
+    assert!(!lilia_plugin_extensions::HookExecutionOutcome::allow_empty().decision_explicit);
+    let implicit_engine = HookEngine::from_rules(
+        vec![HookRule {
+            id: "implicit-allow".into(),
+            event: HookEvent::PreToolUse,
+            matcher: Some("*".into()),
+            matcher_kind: HookMatcherKind::Glob,
+            command: empty_json_cmd,
+            args: empty_json_args,
+            timeout_ms: 5_000,
+            enabled: true,
+            env: BTreeMap::new(),
+            cwd: None,
+            scope: HookScope::Project,
+        }],
+        Some(ws.clone()),
+    )
+    .unwrap();
+    let implicit_out = implicit_engine
+        .run_pre_tool_use(None, None, "workspace.read_file", json!({}))
+        .unwrap();
+    assert_eq!(implicit_out.decision, HookDecisionKind::Allow);
+    assert!(!implicit_out.decision_explicit);
+    assert!(!implicit_out.hook_results[0].decision_explicit);
+
+    let explicit_engine = HookEngine::from_rules(
+        vec![HookRule {
+            id: "explicit-perm".into(),
+            event: HookEvent::PreToolUse,
+            matcher: Some("*".into()),
+            matcher_kind: HookMatcherKind::Glob,
+            command: explicit_perm_cmd,
+            args: explicit_perm_args,
+            timeout_ms: 5_000,
+            enabled: true,
+            env: BTreeMap::new(),
+            cwd: None,
+            scope: HookScope::Project,
+        }],
+        Some(ws),
+    )
+    .unwrap();
+    let explicit_out = explicit_engine
+        .run_pre_tool_use(None, None, "workspace.read_file", json!({}))
+        .unwrap();
+    assert_eq!(explicit_out.decision, HookDecisionKind::Deny);
+    assert!(explicit_out.decision_explicit);
+    assert!(explicit_out.hook_results[0].decision_explicit);
+    assert_eq!(explicit_out.reason.as_deref(), Some("blocked by policy"));
+}

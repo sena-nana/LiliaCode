@@ -34,6 +34,8 @@ pub struct WorkspacePluginConfig {
     pub max_search_file_bytes: usize,
     pub max_context_entries: usize,
     pub max_agents_excerpt_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lilia_home: Option<PathBuf>,
     #[serde(skip)]
     resolver: Option<Arc<dyn WorkspaceResolver>>,
 }
@@ -48,6 +50,7 @@ impl std::fmt::Debug for WorkspacePluginConfig {
             .field("max_search_file_bytes", &self.max_search_file_bytes)
             .field("max_context_entries", &self.max_context_entries)
             .field("max_agents_excerpt_bytes", &self.max_agents_excerpt_bytes)
+            .field("lilia_home", &self.lilia_home)
             .field("has_custom_resolver", &self.resolver.is_some())
             .finish()
     }
@@ -62,6 +65,7 @@ impl PartialEq for WorkspacePluginConfig {
             && self.max_search_file_bytes == other.max_search_file_bytes
             && self.max_context_entries == other.max_context_entries
             && self.max_agents_excerpt_bytes == other.max_agents_excerpt_bytes
+            && self.lilia_home == other.lilia_home
     }
 }
 
@@ -78,8 +82,14 @@ impl WorkspacePluginConfig {
             max_search_file_bytes: 512 * 1024,
             max_context_entries: 64,
             max_agents_excerpt_bytes: 12 * 1024,
+            lilia_home: None,
             resolver: None,
         }
+    }
+
+    pub fn with_lilia_home(mut self, lilia_home: impl Into<PathBuf>) -> Self {
+        self.lilia_home = Some(lilia_home.into());
+        self
     }
 
     pub fn with_resolver(mut self, resolver: Arc<dyn WorkspaceResolver>) -> Self {
@@ -643,7 +653,9 @@ mod tests {
         )
         .expect("write AGENTS.md");
 
-        let config = WorkspacePluginConfig::new(root.path()).with_max_agents_excerpt_bytes(24);
+        let config = WorkspacePluginConfig::new(root.path())
+            .with_max_agents_excerpt_bytes(24)
+            .with_lilia_home(root.path().join(".test-lilia-home"));
         let mut loaded = context_plugin(config).build();
         let mut runner = loaded.runners.pop().expect("context runner");
         assert_eq!(runner.descriptor().runner_id.as_str(), CONTEXT_PROVIDER_ID);
@@ -681,6 +693,7 @@ mod tests {
             serde_json::from_value(second.output.expect("output 2")).expect("decode result 2");
         assert_eq!(result1, result2);
         assert_eq!(result1.provider_id, CONTEXT_PROVIDER_ID);
+        assert_eq!(result1.placement, mutsuki_agent_contracts::ContextInjectionPlacement::Prefix);
         assert!(!result1.required);
         assert!(result1.summary.contains("- crates/"));
         assert!(result1.summary.contains("- Cargo.toml"));
@@ -690,11 +703,21 @@ mod tests {
             serde_json::from_value(first.events[0].payload["items"].clone()).expect("decode items");
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].item_id, "workspace:tree");
+        assert_eq!(
+            items[0].placement,
+            mutsuki_agent_contracts::ContextInjectionPlacement::Trailing
+        );
+        assert!(items[0].summary.contains("- crates/"));
+        assert!(items[0].summary.contains("- Cargo.toml"));
         assert_eq!(items[0].provenance.provider_id, CONTEXT_PROVIDER_ID);
         assert_eq!(items[0].provenance.source_kind, CONTEXT_SOURCE_PROVIDER);
         assert_eq!(items[0].provenance.source_id, "workspace:tree");
 
         assert_eq!(items[1].item_id, "workspace:agents_md");
+        assert_eq!(
+            items[1].placement,
+            mutsuki_agent_contracts::ContextInjectionPlacement::Prefix
+        );
         assert_eq!(items[1].provenance.provider_id, CONTEXT_PROVIDER_ID);
         assert_eq!(items[1].provenance.source_kind, CONTEXT_SOURCE_PROVIDER);
         assert_eq!(items[1].provenance.source_id, "AGENTS.md");
@@ -706,10 +729,15 @@ mod tests {
         fs::write(root.path().join("README.md"), "hello\n").expect("write README");
 
         let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
-        let config = WorkspacePluginConfig::new(root.path());
+        let config = WorkspacePluginConfig::new(root.path())
+            .with_lilia_home(root.path().join(".test-lilia-home"));
         let items = collect_context_items(&sandbox, &config, "7").expect("collect items");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].item_id, "workspace:tree");
+        assert_eq!(
+            items[0].placement,
+            mutsuki_agent_contracts::ContextInjectionPlacement::Trailing
+        );
         assert_eq!(items[0].provenance.source_version, "7");
     }
 
@@ -823,7 +851,8 @@ mod tests {
         )
         .expect("write rules.md");
 
-        let config = WorkspacePluginConfig::new(root.path());
+        let config = WorkspacePluginConfig::new(root.path())
+            .with_lilia_home(root.path().join(".test-lilia-home"));
         assert_eq!(config.max_agents_excerpt_bytes, 12 * 1024);
         let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
         let items = collect_context_items(&sandbox, &config, "1").expect("collect items");
@@ -836,6 +865,182 @@ mod tests {
                 "workspace:lilia_rules_md"
             ]
         );
+    }
+
+    #[test]
+    fn context_plugin_loads_global_dir_and_scoped_rules_and_keeps_prefix_stable_on_file_churn() {
+        let root = tempdir().expect("workspace tempdir");
+        let lilia_home = tempdir().expect("lilia_home tempdir");
+        fs::write(
+            lilia_home.path().join("rules.md"),
+            "# Global Rules\nUse cargo --locked.\n",
+        )
+        .expect("write global rules");
+
+        fs::create_dir_all(root.path().join(".claude/rules")).expect("create .claude/rules");
+        fs::create_dir_all(root.path().join(".lilia/rules")).expect("create .lilia/rules");
+        fs::create_dir_all(root.path().join("crates/sub")).expect("create crates/sub");
+        fs::write(root.path().join("AGENTS.md"), "# Root Agents\nRoot rule.\n")
+            .expect("write root AGENTS");
+        fs::write(
+            root.path().join(".claude/rules/style.md"),
+            "# Style\nKeep functions small.\n",
+        )
+        .expect("write claude style rule");
+        fs::write(
+            root.path().join(".lilia/rules/safety.md"),
+            "# Safety\nNo stubs.\n",
+        )
+        .expect("write lilia safety rule");
+        fs::write(
+            root.path().join("crates/sub/AGENTS.md"),
+            "# Subcrate\nRun subcrate tests.\n",
+        )
+        .expect("write scoped AGENTS");
+        fs::write(
+            root.path().join("crates/sub/CLAUDE.md"),
+            "# Subcrate Claude\nUse subcrate helpers.\n",
+        )
+        .expect("write scoped CLAUDE");
+
+        let config = WorkspacePluginConfig::new(root.path()).with_lilia_home(lilia_home.path());
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+        let items = collect_context_items(&sandbox, &config, "1").expect("collect items");
+
+        let tree_item = items
+            .iter()
+            .find(|i| i.item_id == "workspace:tree")
+            .expect("tree item");
+        assert_eq!(
+            tree_item.placement,
+            mutsuki_agent_contracts::ContextInjectionPlacement::Trailing
+        );
+
+        let expected_prefix_ids = [
+            "workspace:global_rules_md",
+            "workspace:agents_md",
+            "workspace:claude_rules:.claude/rules/style.md",
+            "workspace:lilia_rules:.lilia/rules/safety.md",
+            "workspace:scoped_rules:crates/sub/AGENTS.md",
+            "workspace:scoped_rules:crates/sub/CLAUDE.md",
+        ];
+        for id in expected_prefix_ids {
+            let item = items
+                .iter()
+                .find(|i| i.item_id == id)
+                .unwrap_or_else(|| panic!("missing rule item `{id}` in {items:?}"));
+            assert_eq!(
+                item.placement,
+                mutsuki_agent_contracts::ContextInjectionPlacement::Prefix
+            );
+        }
+
+        // Verify runner Prefix output stays byte-identical when top-level files are created/deleted.
+        let mut loaded = context_plugin(config).build();
+        let mut runner = loaded.runners.pop().expect("context runner");
+        let req = ContextProviderRequest {
+            session_id: "sess-kv".into(),
+            turn_id: "turn-1".into(),
+            provider_id: CONTEXT_PROVIDER_ID.into(),
+            input: Value::Null,
+            query: None,
+        };
+        let res1: ContextProviderResult = serde_json::from_value(
+            run_single_task(
+                &mut runner,
+                Task::new(
+                    "ctx-kv-1",
+                    AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL,
+                    serde_json::to_value(&req).unwrap(),
+                ),
+            )
+            .expect("run 1")
+            .output
+            .unwrap(),
+        )
+        .unwrap();
+
+        fs::write(root.path().join("ephemeral_file.txt"), "new file\n").expect("create file");
+        let res2: ContextProviderResult = serde_json::from_value(
+            run_single_task(
+                &mut runner,
+                Task::new(
+                    "ctx-kv-2",
+                    AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL,
+                    serde_json::to_value(&req).unwrap(),
+                ),
+            )
+            .expect("run 2")
+            .output
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Verify runner emits both Prefix rules and Trailing workspace tree, keeping the Prefix rules portion stable.
+        assert_eq!(
+            res1.placement,
+            mutsuki_agent_contracts::ContextInjectionPlacement::Prefix
+        );
+        assert!(res1.summary.contains("Global Rule"));
+        assert!(res2.summary.contains("Global Rule"));
+        assert!(res2.summary.contains("ephemeral_file.txt"));
+        assert!(!res1.summary.contains("ephemeral_file.txt"));
+    }
+
+    #[test]
+    fn context_plugin_preserves_truncated_cjk_global_rules_without_dropping() {
+        let root = tempdir().expect("workspace tempdir");
+        fs::write(root.path().join("README.md"), "hello\n").expect("write README");
+        let lilia_home = tempdir().expect("lilia home tempdir");
+        // Write >16 KiB of 3-byte CJK characters so truncation lands mid-codepoint unless valid_up_to is used.
+        let cjk_payload = "中文规则".repeat(2000);
+        assert!(cjk_payload.len() > 16 * 1024);
+        fs::write(lilia_home.path().join("rules.md"), &cjk_payload).expect("write cjk rules");
+
+        let config = WorkspacePluginConfig::new(root.path()).with_lilia_home(lilia_home.path());
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+        let items = collect_context_items(&sandbox, &config, "1").expect("collect items");
+        let global = items
+            .iter()
+            .find(|i| i.item_id == "workspace:global_rules_md")
+            .expect("truncated CJK global rules.md must be preserved");
+        assert!(global.summary.contains("中文规则"));
+    }
+
+    #[test]
+    fn context_plugin_emits_trailing_when_only_workspace_tree_exists() {
+        let root = tempdir().expect("workspace tempdir");
+        fs::write(root.path().join("README.md"), "hello\n").expect("write README");
+        let config = WorkspacePluginConfig::new(root.path())
+            .with_lilia_home(root.path().join(".test-lilia-home"));
+        let mut loaded = context_plugin(config).build();
+        let mut runner = loaded.runners.pop().expect("context runner");
+        let req = ContextProviderRequest {
+            session_id: "sess-tree".into(),
+            turn_id: "turn-1".into(),
+            provider_id: CONTEXT_PROVIDER_ID.into(),
+            input: Value::Null,
+            query: None,
+        };
+        let res: ContextProviderResult = serde_json::from_value(
+            run_single_task(
+                &mut runner,
+                Task::new(
+                    "ctx-tree-1",
+                    AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL,
+                    serde_json::to_value(&req).unwrap(),
+                ),
+            )
+            .expect("run")
+            .output
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            res.placement,
+            mutsuki_agent_contracts::ContextInjectionPlacement::Trailing
+        );
+        assert!(res.summary.contains("- README.md"));
     }
 
     #[test]

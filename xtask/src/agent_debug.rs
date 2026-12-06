@@ -525,15 +525,61 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
         .ok_or_else(|| XtaskError::failure("agent_debug_missing_observation", "new-task"))?;
     let task_count = task_obs.task_count;
     let project_count = task_obs.project_count;
-    if task_count < 1 || project_count < 1 {
+    if task_count < 1 {
         return Err(XtaskError::failure(
             "agent_debug_new_task_failed",
             format!(
-                "expected taskCount >= 1 and projectCount >= 1, got taskCount={task_count}, projectCount={project_count}"
+                "expected taskCount >= 1, got taskCount={task_count}, projectCount={project_count}"
             ),
         ));
     }
     write_value(&session.run_dir.join("task-created.json"), &task_created)?;
+
+    // 2b) Open a local project directory explicitly via lilia.workbench.open-project
+    let sample_project = session.run_dir.join("sample-project");
+    std::fs::create_dir_all(&sample_project).map_err(|err| {
+        XtaskError::failure(
+            "agent_debug_sample_project_failed",
+            format!("failed creating sample project dir: {err}"),
+        )
+    })?;
+    std::fs::write(sample_project.join("README.md"), "# Sample Project\n").map_err(|err| {
+        XtaskError::failure(
+            "agent_debug_sample_project_failed",
+            format!("failed writing sample project README.md: {err}"),
+        )
+    })?;
+    let open_project_reply = session.send(&AgentDebugRequest::UiClick {
+        target_id: String::from("lilia.status-bar.project-open"),
+        path: Some(sample_project.display().to_string()),
+    })?;
+    require_ok(&open_project_reply, "ui_click lilia.status-bar.project-open")?;
+    let project_deadline = Instant::now() + Duration::from_secs(5);
+    let mut project_opened_reply = open_project_reply;
+    while project_opened_reply
+        .observation
+        .as_ref()
+        .is_none_or(|obs| obs.project_count < 1)
+    {
+        if Instant::now() >= project_deadline {
+            let observed = project_opened_reply
+                .observation
+                .as_ref()
+                .map(|obs| obs.project_count)
+                .unwrap_or(0);
+            return Err(XtaskError::failure(
+                "agent_debug_open_project_failed",
+                format!("expected projectCount >= 1 after opening project, got {observed}"),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        project_opened_reply = session.send(&AgentDebugRequest::Observe)?;
+        require_ok(&project_opened_reply, "observe after open-project")?;
+    }
+    write_value(
+        &session.run_dir.join("project-opened.json"),
+        &project_opened_reply,
+    )?;
 
     // 3) Switch modes Code -> Creator -> Standard via real composer mode menu
     let mut mode_steps = Vec::new();

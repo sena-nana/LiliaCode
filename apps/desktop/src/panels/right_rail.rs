@@ -1,18 +1,18 @@
 use std::sync::Arc;
 
-use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
     IntoView, Store, StoreList, StorePath, computed, divider, dynamic, heading_row, heading_tools,
     status_badge, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Icon, IconButton, IconGlyph, LengthSpec, OverflowSpec, SemanticColorRole,
-    Stack, StatusTone, Text,
+    Activate, AlignSpec, Button, Card, ControlSize, Icon, IconButton, IconGlyph, LengthSpec,
+    OverflowSpec, SemanticColorRole, SplitPane, SplitPaneModel, Stack, StatusTone, Text,
 };
-use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::{RadiusTier, SpacingStep, TextWeight, TypeRole};
+use nana_ui::{ButtonKind, CardKind, SplitAxis};
 
-use crate::messages::{CodingMsg, ShellMsg};
+use crate::messages::{CodingMsg, DesktopMessage, ShellMsg, TerminalBrowserMsg};
 use crate::panels::{
     build_browser_view, build_diff_view, build_files_view, build_subagents_view,
     build_terminal_view,
@@ -23,28 +23,198 @@ use crate::store::{
 };
 use crate::target_ids::{self, bind_target};
 
+fn build_tab_body(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> impl IntoView {
+    match tab {
+        WorkbenchTab::Diff => build_diff_view(store).into_any(),
+        WorkbenchTab::Files => build_files_view(store).into_any(),
+        WorkbenchTab::Terminal => build_terminal_view(store).into_any(),
+        WorkbenchTab::Subagents => build_subagents_view(store).into_any(),
+        WorkbenchTab::Browser => build_browser_view(store).into_any(),
+        WorkbenchTab::Conversation | WorkbenchTab::Settings => build_diff_view(store).into_any(),
+    }
+}
+
 pub fn build_right_rail(store: Store<WorkbenchStore>) -> impl IntoView {
     let content = dynamic(
-        move || effective_right_panel(store),
-        move |tab| {
-            let body_content = match *tab {
-                WorkbenchTab::Diff => build_diff_view(store).into_any(),
-                WorkbenchTab::Files => build_files_view(store).into_any(),
-                WorkbenchTab::Terminal => build_terminal_view(store).into_any(),
-                WorkbenchTab::Subagents => build_subagents_view(store).into_any(),
-                WorkbenchTab::Browser => build_browser_view(store).into_any(),
-                WorkbenchTab::Conversation | WorkbenchTab::Settings => {
-                    build_diff_view(store).into_any()
-                }
+        move || {
+            let tab = effective_right_panel(store);
+            let docked = tab != WorkbenchTab::Terminal
+                && store.tools().right_terminal_dock_open().get();
+            (tab, docked)
+        },
+        move |(tab, docked)| {
+            let body = if *docked {
+                let top_pane = widget(
+                    Stack::fill_column(0.0)
+                        .shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0))
+                        .min_height(LengthSpec::Px(0.0)),
+                )
+                .children(build_tab_body(store, *tab));
+
+                let dock_header = widget(
+                    Stack::bar(0.0)
+                        .gap_step(SpacingStep::Sm)
+                        .padding_step(SpacingStep::Md, SpacingStep::Xs)
+                        .surface(SemanticColorRole::Subtle)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    widget(
+                        IconGlyph::new(tabler::TERMINAL_2)
+                            .size_role(TypeRole::Hint)
+                            .role(SemanticColorRole::Accent)
+                            .decorative(),
+                    ),
+                    widget(
+                        Text::new("底部终端分栏")
+                            .role(TypeRole::Hint)
+                            .weight(TextWeight::Medium)
+                            .color(SemanticColorRole::Text)
+                            .truncating(),
+                    )
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0)),
+                    widget(IconButton::tool(tabler::X, "收起底部终端").kind(ButtonKind::Text))
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::from(
+                                TerminalBrowserMsg::ToggleRightTerminalDock,
+                            ));
+                        }),
+                ));
+
+                let bottom_pane = widget(
+                    Stack::fill_column(0.0)
+                        .shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0))
+                        .min_height(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    dock_header,
+                    divider(),
+                    widget(
+                        Stack::fill_column(0.0)
+                            .grow(1.0)
+                            .shrink(1.0)
+                            .min_width(LengthSpec::Px(0.0))
+                            .min_height(LengthSpec::Px(0.0)),
+                    )
+                    .children(build_terminal_view(store)),
+                ));
+
+                let split_model =
+                    SplitPaneModel::new(SplitAxis::Vertical, 260.0, 140.0, 520.0)
+                        .with_from_end(true);
+                widget(
+                    Stack::fill_column(0.0)
+                        .grow(1.0)
+                        .shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0))
+                        .min_height(LengthSpec::Px(0.0)),
+                )
+                .children(
+                    widget(SplitPane::new(&split_model))
+                        .first(top_pane)
+                        .second(bottom_pane),
+                )
+                .into_any()
+            } else {
+                widget(
+                    Stack::fill_column(0.0)
+                        .grow(1.0)
+                        .shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0))
+                        .min_height(LengthSpec::Px(0.0)),
+                )
+                .children(build_tab_body(store, *tab))
+                .into_any()
             };
 
-            let body = widget(
-                Stack::fill_column(0.0)
-                    .shrink(1.0)
-                    .min_width(LengthSpec::Px(0.0))
-                    .min_height(LengthSpec::Px(0.0)),
-            )
-            .children(body_content);
+            let close_guard_banner = when(
+                move || store.tools().pending_close_panel_confirm().get(),
+                move || {
+                    let dirty_count = store
+                        .tools()
+                        .open_files()
+                        .get()
+                        .iter()
+                        .filter(|t| t.dirty)
+                        .count();
+                    let mut guard_card = Card::new()
+                        .kind(CardKind::Outlined)
+                        .border(SemanticColorRole::Warning)
+                        .radius(RadiusTier::Md);
+                    guard_card.style = guard_card
+                        .style
+                        .clone()
+                        .padding_step(SpacingStep::Md, SpacingStep::Sm);
+                    guard_card.style.layout_mut().width = Some(LengthSpec::Fill);
+                    widget(guard_card).children(
+                        widget(Stack::column(0.0).gap_step(SpacingStep::Xs).width(LengthSpec::Fill))
+                            .children((
+                                widget(
+                                    Text::new(format!(
+                                        "当前有 {dirty_count} 个未保存的文件标签，关闭工作台前如何处理？"
+                                    ))
+                                    .role(TypeRole::Hint)
+                                    .weight(TextWeight::Medium)
+                                    .color(SemanticColorRole::Warning),
+                                ),
+                                widget(
+                                    Stack::bar(0.0)
+                                        .gap_step(SpacingStep::Xs)
+                                        .wrap(true)
+                                        .width(LengthSpec::Fill)
+                                        .min_width(LengthSpec::Px(0.0)),
+                                )
+                                .children((
+                                    bind_target(
+                                        widget(
+                                            Button::new("全部保存并关闭")
+                                                .kind(ButtonKind::Primary)
+                                                .size(ControlSize::Small),
+                                        ),
+                                        target_ids::INSPECTOR_CLOSE_SAVE_ALL,
+                                    )
+                                    .on_cx(|_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            CodingMsg::SaveAllDirtyWorkspaceFiles {
+                                                close_panel_after: true,
+                                            },
+                                        ));
+                                    }),
+                                    bind_target(
+                                        widget(
+                                            Button::new("保留草稿并关闭")
+                                                .kind(ButtonKind::Subtle)
+                                                .size(ControlSize::Small),
+                                        ),
+                                        target_ids::INSPECTOR_CLOSE_KEEP_DRAFT,
+                                    )
+                                    .on_cx(|_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            CodingMsg::ConfirmClosePanelDiscard,
+                                        ));
+                                    }),
+                                    bind_target(
+                                        widget(
+                                            Button::new("取消")
+                                                .kind(ButtonKind::Text)
+                                                .size(ControlSize::Small),
+                                        ),
+                                        target_ids::INSPECTOR_CLOSE_CANCEL,
+                                    )
+                                    .on_cx(|_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            CodingMsg::CancelClosePanelConfirm,
+                                        ));
+                                    }),
+                                )),
+                            )),
+                    )
+                },
+            );
 
             widget(
                 Stack::fill_column(0.0)
@@ -53,7 +223,7 @@ pub fn build_right_rail(store: Store<WorkbenchStore>) -> impl IntoView {
                     .min_width(LengthSpec::Px(0.0))
                     .min_height(LengthSpec::Px(0.0)),
             )
-            .children((build_panel_header(store, *tab), divider(), body))
+            .children((build_panel_header(store, *tab), divider(), close_guard_banner, body))
         },
     )
     .grow();
@@ -181,14 +351,36 @@ fn build_panel_header(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> impl I
         })
     });
 
+    let terminal_dock_btn = (tab != WorkbenchTab::Terminal).then(|| {
+        let docked = store.tools().right_terminal_dock_open();
+        bind_target(
+            widget(IconButton::tool(tabler::LAYOUT_BOTTOMBAR, "底部终端分栏"))
+                .bind(move |btn| {
+                    btn.kind = if docked.get() {
+                        ButtonKind::Subtle
+                    } else {
+                        ButtonKind::Text
+                    };
+                })
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(
+                        TerminalBrowserMsg::ToggleRightTerminalDock,
+                    ));
+                }),
+            target_ids::INSPECTOR_TERMINAL_DOCK_TOGGLE,
+        )
+    });
+
     let close_btn = bind_target(
         widget(IconButton::tool(tabler::X, "关闭工作台").kind(ButtonKind::Text)),
         target_ids::INSPECTOR_CLOSE,
     )
-    .on_cx(|_, _: &Activate, cx| {
-        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-            ShellMsg::CloseRightPanel,
-        ));
+    .on_cx(move |_, _: &Activate, cx| {
+        if tab == WorkbenchTab::Files {
+            cx.dispatch_program_all(DesktopMessage::from(CodingMsg::RequestCloseFilesPanel));
+        } else {
+            cx.dispatch_program_all(DesktopMessage::from(ShellMsg::CloseRightPanel));
+        }
     });
 
     let heading_title = widget(
@@ -200,7 +392,7 @@ fn build_panel_header(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> impl I
     )
     .children((title_view, badge));
 
-    let tools = heading_tools((refresh_btn, close_btn));
+    let tools = heading_tools((terminal_dock_btn, refresh_btn, close_btn));
 
     widget(
         Stack::row(0.0)

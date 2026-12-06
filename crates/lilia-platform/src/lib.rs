@@ -4,17 +4,32 @@
 //! project, task or agent is. Product policy — which credential keys may be
 //! imported, which update channel exists — stays with the caller.
 
+pub mod autostart;
 pub mod credential;
 pub mod launcher;
 pub mod notification;
 pub mod power;
 pub mod process_tree;
+pub mod update_check;
 
 mod error;
 
+pub use autostart::{
+    DEFAULT_AUTOSTART_APP_NAME, LINUX_AUTOSTART_DESKTOP_FILE, MACOS_LAUNCH_AGENT_LABEL,
+    is_autostart_enabled, set_autostart_enabled,
+};
 pub use credential::{
-    CredentialEntry, DEFAULT_CREDENTIAL_SERVICE, delete_secret, has_secret, read_secret,
-    store_secret,
+    CredentialEntry, DEFAULT_CREDENTIAL_SERVICE, KeyringStatus, check_keyring_status,
+    check_keyring_status_for, delete_secret, has_secret, read_secret, store_secret,
 };
 pub use error::{PlatformError, PlatformResult};
-pub use notification::send_desktop_notification;
+pub use notification::{
+    NotificationActivation, NotificationActivationCallback,
+    register_notification_activation_callback, register_notification_focus_ipc,
+    send_desktop_notification, send_desktop_notification_with_tag,
+    trigger_notification_activation,
+};
+pub use update_check::{
+    DEFAULT_GITHUB_RELEASES_API, ReleaseCheckInfo, UpdateCheckOutcome, check_latest_release,
+    check_latest_release_with_fetcher, is_newer_version, parse_github_release_json,
+};

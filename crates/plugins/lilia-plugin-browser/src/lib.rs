@@ -9,9 +9,10 @@ pub use artifacts::{
     BrowserArtifactStore, DEFAULT_MAX_SCREENSHOT_BYTES, DEFAULT_MAX_SCREENSHOT_COUNT,
 };
 pub use backend::{
-    BrowserBackend, BrowserBackendOutcome, BrowserError, BrowserMouseButton,
-    BrowserPointerEventKind, BrowserSurfaceKeyInput, BrowserSurfacePointerInput,
-    BrowserSurfaceWheelInput, UnavailableBrowserBackend, map_surface_uv_to_viewport, redact_url,
+    BrowserBackend, BrowserBackendOutcome, BrowserConsoleLogEntry, BrowserError,
+    BrowserMouseButton, BrowserNetworkLogEntry, BrowserPointerEventKind, BrowserSurfaceKeyInput,
+    BrowserSurfacePointerInput, BrowserSurfaceWheelInput, UnavailableBrowserBackend,
+    map_surface_uv_to_viewport, redact_url,
 };
 pub use cdp_backend::{
     CdpBrowserBackend, CdpBrowserConfig, DEFAULT_COMMAND_TIMEOUT_MS, DEFAULT_VIEWPORT_HEIGHT,
@@ -916,13 +917,23 @@ mod tests {
 
         // Verify descriptors and registration helpers.
         let tools = tool_descriptors();
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 5);
         let by_name: BTreeMap<_, _> = tools.into_iter().map(|t| (t.name.clone(), t)).collect();
         assert_eq!(
             by_name["browser.observe"].side_effect,
             ToolSideEffect::ExternalRead
         );
         assert!(!by_name["browser.observe"].requires_approval);
+        assert_eq!(
+            by_name["browser.console_logs"].side_effect,
+            ToolSideEffect::ExternalRead
+        );
+        assert!(!by_name["browser.console_logs"].requires_approval);
+        assert_eq!(
+            by_name["browser.network_logs"].side_effect,
+            ToolSideEffect::ExternalRead
+        );
+        assert!(!by_name["browser.network_logs"].requires_approval);
         assert_eq!(
             by_name["browser.navigate"].side_effect,
             ToolSideEffect::ExternalWrite
@@ -944,7 +955,7 @@ mod tests {
         let descriptors = plugin_descriptors();
         assert_eq!(descriptors.len(), 2);
         assert_eq!(descriptors[0].plugin_id, PLUGIN_ID);
-        assert_eq!(descriptors[0].tools.len(), 3);
+        assert_eq!(descriptors[0].tools.len(), 5);
         assert_eq!(descriptors[1], context_plugin_descriptor());
         assert_eq!(descriptors[1].plugin_id, CONTEXT_PLUGIN_ID);
         assert_eq!(
@@ -1955,8 +1966,17 @@ mod tests {
         assert!(validate_navigation_url_with_policy("http://192.168.1.1/", true).is_err());
         assert!(validate_navigation_url_with_policy("http://127.0.0.2:8080/", true).is_err());
         validate_navigation_url("https://93.184.216.34/docs").expect("public IP URL allowed");
-        validate_navigation_url("https://docs.example.invalid/docs")
-            .expect("public hostname allowed");
+        assert!(
+            validate_navigation_url("https://docs.example.invalid/docs").is_err(),
+            "unresolvable DNS host must fail closed"
+        );
+        // SSRF edge cases: backslash authority split, IPv6 ULA, IPv4-compat IPv6, zone IDs, 2/3-part IPv4 shorthand.
+        assert!(validate_navigation_url("https://169.254.169.254\\@example.com/").is_err());
+        assert!(validate_navigation_url("http://[fd00::1]/secret").is_err());
+        assert!(validate_navigation_url("http://[::169.254.169.254]/latest").is_err());
+        assert!(validate_navigation_url("http://[fe80::1%25eth0]/").is_err());
+        assert!(validate_navigation_url("http://127.1/").is_err());
+        assert!(validate_navigation_url("http://169.254.43518/").is_err());
     }
 
     #[test]
@@ -1990,11 +2010,283 @@ mod tests {
                 },
             )
             .expect("pointer move succeeds");
+        manager
+            .capture_viewport_if_dirty(&scope)
+            .expect("dirty capture succeeds")
+            .expect("dirty state refreshed");
         let excerpt = manager.page_text_excerpt(&scope).unwrap_or_default();
         assert!(
             excerpt.contains("Hovered"),
             "expected mouseover hover state in DOM, got: {excerpt}"
         );
+        manager.close_scope(&scope).expect("close");
+        backend.shutdown();
+    }
+
+    #[test]
+    fn browser_allow_localhost_ssrf_guard_and_runtime_toggle() {
+        // Default policy blocks localhost / loopback / cloud metadata / LAN.
+        assert!(validate_navigation_url("http://localhost:3000/app").is_err());
+        assert!(validate_navigation_url("http://127.0.0.1:8080/").is_err());
+        assert!(validate_navigation_url("http://[::1]:5173/").is_err());
+        assert!(validate_navigation_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_navigation_url("http://metadata.google.internal/").is_err());
+
+        // Opt-in localhost permits localhost / 127.0.0.1 / [::1], while keeping metadata & private LAN blocked.
+        assert!(validate_navigation_url_with_policy("http://localhost:3000/app", true).is_ok());
+        assert!(validate_navigation_url_with_policy("http://127.0.0.1:5173/", true).is_ok());
+        assert!(validate_navigation_url_with_policy("http://[::1]:8080/", true).is_ok());
+        assert!(
+            validate_navigation_url_with_policy("http://169.254.169.254/latest/meta-data/", true)
+                .is_err()
+        );
+        assert!(validate_navigation_url_with_policy("http://0xa9fea9fe/", true).is_err());
+        assert!(
+            validate_navigation_url_with_policy("http://metadata.google.internal/", true).is_err()
+        );
+        assert!(validate_navigation_url_with_policy("http://10.0.0.1/", true).is_err());
+        assert!(validate_navigation_url_with_policy("http://192.168.1.1/", true).is_err());
+        assert!(validate_navigation_url_with_policy("http://127.0.0.2/", true).is_err());
+
+        // Runtime toggle on CdpBrowserBackend / BrowserSessionManager updates config cleanly.
+        let backend = Arc::new(CdpBrowserBackend::new(CdpBrowserConfig::new()));
+        let dir = tempdir().expect("artifacts tempdir");
+        let manager = BrowserSessionManager::with_artifacts_root(Arc::clone(&backend) as _, dir.path());
+        assert!(!manager.is_allow_localhost());
+        assert!(manager.set_allow_localhost(true));
+        assert!(manager.is_allow_localhost());
+        assert!(backend.config().allow_localhost);
+        assert!(!manager.set_allow_localhost(false));
+        assert!(!manager.is_allow_localhost());
+    }
+
+    #[test]
+    fn browser_viewport_resize_and_cdp_event_ring_buffers_and_tools_work() {
+        let backend = Arc::new(CdpBrowserBackend::new(CdpBrowserConfig::new()));
+        let dir = tempdir().expect("artifacts tempdir");
+        let manager =
+            BrowserSessionManager::with_artifacts_root(Arc::clone(&backend) as _, dir.path());
+
+        assert_eq!(manager.viewport(), (1280, 800));
+        assert!(manager.set_viewport(0, 600).is_err());
+        assert_eq!(manager.set_viewport(1440, 900).expect("resize"), (1440, 900));
+        assert_eq!(manager.viewport(), (1440, 900));
+        assert_eq!(manager.set_viewport(100, 100).expect("clamp min"), (320, 240));
+
+        // Verify CDP console, network, download, and targetCreated event ingestion.
+        let scope = test_scope("events-tab");
+        let events = vec![
+            json!({
+                "sessionId": "sid-1",
+                "method": "Runtime.consoleAPICalled",
+                "params": {
+                    "type": "warning",
+                    "args": [{ "type": "string", "value": "deprecated" }, { "type": "number", "value": 42 }],
+                    "timestamp": 1234.0,
+                    "stackTrace": { "callFrames": [{ "url": "https://user:pass@example.com/app.js?token=secret", "lineNumber": 12 }] }
+                }
+            }),
+            json!({
+                "sessionId": "sid-1",
+                "method": "Network.requestWillBeSent",
+                "params": {
+                    "requestId": "req-1",
+                    "request": { "method": "POST", "url": "https://api.example.com/submit?auth=secret" }
+                }
+            }),
+            json!({
+                "sessionId": "sid-1",
+                "method": "Network.responseReceived",
+                "params": {
+                    "requestId": "req-1",
+                    "response": { "status": 201, "mimeType": "application/json", "url": "https://api.example.com/submit?auth=secret" }
+                }
+            }),
+            json!({
+                "sessionId": "sid-1",
+                "method": "Network.requestWillBeSent",
+                "params": {
+                    "requestId": "req-2",
+                    "request": { "method": "GET", "url": "https://api.example.com/fail" }
+                }
+            }),
+            json!({
+                "sessionId": "sid-1",
+                "method": "Network.loadingFailed",
+                "params": {
+                    "requestId": "req-2",
+                    "errorText": "net::ERR_CONNECTION_REFUSED"
+                }
+            }),
+            json!({
+                "sessionId": "sid-1",
+                "method": "Browser.downloadWillBegin",
+                "params": {
+                    "guid": "dl-guid-1",
+                    "url": "https://example.com/export.csv",
+                    "suggestedFilename": "export.csv"
+                }
+            }),
+            json!({
+                "method": "Target.targetCreated",
+                "params": {
+                    "targetInfo": {
+                        "targetId": "popup-tid-1",
+                        "type": "page",
+                        "url": "https://oauth.example.com/login",
+                        "openerId": "tid-1"
+                    }
+                }
+            }),
+        ];
+
+        let (console, network, host_reqs, dl_guid, popup_tid) =
+            cdp_backend::test_ingest_cdp_events_into_tab(scope.clone(), "tid-1", "sid-1", events);
+        assert_eq!(console.len(), 1);
+        assert_eq!(console[0].level, "warning");
+        assert_eq!(console[0].text, "deprecated 42");
+        assert_eq!(
+            console[0].url.as_deref(),
+            Some("https://example.com/app.js")
+        );
+        assert_eq!(network.len(), 2);
+        assert_eq!(network[0].status, Some(201));
+        assert_eq!(network[0].url, "https://api.example.com/submit");
+        assert!(network[1].failed);
+        assert_eq!(
+            network[1].error_text.as_deref(),
+            Some("net::ERR_CONNECTION_REFUSED")
+        );
+        assert_eq!(dl_guid.as_deref(), Some("dl-guid-1"));
+        assert_eq!(popup_tid.as_deref(), Some("popup-tid-1"));
+        assert_eq!(host_reqs.len(), 2);
+        assert!(matches!(
+            &host_reqs[0],
+            BrowserHostRequestKind::Download { suggested_filename } if suggested_filename == "export.csv"
+        ));
+        assert!(matches!(
+            &host_reqs[1],
+            BrowserHostRequestKind::NewWindow { url } if url == "https://oauth.example.com/login"
+        ));
+
+        // Storage & scroll snapshot restore scripts encode origin guard and state cleanly.
+        let storage_js = cdp_backend::build_storage_restore_script(
+            "https://oauth.example.com",
+            &[("auth_token".into(), "abc".into())],
+            &[("pkce_verifier".into(), "xyz".into())],
+        );
+        assert!(storage_js.contains("window.location.origin !== \"https://oauth.example.com\""));
+        assert!(storage_js.contains("localStorage.setItem"));
+        assert!(storage_js.contains("sessionStorage.setItem"));
+        assert!(storage_js.contains("auth_token"));
+        assert!(storage_js.contains("pkce_verifier"));
+        assert_eq!(
+            cdp_backend::build_scroll_restore_script(12.0, 340.0),
+            "window.scrollTo(12, 340);"
+        );
+
+        // Read-only browser.console_logs and browser.network_logs tools execute without approval.
+        let console_out = execute_tool_request(
+            &manager,
+            &AgentToolExecuteRequest {
+                call_id: Some("call-cl".into()),
+                name: "browser.console_logs".into(),
+                input: json!({
+                    "scope": {
+                        "projectId": scope.project_id.as_str(),
+                        "taskId": scope.task_id.as_str(),
+                        "tabId": scope.tab_id.as_str()
+                    },
+                    "limit": 10
+                }),
+                session_id: Some("sess-1".into()),
+                approval: None,
+                context: None,
+                permission_mode: AgentPermissionMode::Ask,
+            },
+        )
+        .expect("console_logs tool succeeds");
+        assert!(console_out["entries"].is_array());
+    }
+
+    #[test]
+    fn cdp_backend_hover_skips_screenshot_until_dirty_tick_and_resize_and_mode_toggle_preserve_state() {
+        let mut cfg = CdpBrowserConfig::new().with_allow_localhost(true);
+        if cfg.executable_path.is_none() {
+            panic!("expected Microsoft Edge / Chrome / Chromium to be available for CDP test");
+        }
+        cfg.headless = true;
+        let backend = Arc::new(CdpBrowserBackend::new(cfg));
+        let dir = tempdir().expect("artifacts tempdir");
+        let manager =
+            BrowserSessionManager::with_artifacts_root(Arc::clone(&backend) as _, dir.path());
+        let server = LoopbackTestServer::start();
+        let scope = test_scope("cdp-parity");
+
+        manager.open_scope(&scope).expect("open scope");
+        let nav_state = manager
+            .navigate(&scope, format!("{}/", server.base_url))
+            .expect("navigate");
+        assert!(nav_state.page.screenshot_artifact.is_none());
+
+        // Capture initial screenshot, then verify PointerMove preserves it without generating a new PNG,
+        // and capture_viewport_if_dirty produces a fresh screenshot only when dirty.
+        let shot1 = manager.screenshot(&scope).expect("initial screenshot");
+        let ref1 = shot1
+            .page
+            .screenshot_artifact
+            .clone()
+            .expect("artifact 1");
+        assert!(
+            manager
+                .capture_viewport_if_dirty(&scope)
+                .expect("clean check")
+                .is_none()
+        );
+
+        let moved = manager
+            .host_surface_pointer(
+                &scope,
+                BrowserSurfacePointerInput {
+                    u: 0.03,
+                    v: 0.03,
+                    button: BrowserMouseButton::Left,
+                    kind: BrowserPointerEventKind::Move,
+                    click_count: 0,
+                },
+            )
+            .expect("pointer move");
+        assert_eq!(moved.page.screenshot_artifact.as_deref(), Some(ref1.as_str()));
+        let dirty_shot = manager
+            .capture_viewport_if_dirty(&scope)
+            .expect("dirty capture")
+            .expect("dirty state returned");
+        assert!(dirty_shot.page.screenshot_artifact.is_some());
+        assert!(
+            manager
+                .capture_viewport_if_dirty(&scope)
+                .expect("clean after capture")
+                .is_none()
+        );
+
+        // Resize viewport to 960x640 and verify live CDP screenshot captures the new dimensions.
+        assert_eq!(
+            manager.set_viewport(960, 640).expect("set_viewport"),
+            (960, 640)
+        );
+        let resized_shot = manager
+            .capture_viewport_if_dirty(&scope)
+            .expect("capture after resize")
+            .expect("dirty after resize");
+        assert!(resized_shot.page.screenshot_artifact.is_some());
+
+        // Check console_logs & network_logs captured live events from LoopbackTestServer!
+        let net_logs = manager.network_logs(&scope, 50);
+        assert!(
+            !net_logs.is_empty(),
+            "expected live Network.* logs from CDP session"
+        );
+
         manager.close_scope(&scope).expect("close");
         backend.shutdown();
     }

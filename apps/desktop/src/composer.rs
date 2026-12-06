@@ -99,8 +99,69 @@ pub fn format_prompt_with_attachments(
     harness_format_prompt_with_attachments(prompt, &prepared)
 }
 
-/// Resolves `@rel_path` tokens referencing UTF-8 workspace files (bounded to 32 KiB per file)
-/// and appends `<file path="...">` context blocks without mutating the visible draft.
+/// Formats a workspace relative path as a `@mention` token, quoting paths with whitespace.
+pub fn format_mention_token(rel_path: &str) -> String {
+    if rel_path.chars().any(char::is_whitespace) {
+        format!("@\"{rel_path}\"")
+    } else {
+        format!("@{rel_path}")
+    }
+}
+
+fn extract_mention_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let valid_boundary = if i == 0 {
+                true
+            } else if let Some(prev) = text[..i].chars().next_back() {
+                prev.is_whitespace() || matches!(prev, '(' | '[' | '{' | ',' | ';')
+            } else {
+                false
+            };
+            if valid_boundary {
+                let after_idx = i + 1;
+                if after_idx < bytes.len() && (bytes[after_idx] == b'"' || bytes[after_idx] == b'\'')
+                {
+                    let quote = bytes[after_idx];
+                    let start = after_idx + 1;
+                    if let Some(rel_end) = bytes[start..].iter().position(|&b| b == quote) {
+                        let rel = text[start..start + rel_end].trim();
+                        if !rel.is_empty() {
+                            tokens.push(rel.to_owned());
+                        }
+                        i = start + rel_end + 1;
+                        continue;
+                    }
+                } else {
+                    let rest = &text[after_idx..];
+                    let end_offset = rest
+                        .char_indices()
+                        .find(|(_, ch)| ch.is_whitespace())
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(rest.len());
+                    let rel = rest[..end_offset].trim_end_matches([',', '.', ';', ':', ')', ']', '}']);
+                    if !rel.is_empty() {
+                        tokens.push(rel.to_owned());
+                    }
+                    i = after_idx + end_offset;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = text[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    tokens
+}
+
+/// Resolves `@rel_path` and `@"rel path with spaces"` tokens referencing UTF-8 workspace files
+/// (bounded to 32 KiB per file) and appends `<file path="...">` context blocks without mutating the visible draft.
 pub fn expand_workspace_mentions(prompt: &str, workspace_root: Option<&Path>) -> String {
     let trimmed = prompt.trim();
     let Some(root) = workspace_root else {
@@ -111,15 +172,11 @@ pub fn expand_workspace_mentions(prompt: &str, workspace_root: Option<&Path>) ->
     };
     let mut attached_blocks = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for raw_token in trimmed.split_whitespace() {
-        let Some(after_at) = raw_token.strip_prefix('@') else {
-            continue;
-        };
-        let rel = after_at.trim_end_matches([',', '.', ';', ':', ')', ']', '}']);
-        if rel.is_empty() || !seen.insert(rel.to_owned()) {
+    for rel in extract_mention_tokens(trimmed) {
+        if rel.is_empty() || !seen.insert(rel.clone()) {
             continue;
         }
-        let Ok(canon_file) = sandbox.resolve_existing(rel) else {
+        let Ok(canon_file) = sandbox.resolve_existing(&rel) else {
             continue;
         };
         let Ok(meta) = fs::metadata(&canon_file) else {
@@ -175,6 +232,16 @@ pub fn active_mention_query(draft: &str) -> Option<MentionQuery> {
         }
     }
     let tail = &draft[at_pos + 1..];
+    if let Some(rest) = tail.strip_prefix('"').or_else(|| tail.strip_prefix('\'')) {
+        let quote = tail.chars().next()?;
+        if rest.contains(quote) {
+            return None;
+        }
+        return Some(MentionQuery {
+            start_byte: at_pos,
+            query: rest.to_owned(),
+        });
+    }
     if tail.chars().any(char::is_whitespace) {
         return None;
     }
@@ -215,19 +282,19 @@ pub fn match_workspace_mentions(
 }
 
 pub fn apply_mention_selection(draft: &str, rel_path: &str) -> String {
+    let token = format_mention_token(rel_path);
     if let Some(mention) = active_mention_query(draft) {
-        let mut out = String::with_capacity(mention.start_byte + rel_path.len() + 2);
+        let mut out = String::with_capacity(mention.start_byte + token.len() + 1);
         out.push_str(&draft[..mention.start_byte]);
-        out.push('@');
-        out.push_str(rel_path);
+        out.push_str(&token);
         out.push(' ');
         out
     } else if draft.trim().is_empty() {
-        format!("@{rel_path} ")
+        format!("{token} ")
     } else if draft.ends_with(char::is_whitespace) {
-        format!("{draft}@{rel_path} ")
+        format!("{draft}{token} ")
     } else {
-        format!("{draft} @{rel_path} ")
+        format!("{draft} {token} ")
     }
 }
 

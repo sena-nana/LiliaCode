@@ -11,8 +11,9 @@ use lilia_contracts::{
 
 use crate::artifacts::BrowserArtifactStore;
 use crate::backend::{
-    BrowserBackend, BrowserBackendOutcome, BrowserError, BrowserSurfaceKeyInput,
-    BrowserSurfacePointerInput, BrowserSurfaceWheelInput, UnavailableBrowserBackend, redact_url,
+    BrowserBackend, BrowserBackendOutcome, BrowserConsoleLogEntry, BrowserError,
+    BrowserNetworkLogEntry, BrowserSurfaceKeyInput, BrowserSurfacePointerInput,
+    BrowserSurfaceWheelInput, UnavailableBrowserBackend, redact_url,
 };
 use crate::cdp_backend::CdpBrowserBackend;
 
@@ -171,6 +172,73 @@ impl BrowserSessionManager {
     /// Returns `true` when the browser backend is configured for visible window takeover.
     pub fn is_visible_window(&self) -> bool {
         !self.backend.is_headless()
+    }
+
+    /// Enables or disables local dev server navigation (`localhost`, `127.0.0.1`, `[::1]`)
+    /// at runtime while keeping cloud metadata and private LAN addresses blocked.
+    pub fn set_allow_localhost(&self, allow: bool) -> bool {
+        self.backend.set_allow_localhost(allow)
+    }
+
+    /// Returns `true` when explicit localhost dev server navigation is permitted.
+    pub fn is_allow_localhost(&self) -> bool {
+        self.backend.is_allow_localhost()
+    }
+
+    /// Resizes the browser viewport to `(width, height)` across active tabs.
+    pub fn set_viewport(&self, width: u32, height: u32) -> Result<(u32, u32), BrowserError> {
+        let _reg = self.inner.lock().expect("browser session mutex poisoned");
+        self.backend.set_viewport(width, height)
+    }
+
+    /// Returns the currently configured `(width, height)` viewport dimensions.
+    pub fn viewport(&self) -> (u32, u32) {
+        self.backend.viewport()
+    }
+
+    /// Captures a fresh screenshot for `scope` if the surface is marked dirty (e.g. after batched
+    /// `PointerMove` events or viewport resize), updating `BrowserState` when captured.
+    pub fn capture_viewport_if_dirty(
+        &self,
+        scope: &BrowserScope,
+    ) -> Result<Option<BrowserState>, BrowserError> {
+        validate_scope(scope)?;
+        let mut reg = self.inner.lock().expect("browser session mutex poisoned");
+        if !reg.states.contains_key(scope) {
+            return Err(BrowserError::ScopeNotFound {
+                scope: scope.clone(),
+            });
+        }
+        let Some(mut outcome) = self.backend.capture_viewport_outcome_if_dirty(scope)? else {
+            return Ok(None);
+        };
+        self.artifacts.materialize_page(&mut outcome.page)?;
+        let updated = {
+            let state = reg.states.get_mut(scope).expect("scope ensured above");
+            state.page_version = state.page_version.saturating_add(1);
+            if state.control == BrowserControl::Human {
+                outcome.page.targets.clear();
+            }
+            state.page = outcome.page;
+            state.clone()
+        };
+        enqueue_host_requests(&mut reg, &updated, outcome.host_requests);
+        Ok(Some(updated))
+    }
+
+    /// Returns up to `limit` most recent console log entries for `scope`.
+    pub fn console_logs(&self, scope: &BrowserScope, limit: usize) -> Vec<BrowserConsoleLogEntry> {
+        self.backend.console_logs(scope, limit)
+    }
+
+    /// Returns up to `limit` most recent network request/response/failure logs for `scope`.
+    pub fn network_logs(&self, scope: &BrowserScope, limit: usize) -> Vec<BrowserNetworkLogEntry> {
+        self.backend.network_logs(scope, limit)
+    }
+
+    /// Clears buffered console and network log entries for `scope`.
+    pub fn clear_logs(&self, scope: &BrowserScope) {
+        self.backend.clear_logs(scope);
     }
 
     /// Returns the latest plain-text body excerpt captured for `scope`, if available.
@@ -694,6 +762,9 @@ impl BrowserSessionManager {
         let updated = {
             let state = reg.states.get_mut(scope).expect("scope ensured above");
             state.page_version = state.page_version.saturating_add(1);
+            if outcome.page.screenshot_artifact.is_none() {
+                outcome.page.screenshot_artifact = state.page.screenshot_artifact.clone();
+            }
             if state.control == BrowserControl::Human {
                 outcome.page.targets.clear();
             }

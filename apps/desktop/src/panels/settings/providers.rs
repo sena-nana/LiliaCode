@@ -1,14 +1,16 @@
 use std::sync::Arc;
 
+use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
     IntoView, Store, StoreList, StorePath, callout, chip, dynamic, group_row_on_line, segmented,
-    segmented_option, select, settings_group, settings_row, status_badge, switch, text, text_input,
-    when, widget,
+    segmented_option, select, settings_group, settings_row, status_badge, switch, tag, text,
+    text_input, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, LengthSpec, NumberChanged, NumberInput, SegmentedOptionChosen,
-    SelectChanged, SelectOption, SemanticColorRole, Stack, StatusTone, TextArea, TextInput,
+    Activate, AlignSpec, Button, ControlSize, LengthSpec, NumberChanged, NumberInput,
+    SegmentedOptionChosen, SelectChanged, SelectOption, SemanticColorRole, Stack, StatusTone,
+    TextArea, TextInput,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep};
 
@@ -972,8 +974,13 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
         ),
         conv.custom_profiles()
             .keyed(|row| row.name.clone())
-            .each(|row| {
+            .each(move |row| {
                 let name_val = row.name().get_untracked();
+                let extra_name_perm = name_val.clone();
+                let extra_name_steps = name_val.clone();
+                let extra_name_steps_lookup = name_val.clone();
+                let extra_name_tools = name_val.clone();
+                let extra_name_tools_lookup = name_val.clone();
                 let activate_name = name_val.clone();
                 let edit_name = name_val.clone();
                 let delete_name = name_val.clone();
@@ -994,6 +1001,46 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                         widget(Stack::spacer()),
                         reactive_tag(move || mode_label_zh(&row.base_mode().get()).to_owned()),
                         when(
+                            move || {
+                                settings.custom_profile_extras().with(|m| {
+                                    m.get(&extra_name_perm)
+                                        .is_some_and(|e| !e.default_permission_mode_label.is_empty())
+                                })
+                            },
+                            move || {
+                                let lookup = name_val.clone();
+                                reactive_tag(move || {
+                                    settings
+                                        .custom_profile_extras()
+                                        .with(|m| {
+                                            m.get(&lookup)
+                                                .map(|e| e.default_permission_mode_label.clone())
+                                                .unwrap_or_default()
+                                        })
+                                })
+                            },
+                        ),
+                        when(
+                            move || {
+                                settings.custom_profile_extras().with(|m| {
+                                    m.get(&extra_name_steps)
+                                        .is_some_and(|e| !e.max_steps_label.is_empty())
+                                })
+                            },
+                            move || {
+                                let lookup = extra_name_steps_lookup.clone();
+                                reactive_tag(move || {
+                                    settings
+                                        .custom_profile_extras()
+                                        .with(|m| {
+                                            m.get(&lookup)
+                                                .map(|e| e.max_steps_label.clone())
+                                                .unwrap_or_default()
+                                        })
+                                })
+                            },
+                        ),
+                        when(
                             move || row.is_active().get(),
                             || {
                                 status_badge("已启用")
@@ -1007,6 +1054,25 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                         move || {
                             text(move || format!("覆盖模型：{}", row.model_id().get()))
                                 .foreground(Some(SemanticColorRole::Muted))
+                        },
+                    ),
+                    when(
+                        move || {
+                            settings.custom_profile_extras().with(|m| {
+                                m.get(&extra_name_tools)
+                                    .is_some_and(|e| !e.tool_allowlist_summary.is_empty())
+                            })
+                        },
+                        move || {
+                            let lookup = extra_name_tools_lookup.clone();
+                            text(move || {
+                                settings.custom_profile_extras().with(|m| {
+                                    m.get(&lookup)
+                                        .map(|e| format!("工具白名单：{}", e.tool_allowlist_summary))
+                                        .unwrap_or_default()
+                                })
+                            })
+                            .foreground(Some(SemanticColorRole::Muted))
                         },
                     ),
                     when(
@@ -1046,6 +1112,15 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                 ))
             }),
     ));
+
+    const KNOWN_CONTEXT_PROVIDERS: &[(&str, &str)] = &[
+        ("lilia.context.workspace", "工作区"),
+        ("lilia.context.skills", "技能"),
+        ("lilia.context.memory", "长期记忆"),
+        ("lilia.context.coding", "代码与诊断"),
+        ("lilia.context.browser", "浏览器"),
+        ("lilia.context.plugins", "扩展插件"),
+    ];
 
     let form_card = dynamic(
         move || {
@@ -1090,6 +1165,60 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                 )),
                 target_ids::SETTINGS_PROFILE_BASE_MODE,
             );
+            let default_permission_select = bind_target(
+                select()
+                    .label("默认权限模式")
+                    .options(vec![
+                        SelectOption::new("", "跟随基础模式默认"),
+                        SelectOption::new("ask", "每次确认"),
+                        SelectOption::new("auto_edit", "自动编辑"),
+                        SelectOption::new("bypass", "自动放行"),
+                        SelectOption::new("read_only", "仅只读"),
+                    ])
+                    .value(move || {
+                        Some(Arc::from(
+                            settings.draft_profile_default_permission_mode().get(),
+                        ))
+                    })
+                    .on_cx(|_, ev: &SelectChanged, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            SettingsMsg::SetDraftProfileDefaultPermissionMode(
+                                ev.value.to_string(),
+                            ),
+                        ));
+                    }),
+                target_ids::SETTINGS_PROFILE_DEFAULT_PERMISSION,
+            );
+            let context_provider_chips = widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .wrap(true)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .with(move |row_container| {
+                for &(provider_id, label) in KNOWN_CONTEXT_PROVIDERS {
+                    let toggle_id = provider_id.to_owned();
+                    let check_id = provider_id.to_owned();
+                    row_container.add(
+                        chip(label)
+                            .selected(move || {
+                                settings
+                                    .draft_profile_context_providers()
+                                    .get()
+                                    .split([',', '，', '\n', '\r'])
+                                    .map(str::trim)
+                                    .any(|item| item == check_id)
+                            })
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::ToggleDraftProfileContextProvider(
+                                        toggle_id.clone(),
+                                    ),
+                                ));
+                            }),
+                    );
+                }
+            });
 
             settings_group(
                 Some(String::from(if is_editing {
@@ -1117,6 +1246,11 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                     ),
                     group_row_on_line(settings_row("基础模式").control(base_mode_pills)),
                     group_row_on_line(
+                        settings_row("默认权限模式")
+                            .hint("激活此配置时应用的默认工具审批策略")
+                            .control(default_permission_select),
+                    ),
+                    group_row_on_line(
                         settings_row("覆盖模型（可选）")
                             .stacked(true)
                             .control(bind_target(
@@ -1125,6 +1259,56 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                                     .model(settings.draft_profile_model_id()),
                                 target_ids::SETTINGS_PROFILE_MODEL,
                             )),
+                    ),
+                    group_row_on_line(
+                        settings_row("最大步数限制（可选）")
+                            .hint("单轮代理循环最大步数，留空沿用基础模式默认值")
+                            .stacked(true)
+                            .error(move || {
+                                let raw = settings.draft_profile_max_steps().get();
+                                let trimmed = raw.trim();
+                                (!trimmed.is_empty()
+                                    && !trimmed.parse::<u32>().is_ok_and(|v| v > 0))
+                                .then(|| Arc::from("请输入大于 0 的整数步数"))
+                            })
+                            .control(bind_target(
+                                text_input()
+                                    .placeholder("如 24（留空使用默认值）")
+                                    .model(settings.draft_profile_max_steps()),
+                                target_ids::SETTINGS_PROFILE_MAX_STEPS,
+                            )),
+                    ),
+                    group_row_on_line(
+                        settings_row("工具白名单（可选）")
+                            .hint("逗号或换行分隔允许的工具名或通配模式；留空表示沿用基础模式全部工具")
+                            .stacked(true)
+                            .control(bind_target(
+                                text_input()
+                                    .placeholder("如 workspace.*, terminal.exec, git.*")
+                                    .model(settings.draft_profile_tool_allowlist()),
+                                target_ids::SETTINGS_PROFILE_TOOL_ALLOWLIST,
+                            )),
+                    ),
+                    group_row_on_line(
+                        settings_row("上下文提供方")
+                            .hint("点击标签快速开关，或直接编辑逗号分隔的提供方标识")
+                            .stacked(true)
+                            .control(
+                                widget(
+                                    Stack::column(0.0)
+                                        .gap_step(SpacingStep::Xs)
+                                        .min_width(LengthSpec::Px(0.0)),
+                                )
+                                .children((
+                                    context_provider_chips,
+                                    bind_target(
+                                        text_input()
+                                            .placeholder("如 lilia.context.workspace, lilia.context.skills")
+                                            .model(settings.draft_profile_context_providers()),
+                                        target_ids::SETTINGS_PROFILE_CONTEXT_PROVIDERS,
+                                    ),
+                                )),
+                            ),
                     ),
                     group_row_on_line(
                         settings_row("系统指令（每行一条）")
@@ -1147,7 +1331,14 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                 move || {
                     let raw = settings.draft_profile_name().get();
                     let trimmed = raw.trim();
-                    trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\')
+                    let steps_raw = settings.draft_profile_max_steps().get();
+                    let steps_trimmed = steps_raw.trim();
+                    let steps_invalid = !steps_trimmed.is_empty()
+                        && !steps_trimmed.parse::<u32>().is_ok_and(|v| v > 0);
+                    trimmed.is_empty()
+                        || trimmed.contains('/')
+                        || trimmed.contains('\\')
+                        || steps_invalid
                 },
                 || SettingsMsg::SaveCustomProfile.into(),
             ))
@@ -1166,59 +1357,84 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
 
 fn build_permission_rules_section(store: Store<WorkbenchStore>) -> impl IntoView {
     let settings = store.settings();
-    let action_select = bind_target(
-        select()
-            .label("权限策略")
-            .options(vec![
-                SelectOption::new("allow", "允许 (Allow)"),
-                SelectOption::new("ask", "询问 (Ask)"),
-                SelectOption::new("deny", "拒绝 (Deny)"),
-            ])
-            .value(move || Some(Arc::from(settings.draft_permission_action().get())))
-            .on_cx(move |_, ev: &SelectChanged, _| {
-                settings.draft_permission_action().set(ev.value.to_string());
-            }),
-        target_ids::SETTINGS_PERMISSION_RULE_ACTION,
-    );
+    let add_card = dynamic(
+        move || {
+            !settings
+                .draft_editing_permission_rule_id()
+                .get()
+                .trim()
+                .is_empty()
+        },
+        move |is_editing| {
+            let is_editing = *is_editing;
+            let action_select = bind_target(
+                select()
+                    .label("权限策略")
+                    .options(vec![
+                        SelectOption::new("allow", "允许 (Allow)"),
+                        SelectOption::new("ask", "询问 (Ask)"),
+                        SelectOption::new("deny", "拒绝 (Deny)"),
+                    ])
+                    .value(move || Some(Arc::from(settings.draft_permission_action().get())))
+                    .on_cx(move |_, ev: &SelectChanged, _| {
+                        settings.draft_permission_action().set(ev.value.to_string());
+                    }),
+                target_ids::SETTINGS_PERMISSION_RULE_ACTION,
+            );
 
-    let add_card = settings_group(
-        Some(String::from("持久化工具权限规则")),
-        vec![
-            group_row_on_line(
-                settings_row("工具名称")
-                    .hint("例如 terminal.run、workspace.write_file 或 *")
-                    .stacked(true)
-                    .control(bind_target(
-                        text_input()
-                            .placeholder("输入工具名（如 terminal.run）")
-                            .model(settings.draft_permission_tool()),
-                        target_ids::SETTINGS_PERMISSION_RULE_TOOL,
-                    )),
-            ),
-            group_row_on_line(
-                settings_row("匹配条件（命令前缀或路径通配，可选）")
-                    .stacked(true)
-                    .control(bind_target(
-                        text_input()
-                            .placeholder("如 git status 或 src/**（留空匹配该工具全部调用）")
-                            .model(settings.draft_permission_pattern()),
-                        target_ids::SETTINGS_PERMISSION_RULE_PATTERN,
-                    )),
-            ),
-            group_row_on_line(settings_row("执行动作").control(action_select)),
-        ],
-    )
-    .footer(
-        widget(settings_footer_bar()).children(bind_target(
-            primary_small_button("添加规则")
-                .disabled(move || settings.draft_permission_tool().get().trim().is_empty())
-                .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                        SettingsMsg::AddPermissionRule,
-                    ));
-                }),
-            target_ids::SETTINGS_PERMISSION_RULE_ADD,
-        )),
+            settings_group(
+                Some(String::from(if is_editing {
+                    "编辑工具权限规则"
+                } else {
+                    "持久化工具权限规则"
+                })),
+                vec![
+                    group_row_on_line(
+                        settings_row("工具名称")
+                            .hint("例如 terminal.exec、workspace.write_file 或 *")
+                            .stacked(true)
+                            .control(bind_target(
+                                text_input()
+                                    .placeholder("输入工具名（如 terminal.exec）")
+                                    .model(settings.draft_permission_tool()),
+                                target_ids::SETTINGS_PERMISSION_RULE_TOOL,
+                            )),
+                    ),
+                    group_row_on_line(
+                        settings_row("命令前缀（可选）")
+                            .hint("仅匹配命令类调用（如 git status 或 cargo test）")
+                            .stacked(true)
+                            .control(bind_target(
+                                text_input()
+                                    .placeholder("如 git status（留空不限制命令前缀）")
+                                    .model(settings.draft_permission_command_prefix()),
+                                target_ids::SETTINGS_PERMISSION_RULE_COMMAND_PREFIX,
+                            )),
+                    ),
+                    group_row_on_line(
+                        settings_row("路径通配（可选）")
+                            .hint("仅匹配文件路径通配符（如 src/** 或 *.md）")
+                            .stacked(true)
+                            .control(bind_target(
+                                text_input()
+                                    .placeholder("如 src/**（留空不限制路径）")
+                                    .model(settings.draft_permission_path_glob()),
+                                target_ids::SETTINGS_PERMISSION_RULE_PATH_GLOB,
+                            )),
+                    ),
+                    group_row_on_line(settings_row("执行动作").control(action_select)),
+                ],
+            )
+            .footer(settings_form_footer(
+                is_editing,
+                target_ids::SETTINGS_PERMISSION_RULE_CANCEL_EDIT,
+                || SettingsMsg::CancelEditPermissionRule.into(),
+                target_ids::SETTINGS_PERMISSION_RULE_ADD,
+                "添加规则",
+                move || settings.draft_permission_tool().get().trim().is_empty(),
+                || SettingsMsg::AddPermissionRule.into(),
+            ))
+        },
     );
 
     let list = widget(list_section_column()).children((
@@ -1233,7 +1449,19 @@ fn build_permission_rules_section(store: Store<WorkbenchStore>) -> impl IntoView
             .keyed(|rule| rule.id.clone())
             .each(|rule| {
                 let id_val = rule.id().get_untracked();
+                let toggle_id = id_val.clone();
+                let edit_id = id_val.clone();
                 let remove_id = id_val.clone();
+                let toggle_target = format!(
+                    "{}{}",
+                    target_ids::SETTINGS_PERMISSION_RULE_TOGGLE_PREFIX,
+                    id_val
+                );
+                let edit_target = format!(
+                    "{}{}",
+                    target_ids::SETTINGS_PERMISSION_RULE_EDIT_PREFIX,
+                    id_val
+                );
                 let remove_target = format!(
                     "{}{}",
                     target_ids::SETTINGS_PERMISSION_RULE_REMOVE_PREFIX,
@@ -1243,6 +1471,29 @@ fn build_permission_rules_section(store: Store<WorkbenchStore>) -> impl IntoView
                     widget(settings_item_header()).children((
                         text(rule.tool_pattern()).foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
+                        when(
+                            move || !rule.command_prefix().get().is_empty(),
+                            move || tag(format!("命令: {}", rule.command_prefix().get())),
+                        ),
+                        when(
+                            move || !rule.path_glob().get().is_empty(),
+                            move || tag(format!("路径: {}", rule.path_glob().get())),
+                        ),
+                        status_badge(move || {
+                            if rule.enabled().get() {
+                                Arc::from("已启用")
+                            } else {
+                                Arc::from("已停用")
+                            }
+                        })
+                        .tone(move || {
+                            if rule.enabled().get() {
+                                StatusTone::Success
+                            } else {
+                                StatusTone::Neutral
+                            }
+                        })
+                        .compact(true),
                         status_badge(move || match rule.action().get().as_str() {
                             "allow" => Arc::from("允许"),
                             "deny" => Arc::from("拒绝"),
@@ -1258,11 +1509,40 @@ fn build_permission_rules_section(store: Store<WorkbenchStore>) -> impl IntoView
                     when(
                         move || !rule.scope_summary().get().is_empty(),
                         move || {
-                            text(move || format!("匹配模式：{}", rule.scope_summary().get()))
-                                .foreground(Some(SemanticColorRole::Muted))
+                            text(rule.scope_summary()).foreground(Some(SemanticColorRole::Muted))
                         },
                     ),
-                    widget(settings_row_actions_bar()).children(
+                    widget(settings_row_actions_bar()).children((
+                        bind_target_dynamic(
+                            widget(
+                                Button::new("")
+                                    .kind(ButtonKind::Subtle)
+                                    .size(ControlSize::Small),
+                            )
+                            .label(move || {
+                                if rule.enabled().get() {
+                                    String::from("停用")
+                                } else {
+                                    String::from("启用")
+                                }
+                            }),
+                            toggle_target,
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::TogglePermissionRule {
+                                    id: toggle_id.clone(),
+                                    enabled: !rule.enabled().get_untracked(),
+                                },
+                            ));
+                        }),
+                        bind_target_dynamic(subtle_small_button("编辑"), edit_target).on_cx(
+                            move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::EditPermissionRule(edit_id.clone()),
+                                ));
+                            },
+                        ),
                         bind_target_dynamic(danger_small_button("删除"), remove_target).on_cx(
                             move |_, _: &Activate, cx| {
                                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
@@ -1270,7 +1550,7 @@ fn build_permission_rules_section(store: Store<WorkbenchStore>) -> impl IntoView
                                 ));
                             },
                         ),
-                    ),
+                    )),
                 ))
             }),
     ));

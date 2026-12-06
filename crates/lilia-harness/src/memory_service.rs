@@ -34,6 +34,13 @@ pub const MEMORY_TOOLS_RUNNER_ID: &str = "lilia.plugin.memory.tools.runner";
 pub const MEMORY_TOOL_PROTOCOL: &str = "lilia.memory.tool/execute@1";
 pub const MEMORY_SAVE_TOOL_NAME: &str = "memory.save";
 pub const MEMORY_SEARCH_TOOL_NAME: &str = "memory.search";
+pub const MEMORY_DELETE_TOOL_NAME: &str = "memory.delete";
+pub const MEMORY_UPDATE_TOOL_NAME: &str = "memory.update";
+
+/// Optional structured extractor callback invoked on `(user_prompt, assistant_reply)` before
+/// falling back to the built-in heuristic extractor.
+pub type StructuredMemoryExtractor =
+    Arc<dyn Fn(&str, &str) -> Result<Vec<ExtractedMemoryCandidate>, HarnessError> + Send + Sync>;
 
 #[derive(Clone, Debug)]
 pub struct MemoryToolProtocol;
@@ -59,7 +66,9 @@ CREATE TABLE IF NOT EXISTS product_memories (
   tags_json TEXT NOT NULL DEFAULT '[]',
   source TEXT NOT NULL DEFAULT 'manual',
   created_at_ms INTEGER NOT NULL,
-  updated_at_ms INTEGER NOT NULL
+  updated_at_ms INTEGER NOT NULL,
+  last_accessed_at INTEGER,
+  hit_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_product_memories_scope_project
   ON product_memories(scope, project_id, updated_at_ms DESC);
@@ -131,6 +140,10 @@ pub struct MemoryRecord {
     pub source: MemorySource,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_accessed_at: Option<u64>,
+    #[serde(default)]
+    pub hit_count: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +175,7 @@ pub struct ExtractedMemoryCandidate {
 #[derive(Clone)]
 pub struct MemoryService {
     product_store: Arc<SqliteProductStore>,
+    structured_extractor: Arc<Mutex<Option<StructuredMemoryExtractor>>>,
 }
 
 impl MemoryService {
@@ -172,8 +186,18 @@ impl MemoryService {
             guard
                 .execute_batch(MEMORIES_SCHEMA)
                 .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+            ensure_memory_columns(&guard)?;
         }
-        Ok(Self { product_store })
+        Ok(Self {
+            product_store,
+            structured_extractor: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    pub fn set_structured_extractor(&self, extractor: Option<StructuredMemoryExtractor>) {
+        if let Ok(mut guard) = self.structured_extractor.lock() {
+            *guard = extractor;
+        }
     }
 
     pub fn list_memories(
@@ -185,7 +209,8 @@ impl MemoryService {
         let guard = db.lock();
         let mut stmt = guard
             .prepare(
-                "SELECT id, scope, project_id, task_id, title, content, tags_json, source, created_at_ms, updated_at_ms
+                "SELECT id, scope, project_id, task_id, title, content, tags_json, source,
+                        created_at_ms, updated_at_ms, last_accessed_at, hit_count
                  FROM product_memories
                  ORDER BY updated_at_ms DESC, id ASC",
             )
@@ -211,6 +236,37 @@ impl MemoryService {
         Ok(out)
     }
 
+    /// Strictly lists memories whose `project_id` equals `project_id` (excluding global and
+    /// other-project memories).
+    pub fn list_memories_for_project(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<MemoryRecord>, HarnessError> {
+        let pid = project_id.trim();
+        if pid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let db = self.product_store.db();
+        let guard = db.lock();
+        let mut stmt = guard
+            .prepare(
+                "SELECT id, scope, project_id, task_id, title, content, tags_json, source,
+                        created_at_ms, updated_at_ms, last_accessed_at, hit_count
+                 FROM product_memories
+                 WHERE project_id = ?1
+                 ORDER BY updated_at_ms DESC, id ASC",
+            )
+            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+        let rows = stmt
+            .query_map(params![pid], map_memory_row)
+            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|err| HarnessError::Persistence(err.to_string()))?);
+        }
+        Ok(out)
+    }
+
     pub fn get_memory(&self, id: &str) -> Result<Option<MemoryRecord>, HarnessError> {
         let target = id.trim();
         if target.is_empty() {
@@ -220,7 +276,8 @@ impl MemoryService {
         let guard = db.lock();
         guard
             .query_row(
-                "SELECT id, scope, project_id, task_id, title, content, tags_json, source, created_at_ms, updated_at_ms
+                "SELECT id, scope, project_id, task_id, title, content, tags_json, source,
+                        created_at_ms, updated_at_ms, last_accessed_at, hit_count
                  FROM product_memories WHERE id = ?1",
                 params![target],
                 map_memory_row,
@@ -249,16 +306,11 @@ impl MemoryService {
             .task_id
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        let scope = match input.scope {
-            MemoryScope::Project if project_id.is_none() => MemoryScope::Global,
-            MemoryScope::Task if task_id.is_none() => {
-                if project_id.is_some() {
-                    MemoryScope::Project
-                } else {
-                    MemoryScope::Global
-                }
-            }
-            other => other,
+        let scope = input.scope;
+        let (project_id, task_id) = match scope {
+            MemoryScope::Global => (None, None),
+            MemoryScope::Project => (project_id, None),
+            MemoryScope::Task => (project_id, task_id),
         };
         let mut tags: Vec<String> = input
             .tags
@@ -279,21 +331,28 @@ impl MemoryService {
         let db = self.product_store.db();
         let guard = db.lock();
 
-        // Reuse existing row on explicit ID or exact normalized (scope, project_id, title) match
-        // so repeated auto-extractions or updates stay idempotent.
-        let existing: Option<(String, u64)> = if let Some(ref id) = explicit_id {
+        // Reuse existing row on explicit ID, normalized title match, high similarity dedup,
+        // or superseded contradiction within the same (scope, project_id, task_id) bucket.
+        let existing: Option<(String, u64, Option<u64>, u64)> = if let Some(ref id) = explicit_id {
             guard
                 .query_row(
-                    "SELECT id, created_at_ms FROM product_memories WHERE id = ?1",
+                    "SELECT id, created_at_ms, last_accessed_at, hit_count FROM product_memories WHERE id = ?1",
                     params![id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64)),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)? as u64,
+                            row.get::<_, Option<i64>>(2)?.map(|v| v.max(0) as u64),
+                            row.get::<_, i64>(3)?.max(0) as u64,
+                        ))
+                    },
                 )
                 .optional()
                 .map_err(|err| HarnessError::Persistence(err.to_string()))?
         } else {
-            guard
+            let exact = guard
                 .query_row(
-                    "SELECT id, created_at_ms FROM product_memories
+                    "SELECT id, created_at_ms, last_accessed_at, hit_count FROM product_memories
                      WHERE scope = ?1
                        AND COALESCE(project_id, '') = COALESCE(?2, '')
                        AND (scope != 'task' OR COALESCE(task_id, '') = COALESCE(?4, ''))
@@ -305,25 +364,49 @@ impl MemoryService {
                         title,
                         task_id.as_deref()
                     ],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64)),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)? as u64,
+                            row.get::<_, Option<i64>>(2)?.map(|v| v.max(0) as u64),
+                            row.get::<_, i64>(3)?.max(0) as u64,
+                        ))
+                    },
                 )
                 .optional()
-                .map_err(|err| HarnessError::Persistence(err.to_string()))?
+                .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+
+            if exact.is_some() {
+                exact
+            } else {
+                find_similar_or_conflicting_memory(
+                    &guard,
+                    scope,
+                    project_id.as_deref(),
+                    task_id.as_deref(),
+                    &title,
+                    &content,
+                )?
+            }
         };
 
-        let (id, created_at_ms) = match existing {
-            Some((existing_id, created_at)) => (existing_id, created_at),
+        let (id, created_at_ms, last_accessed_at, hit_count) = match existing {
+            Some((existing_id, created_at, accessed, hits)) => {
+                (existing_id, created_at, accessed, hits)
+            }
             None => (
                 explicit_id.unwrap_or_else(|| format!("mem-{}", Uuid::new_v4())),
                 now_ms,
+                None,
+                0,
             ),
         };
 
         guard
             .execute(
                 "INSERT INTO product_memories
-                   (id, scope, project_id, task_id, title, content, tags_json, source, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                   (id, scope, project_id, task_id, title, content, tags_json, source, created_at_ms, updated_at_ms, last_accessed_at, hit_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(id) DO UPDATE SET
                    scope = excluded.scope,
                    project_id = excluded.project_id,
@@ -344,6 +427,8 @@ impl MemoryService {
                     input.source.as_str(),
                     created_at_ms as i64,
                     now_ms as i64,
+                    last_accessed_at.map(|v| v as i64),
+                    hit_count as i64,
                 ],
             )
             .map_err(|err| HarnessError::Persistence(err.to_string()))?;
@@ -359,6 +444,38 @@ impl MemoryService {
             source: input.source,
             created_at_ms,
             updated_at_ms: now_ms,
+            last_accessed_at,
+            hit_count,
+        })
+    }
+
+    /// Updates an existing memory record by `id`.
+    pub fn update_memory(
+        &self,
+        id: &str,
+        title: Option<String>,
+        content: Option<String>,
+        scope: Option<MemoryScope>,
+        tags: Option<Vec<String>>,
+    ) -> Result<MemoryRecord, HarnessError> {
+        let existing = self.get_memory(id)?.ok_or_else(|| {
+            HarnessError::Agent(format!("memory `{}` not found", id.trim()))
+        })?;
+        let next_scope = scope.unwrap_or(existing.scope);
+        let (next_project_id, next_task_id) = match next_scope {
+            MemoryScope::Global => (None, None),
+            MemoryScope::Project => (existing.project_id, None),
+            MemoryScope::Task => (existing.project_id, existing.task_id),
+        };
+        self.save_memory(SaveMemoryInput {
+            id: Some(existing.id),
+            scope: next_scope,
+            project_id: next_project_id,
+            task_id: next_task_id,
+            title: title.unwrap_or(existing.title),
+            content: content.unwrap_or(existing.content),
+            tags: tags.unwrap_or(existing.tags),
+            source: existing.source,
         })
     }
 
@@ -462,10 +579,36 @@ impl MemoryService {
                 .then_with(|| a.2.id.cmp(&b.2.id))
         });
 
-        Ok(scored.into_iter().take(limit).map(|(_, _, r)| r).collect())
+        let mut selected: Vec<MemoryRecord> =
+            scored.into_iter().take(limit).map(|(_, _, r)| r).collect();
+        self.record_memory_hits(&mut selected);
+        Ok(selected)
     }
 
-    /// Extracts durable user preferences/facts from a completed turn and persists them.
+    fn record_memory_hits(&self, records: &mut [MemoryRecord]) {
+        if records.is_empty() {
+            return;
+        }
+        let accessed_ms = now_unix_ms();
+        let db = self.product_store.db();
+        let guard = db.lock();
+        for rec in records.iter_mut() {
+            let next_hits = rec.hit_count.saturating_add(1);
+            if guard
+                .execute(
+                    "UPDATE product_memories SET last_accessed_at = ?1, hit_count = ?2 WHERE id = ?3",
+                    params![accessed_ms as i64, next_hits as i64, rec.id],
+                )
+                .is_ok()
+            {
+                rec.last_accessed_at = Some(accessed_ms);
+                rec.hit_count = next_hits;
+            }
+        }
+    }
+
+    /// Extracts durable user preferences/facts from a completed turn (using any registered
+    /// structured extractor with heuristic fallback) and persists them.
     pub fn extract_and_persist_from_turn(
         &self,
         project_id: Option<&str>,
@@ -473,7 +616,19 @@ impl MemoryService {
         user_prompt: &str,
         assistant_reply: &str,
     ) -> Result<Vec<MemoryRecord>, HarnessError> {
-        let candidates = extract_memories_from_turn(user_prompt, assistant_reply);
+        let extractor = self
+            .structured_extractor
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let candidates = extract_memories_from_turn_with_extractor(
+            user_prompt,
+            assistant_reply,
+            extractor.as_ref().map(|arc| {
+                arc.as_ref()
+                    as &dyn Fn(&str, &str) -> Result<Vec<ExtractedMemoryCandidate>, HarnessError>
+            }),
+        );
         let mut persisted = Vec::with_capacity(candidates.len());
         let scope = if project_id.is_some() {
             MemoryScope::Project
@@ -497,47 +652,116 @@ impl MemoryService {
     }
 }
 
-/// Deterministic post-turn extractor detecting durable user preferences, conventions, and explicit
-/// "remember" instructions without requiring an extra model round-trip.
+/// Runs an optional structured extractor first, falling back to heuristic
+/// [`extract_memories_from_turn`] if absent, errored, or empty.
+pub fn extract_memories_from_turn_with_extractor(
+    user_prompt: &str,
+    assistant_reply: &str,
+    extractor: Option<&dyn Fn(&str, &str) -> Result<Vec<ExtractedMemoryCandidate>, HarnessError>>,
+) -> Vec<ExtractedMemoryCandidate> {
+    if let Some(cb) = extractor
+        && let Ok(items) = cb(user_prompt, assistant_reply)
+        && !items.is_empty()
+    {
+        return items.into_iter().take(MAX_AUTO_EXTRACTED_PER_TURN).collect();
+    }
+    extract_memories_from_turn(user_prompt, assistant_reply)
+}
+
+/// Deterministic post-turn extractor detecting durable preferences, conventions, decisions, and
+/// explicit "remember" instructions across BOTH user and assistant turn text.
 pub fn extract_memories_from_turn(
     user_prompt: &str,
-    _assistant_reply: &str,
+    assistant_reply: &str,
 ) -> Vec<ExtractedMemoryCandidate> {
     let mut out = Vec::new();
     let mut seen_lower = BTreeSet::new();
 
-    for raw_sentence in split_candidate_sentences(user_prompt) {
-        let trimmed = raw_sentence.trim();
-        if trimmed.len() < 8 {
-            continue;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        let Some((tag, content)) = match_memory_directive(trimmed, &lower) else {
-            continue;
-        };
-        let cleaned = content
-            .trim()
-            .trim_matches(|ch: char| matches!(ch, '"' | '\'' | ':' | '：' | '-' | '—' | ' '))
-            .to_owned();
-        if cleaned.len() < 6 {
-            continue;
-        }
-        let key = cleaned.to_ascii_lowercase();
-        if !seen_lower.insert(key) {
-            continue;
-        }
-        let title = build_memory_title(&cleaned);
-        out.push(ExtractedMemoryCandidate {
-            title,
-            content: truncate_chars(&cleaned, MAX_MEMORY_CONTENT_CHARS),
-            tags: vec![tag.to_owned(), "auto".to_owned()],
-        });
-        if out.len() >= MAX_AUTO_EXTRACTED_PER_TURN {
-            break;
+    for (text, is_assistant) in [(user_prompt, false), (assistant_reply, true)] {
+        for raw_sentence in split_candidate_sentences(text) {
+            let trimmed = raw_sentence.trim();
+            if trimmed.len() < 8 {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let matched = if is_assistant {
+                match_assistant_memory_directive(trimmed, &lower)
+            } else {
+                match_memory_directive(trimmed, &lower)
+            };
+            let Some((tag, content)) = matched else {
+                continue;
+            };
+            let cleaned = content
+                .trim()
+                .trim_matches(|ch: char| matches!(ch, '"' | '\'' | ':' | '：' | '-' | '—' | ' '))
+                .to_owned();
+            if cleaned.len() < 6 {
+                continue;
+            }
+            let key = cleaned.to_ascii_lowercase();
+            if !seen_lower.insert(key) {
+                continue;
+            }
+            let title = build_memory_title(&cleaned);
+            out.push(ExtractedMemoryCandidate {
+                title,
+                content: truncate_chars(&cleaned, MAX_MEMORY_CONTENT_CHARS),
+                tags: vec![tag.to_owned(), "auto".to_owned()],
+            });
+            if out.len() >= MAX_AUTO_EXTRACTED_PER_TURN {
+                return out;
+            }
         }
     }
 
     out
+}
+
+fn match_assistant_memory_directive<'a>(
+    original: &'a str,
+    lower: &str,
+) -> Option<(&'static str, &'a str)> {
+    const ASSISTANT_EN: &[(&str, &str)] = &[
+        ("decision: ", "architecture"),
+        ("architecture note: ", "architecture"),
+        ("convention: ", "convention"),
+        ("we decided to ", "architecture"),
+        ("decided to use ", "architecture"),
+        ("this project uses ", "architecture"),
+        ("this repository uses ", "architecture"),
+        ("the codebase uses ", "architecture"),
+        ("remember: ", "preference"),
+    ];
+    for (prefix, tag) in ASSISTANT_EN {
+        if let Some(pos) = lower.find(prefix) {
+            let slice = if *prefix == "decision: "
+                || *prefix == "architecture note: "
+                || *prefix == "convention: "
+                || *prefix == "remember: "
+            {
+                &original[pos + prefix.len()..]
+            } else {
+                &original[pos..]
+            };
+            return Some((tag, slice));
+        }
+    }
+
+    const ASSISTANT_ZH: &[(&str, &str)] = &[
+        ("已决定使用", "architecture"),
+        ("架构决定：", "architecture"),
+        ("项目架构采用", "architecture"),
+        ("约定：", "convention"),
+        ("约定:", "convention"),
+        ("本项目使用", "architecture"),
+    ];
+    for (prefix, tag) in ASSISTANT_ZH {
+        if let Some(pos) = original.find(prefix) {
+            return Some((tag, &original[pos..]));
+        }
+    }
+    None
 }
 
 fn match_memory_directive<'a>(original: &'a str, lower: &str) -> Option<(&'static str, &'a str)> {
@@ -557,7 +781,6 @@ fn match_memory_directive<'a>(original: &'a str, lower: &str) -> Option<(&'stati
         ("our stack uses ", "architecture"),
         ("this project uses ", "architecture"),
         ("project uses ", "architecture"),
-        ("note that ", "preference"),
         ("keep in mind ", "preference"),
         ("my preference is ", "preference"),
         ("our convention is ", "convention"),
@@ -573,7 +796,6 @@ fn match_memory_directive<'a>(original: &'a str, lower: &str) -> Option<(&'stati
                 || *prefix == "remember: "
                 || *prefix == "please remember: "
                 || *prefix == "remember "
-                || *prefix == "note that "
                 || *prefix == "keep in mind "
             {
                 &original[pos + prefix.len()..]
@@ -715,7 +937,186 @@ fn map_memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
         source: MemorySource::parse(&row.get::<_, String>(7)?),
         created_at_ms: row.get::<_, i64>(8)?.max(0) as u64,
         updated_at_ms: row.get::<_, i64>(9)?.max(0) as u64,
+        last_accessed_at: row.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+        hit_count: row.get::<_, Option<i64>>(11)?.unwrap_or(0).max(0) as u64,
     })
+}
+
+fn ensure_memory_columns(conn: &rusqlite::Connection) -> Result<(), HarnessError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(product_memories)")
+        .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|err| HarnessError::Persistence(err.to_string()))?
+        .filter_map(Result::ok)
+        .collect();
+    if !cols.iter().any(|c| c == "last_accessed_at") {
+        conn.execute(
+            "ALTER TABLE product_memories ADD COLUMN last_accessed_at INTEGER",
+            [],
+        )
+        .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+    }
+    if !cols.iter().any(|c| c == "hit_count") {
+        conn.execute(
+            "ALTER TABLE product_memories ADD COLUMN hit_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+    }
+    Ok(())
+}
+
+type ExistingMemoryMatch = Option<(String, u64, Option<u64>, u64)>;
+
+fn find_similar_or_conflicting_memory(
+    conn: &rusqlite::Connection,
+    scope: MemoryScope,
+    project_id: Option<&str>,
+    task_id: Option<&str>,
+    new_title: &str,
+    new_content: &str,
+) -> Result<ExistingMemoryMatch, HarnessError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, title, content, created_at_ms, last_accessed_at, hit_count
+             FROM product_memories
+             WHERE scope = ?1
+               AND COALESCE(project_id, '') = COALESCE(?2, '')
+               AND (scope != 'task' OR COALESCE(task_id, '') = COALESCE(?3, ''))
+             ORDER BY updated_at_ms DESC",
+        )
+        .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+    let rows = stmt
+        .query_map(params![scope.as_str(), project_id, task_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)? as u64,
+                row.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
+                row.get::<_, i64>(5)?.max(0) as u64,
+            ))
+        })
+        .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+
+    let new_norm = normalize_memory_text(new_content);
+    let new_tokens = strip_polarity_tokens(&tokenize(&format!("{new_title} {new_content}")));
+    let new_neg = has_negative_polarity(new_content);
+    let new_subject = extract_fact_subject_prefix(new_content);
+
+    for row in rows {
+        let (id, old_title, old_content, created_at, accessed, hits) =
+            row.map_err(|err| HarnessError::Persistence(err.to_string()))?;
+        let old_norm = normalize_memory_text(&old_content);
+        if !new_norm.is_empty()
+            && !old_norm.is_empty()
+            && (new_norm == old_norm
+                || (new_norm.len() >= 16 && old_norm.contains(&new_norm))
+                || (old_norm.len() >= 16 && new_norm.contains(&old_norm)))
+        {
+            return Ok(Some((id, created_at, accessed, hits)));
+        }
+
+        let old_tokens = strip_polarity_tokens(&tokenize(&format!("{old_title} {old_content}")));
+        let overlap = new_tokens.intersection(&old_tokens).count();
+        let union = new_tokens.union(&old_tokens).count();
+
+        // High normalized similarity deduplication (Jaccard >= 0.70 with >= 3 shared tokens)
+        if union > 0 && overlap >= 3 && (overlap * 100 / union) >= 70 {
+            return Ok(Some((id, created_at, accessed, hits)));
+        }
+
+        // Contradiction replacement: opposing polarity on the same topic or updated same-subject fact
+        let old_neg = has_negative_polarity(&old_content);
+        if new_neg != old_neg && overlap >= 2 {
+            return Ok(Some((id, created_at, accessed, hits)));
+        }
+        if let (Some(ns), Some(os)) = (new_subject, extract_fact_subject_prefix(&old_content))
+            && ns == os
+        {
+            return Ok(Some((id, created_at, accessed, hits)));
+        }
+        let lower_new = new_content.to_ascii_lowercase();
+        if (lower_new.contains("instead of ") || lower_new.contains("rather than ")) && overlap >= 2
+        {
+            return Ok(Some((id, created_at, accessed, hits)));
+        }
+    }
+    Ok(None)
+}
+
+fn normalize_memory_text(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || is_cjk_char(c) {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn has_negative_polarity(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "never use",
+        "do not use",
+        "don't use",
+        "avoid using",
+        "stop using",
+        "no longer use",
+        "不要使用",
+        "禁止使用",
+        "不再使用",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat) || text.contains(pat))
+}
+
+fn strip_polarity_tokens(tokens: &BTreeSet<String>) -> BTreeSet<String> {
+    const STOP: &[&str] = &[
+        // Polarity / directive / English stop words
+        "always", "never", "use", "using", "used", "uses", "do", "does", "did", "not", "don",
+        "dont", "prefer", "remember", "that", "this", "these", "those", "the", "our", "we", "you",
+        "your", "they", "their", "should", "must", "can", "could", "will", "would", "shall",
+        "may", "might", "instead", "rather", "than", "project", "please", "of", "for", "in",
+        "to", "is", "are", "was", "were", "be", "been", "being", "on", "with", "by", "as",
+        "at", "from", "into", "about", "an", "and", "or", "if", "so", "it", "its", "has",
+        "have", "had", "all", "any", "when", "what", "which", "who", "how", "make", "sure",
+        "keep", "mind", "note", "stack", "repo", "repository", "codebase", "app", "default",
+        "mode", "avoid", "stop", "longer",
+        // Chinese stop words (single chars and 2-char bigrams)
+        "的", "了", "和", "与", "在", "是", "为", "对", "把", "将", "都", "请", "要", "用",
+        "使用", "不要", "禁止", "不再", "记住", "请记", "我们", "以后", "默认", "习惯", "必须",
+        "项目", "本项", "目使", "偏好", "约定", "决定",
+    ];
+    tokens
+        .iter()
+        .filter(|t| !STOP.contains(&t.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn extract_fact_subject_prefix(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    for (pat, key) in [
+        ("always respond in ", "reply_language"),
+        ("always reply in ", "reply_language"),
+        ("please reply in ", "reply_language"),
+        ("database is ", "database"),
+        ("default package manager is ", "package_manager"),
+    ] {
+        if lower.contains(pat) {
+            return Some(key);
+        }
+    }
+    None
 }
 
 fn now_unix_ms() -> u64 {
@@ -765,7 +1166,45 @@ pub fn memory_tool_descriptors() -> Vec<AgentToolDescriptor> {
     .build();
     search.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
 
-    vec![save, search]
+    let mut delete = ToolBuilder::for_protocol::<MemoryToolProtocol>(
+        MEMORY_DELETE_TOOL_NAME,
+        "Delete a saved durable memory by its `id`.",
+    )
+    .input_schema(json!({
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+            "id": { "type": "string", "description": "Memory ID to delete." }
+        },
+        "additionalProperties": false
+    }))
+    .side_effect(ToolSideEffect::None)
+    .requires_approval(false)
+    .build();
+    delete.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
+
+    let mut update = ToolBuilder::for_protocol::<MemoryToolProtocol>(
+        MEMORY_UPDATE_TOOL_NAME,
+        "Update an existing durable memory's title, content, scope, or tags by `id`.",
+    )
+    .input_schema(json!({
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+            "id": { "type": "string", "description": "Existing memory ID to update." },
+            "title": { "type": "string" },
+            "content": { "type": "string" },
+            "scope": { "type": "string", "enum": ["global", "project", "task"] },
+            "tags": { "type": "array", "items": { "type": "string" } }
+        },
+        "additionalProperties": false
+    }))
+    .side_effect(ToolSideEffect::None)
+    .requires_approval(false)
+    .build();
+    update.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
+
+    vec![save, search, delete, update]
 }
 
 /// Builds the Mutsuki tools plugin exposing `memory.save` and `memory.search`.
@@ -884,6 +1323,81 @@ impl MemoryToolsRunner {
                     )
                     .map(|memories| json!({ "memories": memories, "count": memories.len() }))
             }
+            MEMORY_DELETE_TOOL_NAME => (|| -> Result<Value, HarnessError> {
+                match req
+                    .input
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                {
+                    Some(id) => match self.service.get_memory(&id)? {
+                        Some(existing) => {
+                            authorize_memory_mutation(
+                                &existing,
+                                project_id.as_deref(),
+                                task_id.as_deref(),
+                            )?;
+                            self.service
+                                .delete_memory(&id)
+                                .map(|deleted| json!({ "deleted": deleted, "id": id }))
+                        }
+                        None => Ok(json!({ "deleted": false, "id": id })),
+                    },
+                    None => Err(HarnessError::Agent("memory.delete requires `id`".into())),
+                }
+            })(),
+            MEMORY_UPDATE_TOOL_NAME => (|| -> Result<Value, HarnessError> {
+                match req
+                    .input
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                {
+                    Some(id) => {
+                        let existing = self.service.get_memory(&id)?.ok_or_else(|| {
+                            HarnessError::Agent(format!("memory `{id}` not found"))
+                        })?;
+                        authorize_memory_mutation(
+                            &existing,
+                            project_id.as_deref(),
+                            task_id.as_deref(),
+                        )?;
+                        let title = req
+                            .input
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let content = req
+                            .input
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let scope = req
+                            .input
+                            .get("scope")
+                            .and_then(Value::as_str)
+                            .map(MemoryScope::parse);
+                        let tags = req
+                            .input
+                            .get("tags")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            });
+                        self.service
+                            .update_memory(&id, title, content, scope, tags)
+                            .map(|updated| json!({ "updated": updated }))
+                    }
+                    None => Err(HarnessError::Agent("memory.update requires `id`".into())),
+                }
+            })(),
             other => Err(HarnessError::Agent(format!(
                 "unsupported memory tool `{other}`"
             ))),
@@ -912,6 +1426,40 @@ impl MemoryToolsRunner {
             "lilia.memory.tool.executed",
             exec_result,
         )
+    }
+}
+
+fn authorize_memory_mutation(
+    record: &MemoryRecord,
+    caller_project_id: Option<&str>,
+    caller_task_id: Option<&str>,
+) -> Result<(), HarnessError> {
+    match record.scope {
+        MemoryScope::Global => Ok(()),
+        MemoryScope::Project => {
+            if caller_project_id.is_some() && record.project_id.as_deref() == caller_project_id {
+                Ok(())
+            } else {
+                Err(HarnessError::Agent(format!(
+                    "memory `{}` is not owned by the caller's project scope",
+                    record.id
+                )))
+            }
+        }
+        MemoryScope::Task => {
+            let task_ok = caller_task_id.is_some() && record.task_id.as_deref() == caller_task_id;
+            let project_ok = record.project_id.is_none()
+                || (caller_project_id.is_some()
+                    && record.project_id.as_deref() == caller_project_id);
+            if task_ok && project_ok {
+                Ok(())
+            } else {
+                Err(HarnessError::Agent(format!(
+                    "memory `{}` is not owned by the caller's task scope",
+                    record.id
+                )))
+            }
+        }
     }
 }
 
@@ -1193,6 +1741,7 @@ impl Runner for MemoryContextRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lilia_storage::ProductRepository;
 
     #[test]
     fn memory_service_crud_relevance_and_auto_extraction_work() {
@@ -1406,5 +1955,324 @@ mod tests {
             )
             .expect("search task-a");
         assert!(results_a.iter().any(|m| m.id == task1_mem.id));
+    }
+
+    #[test]
+    fn memory_dedup_contradiction_hit_tracking_dual_extraction_project_filter_and_tools_work() {
+        let store = Arc::new(SqliteProductStore::open_in_memory().expect("open store"));
+        let svc = Arc::new(MemoryService::new(Arc::clone(&store)).expect("init memory service"));
+
+        // 1. Dual user + assistant extraction & structured extractor fallback
+        let dual = extract_memories_from_turn(
+            "Remember that we prefer bun over npm.",
+            "Decision: Use SQLite WAL mode for local state.",
+        );
+        assert_eq!(dual.len(), 2);
+        assert!(dual.iter().any(|c| c.content.contains("bun over npm")));
+        assert!(dual.iter().any(|c| c.content.contains("SQLite WAL mode")));
+
+        let custom = extract_memories_from_turn_with_extractor(
+            "ignored",
+            "ignored",
+            Some(&|_u, _a| {
+                Ok(vec![ExtractedMemoryCandidate {
+                    title: "Structured".into(),
+                    content: "Structured fact".into(),
+                    tags: vec!["structured".into()],
+                }])
+            }),
+        );
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].title, "Structured");
+
+        // 2. Similarity dedup & contradiction replacement
+        let first = svc
+            .save_memory(SaveMemoryInput {
+                id: None,
+                scope: MemoryScope::Project,
+                project_id: Some("proj-1".into()),
+                task_id: None,
+                title: "Package Manager".into(),
+                content: "Always use npm for frontend workspace builds".into(),
+                tags: vec!["node".into()],
+                source: MemorySource::AutoExtracted,
+            })
+            .expect("save first");
+        // Near-duplicate rephrasing merges into the same row
+        let deduped = svc
+            .save_memory(SaveMemoryInput {
+                id: None,
+                scope: MemoryScope::Project,
+                project_id: Some("proj-1".into()),
+                task_id: None,
+                title: "Build Tooling".into(),
+                content: "Always use npm for frontend workspace builds!".into(),
+                tags: vec!["node".into()],
+                source: MemorySource::AutoExtracted,
+            })
+            .expect("save deduped");
+        assert_eq!(deduped.id, first.id);
+        assert_eq!(svc.list_memories_for_project("proj-1").unwrap().len(), 1);
+
+        // Contradiction ("never use npm") supersedes the conflicting positive rule
+        let superseded = svc
+            .save_memory(SaveMemoryInput {
+                id: None,
+                scope: MemoryScope::Project,
+                project_id: Some("proj-1".into()),
+                task_id: None,
+                title: "Package Manager Constraint".into(),
+                content: "Never use npm for frontend workspace builds".into(),
+                tags: vec!["constraint".into()],
+                source: MemorySource::Manual,
+            })
+            .expect("save contradiction");
+        assert_eq!(superseded.id, first.id);
+        let proj1_list = svc.list_memories_for_project("proj-1").unwrap();
+        assert_eq!(proj1_list.len(), 1);
+        assert!(proj1_list[0].content.contains("Never use npm"));
+
+        // Global memory does not leak into list_memories_for_project
+        svc.save_memory(SaveMemoryInput {
+            id: None,
+            scope: MemoryScope::Global,
+            project_id: None,
+            task_id: None,
+            title: "Global note".into(),
+            content: "Global preference".into(),
+            tags: vec![],
+            source: MemorySource::Manual,
+        })
+        .unwrap();
+        assert_eq!(svc.list_memories_for_project("proj-1").unwrap().len(), 1);
+
+        // 3. last_accessed_at & hit_count increment on retrieval
+        let hits = svc
+            .search_relevant_memories(Some("proj-1"), "frontend workspace builds", 5)
+            .expect("search");
+        assert_eq!(hits[0].id, first.id);
+        assert_eq!(hits[0].hit_count, 1);
+        assert!(hits[0].last_accessed_at.is_some());
+
+        // 4. memory.update and memory.delete agent tools enforce project/task ownership
+        use lilia_contracts::{
+            AgentSessionBinding, AgentSessionRef, BindingId, ProductRevision, ProductTask, Project,
+            ProjectId, TaskId,
+        };
+        let p1 = ProjectId::new("proj-1").unwrap();
+        let p2 = ProjectId::new("proj-2").unwrap();
+        store.create_project(Project::new(p1.clone(), "P1").unwrap()).unwrap();
+        store.create_project(Project::new(p2.clone(), "P2").unwrap()).unwrap();
+        let t1 = TaskId::new("task-1").unwrap();
+        let t2 = TaskId::new("task-2").unwrap();
+        store
+            .create_task(ProductTask::new(t1.clone(), Some(p1.clone()), "T1").unwrap())
+            .unwrap();
+        store
+            .create_task(ProductTask::new(t2.clone(), Some(p2.clone()), "T2").unwrap())
+            .unwrap();
+        store
+            .upsert_binding(&AgentSessionBinding {
+                binding_id: BindingId::new("b-1").unwrap(),
+                task_id: t1.clone(),
+                conversation_id: None,
+                agent_session: AgentSessionRef::new("sess-proj-1").unwrap(),
+                profile_id: None,
+                revision: ProductRevision::INITIAL,
+            })
+            .unwrap();
+        store
+            .upsert_binding(&AgentSessionBinding {
+                binding_id: BindingId::new("b-2").unwrap(),
+                task_id: t2.clone(),
+                conversation_id: None,
+                agent_session: AgentSessionRef::new("sess-proj-2").unwrap(),
+                profile_id: None,
+                revision: ProductRevision::INITIAL,
+            })
+            .unwrap();
+
+        let runner = MemoryToolsRunner::new(Arc::clone(&svc), Arc::clone(&store));
+
+        // Cross-project update/delete MUST fail
+        let cross_upd = runner
+            .run_task(&Task::new(
+                "t-cross-upd",
+                MEMORY_TOOL_PROTOCOL,
+                serde_json::to_value(AgentToolExecuteRequest {
+                    call_id: Some("c-cross-u".into()),
+                    name: MEMORY_UPDATE_TOOL_NAME.into(),
+                    input: json!({ "id": first.id, "content": "hijacked" }),
+                    session_id: Some("sess-proj-2".into()),
+                    approval: None,
+                    context: None,
+                    permission_mode: mutsuki_agent_contracts::AgentPermissionMode::Ask,
+                })
+                .unwrap(),
+            ))
+            .expect("cross-project update returns error payload");
+        assert!(cross_upd.output.unwrap()["error"]["message"].is_string());
+
+        let cross_del = runner
+            .run_task(&Task::new(
+                "t-cross-del",
+                MEMORY_TOOL_PROTOCOL,
+                serde_json::to_value(AgentToolExecuteRequest {
+                    call_id: Some("c-cross-d".into()),
+                    name: MEMORY_DELETE_TOOL_NAME.into(),
+                    input: json!({ "id": first.id }),
+                    session_id: None,
+                    approval: None,
+                    context: None,
+                    permission_mode: mutsuki_agent_contracts::AgentPermissionMode::Ask,
+                })
+                .unwrap(),
+            ))
+            .expect("unscoped delete returns error payload");
+        assert!(cross_del.output.unwrap()["error"]["message"].is_string());
+
+        // Same-project update & delete succeed
+        let update_req = AgentToolExecuteRequest {
+            call_id: Some("c-upd".into()),
+            name: MEMORY_UPDATE_TOOL_NAME.into(),
+            input: json!({ "id": first.id, "content": "Use pnpm for frontend workspace builds" }),
+            session_id: Some("sess-proj-1".into()),
+            approval: None,
+            context: None,
+            permission_mode: mutsuki_agent_contracts::AgentPermissionMode::Ask,
+        };
+        let upd_res = runner
+            .run_task(&Task::new(
+                "t-upd",
+                MEMORY_TOOL_PROTOCOL,
+                serde_json::to_value(update_req).unwrap(),
+            ))
+            .expect("update tool");
+        assert_eq!(
+            upd_res.output.unwrap()["output"]["updated"]["content"],
+            "Use pnpm for frontend workspace builds"
+        );
+
+        let del_req = AgentToolExecuteRequest {
+            call_id: Some("c-del".into()),
+            name: MEMORY_DELETE_TOOL_NAME.into(),
+            input: json!({ "id": first.id }),
+            session_id: Some("sess-proj-1".into()),
+            approval: None,
+            context: None,
+            permission_mode: mutsuki_agent_contracts::AgentPermissionMode::Ask,
+        };
+        let del_res = runner
+            .run_task(&Task::new(
+                "t-del",
+                MEMORY_TOOL_PROTOCOL,
+                serde_json::to_value(del_req).unwrap(),
+            ))
+            .expect("delete tool");
+        assert_eq!(del_res.output.unwrap()["output"]["deleted"], json!(true));
+        assert!(svc.get_memory(&first.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn memory_stopwords_project_uses_coexistence_note_that_drop_and_global_scope_clear_work() {
+        let store = Arc::new(SqliteProductStore::open_in_memory().expect("open store"));
+        let svc = MemoryService::new(store).expect("init memory service");
+
+        // 1. "This project uses SQLite" MUST NOT overwrite "This project uses Rust"
+        let rust_mem = svc
+            .save_memory(SaveMemoryInput {
+                id: None,
+                scope: MemoryScope::Project,
+                project_id: Some("proj-tech".into()),
+                task_id: None,
+                title: "Language".into(),
+                content: "This project uses Rust".into(),
+                tags: vec![],
+                source: MemorySource::Manual,
+            })
+            .unwrap();
+        let sqlite_mem = svc
+            .save_memory(SaveMemoryInput {
+                id: None,
+                scope: MemoryScope::Project,
+                project_id: Some("proj-tech".into()),
+                task_id: None,
+                title: "Storage".into(),
+                content: "This project uses SQLite".into(),
+                tags: vec![],
+                source: MemorySource::Manual,
+            })
+            .unwrap();
+        assert_ne!(rust_mem.id, sqlite_mem.id);
+        assert_eq!(svc.list_memories_for_project("proj-tech").unwrap().len(), 2);
+
+        // 2. Stop words + < 2 content tokens do not falsely trigger contradiction overwrite
+        let keep_alpha = svc
+            .save_memory(SaveMemoryInput {
+                id: None,
+                scope: MemoryScope::Project,
+                project_id: Some("proj-stop".into()),
+                task_id: None,
+                title: "Rule A".into(),
+                content: "Always use tracing for logging in the backend".into(),
+                tags: vec![],
+                source: MemorySource::Manual,
+            })
+            .unwrap();
+        let unrelated_neg = svc
+            .save_memory(SaveMemoryInput {
+                id: None,
+                scope: MemoryScope::Project,
+                project_id: Some("proj-stop".into()),
+                task_id: None,
+                title: "Rule B".into(),
+                content: "Never use console for telemetry in the frontend".into(),
+                tags: vec![],
+                source: MemorySource::Manual,
+            })
+            .unwrap();
+        assert_ne!(keep_alpha.id, unrelated_neg.id);
+
+        // "instead of" also requires >= 2 non-stopword content tokens (shares only "logging")
+        let unrelated_instead = svc
+            .save_memory(SaveMemoryInput {
+                id: None,
+                scope: MemoryScope::Project,
+                project_id: Some("proj-stop".into()),
+                task_id: None,
+                title: "Console policy".into(),
+                content: "Use structured logging instead of println".into(),
+                tags: vec![],
+                source: MemorySource::Manual,
+            })
+            .unwrap();
+        assert_ne!(keep_alpha.id, unrelated_instead.id);
+
+        // 3. Overly broad "note that " is NOT auto-extracted
+        let extracted = extract_memories_from_turn(
+            "Note that the server started on port 8080.",
+            "Note that all tests finished.",
+        );
+        assert!(extracted.is_empty());
+
+        // 4. Updating scope Project -> Global clears project_id so list_memories_for_project excludes it
+        let promoted = svc
+            .update_memory(
+                &rust_mem.id,
+                None,
+                None,
+                Some(MemoryScope::Global),
+                None,
+            )
+            .unwrap();
+        assert_eq!(promoted.scope, MemoryScope::Global);
+        assert_eq!(promoted.project_id, None);
+        assert_eq!(promoted.task_id, None);
+        assert!(
+            !svc.list_memories_for_project("proj-tech")
+                .unwrap()
+                .iter()
+                .any(|m| m.id == rust_mem.id)
+        );
     }
 }

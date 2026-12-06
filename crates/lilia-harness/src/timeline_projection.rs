@@ -233,7 +233,7 @@ pub fn project_trajectory_to_timeline_events(
             .iter()
             .map(|req| req.action_id.as_str())
             .collect();
-        let settled_turns: HashSet<&str> = view
+        let mut settled_turns: HashSet<&str> = view
             .groups
             .iter()
             .filter(|group| {
@@ -246,6 +246,24 @@ pub fn project_trajectory_to_timeline_events(
             .filter_map(|item| item.turn_id.as_deref())
             .filter(|tid| !tid.is_empty())
             .collect();
+        for tid in &view.settled_turn_ids {
+            if !tid.is_empty() {
+                settled_turns.insert(tid.as_str());
+            }
+        }
+        let mut interrupted_turns: HashSet<&str> = view
+            .groups
+            .iter()
+            .filter(|group| matches!(group.source_kind.as_str(), "error" | "failed" | "cancelled"))
+            .flat_map(|group| group.items.iter())
+            .filter_map(|item| item.turn_id.as_deref())
+            .filter(|tid| !tid.is_empty())
+            .collect();
+        for tid in &view.interrupted_turn_ids {
+            if !tid.is_empty() {
+                interrupted_turns.insert(tid.as_str());
+            }
+        }
 
         for (group_idx, group) in view.groups.iter().enumerate() {
             let items: Vec<TrajItemView<'_>> = group
@@ -304,6 +322,7 @@ pub fn project_trajectory_to_timeline_events(
                         &items,
                         &pending_action_ids,
                         &settled_turns,
+                        &interrupted_turns,
                         &mut alloc_seq,
                     );
                     if !steps.is_empty() {
@@ -679,6 +698,7 @@ fn project_process_group(
     items: &[TrajItemView<'_>],
     pending_action_ids: &HashSet<&str>,
     settled_turns: &HashSet<&str>,
+    interrupted_turns: &HashSet<&str>,
     alloc_seq: &mut impl FnMut(Option<u64>) -> u64,
 ) -> Vec<TimelineProjectionEvent> {
     let mut merged: Vec<(usize, &TrajItemView<'_>, Option<&TrajItemView<'_>>)> = Vec::new();
@@ -706,6 +726,7 @@ fn project_process_group(
             second,
             pending_action_ids,
             settled_turns,
+            interrupted_turns,
         );
         let kind = TimelineStepKind::classify(source_kind, inferred_tool.as_deref(), raw_status);
         let id = stable_item_id("step", group_idx, item_idx, first);
@@ -771,6 +792,7 @@ fn infer_step_status(
     second: Option<&TrajItemView<'_>>,
     pending_action_ids: &HashSet<&str>,
     settled_turns: &HashSet<&str>,
+    interrupted_turns: &HashSet<&str>,
 ) -> (&'static str, &'static str) {
     if matches!(source_kind, "error" | "failed") {
         return ("failed", "failed");
@@ -789,6 +811,8 @@ fn infer_step_status(
     let lower = active_summary.to_ascii_lowercase();
     if lower.contains("failed") || lower.starts_with("error:") {
         ("failed", "failed")
+    } else if lower.contains("cancelled") || lower.contains("interrupted") {
+        ("cancelled", "failed")
     } else if matches!(source_kind, "tool" | "tool_call")
         && second.is_none()
         && first.call_id.is_some()
@@ -798,6 +822,17 @@ fn infer_step_status(
             .contains(&format!("({})", first.call_id.unwrap_or_default()))
     {
         ("running", "running")
+    } else if matches!(source_kind, "tool" | "tool_call")
+        && second.is_none()
+        && first
+            .turn_id
+            .is_some_and(|tid| interrupted_turns.contains(tid))
+        && first.call_id.is_some()
+        && first
+            .summary
+            .contains(&format!("({})", first.call_id.unwrap_or_default()))
+    {
+        ("cancelled", "failed")
     } else {
         ("completed", "settled")
     }

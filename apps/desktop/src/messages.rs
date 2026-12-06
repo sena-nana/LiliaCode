@@ -51,6 +51,12 @@ pub struct GitRefreshPayload {
     pub is_repo: bool,
     pub branch: String,
     pub branches: Vec<String>,
+    pub upstream: Option<String>,
+    pub ahead: usize,
+    pub behind: usize,
+    pub conflicts: Vec<crate::store::GitConflictEntryRow>,
+    pub branch_details: Vec<crate::store::GitBranchDetailRow>,
+    pub remote_branches: Vec<crate::store::GitRemoteBranchRow>,
     pub summary: String,
     pub truncated: bool,
     pub entries: Vec<crate::store::GitStatusEntryRow>,
@@ -159,6 +165,28 @@ pub enum ShellMsg {
         height: f32,
     },
     RefreshRelativeTimestamps,
+    // --- desktop-chat Wave 2 ShellMsg additions ---
+    SetThemePreference(String),
+    SystemAppearanceChanged(nana_ui_platform::SystemAppearance),
+    TogglePinProject(String),
+    ToggleArchiveProject(String),
+    ToggleArchivedProjectsSection,
+    MoveTaskToProject {
+        task_id: String,
+        project_id: Option<String>,
+    },
+    SidebarMessageSearchCompleted {
+        seq: u64,
+        query: String,
+        hits: std::collections::BTreeMap<String, String>,
+    },
+    NotificationActivated {
+        tag: Option<String>,
+    },
+    ApplyPendingCliPrompt(String),
+    DismissInterruptedTasksBanner,
+    ResumeInterruptedTask(String),
+    GlobalPendingRefreshed(Vec<crate::store::GlobalPendingInteractionRow>),
 }
 
 #[derive(Debug)]
@@ -334,6 +362,45 @@ pub enum ConversationMsg {
         rows: Vec<crate::store::ComposerAttachmentRow>,
         toast: Option<(&'static str, String)>,
     },
+    // --- desktop-chat Wave 2 ConversationMsg additions ---
+    SetApprovalRejectionReason {
+        action_id: String,
+        reason: String,
+    },
+    ResolveApprovalWithReason {
+        session_id: String,
+        turn_id: String,
+        action_id: String,
+        version: u64,
+        approved: bool,
+        reason: Option<String>,
+    },
+    ToggleLiveToolExpand(String),
+    InspectLiveTool {
+        tool_name: String,
+        summary: String,
+        detail: String,
+    },
+    ExportConversationMarkdown,
+    MarkdownExportPrepared {
+        markdown: String,
+        file_name: String,
+    },
+    MarkdownExportCompleted {
+        result: Result<Option<String>, String>,
+    },
+    OpenArtifactPreview {
+        title: String,
+        kind: String,
+        source: String,
+    },
+    OpenArtifactInBrowser {
+        kind: String,
+        source: String,
+    },
+    CloseArtifactPreview,
+    MarkArtifactPreviewClosed,
+    ResetPromptHistoryCursor,
 }
 
 #[derive(Debug)]
@@ -529,6 +596,140 @@ pub enum CodingMsg {
         action: &'static str,
         result: Result<String, String>,
     },
+    // === Wave 2 desktop-workbench CodingMsg ===
+    ActivateWorkspaceTab(String),
+    CloseWorkspaceTab(String),
+    ConfirmCloseDirtyTab {
+        path: String,
+        save: bool,
+    },
+    CancelCloseDirtyTab,
+    SaveAllDirtyWorkspaceFiles {
+        close_panel_after: bool,
+    },
+    CancelClosePanelConfirm,
+    ConfirmClosePanelDiscard,
+    ResolveWorkspaceFileConflict {
+        path: String,
+        overwrite: bool,
+    },
+    RevealInFileManager(String),
+    ToggleWorkspaceSearchCaseSensitive,
+    ToggleWorkspaceSearchUseRegex,
+    SetWorkspaceSearchFileGlob(String),
+    LspGotoDefinition {
+        path: String,
+        cursor: Option<(u32, u32)>,
+    },
+    LspHover {
+        path: String,
+        cursor: Option<(u32, u32)>,
+    },
+    LspFindReferences {
+        path: String,
+        cursor: Option<(u32, u32)>,
+    },
+    LspRefreshDiagnostics(String),
+    LspDefinitionLoaded {
+        project_id: String,
+        locations: Vec<crate::store::LspLocationRow>,
+        error: Option<String>,
+    },
+    LspHoverLoaded {
+        project_id: String,
+        location_label: String,
+        contents: String,
+        error: Option<String>,
+    },
+    LspReferencesLoaded {
+        project_id: String,
+        query_label: String,
+        locations: Vec<crate::store::LspLocationRow>,
+        error: Option<String>,
+    },
+    ClearLspHover,
+    ToggleGitCommitAmend,
+    GitGenerateCommitMessage,
+    GitCommitMessageGenerated {
+        project_id: String,
+        result: Result<String, String>,
+    },
+    GitPushWithUpstream,
+    GitResolveConflict {
+        path: String,
+        ours: bool,
+    },
+    GitMergeAbort,
+    GitRebaseContinue,
+    GitDeleteBranch {
+        branch: String,
+        force: bool,
+    },
+    GitCheckoutRemoteBranch(String),
+    GitStashApply(Option<usize>),
+    GitStashDrop(Option<usize>),
+    GitStashShow(Option<usize>),
+    GitStashPreviewLoaded {
+        project_id: String,
+        stash_ref: String,
+        files: Vec<crate::store::DiffFileRow>,
+        truncated: bool,
+        error: Option<String>,
+    },
+    GitStashActionCompleted {
+        project_id: String,
+        toast_tone: &'static str,
+        toast_msg: String,
+        git: Result<Box<GitRefreshPayload>, String>,
+        stashes: Result<Vec<crate::store::GitStashEntryRow>, String>,
+    },
+    GitWorktreeActionCompleted {
+        project_id: String,
+        toast_tone: &'static str,
+        toast_msg: String,
+        git: Result<Box<GitRefreshPayload>, String>,
+        worktrees: Result<Vec<crate::store::GitWorktreeRow>, String>,
+    },
+    ToggleGitWorktreeForceRemove,
+    RequestGitInlineConfirm {
+        kind: String,
+        target: String,
+    },
+    CancelGitInlineConfirm,
+    ConfirmGitInlineAction,
+    RefreshSubagents,
+    RequestCloseFilesPanel,
+    WorkspaceFileDiskMetaUpdated {
+        project_id: String,
+        rel_path: String,
+        mtime_nanos: u128,
+        content_hash: u64,
+        lsp_status: String,
+        is_image: bool,
+        image_width: u32,
+        image_height: u32,
+        image_rgba: Vec<u8>,
+    },
+    WorkspaceFileDiskConflictDetected {
+        project_id: String,
+        rel_path: String,
+        disk_content: String,
+        disk_mtime_nanos: u128,
+        disk_hash: u64,
+        from_save: bool,
+    },
+    LspStatusUpdated {
+        project_id: String,
+        rel_path: String,
+        status_label: String,
+        diagnostics: Option<Vec<crate::store::LspDiagnosticRow>>,
+    },
+    OpenWorkspaceFileAt {
+        path: String,
+        line: u32,
+        character: u32,
+    },
+    ClearLspReferences,
 }
 
 #[derive(Debug)]
@@ -637,6 +838,27 @@ pub enum TerminalBrowserMsg {
     BrowserVisibleWindowChanged {
         result: Result<bool, String>,
     },
+    // === Wave 2 desktop-workbench TerminalBrowserMsg ===
+    ToggleRightTerminalDock,
+    PtyScrollbackStep(isize),
+    PtyScrollbackBottom,
+    PtyClearScreen,
+    PtyToggleSearch,
+    PtySearchQueryChanged(String),
+    PtySearchStep(isize),
+    PtyOpenDetectedLink(String),
+    BrowserToggleAllowLocalhost,
+    BrowserSyncViewportSize {
+        width: u32,
+        height: u32,
+    },
+    BrowserViewportSynced {
+        width: u32,
+        height: u32,
+        state: Option<lilia_harness::BrowserState>,
+    },
+    BrowserSetInspectorSubtab(&'static str),
+    BrowserClearLogs(BrowserScope),
 }
 
 #[derive(Debug)]
@@ -675,6 +897,10 @@ pub enum SettingsMsg {
         enabled: bool,
     },
     ReconnectMcpServer(String),
+    OAuthLoginMcpServer {
+        name: String,
+        scope: String,
+    },
     PreviewSkill {
         name: String,
         source: String,
@@ -800,9 +1026,83 @@ pub enum SettingsMsg {
     SetMemoryFilterScope(&'static str),
     SetMemorySearchQuery(String),
     SetDraftAutomationScheduleKind(&'static str),
+    ClearDraftAutomationTimezone,
     SetDraftAutomationPermissionMode(&'static str),
     SetDraftAutomationProject(String),
     OpenAutomationRunTask(String),
+    // Wave 2 desktop-settings additions
+    EditPermissionRule(String),
+    CancelEditPermissionRule,
+    TogglePermissionRule {
+        id: String,
+        enabled: bool,
+    },
+    SetDraftProfileDefaultPermissionMode(String),
+    ToggleDraftProfileContextProvider(String),
+    ToggleMcpStderr(String),
+    ToggleMcpCatalog(String),
+    ImportClaudeDesktopMcp,
+    SetMcpElicitationInput {
+        key: String,
+        value: String,
+    },
+    RespondMcpElicitation {
+        key: String,
+        server_name: String,
+        request_id_json: String,
+        action: String,
+    },
+    McpExtrasSynced {
+        extras: std::collections::BTreeMap<String, crate::store::McpServerExtra>,
+        elicitations: Vec<crate::store::McpElicitationRow>,
+    },
+    McpElicitationsSynced(Vec<crate::store::McpElicitationRow>),
+    McpElicitationResponded {
+        key: String,
+        server_name: String,
+        action: String,
+        extras: std::collections::BTreeMap<String, crate::store::McpServerExtra>,
+        elicitations: Vec<crate::store::McpElicitationRow>,
+        error: Option<String>,
+    },
+    ClaudeDesktopMcpImported {
+        rows: Vec<crate::store::McpServerRow>,
+        extras: std::collections::BTreeMap<String, crate::store::McpServerExtra>,
+        elicitations: Vec<crate::store::McpElicitationRow>,
+        introspection: Option<lilia_harness::RuntimeIntrospection>,
+        count: usize,
+        error: Option<String>,
+    },
+    ToggleSkillEnabled {
+        name: String,
+        enabled: bool,
+    },
+    DeleteSkillInScope {
+        name: String,
+        source: String,
+    },
+    SetDraftHookMatcherKind(&'static str),
+    TestHookDryRun,
+    HookDryRunCompleted {
+        ok: bool,
+        matched: bool,
+        summary: String,
+        error: Option<String>,
+    },
+    ToggleDraftHookTestExecute(bool),
+    ImportClaudeSettingsHooks,
+    SaveRemotePcName,
+    SaveRemotePort,
+    ToggleAutostart(bool),
+    CheckForUpdates,
+    UpdateCheckCompleted(lilia_platform::UpdateCheckOutcome),
+    OpenUpdateReleaseUrl(String),
+    RefreshKeyringStatus,
+    SystemDiagnosticsSynced {
+        autostart_enabled: bool,
+        autostart_error: Option<String>,
+        keyring_status: lilia_platform::KeyringStatus,
+    },
 }
 
 #[derive(Debug)]

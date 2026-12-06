@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::error::WebError;
+use crate::fetch::WebCitation;
 use crate::html::{decode_html_entities, html_fragment_to_plain_text};
 use crate::ssrf::{SsrfPolicy, send_with_ssrf_redirects, validate_and_resolve_url};
 
@@ -26,6 +27,7 @@ const TAVILY_DEFAULT_ENDPOINT: &str = "https://api.tavily.com/search";
 const BRAVE_DEFAULT_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
 const EXA_DEFAULT_ENDPOINT: &str = "https://api.exa.ai/search";
 const DUCKDUCKGO_HTML_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
+const DUCKDUCKGO_LITE_ENDPOINT: &str = "https://lite.duckduckgo.com/lite/";
 const WIKIPEDIA_API_ENDPOINT: &str = "https://en.wikipedia.org/w/api.php";
 const SEARCH_USER_AGENT: &str =
     "Mozilla/5.0 (compatible; LiliaCode-WebSearch/0.1; +https://liliacode.dev)";
@@ -154,7 +156,16 @@ pub struct WebSearchConfig {
     pub timeout_ms: u64,
     #[cfg(test)]
     #[serde(skip)]
+    pub test_tavily_endpoint: Option<String>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub test_brave_endpoint: Option<String>,
+    #[cfg(test)]
+    #[serde(skip)]
     pub test_fallback_ddg_endpoint: Option<String>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub test_fallback_ddg_lite_endpoint: Option<String>,
     #[cfg(test)]
     #[serde(skip)]
     pub test_fallback_wiki_endpoint: Option<String>,
@@ -169,7 +180,13 @@ impl Default for WebSearchConfig {
             max_results: DEFAULT_SEARCH_MAX_RESULTS,
             timeout_ms: DEFAULT_SEARCH_TIMEOUT_MS,
             #[cfg(test)]
+            test_tavily_endpoint: None,
+            #[cfg(test)]
+            test_brave_endpoint: None,
+            #[cfg(test)]
             test_fallback_ddg_endpoint: None,
+            #[cfg(test)]
+            test_fallback_ddg_lite_endpoint: None,
             #[cfg(test)]
             test_fallback_wiki_endpoint: None,
         }
@@ -273,6 +290,25 @@ pub struct WebSearchResponse {
     pub query: String,
     pub provider: String,
     pub results: Vec<WebSearchHit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<WebCitation>,
+}
+
+fn build_search_response(query: &str, provider: &str, results: Vec<WebSearchHit>) -> WebSearchResponse {
+    let citations = results
+        .iter()
+        .map(|hit| WebCitation {
+            title: hit.title.clone(),
+            url: hit.url.clone(),
+            snippet: hit.snippet.clone(),
+        })
+        .collect();
+    WebSearchResponse {
+        query: query.to_owned(),
+        provider: provider.to_owned(),
+        results,
+        citations,
+    }
 }
 
 /// Executes a web search against the configured backend or keyless fallback.
@@ -345,15 +381,15 @@ pub fn search_web(
                 timeout,
                 endpoint,
                 api_key.as_deref(),
-                SsrfPolicy::allow_private_endpoints(),
+                ssrf_policy,
             )
         }
         WebSearchProviderKind::DuckDuckGo => {
-            let endpoint = config
-                .endpoint_override
-                .as_deref()
-                .unwrap_or(DUCKDUCKGO_HTML_ENDPOINT);
-            search_duckduckgo(query, max_results, timeout, endpoint, ssrf_policy)
+            if let Some(endpoint) = config.endpoint_override.as_deref() {
+                search_duckduckgo(query, max_results, timeout, endpoint, ssrf_policy)
+            } else {
+                search_duckduckgo_multi(query, max_results, timeout, config, ssrf_policy)
+            }
         }
         WebSearchProviderKind::Wikipedia => {
             let endpoint = config
@@ -373,69 +409,94 @@ fn search_auto(
     credentials: &dyn WebCredentialResolver,
     ssrf_policy: SsrfPolicy,
 ) -> Result<WebSearchResponse, WebError> {
-    // Try paid/configured providers in priority order if their OS keyring key is present.
+    let mut empty_fallback: Option<WebSearchResponse> = None;
+
+    // Try paid providers in priority order if their OS keyring key is present.
+    // Never pass `config.endpoint_override` (which in Auto mode may point to a SearXNG
+    // instance) to unrelated paid providers, preventing API key leakage.
     for candidate in [
         WebSearchProviderKind::Tavily,
         WebSearchProviderKind::Brave,
         WebSearchProviderKind::Exa,
     ] {
         if let Ok(Some(key)) = optional_provider_key(candidate, config, credentials) {
-            return match candidate {
-                WebSearchProviderKind::Tavily => search_tavily(
-                    query,
-                    max_results,
-                    timeout,
-                    TAVILY_DEFAULT_ENDPOINT,
-                    &key,
-                    ssrf_policy,
-                ),
-                WebSearchProviderKind::Brave => search_brave(
-                    query,
-                    max_results,
-                    timeout,
-                    BRAVE_DEFAULT_ENDPOINT,
-                    &key,
-                    ssrf_policy,
-                ),
-                WebSearchProviderKind::Exa => search_exa(
-                    query,
-                    max_results,
-                    timeout,
-                    EXA_DEFAULT_ENDPOINT,
-                    &key,
-                    ssrf_policy,
-                ),
+            let endpoint = match candidate {
+                WebSearchProviderKind::Tavily => {
+                    #[cfg(test)]
+                    {
+                        config
+                            .test_tavily_endpoint
+                            .as_deref()
+                            .unwrap_or(TAVILY_DEFAULT_ENDPOINT)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        TAVILY_DEFAULT_ENDPOINT
+                    }
+                }
+                WebSearchProviderKind::Brave => {
+                    #[cfg(test)]
+                    {
+                        config
+                            .test_brave_endpoint
+                            .as_deref()
+                            .unwrap_or(BRAVE_DEFAULT_ENDPOINT)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        BRAVE_DEFAULT_ENDPOINT
+                    }
+                }
+                WebSearchProviderKind::Exa => EXA_DEFAULT_ENDPOINT,
                 _ => unreachable!(),
             };
+            let attempt = match candidate {
+                WebSearchProviderKind::Tavily => {
+                    search_tavily(query, max_results, timeout, endpoint, &key, ssrf_policy)
+                }
+                WebSearchProviderKind::Brave => {
+                    search_brave(query, max_results, timeout, endpoint, &key, ssrf_policy)
+                }
+                WebSearchProviderKind::Exa => {
+                    search_exa(query, max_results, timeout, endpoint, &key, ssrf_policy)
+                }
+                _ => unreachable!(),
+            };
+            match attempt {
+                Ok(resp) if !resp.results.is_empty() => return Ok(resp),
+                Ok(resp) => {
+                    if empty_fallback.is_none() {
+                        empty_fallback = Some(resp);
+                    }
+                }
+                Err(_) => continue,
+            }
         }
     }
 
     if let Some(searxng_url) = config.endpoint_override.as_deref() {
-        let key = optional_provider_key(WebSearchProviderKind::Searxng, config, credentials)?;
-        return search_searxng(
+        let key = optional_provider_key(WebSearchProviderKind::Searxng, config, credentials)
+            .ok()
+            .flatten();
+        match search_searxng(
             query,
             max_results,
             timeout,
             searxng_url,
             key.as_deref(),
-            SsrfPolicy::allow_private_endpoints(),
-        );
+            ssrf_policy,
+        ) {
+            Ok(resp) if !resp.results.is_empty() => return Ok(resp),
+            Ok(resp) => {
+                if empty_fallback.is_none() {
+                    empty_fallback = Some(resp);
+                }
+            }
+            Err(_) => {}
+        }
     }
 
-    // Keyless fallback chain: DuckDuckGo HTML -> Wikipedia search API.
-    let ddg_endpoint = {
-        #[cfg(test)]
-        {
-            config
-                .test_fallback_ddg_endpoint
-                .as_deref()
-                .unwrap_or(DUCKDUCKGO_HTML_ENDPOINT)
-        }
-        #[cfg(not(test))]
-        {
-            DUCKDUCKGO_HTML_ENDPOINT
-        }
-    };
+    // Keyless fallback chain: DuckDuckGo HTML -> DuckDuckGo Lite -> Wikipedia search API.
     let wiki_endpoint = {
         #[cfg(test)]
         {
@@ -450,9 +511,77 @@ fn search_auto(
         }
     };
 
-    match search_duckduckgo(query, max_results, timeout, ddg_endpoint, ssrf_policy) {
+    match search_duckduckgo_multi(query, max_results, timeout, config, ssrf_policy) {
         Ok(resp) if !resp.results.is_empty() => Ok(resp),
-        _ => search_wikipedia(query, max_results, timeout, wiki_endpoint, ssrf_policy),
+        Ok(resp) => {
+            if empty_fallback.is_none() {
+                empty_fallback = Some(resp);
+            }
+            match search_wikipedia(query, max_results, timeout, wiki_endpoint, ssrf_policy) {
+                Ok(wiki) => Ok(wiki),
+                Err(_) => Ok(empty_fallback.unwrap()),
+            }
+        }
+        Err(_) => match search_wikipedia(query, max_results, timeout, wiki_endpoint, ssrf_policy) {
+            Ok(wiki) => Ok(wiki),
+            Err(err) => empty_fallback.map(Ok).unwrap_or(Err(err)),
+        },
+    }
+}
+
+fn search_duckduckgo_multi(
+    query: &str,
+    max_results: usize,
+    timeout: Duration,
+    config: &WebSearchConfig,
+    ssrf_policy: SsrfPolicy,
+) -> Result<WebSearchResponse, WebError> {
+    let ddg_html_endpoint = {
+        #[cfg(test)]
+        {
+            config
+                .test_fallback_ddg_endpoint
+                .as_deref()
+                .unwrap_or(DUCKDUCKGO_HTML_ENDPOINT)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = config;
+            DUCKDUCKGO_HTML_ENDPOINT
+        }
+    };
+    let ddg_lite_endpoint = {
+        #[cfg(test)]
+        {
+            config
+                .test_fallback_ddg_lite_endpoint
+                .as_deref()
+                .unwrap_or(DUCKDUCKGO_LITE_ENDPOINT)
+        }
+        #[cfg(not(test))]
+        {
+            DUCKDUCKGO_LITE_ENDPOINT
+        }
+    };
+
+    let last_err;
+    match search_duckduckgo(query, max_results, timeout, ddg_html_endpoint, ssrf_policy) {
+        Ok(resp) if !resp.results.is_empty() => return Ok(resp),
+        Ok(empty) => {
+            if let Ok(lite_resp) =
+                search_duckduckgo(query, max_results, timeout, ddg_lite_endpoint, ssrf_policy)
+                && !lite_resp.results.is_empty()
+            {
+                return Ok(lite_resp);
+            }
+            return Ok(empty);
+        }
+        Err(err) => last_err = err,
+    }
+
+    match search_duckduckgo(query, max_results, timeout, ddg_lite_endpoint, ssrf_policy) {
+        Ok(resp) => Ok(resp),
+        Err(_) => Err(last_err),
     }
 }
 
@@ -532,11 +661,7 @@ fn search_tavily(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(WebSearchResponse {
-        query: query.to_owned(),
-        provider: "tavily".to_owned(),
-        results,
-    })
+    Ok(build_search_response(query, "tavily", results))
 }
 
 fn search_brave(
@@ -612,11 +737,7 @@ fn search_brave(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(WebSearchResponse {
-        query: query.to_owned(),
-        provider: "brave".to_owned(),
-        results,
-    })
+    Ok(build_search_response(query, "brave", results))
 }
 
 fn search_exa(
@@ -701,11 +822,7 @@ fn search_exa(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(WebSearchResponse {
-        query: query.to_owned(),
-        provider: "exa".to_owned(),
-        results,
-    })
+    Ok(build_search_response(query, "exa", results))
 }
 
 fn search_searxng(
@@ -791,11 +908,7 @@ fn search_searxng(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(WebSearchResponse {
-        query: query.to_owned(),
-        provider: "searxng".to_owned(),
-        results,
-    })
+    Ok(build_search_response(query, "searxng", results))
 }
 
 fn search_duckduckgo(
@@ -842,11 +955,7 @@ fn search_duckduckgo(
         });
     }
     let results = parse_duckduckgo_html(&html, max_results);
-    Ok(WebSearchResponse {
-        query: query.to_owned(),
-        provider: "duckduckgo".to_owned(),
-        results,
-    })
+    Ok(build_search_response(query, "duckduckgo", results))
 }
 
 /// Parses DuckDuckGo HTML search result blocks (`result__a` / `result__snippet`, with
@@ -873,22 +982,40 @@ fn parse_ddg_marker_blocks(
             break;
         };
         let marker_pos = cursor + rel_anchor;
-        // Walk backwards to find `<a` opening tag
-        let Some(tag_start) = html[..marker_pos].rfind("<a") else {
-            cursor = marker_pos + anchor_marker.len();
+        let min_next_cursor = marker_pos + anchor_marker.len();
+
+        // Verify the marker sits directly inside an `<a ...>` opening tag after `cursor`.
+        let Some(rel_lt) = html[cursor..marker_pos].rfind('<') else {
+            cursor = min_next_cursor;
             continue;
         };
-        let Some(open_end_rel) = html[tag_start..].find('>') else {
+        let tag_start = cursor + rel_lt;
+        if html[tag_start..marker_pos].contains('>') {
+            cursor = min_next_cursor;
+            continue;
+        }
+        let after_lt = &html[tag_start..];
+        let is_anchor_open = (after_lt.starts_with("<a") || after_lt.starts_with("<A"))
+            && after_lt[2..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_whitespace() || ch == '>');
+        if !is_anchor_open {
+            cursor = min_next_cursor;
+            continue;
+        }
+        let Some(open_end_rel) = html[marker_pos..].find('>') else {
             break;
         };
-        let open_end = tag_start + open_end_rel;
+        let open_end = marker_pos + open_end_rel;
         let open_tag = &html[tag_start..=open_end];
         let Some(close_rel) = html[open_end + 1..].find("</a>") else {
-            break;
+            cursor = (open_end + 1).max(min_next_cursor);
+            continue;
         };
         let close_pos = open_end + 1 + close_rel;
         let title_raw = &html[open_end + 1..close_pos];
-        cursor = close_pos + 4;
+        cursor = (close_pos + 4).max(min_next_cursor);
 
         let Some(raw_href) = extract_html_attr(open_tag, "href") else {
             continue;
@@ -927,12 +1054,13 @@ fn extract_ddg_snippet(region: &str, snippet_marker: &str) -> Option<String> {
     let after_marker = &region[pos..];
     let gt = after_marker.find('>')?;
     let body = &after_marker[gt + 1..];
-    let end = body
-        .find("</a>")
-        .or_else(|| body.find("</td>"))
-        .or_else(|| body.find("</div>"))
-        .or_else(|| body.find("</span>"))
-        .unwrap_or(body.len());
+    let end = [
+        "</a>", "</td>", "</div>", "</p>", "</span>", "</A>", "</TD>", "</DIV>", "</P>", "</SPAN>",
+    ]
+    .iter()
+    .filter_map(|tag| body.find(tag))
+    .min()
+    .unwrap_or(body.len());
     let text = html_fragment_to_plain_text(&body[..end]);
     if text.is_empty() { None } else { Some(text) }
 }
@@ -1049,11 +1177,7 @@ fn search_wikipedia(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(WebSearchResponse {
-        query: query.to_owned(),
-        provider: "wikipedia".to_owned(),
-        results,
-    })
+    Ok(build_search_response(query, "wikipedia", results))
 }
 
 fn require_provider_key(

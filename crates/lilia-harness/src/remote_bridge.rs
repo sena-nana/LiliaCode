@@ -1,15 +1,19 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use lilia_contracts::{ProductError, ProductTask, ProductTaskStatus, TaskId};
+use lilia_contracts::{ProductError, ProductTask, ProductTaskStatus, ProjectId, TaskId};
 use lilia_platform::power::KeepAwakeGuard;
+use lilia_plugin_coding::{
+    DEFAULT_MAX_DIFF_BYTES, git_diff_bounded, git_diff_staged, git_diff_unstaged,
+};
 use lilia_plugin_remote::{
     KeepAwakeBackend, RemoteBridgeEvent, RemoteBridgeHandle, RemoteCommandHandler,
     RemoteControlManager, RemoteError, start_bridge,
 };
+use lilia_plugin_workspace::WorkspaceSandbox;
 use lilia_storage::{LiliaDataPaths, SqliteProductStore};
 use mutsuki_agent_contracts::{
     AgentEvent, AgentEventEnvelope, AgentPermissionMode, AgentRunStatus, InteractionKind,
@@ -1048,6 +1052,175 @@ impl HarnessRemoteCommandHandler {
             "subagents": subagents,
         }))
     }
+
+    fn handle_project_create_task(&self, request: &Value) -> Result<Value, RemoteError> {
+        let project_id = match optional_non_empty_str(request, "projectId") {
+            Some(raw) => Some(ProjectId::new(raw).map_err(product_to_remote_error)?),
+            None => None,
+        };
+        let title = required_non_empty_str(request, "title")?;
+        let mode = self.current_mode()?;
+        let task = self
+            .task_bridge(&mode)
+            .create_task(project_id.as_ref(), &title)
+            .map_err(harness_to_remote_error)?;
+        let project_names = self.project_names()?;
+        let summary = serialize_task_summary(&task, &project_names);
+        self.emit_event(
+            "task.created",
+            Some(task.id.as_str()),
+            None,
+            json!({ "task": summary }),
+        );
+        Ok(json!({
+            "type": "project.create_task",
+            "task": serialize_task_summary(&task, &project_names),
+        }))
+    }
+
+    fn handle_project_delete_task(&self, request: &Value) -> Result<Value, RemoteError> {
+        let task_id = parse_task_id(request, "taskId")?;
+        let mode = self.current_mode()?;
+        self.task_bridge(&mode)
+            .delete_task(&task_id)
+            .map_err(harness_to_remote_error)?;
+        self.emit_event(
+            "task.deleted",
+            Some(task_id.as_str()),
+            None,
+            json!({ "taskId": task_id.as_str() }),
+        );
+        Ok(json!({
+            "type": "project.delete_task",
+            "taskId": task_id.as_str(),
+            "deleted": true,
+        }))
+    }
+
+    fn validate_requested_model(&self, model_id: &str) -> Result<(), RemoteError> {
+        let profiles = load_provider_profiles(&self.paths).map_err(harness_to_remote_error)?;
+        let mut allowed = BTreeSet::new();
+        for profile in &profiles {
+            let primary = profile.model.trim();
+            if !primary.is_empty() {
+                allowed.insert(primary.to_owned());
+            }
+            for model in &profile.models {
+                let trimmed = model.trim();
+                if !trimmed.is_empty() {
+                    allowed.insert(trimmed.to_owned());
+                }
+            }
+        }
+        if let Some(default_model) = self.engine.active_default_model() {
+            let trimmed = default_model.trim();
+            if !trimmed.is_empty() {
+                allowed.insert(trimmed.to_owned());
+            }
+        }
+        if allowed.is_empty() {
+            return Err(RemoteError::invalid_request(format!(
+                "cannot switch to model `{model_id}`: no configured provider models are available"
+            )));
+        }
+        if !allowed.contains(model_id) {
+            return Err(RemoteError::invalid_request(format!(
+                "model `{model_id}` is not configured on any provider"
+            )));
+        }
+        Ok(())
+    }
+
+    fn handle_task_switch_model(&self, request: &Value) -> Result<Value, RemoteError> {
+        let task_id = parse_task_id(request, "taskId")?;
+        let model = optional_non_empty_str(request, "model");
+        if let Some(ref model_id) = model {
+            self.validate_requested_model(model_id)?;
+        }
+        let mode = self.current_mode()?;
+        let bridge = self.task_bridge(&mode);
+        bridge
+            .set_task_model_override(&task_id, model.as_deref())
+            .map_err(harness_to_remote_error)?;
+        let effective_model = model
+            .clone()
+            .or_else(|| self.engine.effective_model_for_profile(&mode.profile_id));
+        self.emit_event(
+            "task.updated",
+            Some(task_id.as_str()),
+            None,
+            json!({
+                "taskId": task_id.as_str(),
+                "modelOverride": model,
+                "effectiveModel": effective_model,
+            }),
+        );
+        Ok(json!({
+            "type": "task.switch_model",
+            "taskId": task_id.as_str(),
+            "modelOverride": model,
+            "effectiveModel": effective_model,
+        }))
+    }
+
+    fn handle_coding_get_diff(&self, request: &Value) -> Result<Value, RemoteError> {
+        let project_id = if let Some(raw_project) = optional_non_empty_str(request, "projectId") {
+            ProjectId::new(raw_project).map_err(product_to_remote_error)?
+        } else if let Some(raw_task) = optional_non_empty_str(request, "taskId") {
+            let task_id = TaskId::new(raw_task).map_err(product_to_remote_error)?;
+            let task = self
+                .product_store
+                .get_task(&task_id)
+                .map_err(product_to_remote_error)?;
+            task.project_id.ok_or_else(|| {
+                RemoteError::invalid_request("task is not bound to a project workspace")
+            })?
+        } else {
+            return Err(RemoteError::invalid_request(
+                "coding.get_diff requires `projectId` or `taskId`",
+            ));
+        };
+
+        let project = self
+            .product_store
+            .get_project(&project_id)
+            .map_err(product_to_remote_error)?;
+        let workspace_path = project.workspace_path.ok_or_else(|| {
+            RemoteError::invalid_request("project has no configured workspacePath")
+        })?;
+        let sandbox = WorkspaceSandbox::new(&workspace_path)
+            .map_err(|err| RemoteError::invalid_request(err.to_string()))?;
+        let max_bytes = request
+            .get("maxBytes")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(DEFAULT_MAX_DIFF_BYTES)
+            .clamp(1, DEFAULT_MAX_DIFF_BYTES);
+        let scope = optional_non_empty_str(request, "scope")
+            .unwrap_or_else(|| "all".to_string())
+            .to_ascii_lowercase();
+        let diff = match scope.as_str() {
+            "all" => git_diff_bounded(&sandbox, max_bytes),
+            "staged" => git_diff_staged(&sandbox, max_bytes),
+            "unstaged" => git_diff_unstaged(&sandbox, max_bytes),
+            other => {
+                return Err(RemoteError::invalid_request(format!(
+                    "unsupported diff scope `{other}`"
+                )));
+            }
+        }
+        .map_err(|err| RemoteError::internal(err.to_string()))?;
+
+        Ok(json!({
+            "type": "coding.get_diff",
+            "projectId": project_id.as_str(),
+            "scope": scope,
+            "isGitRepo": diff.is_git_repo,
+            "files": diff.files,
+            "rawDiff": diff.raw_diff,
+            "truncated": diff.truncated,
+        }))
+    }
 }
 
 impl RemoteCommandHandler for HarnessRemoteCommandHandler {
@@ -1056,6 +1229,10 @@ impl RemoteCommandHandler for HarnessRemoteCommandHandler {
         match cmd_type.as_str() {
             "tasks.list" => self.handle_tasks_list(&request),
             "tasks.get" => self.handle_tasks_get(&request),
+            "project.create_task" => self.handle_project_create_task(&request),
+            "project.delete_task" => self.handle_project_delete_task(&request),
+            "task.switch_model" => self.handle_task_switch_model(&request),
+            "coding.get_diff" => self.handle_coding_get_diff(&request),
             "provider.status.read" => self.handle_provider_status(),
             "connection.resume" => Ok(self.handle_connection_resume(device_id, &request)),
             "timeline.snapshot" => self.handle_timeline_snapshot(&request),
@@ -1110,11 +1287,13 @@ impl KeepAwakeBackend for PlatformKeepAwakeBackend {
 /// [`RemoteBridgeHandle`] and `lilia_platform::power::KeepAwakeGuard`.
 pub struct RemoteBridgeServer {
     rt: Option<tokio::runtime::Runtime>,
-    handle: Option<RemoteBridgeHandle>,
+    handle: Arc<Mutex<Option<RemoteBridgeHandle>>>,
+    watcher_stop_tx: Option<tokio::sync::watch::Sender<bool>>,
+    watcher_task: Option<tokio::task::JoinHandle<()>>,
     manager: Arc<RemoteControlManager>,
     keep_awake_backend: Arc<PlatformKeepAwakeBackend>,
-    local_addr: SocketAddr,
-    bridge_url: String,
+    local_addr: Arc<RwLock<SocketAddr>>,
+    bridge_url: Arc<RwLock<String>>,
 }
 
 impl RemoteBridgeServer {
@@ -1127,7 +1306,7 @@ impl RemoteBridgeServer {
         manager: Arc<RemoteControlManager>,
         handler: Arc<dyn RemoteCommandHandler>,
     ) -> Result<Self, HarnessError> {
-        Self::start_with_advertised_host(addr, None, manager, handler)
+        Self::start_with_advertised_host(addr, None, manager, handler, false)
     }
 
     fn start_with_advertised_host(
@@ -1135,6 +1314,7 @@ impl RemoteBridgeServer {
         advertised_host: Option<IpAddr>,
         manager: Arc<RemoteControlManager>,
         handler: Arc<dyn RemoteCommandHandler>,
+        watch_configured_port: bool,
     ) -> Result<Self, HarnessError> {
         let keep_awake_backend = Arc::new(PlatformKeepAwakeBackend::default());
         manager.set_keep_awake_backend(Some(keep_awake_backend.clone()))?;
@@ -1148,10 +1328,11 @@ impl RemoteBridgeServer {
             })?;
 
         let bridge_manager = Arc::clone(&manager);
+        let start_handler = Arc::clone(&handler);
         let handle = if tokio::runtime::Handle::try_current().is_ok() {
             let rt_handle = rt.handle().clone();
             std::thread::spawn(move || {
-                rt_handle.block_on(start_bridge(addr, bridge_manager, handler))
+                rt_handle.block_on(start_bridge(addr, bridge_manager, start_handler))
             })
             .join()
             .map_err(|_| {
@@ -1159,20 +1340,111 @@ impl RemoteBridgeServer {
                 HarnessError::Runtime("remote bridge startup thread panicked".into())
             })?
         } else {
-            rt.block_on(start_bridge(addr, bridge_manager, handler))
+            rt.block_on(start_bridge(addr, bridge_manager, start_handler))
         }
         .inspect_err(|_| {
             let _ = manager.set_keep_awake_backend(None);
         })?;
 
-        let local_addr = handle.local_addr();
-        let bridge_url = match advertised_host {
-            Some(host) => format!("http://{}:{port}", host, port = local_addr.port()),
+        let initial_addr = handle.local_addr();
+        let initial_url = match advertised_host {
+            Some(host) => format!("http://{}:{port}", host, port = initial_addr.port()),
             None => handle.bridge_url(),
         };
+        let handle_slot = Arc::new(Mutex::new(Some(handle)));
+        let local_addr = Arc::new(RwLock::new(initial_addr));
+        let bridge_url = Arc::new(RwLock::new(initial_url));
+
+        let (watcher_stop_tx, watcher_task) = if watch_configured_port {
+            let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+            let mut port_rx = manager.subscribe_configured_port();
+            let _ = port_rx.borrow_and_update();
+            let mgr = Arc::clone(&manager);
+            let cmd_handler = Arc::clone(&handler);
+            let slot_ref = Arc::clone(&handle_slot);
+            let addr_ref = Arc::clone(&local_addr);
+            let url_ref = Arc::clone(&bridge_url);
+            let bind_ip = addr.ip();
+            let task = rt.spawn(async move {
+                loop {
+                    tokio::select! {
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        changed = port_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            let new_port = *port_rx.borrow_and_update();
+                            let current_port = addr_ref.read().map(|a| a.port()).unwrap_or(0);
+                            if new_port == 0 || new_port == current_port {
+                                continue;
+                            }
+                            let old = slot_ref.lock().ok().and_then(|mut g| g.take());
+                            if let Some(old_handle) = old {
+                                old_handle.shutdown().await;
+                            }
+                            let preferred = SocketAddr::new(bind_ip, new_port);
+                            let restarted = match start_bridge(
+                                preferred,
+                                Arc::clone(&mgr),
+                                Arc::clone(&cmd_handler),
+                            )
+                            .await
+                            {
+                                Ok(h) => Ok(h),
+                                Err(_) => {
+                                    let fallback = SocketAddr::new(bind_ip, 0);
+                                    start_bridge(
+                                        fallback,
+                                        Arc::clone(&mgr),
+                                        Arc::clone(&cmd_handler),
+                                    )
+                                    .await
+                                }
+                            };
+                            if let Ok(new_handle) = restarted {
+                                let new_local = new_handle.local_addr();
+                                let new_url = match advertised_host {
+                                    Some(host) => format!("http://{}:{port}", host, port = new_local.port()),
+                                    None => new_handle.bridge_url(),
+                                };
+                                if let Ok(mut w) = addr_ref.write() {
+                                    *w = new_local;
+                                }
+                                if let Ok(mut w) = url_ref.write() {
+                                    *w = new_url.clone();
+                                }
+                                if let Ok(mut g) = slot_ref.lock() {
+                                    *g = Some(new_handle);
+                                }
+                                mgr.publish_event(
+                                    "host.status",
+                                    None,
+                                    None,
+                                    json!({
+                                        "configuredPort": new_port,
+                                        "boundPort": new_local.port(),
+                                        "bridgeUrl": new_url,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+            (Some(stop_tx), Some(task))
+        } else {
+            (None, None)
+        };
+
         Ok(Self {
             rt: Some(rt),
-            handle: Some(handle),
+            handle: handle_slot,
+            watcher_stop_tx,
+            watcher_task,
             manager,
             keep_awake_backend,
             local_addr,
@@ -1190,30 +1462,85 @@ impl RemoteBridgeServer {
             None,
             manager,
             handler,
+            false,
         )
     }
 
-    /// Starts the LAN-accessible HTTP/1.1 JSON + SSE remote bridge bound to `0.0.0.0:0`,
-    /// advertising the detected non-loopback LAN IPv4 address (falling back to `127.0.0.1`).
+    /// Starts the loopback HTTP/1.1 JSON + SSE remote bridge bound to
+    /// `127.0.0.1:<configured_port>` (falling back to `:0` only on bind conflict) and
+    /// automatically restarts the listener if `configured_port` changes while running.
+    pub fn start_loopback_configured_port(
+        manager: Arc<RemoteControlManager>,
+        handler: Arc<dyn RemoteCommandHandler>,
+    ) -> Result<Self, HarnessError> {
+        let preferred_port = manager.configured_port();
+        let preferred_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), preferred_port);
+        match Self::start_with_advertised_host(
+            preferred_addr,
+            None,
+            Arc::clone(&manager),
+            Arc::clone(&handler),
+            true,
+        ) {
+            Ok(server) => Ok(server),
+            Err(_) if preferred_port != 0 => {
+                let fallback_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+                Self::start_with_advertised_host(
+                    fallback_addr,
+                    None,
+                    manager,
+                    handler,
+                    true,
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Starts the LAN-accessible HTTP/1.1 JSON + SSE remote bridge bound to
+    /// `0.0.0.0:<configured_port>` (default `41478`, falling back to a free ephemeral port only on
+    /// bind conflict), advertising the detected non-loopback LAN IPv4 address.
     pub fn start_lan(
         manager: Arc<RemoteControlManager>,
         handler: Arc<dyn RemoteCommandHandler>,
     ) -> Result<Self, HarnessError> {
         let lan_ip = detect_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
-        Self::start_with_advertised_host(
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        let preferred_port = manager.configured_port();
+        let preferred_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), preferred_port);
+        match Self::start_with_advertised_host(
+            preferred_addr,
             Some(IpAddr::V4(lan_ip)),
-            manager,
-            handler,
-        )
+            Arc::clone(&manager),
+            Arc::clone(&handler),
+            true,
+        ) {
+            Ok(server) => Ok(server),
+            Err(_) if preferred_port != 0 => {
+                let fallback_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+                Self::start_with_advertised_host(
+                    fallback_addr,
+                    Some(IpAddr::V4(lan_ip)),
+                    manager,
+                    handler,
+                    true,
+                )
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+        *self
+            .local_addr
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn bridge_url(&self) -> String {
-        self.bridge_url.clone()
+        self.bridge_url
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Returns the attached [`RemoteControlManager`] for event publishing and status queries.
@@ -1241,20 +1568,33 @@ impl RemoteBridgeServer {
     fn shutdown_inner(&mut self) {
         let _ = self.manager.set_keep_awake_backend(None);
         let _ = self.keep_awake_backend.set_awake(false);
-        let Some(handle) = self.handle.take() else {
+        if let Some(stop_tx) = self.watcher_stop_tx.take() {
+            let _ = stop_tx.send(true);
+        }
+        let watcher_task = self.watcher_task.take();
+        let Some(rt) = self.rt.take() else {
+            if let Ok(mut g) = self.handle.lock() {
+                let _ = g.take();
+            }
             return;
         };
-        let Some(rt) = self.rt.take() else {
-            drop(handle);
-            return;
+        let handle_slot = Arc::clone(&self.handle);
+        let do_shutdown = async move {
+            if let Some(wt) = watcher_task {
+                let _ = wt.await;
+            }
+            let existing = handle_slot.lock().ok().and_then(|mut g| g.take());
+            if let Some(handle) = existing {
+                handle.shutdown().await;
+            }
         };
         if tokio::runtime::Handle::try_current().is_ok() {
             let _ = std::thread::spawn(move || {
-                rt.block_on(handle.shutdown());
+                rt.block_on(do_shutdown);
             })
             .join();
         } else {
-            rt.block_on(handle.shutdown());
+            rt.block_on(do_shutdown);
         }
     }
 }
@@ -1913,6 +2253,233 @@ mod tests {
             .expect("revoked dispatch");
         assert_eq!(revoked.status().as_u16(), 403);
 
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn start_lan_uses_configured_port_and_falls_back_only_on_conflict() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = LiliaHarnessRuntime::open(
+            lilia_storage::LiliaDataPaths::from_home(dir.path()),
+            LiliaMode::Standard,
+        )
+        .expect("open runtime");
+        let conflict = std::net::TcpListener::bind("0.0.0.0:0").expect("bind ephemeral port");
+        let busy_port = conflict.local_addr().expect("busy local addr").port();
+
+        let status = runtime
+            .remote_manager()
+            .set_configured_port(busy_port)
+            .expect("persist configured port");
+        assert_eq!(status.configured_port, busy_port);
+
+        // With busy_port occupied, start_lan falls back to an ephemeral free port.
+        let fallback_bridge =
+            super::RemoteBridgeServer::start_lan(runtime.remote_manager(), runtime.remote_handler())
+                .expect("start_lan fallback on bind conflict");
+        assert_ne!(fallback_bridge.local_addr().port(), busy_port);
+        fallback_bridge.shutdown();
+
+        // Once the conflict clears, start_lan binds the persisted configured_port directly.
+        drop(conflict);
+        let fixed_bridge =
+            super::RemoteBridgeServer::start_lan(runtime.remote_manager(), runtime.remote_handler())
+                .expect("start_lan configured port");
+        assert_eq!(fixed_bridge.local_addr().port(), busy_port);
+        fixed_bridge.shutdown();
+    }
+
+    #[test]
+    fn remote_commands_create_delete_switch_model_and_get_diff_work() {
+        use lilia_plugin_remote::RemoteCommandHandler;
+        use std::process::Command;
+
+        let dir = tempdir().expect("tempdir");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+        let init = Command::new("git")
+            .args(["init"])
+            .current_dir(&repo_dir)
+            .output()
+            .expect("git init");
+        assert!(init.status.success(), "git init failed");
+        let _ = Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&repo_dir)
+            .output();
+        let _ = Command::new("git")
+            .args(["config", "user.name", "Test User"])
+            .current_dir(&repo_dir)
+            .output();
+        std::fs::write(repo_dir.join("hello.txt"), "one\n").expect("write initial file");
+        let _ = Command::new("git")
+            .args(["add", "hello.txt"])
+            .current_dir(&repo_dir)
+            .output();
+        let commit = Command::new("git")
+            .args(["commit", "-m", "initial"])
+            .current_dir(&repo_dir)
+            .output()
+            .expect("git commit");
+        assert!(commit.status.success(), "git commit failed");
+        std::fs::write(repo_dir.join("hello.txt"), "one\ntwo\n").expect("modify file");
+
+        let runtime = LiliaHarnessRuntime::open(
+            lilia_storage::LiliaDataPaths::from_home(dir.path()),
+            LiliaMode::Code,
+        )
+        .expect("open runtime");
+        runtime
+            .save_provider_profile(crate::LiliaProviderProfile {
+                id: "anthropic-test".into(),
+                label: "Anthropic Test".into(),
+                protocol_family: "anthropic.messages".into(),
+                endpoint: "https://api.anthropic.com".into(),
+                model: "claude-sonnet-4-6".into(),
+                credential_key: String::new(),
+                is_default: true,
+                models: vec!["claude-sonnet-4-6".into(), "claude-3-5-haiku-20241022".into()],
+                ..Default::default()
+            })
+            .expect("save provider profile");
+        let project = runtime
+            .create_project("Repo Project", Some(&repo_dir.to_string_lossy()))
+            .expect("create project");
+        let handler = runtime.remote_handler();
+
+        let created = handler
+            .handle(
+                "dev-1",
+                json!({
+                    "type": "project.create_task",
+                    "projectId": project.id.as_str(),
+                    "title": "Remote Created Task",
+                }),
+            )
+            .expect("project.create_task");
+        let created_id = created["task"]["taskId"]
+            .as_str()
+            .expect("created taskId")
+            .to_string();
+        assert_eq!(created["task"]["title"], "Remote Created Task");
+
+        let unknown_err = handler
+            .handle(
+                "dev-1",
+                json!({
+                    "type": "task.switch_model",
+                    "taskId": created_id,
+                    "model": "nonexistent-model-xyz",
+                }),
+            )
+            .expect_err("unconfigured model must be rejected");
+        assert_eq!(unknown_err.code, "invalidRequest");
+
+        let switched = handler
+            .handle(
+                "dev-1",
+                json!({
+                    "type": "task.switch_model",
+                    "taskId": created_id,
+                    "model": "claude-sonnet-4-6",
+                }),
+            )
+            .expect("task.switch_model");
+        assert_eq!(switched["modelOverride"], "claude-sonnet-4-6");
+        assert_eq!(switched["effectiveModel"], "claude-sonnet-4-6");
+
+        let cleared = handler
+            .handle(
+                "dev-1",
+                json!({
+                    "type": "task.switch_model",
+                    "taskId": created_id,
+                    "model": Value::Null,
+                }),
+            )
+            .expect("clearing model override must succeed");
+        assert_eq!(cleared["modelOverride"], Value::Null);
+
+        let diff = handler
+            .handle(
+                "dev-1",
+                json!({
+                    "type": "coding.get_diff",
+                    "taskId": created_id,
+                }),
+            )
+            .expect("coding.get_diff");
+        assert_eq!(diff["isGitRepo"], true);
+        let raw_diff = diff["rawDiff"].as_str().expect("rawDiff str");
+        assert!(raw_diff.contains("+two"));
+
+        let deleted = handler
+            .handle(
+                "dev-1",
+                json!({
+                    "type": "project.delete_task",
+                    "taskId": created_id,
+                }),
+            )
+            .expect("project.delete_task");
+        assert_eq!(deleted["deleted"], true);
+        assert!(
+            runtime
+                .list_tasks()
+                .expect("list_tasks")
+                .into_iter()
+                .all(|t| t.id.as_str() != created_id)
+        );
+    }
+
+    #[test]
+    fn live_bridge_restarts_when_configured_port_changes() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = LiliaHarnessRuntime::open(
+            lilia_storage::LiliaDataPaths::from_home(dir.path()),
+            LiliaMode::Standard,
+        )
+        .expect("open runtime");
+
+        let probe1 = std::net::TcpListener::bind("127.0.0.1:0").expect("probe1");
+        let port1 = probe1.local_addr().unwrap().port();
+        drop(probe1);
+        let probe2 = std::net::TcpListener::bind("127.0.0.1:0").expect("probe2");
+        let port2 = probe2.local_addr().unwrap().port();
+        drop(probe2);
+        assert_ne!(port1, port2);
+
+        runtime
+            .remote_set_configured_port(port1)
+            .expect("set initial port");
+        let bridge = super::RemoteBridgeServer::start_loopback_configured_port(
+            runtime.remote_manager(),
+            runtime.remote_handler(),
+        )
+        .expect("start bridge");
+        assert_eq!(bridge.local_addr().port(), port1);
+
+        runtime
+            .remote_set_configured_port(port2)
+            .expect("update configured port while running");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && bridge.local_addr().port() != port2 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(bridge.local_addr().port(), port2);
+
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .get(format!("http://127.0.0.1:{port2}/status"))
+            .send()
+            .expect("GET /status on restarted port");
+        assert_eq!(resp.status().as_u16(), 200);
+        assert!(
+            TcpStream::connect(format!("127.0.0.1:{port1}")).is_err(),
+            "old port must be closed after live restart"
+        );
         bridge.shutdown();
     }
 }

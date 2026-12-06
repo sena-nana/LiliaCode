@@ -8,20 +8,42 @@ use nana_ui::runtime::{
     AppearanceSection, Entity, SegmentedOptionChosen, StableNodeId, ToggleChanged,
 };
 use nana_ui::settings::{AppearanceEvent, hosted_window_material_modes};
-use nana_ui::theme::{ThemeAppearance, ThemeId};
+use nana_ui::theme::{ThemeAppearance, ThemeChoice, ThemeId};
 
 use crate::messages::ShellMsg;
-use crate::store::{ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields};
+use crate::store::{
+    ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+};
 use crate::target_ids::{self, TargetRegistry, bind_target, bind_target_dynamic};
 
 use super::settings_section_column;
 
+fn theme_choices() -> Vec<ThemeChoice> {
+    vec![
+        ThemeChoice {
+            id: ThemeId::new("nana.light"),
+            label: Arc::from("浅色"),
+            appearance: ThemeAppearance::Light,
+        },
+        ThemeChoice {
+            id: ThemeId::new("nana.dark"),
+            label: Arc::from("深色"),
+            appearance: ThemeAppearance::Dark,
+        },
+        ThemeChoice {
+            id: ThemeId::new("lilia.system"),
+            label: Arc::from("跟随系统"),
+            appearance: ThemeAppearance::Dark,
+        },
+    ]
+}
+
 pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
-    let initial_theme = if shell.theme_name().get_untracked() == "dark" {
-        ThemeAppearance::Dark
-    } else {
-        ThemeAppearance::Light
+    let initial_theme_id = match shell.theme_preference().get_untracked().as_str() {
+        "system" => ThemeId::new("lilia.system"),
+        "light" => ThemeId::new("nana.light"),
+        _ => ThemeId::new("nana.dark"),
     };
     let initial_appearance = shell.appearance_settings().get_untracked();
     let section_ref = node_ref();
@@ -81,23 +103,35 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
     }
 
     let appearance_section = widget(
-        AppearanceSection::new(initial_theme, initial_appearance)
+        AppearanceSection::from_theme_id(initial_theme_id.clone(), initial_appearance)
+            .with_theme_options(initial_theme_id, theme_choices())
             .available_materials(hosted_window_material_modes()),
     )
     .node_ref(section_ref)
     .bind(move |section| {
-        let theme_name = shell.theme_name().get();
-        section.theme_id = if theme_name == "dark" {
-            ThemeId::new("nana.dark")
-        } else {
-            ThemeId::new("nana.light")
+        section.theme_id = match shell.theme_preference().get().as_str() {
+            "system" => ThemeId::new("lilia.system"),
+            "light" => ThemeId::new("nana.light"),
+            _ => ThemeId::new("nana.dark"),
         };
         section.appearance = shell.appearance_settings().get();
     })
-    .on_cx(|_, event: &AppearanceEvent, cx| {
-        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-            ShellMsg::ApplyAppearanceEvent(event.clone()),
-        ));
+    .on_cx(|_, event: &AppearanceEvent, cx| match event {
+        AppearanceEvent::Theme(id) => {
+            let pref = match id.as_str() {
+                "lilia.system" => "system",
+                "nana.light" => "light",
+                _ => "dark",
+            };
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                ShellMsg::SetThemePreference(String::from(pref)),
+            ));
+        }
+        _ => {
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                ShellMsg::ApplyAppearanceEvent(event.clone()),
+            ));
+        }
     });
 
     let layout_card = settings_group(
@@ -186,14 +220,17 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
     );
 
     const SHORTCUT_ITEMS: &[(&str, &str)] = &[
-        ("打开命令面板", "Ctrl+K"),
+        ("打开命令面板", "Ctrl+K / Ctrl+Shift+P"),
         ("新建会话", "Ctrl+N"),
         ("打开本地项目", "Ctrl+O"),
+        ("在对话中搜索", "Ctrl+F"),
         ("切换左侧会话栏", "Ctrl+B"),
         ("切换右侧工作台面板", "Ctrl+\\"),
         ("切换终端面板", "Ctrl+J"),
         ("打开设置", "Ctrl+,"),
         ("保存当前编辑的文件", "Ctrl+S"),
+        ("粘贴剪贴板图片附件", "Ctrl+V"),
+        ("切换界面焦点", "Tab / Shift+Tab"),
         ("发送消息 / 换行", "Enter / Shift+Enter"),
         ("停止当前生成 / 关闭浮层", "Escape"),
     ];

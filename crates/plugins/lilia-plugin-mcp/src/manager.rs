@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -13,13 +13,17 @@ use crate::config::{
 };
 use crate::error::McpError;
 use crate::protocol::{
-    McpImplementation, McpInitializeResult, McpPromptDefinition, McpResourceDefinition,
-    McpToolCallResult, McpToolDefinition,
+    McpElicitationRequest, McpImplementation, McpInitializeResult, McpPromptDefinition,
+    McpResourceDefinition, McpToolCallResult, McpToolDefinition,
 };
 use crate::tools::{
     TOOL_GET_PROMPT, TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE,
     builtin_tool_descriptors, descriptor_for_mcp_tool, parse_mcp_tool_name, tool_side_effect,
 };
+use crate::transport::ElicitationCallback;
+
+const DEFAULT_STDERR_TAIL_LINES: usize = 50;
+const MAX_MANAGER_ELICITATIONS: usize = 256;
 
 struct ConnectedMcpServer {
     config: McpServerConfig,
@@ -45,6 +49,12 @@ pub struct McpServerStatus {
     pub tool_names: Vec<String>,
     pub resource_count: usize,
     pub prompt_count: usize,
+    #[serde(default)]
+    pub resources: Vec<McpResourceDefinition>,
+    #[serde(default)]
+    pub prompts: Vec<McpPromptDefinition>,
+    #[serde(default)]
+    pub stderr_tail: Vec<String>,
     pub last_error: Option<String>,
 }
 
@@ -52,8 +62,11 @@ pub struct McpServerStatus {
 pub struct McpManager {
     store: Mutex<McpConfigStore>,
     credentials: Arc<dyn McpCredentialResolver>,
-    connections: Mutex<BTreeMap<String, ConnectedMcpServer>>,
+    connections: Arc<Mutex<BTreeMap<String, ConnectedMcpServer>>>,
     last_errors: Mutex<BTreeMap<String, String>>,
+    last_stderr_tails: Mutex<BTreeMap<String, Vec<String>>>,
+    elicitations: Arc<Mutex<VecDeque<McpElicitationRequest>>>,
+    elicitation_callback: Arc<Mutex<Option<ElicitationCallback>>>,
 }
 
 impl McpManager {
@@ -68,9 +81,63 @@ impl McpManager {
         Self {
             store: Mutex::new(store),
             credentials,
-            connections: Mutex::new(BTreeMap::new()),
+            connections: Arc::new(Mutex::new(BTreeMap::new())),
             last_errors: Mutex::new(BTreeMap::new()),
+            last_stderr_tails: Mutex::new(BTreeMap::new()),
+            elicitations: Arc::new(Mutex::new(VecDeque::new())),
+            elicitation_callback: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_elicitation_callback(&self, cb: ElicitationCallback) {
+        if let Ok(mut guard) = self.elicitation_callback.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    pub fn pending_elicitations(&self) -> Vec<McpElicitationRequest> {
+        self.elicitations
+            .lock()
+            .ok()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn take_elicitations(&self) -> Vec<McpElicitationRequest> {
+        self.elicitations
+            .lock()
+            .ok()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn respond_elicitation(
+        &self,
+        server_name: &str,
+        request_id: Value,
+        action: &str,
+        content: Option<Value>,
+    ) -> Result<(), McpError> {
+        let client = self.connected_client(server_name)?;
+        client.respond_elicitation(request_id.clone(), action, content)?;
+        if let Ok(mut queue) = self.elicitations.lock() {
+            queue.retain(|req| {
+                !(req.server_name.as_deref() == Some(server_name) && req.id == request_id)
+            });
+        }
+        Ok(())
+    }
+
+    pub fn refresh_server_tools(&self, name: &str) -> Result<Vec<McpToolDefinition>, McpError> {
+        let client = self.connected_client(name)?;
+        let tools = client.list_tools()?;
+        if let Ok(mut guard) = self.connections.lock()
+            && let Some(entry) = guard.get_mut(name)
+            && Arc::ptr_eq(&entry.client, &client)
+        {
+            entry.tools = tools.clone();
+        }
+        Ok(tools)
     }
 
     pub fn set_workspace_root(&self, workspace_root: Option<PathBuf>) {
@@ -133,7 +200,7 @@ impl McpManager {
         }
 
         let _ = self.disconnect_server(name);
-        let client = match McpClient::connect(&config, Arc::clone(&self.credentials)) {
+        let client = match McpClient::create_uninitialized(&config, Arc::clone(&self.credentials)) {
             Ok(client) => Arc::new(client),
             Err(err) => {
                 self.record_error(name, err.to_string());
@@ -141,9 +208,67 @@ impl McpManager {
             }
         };
 
+        // Wire elicitation & tools/list_changed notifications BEFORE initialize() so events
+        // emitted during handshake are captured immediately.
+        {
+            let server_name_elicit = config.name.clone();
+            let elicit_queue = Arc::clone(&self.elicitations);
+            let elicit_cb_slot = Arc::clone(&self.elicitation_callback);
+            client.set_elicitation_callback(Arc::new(move |mut req| {
+                if req.server_name.is_none() {
+                    req.server_name = Some(server_name_elicit.clone());
+                }
+                if let Ok(mut queue) = elicit_queue.lock() {
+                    if queue.len() >= MAX_MANAGER_ELICITATIONS {
+                        queue.pop_front();
+                    }
+                    queue.push_back(req.clone());
+                }
+                let cb = elicit_cb_slot.lock().ok().and_then(|g| g.clone());
+                if let Some(callback) = cb {
+                    callback(req);
+                }
+            }));
+
+            let server_name_tools = config.name.clone();
+            let client_weak = Arc::downgrade(&client);
+            let conns_ref = Arc::clone(&self.connections);
+            client.set_tools_changed_callback(Arc::new(move || {
+                let Some(client_arc) = client_weak.upgrade() else {
+                    return;
+                };
+                if client_arc.initialize_info().is_none() {
+                    return;
+                }
+                let server = server_name_tools.clone();
+                let conns = Arc::clone(&conns_ref);
+                let _ = std::thread::Builder::new()
+                    .name(format!("mcp-tools-refresh-{server}"))
+                    .spawn(move || {
+                        let _ = client_arc.take_tools_list_changed();
+                        if let Ok(tools) = client_arc.list_tools()
+                            && let Ok(mut guard) = conns.lock()
+                            && let Some(entry) = guard.get_mut(&server)
+                            && Arc::ptr_eq(&entry.client, &client_arc)
+                        {
+                            entry.tools = tools;
+                        }
+                    });
+            }));
+        }
+
+        if let Err(err) = client.initialize() {
+            self.record_stderr_tail(name, client.stderr_tail(DEFAULT_STDERR_TAIL_LINES));
+            let _ = client.shutdown();
+            self.record_error(name, err.to_string());
+            return Err(err);
+        }
+
+        let _ = client.take_tools_list_changed();
         let tools = match client.list_tools() {
             Ok(tools) => tools,
             Err(err) => {
+                self.record_stderr_tail(name, client.stderr_tail(DEFAULT_STDERR_TAIL_LINES));
                 let _ = client.shutdown();
                 self.record_error(name, err.to_string());
                 return Err(err);
@@ -169,11 +294,12 @@ impl McpManager {
             resources,
             prompts,
         };
-        let status = status_from_parts(&config, Some(&connected), None);
+        let status = status_from_parts(&config, Some(&connected), None, None);
         if let Ok(mut guard) = self.connections.lock() {
             guard.insert(config.name.clone(), connected);
         }
         self.clear_error(&config.name);
+        self.clear_stderr_tail(&config.name);
         Ok(status)
     }
 
@@ -185,13 +311,19 @@ impl McpManager {
         let mut statuses = Vec::with_capacity(servers.len());
         for server in servers {
             if !server.enabled {
-                statuses.push(status_from_parts(&server, None, None));
+                statuses.push(status_from_parts(&server, None, None, None));
                 continue;
             }
             match self.connect_server(&server.name) {
                 Ok(status) => statuses.push(status),
                 Err(err) => {
-                    statuses.push(status_from_parts(&server, None, Some(err.to_string())));
+                    let tail = self.last_stderr_tail(&server.name);
+                    statuses.push(status_from_parts(
+                        &server,
+                        None,
+                        Some(err.to_string()),
+                        tail,
+                    ));
                 }
             }
         }
@@ -229,9 +361,20 @@ impl McpManager {
             .last_errors
             .lock()
             .map_err(|_| McpError::Transport("MCP errors mutex poisoned".into()))?;
+        let tails = self
+            .last_stderr_tails
+            .lock()
+            .map_err(|_| McpError::Transport("MCP stderr tails mutex poisoned".into()))?;
         Ok(configs
             .iter()
-            .map(|cfg| status_from_parts(cfg, conns.get(&cfg.name), errs.get(&cfg.name).cloned()))
+            .map(|cfg| {
+                status_from_parts(
+                    cfg,
+                    conns.get(&cfg.name),
+                    errs.get(&cfg.name).cloned(),
+                    tails.get(&cfg.name).cloned(),
+                )
+            })
             .collect())
     }
 
@@ -269,7 +412,7 @@ impl McpManager {
         let mut statuses = Vec::with_capacity(configured.len());
         for server in configured {
             if !server.enabled {
-                statuses.push(status_from_parts(&server, None, None));
+                statuses.push(status_from_parts(&server, None, None, None));
                 continue;
             }
             let already_connected = self
@@ -281,13 +424,16 @@ impl McpManager {
                 if let Ok(guard) = self.connections.lock()
                     && let Some(entry) = guard.get(&server.name)
                 {
-                    statuses.push(status_from_parts(&server, Some(entry), None));
+                    statuses.push(status_from_parts(&server, Some(entry), None, None));
                 }
                 continue;
             }
             match self.connect_server(&server.name) {
                 Ok(status) => statuses.push(status),
-                Err(err) => statuses.push(status_from_parts(&server, None, Some(err.to_string()))),
+                Err(err) => {
+                    let tail = self.last_stderr_tail(&server.name);
+                    statuses.push(status_from_parts(&server, None, Some(err.to_string()), tail));
+                }
             }
         }
         statuses
@@ -487,6 +633,27 @@ impl McpManager {
             guard.remove(server_name);
         }
     }
+
+    fn record_stderr_tail(&self, server_name: &str, tail: Vec<String>) {
+        if !tail.is_empty()
+            && let Ok(mut guard) = self.last_stderr_tails.lock()
+        {
+            guard.insert(server_name.to_owned(), tail);
+        }
+    }
+
+    fn clear_stderr_tail(&self, server_name: &str) {
+        if let Ok(mut guard) = self.last_stderr_tails.lock() {
+            guard.remove(server_name);
+        }
+    }
+
+    fn last_stderr_tail(&self, server_name: &str) -> Option<Vec<String>> {
+        self.last_stderr_tails
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(server_name).cloned())
+    }
 }
 
 impl Drop for McpManager {
@@ -499,6 +666,7 @@ fn status_from_parts(
     config: &McpServerConfig,
     connected: Option<&ConnectedMcpServer>,
     last_error: Option<String>,
+    last_stderr_tail: Option<Vec<String>>,
 ) -> McpServerStatus {
     let (transport_kind, endpoint_summary) = match &config.transport {
         crate::config::McpTransportConfig::Stdio { command, args, .. } => {
@@ -514,6 +682,12 @@ fn status_from_parts(
             (kind.to_owned(), url.clone())
         }
     };
+
+    let stderr_tail = connected
+        .map(|c| c.client.stderr_tail(DEFAULT_STDERR_TAIL_LINES))
+        .filter(|tail| !tail.is_empty())
+        .or(last_stderr_tail)
+        .unwrap_or_default();
 
     McpServerStatus {
         name: config.name.clone(),
@@ -535,6 +709,9 @@ fn status_from_parts(
             .unwrap_or_default(),
         resource_count: connected.map(|c| c.resources.len()).unwrap_or(0),
         prompt_count: connected.map(|c| c.prompts.len()).unwrap_or(0),
+        resources: connected.map(|c| c.resources.clone()).unwrap_or_default(),
+        prompts: connected.map(|c| c.prompts.clone()).unwrap_or_default(),
+        stderr_tail,
         last_error,
     }
 }

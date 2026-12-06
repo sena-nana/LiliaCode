@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use lilia_harness::{
     PairedDeviceSummary, ProductTask, ProductTaskStatus, Project, RemoteControlStatus,
 };
@@ -6,6 +8,20 @@ use nana_ui::settings::AppearanceSettings;
 use serde::{Deserialize, Serialize};
 
 use super::WorkbenchTab;
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct InterruptedTaskRow {
+    pub task_id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct GlobalPendingInteractionRow {
+    pub task_id: String,
+    pub task_title: String,
+    pub kind_label: String,
+    pub count: usize,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceLayoutPrefs {
@@ -35,6 +51,8 @@ pub struct WorkspaceLayoutPrefs {
     pub task_sort_mode: String,
     #[serde(default)]
     pub close_to_tray: bool,
+    #[serde(default)]
+    pub browser_allow_localhost: bool,
 }
 
 fn default_true() -> bool {
@@ -61,6 +79,7 @@ impl Default for WorkspaceLayoutPrefs {
             archived_task_ids: Vec::new(),
             task_sort_mode: default_task_sort_mode(),
             close_to_tray: false,
+            browser_allow_localhost: false,
         }
     }
 }
@@ -193,6 +212,14 @@ pub struct ShellStore {
     pub remote_devices: Vec<RemoteDeviceRow>,
     pub providers_initialized: bool,
     pub now_unix_ms: i64,
+    // --- desktop-chat Wave 2 ShellStore additions ---
+    pub theme_preference: String,
+    pub pinned_project_ids: Vec<String>,
+    pub archived_project_ids: Vec<String>,
+    pub archived_projects_expanded: bool,
+    pub sidebar_message_matches: BTreeMap<String, String>,
+    pub interrupted_tasks: Vec<InterruptedTaskRow>,
+    pub global_pending_interactions: Vec<GlobalPendingInteractionRow>,
 }
 
 impl ShellStore {
@@ -239,6 +266,13 @@ impl ShellStore {
             remote_devices: Vec::new(),
             providers_initialized: false,
             now_unix_ms: current_unix_ms(),
+            theme_preference: String::from("dark"),
+            pinned_project_ids: Vec::new(),
+            archived_project_ids: Vec::new(),
+            archived_projects_expanded: false,
+            sidebar_message_matches: BTreeMap::new(),
+            interrupted_tasks: Vec::new(),
+            global_pending_interactions: Vec::new(),
         }
     }
 }

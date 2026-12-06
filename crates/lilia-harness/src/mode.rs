@@ -8,10 +8,11 @@ use mutsuki_agent_services::AgentRuntimeProfileBuilder;
 use serde::{Deserialize, Serialize};
 
 use crate::ask_user::ASK_USER_TOOL_NAME;
+use crate::permission_mode::{LiliaPermissionMode, glob_matches};
 use crate::context_cache::{ContextSegment, ContextSegmentTier, LiliaContextPrefixOrder};
 use crate::memory_service::{
-    MEMORY_CONTEXT_PROVIDER_ID, MEMORY_SAVE_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME,
-    MEMORY_TOOLS_PLUGIN_ID,
+    MEMORY_CONTEXT_PROVIDER_ID, MEMORY_DELETE_TOOL_NAME, MEMORY_SAVE_TOOL_NAME,
+    MEMORY_SEARCH_TOOL_NAME, MEMORY_TOOLS_PLUGIN_ID, MEMORY_UPDATE_TOOL_NAME,
 };
 use crate::plan_mode::{PLAN_MODE_SYSTEM_RULE, SUBMIT_PLAN_TOOL_NAME, plan_profile_id_for};
 use crate::subagent::{
@@ -144,6 +145,12 @@ pub struct LiliaProfileSpec {
     pub model_id: String,
     pub system_instructions: Vec<String>,
     pub enabled_context_providers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_allowlist: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_permission_mode: Option<LiliaPermissionMode>,
 }
 
 impl LiliaProfileSpec {
@@ -188,6 +195,9 @@ impl LiliaProfileSpec {
                 mode.label()
             )],
             enabled_context_providers: context_providers,
+            tool_allowlist: None,
+            max_steps: None,
+            default_permission_mode: None,
         }
     }
 
@@ -211,6 +221,16 @@ impl LiliaProfileSpec {
         mcp_tools: &[String],
         user_plugin_tools: &[String],
     ) -> LiliaContextPrefixOrder {
+        self.build_context_prefix_order_inner(plan_mode, false, mcp_tools, user_plugin_tools)
+    }
+
+    fn build_context_prefix_order_inner(
+        &self,
+        plan_mode: bool,
+        include_dynamic_in_plan: bool,
+        mcp_tools: &[String],
+        user_plugin_tools: &[String],
+    ) -> LiliaContextPrefixOrder {
         let mut prefix_order = LiliaContextPrefixOrder::new();
         for (idx, instruction) in self.system_instructions.iter().enumerate() {
             prefix_order.push_segment(ContextSegment::new(
@@ -226,7 +246,12 @@ impl LiliaProfileSpec {
                 PLAN_MODE_SYSTEM_RULE,
             ));
         }
-        for plugin in self.profile_plugins(plan_mode, mcp_tools, user_plugin_tools) {
+        for plugin in self.profile_plugins_inner(
+            plan_mode,
+            include_dynamic_in_plan,
+            mcp_tools,
+            user_plugin_tools,
+        ) {
             for tool_id in &plugin.tools {
                 prefix_order.register_tool_id(tool_id);
             }
@@ -242,6 +267,16 @@ impl LiliaProfileSpec {
     /// mutating tools while exposing read-only inspection plus `ask_user` and `submit_plan`.
     pub fn compile_plan_agent_profile(&self) -> Result<AgentRuntimeProfile, AgentError> {
         self.compile_agent_profile_with_dynamic_tools(true, &[], &[])
+    }
+
+    /// Compiles the read-only Plan Mode profile including explicitly filtered read-only
+    /// dynamic MCP and user-plugin tools.
+    pub fn compile_agent_profile_with_plan_readonly_tools(
+        &self,
+        readonly_mcp_tools: &[String],
+        readonly_user_plugin_tools: &[String],
+    ) -> Result<AgentRuntimeProfile, AgentError> {
+        self.compile_agent_profile_inner(true, true, readonly_mcp_tools, readonly_user_plugin_tools)
     }
 
     /// Compiles this profile including dynamically discovered MCP tools (`mcp.<server>.<tool>`)
@@ -262,6 +297,16 @@ impl LiliaProfileSpec {
         mcp_tools: &[String],
         user_plugin_tools: &[String],
     ) -> Result<AgentRuntimeProfile, AgentError> {
+        self.compile_agent_profile_inner(plan_mode, false, mcp_tools, user_plugin_tools)
+    }
+
+    fn compile_agent_profile_inner(
+        &self,
+        plan_mode: bool,
+        include_dynamic_in_plan: bool,
+        mcp_tools: &[String],
+        user_plugin_tools: &[String],
+    ) -> Result<AgentRuntimeProfile, AgentError> {
         let profile_id = if plan_mode {
             plan_profile_id_for(&self.profile_id)
         } else {
@@ -272,8 +317,9 @@ impl LiliaProfileSpec {
         } else {
             Some(format!("lilia:{}", self.mode.as_str()))
         };
-        let prefix_order = self.build_context_prefix_order_with_dynamic_tools(
+        let prefix_order = self.build_context_prefix_order_inner(
             plan_mode,
+            include_dynamic_in_plan,
             mcp_tools,
             user_plugin_tools,
         );
@@ -326,16 +372,22 @@ impl LiliaProfileSpec {
             builder = builder.system_instruction(instruction);
         }
 
-        for plugin in self.profile_plugins(plan_mode, mcp_tools, user_plugin_tools) {
+        for plugin in self.profile_plugins_inner(
+            plan_mode,
+            include_dynamic_in_plan,
+            mcp_tools,
+            user_plugin_tools,
+        ) {
             builder = builder.plugin(plugin);
         }
 
         builder.build()
     }
 
-    fn profile_plugins(
+    fn profile_plugins_inner(
         &self,
         plan_mode: bool,
+        include_dynamic_in_plan: bool,
         mcp_tools: &[String],
         user_plugin_tools: &[String],
     ) -> Vec<AgentProfilePlugin> {
@@ -493,7 +545,7 @@ impl LiliaProfileSpec {
                 TOOL_READ_RESOURCE.to_owned(),
                 TOOL_GET_PROMPT.to_owned(),
             ];
-            if !plan_mode {
+            if !plan_mode || include_dynamic_in_plan {
                 effective_mcp_tools.extend(mcp_tools.iter().cloned());
             }
             plugins.push(AgentProfilePlugin {
@@ -503,7 +555,10 @@ impl LiliaProfileSpec {
                 services: vec!["lilia.service.mcp".to_owned()],
             });
         }
-        if !plan_mode && self.mode != LiliaMode::Minimal && !user_plugin_tools.is_empty() {
+        if (!plan_mode || include_dynamic_in_plan)
+            && self.mode != LiliaMode::Minimal
+            && !user_plugin_tools.is_empty()
+        {
             plugins.push(AgentProfilePlugin {
                 plugin_id: USER_PLUGINS_HOST_PLUGIN_ID.to_owned(),
                 generation: 1,
@@ -518,6 +573,8 @@ impl LiliaProfileSpec {
                 vec![
                     MEMORY_SAVE_TOOL_NAME.to_owned(),
                     MEMORY_SEARCH_TOOL_NAME.to_owned(),
+                    MEMORY_UPDATE_TOOL_NAME.to_owned(),
+                    MEMORY_DELETE_TOOL_NAME.to_owned(),
                 ]
             };
             plugins.push(AgentProfilePlugin {
@@ -554,6 +611,20 @@ impl LiliaProfileSpec {
                     SUBAGENT_CANCEL_TOOL_NAME.to_owned(),
                 ]),
                 services: vec!["lilia.service.subagent".to_owned()],
+            });
+        }
+
+        if let Some(allowlist) = self.tool_allowlist.as_ref() {
+            let patterns: Vec<&str> = allowlist
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            plugins.retain_mut(|plugin| {
+                plugin
+                    .tools
+                    .retain(|tool| patterns.iter().any(|pat| glob_matches(pat, tool)));
+                !plugin.tools.is_empty()
             });
         }
 

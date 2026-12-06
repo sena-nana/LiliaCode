@@ -1822,6 +1822,7 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
         prompt: String::from("检查 Cargo.lock 中过期或存在漏洞的依赖并输出摘要"),
         interval_secs: 3600,
         enabled: true,
+        timezone: String::new(),
         last_run_label: String::from("最近执行：2026-12-02 09:00 · 成功"),
     }];
     auto_store.settings.automation_runs = vec![crate::store::AutomationRunRow {
@@ -2233,6 +2234,32 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         host.present(WindowId::PRIMARY);
     }
 
+    fn wait_for_project_and_files(
+        host: &mut HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>,
+    ) {
+        for _ in 0..200 {
+            let ready = host
+                .program()
+                .state
+                .inner
+                .window_session(WindowId::PRIMARY)
+                .is_some_and(|s| {
+                    !s.store
+                        .shell()
+                        .active_project_id()
+                        .get_untracked()
+                        .trim()
+                        .is_empty()
+                        && !s.store.tools().workspace_files().is_empty()
+                });
+            if ready {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            settle_host(host, 4);
+        }
+    }
+
     fn clear_color(
         host: &HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>,
     ) -> [f32; 4] {
@@ -2345,6 +2372,10 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
                 &workspace_str,
             )
             .expect("open temp project folder");
+    }
+    wait_for_project_and_files(&mut host);
+    {
+        let program = host.program_mut();
         let project_id = program
             .state
             .inner
@@ -2354,6 +2385,14 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .shell()
             .active_project_id()
             .get_untracked();
+        assert!(
+            !project_id.trim().is_empty(),
+            "open_project_folder must set active_project_id before creating project task"
+        );
+        let window = program
+            .windows
+            .get_mut(&WindowId::PRIMARY)
+            .expect("primary window");
         program
             .state
             .inner
@@ -2476,8 +2515,9 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     send_key(&mut host, "Escape", "Escape");
     settle_host(&mut host, 8);
 
-    // Clear `/` via real Backspace key, then type `@lib`
+    // Clear `/` via real Backspace key, ensure workspace files ready, then type `@lib`
     send_key(&mut host, "Backspace", "Backspace");
+    wait_for_project_and_files(&mut host);
     host.type_text(WindowId::PRIMARY, "@lib")
         .expect("type @lib");
     settle_host(&mut host, 12);
@@ -3669,6 +3709,7 @@ fn stage2_offscreen_snapshots_light_and_dark_all_pass() {
             prompt: String::from("运行 cargo xtask verify 并汇报结果"),
             interval_secs: 3600,
             enabled: true,
+            timezone: String::new(),
             last_run_label: String::from("上次执行：今天 09:00"),
         });
 
@@ -3987,4 +4028,343 @@ fn stage3_offscreen_snapshots_light_and_dark_all_pass() {
             "{prefix} Light and Dark snapshots must differ visually"
         );
     }
+}
+
+thread_local! {
+    static TEST_HOME_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct PreseededDesktopApp {
+    inner: crate::app::LiliaDesktopApp,
+}
+
+impl nana_ui::ApplicationState for PreseededDesktopApp {
+    type Message = crate::view::DesktopMessage;
+    type Error = crate::app::DesktopError;
+
+    fn initialize(
+        _context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> Result<Self, Self::Error> {
+        let home = TEST_HOME_OVERRIDE
+            .with(|slot| slot.borrow_mut().take())
+            .expect("TEST_HOME_OVERRIDE must be set");
+        let runtime =
+            lilia_harness::LiliaHarnessRuntime::open_in_dir(&home, LiliaMode::Standard)?;
+        let inner = crate::app::LiliaDesktopApp::from_harness(runtime)?;
+        Ok(Self { inner })
+    }
+
+    fn window_closed(&mut self, id: nana_ui_platform::WindowId) {
+        self.inner.window_closed(id);
+    }
+
+    fn theme(&self) -> std::sync::Arc<nana_ui::theme::CompiledTheme> {
+        self.inner.theme()
+    }
+
+    fn build(
+        &mut self,
+        window: &mut nana_ui::ApplicationWindow,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> Result<(), Self::Error> {
+        self.inner.build(window, context)
+    }
+
+    #[cfg(debug_assertions)]
+    fn presented(
+        &mut self,
+        window: &mut nana_ui::ApplicationWindow,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> nana_ui::RuntimeProgramUpdate {
+        self.inner.presented(window, context)
+    }
+
+    fn window_event(
+        &mut self,
+        event: &nana_ui_platform::WindowEvent,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> nana_ui::RuntimeProgramUpdate {
+        self.inner.window_event(event, context)
+    }
+
+    fn input_event(
+        &mut self,
+        id: nana_ui_platform::WindowId,
+        input: nana_ui::RoutedInput<'_>,
+        windows: &mut std::collections::HashMap<
+            nana_ui_platform::WindowId,
+            nana_ui::ApplicationWindow,
+        >,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> Result<nana_ui::RuntimeProgramUpdate, nana_ui::runtime::FrameworkError> {
+        self.inner.input_event(id, input, windows, context)
+    }
+
+    fn next_wakeup(&self) -> Option<std::time::Instant> {
+        self.inner.next_wakeup()
+    }
+
+    fn wake(
+        &mut self,
+        now: std::time::Instant,
+        windows: &mut std::collections::HashMap<
+            nana_ui_platform::WindowId,
+            nana_ui::ApplicationWindow,
+        >,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> nana_ui::RuntimeProgramUpdate {
+        self.inner.wake(now, windows, context)
+    }
+
+    fn close_requested(
+        &mut self,
+        id: nana_ui_platform::WindowId,
+        windows: &mut std::collections::HashMap<
+            nana_ui_platform::WindowId,
+            nana_ui::ApplicationWindow,
+        >,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> nana_ui::RuntimeProgramUpdate {
+        self.inner.close_requested(id, windows, context)
+    }
+
+    fn update(
+        &mut self,
+        message: Self::Message,
+        windows: &mut std::collections::HashMap<
+            nana_ui_platform::WindowId,
+            nana_ui::ApplicationWindow,
+        >,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> nana_ui::RuntimeProgramUpdate {
+        self.inner.update(message, windows, context)
+    }
+}
+
+#[test]
+fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    use lilia_contracts::{ExpectedRevision, ProductEntity, ProductTaskStatus};
+    use lilia_storage::ProductRepository;
+    use nana_ui::runtime::view::{StoreList, StorePath};
+    use nana_ui_devtools::headless::{HeadlessHost, HeadlessOptions, headless_geometry};
+    use nana_ui_platform::WindowId;
+
+    use crate::messages::ShellMsg;
+    use crate::store::{
+        ConversationStoreStoreFields, ShellStoreStoreFields, WorkbenchStoreStoreFields,
+    };
+
+    let probe = gpu_probe();
+    assert!(
+        probe.available,
+        "offscreen GPU adapter unavailable: {}",
+        probe.reason.as_deref().unwrap_or("unknown reason")
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+    let addr = listener.local_addr().expect("local addr");
+    let server_handle = std::thread::spawn(move || {
+        for idx in 0..5 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            while raw.len() < 1024 * 1024 {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some((name, value)) = line.split_once(':')
+                                    && name.trim().eq_ignore_ascii_case("content-length")
+                                    && let Ok(len) = value.trim().parse::<usize>()
+                                {
+                                    content_length = len;
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end + content_length
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let body = serde_json::json!({
+                "id": format!("chatcmpl-p02-{idx}"),
+                "object": "chat.completion",
+                "model": "mock-model",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": format!("assistant reply {idx}") },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9 }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let home = tempfile::tempdir().expect("temp home");
+    let task_one_id;
+    let task_two_id;
+    {
+        let runtime =
+            lilia_harness::LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard)
+                .expect("open preseed");
+        runtime
+            .save_provider_profile_with_secret(
+                lilia_harness::LiliaProviderProfile {
+                    id: String::from("mock-p02"),
+                    label: String::from("Mock"),
+                    protocol_family: String::from("openai.chat-completions"),
+                    endpoint: format!("http://{addr}/v1"),
+                    model: String::from("mock-model"),
+                    credential_key: String::new(),
+                    is_default: true,
+                    models: Vec::new(),
+                    proxy_url: None,
+                    custom_headers: std::collections::BTreeMap::new(),
+                    context_window_override: None,
+                },
+                None,
+            )
+            .expect("save provider");
+
+        let t1 = runtime.create_task(None, "One Turn Interrupted").expect("t1");
+        runtime
+            .run_task_prompt(&t1.id, "single turn prompt")
+            .expect("t1 turn 1");
+        let t2 = runtime.create_task(None, "Two Turn Interrupted").expect("t2");
+        runtime
+            .run_task_prompt(&t2.id, "first turn prompt")
+            .expect("t2 turn 1");
+        runtime
+            .run_task_prompt(&t2.id, "second turn prompt")
+            .expect("t2 turn 2");
+
+        for tid in [&t1.id, &t2.id] {
+            let mut task = runtime.product_store().get_task(tid).expect("get task");
+            let expected = ExpectedRevision::new(task.revision.get()).expect("rev");
+            task.status = ProductTaskStatus::Running;
+            runtime
+                .product_store()
+                .update_entity(ProductEntity::Task(task), expected)
+                .expect("mark running");
+        }
+        task_one_id = t1.id;
+        task_two_id = t2.id;
+    }
+
+    TEST_HOME_OVERRIDE.with(|slot| {
+        *slot.borrow_mut() = Some(home.path().to_path_buf());
+    });
+    let snapshots = OffscreenSnapshots::new().expect("offscreen snapshots");
+    type Host = HeadlessHost<nana_ui::RuntimeApplication<PreseededDesktopApp>>;
+    let mut host = Host::new(
+        snapshots.gpu,
+        nana_ui::WindowDescriptor::new("LiliaCode"),
+        headless_geometry((1280.0, 800.0), 1.0),
+        HeadlessOptions::default(),
+    )
+    .expect("create headless host");
+    host.turn_until_quiescent(Duration::from_millis(16), 24);
+
+    let store = host
+        .program()
+        .state
+        .inner
+        .window_session(WindowId::PRIMARY)
+        .expect("primary session")
+        .store;
+    assert_eq!(store.shell().interrupted_tasks().len(), 2);
+
+    let wait_until_idle = |host: &mut Host, tid: &lilia_harness::TaskId| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            host.turn_until_quiescent(Duration::from_millis(16), 8);
+            let generating = store
+                .conversation()
+                .generating_task_ids()
+                .get_untracked()
+                .iter()
+                .any(|id| id == tid.as_str());
+            if !generating {
+                let msgs = host
+                    .program()
+                    .state
+                    .inner
+                    .harness_read()
+                    .task_messages(tid)
+                    .expect("task_messages");
+                if msgs.last().is_some_and(|m| m.content.contains("assistant reply")) {
+                    return msgs;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("timed out waiting for resumed task {}", tid.as_str());
+    };
+
+    host.update(ShellMsg::ResumeInterruptedTask(task_one_id.as_str().to_owned()).into());
+    let t1_msgs = wait_until_idle(&mut host, &task_one_id);
+    assert_eq!(t1_msgs.len(), 2, "1-turn resumed task must keep [User1, Assistant1]");
+    assert_eq!(t1_msgs[0].content, "single turn prompt");
+    assert_eq!(t1_msgs[1].content, "assistant reply 3");
+    assert!(
+        host.program()
+            .state
+            .inner
+            .harness_read()
+            .list_interrupted_tasks()
+            .expect("list interrupted")
+            .iter()
+            .all(|t| t.id != task_one_id)
+    );
+
+    host.update(ShellMsg::ResumeInterruptedTask(task_two_id.as_str().to_owned()).into());
+    let t2_msgs = wait_until_idle(&mut host, &task_two_id);
+    assert_eq!(
+        t2_msgs.len(),
+        4,
+        "2-turn resumed task must keep [User1, Assistant1, User2, Assistant2] (no double prepare_regenerate_session)"
+    );
+    assert_eq!(t2_msgs[0].content, "first turn prompt");
+    assert_eq!(t2_msgs[2].content, "second turn prompt");
+    assert_eq!(t2_msgs[3].content, "assistant reply 4");
+    assert!(
+        host.program()
+            .state
+            .inner
+            .harness_read()
+            .list_interrupted_tasks()
+            .expect("list interrupted")
+            .is_empty()
+    );
+
+    drop(host);
+    let _ = server_handle.join();
 }

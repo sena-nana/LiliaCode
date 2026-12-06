@@ -78,7 +78,7 @@ pub fn redact_url(value: &str) -> String {
         return without_navigation.to_owned();
     };
     let authority_end = without_navigation[authority_start..]
-        .find('/')
+        .find(['/', '\\'])
         .map_or(without_navigation.len(), |index| authority_start + index);
     let authority = &without_navigation[authority_start..authority_end];
     let host = authority
@@ -166,6 +166,35 @@ pub struct BrowserBackendOutcome {
     pub page: BrowserPage,
     #[serde(default)]
     pub host_requests: Vec<BrowserHostRequestKind>,
+}
+
+/// Redacted browser console log entry captured from CDP `Runtime.consoleAPICalled`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserConsoleLogEntry {
+    pub level: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+}
+
+/// Redacted browser network request/response/failure summary captured from CDP `Network.*`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserNetworkLogEntry {
+    pub request_id: String,
+    pub method: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_text: Option<String>,
 }
 
 impl BrowserBackendOutcome {
@@ -287,6 +316,63 @@ pub trait BrowserBackend: Send + Sync {
     fn is_headless(&self) -> bool {
         true
     }
+
+    /// Enables or disables local dev server navigation (`localhost`, `127.0.0.1`, `[::1]`) at runtime
+    /// while keeping cloud metadata and private LAN ranges strictly blocked.
+    fn set_allow_localhost(&self, _allow: bool) -> bool {
+        false
+    }
+
+    /// Returns `true` when explicit localhost dev server navigation is permitted.
+    fn is_allow_localhost(&self) -> bool {
+        false
+    }
+
+    /// Resizes the active browser viewport (clamped to valid bounds) and applies CDP
+    /// `Emulation.setDeviceMetricsOverride` across open tabs.
+    fn set_viewport(&self, width: u32, height: u32) -> Result<(u32, u32), BrowserError> {
+        Ok((width.clamp(320, 3840), height.clamp(240, 2160)))
+    }
+
+    /// Returns the currently configured `(width, height)` viewport dimensions.
+    fn viewport(&self) -> (u32, u32) {
+        (1280, 800)
+    }
+
+    /// Captures a fresh screenshot + page snapshot for `scope` if the surface is marked dirty
+    /// (for example after batched `PointerMove` events), returning `Ok(None)` when clean.
+    fn capture_viewport_if_dirty(
+        &self,
+        _scope: &BrowserScope,
+    ) -> Result<Option<BrowserPage>, BrowserError> {
+        Ok(None)
+    }
+
+    /// Dirty viewport refresh returning both the updated page snapshot and any queued host requests.
+    fn capture_viewport_outcome_if_dirty(
+        &self,
+        scope: &BrowserScope,
+    ) -> Result<Option<BrowserBackendOutcome>, BrowserError> {
+        Ok(self
+            .capture_viewport_if_dirty(scope)?
+            .map(|page| BrowserBackendOutcome {
+                page,
+                host_requests: Vec::new(),
+            }))
+    }
+
+    /// Returns up to `limit` most recent console log entries for `scope`.
+    fn console_logs(&self, _scope: &BrowserScope, _limit: usize) -> Vec<BrowserConsoleLogEntry> {
+        Vec::new()
+    }
+
+    /// Returns up to `limit` most recent network request/response/failure entries for `scope`.
+    fn network_logs(&self, _scope: &BrowserScope, _limit: usize) -> Vec<BrowserNetworkLogEntry> {
+        Vec::new()
+    }
+
+    /// Clears buffered console and network log entries for `scope`.
+    fn clear_logs(&self, _scope: &BrowserScope) {}
 
     /// Shuts down any underlying browser process managed by this backend.
     fn shutdown(&self) {}

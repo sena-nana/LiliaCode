@@ -437,20 +437,30 @@ impl LiliaDesktopApp {
         let guard = self.harness_read();
         let status = guard.remote_status()?;
         let require_hmac = guard.remote_require_hmac();
+        let configured_port = guard.remote_configured_port();
         let home_path = guard.paths().home().to_string_lossy().into_owned();
         drop(guard);
         Self::apply_remote_status(store, &status);
-        if store.settings().remote_require_hmac().get_untracked() != require_hmac {
-            store.settings().remote_require_hmac().set(require_hmac);
+        let settings = store.settings();
+        if settings.remote_require_hmac().get_untracked() != require_hmac {
+            settings.remote_require_hmac().set(require_hmac);
         }
-        if store.settings().lilia_home_path().get_untracked() != home_path {
-            store.settings().lilia_home_path().set(home_path);
+        if settings.remote_configured_port().get_untracked() != configured_port {
+            settings.remote_configured_port().set(configured_port);
+            settings.draft_remote_port().set(configured_port.to_string());
+        } else if settings.draft_remote_port().get_untracked().trim().is_empty() {
+            settings.draft_remote_port().set(configured_port.to_string());
+        }
+        if settings.lilia_home_path().get_untracked() != home_path {
+            settings.lilia_home_path().set(home_path);
         }
         Ok(())
     }
 
     pub(super) fn apply_remote_status(store: Store<WorkbenchStore>, status: &RemoteControlStatus) {
         let shell = store.shell();
+        let settings = store.settings();
+        let prev_pc_name = shell.remote_pc_name().get_untracked();
         if shell.remote_host_enabled().get_untracked() != status.host_enabled {
             shell.remote_host_enabled().set(status.host_enabled);
         }
@@ -460,8 +470,22 @@ impl LiliaDesktopApp {
         if shell.remote_state_label().get_untracked() != status.state {
             shell.remote_state_label().set(status.state.clone());
         }
-        if shell.remote_pc_name().get_untracked() != status.pc_name {
+        if prev_pc_name != status.pc_name {
             shell.remote_pc_name().set(status.pc_name.clone());
+        }
+        let draft_pc = settings.draft_remote_pc_name().get_untracked();
+        if draft_pc.trim().is_empty() || draft_pc == prev_pc_name {
+            settings.draft_remote_pc_name().set(status.pc_name.clone());
+        }
+        if settings.remote_configured_port().get_untracked() != status.configured_port
+            && status.configured_port > 0
+        {
+            settings
+                .remote_configured_port()
+                .set(status.configured_port);
+            settings
+                .draft_remote_port()
+                .set(status.configured_port.to_string());
         }
         let pairing_uri = status
             .active_pairing
@@ -475,6 +499,330 @@ impl LiliaDesktopApp {
         if shell.remote_devices().get_untracked() != devices {
             shell.remote_devices().set(devices);
         }
+    }
+
+    pub fn save_remote_pc_name_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let name = store
+            .settings()
+            .draft_remote_pc_name()
+            .get_untracked()
+            .trim()
+            .to_owned();
+        if name.is_empty() {
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "主机名称不能为空",
+            ))));
+        }
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                let res = guard
+                    .remote_set_pc_name(&name)
+                    .map_err(|err| err.to_string());
+                let fallback = guard.remote_status().ok();
+                drop(guard);
+                let msg = match res {
+                    Ok(status) => SettingsMsg::RemoteSynced {
+                        status: Some(status),
+                        keep_awake_changed: None,
+                        host_enabled_changed: None,
+                        toast: Some(("success", format!("已更新远程主机名称为 `{name}`"))),
+                        error: None,
+                    },
+                    Err(err) => SettingsMsg::RemoteSynced {
+                        status: fallback,
+                        keep_awake_changed: None,
+                        host_enabled_changed: None,
+                        toast: None,
+                        error: Some(err),
+                    },
+                };
+                dispatch_ctx.dispatch(msg.into());
+            });
+            return Ok(());
+        }
+        let status = self.harness_read().remote_set_pc_name(&name)?;
+        Self::apply_remote_status(store, &status);
+        self.show_toast(store, "success", format!("已更新远程主机名称为 `{name}`"));
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn save_remote_port_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let raw = store.settings().draft_remote_port().get_untracked();
+        let port = raw
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| {
+                DesktopError::Harness(HarnessError::Agent(String::from(
+                    "远程端口必须为 1 到 65535 之间的整数",
+                )))
+            })?;
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                let res = guard
+                    .remote_set_configured_port(port)
+                    .map_err(|err| err.to_string());
+                let fallback = guard.remote_status().ok();
+                drop(guard);
+                let msg = match res {
+                    Ok(status) => SettingsMsg::RemoteSynced {
+                        status: Some(status),
+                        keep_awake_changed: None,
+                        host_enabled_changed: None,
+                        toast: Some(("success", format!("已设置固定远控端口为 {port}"))),
+                        error: None,
+                    },
+                    Err(err) => SettingsMsg::RemoteSynced {
+                        status: fallback,
+                        keep_awake_changed: None,
+                        host_enabled_changed: None,
+                        toast: None,
+                        error: Some(err),
+                    },
+                };
+                dispatch_ctx.dispatch(msg.into());
+            });
+            return Ok(());
+        }
+        let status = self.harness_read().remote_set_configured_port(port)?;
+        Self::apply_remote_status(store, &status);
+        self.show_toast(store, "success", format!("已设置固定远控端口为 {port}"));
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn sync_system_diagnostics(
+        &self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
+            std::thread::spawn(move || {
+                let (autostart_enabled, autostart_error) = match lilia_platform::is_autostart_enabled(
+                    lilia_platform::DEFAULT_AUTOSTART_APP_NAME,
+                ) {
+                    Ok(enabled) => (enabled, None),
+                    Err(err) => (false, Some(err.to_string())),
+                };
+                let keyring_status = lilia_platform::check_keyring_status();
+                dispatch_ctx.dispatch(
+                    SettingsMsg::SystemDiagnosticsSynced {
+                        autostart_enabled,
+                        autostart_error,
+                        keyring_status,
+                    }
+                    .into(),
+                );
+            });
+            return Ok(());
+        }
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let (autostart_enabled, autostart_error) = match lilia_platform::is_autostart_enabled(
+            lilia_platform::DEFAULT_AUTOSTART_APP_NAME,
+        ) {
+            Ok(enabled) => (enabled, None),
+            Err(err) => (false, Some(err.to_string())),
+        };
+        let keyring_status = lilia_platform::check_keyring_status();
+        Self::apply_system_diagnostics(
+            session.store,
+            autostart_enabled,
+            autostart_error,
+            keyring_status,
+        );
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(super) fn apply_system_diagnostics(
+        store: Store<WorkbenchStore>,
+        autostart_enabled: bool,
+        autostart_error: Option<String>,
+        keyring_status: lilia_platform::KeyringStatus,
+    ) {
+        let settings = store.settings();
+        if settings.autostart_enabled().get_untracked() != autostart_enabled {
+            settings.autostart_enabled().set(autostart_enabled);
+        }
+        let err_str = autostart_error.unwrap_or_default();
+        if settings.autostart_error().get_untracked() != err_str {
+            settings.autostart_error().set(err_str);
+        }
+        settings.keyring_checked().set(true);
+        settings.keyring_available().set(keyring_status.available);
+        settings
+            .keyring_backend()
+            .set(keyring_status.backend_detail);
+        settings
+            .keyring_error()
+            .set(keyring_status.error.unwrap_or_default());
+    }
+
+    pub fn toggle_autostart_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        enabled: bool,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let settings = store.settings();
+        let exe = std::env::current_exe().map_err(|err| {
+            DesktopError::Harness(HarnessError::Agent(format!(
+                "无法获取当前可执行文件路径：{err}"
+            )))
+        })?;
+        match lilia_platform::set_autostart_enabled(
+            lilia_platform::DEFAULT_AUTOSTART_APP_NAME,
+            &exe,
+            &[],
+            enabled,
+        ) {
+            Ok(()) => {
+                let actual = lilia_platform::is_autostart_enabled(
+                    lilia_platform::DEFAULT_AUTOSTART_APP_NAME,
+                )
+                .unwrap_or(enabled);
+                settings.autostart_enabled().set(actual);
+                settings.autostart_error().set(String::new());
+                self.show_toast(
+                    store,
+                    "info",
+                    if actual {
+                        "已开启开机自动启动"
+                    } else {
+                        "已关闭开机自动启动"
+                    },
+                );
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                settings.autostart_error().set(msg.clone());
+                self.show_toast(store, "error", format!("设置开机自启失败：{msg}"));
+            }
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn check_for_updates_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let settings = store.settings();
+        settings.update_checking().set(true);
+        settings.update_error().set(String::new());
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
+            std::thread::spawn(move || {
+                let outcome =
+                    lilia_platform::check_latest_release(env!("CARGO_PKG_VERSION"), None);
+                dispatch_ctx.dispatch(SettingsMsg::UpdateCheckCompleted(outcome).into());
+            });
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let outcome = lilia_platform::check_latest_release(env!("CARGO_PKG_VERSION"), None);
+        self.handle_update_check_completed(window_id, cx, outcome)
+    }
+
+    pub fn handle_update_check_completed(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        outcome: lilia_platform::UpdateCheckOutcome,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let settings = store.settings();
+        settings.update_checking().set(false);
+        settings.update_checked().set(outcome.checked);
+        if let Some(info) = outcome.info {
+            settings.update_available().set(info.update_available);
+            settings
+                .update_latest_version()
+                .set(info.latest_version.clone());
+            settings.update_release_url().set(info.release_url);
+            settings
+                .update_release_notes()
+                .set(info.release_notes.unwrap_or_default());
+            settings.update_error().set(String::new());
+            if info.update_available {
+                self.show_toast(
+                    store,
+                    "info",
+                    format!("发现新版本 v{}", info.latest_version),
+                );
+            } else {
+                self.show_toast(
+                    store,
+                    "success",
+                    format!("当前已是最新版本 v{}", info.current_version),
+                );
+            }
+        } else {
+            let err = outcome
+                .error
+                .unwrap_or_else(|| String::from("未能获取最新版本信息"));
+            settings.update_available().set(false);
+            settings.update_error().set(err.clone());
+            self.show_toast(store, "warning", format!("检查更新失败：{err}"));
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn open_update_release_url_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        url: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if let Err(err) = lilia_platform::launcher::open_external(trimmed) {
+            self.show_toast(store, "error", format!("打开下载页面失败：{err}"));
+            cx.flush_reactive()?;
+        }
+        Ok(())
     }
 
     pub fn preview_legacy_import_action(

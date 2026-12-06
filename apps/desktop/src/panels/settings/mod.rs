@@ -1,5 +1,5 @@
 mod appearance;
-mod capabilities;
+pub(crate) mod capabilities;
 mod memory_auto;
 mod providers;
 mod system;
@@ -202,9 +202,11 @@ pub(super) fn is_valid_plugin_id(raw: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
-pub(super) fn scope_label_zh(scope: &str) -> &'static str {
+pub(crate) fn scope_label_zh(scope: &str) -> &'static str {
     if scope.eq_ignore_ascii_case("project") {
         "当前项目"
+    } else if scope.eq_ignore_ascii_case("task") {
+        "任务"
     } else {
         "全局"
     }

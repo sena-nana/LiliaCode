@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use lilia_plugin_coding::{git_diff_bounded, git_status, git_worktree_add, git_worktree_remove};
+use lilia_plugin_extensions::{HookConfigStore, HookDecisionKind, HookEngine};
 use lilia_plugin_terminal::TerminalExecutionTracker;
 use lilia_plugin_workspace::{WorkspaceResolver, WorkspaceSandbox};
 use mutsuki_agent_bundle::{AgentLoop, ModelGateway, SessionStore, ToolRegistry};
@@ -34,8 +35,10 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use lilia_storage::SqliteProductStore;
 use crate::HarnessError;
 use crate::context_cache::LiliaContextPrefixOrder;
+use crate::engine::{ReasoningEffort, TaskModelSettingsRegistry, resolve_task_id_for_session};
 use crate::permission_mode::{extract_command_and_path_from_args, is_safe_bypass_command};
 use crate::plan_mode::PLAN_PROFILE_SUFFIX;
 
@@ -412,10 +415,25 @@ pub struct SubagentWorktreeMergeResult {
     pub cleaned_up: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct PreservedSubagentWorktree {
     parent_session_id: String,
     worktree_path: PathBuf,
+    #[serde(default)]
+    base_commit: Option<String>,
+}
+
+struct ChildActiveSkillGuard {
+    map: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    child_session_id: String,
+}
+
+impl Drop for ChildActiveSkillGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.child_session_id);
+        }
+    }
 }
 
 /// Real in-process subagent execution engine orchestrating isolated child `AgentSession` turns
@@ -441,6 +459,9 @@ pub struct SubagentManager {
     workspace_resolver: Option<Arc<dyn WorkspaceResolver>>,
     session_workspace_overrides: SessionWorkspaceOverrides,
     worktree_git_lock: Arc<Mutex<()>>,
+    product_store: Option<Arc<SqliteProductStore>>,
+    task_overrides: Option<Arc<TaskModelSettingsRegistry>>,
+    active_session_skills: Option<Arc<Mutex<HashMap<String, Vec<String>>>>>,
 }
 
 impl SubagentManager {
@@ -475,7 +496,28 @@ impl SubagentManager {
             workspace_resolver: None,
             session_workspace_overrides: SessionWorkspaceOverrides::new(),
             worktree_git_lock: Arc::new(Mutex::new(())),
+            product_store: None,
+            task_overrides: None,
+            active_session_skills: None,
         }
+    }
+
+    pub fn with_active_session_skills(
+        mut self,
+        active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    ) -> Self {
+        self.active_session_skills = Some(active_session_skills);
+        self
+    }
+
+    pub fn with_task_context(
+        mut self,
+        product_store: Option<Arc<SqliteProductStore>>,
+        task_overrides: Arc<TaskModelSettingsRegistry>,
+    ) -> Self {
+        self.product_store = product_store;
+        self.task_overrides = Some(task_overrides);
+        self
     }
 
     pub fn with_parent_sessions(
@@ -492,8 +534,26 @@ impl SubagentManager {
     }
 
     pub fn with_lilia_home(mut self, lilia_home: PathBuf) -> Self {
+        let loaded = load_worktree_index(&lilia_home);
+        if !loaded.is_empty()
+            && let Ok(mut guard) = self.preserved_worktrees.lock()
+        {
+            for (k, v) in loaded {
+                guard.entry(k).or_insert(v);
+            }
+        }
         self.lilia_home = Some(lilia_home);
         self
+    }
+
+    fn persist_worktree_index(&self) {
+        let Some(home) = self.lilia_home.as_ref() else {
+            return;
+        };
+        let Ok(guard) = self.preserved_worktrees.lock() else {
+            return;
+        };
+        let _ = save_worktree_index(home, &guard);
     }
 
     pub fn with_workspace_isolation(
@@ -569,16 +629,29 @@ impl SubagentManager {
         let sandbox = WorkspaceSandbox::new(&preserved.worktree_path)
             .map_err(|err| HarnessError::Agent(err.to_string()))?;
         let status = git_status(&sandbox).map_err(|err| HarnessError::Agent(err.to_string()))?;
-        let diff = git_diff_bounded(&sandbox, 256 * 1024)
-            .map_err(|err| HarnessError::Agent(err.to_string()))?;
+        let (staged, diff_text, truncated) = if let Some(base) = preserved.base_commit.as_deref()
+        {
+            let mut staged_set: BTreeSet<String> = status.staged.into_iter().collect();
+            for p in git_changed_files_against(&preserved.worktree_path, &format!("{base}..HEAD"))
+            {
+                staged_set.insert(p);
+            }
+            let (raw_diff, truncated) =
+                git_diff_against_bounded(&preserved.worktree_path, base, 256 * 1024);
+            (staged_set.into_iter().collect(), raw_diff, truncated)
+        } else {
+            let diff = git_diff_bounded(&sandbox, 256 * 1024)
+                .map_err(|err| HarnessError::Agent(err.to_string()))?;
+            (status.staged, diff.raw_diff, diff.truncated)
+        };
         Ok(SubagentWorktreeDiff {
             subagent_id: subagent_id.trim().to_owned(),
             worktree_path: preserved.worktree_path.display().to_string(),
-            staged: status.staged,
+            staged,
             unstaged: status.unstaged,
             untracked: status.untracked,
-            diff: diff.raw_diff,
-            truncated: diff.truncated,
+            diff: diff_text,
+            truncated,
         })
     }
 
@@ -615,11 +688,26 @@ impl SubagentManager {
                 .map_err(|_| HarnessError::Runtime("worktree git lock poisoned".into()))?;
             let status =
                 git_status(&child_sandbox).map_err(|err| HarnessError::Agent(err.to_string()))?;
+            let derived_base;
+            let base_ref = match preserved.base_commit.as_deref() {
+                Some(base) if !base.trim().is_empty() => base,
+                _ => {
+                    derived_base = derive_worktree_merge_base(
+                        parent_sandbox.root(),
+                        &preserved.worktree_path,
+                    )?;
+                    &derived_base
+                }
+            };
+            let changed_tracked = git_changed_files_against(&preserved.worktree_path, base_ref);
             let mut applied = BTreeSet::new();
 
-            if !status.staged.is_empty() || !status.unstaged.is_empty() {
+            let diff_bytes = if !changed_tracked.is_empty()
+                || !status.staged.is_empty()
+                || !status.unstaged.is_empty()
+            {
                 let diff_out = std::process::Command::new("git")
-                    .args(["diff", "--binary", "HEAD"])
+                    .args(["diff", "--binary", base_ref])
                     .current_dir(&preserved.worktree_path)
                     .output()
                     .map_err(HarnessError::Io)?;
@@ -629,42 +717,63 @@ impl SubagentManager {
                         String::from_utf8_lossy(&diff_out.stderr).trim()
                     )));
                 }
-                if !diff_out.stdout.is_empty() {
-                    let mut child = std::process::Command::new("git")
-                        .args(["apply", "--whitespace=nowarn", "-"])
-                        .current_dir(parent_sandbox.root())
-                        .stdin(std::process::Stdio::piped())
-                        .stdout(std::process::Stdio::piped())
-                        .stderr(std::process::Stdio::piped())
-                        .spawn()
-                        .map_err(HarnessError::Io)?;
-                    if let Some(mut stdin) = child.stdin.take() {
-                        use std::io::Write;
-                        stdin.write_all(&diff_out.stdout)?;
-                    }
-                    let apply_out = child.wait_with_output().map_err(HarnessError::Io)?;
-                    if !apply_out.status.success() {
-                        return Err(HarnessError::Agent(format!(
-                            "git apply from subagent worktree failed: {}",
-                            String::from_utf8_lossy(&apply_out.stderr).trim()
-                        )));
-                    }
-                }
-                for p in status.staged.into_iter().chain(status.unstaged) {
-                    applied.insert(p);
-                }
-            }
+                diff_out.stdout
+            } else {
+                Vec::new()
+            };
 
-            for rel in status.untracked {
+            // Conflict pre-check 1: never silently overwrite an existing parent file with a
+            // conflicting untracked file from the subagent worktree. Walk directories if any.
+            let mut untracked_files = Vec::new();
+            collect_untracked_files_recursive(&child_sandbox, &status.untracked, &mut untracked_files)?;
+            let mut untracked_payloads: Vec<(String, Vec<u8>, bool)> = Vec::new();
+            for rel in untracked_files {
                 let src = child_sandbox
                     .resolve_existing(&rel)
                     .map_err(|err| HarnessError::Agent(err.to_string()))?;
                 if src.is_file() {
                     let bytes = std::fs::read(&src)?;
+                    let parent_target = parent_sandbox.root().join(&rel);
+                    let mut already_identical = false;
+                    if parent_target.exists() {
+                        if !parent_target.is_file() {
+                            return Err(HarnessError::Agent(format!(
+                                "worktree merge conflict: parent path `{rel}` exists and is not a regular file"
+                            )));
+                        }
+                        let existing = std::fs::read(&parent_target)?;
+                        if existing != bytes {
+                            return Err(HarnessError::Agent(format!(
+                                "worktree merge conflict: parent workspace already has differing `{rel}`"
+                            )));
+                        }
+                        already_identical = true;
+                    }
+                    untracked_payloads.push((rel, bytes, already_identical));
+                }
+            }
+
+            // Conflict pre-check 2: dry-run `git apply --check` before modifying parent workspace.
+            if !diff_bytes.is_empty() {
+                run_git_apply(parent_sandbox.root(), &diff_bytes, true)?;
+                run_git_apply(parent_sandbox.root(), &diff_bytes, false)?;
+                for p in changed_tracked
+                    .into_iter()
+                    .chain(status.staged)
+                    .chain(status.unstaged)
+                {
+                    applied.insert(p);
+                }
+            }
+
+            for (rel, bytes, already_identical) in untracked_payloads {
+                if !already_identical {
                     let written = parent_sandbox
                         .write_atomic(&rel, &bytes)
                         .map_err(|err| HarnessError::Agent(err.to_string()))?;
                     applied.insert(written.path);
+                } else {
+                    applied.insert(rel);
                 }
             }
 
@@ -691,7 +800,7 @@ impl SubagentManager {
             .preserved_worktrees
             .lock()
             .ok()
-            .and_then(|mut guard| guard.remove(target_id));
+            .and_then(|guard| guard.get(target_id).cloned());
         let Some(entry) = preserved else {
             return Ok(false);
         };
@@ -702,11 +811,25 @@ impl SubagentManager {
                     "parent workspace root is unavailable for worktree cleanup".into(),
                 )
             })?;
-        let _lock = self
-            .worktree_git_lock
-            .lock()
-            .map_err(|_| HarnessError::Runtime("worktree git lock poisoned".into()))?;
-        let _ = git_worktree_remove(&parent_sandbox, &entry.worktree_path, true);
+        {
+            let _lock = self
+                .worktree_git_lock
+                .lock()
+                .map_err(|_| HarnessError::Runtime("worktree git lock poisoned".into()))?;
+            git_worktree_remove(&parent_sandbox, &entry.worktree_path, true)
+                .map_err(|err| HarnessError::Agent(err.to_string()))?;
+        }
+        if let Ok(mut guard) = self.preserved_worktrees.lock() {
+            guard.remove(target_id);
+        }
+        if let Some(home) = self.lilia_home.as_deref() {
+            let snapshot = self
+                .preserved_worktrees
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            save_worktree_index(home, &snapshot)?;
+        }
         Ok(true)
     }
 
@@ -1165,16 +1288,26 @@ impl SubagentManager {
             defer_parent_persist,
         );
 
-        let child_prompt = if spec.inherit_conversation
+        let workspace_summary = self
+            .resolve_parent_workspace_sandbox(parent_session_id)
+            .map(|sandbox| summarize_workspace_context(&sandbox));
+
+        let mut prompt_sections = Vec::new();
+        if let Some(ws_summary) = workspace_summary
+            && !ws_summary.is_empty()
+        {
+            prompt_sections.push(format!("Parent workspace summary:\n{ws_summary}"));
+        }
+        if spec.inherit_conversation
             && let Some(summary) = inherited_summary
             && !summary.is_empty()
         {
-            format!(
-                "Parent context summary:\n{summary}\n\nAssigned subtask:\n{}",
-                spec.prompt
-            )
-        } else {
+            prompt_sections.push(format!("Parent context summary:\n{summary}"));
+        }
+        let mut child_prompt = if prompt_sections.is_empty() {
             spec.prompt.clone()
+        } else {
+            format!("{}\n\nAssigned subtask:\n{}", prompt_sections.join("\n\n"), spec.prompt)
         };
 
         let write_permitted = !spec.read_only
@@ -1202,15 +1335,29 @@ impl SubagentManager {
             .map(|d| (d.name.clone(), d.clone()))
             .collect();
 
+        let parent_task_id = resolve_task_id_for_session(
+            self.product_store.as_deref(),
+            Some(&self.parent_sessions),
+            parent_session_id,
+        );
+        let parent_model_override = parent_task_id
+            .as_ref()
+            .and_then(|tid| self.task_overrides.as_ref()?.model_override(tid.as_str()));
+        let parent_reasoning_effort = parent_task_id
+            .as_ref()
+            .and_then(|tid| Some(self.task_overrides.as_ref()?.reasoning_effort(tid.as_str())))
+            .unwrap_or(ReasoningEffort::Auto);
+
         let default_provider = self.model.default_provider();
         let provider_hint = (!default_provider.trim().is_empty()).then_some(default_provider);
-        let model_name = provider_hint
-            .as_deref()
-            .and_then(|pid| {
-                self.provider_models
-                    .lock()
-                    .ok()
-                    .and_then(|guard| guard.get(pid).cloned())
+        let model_name = parent_model_override
+            .or_else(|| {
+                provider_hint.as_deref().and_then(|pid| {
+                    self.provider_models
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.get(pid).cloned())
+                })
             })
             .or_else(|| {
                 child_profile
@@ -1277,6 +1424,7 @@ impl SubagentManager {
             worktree_guard = Some(WorktreeIsolationGuard {
                 parent_sandbox,
                 worktree_path: created.path,
+                base_commit: created.head_commit,
                 child_session_id: child_session_id.clone(),
                 overrides: self.session_workspace_overrides.clone(),
                 git_lock: Arc::clone(&self.worktree_git_lock),
@@ -1285,9 +1433,123 @@ impl SubagentManager {
         }
         let isolated_worktree = worktree_guard.is_some();
 
+        let hook_engine_opt = match self.lilia_home.as_deref() {
+            Some(home) => {
+                let ws = self
+                    .resolve_parent_workspace_sandbox(parent_session_id)
+                    .map(|s| s.root().to_path_buf());
+                let store = HookConfigStore::new(home, ws);
+                match HookEngine::from_store(&store) {
+                    Ok(engine) => Some(engine),
+                    Err(err) => {
+                        if let Some(mut guard) = worktree_guard.take() {
+                            guard.cleanup_now();
+                        }
+                        let reason = format!("failed loading hooks for SubagentStart: {err}");
+                        self.fail_subagent_start(
+                            &subagent_id,
+                            parent_session_id,
+                            parent_turn_id,
+                            parent_call_id,
+                            &reason,
+                            defer_parent_persist,
+                        );
+                        return Err(HarnessError::Agent(reason));
+                    }
+                }
+            }
+            None => None,
+        };
+        if let Some(ref hook_engine) = hook_engine_opt {
+            let outcome = match hook_engine.run_subagent_start(
+                Some(parent_session_id),
+                &subagent_id,
+                json!({
+                    "role": &role,
+                    "child_session_id": &child_session_id,
+                    "prompt": &child_prompt,
+                }),
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    if let Some(mut guard) = worktree_guard.take() {
+                        guard.cleanup_now();
+                    }
+                    let reason = format!("SubagentStart hook failed: {err}");
+                    self.fail_subagent_start(
+                        &subagent_id,
+                        parent_session_id,
+                        parent_turn_id,
+                        parent_call_id,
+                        &reason,
+                        defer_parent_persist,
+                    );
+                    return Err(HarnessError::Agent(reason));
+                }
+            };
+            let notices: Vec<String> = outcome
+                .injected_messages
+                .into_iter()
+                .map(|m| m.trim().to_owned())
+                .filter(|m| !m.is_empty())
+                .collect();
+            match outcome.decision {
+                HookDecisionKind::Deny | HookDecisionKind::Ask => {
+                    if let Some(mut guard) = worktree_guard.take() {
+                        guard.cleanup_now();
+                    }
+                    let mut reason = outcome.reason.unwrap_or_else(|| {
+                        if outcome.decision == HookDecisionKind::Deny {
+                            format!("subagent `{role}` denied by SubagentStart hook")
+                        } else {
+                            format!("subagent `{role}` requires approval via SubagentStart hook")
+                        }
+                    });
+                    if !notices.is_empty() {
+                        reason.push_str(" (hook notice: ");
+                        reason.push_str(&notices.join("; "));
+                        reason.push(')');
+                    }
+                    self.fail_subagent_start(
+                        &subagent_id,
+                        parent_session_id,
+                        parent_turn_id,
+                        parent_call_id,
+                        &reason,
+                        defer_parent_persist,
+                    );
+                    return Err(HarnessError::Agent(reason));
+                }
+                HookDecisionKind::Allow => {
+                    if let Some(modified) = outcome.modified_input
+                        && let Some(rewritten) = modified
+                            .get("prompt")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| modified.as_str())
+                        && !rewritten.trim().is_empty()
+                    {
+                        child_prompt = rewritten.to_owned();
+                    }
+                    if !notices.is_empty() {
+                        child_prompt.push_str("\n\n[Hook context]\n");
+                        child_prompt.push_str(&notices.join("\n"));
+                    }
+                }
+            }
+        }
+
+        let _child_skill_guard = self.propagate_parent_active_skills(
+            parent_session_id,
+            &child_session_id,
+        );
+
         let (status, summary, mut output) = self.execute_child_loop(
             &subagent_id,
             &child_session_id,
+            parent_session_id,
+            parent_turn_id,
+            parent_call_id,
+            defer_parent_persist,
             &role,
             &child_profile,
             &child_prompt,
@@ -1300,6 +1562,7 @@ impl SubagentManager {
             max_steps,
             &model_name,
             provider_hint.as_deref(),
+            parent_reasoning_effort,
             &cancel_flag,
             &cancel_notify,
         );
@@ -1316,9 +1579,12 @@ impl SubagentManager {
         if let Some(mut guard) = worktree_guard {
             if already_cancelled || final_status == SubAgentRunStatus::Cancelled {
                 guard.cleanup_now();
-            } else if let Some(diff_summary) = inspect_worktree_changes(&guard.worktree_path) {
+            } else if let Some(diff_summary) =
+                inspect_worktree_changes(&guard.worktree_path, Some(&guard.base_commit))
+            {
                 let preserved = guard.worktree_path.display().to_string();
                 let preserved_path = guard.worktree_path.clone();
+                let base_commit = Some(guard.base_commit.clone());
                 guard.disarm_preserve();
                 if let Ok(mut wguard) = self.preserved_worktrees.lock() {
                     wguard.insert(
@@ -1326,9 +1592,11 @@ impl SubagentManager {
                         PreservedSubagentWorktree {
                             parent_session_id: parent_session_id.to_owned(),
                             worktree_path: preserved_path,
+                            base_commit,
                         },
                     );
                 }
+                self.persist_worktree_index();
                 if !output.is_empty() {
                     output.push_str("\n\n");
                 }
@@ -1363,6 +1631,81 @@ impl SubagentManager {
             );
         }
 
+        if let Some(ref hook_engine) = hook_engine_opt {
+            let stop_outcome = match hook_engine.run_subagent_stop(
+                Some(parent_session_id),
+                &subagent_id,
+                json!({
+                    "role": &role,
+                    "child_session_id": &child_session_id,
+                    "status": format!("{final_status:?}"),
+                    "summary": &summary,
+                }),
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    let reason = format!("SubagentStop hook failed: {err}");
+                    self.fail_subagent_start(
+                        &subagent_id,
+                        parent_session_id,
+                        parent_turn_id,
+                        parent_call_id,
+                        &reason,
+                        defer_parent_persist,
+                    );
+                    return Err(HarnessError::Agent(reason));
+                }
+            };
+            let mut notices: Vec<String> = stop_outcome
+                .injected_messages
+                .into_iter()
+                .map(|m| m.trim().to_owned())
+                .filter(|m| !m.is_empty())
+                .collect();
+            if let Some(reason_text) = stop_outcome
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                && !notices.iter().any(|n| n == reason_text)
+            {
+                notices.push(reason_text.to_owned());
+            }
+            if matches!(
+                stop_outcome.decision,
+                HookDecisionKind::Deny | HookDecisionKind::Ask
+            ) {
+                let mut reason = stop_outcome.reason.unwrap_or_else(|| {
+                    if stop_outcome.decision == HookDecisionKind::Deny {
+                        format!("subagent `{role}` stop denied by SubagentStop hook")
+                    } else {
+                        format!("subagent `{role}` stop requires approval via SubagentStop hook")
+                    }
+                });
+                if !notices.is_empty() && !reason.contains(&notices[0]) {
+                    reason.push_str(" (hook notice: ");
+                    reason.push_str(&notices.join("; "));
+                    reason.push(')');
+                }
+                self.fail_subagent_start(
+                    &subagent_id,
+                    parent_session_id,
+                    parent_turn_id,
+                    parent_call_id,
+                    &reason,
+                    defer_parent_persist,
+                );
+                return Err(HarnessError::Agent(reason));
+            }
+            if !notices.is_empty() {
+                if !output.is_empty() {
+                    output.push_str("\n\n");
+                }
+                output.push_str("[Hook notices]\n");
+                output.push_str(&notices.join("\n"));
+            }
+        }
+
         Ok(SubagentRunOutcome {
             subagent_id,
             child_session_id,
@@ -1378,10 +1721,61 @@ impl SubagentManager {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn fail_subagent_start(
+        &self,
+        subagent_id: &str,
+        parent_session_id: &str,
+        parent_turn_id: Option<&str>,
+        parent_call_id: Option<&str>,
+        reason: &str,
+        defer_parent_persist: bool,
+    ) {
+        if let Ok(mut guard) = self.entries.lock()
+            && let Some(entry) = guard.get_mut(subagent_id)
+        {
+            entry.record.status = SubAgentRunStatus::Failed;
+            entry.record.summary = reason.to_owned();
+        }
+        self.record_parent_status(
+            parent_session_id,
+            parent_turn_id,
+            parent_call_id,
+            subagent_id,
+            SubAgentRunStatus::Failed,
+            reason,
+            defer_parent_persist,
+        );
+    }
+
+    fn propagate_parent_active_skills(
+        &self,
+        parent_session_id: &str,
+        child_session_id: &str,
+    ) -> Option<ChildActiveSkillGuard> {
+        let map = self.active_session_skills.as_ref()?;
+        let parent_skills = map
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(parent_session_id).cloned())
+            .filter(|s| !s.is_empty())?;
+        if let Ok(mut guard) = map.lock() {
+            guard.insert(child_session_id.to_owned(), parent_skills);
+        }
+        Some(ChildActiveSkillGuard {
+            map: Arc::clone(map),
+            child_session_id: child_session_id.to_owned(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn execute_child_loop(
         &self,
         subagent_id: &str,
         child_session_id: &str,
+        parent_session_id: &str,
+        parent_turn_id: Option<&str>,
+        parent_call_id: Option<&str>,
+        defer_parent_persist: bool,
         role: &str,
         child_profile: &AgentRuntimeProfile,
         child_prompt: &str,
@@ -1394,6 +1788,7 @@ impl SubagentManager {
         max_steps: u32,
         model_name: &str,
         provider_hint: Option<&str>,
+        reasoning_effort: ReasoningEffort,
         cancel_flag: &Arc<AtomicBool>,
         cancel_notify: &Arc<Notify>,
     ) -> (SubAgentRunStatus, String, String) {
@@ -1434,7 +1829,7 @@ impl SubagentManager {
         let mut total_usage = AgentUsage::default();
         let mut total_cost: u64 = 0;
 
-        for _step in 0..max_steps {
+        for step in 0..max_steps {
             if cancel_flag.load(Ordering::SeqCst) {
                 self.persist_child_transcript(
                     child_session_id,
@@ -1448,6 +1843,24 @@ impl SubagentManager {
                 );
             }
 
+            let step_label = format!("Step {}/{max_steps}: running {role}", step + 1);
+            if let Ok(mut guard) = self.entries.lock()
+                && let Some(entry) = guard.get_mut(subagent_id)
+            {
+                entry.record.summary = step_label.clone();
+            }
+            if step > 0 {
+                self.record_parent_status(
+                    parent_session_id,
+                    parent_turn_id,
+                    parent_call_id,
+                    subagent_id,
+                    SubAgentRunStatus::Running,
+                    &step_label,
+                    defer_parent_persist,
+                );
+            }
+
             let mut gen_req = AgentModelGenerateRequest::new(model_name, messages.clone());
             gen_req.provider_hint = provider_hint.map(str::to_owned);
             gen_req.session_id = Some(child_session_id.to_owned());
@@ -1455,6 +1868,9 @@ impl SubagentManager {
             gen_req.tools = child_tools.to_vec();
             gen_req.tools_explicit = true;
             gen_req.cache_policy = Some(child_profile.context.cache_policy.clone());
+            if let Some(effort_val) = reasoning_effort.metadata_value() {
+                gen_req.metadata = Some(json!({ "reasoningEffort": effort_val }));
+            }
 
             let gen_outcome = rt.block_on(async {
                 tokio::select! {
@@ -1597,7 +2013,9 @@ impl SubagentManager {
 
             // Execute child tool calls directly against their target protocol runner so the
             // parent's occupied ToolRouter slot never blocks child tool calls.
+            let mut executed_tools: Vec<String> = Vec::new();
             for tool_call in generated.tool_calls {
+                executed_tools.push(tool_call.name.clone());
                 if cancel_flag.load(Ordering::SeqCst) {
                     self.persist_child_transcript(
                         child_session_id,
@@ -1946,13 +2364,28 @@ impl SubagentManager {
                 messages.push(tool_msg.clone());
                 persisted_messages.push(tool_msg);
             }
+            let step_progress = format!(
+                "Step {}/{max_steps}: completed {} ({})",
+                step + 1,
+                if executed_tools.len() == 1 { "tool" } else { "tools" },
+                executed_tools.join(", ")
+            );
             self.flush_child_step(
                 subagent_id,
                 child_session_id,
-                None,
+                Some(&step_progress),
                 &mut persisted_messages,
                 &mut persisted_events,
                 false,
+            );
+            self.record_parent_status(
+                parent_session_id,
+                parent_turn_id,
+                parent_call_id,
+                subagent_id,
+                SubAgentRunStatus::Running,
+                &step_progress,
+                defer_parent_persist,
             );
         }
 
@@ -2300,6 +2733,7 @@ fn subagent_tool_auto_approved(
 struct WorktreeIsolationGuard {
     parent_sandbox: WorkspaceSandbox,
     worktree_path: PathBuf,
+    base_commit: String,
     child_session_id: String,
     overrides: SessionWorkspaceOverrides,
     git_lock: Arc<Mutex<()>>,
@@ -2332,11 +2766,223 @@ impl Drop for WorktreeIsolationGuard {
     }
 }
 
-fn inspect_worktree_changes(worktree_path: &std::path::Path) -> Option<String> {
+fn worktree_index_path(lilia_home: &Path) -> PathBuf {
+    lilia_home.join("worktrees").join("index.json")
+}
+
+fn load_worktree_index(lilia_home: &Path) -> BTreeMap<String, PreservedSubagentWorktree> {
+    let path = worktree_index_path(lilia_home);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_worktree_index(
+    lilia_home: &Path,
+    entries: &BTreeMap<String, PreservedSubagentWorktree>,
+) -> Result<(), HarnessError> {
+    let path = worktree_index_path(lilia_home);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", Uuid::new_v4()));
+    let json = serde_json::to_string_pretty(entries)?;
+    std::fs::write(&tmp, json)?;
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(HarnessError::Io(err));
+    }
+    Ok(())
+}
+
+fn derive_worktree_merge_base(parent_root: &Path, worktree_path: &Path) -> Result<String, HarnessError> {
+    let parent_head_out = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(parent_root)
+        .output()
+        .map_err(HarnessError::Io)?;
+    if !parent_head_out.status.success() {
+        return Err(HarnessError::Agent(
+            "cannot merge legacy subagent worktree without `base_commit`: failed resolving parent HEAD".into(),
+        ));
+    }
+    let parent_head = String::from_utf8_lossy(&parent_head_out.stdout)
+        .trim()
+        .to_owned();
+    if parent_head.is_empty() {
+        return Err(HarnessError::Agent(
+            "cannot merge legacy subagent worktree without `base_commit`: empty parent HEAD".into(),
+        ));
+    }
+    let mb_out = std::process::Command::new("git")
+        .args(["merge-base", "HEAD", &parent_head])
+        .current_dir(worktree_path)
+        .output()
+        .map_err(HarnessError::Io)?;
+    if !mb_out.status.success() {
+        return Err(HarnessError::Agent(format!(
+            "cannot merge legacy subagent worktree without `base_commit`: git merge-base failed: {}",
+            String::from_utf8_lossy(&mb_out.stderr).trim()
+        )));
+    }
+    let base = String::from_utf8_lossy(&mb_out.stdout).trim().to_owned();
+    if base.is_empty() {
+        return Err(HarnessError::Agent(
+            "cannot merge legacy subagent worktree without `base_commit`: no common merge-base".into(),
+        ));
+    }
+    Ok(base)
+}
+
+fn collect_untracked_files_recursive(
+    sandbox: &WorkspaceSandbox,
+    untracked: &[String],
+    out: &mut Vec<String>,
+) -> Result<(), HarnessError> {
+    let mut seen = BTreeSet::new();
+    let mut stack: Vec<String> = untracked.to_vec();
+    while let Some(rel) = stack.pop() {
+        let trimmed = rel.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = sandbox
+            .resolve_existing(trimmed)
+            .map_err(|err| HarnessError::Agent(err.to_string()))?;
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(&path)? {
+                let entry = entry?;
+                if let Ok(child_rel) = sandbox.relative_path(&entry.path()) {
+                    stack.push(child_rel);
+                }
+            }
+        } else if meta.is_file() && seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out.sort();
+    Ok(())
+}
+
+fn git_changed_files_against(worktree_path: &Path, revspec: &str) -> Vec<String> {
+    let Ok(out) = std::process::Command::new("git")
+        .args(["diff", "--name-only", revspec])
+        .current_dir(worktree_path)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn git_diff_against_bounded(
+    worktree_path: &Path,
+    base_ref: &str,
+    max_bytes: usize,
+) -> (String, bool) {
+    let Ok(out) = std::process::Command::new("git")
+        .args(["diff", base_ref])
+        .current_dir(worktree_path)
+        .output()
+    else {
+        return (String::new(), false);
+    };
+    if !out.status.success() {
+        return (String::new(), false);
+    }
+    if out.stdout.len() > max_bytes {
+        let truncated = String::from_utf8_lossy(&out.stdout[..max_bytes]).into_owned();
+        (truncated, true)
+    } else {
+        (String::from_utf8_lossy(&out.stdout).into_owned(), false)
+    }
+}
+
+fn run_git_apply(parent_root: &Path, diff_bytes: &[u8], check_only: bool) -> Result<(), HarnessError> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("apply");
+    if check_only {
+        cmd.arg("--check");
+    }
+    cmd.args(["--whitespace=nowarn", "-"])
+        .current_dir(parent_root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(HarnessError::Io)?;
+    let stdin = child.stdin.take();
+    let (apply_out, write_res) = std::thread::scope(|s| {
+        let writer = stdin.map(|mut pipe| {
+            s.spawn(move || -> std::io::Result<()> {
+                use std::io::Write;
+                pipe.write_all(diff_bytes)?;
+                pipe.flush()?;
+                Ok(())
+            })
+        });
+        let output = child.wait_with_output();
+        let write_result = match writer {
+            Some(handle) => match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err(std::io::Error::other("git apply stdin writer thread panicked")),
+            },
+            None => Ok(()),
+        };
+        (output, write_result)
+    });
+    let apply_out = apply_out.map_err(HarnessError::Io)?;
+    if !apply_out.status.success() {
+        let phase = if check_only { "conflict check" } else { "apply" };
+        return Err(HarnessError::Agent(format!(
+            "git {phase} from subagent worktree failed: {}",
+            String::from_utf8_lossy(&apply_out.stderr).trim()
+        )));
+    }
+    write_res.map_err(HarnessError::Io)?;
+    Ok(())
+}
+
+fn summarize_workspace_context(sandbox: &WorkspaceSandbox) -> String {
+    let mut parts = vec![format!("Root: {}", sandbox.root().display())];
+    if let Ok(status) = git_status(sandbox)
+        && status.is_git_repo
+    {
+        if let Some(branch) = status.branch.as_deref().filter(|b| !b.is_empty()) {
+            parts.push(format!("Git branch: {branch}"));
+        }
+        parts.push(format!(
+            "Git status: {} staged, {} modified, {} untracked",
+            status.staged.len(),
+            status.unstaged.len(),
+            status.untracked.len()
+        ));
+    }
+    parts.join("\n")
+}
+
+fn inspect_worktree_changes(worktree_path: &std::path::Path, base_commit: Option<&str>) -> Option<String> {
     let sandbox = WorkspaceSandbox::new(worktree_path).ok()?;
     let status = git_status(&sandbox).ok()?;
-    let has_changes =
-        !status.staged.is_empty() || !status.unstaged.is_empty() || !status.untracked.is_empty();
+    let committed_files = base_commit
+        .map(|base| git_changed_files_against(worktree_path, &format!("{base}..HEAD")))
+        .unwrap_or_default();
+    let has_changes = !committed_files.is_empty()
+        || !status.staged.is_empty()
+        || !status.unstaged.is_empty()
+        || !status.untracked.is_empty();
     if !has_changes {
         return None;
     }
@@ -2345,6 +2991,9 @@ fn inspect_worktree_changes(worktree_path: &std::path::Path) -> Option<String> {
         "Isolated Git worktree preserved at: {}",
         worktree_path.display()
     )];
+    if !committed_files.is_empty() {
+        lines.push(format!("Committed files: {}", committed_files.join(", ")));
+    }
     if !status.staged.is_empty() {
         lines.push(format!("Staged files: {}", status.staged.join(", ")));
     }
@@ -2354,7 +3003,17 @@ fn inspect_worktree_changes(worktree_path: &std::path::Path) -> Option<String> {
     if !status.untracked.is_empty() {
         lines.push(format!("Untracked files: {}", status.untracked.join(", ")));
     }
-    if let Ok(diff) = git_diff_bounded(&sandbox, MAX_WORKTREE_DIFF_EXCERPT_BYTES)
+    if let Some(base) = base_commit {
+        let (raw_diff, truncated) =
+            git_diff_against_bounded(worktree_path, base, MAX_WORKTREE_DIFF_EXCERPT_BYTES);
+        if !raw_diff.trim().is_empty() {
+            lines.push(String::new());
+            lines.push(raw_diff.trim_end().to_owned());
+            if truncated {
+                lines.push("... (diff truncated)".to_owned());
+            }
+        }
+    } else if let Ok(diff) = git_diff_bounded(&sandbox, MAX_WORKTREE_DIFF_EXCERPT_BYTES)
         && !diff.raw_diff.trim().is_empty()
     {
         lines.push(String::new());

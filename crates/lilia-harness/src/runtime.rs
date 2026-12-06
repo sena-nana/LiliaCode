@@ -5,14 +5,19 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use lilia_contracts::{
-    BrowserHostDecision, BrowserHostRequest, BrowserScope, BrowserState, ProductTask,
-    ProductWorkflowRunStatus, Project, ProjectId, TaskId, TimelineProjectionEvent,
+    BrowserHostDecision, BrowserHostRequest, BrowserScope, BrowserState, ExpectedRevision,
+    ProductEntity, ProductTask, ProductTaskStatus, ProductWorkflowRunStatus, Project, ProjectId,
+    TaskId, TimelineProjectionEvent,
 };
-use lilia_plugin_browser::{BrowserBackend, BrowserHostDecisionReceipt, BrowserSessionManager};
+use lilia_plugin_browser::{
+    BrowserBackend, BrowserConsoleLogEntry, BrowserHostDecisionReceipt, BrowserNetworkLogEntry,
+    BrowserSessionManager,
+};
 use lilia_plugin_coding::{
-    DEFAULT_MAX_DIFF_BYTES, GitBranchInfo, GitCommitResult, GitDiffResult, GitLogEntry,
-    GitStashEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, LspFileDiagnostics,
-    LspManager, WorktreeInfo,
+    DEFAULT_MAX_DIFF_BYTES, GitBranchDetail, GitBranchInfo, GitCommitResult, GitConflictSide,
+    GitDetailedStatusSnapshot, GitDiffResult, GitLogEntry, GitRemoteBranchInfo, GitStashEntry,
+    GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, LspFileDiagnostics, LspManager,
+    WorktreeInfo,
 };
 use lilia_plugin_creator::{
     CreatorPluginConfig, CreatorPluginRuntime, PluginDeleteReceipt, PluginReloadReceipt,
@@ -28,13 +33,18 @@ use lilia_plugin_creator::{
     validate_user_plugin_with_options as creator_validate_user_plugin_with_options,
 };
 use lilia_plugin_extensions::{
-    HookConfigStore, HookEngine, HookRule, HookScope, SkillDescriptor, SkillRegistry,
-    SlashSkillInvocation, create_global_skill as write_global_skill,
-    delete_global_skill as remove_global_skill,
+    HookConfigStore, HookDryRunResult, HookEngine, HookPayload, HookRule, HookScope,
+    SkillDescriptor, SkillDiscoveryReport, SkillRegistry, SkillsConfig, SlashSkillInvocation,
+    create_global_skill as write_global_skill, delete_global_skill as remove_global_skill,
+    import_claude_settings_hooks as parse_claude_settings_hooks,
+    is_skill_enabled as check_skill_enabled, set_skill_enabled as write_skill_enabled,
+    test_hook_dry_run as run_hook_dry_run,
 };
 use lilia_plugin_mcp::{
-    McpConfigScope, McpManager, McpServerConfig, McpServerStatus, McpTransportConfig,
-    delete_server_auth_token, read_server_auth_token, store_server_auth_token,
+    KeyringCredentialResolver, McpConfigScope, McpElicitationRequest, McpError, McpManager,
+    McpOAuthConfig, McpOAuthTokenSet, McpServerConfig, McpServerStatus, McpTransportConfig,
+    delete_server_auth_token, read_server_auth_token, run_oauth_pkce_login,
+    store_server_auth_token,
 };
 use lilia_plugin_remote::{
     ActivePairingView, PairDeviceInput, PairedDeviceSummary, RemoteBridgeHandle,
@@ -49,7 +59,7 @@ use lilia_plugin_web::{
 use lilia_plugin_workspace::{WorkspaceError, WorkspaceResolver, WorkspaceSandbox};
 use lilia_storage::{
     LegacyImportPreview, LegacyImportReport, LiliaDataPaths, MigrationRunRecord,
-    SqliteProductStore, execute_legacy_import as run_legacy_import,
+    ProductRepository, SqliteProductStore, execute_legacy_import as run_legacy_import,
     list_migration_runs as query_migration_runs, preview_legacy_import as inspect_legacy_import,
 };
 use mutsuki_agent_contracts::{
@@ -189,6 +199,13 @@ impl Default for LiliaHarnessOptions {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UserPluginLoadDiagnostic {
+    pub plugin_id: String,
+    pub stage: String,
+    pub error: String,
+}
+
 /// Product Harness authority backed by Mutsuki `PluginScopeManager`, [`SqliteProductStore`], and [`LiliaAgentEngine`].
 pub struct LiliaHarnessRuntime {
     paths: LiliaDataPaths,
@@ -205,6 +222,8 @@ pub struct LiliaHarnessRuntime {
     memory_service: Arc<MemoryService>,
     automation_service: Arc<AutomationService>,
     remote_manager: Arc<RemoteControlManager>,
+    interrupted_task_ids: Mutex<Vec<TaskId>>,
+    user_plugin_load_diagnostics: Mutex<Vec<UserPluginLoadDiagnostic>>,
 }
 
 struct TaskWorkspaceResolver {
@@ -444,6 +463,17 @@ impl LiliaHarnessRuntime {
         engine_cfg.default_provider_id = options.default_provider_id;
         engine_cfg.turn_timeout = Duration::from_secs(DEFAULT_TURN_TIMEOUT_SECS);
         let engine = Arc::new(LiliaAgentEngine::boot(engine_cfg)?);
+        for spec in &all_specs {
+            engine.set_profile_spec_settings(spec);
+        }
+        for custom in &custom_profiles {
+            engine.set_profile_spec_settings(&custom.spec);
+        }
+        if let Some(perm) = active_spec.default_permission_mode {
+            if let Ok(mut guard) = shared_mode.lock() {
+                guard.default_permission_mode = perm.as_agent_mode();
+            }
+        }
 
         let runtime = Self {
             paths,
@@ -460,31 +490,218 @@ impl LiliaHarnessRuntime {
             memory_service,
             automation_service,
             remote_manager,
+            interrupted_task_ids: Mutex::new(Vec::new()),
+            user_plugin_load_diagnostics: Mutex::new(Vec::new()),
         };
         let _ = runtime.engine.mcp_manager().connect_all_enabled();
-        if let Ok(installed_plugins) = creator_list_user_plugins(&runtime.plugins_dir()) {
-            for plugin in installed_plugins {
-                if !plugin.valid {
-                    continue;
-                }
-                let plugin_dir = runtime.plugins_dir().join(&plugin.plugin_id);
-                let manifest_path = plugin_dir.join(lilia_plugin_creator::MANIFEST_FILE_NAME);
-                if let Ok(raw) = std::fs::read_to_string(&manifest_path)
-                    && let Ok(manifest) =
-                        serde_json::from_str::<lilia_plugin_creator::UserPluginManifest>(&raw)
-                    && lilia_plugin_creator::process_runtime::resolve_plugin_entrypoint(
+        let mut boot_diagnostics = Vec::new();
+        match creator_list_user_plugins(&runtime.plugins_dir()) {
+            Ok(installed_plugins) => {
+                for plugin in installed_plugins {
+                    if !plugin.valid {
+                        boot_diagnostics.push(UserPluginLoadDiagnostic {
+                            plugin_id: plugin.plugin_id,
+                            stage: "validate".to_owned(),
+                            error: if plugin.errors.is_empty() {
+                                "plugin validation failed".to_owned()
+                            } else {
+                                plugin.errors.join("; ")
+                            },
+                        });
+                        continue;
+                    }
+                    let plugin_dir = runtime.plugins_dir().join(&plugin.plugin_id);
+                    let manifest_path = plugin_dir.join(lilia_plugin_creator::MANIFEST_FILE_NAME);
+                    let raw = match std::fs::read_to_string(&manifest_path) {
+                        Ok(raw) => raw,
+                        Err(err) => {
+                            boot_diagnostics.push(UserPluginLoadDiagnostic {
+                                plugin_id: plugin.plugin_id,
+                                stage: "manifest_read".to_owned(),
+                                error: err.to_string(),
+                            });
+                            continue;
+                        }
+                    };
+                    let manifest =
+                        match serde_json::from_str::<lilia_plugin_creator::UserPluginManifest>(&raw)
+                        {
+                            Ok(manifest) => manifest,
+                            Err(err) => {
+                                boot_diagnostics.push(UserPluginLoadDiagnostic {
+                                    plugin_id: plugin.plugin_id,
+                                    stage: "manifest_parse".to_owned(),
+                                    error: err.to_string(),
+                                });
+                                continue;
+                            }
+                        };
+                    if lilia_plugin_creator::process_runtime::resolve_plugin_entrypoint(
                         &plugin_dir,
                         &manifest,
                     )
                     .is_some()
+                    {
+                        if let Err(err) = runtime
+                            .reload_user_plugin_live(&plugin.plugin_id, &ReloadOptions::default())
+                        {
+                            boot_diagnostics.push(UserPluginLoadDiagnostic {
+                                plugin_id: plugin.plugin_id,
+                                stage: "load".to_owned(),
+                                error: err.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                boot_diagnostics.push(UserPluginLoadDiagnostic {
+                    plugin_id: "*".to_owned(),
+                    stage: "list".to_owned(),
+                    error: err.to_string(),
+                });
+            }
+        }
+        if let Ok(mut guard) = runtime.user_plugin_load_diagnostics.lock() {
+            *guard = boot_diagnostics;
+        }
+        let _ = runtime.sync_mcp_tools_into_profiles();
+        runtime.run_startup_crash_recovery();
+        Ok(runtime)
+    }
+
+    /// Returns diagnostics collected while discovering, validating, or loading user plugins on boot.
+    pub fn user_plugin_load_diagnostics(&self) -> Vec<UserPluginLoadDiagnostic> {
+        self.user_plugin_load_diagnostics
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    fn run_startup_crash_recovery(&self) {
+        let mut recovered_task_ids = Vec::new();
+        let mut seen = HashSet::new();
+        let reason = "Interrupted by unexpected application exit".to_owned();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        if let Ok(recovered_sessions) = self.engine.recover_interrupted_sessions() {
+            for sid in recovered_sessions {
+                if let Ok(Some(task_id)) = self.product_store.find_task_id_by_session(&sid)
+                    && seen.insert(task_id.clone())
+                    && let Ok(mut task) = self.product_store.get_task(&task_id)
                 {
-                    let _ = runtime
-                        .reload_user_plugin_live(&plugin.plugin_id, &ReloadOptions::default());
+                    if !matches!(
+                        task.status,
+                        ProductTaskStatus::Done | ProductTaskStatus::Cancelled
+                    ) {
+                        if let Ok(expected) = ExpectedRevision::new(task.revision.get()) {
+                            task.status = ProductTaskStatus::Blocked;
+                            task.blocked_reason = Some(reason.clone());
+                            task.updated_at = now_ms;
+                            let _ = self
+                                .product_store
+                                .update_entity(ProductEntity::Task(task), expected);
+                        }
+                        recovered_task_ids.push(task_id);
+                    }
                 }
             }
         }
-        let _ = runtime.sync_mcp_tools_into_profiles();
-        Ok(runtime)
+
+        if let Ok(tasks) = self.product_store.list_tasks() {
+            for mut task in tasks {
+                if task.status == ProductTaskStatus::Running && seen.insert(task.id.clone()) {
+                    let task_id = task.id.clone();
+                    if let Ok(expected) = ExpectedRevision::new(task.revision.get()) {
+                        task.status = ProductTaskStatus::Blocked;
+                        task.blocked_reason = Some(reason.clone());
+                        task.updated_at = now_ms;
+                        let _ = self
+                            .product_store
+                            .update_entity(ProductEntity::Task(task), expected);
+                    }
+                    recovered_task_ids.push(task_id);
+                }
+            }
+        }
+
+        if let Ok(mut guard) = self.interrupted_task_ids.lock() {
+            *guard = recovered_task_ids;
+        }
+    }
+
+    /// Scans sessions for un-finalized turns / dangling tool calls and repairs them cleanly.
+    pub fn recover_interrupted_sessions(&self) -> Result<Vec<String>, HarnessError> {
+        self.engine.recover_interrupted_sessions()
+    }
+
+    /// Returns tasks whose sessions or active run state were interrupted by an unexpected exit.
+    pub fn list_interrupted_tasks(&self) -> Result<Vec<ProductTask>, HarnessError> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        if let Ok(guard) = self.interrupted_task_ids.lock() {
+            for task_id in guard.iter() {
+                if seen.insert(task_id.clone())
+                    && let Ok(task) = self.product_store.get_task(task_id)
+                    && !task.archived
+                    && !matches!(
+                        task.status,
+                        ProductTaskStatus::Done | ProductTaskStatus::Cancelled
+                    )
+                {
+                    out.push(task);
+                }
+            }
+        }
+        for task in self.product_store.list_tasks()? {
+            if !task.archived
+                && task.status == ProductTaskStatus::Blocked
+                && task
+                    .blocked_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("Interrupted by unexpected application exit"))
+                && seen.insert(task.id.clone())
+            {
+                out.push(task);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Clears a task's interrupted state (removing it from the in-memory interrupted set and
+    /// clearing any startup crash-recovery blocker on the persisted task).
+    pub fn clear_interrupted_task(&self, task_id: &TaskId) -> Result<bool, HarnessError> {
+        let mut cleared = false;
+        if let Ok(mut guard) = self.interrupted_task_ids.lock() {
+            let before = guard.len();
+            guard.retain(|id| id != task_id);
+            if guard.len() < before {
+                cleared = true;
+            }
+        }
+        if let Ok(mut task) = self.product_store.get_task(task_id)
+            && task.status == ProductTaskStatus::Blocked
+            && task
+                .blocked_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Interrupted by unexpected application exit"))
+            && let Ok(expected) = ExpectedRevision::new(task.revision.get())
+        {
+            task.status = ProductTaskStatus::Waiting;
+            task.blocked_reason = None;
+            task.updated_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let _ = self
+                .product_store
+                .update_entity(ProductEntity::Task(task), expected);
+            cleared = true;
+        }
+        Ok(cleared)
     }
 
     pub fn set_active_workspace_root(&self, path: Option<PathBuf>) {
@@ -560,20 +777,26 @@ impl LiliaHarnessRuntime {
         let spec = load_profile_spec(&self.paths, mode)?;
         let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
         let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
+        let (ro_mcp, ro_user) = self.engine.readonly_dynamic_tool_names();
         let compiled = spec
             .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
             .map_err(|err| HarnessError::Profile(err.message))?;
         let compiled_plan = spec
-            .compile_plan_agent_profile()
+            .compile_agent_profile_with_plan_readonly_tools(&ro_mcp, &ro_user)
             .map_err(|err| HarnessError::Profile(err.message))?;
+        self.engine.set_profile_spec_settings(&spec);
         self.engine.configure_profile(&compiled)?;
         self.engine.configure_profile(&compiled_plan)?;
         self.active_mode = mode;
+        let effective_default_perm = spec
+            .default_permission_mode
+            .map(|m| m.as_agent_mode())
+            .unwrap_or_else(|| mode.capabilities().default_permission_mode);
         self.active_spec = spec;
         if let Ok(mut guard) = self.shared_mode.lock() {
             guard.active_mode = mode;
             guard.profile_id = compiled.profile_id.clone();
-            guard.default_permission_mode = mode.capabilities().default_permission_mode;
+            guard.default_permission_mode = effective_default_perm;
         }
         self.active_profile = compiled;
         Ok(())
@@ -586,18 +809,25 @@ impl LiliaHarnessRuntime {
         let path = save_profile_spec(&self.paths, &spec)?;
         let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
         let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
+        let (ro_mcp, ro_user) = self.engine.readonly_dynamic_tool_names();
         let compiled = spec
             .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
             .map_err(|err| HarnessError::Profile(err.message))?;
         let compiled_plan = spec
-            .compile_plan_agent_profile()
+            .compile_agent_profile_with_plan_readonly_tools(&ro_mcp, &ro_user)
             .map_err(|err| HarnessError::Profile(err.message))?;
+        self.engine.set_profile_spec_settings(&spec);
         self.engine.configure_profile(&compiled)?;
         self.engine.configure_profile(&compiled_plan)?;
         if spec.mode == self.active_mode() {
+            let effective_default_perm = spec
+                .default_permission_mode
+                .map(|m| m.as_agent_mode())
+                .unwrap_or_else(|| spec.mode.capabilities().default_permission_mode);
             self.active_spec = spec;
             if let Ok(mut guard) = self.shared_mode.lock() {
                 guard.profile_id = compiled.profile_id.clone();
+                guard.default_permission_mode = effective_default_perm;
             }
             self.active_profile = compiled;
         }
@@ -623,12 +853,14 @@ impl LiliaHarnessRuntime {
         let loaded = read_custom_profile(&self.paths, name)?;
         let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
         let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
+        let (ro_mcp, ro_user) = self.engine.readonly_dynamic_tool_names();
         let compiled = loaded
             .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
             .map_err(|err| HarnessError::Profile(err.message))?;
         let compiled_plan = loaded
-            .compile_plan_agent_profile()
+            .compile_agent_profile_with_plan_readonly_tools(&ro_mcp, &ro_user)
             .map_err(|err| HarnessError::Profile(err.message))?;
+        self.engine.set_profile_spec_settings(&loaded);
         self.engine.configure_profile(&compiled)?;
         self.engine.configure_profile(&compiled_plan)?;
         Ok(path)
@@ -650,19 +882,24 @@ impl LiliaHarnessRuntime {
                 let spec = load_profile_spec(&self.paths, LiliaMode::Standard)?;
                 let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
                 let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
+                let (ro_mcp, ro_user) = self.engine.readonly_dynamic_tool_names();
                 let compiled = spec
                     .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
                     .map_err(|err| HarnessError::Profile(err.message))?;
                 let compiled_plan = spec
-                    .compile_plan_agent_profile()
+                    .compile_agent_profile_with_plan_readonly_tools(&ro_mcp, &ro_user)
                     .map_err(|err| HarnessError::Profile(err.message))?;
+                self.engine.set_profile_spec_settings(&spec);
                 self.engine.configure_profile(&compiled)?;
                 self.engine.configure_profile(&compiled_plan)?;
+                let effective_default_perm = spec
+                    .default_permission_mode
+                    .map(|m| m.as_agent_mode())
+                    .unwrap_or_else(|| LiliaMode::Standard.capabilities().default_permission_mode);
                 if let Ok(mut guard) = self.shared_mode.lock() {
                     guard.active_mode = LiliaMode::Standard;
                     guard.profile_id = compiled.profile_id.clone();
-                    guard.default_permission_mode =
-                        LiliaMode::Standard.capabilities().default_permission_mode;
+                    guard.default_permission_mode = effective_default_perm;
                 }
                 self.active_mode = LiliaMode::Standard;
                 self.active_spec = spec;
@@ -680,20 +917,26 @@ impl LiliaHarnessRuntime {
         let spec = read_custom_profile(&self.paths, name)?;
         let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
         let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
+        let (ro_mcp, ro_user) = self.engine.readonly_dynamic_tool_names();
         let compiled = spec
             .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
             .map_err(|err| HarnessError::Profile(err.message))?;
         let compiled_plan = spec
-            .compile_plan_agent_profile()
+            .compile_agent_profile_with_plan_readonly_tools(&ro_mcp, &ro_user)
             .map_err(|err| HarnessError::Profile(err.message))?;
+        self.engine.set_profile_spec_settings(&spec);
         self.engine.configure_profile(&compiled)?;
         self.engine.configure_profile(&compiled_plan)?;
         self.active_mode = spec.mode;
+        let effective_default_perm = spec
+            .default_permission_mode
+            .map(|m| m.as_agent_mode())
+            .unwrap_or_else(|| spec.mode.capabilities().default_permission_mode);
         self.active_spec = spec.clone();
         if let Ok(mut guard) = self.shared_mode.lock() {
             guard.active_mode = spec.mode;
             guard.profile_id = compiled.profile_id.clone();
-            guard.default_permission_mode = spec.mode.capabilities().default_permission_mode;
+            guard.default_permission_mode = effective_default_perm;
         }
         self.active_profile = compiled;
         Ok(spec)
@@ -702,18 +945,30 @@ impl LiliaHarnessRuntime {
     fn sync_mcp_tools_into_profiles(&self) -> Result<Vec<String>, HarnessError> {
         let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
         let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
+        let (ro_mcp, ro_user) = self.engine.readonly_dynamic_tool_names();
         for spec in load_all_profile_specs(&self.paths)? {
             let compiled = spec
                 .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
                 .map_err(|err| HarnessError::Profile(err.message))?;
+            let compiled_plan = spec
+                .compile_agent_profile_with_plan_readonly_tools(&ro_mcp, &ro_user)
+                .map_err(|err| HarnessError::Profile(err.message))?;
+            self.engine.set_profile_spec_settings(&spec);
             self.engine.configure_profile(&compiled)?;
+            self.engine.configure_profile(&compiled_plan)?;
         }
         for custom in read_custom_profiles(&self.paths)? {
             let compiled = custom
                 .spec
                 .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
                 .map_err(|err| HarnessError::Profile(err.message))?;
+            let compiled_plan = custom
+                .spec
+                .compile_agent_profile_with_plan_readonly_tools(&ro_mcp, &ro_user)
+                .map_err(|err| HarnessError::Profile(err.message))?;
+            self.engine.set_profile_spec_settings(&custom.spec);
             self.engine.configure_profile(&compiled)?;
+            self.engine.configure_profile(&compiled_plan)?;
         }
         Ok(mcp_tools)
     }
@@ -850,6 +1105,59 @@ impl LiliaHarnessRuntime {
         Ok(())
     }
 
+    pub fn import_claude_desktop_mcp_config(
+        &self,
+        path: &Path,
+        scope: McpConfigScope,
+    ) -> Result<Vec<McpServerConfig>, HarnessError> {
+        let imported = self
+            .engine
+            .mcp_manager()
+            .config_store()
+            .import_claude_desktop_config(path, scope)?;
+        let _ = self.sync_mcp_tools_into_profiles()?;
+        Ok(imported)
+    }
+
+    pub fn pending_mcp_elicitations(&self) -> Vec<McpElicitationRequest> {
+        self.engine.mcp_manager().pending_elicitations()
+    }
+
+    pub fn take_mcp_elicitations(&self) -> Vec<McpElicitationRequest> {
+        self.engine.mcp_manager().take_elicitations()
+    }
+
+    pub fn respond_mcp_elicitation(
+        &self,
+        server_name: &str,
+        request_id: serde_json::Value,
+        action: &str,
+        content: Option<serde_json::Value>,
+    ) -> Result<(), HarnessError> {
+        Ok(self.engine.mcp_manager().respond_elicitation(
+            server_name,
+            request_id,
+            action,
+            content,
+        )?)
+    }
+
+    pub fn run_mcp_oauth_pkce_login(
+        &self,
+        server_name: &str,
+        oauth: &McpOAuthConfig,
+        timeout: Duration,
+        open_url: impl FnOnce(&str) -> Result<(), HarnessError>,
+    ) -> Result<McpOAuthTokenSet, HarnessError> {
+        Ok(run_oauth_pkce_login(
+            server_name,
+            oauth,
+            &KeyringCredentialResolver,
+            timeout,
+            |url| open_url(url).map_err(|err| McpError::Transport(err.to_string())),
+        )?)
+    }
+
     // --- Web Search ---
 
     pub fn load_web_search_config(&self) -> Result<WebSearchConfig, HarnessError> {
@@ -962,6 +1270,25 @@ impl LiliaHarnessRuntime {
         Ok(self.discover_skills()?.resolve_slash_command(input))
     }
 
+    pub fn discover_skills_with_report(&self) -> Result<SkillDiscoveryReport, HarnessError> {
+        Ok(SkillRegistry::discover_with_report(
+            Some(self.paths.home()),
+            self.active_workspace_dir().as_deref(),
+        )?)
+    }
+
+    pub fn set_skill_enabled(
+        &self,
+        name: &str,
+        enabled: bool,
+    ) -> Result<SkillsConfig, HarnessError> {
+        Ok(write_skill_enabled(self.paths.home(), name, enabled)?)
+    }
+
+    pub fn is_skill_enabled(&self, name: &str) -> Result<bool, HarnessError> {
+        Ok(check_skill_enabled(Some(self.paths.home()), name)?)
+    }
+
     // --- Lifecycle Hooks ---
 
     pub fn hook_config_store(&self) -> HookConfigStore {
@@ -985,6 +1312,21 @@ impl LiliaHarnessRuntime {
         Ok(self.hook_config_store().upsert_hook(scope, rule)?)
     }
 
+    pub fn upsert_hook_with_previous_scope(
+        &self,
+        previous_scope: Option<HookScope>,
+        previous_id: Option<&str>,
+        target_scope: HookScope,
+        rule: HookRule,
+    ) -> Result<Vec<HookRule>, HarnessError> {
+        Ok(self.hook_config_store().upsert_hook_with_previous_scope(
+            previous_scope,
+            previous_id,
+            target_scope,
+            rule,
+        )?)
+    }
+
     pub fn remove_hook(&self, scope: HookScope, id: &str) -> Result<bool, HarnessError> {
         Ok(self.hook_config_store().remove_hook(scope, id)?)
     }
@@ -998,6 +1340,28 @@ impl LiliaHarnessRuntime {
         Ok(self
             .hook_config_store()
             .set_hook_enabled(scope, id, enabled)?)
+    }
+
+    pub fn test_hook_dry_run(
+        &self,
+        rule: &HookRule,
+        payload: &HookPayload,
+        execute: bool,
+    ) -> Result<HookDryRunResult, HarnessError> {
+        Ok(run_hook_dry_run(
+            rule,
+            payload,
+            self.active_workspace_dir().as_deref(),
+            execute,
+        )?)
+    }
+
+    pub fn import_claude_settings_hooks(
+        &self,
+        settings_path: &Path,
+        scope: HookScope,
+    ) -> Result<Vec<HookRule>, HarnessError> {
+        Ok(parse_claude_settings_hooks(settings_path, scope)?)
     }
 
     pub fn task_bridge(&self) -> LiliaTaskBridge<'_> {
@@ -1056,23 +1420,12 @@ impl LiliaHarnessRuntime {
         self.task_bridge().ensure_task_session(task_id)
     }
 
-    fn expand_prompt_slash_skill(&self, prompt: &str) -> String {
-        if prompt.trim_start().starts_with('/')
-            && let Ok(Some(invocation)) = self.resolve_slash_skill(prompt)
-        {
-            return invocation.expanded_prompt;
-        }
-        prompt.to_owned()
-    }
-
     pub fn run_task_prompt(
         &self,
         task_id: &TaskId,
         prompt: &str,
     ) -> Result<AgentRunResult, HarnessError> {
-        let effective_prompt = self.expand_prompt_slash_skill(prompt);
-        self.task_bridge()
-            .run_task_prompt(task_id, &effective_prompt)
+        self.task_bridge().run_task_prompt(task_id, prompt)
     }
 
     pub fn run_task_prompt_with_parts(
@@ -1081,9 +1434,8 @@ impl LiliaHarnessRuntime {
         prompt: &str,
         parts: Vec<AgentContentPart>,
     ) -> Result<AgentRunResult, HarnessError> {
-        let effective_prompt = self.expand_prompt_slash_skill(prompt);
         self.task_bridge()
-            .run_task_prompt_with_parts(task_id, &effective_prompt, parts)
+            .run_task_prompt_with_parts(task_id, prompt, parts)
     }
 
     pub fn run_prepared_turn(
@@ -1101,6 +1453,21 @@ impl LiliaHarnessRuntime {
     ) -> Result<AgentRunResult, HarnessError> {
         self.task_bridge()
             .submit_task_approval(task_id, turn_id, decisions)
+    }
+
+    pub fn submit_task_approval_with_reasons(
+        &self,
+        task_id: &TaskId,
+        turn_id: &str,
+        decisions: Vec<PermissionDecision>,
+        rejection_reasons: HashMap<String, String>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge().submit_task_approval_with_reasons(
+            task_id,
+            turn_id,
+            decisions,
+            rejection_reasons,
+        )
     }
 
     pub fn task_pending_interactions(
@@ -1285,6 +1652,16 @@ impl LiliaHarnessRuntime {
         session_id: &str,
     ) -> Result<SessionStreamHandle, HarnessError> {
         self.engine.subscribe_session_stream(session_id)
+    }
+
+    pub fn summarize_messages_with_model_override(
+        &self,
+        profile_id: &str,
+        prompt: &str,
+        model_override: Option<&str>,
+    ) -> Result<String, HarnessError> {
+        self.engine
+            .summarize_messages_with_model_override(profile_id, prompt, model_override)
     }
 
     pub fn interrupt_task(&self, task_id: &TaskId) -> Result<bool, HarnessError> {
@@ -1752,6 +2129,116 @@ impl LiliaHarnessRuntime {
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
+    pub fn workspace_git_status_detailed(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<GitDetailedStatusSnapshot, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_status_detailed(&sandbox)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_resolve_conflict(
+        &self,
+        project_id: &ProjectId,
+        path: &str,
+        side: GitConflictSide,
+    ) -> Result<GitDetailedStatusSnapshot, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_resolve_conflict(&sandbox, path, side)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_merge_abort(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<GitDetailedStatusSnapshot, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_merge_abort(&sandbox)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_rebase_continue(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<GitDetailedStatusSnapshot, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_rebase_continue(&sandbox)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_branch_delete(
+        &self,
+        project_id: &ProjectId,
+        branch: &str,
+        force: bool,
+    ) -> Result<Vec<GitBranchInfo>, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_branch_delete(&sandbox, branch, force)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_list_remote_branches(
+        &self,
+        project_id: &ProjectId,
+        remote: Option<&str>,
+    ) -> Result<Vec<GitRemoteBranchInfo>, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_list_remote_branches(&sandbox, remote)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_list_branch_details(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Vec<GitBranchDetail>, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_list_branch_details(&sandbox)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_commit_with_options(
+        &self,
+        project_id: &ProjectId,
+        message: &str,
+        amend: bool,
+    ) -> Result<GitCommitResult, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_commit_with_options(&sandbox, message, amend)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_stash_apply(
+        &self,
+        project_id: &ProjectId,
+        index: Option<usize>,
+    ) -> Result<GitStatusSnapshot, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_stash_apply(&sandbox, index)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_stash_drop(
+        &self,
+        project_id: &ProjectId,
+        index: Option<usize>,
+    ) -> Result<Vec<GitStashEntry>, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_stash_drop(&sandbox, index)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_stash_show(
+        &self,
+        project_id: &ProjectId,
+        index: Option<usize>,
+        max_bytes: usize,
+    ) -> Result<GitDiffResult, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_stash_show(&sandbox, index, max_bytes)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
     pub fn workspace_git_log(
         &self,
         project_id: &ProjectId,
@@ -1973,6 +2460,25 @@ impl LiliaHarnessRuntime {
     ) -> Result<Vec<MemoryRecord>, HarnessError> {
         self.memory_service
             .search_relevant_memories(project_id, query, limit)
+    }
+
+    pub fn list_memories_for_project(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<MemoryRecord>, HarnessError> {
+        self.memory_service.list_memories_for_project(project_id)
+    }
+
+    pub fn update_memory(
+        &self,
+        id: &str,
+        title: Option<String>,
+        content: Option<String>,
+        scope: Option<MemoryScope>,
+        tags: Option<Vec<String>>,
+    ) -> Result<MemoryRecord, HarnessError> {
+        self.memory_service
+            .update_memory(id, title, content, scope, tags)
     }
 
     // --- Automations & Proactive Scheduler ---
@@ -2231,6 +2737,56 @@ impl LiliaHarnessRuntime {
         self.engine.browser_sessions().is_visible_window()
     }
 
+    pub fn browser_set_allow_localhost(&self, allow: bool) -> bool {
+        self.engine.browser_sessions().set_allow_localhost(allow)
+    }
+
+    pub fn browser_is_allow_localhost(&self) -> bool {
+        self.engine.browser_sessions().is_allow_localhost()
+    }
+
+    pub fn browser_set_viewport(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32), HarnessError> {
+        Ok(self.engine.browser_sessions().set_viewport(width, height)?)
+    }
+
+    pub fn browser_viewport(&self) -> (u32, u32) {
+        self.engine.browser_sessions().viewport()
+    }
+
+    pub fn browser_capture_viewport_if_dirty(
+        &self,
+        scope: &BrowserScope,
+    ) -> Result<Option<BrowserState>, HarnessError> {
+        Ok(self
+            .engine
+            .browser_sessions()
+            .capture_viewport_if_dirty(scope)?)
+    }
+
+    pub fn browser_console_logs(
+        &self,
+        scope: &BrowserScope,
+        limit: usize,
+    ) -> Vec<BrowserConsoleLogEntry> {
+        self.engine.browser_sessions().console_logs(scope, limit)
+    }
+
+    pub fn browser_network_logs(
+        &self,
+        scope: &BrowserScope,
+        limit: usize,
+    ) -> Vec<BrowserNetworkLogEntry> {
+        self.engine.browser_sessions().network_logs(scope, limit)
+    }
+
+    pub fn browser_clear_logs(&self, scope: &BrowserScope) {
+        self.engine.browser_sessions().clear_logs(scope);
+    }
+
     pub fn subagent_transcript(
         &self,
         subagent_id: &str,
@@ -2272,6 +2828,17 @@ impl LiliaHarnessRuntime {
         enabled: bool,
     ) -> Result<RemoteControlStatus, HarnessError> {
         Ok(self.remote_manager.set_keep_awake_enabled(enabled)?)
+    }
+
+    pub fn remote_configured_port(&self) -> u16 {
+        self.remote_manager.configured_port()
+    }
+
+    pub fn remote_set_configured_port(
+        &self,
+        port: u16,
+    ) -> Result<RemoteControlStatus, HarnessError> {
+        Ok(self.remote_manager.set_configured_port(port)?)
     }
 
     pub fn remote_require_hmac(&self) -> bool {
@@ -2552,7 +3119,7 @@ fn execute_automation_spec_with_bridge(
             None,
         ),
         AgentRunStatus::WaitingApproval | AgentRunStatus::WaitingInteraction => (
-            ProductWorkflowRunStatus::Failed,
+            ProductWorkflowRunStatus::Waiting,
             assistant_summary.unwrap_or_default(),
             Some("需要人工审批，后台自动化已暂停".to_owned()),
         ),
@@ -2623,14 +3190,14 @@ impl LiliaTurnExecutor {
         self.engine.subscribe_session_stream(session_id)
     }
 
-    fn expand_prompt_slash_skill(&self, prompt: &str) -> String {
-        if prompt.trim_start().starts_with('/')
-            && let Ok(registry) = self.engine.discover_skills(None)
-            && let Some(invocation) = registry.resolve_slash_command(prompt)
-        {
-            return invocation.expanded_prompt;
-        }
-        prompt.to_owned()
+    pub fn summarize_messages_with_model_override(
+        &self,
+        profile_id: &str,
+        prompt: &str,
+        model_override: Option<&str>,
+    ) -> Result<String, HarnessError> {
+        self.engine
+            .summarize_messages_with_model_override(profile_id, prompt, model_override)
     }
 
     pub fn run_task_prompt(
@@ -2638,9 +3205,7 @@ impl LiliaTurnExecutor {
         task_id: &TaskId,
         prompt: &str,
     ) -> Result<AgentRunResult, HarnessError> {
-        let effective_prompt = self.expand_prompt_slash_skill(prompt);
-        self.task_bridge()
-            .run_task_prompt(task_id, &effective_prompt)
+        self.task_bridge().run_task_prompt(task_id, prompt)
     }
 
     pub fn run_task_prompt_with_parts(
@@ -2649,9 +3214,8 @@ impl LiliaTurnExecutor {
         prompt: &str,
         parts: Vec<AgentContentPart>,
     ) -> Result<AgentRunResult, HarnessError> {
-        let effective_prompt = self.expand_prompt_slash_skill(prompt);
         self.task_bridge()
-            .run_task_prompt_with_parts(task_id, &effective_prompt, parts)
+            .run_task_prompt_with_parts(task_id, prompt, parts)
     }
 
     pub fn run_prepared_turn(
@@ -2669,6 +3233,21 @@ impl LiliaTurnExecutor {
     ) -> Result<AgentRunResult, HarnessError> {
         self.task_bridge()
             .submit_task_approval(task_id, turn_id, decisions)
+    }
+
+    pub fn submit_task_approval_with_reasons(
+        &self,
+        task_id: &TaskId,
+        turn_id: &str,
+        decisions: Vec<PermissionDecision>,
+        rejection_reasons: HashMap<String, String>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.task_bridge().submit_task_approval_with_reasons(
+            task_id,
+            turn_id,
+            decisions,
+            rejection_reasons,
+        )
     }
 
     pub fn task_pending_interactions(
@@ -3041,6 +3620,56 @@ impl LiliaTurnExecutor {
 
     pub fn browser_is_visible_window(&self) -> bool {
         self.engine.browser_sessions().is_visible_window()
+    }
+
+    pub fn browser_set_allow_localhost(&self, allow: bool) -> bool {
+        self.engine.browser_sessions().set_allow_localhost(allow)
+    }
+
+    pub fn browser_is_allow_localhost(&self) -> bool {
+        self.engine.browser_sessions().is_allow_localhost()
+    }
+
+    pub fn browser_set_viewport(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32), HarnessError> {
+        Ok(self.engine.browser_sessions().set_viewport(width, height)?)
+    }
+
+    pub fn browser_viewport(&self) -> (u32, u32) {
+        self.engine.browser_sessions().viewport()
+    }
+
+    pub fn browser_capture_viewport_if_dirty(
+        &self,
+        scope: &BrowserScope,
+    ) -> Result<Option<BrowserState>, HarnessError> {
+        Ok(self
+            .engine
+            .browser_sessions()
+            .capture_viewport_if_dirty(scope)?)
+    }
+
+    pub fn browser_console_logs(
+        &self,
+        scope: &BrowserScope,
+        limit: usize,
+    ) -> Vec<BrowserConsoleLogEntry> {
+        self.engine.browser_sessions().console_logs(scope, limit)
+    }
+
+    pub fn browser_network_logs(
+        &self,
+        scope: &BrowserScope,
+        limit: usize,
+    ) -> Vec<BrowserNetworkLogEntry> {
+        self.engine.browser_sessions().network_logs(scope, limit)
+    }
+
+    pub fn browser_clear_logs(&self, scope: &BrowserScope) {
+        self.engine.browser_sessions().clear_logs(scope);
     }
 
     pub fn browser_host_pointer(

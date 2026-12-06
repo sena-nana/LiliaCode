@@ -4,8 +4,9 @@ use crate::PlatformResult;
 
 /// Keeps the machine awake while a remote session is active.
 ///
-/// Only Windows exposes a process-scoped switch today; elsewhere this is a
-/// no-op so callers do not need platform branches.
+/// - Windows: `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`
+/// - macOS: `caffeinate -i -w <pid>`
+/// - Linux: `systemd-inhibit --what=idle:sleep --mode=block cat`
 #[cfg(all(windows, not(test)))]
 pub fn set_system_awake(active: bool) -> PlatformResult<()> {
     use windows::Win32::System::Power::{
@@ -28,7 +29,97 @@ pub fn set_system_awake(active: bool) -> PlatformResult<()> {
     Ok(())
 }
 
-#[cfg(any(not(windows), test))]
+#[allow(dead_code)]
+fn reap_if_exited(slot: &mut Option<std::process::Child>) -> bool {
+    if let Some(child) = slot.as_mut() {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => {
+                let _ = slot.take();
+                return true;
+            }
+            Ok(None) => return false,
+        }
+    }
+    false
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+pub fn set_system_awake(active: bool) -> PlatformResult<()> {
+    static CAFFEINATE_CHILD: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
+    let slot = CAFFEINATE_CHILD.get_or_init(|| Mutex::new(None));
+    let mut guard = slot
+        .lock()
+        .map_err(|_| crate::PlatformError::new("system_awake_lock", "caffeinate mutex poisoned", true))?;
+    if active {
+        reap_if_exited(&mut guard);
+        if guard.is_none() {
+            let pid = std::process::id().to_string();
+            let child = std::process::Command::new("caffeinate")
+                .args(["-i", "-w", &pid])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|err| {
+                    crate::PlatformError::new(
+                        "system_awake_failed",
+                        format!("failed to spawn caffeinate: {err}"),
+                        true,
+                    )
+                })?;
+            *guard = Some(child);
+        }
+    } else if let Some(mut child) = guard.take() {
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+pub fn set_system_awake(active: bool) -> PlatformResult<()> {
+    static INHIBIT_CHILD: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
+    let slot = INHIBIT_CHILD.get_or_init(|| Mutex::new(None));
+    let mut guard = slot
+        .lock()
+        .map_err(|_| crate::PlatformError::new("system_awake_lock", "inhibit mutex poisoned", true))?;
+    if active {
+        reap_if_exited(&mut guard);
+        if guard.is_none() {
+            let child = std::process::Command::new("systemd-inhibit")
+                .args([
+                    "--what=idle:sleep",
+                    "--who=LiliaCode",
+                    "--why=Remote control keep-awake active",
+                    "--mode=block",
+                    "cat",
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|err| {
+                    crate::PlatformError::new(
+                        "system_awake_failed",
+                        format!("failed to spawn systemd-inhibit: {err}"),
+                        true,
+                    )
+                })?;
+            *guard = Some(child);
+        }
+    } else if let Some(mut child) = guard.take() {
+        drop(child.stdin.take());
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(not(any(windows, target_os = "macos", target_os = "linux")), test))]
 pub fn set_system_awake(_active: bool) -> PlatformResult<()> {
     Ok(())
 }
@@ -247,5 +338,24 @@ mod tests {
             .expect("lock")
             .applied_active;
         assert_eq!(applied, baseline > 0);
+    }
+
+    #[test]
+    fn reap_if_exited_clears_finished_child_handles_for_respawn() {
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .expect("spawn exited child");
+        #[cfg(not(windows))]
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn exited child");
+
+        let _ = child.wait().expect("wait child");
+        let mut slot = Some(child);
+        assert!(reap_if_exited(&mut slot));
+        assert!(slot.is_none());
+        assert!(!reap_if_exited(&mut slot));
     }
 }

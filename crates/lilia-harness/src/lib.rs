@@ -13,6 +13,7 @@ pub mod plan_mode;
 pub mod pricing;
 pub mod profile_store;
 pub mod provider_config;
+pub mod proxy_bridge;
 pub mod remote_bridge;
 pub mod runtime;
 pub mod session_store;
@@ -35,8 +36,9 @@ pub use attachments::{
     read_header_magic_bytes,
 };
 pub use automation_service::{
-    AutomationExecutionOutcome, AutomationExecutionOutput, AutomationRunRecord, AutomationService,
-    AutomationSpec, CronSchedule, SaveAutomationInput, next_cron_run_after_ms, validate_cron_expr,
+    AutomationExecutionOutcome, AutomationExecutionOutput, AutomationRunRecord, AutomationRunStatus,
+    AutomationService, AutomationSpec, CronSchedule, SaveAutomationInput, next_cron_run_after_ms,
+    validate_cron_expr,
 };
 pub use checkpoint::{
     CHECKPOINTS_DIR_NAME, CheckpointFileAction, CheckpointFilePreview, CheckpointRestorePreview,
@@ -47,6 +49,7 @@ pub use compact::{
     COMPACTION_MESSAGE_NAME, COMPACTION_PROVIDER_ID, ContextCompactionOptions,
     ContextCompactionReport, DEFAULT_MODEL_COMPACTION_INPUT_CHARS, build_deterministic_summary,
     build_model_compaction_prompt, build_model_compaction_prompt_bounded, estimate_messages_tokens,
+    estimate_prompt_overhead_tokens, estimate_text_tokens,
 };
 pub use context_cache::{ContextSegment, ContextSegmentTier, LiliaContextPrefixOrder};
 pub use domain_views::{
@@ -65,15 +68,17 @@ pub use lilia_contracts::{
     Project, ProjectId, TaskId, is_opaque_browser_resource_ref,
 };
 pub use lilia_plugin_browser::{
-    BrowserArtifactStore, BrowserBackend, BrowserBackendOutcome, BrowserError,
-    BrowserHostDecisionReceipt, BrowserMouseButton, BrowserPointerEventKind, BrowserSessionManager,
-    BrowserSurfaceKeyInput, BrowserSurfacePointerInput, BrowserSurfaceWheelInput,
-    CdpBrowserBackend, CdpBrowserConfig, UnavailableBrowserBackend, discover_chromium_executable,
-    map_surface_uv_to_viewport, redact_url,
+    BrowserArtifactStore, BrowserBackend, BrowserBackendOutcome, BrowserConsoleLogEntry,
+    BrowserError, BrowserHostDecisionReceipt, BrowserMouseButton, BrowserNetworkLogEntry,
+    BrowserPointerEventKind, BrowserSessionManager, BrowserSurfaceKeyInput,
+    BrowserSurfacePointerInput, BrowserSurfaceWheelInput, CdpBrowserBackend, CdpBrowserConfig,
+    UnavailableBrowserBackend, discover_chromium_executable, map_surface_uv_to_viewport,
+    redact_url,
 };
 pub use lilia_plugin_coding::{
-    DiffFile, DiffHunk, DiffLine, GitBranchInfo, GitCommitResult, GitDiffResult, GitLogEntry,
-    GitStashEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, LspDiagnostic,
+    DiffFile, DiffHunk, DiffLine, GitBranchDetail, GitBranchInfo, GitCommitResult, GitConflictSide,
+    GitDetailedStatusSnapshot, GitDiffResult, GitLogEntry, GitRemoteBranchInfo, GitStashEntry,
+    GitStatusEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, LspDiagnostic,
     LspFileDiagnostics, LspHoverResult, LspLocation, LspManager, LspPosition, LspRange,
     LspServerConfig, SymbolEntry, SymbolKind, WorktreeInfo,
 };
@@ -86,14 +91,19 @@ pub use lilia_plugin_creator::{
 };
 pub use lilia_plugin_extensions::{
     DEFAULT_HOOK_TIMEOUT_MS, ExtensionsError, HookCommandDecision, HookConfigStore,
-    HookDecisionKind, HookEngine, HookEvent, HookExecutionOutcome, HookMatcherKind, HookPayload,
-    HookRule, HookScope, SKILLS_CONTEXT_PROVIDER_ID, SkillDescriptor, SkillRegistry, SkillScope,
-    SlashSkillInvocation, create_global_skill, delete_global_skill,
+    HookDecisionKind, HookDryRunResult, HookEngine, HookEvent, HookExecutionOutcome,
+    HookMatcherKind, HookPayload, HookRule, HookScope, SKILLS_CONTEXT_PROVIDER_ID,
+    SkillDescriptor, SkillDiscoveryReport, SkillParseWarning, SkillRegistry, SkillScope,
+    SkillsConfig, SlashSkillInvocation, create_global_skill, delete_global_skill,
 };
 pub use lilia_plugin_mcp::{
-    McpConfigScope, McpConfigStore, McpCredentialResolver, McpError, McpManager, McpServerConfig,
-    McpServerStatus, McpTransportConfig, TOOL_GET_PROMPT, TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES,
-    TOOL_READ_RESOURCE, delete_server_auth_token, read_server_auth_token, store_server_auth_token,
+    ClaudeImportOptions, ClaudeImportReport, InMemoryCredentialResolver, KeyringCredentialResolver,
+    McpConfigScope, McpConfigStore, McpCredentialResolver, McpElicitationRequest, McpError,
+    McpManager, McpOAuthConfig, McpOAuthTokenSet, McpPromptDefinition, McpResourceDefinition,
+    McpServerConfig, McpServerStatus, McpTransportConfig, TOOL_GET_PROMPT, TOOL_LIST_PROMPTS,
+    TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE, delete_oauth_tokens, delete_server_auth_token,
+    persist_oauth_tokens, read_oauth_tokens, read_server_auth_token, run_oauth_pkce_login,
+    store_server_auth_token,
 };
 pub use lilia_plugin_ptc::{
     PtcCallSpec, PtcExecutionInput, PtcExecutionResult, PtcHookDecision, PtcProgram,
@@ -125,9 +135,10 @@ pub use lilia_storage::{
 };
 pub use memory_service::{
     ExtractedMemoryCandidate, MEMORY_CONTEXT_PLUGIN_ID, MEMORY_CONTEXT_PROVIDER_ID,
-    MEMORY_SAVE_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME, MEMORY_TOOLS_PLUGIN_ID, MemoryRecord,
-    MemoryScope, MemoryService, MemorySource, SaveMemoryInput, extract_memories_from_turn,
-    memory_tool_descriptors, memory_tools_plugin,
+    MEMORY_DELETE_TOOL_NAME, MEMORY_SAVE_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME,
+    MEMORY_TOOLS_PLUGIN_ID, MEMORY_UPDATE_TOOL_NAME, MemoryRecord, MemoryScope, MemoryService,
+    MemorySource, SaveMemoryInput, extract_memories_from_turn, memory_tool_descriptors,
+    memory_tools_plugin,
 };
 pub use mode::{LiliaMode, LiliaModeCapabilities, LiliaProfileSpec};
 pub use mutsuki_agent_bundle::{
@@ -173,6 +184,7 @@ pub use provider_config::{
 pub use remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer};
 pub use runtime::{
     HarnessError, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaHarnessStatus, LiliaTurnExecutor,
+    UserPluginLoadDiagnostic,
 };
 pub use session_store::SqliteSessionPersistence;
 pub use subagent::{

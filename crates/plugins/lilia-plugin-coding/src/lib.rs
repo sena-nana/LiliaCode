@@ -19,14 +19,18 @@ pub use diff::{
 };
 pub use git::{
     DEFAULT_GIT_NETWORK_TIMEOUT_MS, DEFAULT_GIT_TIMEOUT_MS, DEFAULT_MAX_DIFF_BYTES,
-    DEFAULT_MAX_GIT_OUTPUT_BYTES, GitBranchInfo, GitCommitResult, GitDiffResult, GitLogEntry,
-    GitStashEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, WorktreeInfo,
-    git_checkout_branch, git_commit, git_diff, git_diff_bounded, git_diff_staged,
-    git_diff_unstaged, git_discard_file, git_fetch, git_list_branches, git_log, git_pull, git_push,
-    git_revert_hunk, git_stage_all, git_stage_file, git_stage_hunk, git_stash_list, git_stash_pop,
-    git_stash_push, git_status, git_unstage_all, git_unstage_file, git_unstage_hunk,
-    git_worktree_add, git_worktree_add_under, git_worktree_list, git_worktree_remove,
-    git_worktree_remove_under,
+    DEFAULT_MAX_GIT_OUTPUT_BYTES, GitBranchDetail, GitBranchInfo, GitCommitResult, GitConflictSide,
+    GitDetailedStatusSnapshot, GitDiffResult, GitLogEntry, GitRemoteBranchInfo, GitStashEntry,
+    GitStatusEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, WorktreeInfo,
+    git_branch_delete, git_checkout_branch, git_commit, git_commit_with_options, git_diff,
+    git_diff_bounded, git_diff_staged, git_diff_unstaged, git_discard_file, git_fetch,
+    git_list_branch_details, git_list_branches, git_list_remote_branches, git_log, git_merge_abort,
+    git_pull, git_push, git_rebase_continue, git_resolve_conflict, git_revert_hunk, git_stage_all,
+    git_stage_file, git_stage_hunk, git_stash_apply, git_stash_drop, git_stash_list,
+    git_stash_pop, git_stash_push, git_stash_show, git_status, git_status_detailed,
+    git_unstage_all, git_unstage_file, git_unstage_hunk, git_worktree_add, git_worktree_add_under,
+    git_worktree_list, git_worktree_remove, git_worktree_remove_under,
+    parse_git_status_porcelain_v2_z, parse_git_status_porcelain_z_detailed,
 };
 pub use index::{
     CodeIndexResult, DEFAULT_MAX_INDEX_FILE_BYTES, DEFAULT_MAX_INDEX_RESULTS, IndexCacheStats,
@@ -1659,5 +1663,238 @@ fn main() {
             String::from_utf8_lossy(&output.stderr)
         );
         bin_path
+    }
+
+    #[test]
+    fn git_status_parsers_separate_unmerged_conflicts_and_parse_ahead_behind() {
+        let porcelain_v1 = b"## main...origin/main [ahead 3, behind 2]\0UU conflict.rs\0AA both_added.rs\0DD both_del.rs\0AU added_us.rs\0UA added_them.rs\0DU del_us.rs\0UD del_them.rs\0M  staged.rs\0 M unstaged.rs\0?? new.rs\0";
+        let detailed = parse_git_status_porcelain_z_detailed(porcelain_v1);
+        assert_eq!(detailed.branch.as_deref(), Some("main"));
+        assert_eq!(detailed.upstream.as_deref(), Some("origin/main"));
+        assert_eq!(detailed.ahead, 3);
+        assert_eq!(detailed.behind, 2);
+        assert_eq!(detailed.staged, vec!["staged.rs"]);
+        assert_eq!(detailed.unstaged, vec!["unstaged.rs"]);
+        assert_eq!(detailed.untracked, vec!["new.rs"]);
+        assert_eq!(
+            detailed.unmerged,
+            vec![
+                GitStatusEntry {
+                    path: "added_them.rs".into(),
+                    status: "UA".into(),
+                },
+                GitStatusEntry {
+                    path: "added_us.rs".into(),
+                    status: "AU".into(),
+                },
+                GitStatusEntry {
+                    path: "both_added.rs".into(),
+                    status: "AA".into(),
+                },
+                GitStatusEntry {
+                    path: "both_del.rs".into(),
+                    status: "DD".into(),
+                },
+                GitStatusEntry {
+                    path: "conflict.rs".into(),
+                    status: "UU".into(),
+                },
+                GitStatusEntry {
+                    path: "del_them.rs".into(),
+                    status: "UD".into(),
+                },
+                GitStatusEntry {
+                    path: "del_us.rs".into(),
+                    status: "DU".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn git_conflict_resolution_abort_rebase_worktree_existing_branch_amend_and_stash_ops() {
+        let remote_dir = tempdir().expect("remote bare tempdir");
+        assert!(
+            Command::new("git")
+                .args(["init", "--bare"])
+                .current_dir(remote_dir.path())
+                .status()
+                .expect("git init --bare")
+                .success()
+        );
+
+        let repo = tempdir().expect("repo tempdir");
+        init_temp_git_repo(repo.path());
+        let remote_url = remote_dir.path().to_string_lossy().into_owned();
+        run_git(repo.path(), &["remote", "add", "origin", &remote_url]);
+
+        let sandbox = WorkspaceSandbox::new(repo.path()).expect("sandbox");
+        let base_branch = git_status(&sandbox)
+            .expect("initial status")
+            .branch
+            .expect("base branch");
+
+        // Push base branch, then create a local commit and a diverging remote commit to test ahead/behind.
+        git_push(&sandbox, None, None, true).expect("set_upstream push on base branch");
+
+        let remote_clone = tempdir().expect("remote clone");
+        assert!(
+            Command::new("git")
+                .args(["clone", &remote_url, "."])
+                .current_dir(remote_clone.path())
+                .status()
+                .expect("clone")
+                .success()
+        );
+        run_git(remote_clone.path(), &["config", "user.email", "peer@example.com"]);
+        run_git(remote_clone.path(), &["config", "user.name", "Peer"]);
+        fs::write(remote_clone.path().join("peer.txt"), "peer\n").unwrap();
+        run_git(remote_clone.path(), &["add", "peer.txt"]);
+        run_git(remote_clone.path(), &["commit", "-m", "peer commit"]);
+        run_git(remote_clone.path(), &["push", "origin", &base_branch]);
+
+        fs::write(repo.path().join("local.txt"), "local v1\n").unwrap();
+        git_stage_file(&sandbox, "local.txt").expect("stage local");
+        let c1 = git_commit_with_options(&sandbox, "local commit 1", false).expect("commit");
+        fs::write(repo.path().join("local.txt"), "local v2\n").unwrap();
+        git_stage_file(&sandbox, "local.txt").expect("stage amend");
+        let c2 = git_commit_with_options(&sandbox, "local commit amended", true).expect("amend");
+        assert_ne!(c1.commit_hash, c2.commit_hash);
+        assert_eq!(
+            git_log(&sandbox, 1, None).expect("log")[0].subject,
+            "local commit amended"
+        );
+
+        git_fetch(&sandbox, Some("origin"), false).expect("fetch");
+        let detailed = git_status_detailed(&sandbox).expect("detailed status");
+        assert_eq!(detailed.ahead, 1);
+        assert_eq!(detailed.behind, 1);
+        let branch_details = git_list_branch_details(&sandbox).expect("branch details");
+        let cur_detail = branch_details
+            .iter()
+            .find(|b| b.name == base_branch)
+            .expect("current branch detail");
+        assert_eq!(cur_detail.ahead, 1);
+        assert_eq!(cur_detail.behind, 1);
+        let remote_branches =
+            git_list_remote_branches(&sandbox, Some("origin")).expect("remote branches");
+        assert!(
+            remote_branches
+                .iter()
+                .any(|rb| rb.remote == "origin" && rb.branch == base_branch)
+        );
+
+        // Stash apply, show, and drop.
+        fs::write(repo.path().join("README.md"), "# Stash Me\n").unwrap();
+        git_stash_push(&sandbox, Some("stash-show-test"), false).expect("stash push");
+        let shown = git_stash_show(&sandbox, Some(0), DEFAULT_MAX_DIFF_BYTES).expect("stash show");
+        assert!(shown.raw_diff.contains("+") && shown.raw_diff.contains("Stash Me"));
+        let applied = git_stash_apply(&sandbox, Some(0)).expect("stash apply");
+        assert_eq!(applied.unstaged, vec!["README.md"]);
+        assert_eq!(git_stash_list(&sandbox).expect("still 1").len(), 1);
+        let remaining = git_stash_drop(&sandbox, Some(0)).expect("stash drop");
+        assert!(remaining.is_empty());
+        git_discard_file(&sandbox, "README.md").expect("restore README");
+
+        // Worktree add on an EXISTING branch (must omit `-b` and succeed), then delete branch after removing worktree.
+        git_checkout_branch(&sandbox, "feature/existing-wt", true).expect("create feature branch");
+        git_checkout_branch(&sandbox, &base_branch, false).expect("switch back");
+        let wt_path = repo.path().join(".wt-existing");
+        let created_wt =
+            git_worktree_add(&sandbox, &wt_path, Some("feature/existing-wt")).expect("worktree add existing branch");
+        assert_eq!(created_wt.branch.as_deref(), Some("feature/existing-wt"));
+        git_worktree_remove(&sandbox, &wt_path, true).expect("worktree remove");
+        let branches_after_del =
+            git_branch_delete(&sandbox, "feature/existing-wt", false).expect("branch delete");
+        assert!(!branches_after_del.iter().any(|b| b.name == "feature/existing-wt"));
+
+        // Merge conflict -> unmerged entry -> merge abort -> merge again -> resolve conflict -> rebase continue.
+        git_checkout_branch(&sandbox, "conflict-side", true).expect("create conflict-side");
+        fs::write(repo.path().join("src/lib.rs"), "pub fn val() -> i32 { 2 }\n").unwrap();
+        git_stage_file(&sandbox, "src/lib.rs").unwrap();
+        git_commit(&sandbox, "side change").unwrap();
+
+        git_checkout_branch(&sandbox, &base_branch, false).unwrap();
+        fs::write(repo.path().join("src/lib.rs"), "pub fn val() -> i32 { 1 }\n").unwrap();
+        git_stage_file(&sandbox, "src/lib.rs").unwrap();
+        git_commit(&sandbox, "base change").unwrap();
+
+        let merge_fail = Command::new("git")
+            .args(["merge", "conflict-side"])
+            .current_dir(repo.path())
+            .output()
+            .expect("git merge");
+        assert!(!merge_fail.status.success());
+
+        let conflict_status = git_status_detailed(&sandbox).expect("conflict status");
+        assert!(conflict_status.staged.is_empty());
+        assert!(conflict_status.unstaged.is_empty());
+        assert_eq!(
+            conflict_status.unmerged,
+            vec![GitStatusEntry {
+                path: "src/lib.rs".into(),
+                status: "UU".into(),
+            }]
+        );
+
+        let aborted = git_merge_abort(&sandbox).expect("merge abort");
+        assert!(aborted.unmerged.is_empty());
+
+        // Now rebase conflict-side onto base_branch, resolve with Theirs, and continue rebase.
+        git_checkout_branch(&sandbox, "conflict-side", false).unwrap();
+        let rebase_fail = Command::new("git")
+            .args(["rebase", &base_branch])
+            .current_dir(repo.path())
+            .output()
+            .expect("git rebase");
+        assert!(!rebase_fail.status.success());
+
+        let resolved =
+            git_resolve_conflict(&sandbox, "src/lib.rs", GitConflictSide::Theirs).expect("resolve theirs");
+        assert!(resolved.unmerged.is_empty());
+        let after_rebase = git_rebase_continue(&sandbox).expect("rebase continue");
+        assert!(after_rebase.unmerged.is_empty());
+        assert_eq!(
+            fs::read_to_string(repo.path().join("src/lib.rs"))
+                .unwrap()
+                .trim(),
+            "pub fn val() -> i32 { 2 }"
+        );
+    }
+
+    #[test]
+    fn git_status_and_detailed_include_untracked_files_in_new_subdirectories() {
+        let repo = tempdir().expect("temp repo");
+        run_git(repo.path(), &["init"]);
+        run_git(repo.path(), &["config", "user.name", "Lilia"]);
+        run_git(repo.path(), &["config", "user.email", "lilia@example.com"]);
+        fs::write(repo.path().join("README.md"), "hello\n").expect("write README");
+        run_git(repo.path(), &["add", "README.md"]);
+        run_git(repo.path(), &["commit", "-m", "init"]);
+
+        fs::create_dir_all(repo.path().join("brand_new_dir/deep")).expect("mkdir");
+        fs::write(
+            repo.path().join("brand_new_dir/deep/nested.txt"),
+            "untracked\n",
+        )
+        .expect("write untracked");
+
+        let sandbox = WorkspaceSandbox::new(repo.path()).expect("sandbox");
+        let status = git_status(&sandbox).expect("git_status");
+        assert!(
+            status
+                .untracked
+                .contains(&"brand_new_dir/deep/nested.txt".to_owned()),
+            "expected -uall nested path, got: {:?}",
+            status.untracked
+        );
+        let detailed = git_status_detailed(&sandbox).expect("git_status_detailed");
+        assert!(
+            detailed
+                .untracked
+                .contains(&"brand_new_dir/deep/nested.txt".to_owned()),
+            "expected -uall nested path in detailed status, got: {:?}",
+            detailed.untracked
+        );
     }
 }

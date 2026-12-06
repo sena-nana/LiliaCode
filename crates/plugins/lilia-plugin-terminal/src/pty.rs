@@ -156,11 +156,199 @@ impl PtyOutputSubscription {
     }
 }
 
+const MAX_OSC_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OscParseState {
+    #[default]
+    Idle,
+    Esc,
+    InOsc,
+    InOscEsc,
+}
+
+#[derive(Debug, Default)]
+struct Osc7Tracker {
+    state: OscParseState,
+    buf: Vec<u8>,
+}
+
+impl Osc7Tracker {
+    fn feed(&mut self, bytes: &[u8], mut on_cwd: impl FnMut(PathBuf)) {
+        for &b in bytes {
+            match self.state {
+                OscParseState::Idle => {
+                    if b == 0x1b {
+                        self.state = OscParseState::Esc;
+                    }
+                }
+                OscParseState::Esc => {
+                    if b == b']' {
+                        self.buf.clear();
+                        self.state = OscParseState::InOsc;
+                    } else if b != 0x1b {
+                        self.state = OscParseState::Idle;
+                    }
+                }
+                OscParseState::InOsc => {
+                    if b == 0x07 {
+                        if let Some(cwd) = parse_osc7_cwd(&self.buf) {
+                            on_cwd(cwd);
+                        }
+                        self.buf.clear();
+                        self.state = OscParseState::Idle;
+                    } else if b == 0x1b {
+                        self.state = OscParseState::InOscEsc;
+                    } else if b < 0x20 {
+                        self.buf.clear();
+                        self.state = OscParseState::Idle;
+                    } else if self.buf.len() < MAX_OSC_BYTES {
+                        self.buf.push(b);
+                    } else {
+                        self.buf.clear();
+                        self.state = OscParseState::Idle;
+                    }
+                }
+                OscParseState::InOscEsc => {
+                    if b == b'\\' {
+                        if let Some(cwd) = parse_osc7_cwd(&self.buf) {
+                            on_cwd(cwd);
+                        }
+                        self.buf.clear();
+                        self.state = OscParseState::Idle;
+                    } else if b == b']' {
+                        self.buf.clear();
+                        self.state = OscParseState::InOsc;
+                    } else if b == 0x1b {
+                        self.buf.clear();
+                        self.state = OscParseState::Esc;
+                    } else {
+                        self.buf.clear();
+                        self.state = OscParseState::Idle;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_local_osc7_host(host: &str) -> bool {
+    if host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]"
+    {
+        return true;
+    }
+    for env_key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(local) = std::env::var(env_key) {
+            let local = local.trim();
+            if !local.is_empty() && host.eq_ignore_ascii_case(local) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_osc7_cwd(payload: &[u8]) -> Option<PathBuf> {
+    let rest = payload.strip_prefix(b"7;")?;
+    let text = std::str::from_utf8(rest).ok()?.trim();
+    let after_scheme = text
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("file://"))
+        .map(|_| &text[7..])?;
+    let slash_idx = after_scheme.find('/')?;
+    let host = &after_scheme[..slash_idx];
+    let raw_path = &after_scheme[slash_idx..];
+    let decoded = percent_decode_utf8(raw_path)?;
+    if decoded.contains('\0') || decoded.is_empty() {
+        return None;
+    }
+    if !is_local_osc7_host(host) {
+        return None;
+    }
+    if host.is_empty() && decoded.starts_with("//") && !decoded.starts_with("///") {
+        // RFC 8089 UNC form: file:////server/share/dir (empty host + //server/share/dir).
+        let candidate = decoded.trim_end_matches(['/', '\\']);
+        if candidate.len() > 2 {
+            return Some(PathBuf::from(candidate));
+        }
+        return None;
+    }
+    if host.is_empty() && decoded.starts_with("/\\\\") {
+        let candidate = decoded[1..].trim_end_matches(['/', '\\']);
+        if candidate.len() > 2 {
+            return Some(PathBuf::from(candidate));
+        }
+        return None;
+    }
+    let normalized = strip_leading_slash_for_windows_drive(&decoded);
+    let candidate = if normalized.len() > 1
+        && (normalized.ends_with('/') || normalized.ends_with('\\'))
+        && !is_windows_drive_root(&normalized)
+    {
+        &normalized[..normalized.len() - 1]
+    } else {
+        normalized.as_str()
+    };
+    if candidate.starts_with('/') || is_windows_drive_prefix(candidate) {
+        Some(PathBuf::from(candidate))
+    } else {
+        None
+    }
+}
+
+fn strip_leading_slash_for_windows_drive(path: &str) -> String {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        path[1..].to_owned()
+    } else {
+        path.to_owned()
+    }
+}
+
+fn is_windows_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_windows_drive_root(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() == 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)? as u8;
+            let lo = (bytes[i + 2] as char).to_digit(16)? as u8;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 struct SharedPtyState {
     info: PtySessionInfo,
     scrollback: VecDeque<u8>,
     max_scrollback_bytes: usize,
     utf8_carry: Vec<u8>,
+    osc7: Osc7Tracker,
     next_seq: u64,
     subscribers: Vec<mpsc::Sender<PtyOutputChunk>>,
 }
@@ -170,6 +358,10 @@ impl SharedPtyState {
         if bytes.is_empty() {
             return;
         }
+        let info = &mut self.info;
+        self.osc7.feed(bytes, |cwd| {
+            info.cwd = cwd;
+        });
         let max_cap = self.max_scrollback_bytes;
         if max_cap > 0 {
             if bytes.len() >= max_cap {
@@ -336,6 +528,7 @@ impl PtySessionManager {
             scrollback: VecDeque::with_capacity(self.max_scrollback_bytes.min(64 * 1024)),
             max_scrollback_bytes: self.max_scrollback_bytes,
             utf8_carry: Vec::new(),
+            osc7: Osc7Tracker::default(),
             next_seq: 0,
             subscribers: Vec::new(),
         }));
@@ -1399,6 +1592,7 @@ mod tests {
             scrollback: VecDeque::new(),
             max_scrollback_bytes: 1024,
             utf8_carry: Vec::new(),
+            osc7: Osc7Tracker::default(),
             next_seq: 0,
             subscribers: vec![tx],
         };
@@ -1417,5 +1611,53 @@ mod tests {
         }
         assert_eq!(combined, sample);
         assert!(!combined.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn shared_pty_state_updates_cwd_from_osc7_bel_and_st_across_chunks() {
+        let mut state = SharedPtyState {
+            info: PtySessionInfo {
+                session_id: "pty-osc7".into(),
+                cwd: PathBuf::from("/initial"),
+                shell: "sh".into(),
+                cols: 80,
+                rows: 24,
+                pid: 1,
+                alive: true,
+                exit_code: None,
+            },
+            scrollback: VecDeque::new(),
+            max_scrollback_bytes: 1024,
+            utf8_carry: Vec::new(),
+            osc7: Osc7Tracker::default(),
+            next_seq: 0,
+            subscribers: Vec::new(),
+        };
+
+        // 1. BEL terminator split across chunks with percent-encoded space.
+        state.push_output(b"prompt$ \x1b]7;file://local");
+        assert_eq!(state.info.cwd, PathBuf::from("/initial"));
+        state.push_output(b"host/workspace/my%20app\x07ready");
+        assert_eq!(state.info.cwd, PathBuf::from("/workspace/my app"));
+
+        // 2. ST (\x1b\\) terminator with Windows drive path.
+        state.push_output(b"\x1b]7;file:///C:/Users/dev/Lilia");
+        state.push_output(b"Code/\x1b\\");
+        assert_eq!(state.info.cwd, PathBuf::from("C:/Users/dev/LiliaCode"));
+
+        // 3. Non-7 OSC sequence does not alter cwd.
+        state.push_output(b"\x1b]0;Window Title\x07");
+        assert_eq!(state.info.cwd, PathBuf::from("C:/Users/dev/LiliaCode"));
+
+        // 4. UTF-8 CJK characters containing 0x9c/0x9d continuation bytes ("本", "作", "权")
+        // must never be swallowed as C1 OSC triggers or terminators.
+        state.push_output("输出包含本作权文本".as_bytes());
+        assert_eq!(state.info.cwd, PathBuf::from("C:/Users/dev/LiliaCode"));
+
+        // 5. Remote OSC 7 hostnames are ignored while RFC 8089 UNC paths are preserved.
+        state.push_output(b"\x1b]7;file://remote-ssh-host/home/user/repo\x07");
+        assert_eq!(state.info.cwd, PathBuf::from("C:/Users/dev/LiliaCode"));
+        state.push_output(b"\x1b]7;file:////fileserver/share/proj\x07");
+        assert_eq!(state.info.cwd, PathBuf::from("//fileserver/share/proj"));
     }
 }

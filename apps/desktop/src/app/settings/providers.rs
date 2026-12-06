@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
 use lilia_harness::{
-    HarnessError, LiliaHarnessRuntime, LiliaMode, LiliaProfileSpec, LiliaProviderProfile,
-    NamedCustomProfile, PermissionRule, PermissionRuleAction, ProviderConnectionTestResult,
-    WebSearchConfig, WebSearchProviderKind, default_credential_key_for_provider,
-    delete_search_api_key, list_provider_models, test_provider_connection,
+    HarnessError, LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, LiliaProfileSpec,
+    LiliaProviderProfile, NamedCustomProfile, PermissionRule, PermissionRuleAction,
+    ProviderConnectionTestResult, WebSearchConfig, WebSearchProviderKind,
+    default_credential_key_for_provider, delete_search_api_key, list_provider_models,
+    test_provider_connection,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -14,9 +15,10 @@ use nana_ui_platform::WindowId;
 use crate::app::{DesktopError, LiliaDesktopApp};
 use crate::messages::{DesktopMessage, ProvidersSyncPayload, SettingsMsg};
 use crate::store::{
-    ConversationStoreStoreFields, CustomProfileRow, PermissionRuleRow, ProviderTestStatus,
-    SettingsStoreStoreFields, WebSearchSettingsState, WorkbenchStore, WorkbenchStoreStoreFields,
-    detected_env_rows_from_harness, provider_rows_from_profiles,
+    ConversationStoreStoreFields, CustomProfileExtra, CustomProfileRow, PermissionRuleRow,
+    ProviderTestStatus, SettingsStoreStoreFields, WebSearchSettingsState, WorkbenchStore,
+    WorkbenchStoreStoreFields, detected_env_rows_from_harness, permission_mode_label_zh,
+    provider_rows_from_profiles,
 };
 
 impl LiliaDesktopApp {
@@ -1036,6 +1038,7 @@ impl LiliaDesktopApp {
 
     pub(in crate::app) fn sync_custom_profiles(&self, store: Store<WorkbenchStore>) {
         let conv = store.conversation();
+        let settings = store.settings();
         let guard = self.harness_read();
         let active_profile_id = guard.active_profile_spec().profile_id.clone();
         let active_name = active_profile_id
@@ -1045,16 +1048,20 @@ impl LiliaDesktopApp {
         if conv.active_profile_name().get_untracked() != active_name {
             conv.active_profile_name().set(active_name);
         }
-        let rows: Vec<CustomProfileRow> = guard
-            .list_custom_profiles()
-            .map(|list| {
-                list.iter()
-                    .map(|p| custom_profile_row_from_named(p, &active_profile_id))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let custom_list = guard.list_custom_profiles().unwrap_or_default();
+        let rows: Vec<CustomProfileRow> = custom_list
+            .iter()
+            .map(|p| custom_profile_row_from_named(p, &active_profile_id))
+            .collect();
+        let extras: BTreeMap<String, CustomProfileExtra> = custom_list
+            .iter()
+            .map(|p| (p.name.clone(), custom_profile_extra_from_spec(&p.spec)))
+            .collect();
         if conv.custom_profiles().get_untracked() != rows {
             conv.custom_profiles().set(rows);
+        }
+        if settings.custom_profile_extras().get_untracked() != extras {
+            settings.custom_profile_extras().set(extras);
         }
         drop(guard);
         self.sync_permission_rules(store);
@@ -1066,14 +1073,16 @@ impl LiliaDesktopApp {
             .list_permission_rules()
             .into_iter()
             .map(|rule| {
-                let pattern = rule.command_prefix.or(rule.path_glob).unwrap_or_default();
-                let scope_summary = if rule.enabled {
-                    pattern
-                } else if pattern.is_empty() {
-                    String::from("已禁用")
-                } else {
-                    format!("{pattern}（已禁用）")
-                };
+                let command_prefix = rule.command_prefix.unwrap_or_default();
+                let path_glob = rule.path_glob.unwrap_or_default();
+                let mut parts = Vec::new();
+                if !command_prefix.is_empty() {
+                    parts.push(format!("命令前缀：{command_prefix}"));
+                }
+                if !path_glob.is_empty() {
+                    parts.push(format!("路径通配：{path_glob}"));
+                }
+                let scope_summary = parts.join(" · ");
                 let action = match rule.action {
                     PermissionRuleAction::Allow => String::from("allow"),
                     PermissionRuleAction::Deny => String::from("deny"),
@@ -1083,6 +1092,9 @@ impl LiliaDesktopApp {
                     id: rule.id,
                     action,
                     tool_pattern: rule.tool,
+                    command_prefix,
+                    path_glob,
+                    enabled: rule.enabled,
                     scope_summary,
                 }
             })
@@ -1135,7 +1147,23 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    pub(in crate::app) fn add_permission_rule_action(
+    fn reset_permission_rule_form(store: Store<WorkbenchStore>) {
+        let settings = store.settings();
+        settings
+            .draft_editing_permission_rule_id()
+            .set(String::new());
+        settings.draft_permission_tool().set(String::new());
+        settings
+            .draft_permission_command_prefix()
+            .set(String::new());
+        settings.draft_permission_path_glob().set(String::new());
+        settings
+            .draft_permission_action()
+            .set(String::from("allow"));
+        settings.draft_permission_enabled().set(true);
+    }
+
+    pub(crate) fn add_permission_rule_action(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
@@ -1155,14 +1183,15 @@ impl LiliaDesktopApp {
                 "请输入工具名称",
             ))));
         }
-        let pattern_raw = settings.draft_permission_pattern().get_untracked();
-        let pattern = pattern_raw.trim();
-        let (command_prefix, path_glob) = if pattern.is_empty() {
-            (None, None)
-        } else if tool.contains("terminal") || tool.contains("shell") || tool.contains("bash") {
-            (Some(pattern.to_owned()), None)
-        } else {
-            (None, Some(pattern.to_owned()))
+        let command_prefix = {
+            let raw = settings.draft_permission_command_prefix().get_untracked();
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let path_glob = {
+            let raw = settings.draft_permission_path_glob().get_untracked();
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
         };
         let action = match settings
             .draft_permission_action()
@@ -1175,20 +1204,131 @@ impl LiliaDesktopApp {
             "deny" => PermissionRuleAction::Deny,
             _ => PermissionRuleAction::Ask,
         };
-        let rule_id = format!("rule-{}", uuid_suffix());
+        let editing_id = settings.draft_editing_permission_rule_id().get_untracked();
+        let editing_trimmed = editing_id.trim();
+        let is_editing = !editing_trimmed.is_empty();
+        let rule_id = if is_editing {
+            editing_trimmed.to_owned()
+        } else {
+            format!("rule-{}", uuid_suffix())
+        };
+        let enabled = if is_editing {
+            settings.draft_permission_enabled().get_untracked()
+        } else {
+            true
+        };
         self.harness_read().upsert_permission_rule(PermissionRule {
             id: rule_id,
             tool: tool.clone(),
             command_prefix,
             path_glob,
             action,
-            enabled: true,
+            enabled,
         })?;
-        settings.draft_permission_tool().set(String::new());
-        settings.draft_permission_pattern().set(String::new());
+        Self::reset_permission_rule_form(store);
         self.sync_permission_rules(store);
-        self.show_toast(store, "success", format!("已添加权限规则：{tool}"));
+        self.show_toast(
+            store,
+            "success",
+            if is_editing {
+                format!("已更新权限规则：{tool}")
+            } else {
+                format!("已添加权限规则：{tool}")
+            },
+        );
         cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(crate) fn edit_permission_rule_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        rule_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let settings = store.settings();
+        if let Some(rule) = self
+            .harness_read()
+            .list_permission_rules()
+            .into_iter()
+            .find(|r| r.id == rule_id)
+        {
+            settings.draft_editing_permission_rule_id().set(rule.id);
+            settings.draft_permission_tool().set(rule.tool);
+            settings
+                .draft_permission_command_prefix()
+                .set(rule.command_prefix.unwrap_or_default());
+            settings
+                .draft_permission_path_glob()
+                .set(rule.path_glob.unwrap_or_default());
+            settings.draft_permission_action().set(match rule.action {
+                PermissionRuleAction::Allow => String::from("allow"),
+                PermissionRuleAction::Deny => String::from("deny"),
+                PermissionRuleAction::Ask => String::from("ask"),
+            });
+            settings.draft_permission_enabled().set(rule.enabled);
+            cx.flush_reactive()?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::app) fn cancel_edit_permission_rule_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        Self::reset_permission_rule_form(session.store);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(crate) fn toggle_permission_rule_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        rule_id: &str,
+        enabled: bool,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let found = self
+            .harness_read()
+            .list_permission_rules()
+            .into_iter()
+            .find(|r| r.id == rule_id);
+        if let Some(mut rule) = found {
+            rule.enabled = enabled;
+            let tool = rule.tool.clone();
+            self.harness_read().upsert_permission_rule(rule)?;
+            if store
+                .settings()
+                .draft_editing_permission_rule_id()
+                .get_untracked()
+                == rule_id
+            {
+                store.settings().draft_permission_enabled().set(enabled);
+            }
+            self.sync_permission_rules(store);
+            self.show_toast(
+                store,
+                "info",
+                if enabled {
+                    format!("已启用权限规则：{tool}")
+                } else {
+                    format!("已停用权限规则：{tool}")
+                },
+            );
+            cx.flush_reactive()?;
+        }
         Ok(())
     }
 
@@ -1202,6 +1342,14 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
+        if store
+            .settings()
+            .draft_editing_permission_rule_id()
+            .get_untracked()
+            == rule_id
+        {
+            Self::reset_permission_rule_form(store);
+        }
         let removed = self.harness_read().remove_permission_rule(rule_id)?;
         self.sync_permission_rules(store);
         if removed {
@@ -1220,6 +1368,77 @@ impl LiliaDesktopApp {
             .set(String::from("standard"));
         settings.draft_profile_model_id().set(String::new());
         settings.draft_profile_instructions().set(String::new());
+        settings.draft_profile_tool_allowlist().set(String::new());
+        settings.draft_profile_context_providers().set(
+            LiliaProfileSpec::default_for_mode(LiliaMode::Standard)
+                .enabled_context_providers
+                .join(", "),
+        );
+        settings.draft_profile_max_steps().set(String::new());
+        settings
+            .draft_profile_default_permission_mode()
+            .set(String::new());
+    }
+
+    pub fn set_draft_profile_base_mode_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        mode: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let settings = session.store.settings();
+        let prev_mode = parse_lilia_mode(&settings.draft_profile_base_mode().get_untracked());
+        let prev_default = LiliaProfileSpec::default_for_mode(prev_mode)
+            .enabled_context_providers
+            .join(", ");
+        let cur_providers = settings.draft_profile_context_providers().get_untracked();
+        settings.draft_profile_base_mode().set(mode.to_owned());
+        if settings
+            .draft_editing_profile_name()
+            .get_untracked()
+            .trim()
+            .is_empty()
+            && (cur_providers.trim().is_empty() || cur_providers.trim() == prev_default)
+        {
+            let next_mode = parse_lilia_mode(mode);
+            settings.draft_profile_context_providers().set(
+                LiliaProfileSpec::default_for_mode(next_mode)
+                    .enabled_context_providers
+                    .join(", "),
+            );
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn toggle_draft_profile_context_provider_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        provider_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let settings = session.store.settings();
+        let target = provider_id.trim();
+        if target.is_empty() {
+            return Ok(());
+        }
+        let mut list = parse_csv_or_lines(&settings.draft_profile_context_providers().get_untracked());
+        if let Some(pos) = list.iter().position(|item| item == target) {
+            list.remove(pos);
+        } else {
+            list.push(target.to_owned());
+        }
+        settings
+            .draft_profile_context_providers()
+            .set(list.join(", "));
+        cx.flush_reactive()?;
+        Ok(())
     }
 
     pub fn save_custom_profile_action(
@@ -1248,20 +1467,20 @@ impl LiliaDesktopApp {
             conv.active_profile_name().get_untracked() == trimmed_name
         };
 
-        let base_mode = match settings
-            .draft_profile_base_mode()
-            .get_untracked()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "minimal" => LiliaMode::Minimal,
-            "code" => LiliaMode::Code,
-            "creator" => LiliaMode::Creator,
-            _ => LiliaMode::Standard,
-        };
+        let base_mode = parse_lilia_mode(&settings.draft_profile_base_mode().get_untracked());
         let model_override = settings.draft_profile_model_id().get_untracked();
         let instructions_raw = settings.draft_profile_instructions().get_untracked();
+        let tool_allowlist_raw = settings.draft_profile_tool_allowlist().get_untracked();
+        let context_providers_raw = settings.draft_profile_context_providers().get_untracked();
+        let max_steps_raw = settings.draft_profile_max_steps().get_untracked();
+        let default_perm_raw = settings
+            .draft_profile_default_permission_mode()
+            .get_untracked();
+
+        let max_steps = parse_optional_positive_u32(&max_steps_raw)?;
+        let default_permission_mode = parse_optional_profile_permission_mode(&default_perm_raw);
+        let parsed_allowlist = parse_csv_or_lines(&tool_allowlist_raw);
+        let parsed_providers = parse_csv_or_lines(&context_providers_raw);
 
         let mut spec = LiliaProfileSpec::default_for_mode(base_mode);
         if !model_override.trim().is_empty() {
@@ -1276,6 +1495,11 @@ impl LiliaDesktopApp {
         if !custom_lines.is_empty() {
             spec.system_instructions = custom_lines;
         }
+        spec.tool_allowlist = (!parsed_allowlist.is_empty()).then_some(parsed_allowlist);
+        spec.enabled_context_providers = parsed_providers;
+        spec.max_steps = max_steps;
+        spec.default_permission_mode = default_permission_mode;
+
         self.harness_read()
             .save_custom_profile(&trimmed_name, &spec)?;
         if !editing_trimmed.is_empty() && editing_trimmed != trimmed_name {
@@ -1320,6 +1544,24 @@ impl LiliaDesktopApp {
         settings
             .draft_profile_instructions()
             .set(spec.system_instructions.join("\n"));
+        settings.draft_profile_tool_allowlist().set(
+            spec.tool_allowlist
+                .unwrap_or_default()
+                .join(", "),
+        );
+        settings
+            .draft_profile_context_providers()
+            .set(spec.enabled_context_providers.join(", "));
+        settings.draft_profile_max_steps().set(
+            spec.max_steps
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        );
+        settings.draft_profile_default_permission_mode().set(
+            spec.default_permission_mode
+                .map(|m| m.as_str().to_owned())
+                .unwrap_or_default(),
+        );
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1410,6 +1652,79 @@ impl LiliaDesktopApp {
         cx.flush_reactive()?;
         Ok(())
     }
+}
+
+pub(in crate::app) fn custom_profile_extra_from_spec(spec: &LiliaProfileSpec) -> CustomProfileExtra {
+    let tool_allowlist_summary = spec
+        .tool_allowlist
+        .as_ref()
+        .filter(|list| !list.is_empty())
+        .map(|list| list.join(", "))
+        .unwrap_or_default();
+    let context_providers_summary = if spec.enabled_context_providers.is_empty() {
+        String::from("未挂载")
+    } else {
+        format!("{} 项上下文", spec.enabled_context_providers.len())
+    };
+    let max_steps_label = spec
+        .max_steps
+        .map(|s| format!("最多 {s} 步"))
+        .unwrap_or_default();
+    let default_permission_mode_label = spec
+        .default_permission_mode
+        .map(|m| permission_mode_label_zh(m.as_str()).to_owned())
+        .unwrap_or_default();
+    CustomProfileExtra {
+        tool_allowlist_summary,
+        context_providers_summary,
+        max_steps_label,
+        default_permission_mode_label,
+    }
+}
+
+fn parse_lilia_mode(raw: &str) -> LiliaMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "minimal" => LiliaMode::Minimal,
+        "code" => LiliaMode::Code,
+        "creator" => LiliaMode::Creator,
+        _ => LiliaMode::Standard,
+    }
+}
+
+fn parse_csv_or_lines(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split([',', '，', '\n', '\r']) {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+fn parse_optional_positive_u32(raw: &str) -> Result<Option<u32>, DesktopError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = trimmed
+        .parse::<u32>()
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| {
+            DesktopError::Harness(HarnessError::Profile(String::from(
+                "最大步数限制必须为大于 0 的整数",
+            )))
+        })?;
+    Ok(Some(parsed))
+}
+
+fn parse_optional_profile_permission_mode(raw: &str) -> Option<LiliaPermissionMode> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    LiliaPermissionMode::from_str_lossy(trimmed)
 }
 
 pub(in crate::app) fn custom_profile_row_from_named(

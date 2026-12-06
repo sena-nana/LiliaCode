@@ -13,6 +13,7 @@ use lilia_harness::{
     TaskId,
 };
 use lilia_platform::launcher::{INSTANCE_LOCK_FILE_NAME, INSTANCE_LOCK_REL_DIR};
+use lilia_platform::notification::send_desktop_notification_with_tag;
 use lilia_platform::power::KeepAwakeGuard;
 use lilia_storage::{
     LiliaDataPaths, SqliteProductStore, execute_legacy_import, list_migration_runs,
@@ -20,13 +21,12 @@ use lilia_storage::{
 };
 use serde_json::{Value, json};
 
-const DEFAULT_SERVE_PORT: u16 = 41478;
 const DEFAULT_TICK_INTERVAL_MS: u64 = 5_000;
 const SERVICE_LOCK_FILE_NAME: &str = "service.json";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ServeOptions {
-    bind_addr: SocketAddr,
+    bind_addr: Option<SocketAddr>,
     keep_awake: bool,
     tick_interval_ms: u64,
 }
@@ -56,10 +56,6 @@ enum ServiceCommand {
 struct ParsedArgs {
     mode: LiliaMode,
     command: ServiceCommand,
-}
-
-fn default_bind_addr() -> SocketAddr {
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_SERVE_PORT)
 }
 
 fn parse_args(args: &[String]) -> Result<ParsedArgs, Box<dyn std::error::Error>> {
@@ -250,7 +246,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, Box<dyn std::error::Error>>
         set_command(
             &mut command,
             ServiceCommand::Serve(ServeOptions {
-                bind_addr: serve_bind.unwrap_or_else(default_bind_addr),
+                bind_addr: serve_bind,
                 keep_awake: serve_keep_awake,
                 tick_interval_ms: serve_tick_ms.unwrap_or(DEFAULT_TICK_INTERVAL_MS),
             }),
@@ -310,17 +306,74 @@ impl Drop for ServiceDaemonHandle {
     }
 }
 
+fn automation_run_notification_content(
+    run: &lilia_harness::AutomationRunRecord,
+    status_str: &str,
+) -> Option<(String, String, String)> {
+    let tag = format!("automation:{}:{}", run.automation_id, run.run_id);
+    match status_str {
+        "completed" => {
+            let trimmed = run.summary.trim();
+            let body = if trimmed.is_empty() {
+                format!("Automation `{}` completed.", run.automation_id)
+            } else {
+                trimmed.to_owned()
+            };
+            Some(("LiliaCode Automation Completed".to_owned(), body, tag))
+        }
+        "waiting_approval" => {
+            let trimmed_summary = run.summary.trim();
+            let body = if !trimmed_summary.is_empty() {
+                trimmed_summary.to_owned()
+            } else {
+                run.error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "Automation `{}` is waiting for approval.",
+                            run.automation_id
+                        )
+                    })
+            };
+            Some(("LiliaCode Approval Required".to_owned(), body, tag))
+        }
+        "failed" => {
+            let body = run
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let s = run.summary.trim();
+                    (!s.is_empty()).then(|| s.to_owned())
+                })
+                .unwrap_or_else(|| format!("Automation `{}` failed.", run.automation_id));
+            Some(("LiliaCode Automation Failed".to_owned(), body, tag))
+        }
+        _ => None,
+    }
+}
+
 fn publish_automation_run_event(
     bridge: &lilia_harness::RemoteBridgeServer,
     run: &lilia_harness::AutomationRunRecord,
 ) {
-    let status_str = match run.status {
-        ProductWorkflowRunStatus::Completed => "completed",
-        ProductWorkflowRunStatus::Failed => "failed",
-        ProductWorkflowRunStatus::Cancelled => "cancelled",
-        ProductWorkflowRunStatus::Waiting => "waiting",
-        ProductWorkflowRunStatus::Queued => "queued",
-        ProductWorkflowRunStatus::Running => "running",
+    let waiting_approval = run.is_waiting_approval() || run.status.is_waiting_approval();
+    let status_str = if waiting_approval {
+        "waiting_approval"
+    } else {
+        match run.status {
+            ProductWorkflowRunStatus::Completed => "completed",
+            ProductWorkflowRunStatus::Failed => "failed",
+            ProductWorkflowRunStatus::Cancelled => "cancelled",
+            ProductWorkflowRunStatus::Waiting => "waiting_approval",
+            ProductWorkflowRunStatus::Queued => "queued",
+            ProductWorkflowRunStatus::Running => "running",
+        }
     };
     bridge.publish_event(
         "automation.run",
@@ -331,12 +384,16 @@ fn publish_automation_run_event(
             "automationId": run.automation_id,
             "runId": run.run_id,
             "status": status_str,
+            "waitingApproval": waiting_approval,
             "summary": run.summary,
             "error": run.error,
             "startedAtUnixMs": run.started_at_ms,
             "finishedAtUnixMs": run.finished_at_ms,
         }),
     );
+    if let Some((title, body, tag)) = automation_run_notification_content(run, status_str) {
+        let _ = send_desktop_notification_with_tag(&title, &body, Some(&tag));
+    }
 }
 
 /// RAII lock file (`$LILIA_HOME/run/service.json`) preventing multiple `lilia-service --serve`
@@ -515,7 +572,13 @@ fn start_service_daemon(
         None
     };
 
-    let bridge = runtime.start_remote_bridge(options.bind_addr)?;
+    let bridge = match options.bind_addr {
+        Some(explicit) => runtime.start_remote_bridge(explicit)?,
+        None => lilia_harness::RemoteBridgeServer::start_loopback_configured_port(
+            runtime.remote_manager(),
+            runtime.remote_handler(),
+        )?,
+    };
     let local_addr = bridge.local_addr();
     let service_guard = ServiceInstanceGuard::acquire(&paths, local_addr)?;
     let bridge_url = bridge.bridge_url();
@@ -1342,7 +1405,7 @@ mod tests {
             paths.clone(),
             LiliaMode::Standard,
             ServeOptions {
-                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                bind_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
                 keep_awake: true,
                 tick_interval_ms: 50,
             },
@@ -1501,7 +1564,7 @@ mod tests {
             paths.clone(),
             LiliaMode::Standard,
             ServeOptions {
-                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                bind_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
                 keep_awake: false,
                 tick_interval_ms: 200,
             },
@@ -1523,7 +1586,7 @@ mod tests {
             paths.clone(),
             LiliaMode::Standard,
             ServeOptions {
-                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                bind_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
                 keep_awake: false,
                 tick_interval_ms: 200,
             },
@@ -1591,5 +1654,73 @@ mod tests {
             !run_dir.join(SERVICE_LOCK_FILE_NAME).exists(),
             "dropping winner guard removes service lock"
         );
+    }
+
+    #[test]
+    fn service_daemon_uses_configured_remote_port_when_bind_is_omitted_and_formats_run_notifications()
+    {
+        let home = tempfile::tempdir().expect("temp home");
+        let paths = LiliaDataPaths::from_home(home.path());
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe free port");
+        let configured_port = probe.local_addr().expect("probe addr").port();
+        drop(probe);
+
+        {
+            let rt = LiliaHarnessRuntime::open(paths.clone(), LiliaMode::Standard)
+                .expect("open runtime");
+            rt.remote_manager()
+                .set_configured_port(configured_port)
+                .expect("persist configured remote port");
+        }
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let daemon = start_service_daemon(
+            paths,
+            LiliaMode::Standard,
+            ServeOptions {
+                bind_addr: None,
+                keep_awake: false,
+                tick_interval_ms: 200,
+            },
+            Arc::clone(&shutdown),
+        )
+        .expect("start daemon on configured port");
+        assert_eq!(daemon.local_addr.port(), configured_port);
+        daemon.shutdown();
+
+        let completed_run = lilia_harness::AutomationRunRecord {
+            run_id: "run-1".to_owned(),
+            automation_id: "auto-1".to_owned(),
+            task_id: None,
+            status: ProductWorkflowRunStatus::Completed,
+            run_status: lilia_harness::automation_service::AutomationRunStatus::Completed,
+            started_at_ms: 1,
+            finished_at_ms: Some(2),
+            summary: "Nightly summary ready".to_owned(),
+            error: None,
+        };
+        let (title, body, tag) =
+            automation_run_notification_content(&completed_run, "completed")
+                .expect("completed notification");
+        assert!(title.contains("Completed"));
+        assert_eq!(body, "Nightly summary ready");
+        assert_eq!(tag, "automation:auto-1:run-1");
+
+        let approval_run = lilia_harness::AutomationRunRecord {
+            run_id: "run-2".to_owned(),
+            automation_id: "auto-1".to_owned(),
+            task_id: None,
+            status: ProductWorkflowRunStatus::Waiting,
+            run_status: lilia_harness::automation_service::AutomationRunStatus::WaitingApproval,
+            started_at_ms: 3,
+            finished_at_ms: Some(4),
+            summary: "Waiting for bash permission".to_owned(),
+            error: None,
+        };
+        let (app_title, app_body, _) =
+            automation_run_notification_content(&approval_run, "waiting_approval")
+                .expect("approval notification");
+        assert!(app_title.contains("Approval"));
+        assert_eq!(app_body, "Waiting for bash permission");
     }
 }

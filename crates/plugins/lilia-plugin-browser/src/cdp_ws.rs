@@ -408,17 +408,31 @@ impl CdpConnection {
         self.events.drain(..).collect()
     }
 
+    pub(crate) fn clear_method_events(&mut self, method: &str) {
+        self.events
+            .retain(|ev| ev.get("method").and_then(Value::as_str) != Some(method));
+    }
+
     /// Reads incoming CDP events until one matches `(session_id, method_name)` or `timeout` elapses.
+    /// An empty `session_id` matches browser-level events (where CDP omits `sessionId`).
     pub(crate) fn wait_for_event(
         &mut self,
         session_id: &str,
         expected_method: &str,
         timeout: Duration,
     ) -> Result<Option<Value>, BrowserError> {
-        if let Some(pos) = self.events.iter().position(|ev| {
-            ev.get("sessionId").and_then(Value::as_str) == Some(session_id)
+        let matches_event = |ev: &Value| {
+            let sid = ev.get("sessionId").and_then(Value::as_str);
+            let session_matches = if session_id.is_empty() {
+                sid.is_none_or(str::is_empty)
+            } else {
+                sid == Some(session_id)
+            };
+            session_matches
                 && ev.get("method").and_then(Value::as_str) == Some(expected_method)
-        }) {
+        };
+
+        if let Some(pos) = self.events.iter().position(matches_event) {
             return Ok(self.events.remove(pos));
         }
 
@@ -429,9 +443,7 @@ impl CdpConnection {
             };
             let msg: Value = serde_json::from_str(&raw)?;
             if msg.get("method").is_some() {
-                if msg.get("sessionId").and_then(Value::as_str) == Some(session_id)
-                    && msg.get("method").and_then(Value::as_str) == Some(expected_method)
-                {
+                if matches_event(&msg) {
                     return Ok(Some(msg));
                 }
                 if self.events.len() >= 256 {

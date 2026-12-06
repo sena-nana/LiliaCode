@@ -4,8 +4,9 @@ use std::sync::atomic::Ordering;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use lilia_harness::{
-    AutomationRunRecord, AutomationSpec, HarnessError, LiliaHarnessRuntime, LiliaPermissionMode,
-    MemoryRecord, MemoryScope, MemorySource, SaveAutomationInput, SaveMemoryInput, TaskId,
+    AutomationRunRecord, AutomationRunStatus, AutomationSpec, HarnessError, LiliaHarnessRuntime,
+    LiliaPermissionMode, MemoryRecord, MemoryScope, MemorySource, ProductWorkflowRunStatus,
+    SaveAutomationInput, SaveMemoryInput, TaskId,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -30,7 +31,23 @@ impl LiliaDesktopApp {
             collect_m10_settings_payload(&guard)
         };
         apply_m10_settings_payload(store, payload);
+        self.sync_active_project_memory_ids(store);
         self.sync_automation_extra_maps(store);
+    }
+
+    pub(crate) fn sync_active_project_memory_ids(&self, store: Store<WorkbenchStore>) {
+        let active_project = store.shell().active_project_id().get_untracked();
+        let ids: Vec<String> = if active_project.trim().is_empty() {
+            Vec::new()
+        } else {
+            self.harness_read()
+                .list_memories_for_project(active_project.trim())
+                .map(|list| list.into_iter().map(|m| m.id).collect())
+                .unwrap_or_default()
+        };
+        if store.settings().active_project_memory_ids().get_untracked() != ids {
+            store.settings().active_project_memory_ids().set(ids);
+        }
     }
 
     pub(in crate::app) fn sync_automation_extra_maps(&self, store: Store<WorkbenchStore>) {
@@ -95,6 +112,7 @@ impl LiliaDesktopApp {
         let editing_trimmed = editing_id.trim().to_owned();
         let is_editing = !editing_trimmed.is_empty();
         let active_project = store.shell().active_project_id().get_untracked();
+        let active_task = store.shell().active_task_id().get_untracked();
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             let harness = self.harness_arc();
             let title_owned = title.trim().to_owned();
@@ -126,10 +144,36 @@ impl LiliaDesktopApp {
                         return;
                     }
                     resolved
+                } else if scope == MemoryScope::Task {
+                    (!active_project.is_empty())
+                        .then_some(active_project)
+                        .or_else(|| existing.as_ref().and_then(|rec| rec.project_id.clone()))
                 } else {
                     None
                 };
-                let preserved_task_id = existing.as_ref().and_then(|rec| rec.task_id.clone());
+                let task_id = if scope == MemoryScope::Task {
+                    let resolved = (!active_task.is_empty())
+                        .then_some(active_task)
+                        .or_else(|| existing.as_ref().and_then(|rec| rec.task_id.clone()));
+                    if resolved.is_none() {
+                        let payload = collect_m10_settings_payload(&guard);
+                        dispatch_ctx.dispatch(
+                            SettingsMsg::M10OperationCompleted {
+                                payload: Box::new(payload),
+                                toast: None,
+                                clear_memory_draft: false,
+                                clear_automation_draft: false,
+                                refresh_scheduler: false,
+                                error: Some(String::from("当前未打开任务，无法保存任务级记忆")),
+                            }
+                            .into(),
+                        );
+                        return;
+                    }
+                    resolved
+                } else {
+                    existing.as_ref().and_then(|rec| rec.task_id.clone())
+                };
                 let preserved_source = existing
                     .as_ref()
                     .map(|rec| rec.source)
@@ -138,7 +182,7 @@ impl LiliaDesktopApp {
                     id: is_editing.then_some(editing_trimmed),
                     scope,
                     project_id,
-                    task_id: preserved_task_id,
+                    task_id,
                     title: title_owned,
                     content: content_owned,
                     tags,
@@ -197,10 +241,26 @@ impl LiliaDesktopApp {
                 ))));
             }
             resolved
+        } else if scope == MemoryScope::Task {
+            (!active_project.is_empty())
+                .then_some(active_project)
+                .or_else(|| existing.as_ref().and_then(|rec| rec.project_id.clone()))
         } else {
             None
         };
-        let preserved_task_id = existing.as_ref().and_then(|rec| rec.task_id.clone());
+        let preserved_task_id = if scope == MemoryScope::Task {
+            let resolved = (!active_task.is_empty())
+                .then_some(active_task)
+                .or_else(|| existing.as_ref().and_then(|rec| rec.task_id.clone()));
+            if resolved.is_none() {
+                return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                    "当前未打开任务，无法保存任务级记忆",
+                ))));
+            }
+            resolved
+        } else {
+            existing.as_ref().and_then(|rec| rec.task_id.clone())
+        };
         let preserved_source = existing
             .as_ref()
             .map(|rec| rec.source)
@@ -346,6 +406,7 @@ impl LiliaDesktopApp {
             .draft_automation_interval_secs()
             .set(String::from("3600"));
         settings.draft_automation_cron_expr().set(String::new());
+        settings.draft_automation_timezone().set(String::new());
         settings
             .draft_automation_permission_mode()
             .set(String::from("ask"));
@@ -371,6 +432,13 @@ impl LiliaDesktopApp {
         }
         let is_cron = settings.draft_automation_schedule_kind().get_untracked() == "cron";
         let cron_raw = settings.draft_automation_cron_expr().get_untracked();
+        let timezone_raw = settings.draft_automation_timezone().get_untracked();
+        let timezone_opt = if is_cron {
+            let trimmed = timezone_raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        } else {
+            None
+        };
         let cron_expr = if is_cron {
             let trimmed = cron_raw.trim();
             if trimmed.split_whitespace().count() != 5 {
@@ -429,17 +497,20 @@ impl LiliaDesktopApp {
                 let preserved_project_id = explicit_project_id
                     .or_else(|| existing.as_ref().and_then(|a| a.project_id.clone()))
                     .or_else(|| (!pid.is_empty()).then_some(pid));
-                let outcome = guard.save_automation(SaveAutomationInput {
-                    id: is_editing.then_some(editing_trimmed),
-                    name: name_owned,
-                    prompt: prompt_owned,
-                    interval_secs,
-                    cron_expr,
-                    permission_mode,
-                    project_id: preserved_project_id,
-                    task_id: preserved_task_id,
-                    enabled: preserved_enabled,
-                });
+                let outcome = guard.automation_service().save_automation_with_timezone(
+                    SaveAutomationInput {
+                        id: is_editing.then_some(editing_trimmed),
+                        name: name_owned,
+                        prompt: prompt_owned,
+                        interval_secs,
+                        cron_expr,
+                        permission_mode,
+                        project_id: preserved_project_id,
+                        task_id: preserved_task_id,
+                        enabled: preserved_enabled,
+                    },
+                    timezone_opt.as_deref(),
+                );
                 let payload = collect_m10_settings_payload(&guard);
                 drop(guard);
                 let msg = match outcome {
@@ -489,17 +560,20 @@ impl LiliaDesktopApp {
             .or_else(|| existing.as_ref().and_then(|a| a.project_id.clone()))
             .or_else(|| (!pid.is_empty()).then_some(pid));
 
-        let saved = self.harness_read().save_automation(SaveAutomationInput {
-            id: is_editing.then_some(editing_trimmed),
-            name: name.trim().to_owned(),
-            prompt: prompt.trim().to_owned(),
-            interval_secs,
-            cron_expr,
-            permission_mode,
-            project_id: preserved_project_id,
-            task_id: preserved_task_id,
-            enabled: preserved_enabled,
-        })?;
+        let saved = self.harness_read().automation_service().save_automation_with_timezone(
+            SaveAutomationInput {
+                id: is_editing.then_some(editing_trimmed),
+                name: name.trim().to_owned(),
+                prompt: prompt.trim().to_owned(),
+                interval_secs,
+                cron_expr,
+                permission_mode,
+                project_id: preserved_project_id,
+                task_id: preserved_task_id,
+                enabled: preserved_enabled,
+            },
+            timezone_opt.as_deref(),
+        )?;
         Self::clear_automation_draft(store);
         self.sync_m10_settings_data(store);
         self.refresh_automation_scheduler();
@@ -548,6 +622,9 @@ impl LiliaDesktopApp {
                     .set(String::from("interval"));
                 settings.draft_automation_cron_expr().set(String::new());
             }
+            settings
+                .draft_automation_timezone()
+                .set(spec.timezone.unwrap_or_default());
             settings.draft_automation_permission_mode().set(
                 spec.permission_mode
                     .map(format_automation_permission_mode)
@@ -575,6 +652,7 @@ impl LiliaDesktopApp {
                 .draft_automation_schedule_kind()
                 .set(String::from("interval"));
             settings.draft_automation_cron_expr().set(String::new());
+            settings.draft_automation_timezone().set(row.timezone);
             settings
                 .draft_automation_permission_mode()
                 .set(String::from("ask"));
@@ -890,18 +968,21 @@ impl LiliaDesktopApp {
         if let Some(err) = error {
             self.show_toast(store, "warning", format!("定时任务自动检查失败：{err}"));
         } else if !runs.is_empty() {
-            let msg = format!("定时任务已自动执行 {} 项", runs.len());
-            self.show_toast(store, "info", &msg);
+            let (title, body) = automation_tick_notification_content(&runs);
+            let has_attention = runs.iter().any(|r| {
+                r.is_waiting_approval()
+                    || matches!(r.run_status, AutomationRunStatus::Failed)
+                    || matches!(r.status, ProductWorkflowRunStatus::Failed)
+            });
+            let toast_tone = if has_attention { "warning" } else { "info" };
+            let toast_msg = if runs.len() == 1 {
+                format!("{title}：{body}")
+            } else {
+                title.clone()
+            };
+            self.show_toast(store, toast_tone, &toast_msg);
             if !self.window_focused || self.window_hidden {
-                let first_summary = runs
-                    .first()
-                    .map(|r| r.summary.trim())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&msg);
-                let _ = lilia_platform::send_desktop_notification(
-                    "LiliaCode 定时任务已完成",
-                    first_summary,
-                );
+                let _ = lilia_platform::send_desktop_notification(&title, &body);
             }
         }
         cx.flush_reactive()?;
@@ -998,6 +1079,7 @@ pub(in crate::app) fn automation_row_from_spec(spec: &AutomationSpec) -> Automat
         name: spec.name.clone(),
         prompt: spec.prompt.clone(),
         interval_secs: spec.interval_secs,
+        timezone: spec.timezone.clone().unwrap_or_default(),
         enabled: spec.enabled,
         last_run_label,
     }
@@ -1023,23 +1105,103 @@ fn format_run_timestamp_label(started_at_ms: u64, finished_at_ms: Option<u64>) -
     }
 }
 
-pub(in crate::app) fn automation_run_row_from_record(
+pub(crate) fn automation_tick_notification_content(
+    runs: &[AutomationRunRecord],
+) -> (String, String) {
+    let failed: Vec<&AutomationRunRecord> = runs
+        .iter()
+        .filter(|r| {
+            !r.is_waiting_approval()
+                && (matches!(r.run_status, AutomationRunStatus::Failed)
+                    || matches!(r.status, ProductWorkflowRunStatus::Failed))
+        })
+        .collect();
+    let waiting: Vec<&AutomationRunRecord> = runs
+        .iter()
+        .filter(|r| r.is_waiting_approval())
+        .collect();
+
+    if !failed.is_empty() && !waiting.is_empty() {
+        let detail = failed[0]
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let s = failed[0].summary.trim();
+                (!s.is_empty()).then_some(s)
+            })
+            .unwrap_or("请打开设置查看失败与待审批详情");
+        return (
+            format!(
+                "LiliaCode 定时任务需处理（{} 项失败，{} 项等待审批）",
+                failed.len(),
+                waiting.len()
+            ),
+            detail.to_owned(),
+        );
+    }
+
+    if !failed.is_empty() {
+        let title = if failed.len() == runs.len() {
+            String::from("LiliaCode 定时任务执行失败")
+        } else {
+            format!("LiliaCode 定时任务部分失败（{} / {} 项）", failed.len(), runs.len())
+        };
+        let body = failed[0]
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let s = failed[0].summary.trim();
+                (!s.is_empty()).then_some(s)
+            })
+            .unwrap_or("定时任务执行失败，请查看最近执行记录");
+        return (title, body.to_owned());
+    }
+
+    if !waiting.is_empty() {
+        let title = String::from("LiliaCode 定时任务等待审批");
+        let body = waiting[0]
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let s = waiting[0].summary.trim();
+                (!s.is_empty()).then_some(s)
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("有 {} 项定时任务正在等待您的审批", waiting.len()));
+        return (title, body);
+    }
+
+    let title = String::from("LiliaCode 定时任务已完成");
+    let body = runs
+        .first()
+        .map(|r| r.summary.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("定时任务已自动执行 {} 项", runs.len()));
+    (title, body)
+}
+
+pub(crate) fn automation_run_row_from_record(
     run: &AutomationRunRecord,
 ) -> AutomationRunRow {
     let error = run.error.clone().unwrap_or_default();
-    let status = match run.status {
-        lilia_harness::ProductWorkflowRunStatus::Running => String::from("运行中"),
-        lilia_harness::ProductWorkflowRunStatus::Completed => String::from("已完成"),
-        lilia_harness::ProductWorkflowRunStatus::Failed => {
-            if error.contains("审批") {
-                String::from("等待审批")
-            } else {
-                String::from("失败")
-            }
+    let status = if run.is_waiting_approval() {
+        String::from("等待审批")
+    } else {
+        match run.status {
+            lilia_harness::ProductWorkflowRunStatus::Running => String::from("运行中"),
+            lilia_harness::ProductWorkflowRunStatus::Completed => String::from("已完成"),
+            lilia_harness::ProductWorkflowRunStatus::Failed => String::from("失败"),
+            lilia_harness::ProductWorkflowRunStatus::Cancelled => String::from("已取消"),
+            lilia_harness::ProductWorkflowRunStatus::Queued => String::from("排队中"),
+            lilia_harness::ProductWorkflowRunStatus::Waiting => String::from("等待审批"),
         }
-        lilia_harness::ProductWorkflowRunStatus::Cancelled => String::from("已取消"),
-        lilia_harness::ProductWorkflowRunStatus::Queued => String::from("排队中"),
-        lilia_harness::ProductWorkflowRunStatus::Waiting => String::from("等待审批"),
     };
     AutomationRunRow {
         run_id: run.run_id.clone(),
@@ -1108,5 +1270,66 @@ pub(in crate::app) fn apply_m10_settings_payload(
     let conv = store.conversation();
     if conv.custom_profiles().get_untracked() != payload.custom_profiles {
         conv.custom_profiles().set(payload.custom_profiles);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automation_status_badges_and_tick_notifications_distinguish_waiting_and_failed() {
+        let waiting = AutomationRunRecord {
+            run_id: String::from("r1"),
+            automation_id: String::from("a1"),
+            task_id: None,
+            status: ProductWorkflowRunStatus::Failed,
+            run_status: AutomationRunStatus::WaitingApproval,
+            started_at_ms: 100,
+            finished_at_ms: None,
+            summary: String::from("Need tool permission"),
+            error: None,
+        };
+        let failed = AutomationRunRecord {
+            run_id: String::from("r2"),
+            automation_id: String::from("a2"),
+            task_id: None,
+            status: ProductWorkflowRunStatus::Failed,
+            run_status: AutomationRunStatus::Failed,
+            started_at_ms: 200,
+            finished_at_ms: Some(300),
+            summary: String::new(),
+            error: Some(String::from("timeout")),
+        };
+        let completed = AutomationRunRecord {
+            run_id: String::from("r3"),
+            automation_id: String::from("a3"),
+            task_id: None,
+            status: ProductWorkflowRunStatus::Completed,
+            run_status: AutomationRunStatus::Completed,
+            started_at_ms: 300,
+            finished_at_ms: Some(400),
+            summary: String::from("Synced repository"),
+            error: None,
+        };
+
+        assert_eq!(automation_run_row_from_record(&waiting).status, "等待审批");
+        assert_eq!(automation_run_row_from_record(&failed).status, "失败");
+        assert_eq!(automation_run_row_from_record(&completed).status, "已完成");
+
+        let (w_title, w_body) = automation_tick_notification_content(&[waiting.clone()]);
+        assert!(w_title.contains("等待审批"));
+        assert!(w_body.contains("Need tool permission"));
+
+        let (f_title, f_body) = automation_tick_notification_content(&[failed.clone()]);
+        assert!(f_title.contains("失败"));
+        assert!(f_body.contains("timeout"));
+
+        let (m_title, _) = automation_tick_notification_content(&[failed, waiting]);
+        assert!(m_title.contains("1 项失败") && m_title.contains("1 项等待审批"));
+
+        let (c_title, c_body) = automation_tick_notification_content(&[completed]);
+        assert!(c_title.contains("已完成"));
+        assert!(c_body.contains("Synced repository"));
     }
 }

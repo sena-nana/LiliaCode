@@ -5,28 +5,30 @@ use nana_ui::icons_tabler as tabler;
 use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
     IntoView, Signal, Store, StoreList, StorePath, callout, divider, dynamic, empty_state,
-    node_ref, search_input, segmented, segmented_option, signal, status_badge, text_input,
-    tree_view, use_context, when, widget,
+    host_surface, node_ref, on_mount, search_input, segmented, segmented_option, signal,
+    status_badge, text_input, tree_view, use_context, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, FindReplaceBar, FindReplaceEvent, HighlightRequest,
-    LengthSpec, ListItem, ListItemRole, PathText, ScrollAxes, ScrollView, SegmentedOptionChosen,
-    SelectionGesture, SelectionState, SemanticColorRole, SplitPane, SplitPaneModel, Stack,
-    StatusTone, Text, TextArea, TextChanged, TextDiagnosticSeverity, TextDiagnosticSpan,
-    TextMatchSpan, TextSearchOptions, TextSelection, TextSubmitted, Toolbar, TreeNode,
-    TreeSelectionRequested, TreeViewEvent, find_matches, replace_all_matches,
+    AccessibilityRole, Activate, AlignSpec, Button, Card, ContentFit, ControlSize,
+    Entity, FileTab, FileTabEvent, FindReplaceBar, FindReplaceEvent, HighlightRequest, IconButton,
+    LengthSpec, ListItem, ListItemRole, OverflowSpec, PathText, ScrollAxes, ScrollView,
+    SegmentedOptionChosen, SelectionGesture, SelectionState, SemanticColorRole, SplitPane,
+    SplitPaneModel, Stack, StatusTone, Text, TextArea, TextChanged, TextDiagnosticSeverity,
+    TextDiagnosticSpan, TextMatchSpan, TextSearchOptions, TextSelection, TextSubmitted,
+    TextureSlotName, Toolbar, TreeNode, TreeSelectionRequested, TreeViewEvent, find_matches,
+    replace_all_matches,
 };
 use nana_ui::theme::{
     HAIRLINE, RadiusTier, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
 };
-use nana_ui::{ButtonKind, SplitAxis};
+use nana_ui::{ButtonKind, CardKind, KeyInput, KeyState, SplitAxis};
 
-use crate::messages::{CodingMsg, PendingConfirmAction, ShellMsg};
+use crate::messages::{CodingMsg, DesktopMessage, PendingConfirmAction, ShellMsg};
 use crate::panels::vertical_fill_scroll;
 use crate::store::{
-    LspDiagnosticRow, LspDiagnosticRowStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields, WorkspaceFileEntryRow,
-    WorkspaceSearchHitRowStoreFields,
+    LspDiagnosticRow, LspDiagnosticRowStoreFields, LspLocationRowStoreFields, OpenFileTabStoreFields,
+    ShellStoreStoreFields, ToolsStoreStoreFields, WORKSPACE_SEARCH_PAGE_SIZE, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkspaceFileEntryRow, WorkspaceSearchHitRowStoreFields,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 use crate::view::DesktopDispatcher;
@@ -35,7 +37,6 @@ const WIDE_FILES_THRESHOLD_PX: u32 = 520;
 const WIDE_TREE_WIDTH_PX: f32 = 224.0;
 const COMPACT_TREE_HEIGHT_PX: f32 = 210.0;
 const EDITOR_MIN_HEIGHT_PX: f32 = 220.0;
-const WORKSPACE_SEARCH_PAGE_SIZE: usize = 30;
 
 pub fn language_for_path(path: &str) -> Option<&'static str> {
     let ext = path.rsplit('.').next()?.to_ascii_lowercase();
@@ -670,6 +671,74 @@ fn build_workspace_content_search_pane(
                 }
             }),
         )),
+        widget(
+            Stack::bar(0.0)
+                .gap_step(SpacingStep::Xs)
+                .wrap(true)
+                .align(AlignSpec::Center)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((
+            bind_target(
+                widget(Button::new("Aa 区分大小写").size(ControlSize::Small))
+                    .bind(move |btn| {
+                        btn.kind = if tools.workspace_search_case_sensitive().get() {
+                            ButtonKind::Primary
+                        } else {
+                            ButtonKind::Subtle
+                        };
+                    })
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::from(
+                            CodingMsg::ToggleWorkspaceSearchCaseSensitive,
+                        ));
+                    }),
+                target_ids::FILES_SEARCH_CASE_TOGGLE,
+            ),
+            bind_target(
+                widget(Button::new(".* 正则").size(ControlSize::Small))
+                    .bind(move |btn| {
+                        btn.kind = if tools.workspace_search_use_regex().get() {
+                            ButtonKind::Primary
+                        } else {
+                            ButtonKind::Subtle
+                        };
+                    })
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::from(
+                            CodingMsg::ToggleWorkspaceSearchUseRegex,
+                        ));
+                    }),
+                target_ids::FILES_SEARCH_REGEX_TOGGLE,
+            ),
+            widget(
+                Stack::fill_row(0.0)
+                    .min_width(LengthSpec::Px(0.0))
+                    .with_layout(|layout| {
+                        layout.allow_shrink = true;
+                    }),
+            )
+            .children(
+                bind_target(
+                    text_input()
+                        .label("文件通配符过滤")
+                        .placeholder("路径过滤（如 *.rs）")
+                        .model(tools.workspace_search_file_glob())
+                        .on_cx(move |_, _: &TextSubmitted, cx| {
+                            let q = query_sig.get_untracked().trim().to_owned();
+                            if !q.is_empty() {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    CodingMsg::SearchWorkspaceContent {
+                                        query: q,
+                                        offset: 0,
+                                    },
+                                ));
+                            }
+                        }),
+                    target_ids::FILES_SEARCH_GLOB_INPUT,
+                ),
+            ),
+        )),
         when(
             move || tools.workspace_search_loading().get(),
             || {
@@ -699,7 +768,7 @@ fn build_workspace_content_search_pane(
                 )
                 .value(move || {
                     format!(
-                        "已跳过 {} 个超大文件（> 512 KiB）",
+                        "已跳过 {} 个超大文件（> 256 KiB）",
                         tools.workspace_search_skipped_files().get()
                     )
                 })
@@ -974,6 +1043,223 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
     let pending_file_jump = signal(None::<(String, u32, u32)>);
     let jump_seq = signal(0u64);
     let show_all_diagnostics = signal(false);
+    let dispatcher = use_context::<DesktopDispatcher>();
+
+    let open_tabs_strip = when(
+        move || !tools.open_files().is_empty(),
+        move || {
+            widget(
+                ScrollView::new(ScrollAxes::Horizontal)
+                    .label("已打开文件标签")
+                    .with_layout(|layout| {
+                        layout.width = Some(LengthSpec::Fill);
+                        layout.min_width = Some(LengthSpec::Px(0.0));
+                        layout.flex_shrink = Some(0.0);
+                    }),
+            )
+            .children(
+                tools
+                    .open_files()
+                    .keyed(|tab| tab.path.clone())
+                    .each(move |tab| {
+                        let tab_path = tab.path().get_untracked();
+                        let activate_path = tab_path.clone();
+                        let close_path = tab_path.clone();
+                        let active_check = tab_path.clone();
+                        let base_name = tab_path
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(tab_path.as_str())
+                            .to_owned();
+                        let target_id = target_ids::files_tab_target_id(&tab_path);
+                        bind_target_dynamic(
+                            widget(FileTab::new(base_name.clone()).close_label("关闭标签"))
+                            .bind(move |ft| {
+                                let dirty = tab.dirty().get();
+                                let conflict = tab.conflict_detected().get();
+                                let mut label = base_name.clone();
+                                if dirty {
+                                    label.push_str(" *");
+                                }
+                                if conflict {
+                                    label.push_str(" !");
+                                }
+                                ft.label = Arc::from(label);
+                                ft.selected = tools.selected_file_path().get() == active_check;
+                            })
+                            .on_cx(move |_, event: &FileTabEvent, cx| match event {
+                                FileTabEvent::Activate => {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        CodingMsg::ActivateWorkspaceTab(activate_path.clone()),
+                                    ));
+                                }
+                                FileTabEvent::Close => {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        CodingMsg::CloseWorkspaceTab(close_path.clone()),
+                                    ));
+                                }
+                            }),
+                            target_id,
+                        )
+                    })
+                    .container(widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Xxs)
+                            .padding_step(SpacingStep::Md, SpacingStep::Xxs)
+                            .align(AlignSpec::Center),
+                    )),
+            )
+        },
+    );
+
+    let dirty_tab_confirm_banner = when(
+        move || !tools.pending_close_dirty_tab().get().is_empty(),
+        move || {
+            let pending_path = tools.pending_close_dirty_tab().get();
+            let save_path = pending_path.clone();
+            let discard_path = pending_path.clone();
+            let mut card = Card::new()
+                .kind(CardKind::Outlined)
+                .border(SemanticColorRole::Warning)
+                .radius(RadiusTier::Md);
+            card.style = card.style.clone().padding_step(SpacingStep::Md, SpacingStep::Sm);
+            card.style.layout_mut().width = Some(LengthSpec::Fill);
+            widget(card).children(
+                widget(
+                    Stack::bar(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .wrap(true)
+                        .align(AlignSpec::Center),
+                )
+                .children((
+                    widget(
+                        Text::new(format!(
+                            "文件 {} 有未保存的修改：",
+                            display_path(&pending_path, false)
+                        ))
+                        .role(TypeRole::Hint)
+                        .weight(TextWeight::Medium)
+                        .color(SemanticColorRole::Warning),
+                    ),
+                    widget(Stack::spacer()),
+                    bind_target(
+                        widget(
+                            Button::new("保存并关闭")
+                                .kind(ButtonKind::Primary)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::from(
+                                CodingMsg::ConfirmCloseDirtyTab {
+                                    path: save_path.clone(),
+                                    save: true,
+                                },
+                            ));
+                        }),
+                        target_ids::FILES_DIRTY_TAB_SAVE,
+                    ),
+                    bind_target(
+                        widget(
+                            Button::new("放弃更改")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::from(
+                                CodingMsg::ConfirmCloseDirtyTab {
+                                    path: discard_path.clone(),
+                                    save: false,
+                                },
+                            ));
+                        }),
+                        target_ids::FILES_DIRTY_TAB_DISCARD,
+                    ),
+                    bind_target(
+                        widget(
+                            Button::new("取消")
+                                .kind(ButtonKind::Text)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::from(
+                                CodingMsg::CancelCloseDirtyTab,
+                            ));
+                        }),
+                        target_ids::FILES_DIRTY_TAB_CANCEL,
+                    ),
+                )),
+            )
+        },
+    );
+
+    let disk_conflict_banner = when(
+        move || tools.selected_file_disk_conflict().get(),
+        move || {
+            let active = tools.selected_file_path().get();
+            let reload_path = active.clone();
+            let overwrite_path = active;
+            let mut card = Card::new()
+                .kind(CardKind::Outlined)
+                .border(SemanticColorRole::Warning)
+                .radius(RadiusTier::Md);
+            card.style = card.style.clone().padding_step(SpacingStep::Md, SpacingStep::Sm);
+            card.style.layout_mut().width = Some(LengthSpec::Fill);
+            widget(card).children(
+                widget(
+                    Stack::bar(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .wrap(true)
+                        .align(AlignSpec::Center),
+                )
+                .children((
+                    widget(
+                        Text::new("磁盘文件已更新：")
+                            .role(TypeRole::Hint)
+                            .weight(TextWeight::Semibold)
+                            .color(SemanticColorRole::Warning),
+                    ),
+                    widget(
+                        Text::new("外部修改与当前未保存草稿存在差异")
+                            .role(TypeRole::Hint)
+                            .color(SemanticColorRole::Muted),
+                    ),
+                    widget(Stack::spacer()),
+                    bind_target(
+                        widget(
+                            Button::new("加载最新")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::from(
+                                CodingMsg::ResolveWorkspaceFileConflict {
+                                    path: reload_path.clone(),
+                                    overwrite: false,
+                                },
+                            ));
+                        }),
+                        target_ids::FILES_CONFLICT_RELOAD,
+                    ),
+                    bind_target(
+                        widget(
+                            Button::new("保留并覆盖")
+                                .kind(ButtonKind::Primary)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::from(
+                                CodingMsg::ResolveWorkspaceFileConflict {
+                                    path: overwrite_path.clone(),
+                                    overwrite: true,
+                                },
+                            ));
+                        }),
+                        target_ids::FILES_CONFLICT_OVERWRITE,
+                    ),
+                )),
+            )
+        },
+    );
 
     let body = dynamic(
         move || {
@@ -982,9 +1268,10 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                 tools.selected_file_readonly().get(),
                 tools.selected_file_truncated().get(),
                 tools.selected_file_language().get(),
+                tools.selected_file_is_image().get(),
             )
         },
-        move |(selected_path, readonly, truncated, language)| {
+        move |(selected_path, readonly, truncated, language, is_image)| {
             if selected_path.is_empty() {
                 return widget(
                     Stack::fill_column(0.0)
@@ -1020,7 +1307,15 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
 
             let delete_target = selected_path.clone();
             let rename_target = selected_path.clone();
+            let reveal_target = selected_path.clone();
+            let lsp_def_path = selected_path.clone();
+            let lsp_hover_path = selected_path.clone();
+            let lsp_refs_path = selected_path.clone();
+            let lsp_diag_path = selected_path.clone();
+            let editor_ref = node_ref();
             let lang_label = language.clone();
+            let can_lsp = !*is_image && !*truncated;
+
             let editor_header = widget(
                 Stack::bar(0.0)
                     .gap_step(SpacingStep::Xs)
@@ -1038,6 +1333,21 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                         .tone(StatusTone::Neutral)
                         .compact(true)
                 }),
+                bind_target(
+                    status_badge(move || Arc::<str>::from(tools.lsp_status_label().get()))
+                        .tone(move || {
+                            let s = tools.lsp_status_label().get();
+                            if s.contains("已连接") {
+                                StatusTone::Success
+                            } else if s.contains("就绪") {
+                                StatusTone::Info
+                            } else {
+                                StatusTone::Neutral
+                            }
+                        })
+                        .compact(true),
+                    target_ids::FILES_LSP_STATUS,
+                ),
                 when(
                     move || tools.selected_file_dirty().get(),
                     || {
@@ -1055,347 +1365,701 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                     },
                 ),
                 widget(Stack::spacer()),
-                (!*readonly && !*truncated).then(|| {
+                can_lsp.then(|| {
+                    widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Xxs)
+                            .wrap(true)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        bind_target(
+                            widget(
+                                Button::new("定义 F12")
+                                    .kind(ButtonKind::Text)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    CodingMsg::LspGotoDefinition {
+                                        path: lsp_def_path.clone(),
+                                        cursor: None,
+                                    },
+                                ));
+                            }),
+                            target_ids::FILES_LSP_DEFINITION,
+                        ),
+                        bind_target(
+                            widget(
+                                Button::new("悬停")
+                                    .kind(ButtonKind::Text)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(CodingMsg::LspHover {
+                                    path: lsp_hover_path.clone(),
+                                    cursor: None,
+                                }));
+                            }),
+                            target_ids::FILES_LSP_HOVER,
+                        ),
+                        bind_target(
+                            widget(
+                                Button::new("引用")
+                                    .kind(ButtonKind::Text)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    CodingMsg::LspFindReferences {
+                                        path: lsp_refs_path.clone(),
+                                        cursor: None,
+                                    },
+                                ));
+                            }),
+                            target_ids::FILES_LSP_REFERENCES,
+                        ),
+                        bind_target(
+                            widget(
+                                Button::new("刷新诊断")
+                                    .kind(ButtonKind::Text)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    CodingMsg::LspRefreshDiagnostics(lsp_diag_path.clone()),
+                                ));
+                            }),
+                            target_ids::FILES_LSP_REFRESH_DIAGS,
+                        ),
+                    ))
+                }),
+                widget(
+                    Stack::bar(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .wrap(true)
+                        .align(AlignSpec::Center)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    (!*readonly && !*truncated).then(|| {
+                        bind_target(
+                            widget(
+                                Button::new("保存")
+                                    .kind(ButtonKind::Primary)
+                                    .size(ControlSize::Small)
+                                    .icon(tabler::DEVICE_FLOPPY),
+                            )
+                            .disabled(move || !tools.selected_file_dirty().get())
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    CodingMsg::SaveWorkspaceFile,
+                                ));
+                            }),
+                            target_ids::FILES_SAVE,
+                        )
+                    }),
                     bind_target(
                         widget(
-                            Button::new("保存")
-                                .kind(ButtonKind::Primary)
+                            Button::new("在文件管理器中显示")
+                                .kind(ButtonKind::Subtle)
                                 .size(ControlSize::Small)
-                                .icon(tabler::DEVICE_FLOPPY),
+                                .icon(tabler::FOLDER_OPEN),
                         )
-                        .disabled(move || !tools.selected_file_dirty().get())
-                        .on_cx(|_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                CodingMsg::SaveWorkspaceFile,
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::from(
+                                CodingMsg::RevealInFileManager(reveal_target.clone()),
                             ));
                         }),
-                        target_ids::FILES_SAVE,
-                    )
-                }),
-                bind_target_dynamic(
-                    widget(
-                        Button::new("重命名")
-                            .kind(ButtonKind::Subtle)
-                            .size(ControlSize::Small)
-                            .icon(tabler::PENCIL),
-                    )
-                    .on_cx(move |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            CodingMsg::StartRenameWorkspacePath(rename_target.clone()),
-                        ));
-                    }),
-                    String::from("lilia.files.rename"),
-                ),
-                bind_target(
-                    widget(
-                        Button::new("删除")
-                            .kind(ButtonKind::Subtle)
-                            .size(ControlSize::Small)
-                            .icon(tabler::TRASH),
-                    )
-                    .on_cx(move |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            ShellMsg::RequestConfirm(PendingConfirmAction::DeleteWorkspaceFile(
-                                delete_target.clone(),
-                            )),
-                        ));
-                    }),
-                    target_ids::FILES_DELETE,
-                ),
+                        target_ids::FILES_REVEAL_IN_FM,
+                    ),
+                    bind_target_dynamic(
+                        widget(
+                            Button::new("重命名")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small)
+                                .icon(tabler::PENCIL),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                CodingMsg::StartRenameWorkspacePath(rename_target.clone()),
+                            ));
+                        }),
+                        String::from("lilia.files.rename"),
+                    ),
+                    bind_target(
+                        widget(
+                            Button::new("删除")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small)
+                                .icon(tabler::TRASH),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ShellMsg::RequestConfirm(PendingConfirmAction::DeleteWorkspaceFile(
+                                    delete_target.clone(),
+                                )),
+                            ));
+                        }),
+                        target_ids::FILES_DELETE,
+                    ),
+                )),
             ));
 
-            let is_readonly = *readonly || *truncated;
-            let editor_ref = node_ref();
-            let mut editor = TextArea::new(tools.selected_file_content().get_untracked())
-                .accessible_name(if is_readonly {
-                    "文件内容只读预览"
-                } else {
-                    "文件内容编辑器"
-                })
-                .read_only(is_readonly)
-                .line_numbers(true)
-                .code_editor(true)
-                .occurrence_highlight(true);
-            if !language.is_empty() {
-                editor.highlight = Some(HighlightRequest::highlight(language.as_str()));
-            }
-            {
-                let layout = editor.style.layout_mut();
-                layout.width = Some(LengthSpec::Fill);
-                layout.height = Some(LengthSpec::Fill);
-                layout.min_width = Some(LengthSpec::Px(0.0));
-                layout.min_height = Some(LengthSpec::Px(EDITOR_MIN_HEIGHT_PX));
-                layout.flex_grow = Some(1.0);
-                layout.flex_shrink = Some(1.0);
-                layout.text_ext.font_family = Some(String::from("monospace"));
-            }
-
-            let find_bar = bind_target(
-                widget(FindReplaceBar::new().read_only(is_readonly))
-                    .bind(move |bar| {
-                        let query = find_query.get();
-                        let replacement = find_replacement.get();
-                        let expanded = find_expanded.get();
-                        let current_idx = find_match_index.get();
-                        bar.read_only = is_readonly;
-                        bar.expanded = expanded;
-                        bar.query = query.clone();
-                        bar.replacement = replacement;
-                        bar.feedback = if !expanded || query.is_empty() {
-                            Arc::from("")
-                        } else {
-                            let count = tools.selected_file_content().with(|content| {
-                                find_matches(content, &query, TextSearchOptions::default()).len()
-                            });
-                            if count == 0 {
-                                Arc::from("无匹配")
-                            } else {
-                                Arc::from(format!(
-                                    "第 {} / {} 处",
-                                    current_idx.min(count - 1) + 1,
-                                    count
-                                ))
-                            }
-                        };
-                    })
-                    .on_cx(move |_, event: &FindReplaceEvent, cx| match event {
-                        FindReplaceEvent::Expanded(open) => {
-                            find_expanded.set(*open);
-                        }
-                        FindReplaceEvent::QueryChanged(q) => {
-                            find_query.set(q.clone());
-                            find_match_index.set(0);
-                            if !q.is_empty() {
-                                let seq = jump_seq.get_untracked().wrapping_add(1);
-                                jump_seq.set(seq);
-                                editor_jump
-                                    .set(Some(EditorJumpTarget::MatchIndex { index: 0, seq }));
-                            }
-                        }
-                        FindReplaceEvent::ReplacementChanged(r) => {
-                            find_replacement.set(r.clone());
-                        }
-                        FindReplaceEvent::Next | FindReplaceEvent::Previous => {
-                            let query = find_query.get_untracked();
-                            if query.is_empty() {
-                                return;
-                            }
-                            let forward = matches!(event, FindReplaceEvent::Next);
-                            let count = tools.selected_file_content().with(|content| {
-                                find_matches(content, &query, TextSearchOptions::default()).len()
-                            });
-                            if count == 0 {
-                                return;
-                            }
-                            let cur = find_match_index.get_untracked().min(count - 1);
-                            let next_idx = if forward {
-                                (cur + 1) % count
-                            } else if cur == 0 {
-                                count - 1
-                            } else {
-                                cur - 1
-                            };
-                            find_match_index.set(next_idx);
-                            let seq = jump_seq.get_untracked().wrapping_add(1);
-                            jump_seq.set(seq);
-                            editor_jump.set(Some(EditorJumpTarget::MatchIndex {
-                                index: next_idx,
-                                seq,
-                            }));
-                        }
-                        FindReplaceEvent::Replace => {
-                            if is_readonly {
-                                return;
-                            }
-                            let query = find_query.get_untracked();
-                            if query.is_empty() {
-                                return;
-                            }
-                            let replacement = find_replacement.get_untracked();
-                            let replaced = tools.selected_file_content().with(|content| {
-                                let matches =
-                                    find_matches(content, &query, TextSearchOptions::default());
-                                if matches.is_empty() {
-                                    return None;
-                                }
-                                let cur = find_match_index.get_untracked().min(matches.len() - 1);
-                                let m = &matches[cur];
-                                let mut next = String::with_capacity(
-                                    content.len() - (m.end - m.start) + replacement.len(),
-                                );
-                                next.push_str(&content[..m.start]);
-                                next.push_str(&replacement);
-                                next.push_str(&content[m.end..]);
-                                let next_count =
-                                    find_matches(&next, &query, TextSearchOptions::default()).len();
-                                let next_idx = if next_count == 0 {
-                                    0
-                                } else {
-                                    cur.min(next_count - 1)
-                                };
-                                Some((next, next_idx, next_count > 0))
-                            });
-                            if let Some((next_content, next_idx, has_more)) = replaced {
-                                find_match_index.set(next_idx);
-                                if has_more {
-                                    let seq = jump_seq.get_untracked().wrapping_add(1);
-                                    jump_seq.set(seq);
-                                    editor_jump.set(Some(EditorJumpTarget::MatchIndex {
-                                        index: next_idx,
-                                        seq,
-                                    }));
-                                }
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    CodingMsg::ReplaceSelectedFileContent(next_content),
-                                ));
-                            }
-                        }
-                        FindReplaceEvent::ReplaceAll => {
-                            if is_readonly {
-                                return;
-                            }
-                            let query = find_query.get_untracked();
-                            if query.is_empty() {
-                                return;
-                            }
-                            let replacement = find_replacement.get_untracked();
-                            let replaced = tools.selected_file_content().with(|content| {
-                                let (next, count) = replace_all_matches(
-                                    content,
-                                    &query,
-                                    &replacement,
-                                    TextSearchOptions::default(),
-                                );
-                                (count > 0).then_some(next)
-                            });
-                            if let Some(next_content) = replaced {
-                                find_match_index.set(0);
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    CodingMsg::ReplaceSelectedFileContent(next_content),
-                                ));
-                            }
-                        }
-                    }),
-                target_ids::FILES_FIND_REPLACE,
-            );
-
-            let diag_path = selected_path.clone();
-            let mut last_jump_seq = 0u64;
-            let mut last_store_jump_seq = 0u64;
-            let bind_editor_state = move |ta: &mut TextArea| {
-                // Subscribe to content changes without cloning the 512KB buffer.
-                tools.selected_file_content().with(|_| ());
-                let next_diags = tools.lsp_diagnostics().with(|rows| {
-                    map_lsp_diagnostics_for_file(&diag_path, ta.state.value.as_ref(), rows)
-                });
-                if ta.diagnostics.as_ref() != next_diags.as_ref() {
-                    ta.diagnostics = next_diags;
-                }
-
-                let query = find_query.get();
-                let expanded = find_expanded.get();
-                let active_idx = find_match_index.get();
-                let next_matches: Arc<[TextMatchSpan]> = if expanded && !query.is_empty() {
-                    let matches = find_matches(
-                        ta.state.value.as_ref(),
-                        &query,
-                        TextSearchOptions::default(),
-                    );
-                    let clamped_idx = if matches.is_empty() {
-                        0
-                    } else {
-                        active_idx.min(matches.len() - 1)
-                    };
-                    let spans: Vec<TextMatchSpan> = matches
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, range)| {
-                            let span = TextMatchSpan::new(range.start, range.end - range.start);
-                            if i == clamped_idx {
-                                span.current()
-                            } else {
-                                span
-                            }
-                        })
-                        .collect();
-                    Arc::from(spans)
-                } else {
-                    Arc::from([])
-                };
-                if ta.match_spans.as_ref() != next_matches.as_ref() {
-                    ta.match_spans = next_matches;
-                }
-
-                if let Some(target) = editor_jump.get()
-                    && target.seq() != last_jump_seq
-                {
-                    last_jump_seq = target.seq();
-                    let text = ta.state.value.as_ref();
-                    let selection = match target {
-                        EditorJumpTarget::MatchIndex { index, .. } => {
-                            let matches = find_matches(text, &query, TextSearchOptions::default());
-                            matches
-                                .get(index)
-                                .map(|r| TextSelection::new(r.start, r.end))
-                        }
-                        EditorJumpTarget::LineCol {
-                            line, character, ..
-                        } => {
-                            let (offset, len) = lsp_position_to_byte_span(text, line, character);
-                            Some(TextSelection::new(offset, offset.saturating_add(len)))
-                        }
-                    };
-                    if let Some(sel) = selection {
-                        ta.state.selection = sel;
-                        ta.state.normalize_selections();
-                    }
-                }
-
-                if let Some((jump_path, line, col, seq)) = tools.pending_editor_jump().get()
-                    && seq != last_store_jump_seq
-                    && diagnostic_paths_match(&jump_path, &diag_path)
-                {
-                    last_store_jump_seq = seq;
-                    let text = ta.state.value.as_ref();
-                    let (offset, len) = lsp_position_to_byte_span(text, line, col);
-                    ta.state.selection = TextSelection::new(offset, offset.saturating_add(len));
-                    ta.state.normalize_selections();
-                }
-            };
-
-            let editor_el = if is_readonly {
-                bind_target(
-                    widget(editor)
-                        .node_ref(editor_ref)
-                        .value(tools.selected_file_content())
-                        .bind(bind_editor_state),
-                    target_ids::FILES_EDITOR,
+            let content_body = if *is_image {
+                let image_view = when(
+                    move || !tools.selected_file_image_slot().get().is_empty(),
+                    move || {
+                        bind_target(
+                            host_surface(move || {
+                                TextureSlotName::from(tools.selected_file_image_slot().get())
+                            })
+                            .fit(ContentFit::Contain)
+                            .texture_size(move || tools.selected_file_image_size().get())
+                            .accessibility_role(AccessibilityRole::Region)
+                            .label(Some(Arc::from("工作区图片预览")))
+                            .width(LengthSpec::Fill)
+                            .height(LengthSpec::Fill)
+                            .min_width(LengthSpec::Px(0.0))
+                            .min_height(LengthSpec::Px(EDITOR_MIN_HEIGHT_PX)),
+                            target_ids::FILES_IMAGE_PREVIEW,
+                        )
+                    },
+                );
+                let dim_caption = widget(
+                    Text::new("")
+                        .role(TypeRole::Hint)
+                        .color(SemanticColorRole::Muted),
                 )
+                .value(move || match tools.selected_file_image_size().get() {
+                    Some([w, h]) => format!("图片尺寸：{w} × {h} 像素"),
+                    None => String::from("正在解码图片..."),
+                });
+                widget(
+                    Stack::fill_column(0.0)
+                        .gap_step(SpacingStep::Sm)
+                        .padding_step(SpacingStep::Xl, SpacingStep::Lg)
+                        .min_width(LengthSpec::Px(0.0))
+                        .min_height(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    widget(
+                        Stack::fill_column(0.0)
+                            .surface(SemanticColorRole::Subtle)
+                            .border(SemanticColorRole::Border, HAIRLINE)
+                            .radius(RadiusTier::Md)
+                            .min_width(LengthSpec::Px(0.0))
+                            .min_height(LengthSpec::Px(EDITOR_MIN_HEIGHT_PX))
+                            .with_layout(|layout| {
+                                layout.overflow_x = OverflowSpec::Hidden;
+                                layout.overflow_y = OverflowSpec::Hidden;
+                            }),
+                    )
+                    .children(image_view),
+                    dim_caption,
+                ))
                 .into_any()
             } else {
-                bind_target(
-                    widget(editor)
-                        .node_ref(editor_ref)
-                        .model(tools.selected_file_content())
-                        .bind(bind_editor_state)
-                        .on_cx(|_, _: &TextChanged, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                CodingMsg::MarkWorkspaceFileDirty,
-                            ));
+                let is_readonly = *readonly || *truncated;
+                let mut editor = TextArea::new(tools.selected_file_content().get_untracked())
+                    .accessible_name(if is_readonly {
+                        "文件内容只读预览"
+                    } else {
+                        "文件内容编辑器"
+                    })
+                    .read_only(is_readonly)
+                    .line_numbers(true)
+                    .code_editor(true)
+                    .occurrence_highlight(true);
+                if !language.is_empty() {
+                    editor.highlight = Some(HighlightRequest::highlight(language.as_str()));
+                }
+                {
+                    let layout = editor.style.layout_mut();
+                    layout.width = Some(LengthSpec::Fill);
+                    layout.height = Some(LengthSpec::Fill);
+                    layout.min_width = Some(LengthSpec::Px(0.0));
+                    layout.min_height = Some(LengthSpec::Px(EDITOR_MIN_HEIGHT_PX));
+                    layout.flex_grow = Some(1.0);
+                    layout.flex_shrink = Some(1.0);
+                    layout.text_ext.font_family = Some(String::from("monospace"));
+                }
+
+                let mut last_find_open_seq = tools.files_find_open_seq().get_untracked();
+                let find_bar = bind_target(
+                    widget(FindReplaceBar::new().read_only(is_readonly))
+                        .bind(move |bar| {
+                            let next_open_seq = tools.files_find_open_seq().get();
+                            if next_open_seq != last_find_open_seq {
+                                last_find_open_seq = next_open_seq;
+                                find_expanded.set(true);
+                            }
+                            let query = find_query.get();
+                            let replacement = find_replacement.get();
+                            let expanded = find_expanded.get();
+                            let current_idx = find_match_index.get();
+                            bar.read_only = is_readonly;
+                            bar.expanded = expanded;
+                            bar.query = query.clone();
+                            bar.replacement = replacement;
+                            bar.feedback = if !expanded || query.is_empty() {
+                                Arc::from("")
+                            } else {
+                                let count = tools.selected_file_content().with(|content| {
+                                    find_matches(content, &query, TextSearchOptions::default()).len()
+                                });
+                                if count == 0 {
+                                    Arc::from("无匹配")
+                                } else {
+                                    Arc::from(format!(
+                                        "第 {} / {} 处",
+                                        current_idx.min(count - 1) + 1,
+                                        count
+                                    ))
+                                }
+                            };
+                        })
+                        .on_cx(move |_, event: &FindReplaceEvent, cx| match event {
+                            FindReplaceEvent::Expanded(open) => {
+                                find_expanded.set(*open);
+                            }
+                            FindReplaceEvent::QueryChanged(q) => {
+                                find_query.set(q.clone());
+                                find_match_index.set(0);
+                                if !q.is_empty() {
+                                    let seq = jump_seq.get_untracked().wrapping_add(1);
+                                    jump_seq.set(seq);
+                                    editor_jump
+                                        .set(Some(EditorJumpTarget::MatchIndex { index: 0, seq }));
+                                }
+                            }
+                            FindReplaceEvent::ReplacementChanged(r) => {
+                                find_replacement.set(r.clone());
+                            }
+                            FindReplaceEvent::Next | FindReplaceEvent::Previous => {
+                                let query = find_query.get_untracked();
+                                if query.is_empty() {
+                                    return;
+                                }
+                                let forward = matches!(event, FindReplaceEvent::Next);
+                                let count = tools.selected_file_content().with(|content| {
+                                    find_matches(content, &query, TextSearchOptions::default()).len()
+                                });
+                                if count == 0 {
+                                    return;
+                                }
+                                let cur = find_match_index.get_untracked().min(count - 1);
+                                let next_idx = if forward {
+                                    (cur + 1) % count
+                                } else if cur == 0 {
+                                    count - 1
+                                } else {
+                                    cur - 1
+                                };
+                                find_match_index.set(next_idx);
+                                let seq = jump_seq.get_untracked().wrapping_add(1);
+                                jump_seq.set(seq);
+                                editor_jump.set(Some(EditorJumpTarget::MatchIndex {
+                                    index: next_idx,
+                                    seq,
+                                }));
+                            }
+                            FindReplaceEvent::Replace => {
+                                if is_readonly {
+                                    return;
+                                }
+                                let query = find_query.get_untracked();
+                                if query.is_empty() {
+                                    return;
+                                }
+                                let replacement = find_replacement.get_untracked();
+                                let replaced = tools.selected_file_content().with(|content| {
+                                    let matches =
+                                        find_matches(content, &query, TextSearchOptions::default());
+                                    if matches.is_empty() {
+                                        return None;
+                                    }
+                                    let cur =
+                                        find_match_index.get_untracked().min(matches.len() - 1);
+                                    let m = &matches[cur];
+                                    let mut next = String::with_capacity(
+                                        content.len() - (m.end - m.start) + replacement.len(),
+                                    );
+                                    next.push_str(&content[..m.start]);
+                                    next.push_str(&replacement);
+                                    next.push_str(&content[m.end..]);
+                                    let next_count =
+                                        find_matches(&next, &query, TextSearchOptions::default())
+                                            .len();
+                                    let next_idx = if next_count == 0 {
+                                        0
+                                    } else {
+                                        cur.min(next_count - 1)
+                                    };
+                                    Some((next, next_idx, next_count > 0))
+                                });
+                                if let Some((next_content, next_idx, has_more)) = replaced {
+                                    find_match_index.set(next_idx);
+                                    if has_more {
+                                        let seq = jump_seq.get_untracked().wrapping_add(1);
+                                        jump_seq.set(seq);
+                                        editor_jump.set(Some(EditorJumpTarget::MatchIndex {
+                                            index: next_idx,
+                                            seq,
+                                        }));
+                                    }
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        CodingMsg::ReplaceSelectedFileContent(next_content),
+                                    ));
+                                }
+                            }
+                            FindReplaceEvent::ReplaceAll => {
+                                if is_readonly {
+                                    return;
+                                }
+                                let query = find_query.get_untracked();
+                                if query.is_empty() {
+                                    return;
+                                }
+                                let replacement = find_replacement.get_untracked();
+                                let replaced = tools.selected_file_content().with(|content| {
+                                    let (next, count) = replace_all_matches(
+                                        content,
+                                        &query,
+                                        &replacement,
+                                        TextSearchOptions::default(),
+                                    );
+                                    (count > 0).then_some(next)
+                                });
+                                if let Some(next_content) = replaced {
+                                    find_match_index.set(0);
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        CodingMsg::ReplaceSelectedFileContent(next_content),
+                                    ));
+                                }
+                            }
                         }),
-                    target_ids::FILES_EDITOR,
+                    target_ids::FILES_FIND_REPLACE,
+                );
+
+                let diag_path = selected_path.clone();
+                let mut last_jump_seq = 0u64;
+                let mut last_store_jump_seq = 0u64;
+                let bind_editor_state = move |ta: &mut TextArea| {
+                    tools.selected_file_content().with(|_| ());
+                    let next_diags = tools.lsp_diagnostics().with(|rows| {
+                        map_lsp_diagnostics_for_file(&diag_path, ta.state.value.as_ref(), rows)
+                    });
+                    if ta.diagnostics.as_ref() != next_diags.as_ref() {
+                        ta.diagnostics = next_diags;
+                    }
+
+                    let query = find_query.get();
+                    let expanded = find_expanded.get();
+                    let active_idx = find_match_index.get();
+                    let next_matches: Arc<[TextMatchSpan]> = if expanded && !query.is_empty() {
+                        let matches = find_matches(
+                            ta.state.value.as_ref(),
+                            &query,
+                            TextSearchOptions::default(),
+                        );
+                        let clamped_idx = if matches.is_empty() {
+                            0
+                        } else {
+                            active_idx.min(matches.len() - 1)
+                        };
+                        let spans: Vec<TextMatchSpan> = matches
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, range)| {
+                                let span = TextMatchSpan::new(range.start, range.end - range.start);
+                                if i == clamped_idx {
+                                    span.current()
+                                } else {
+                                    span
+                                }
+                            })
+                            .collect();
+                        Arc::from(spans)
+                    } else {
+                        Arc::from([])
+                    };
+                    if ta.match_spans.as_ref() != next_matches.as_ref() {
+                        ta.match_spans = next_matches;
+                    }
+
+                    if let Some(target) = editor_jump.get()
+                        && target.seq() != last_jump_seq
+                    {
+                        last_jump_seq = target.seq();
+                        let text = ta.state.value.as_ref();
+                        let selection = match target {
+                            EditorJumpTarget::MatchIndex { index, .. } => {
+                                let matches =
+                                    find_matches(text, &query, TextSearchOptions::default());
+                                matches
+                                    .get(index)
+                                    .map(|r| TextSelection::new(r.start, r.end))
+                            }
+                            EditorJumpTarget::LineCol {
+                                line, character, ..
+                            } => {
+                                let (offset, len) = lsp_position_to_byte_span(text, line, character);
+                                Some(TextSelection::new(offset, offset.saturating_add(len)))
+                            }
+                        };
+                        if let Some(sel) = selection {
+                            ta.state.selection = sel;
+                            ta.state.normalize_selections();
+                        }
+                    }
+
+                    if let Some((jump_path, line, col, seq)) = tools.pending_editor_jump().get()
+                        && seq != last_store_jump_seq
+                        && diagnostic_paths_match(&jump_path, &diag_path)
+                    {
+                        last_store_jump_seq = seq;
+                        let text = ta.state.value.as_ref();
+                        let (offset, len) = lsp_position_to_byte_span(text, line, col);
+                        ta.state.selection = TextSelection::new(offset, offset.saturating_add(len));
+                        ta.state.normalize_selections();
+                    }
+                };
+
+                let key_editor_ref = editor_ref;
+                let key_dispatcher = dispatcher.clone();
+                let key_path = selected_path.clone();
+                on_mount(move |cx| {
+                    let Some(id) = key_editor_ref.get_untracked() else {
+                        return;
+                    };
+                    let entity = Entity::<TextArea>::from_stable_id(id);
+                    let _ = cx.on_view_key(entity, move |ta, key: &KeyInput| {
+                        if key.state == KeyState::Pressed && key.logical.0.as_ref() == "F12" {
+                            let offset = ta.state.selection.focus.min(ta.state.value.len());
+                            let (line, character) =
+                                byte_offset_to_lsp_position(ta.state.value.as_ref(), offset);
+                            if let Some(ref d) = key_dispatcher {
+                                d.dispatch(
+                                    CodingMsg::LspGotoDefinition {
+                                        path: key_path.clone(),
+                                        cursor: Some((line, character)),
+                                    }
+                                    .into(),
+                                );
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                });
+
+                let editor_el = if is_readonly {
+                    bind_target(
+                        widget(editor)
+                            .node_ref(editor_ref)
+                            .value(tools.selected_file_content())
+                            .bind(bind_editor_state),
+                        target_ids::FILES_EDITOR,
+                    )
+                    .into_any()
+                } else {
+                    bind_target(
+                        widget(editor)
+                            .node_ref(editor_ref)
+                            .model(tools.selected_file_content())
+                            .bind(bind_editor_state)
+                            .on_cx(|_, _: &TextChanged, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    CodingMsg::MarkWorkspaceFileDirty,
+                                ));
+                            }),
+                        target_ids::FILES_EDITOR,
+                    )
+                    .into_any()
+                };
+
+                let hover_bar = when(
+                    move || !tools.lsp_hover_contents().get().trim().is_empty(),
+                    move || {
+                        let mut card = Card::new()
+                            .kind(CardKind::Outlined)
+                            .border(SemanticColorRole::Border)
+                            .radius(RadiusTier::Md);
+                        card.style = card.style.clone().padding_step(SpacingStep::Md, SpacingStep::Sm);
+                        card.style.layout_mut().width = Some(LengthSpec::Fill);
+                        widget(card).children(
+                            widget(Stack::column(0.0).gap_step(SpacingStep::Xxs).width(LengthSpec::Fill))
+                                .children((
+                                    widget(
+                                        Stack::bar(0.0)
+                                            .gap_step(SpacingStep::Xs)
+                                            .align(AlignSpec::Center)
+                                            .min_width(LengthSpec::Px(0.0)),
+                                    )
+                                    .children((
+                                        widget(
+                                            Text::new("")
+                                                .role(TypeRole::Hint)
+                                                .weight(TextWeight::Semibold)
+                                                .color(SemanticColorRole::Accent)
+                                                .truncating(),
+                                        )
+                                        .flex_shrink(1.0)
+                                        .min_width(LengthSpec::Px(0.0))
+                                        .value(move || {
+                                            format!("符号说明 · {}", tools.lsp_hover_location().get())
+                                        }),
+                                        widget(Stack::spacer()),
+                                        widget(
+                                            IconButton::tool(tabler::X, "关闭悬停说明")
+                                                .kind(ButtonKind::Text),
+                                        )
+                                        .on_cx(|_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(DesktopMessage::from(
+                                                CodingMsg::ClearLspHover,
+                                            ));
+                                        }),
+                                    )),
+                                    widget(
+                                        ScrollView::new(ScrollAxes::Vertical)
+                                            .label("悬停文档内容")
+                                            .with_layout(|layout| {
+                                                layout.width = Some(LengthSpec::Fill);
+                                                layout.theme.max_height = Some(
+                                                    ThemeExpr::from(ThemeToken::Control(
+                                                        ControlSize::Large,
+                                                    ))
+                                                    .scaled(5.0),
+                                                );
+                                            }),
+                                    )
+                                    .children(
+                                        widget(
+                                            Text::new("")
+                                                .role(TypeRole::Meta)
+                                                .color(SemanticColorRole::Text)
+                                                .width(LengthSpec::Fill),
+                                        )
+                                        .value(move || tools.lsp_hover_contents().get()),
+                                    ),
+                                )),
+                        )
+                    },
+                );
+
+                let refs_section = when(
+                    move || !tools.lsp_references().is_empty(),
+                    move || {
+                        let mut card = Card::new()
+                            .kind(CardKind::Outlined)
+                            .border(SemanticColorRole::Border)
+                            .radius(RadiusTier::Md);
+                        card.style = card.style.clone().padding_step(SpacingStep::Md, SpacingStep::Sm);
+                        card.style.layout_mut().width = Some(LengthSpec::Fill);
+                        widget(card).children(
+                            widget(Stack::column(0.0).gap_step(SpacingStep::Xs).width(LengthSpec::Fill))
+                                .children((
+                                    widget(
+                                        Stack::bar(0.0)
+                                            .gap_step(SpacingStep::Xs)
+                                            .align(AlignSpec::Center)
+                                            .min_width(LengthSpec::Px(0.0)),
+                                    )
+                                    .children((
+                                        widget(
+                                            Text::new("")
+                                                .role(TypeRole::Hint)
+                                                .weight(TextWeight::Semibold)
+                                                .color(SemanticColorRole::Text)
+                                                .truncating(),
+                                        )
+                                        .flex_shrink(1.0)
+                                        .min_width(LengthSpec::Px(0.0))
+                                        .value(move || tools.lsp_references_query().get()),
+                                        widget(Stack::spacer()),
+                                        widget(
+                                            IconButton::tool(tabler::X, "关闭引用列表")
+                                                .kind(ButtonKind::Text),
+                                        )
+                                        .on_cx(|_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(DesktopMessage::from(
+                                                CodingMsg::ClearLspReferences,
+                                            ));
+                                        }),
+                                    )),
+                                    widget(
+                                        ScrollView::new(ScrollAxes::Vertical)
+                                            .label("符号引用列表")
+                                            .with_layout(|layout| {
+                                                layout.width = Some(LengthSpec::Fill);
+                                                layout.theme.max_height = Some(
+                                                    ThemeExpr::from(ThemeToken::Control(
+                                                        ControlSize::Large,
+                                                    ))
+                                                    .scaled(4.0),
+                                                );
+                                            }),
+                                    )
+                                    .children(
+                                        tools
+                                            .lsp_references()
+                                            .keyed(|loc| {
+                                                format!(
+                                                    "{}:{}:{}",
+                                                    loc.path, loc.line, loc.character
+                                                )
+                                            })
+                                            .each(move |loc| {
+                                                let path = loc.path().get_untracked();
+                                                let line = loc.line().get_untracked();
+                                                let character = loc.character().get_untracked();
+                                                let preview = loc.preview().get_untracked();
+                                                let tid = format!(
+                                                    "{}{preview}",
+                                                    target_ids::FILES_LSP_REF_PREFIX
+                                                );
+                                                bind_target_dynamic(
+                                                    widget(
+                                                        ListItem::new(preview)
+                                                            .role(ListItemRole::Button)
+                                                            .size(ControlSize::Small),
+                                                    )
+                                                    .on_cx(move |_, _: &Activate, cx| {
+                                                        cx.dispatch_program_all(
+                                                            DesktopMessage::from(
+                                                                CodingMsg::OpenWorkspaceFileAt {
+                                                                    path: path.clone(),
+                                                                    line: line.saturating_add(1),
+                                                                    character: character
+                                                                        .saturating_add(1),
+                                                                },
+                                                            ),
+                                                        );
+                                                    }),
+                                                    tid,
+                                                )
+                                            })
+                                            .container(widget(
+                                                Stack::column(0.0).gap_step(SpacingStep::Xxs),
+                                            )),
+                                    ),
+                                )),
+                        )
+                    },
+                );
+
+                widget(
+                    Stack::fill_column(0.0)
+                        .gap_step(SpacingStep::Sm)
+                        .padding_step(SpacingStep::Xl, SpacingStep::Lg)
+                        .min_width(LengthSpec::Px(0.0))
+                        .min_height(LengthSpec::Px(0.0)),
                 )
+                .children((find_bar, editor_el, hover_bar, refs_section))
                 .into_any()
             };
-
-            let content_body = widget(
-                Stack::fill_column(0.0)
-                    .gap_step(SpacingStep::Sm)
-                    .padding_step(SpacingStep::Xl, SpacingStep::Lg)
-                    .min_width(LengthSpec::Px(0.0))
-                    .min_height(LengthSpec::Px(0.0)),
-            )
-            .children((find_bar, editor_el));
 
             let active_diag_path = selected_path.clone();
             let active_diag_path_for_rows = selected_path.clone();
@@ -1591,7 +2255,25 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
             .min_width(LengthSpec::Px(0.0))
             .min_height(LengthSpec::Px(0.0)),
     )
-    .children(body)
+    .children((
+        open_tabs_strip,
+        dirty_tab_confirm_banner,
+        disk_conflict_banner,
+        body,
+    ))
+}
+
+pub fn byte_offset_to_lsp_position(text: &str, byte_offset: usize) -> (u32, u32) {
+    let clamped = byte_offset.min(text.len());
+    let mut safe = clamped;
+    while safe > 0 && !text.is_char_boundary(safe) {
+        safe -= 1;
+    }
+    let prefix = &text[..safe];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
+    let line_start = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let character = prefix[line_start..].encode_utf16().count() as u32;
+    (line, character)
 }
 
 fn build_workspace_tree_nodes(

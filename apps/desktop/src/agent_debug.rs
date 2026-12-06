@@ -509,8 +509,12 @@ fn execute_ui_click(
 ) -> Result<AgentDebugObservation, String> {
     let (document, node) = resolve_mounted_enabled_node(app, window_id, cx, target_id)?;
 
-    if target_id == target_ids::PROJECT_OPEN
-        && let Some(path) = path
+    if matches!(
+        target_id,
+        target_ids::PROJECT_OPEN
+            | target_ids::STATUS_PROJECT_OPEN
+            | target_ids::WELCOME_OPEN_PROJECT
+    ) && let Some(path) = path
     {
         app.open_project_folder(window_id, cx, path)
             .map_err(|err| {

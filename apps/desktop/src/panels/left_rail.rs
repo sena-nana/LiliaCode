@@ -277,17 +277,52 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
     let filtered_projects = computed(move || {
         let query = shell.sidebar_search().get();
         let tasks = shell.tasks().get();
-        let archived_ids = shell.archived_task_ids().get();
-        shell
+        let archived_task_ids = shell.archived_task_ids().get();
+        let pinned_project_ids = shell.pinned_project_ids().get();
+        let archived_project_ids = shell.archived_project_ids().get();
+        let msg_matches = shell.sidebar_message_matches().get();
+        let mut rows: Vec<ProjectRow> = shell
             .projects()
             .get()
             .into_iter()
+            .filter(|project| !archived_project_ids.iter().any(|id| id == &project.id))
             .filter(|project| {
                 matches_search(&project.name, &query)
                     || tasks.iter().any(|task| {
                         task.project_id == project.id
-                            && !archived_ids.iter().any(|id| id == &task.id)
-                            && matches_search(&task.title, &query)
+                            && !archived_task_ids.iter().any(|id| id == &task.id)
+                            && (matches_search(&task.title, &query)
+                                || (!query.trim().is_empty() && msg_matches.contains_key(&task.id)))
+                    })
+            })
+            .collect();
+        rows.sort_by_key(|project| {
+            let pinned_rank = if pinned_project_ids.iter().any(|id| id == &project.id) {
+                0usize
+            } else {
+                1usize
+            };
+            pinned_rank
+        });
+        rows
+    });
+
+    let archived_projects = computed(move || {
+        let query = shell.sidebar_search().get();
+        let tasks = shell.tasks().get();
+        let archived_project_ids = shell.archived_project_ids().get();
+        let msg_matches = shell.sidebar_message_matches().get();
+        shell
+            .projects()
+            .get()
+            .into_iter()
+            .filter(|project| archived_project_ids.iter().any(|id| id == &project.id))
+            .filter(|project| {
+                matches_search(&project.name, &query)
+                    || tasks.iter().any(|task| {
+                        task.project_id == project.id
+                            && (matches_search(&task.title, &query)
+                                || (!query.trim().is_empty() && msg_matches.contains_key(&task.id)))
                     })
             })
             .collect::<Vec<ProjectRow>>()
@@ -337,6 +372,7 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
         let pinned_ids = shell.pinned_task_ids().get();
         let archived_ids = shell.archived_task_ids().get();
         let sort_mode = shell.task_sort_mode().get();
+        let msg_matches = shell.sidebar_message_matches().get();
         let mut rows: Vec<TaskRow> = shell
             .tasks()
             .get()
@@ -344,7 +380,8 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
             .filter(|task| {
                 task.project_id.is_empty()
                     && !archived_ids.iter().any(|id| id == &task.id)
-                    && matches_search(&task.title, &query)
+                    && (matches_search(&task.title, &query)
+                        || (!query.trim().is_empty() && msg_matches.contains_key(&task.id)))
             })
             .collect();
         sort_sidebar_tasks(&mut rows, &pinned_ids, &sort_mode);
@@ -367,12 +404,15 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
         let pinned_ids = shell.pinned_task_ids().get();
         let archived_ids = shell.archived_task_ids().get();
         let sort_mode = shell.task_sort_mode().get();
+        let msg_matches = shell.sidebar_message_matches().get();
         let mut rows: Vec<TaskRow> = shell
             .tasks()
             .get()
             .into_iter()
             .filter(|task| {
-                archived_ids.iter().any(|id| id == &task.id) && matches_search(&task.title, &query)
+                archived_ids.iter().any(|id| id == &task.id)
+                    && (matches_search(&task.title, &query)
+                        || (!query.trim().is_empty() && msg_matches.contains_key(&task.id)))
             })
             .collect();
         sort_sidebar_tasks(&mut rows, &pinned_ids, &sort_mode);
@@ -434,6 +474,58 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
         },
     );
 
+    let archived_projects_section = when(
+        move || !archived_projects.get().is_empty(),
+        move || {
+            let toggle_row = widget(SidebarRow::new("已归档项目").size(ControlSize::Small))
+                .leading(widget(SidebarRowIcon::new(tabler::CHEVRON_RIGHT)).bind(
+                    move |glyph| {
+                        let expanded = !shell.sidebar_search().get().trim().is_empty()
+                            || shell.archived_projects_expanded().get();
+                        glyph.icon = if expanded {
+                            tabler::CHEVRON_DOWN
+                        } else {
+                            tabler::CHEVRON_RIGHT
+                        };
+                    },
+                ))
+                .bind(move |row| {
+                    let count = archived_projects.get().len();
+                    let label = format!("已归档项目 ({count})");
+                    if row.label.as_ref() != label {
+                        row.label = Arc::from(label);
+                    }
+                })
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        ShellMsg::ToggleArchivedProjectsSection,
+                    ));
+                });
+
+            let list = widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Xxs)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .visible(move || {
+                !shell.sidebar_search().get().trim().is_empty()
+                    || shell.archived_projects_expanded().get()
+            })
+            .children(each(
+                archived_projects,
+                |project| project.id.clone(),
+                move |project| build_project_branch(store, project),
+            ));
+
+            widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Xxs)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((divider(), toggle_row, list))
+        },
+    );
+
     let search_empty = when(
         move || {
             let query = shell.sidebar_search().get();
@@ -441,6 +533,7 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
                 return false;
             }
             filtered_projects.get().is_empty()
+                && archived_projects.get().is_empty()
                 && temp_tasks.get().is_empty()
                 && archived_tasks.get().is_empty()
         },
@@ -460,6 +553,7 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
         projects_section,
         temp_section,
         archived_section,
+        archived_projects_section,
         search_empty,
     ))
 }
@@ -623,6 +717,12 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                     new_task_target,
                 );
 
+                let menu_pin_id = project.id.clone();
+                let menu_pin_check_id = project.id.clone();
+                let menu_pin_target = target_ids::project_pin_target_id(&project.id);
+                let menu_archive_id = project.id.clone();
+                let menu_archive_check_id = project.id.clone();
+                let menu_archive_target = target_ids::project_archive_target_id(&project.id);
                 let project_menu = bind_target(
                     widget(
                         ActionMenu::new()
@@ -632,6 +732,58 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                             .placement(PopoverPlacement::Right),
                     )
                     .children((
+                        bind_target(
+                            widget(ActionMenuItem::new("置顶项目").leading(tabler::PIN))
+                                .bind(move |item| {
+                                    let is_pinned = shell
+                                        .pinned_project_ids()
+                                        .get()
+                                        .iter()
+                                        .any(|id| id == &menu_pin_check_id);
+                                    item.label = Arc::from(if is_pinned {
+                                        "取消置顶项目"
+                                    } else {
+                                        "置顶项目"
+                                    });
+                                    item.leading = Some(if is_pinned {
+                                        tabler::PINNED_OFF
+                                    } else {
+                                        tabler::PIN
+                                    });
+                                })
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ShellMsg::TogglePinProject(menu_pin_id.clone()),
+                                    ));
+                                }),
+                            menu_pin_target,
+                        ),
+                        bind_target(
+                            widget(ActionMenuItem::new("归档项目").leading(tabler::ARCHIVE))
+                                .bind(move |item| {
+                                    let is_archived = shell
+                                        .archived_project_ids()
+                                        .get()
+                                        .iter()
+                                        .any(|id| id == &menu_archive_check_id);
+                                    item.label = Arc::from(if is_archived {
+                                        "取消归档项目"
+                                    } else {
+                                        "归档项目"
+                                    });
+                                    item.leading = Some(if is_archived {
+                                        tabler::ARCHIVE_OFF
+                                    } else {
+                                        tabler::ARCHIVE
+                                    });
+                                })
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ShellMsg::ToggleArchiveProject(menu_archive_id.clone()),
+                                    ));
+                                }),
+                            menu_archive_target,
+                        ),
                         bind_target(
                             widget(ActionMenuItem::new("重命名").leading(tabler::PENCIL)).on_cx(
                                 move |_, _: &Activate, cx| {
@@ -723,6 +875,7 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
         let pinned_ids = shell.pinned_task_ids().get();
         let archived_ids = shell.archived_task_ids().get();
         let sort_mode = shell.task_sort_mode().get();
+        let msg_matches = shell.sidebar_message_matches().get();
         let project_matches = matches_search(&project_item.name().get(), &query);
         let mut rows: Vec<TaskRow> = shell
             .tasks()
@@ -731,7 +884,9 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
             .filter(|task| {
                 task.project_id == tasks_project_id
                     && !archived_ids.iter().any(|id| id == &task.id)
-                    && (project_matches || matches_search(&task.title, &query))
+                    && (project_matches
+                        || matches_search(&task.title, &query)
+                        || (!query.trim().is_empty() && msg_matches.contains_key(&task.id)))
             })
             .collect();
         sort_sidebar_tasks(&mut rows, &pinned_ids, &sort_mode);
@@ -821,91 +976,173 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                 let rename_target = target_ids::task_rename_target_id(&task_id);
                 let delete_target = target_ids::task_delete_target_id(&task_id);
 
-                let menu = bind_target(
-                    widget(
-                        ActionMenu::new()
-                            .trigger_icon(tabler::DOTS, "会话操作")
-                            .bare_trigger(true)
-                            .compact_trigger(true)
-                            .placement(PopoverPlacement::Right),
-                    )
-                    .children((
+                let move_task_id = task_id.clone();
+                let current_task_project = task.project_id.clone();
+                let menu = dynamic(
+                    move || (shell.projects().get(), shell.archived_project_ids().get()),
+                    move |(projects, archived_pids)| {
+                        let pin_check_id = pin_check_id.clone();
+                        let pin_id = pin_id.clone();
+                        let pin_target = pin_target.clone();
+                        let archive_check_id = archive_check_id.clone();
+                        let archive_id = archive_id.clone();
+                        let archive_target = archive_target.clone();
+                        let rename_id = rename_id.clone();
+                        let rename_target = rename_target.clone();
+                        let delete_id = delete_id.clone();
+                        let delete_target = delete_target.clone();
+                        let menu_target = menu_target.clone();
+                        let move_task_id = move_task_id.clone();
+                        let current_task_project = current_task_project.clone();
+                        let target_projects: Vec<(String, String)> = projects
+                            .iter()
+                            .filter(|p| {
+                                p.id != current_task_project
+                                    && !archived_pids.iter().any(|aid| aid == &p.id)
+                            })
+                            .map(|p| (p.id.clone(), p.name.clone()))
+                            .collect();
+
                         bind_target(
-                            widget(ActionMenuItem::new("置顶会话").leading(tabler::PIN))
-                                .bind(move |item| {
-                                    let is_pinned = shell
-                                        .pinned_task_ids()
-                                        .get()
-                                        .iter()
-                                        .any(|id| id == &pin_check_id);
-                                    item.label = Arc::from(if is_pinned {
-                                        "取消置顶"
-                                    } else {
-                                        "置顶会话"
-                                    });
-                                    item.leading = Some(if is_pinned {
-                                        tabler::PINNED_OFF
-                                    } else {
-                                        tabler::PIN
-                                    });
-                                })
-                                .on_cx(move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        ShellMsg::TogglePinTask(pin_id.clone()),
+                            widget(
+                                ActionMenu::new()
+                                    .trigger_icon(tabler::DOTS, "会话操作")
+                                    .bare_trigger(true)
+                                    .compact_trigger(true)
+                                    .placement(PopoverPlacement::Right),
+                            )
+                            .with(move |menu| {
+                                menu.add(bind_target(
+                                    widget(ActionMenuItem::new("置顶会话").leading(tabler::PIN))
+                                        .bind(move |item| {
+                                            let is_pinned = shell
+                                                .pinned_task_ids()
+                                                .get()
+                                                .iter()
+                                                .any(|id| id == &pin_check_id);
+                                            item.label = Arc::from(if is_pinned {
+                                                "取消置顶"
+                                            } else {
+                                                "置顶会话"
+                                            });
+                                            item.leading = Some(if is_pinned {
+                                                tabler::PINNED_OFF
+                                            } else {
+                                                tabler::PIN
+                                            });
+                                        })
+                                        .on_cx(move |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    ShellMsg::TogglePinTask(pin_id.clone()),
+                                                ),
+                                            );
+                                        }),
+                                    pin_target.clone(),
+                                ));
+                                menu.add(bind_target(
+                                    widget(ActionMenuItem::new("归档会话").leading(tabler::ARCHIVE))
+                                        .bind(move |item| {
+                                            let is_archived = shell
+                                                .archived_task_ids()
+                                                .get()
+                                                .iter()
+                                                .any(|id| id == &archive_check_id);
+                                            item.label = Arc::from(if is_archived {
+                                                "取消归档"
+                                            } else {
+                                                "归档会话"
+                                            });
+                                            item.leading = Some(if is_archived {
+                                                tabler::ARCHIVE_OFF
+                                            } else {
+                                                tabler::ARCHIVE
+                                            });
+                                        })
+                                        .on_cx(move |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    ShellMsg::ToggleArchiveTask(archive_id.clone()),
+                                                ),
+                                            );
+                                        }),
+                                    archive_target.clone(),
+                                ));
+                                for (target_pid, target_pname) in target_projects {
+                                    let tid = move_task_id.clone();
+                                    let pid = target_pid.clone();
+                                    let move_target =
+                                        target_ids::task_move_project_target_id(&tid, &pid);
+                                    menu.add(bind_target(
+                                        widget(
+                                            ActionMenuItem::new(format!("移至 · {target_pname}"))
+                                                .leading(tabler::FOLDER_SHARE),
+                                        )
+                                        .on_cx(move |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    ShellMsg::MoveTaskToProject {
+                                                        task_id: tid.clone(),
+                                                        project_id: Some(pid.clone()),
+                                                    },
+                                                ),
+                                            );
+                                        }),
+                                        move_target,
                                     ));
-                                }),
-                            pin_target,
-                        ),
-                        bind_target(
-                            widget(ActionMenuItem::new("归档会话").leading(tabler::ARCHIVE))
-                                .bind(move |item| {
-                                    let is_archived = shell
-                                        .archived_task_ids()
-                                        .get()
-                                        .iter()
-                                        .any(|id| id == &archive_check_id);
-                                    item.label = Arc::from(if is_archived {
-                                        "取消归档"
-                                    } else {
-                                        "归档会话"
-                                    });
-                                    item.leading = Some(if is_archived {
-                                        tabler::ARCHIVE_OFF
-                                    } else {
-                                        tabler::ARCHIVE
-                                    });
-                                })
-                                .on_cx(move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        ShellMsg::ToggleArchiveTask(archive_id.clone()),
+                                }
+                                if !current_task_project.is_empty() {
+                                    let tid = move_task_id.clone();
+                                    let move_target =
+                                        target_ids::task_move_project_target_id(&tid, "unscoped");
+                                    menu.add(bind_target(
+                                        widget(
+                                            ActionMenuItem::new("移至临时对话")
+                                                .leading(tabler::FOLDER_OFF),
+                                        )
+                                        .on_cx(move |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    ShellMsg::MoveTaskToProject {
+                                                        task_id: tid.clone(),
+                                                        project_id: None,
+                                                    },
+                                                ),
+                                            );
+                                        }),
+                                        move_target,
                                     ));
-                                }),
-                            archive_target,
-                        ),
-                        bind_target(
-                            widget(ActionMenuItem::new("重命名").leading(tabler::PENCIL)).on_cx(
-                                move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        ShellMsg::StartRenameTask(rename_id.clone()),
-                                    ));
-                                },
-                            ),
-                            rename_target,
-                        ),
-                        bind_target(
-                            widget(ActionMenuItem::new("删除会话").leading(tabler::TRASH)).on_cx(
-                                move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        ShellMsg::RequestConfirm(PendingConfirmAction::DeleteTask(
-                                            delete_id.clone(),
-                                        )),
-                                    ));
-                                },
-                            ),
-                            delete_target,
-                        ),
-                    )),
-                    menu_target,
+                                }
+                                menu.add(bind_target(
+                                    widget(ActionMenuItem::new("重命名").leading(tabler::PENCIL))
+                                        .on_cx(move |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    ShellMsg::StartRenameTask(rename_id.clone()),
+                                                ),
+                                            );
+                                        }),
+                                    rename_target.clone(),
+                                ));
+                                menu.add(bind_target(
+                                    widget(ActionMenuItem::new("删除会话").leading(tabler::TRASH))
+                                        .on_cx(move |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    ShellMsg::RequestConfirm(
+                                                        PendingConfirmAction::DeleteTask(
+                                                            delete_id.clone(),
+                                                        ),
+                                                    ),
+                                                ),
+                                            );
+                                        }),
+                                    delete_target.clone(),
+                                ));
+                            }),
+                            menu_target,
+                        )
+                    },
                 );
 
                 let leading = dynamic(
@@ -1023,7 +1260,48 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                 )
                 .children((stop_btn, menu));
 
-                bind_target(
+                let snippet_task_id = select_id.clone();
+                let snippet_view = when(
+                    move || {
+                        !shell.sidebar_search().get().trim().is_empty()
+                            && shell
+                                .sidebar_message_matches()
+                                .get()
+                                .contains_key(&snippet_task_id)
+                    },
+                    {
+                        let snippet_task_id = select_id.clone();
+                        move || {
+                            let tid = snippet_task_id.clone();
+                            widget(
+                                Stack::row(0.0)
+                                    .padding_step(SpacingStep::Xl, SpacingStep::Xxs)
+                                    .width(LengthSpec::Fill)
+                                    .min_width(LengthSpec::Px(0.0)),
+                            )
+                            .children(
+                                widget(
+                                    Text::new("")
+                                        .role(TypeRole::Meta)
+                                        .color(SemanticColorRole::Muted)
+                                        .truncating(),
+                                )
+                                .flex_shrink(1.0)
+                                .min_width(LengthSpec::Px(0.0))
+                                .value(move || {
+                                    shell
+                                        .sidebar_message_matches()
+                                        .get()
+                                        .get(&tid)
+                                        .cloned()
+                                        .unwrap_or_default()
+                                }),
+                            )
+                        }
+                    },
+                );
+
+                let row_view = bind_target(
                     widget(
                         SidebarRow::new(title.clone())
                             .depth(depth)
@@ -1059,7 +1337,14 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                         ));
                     }),
                     row_target,
+                );
+                widget(
+                    Stack::column(0.0)
+                        .gap(0.0)
+                        .width(LengthSpec::Fill)
+                        .min_width(LengthSpec::Px(0.0)),
                 )
+                .children((row_view, snippet_view))
                 .into_any()
             }
         },

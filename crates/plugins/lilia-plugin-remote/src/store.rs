@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::protocol::{DEFAULT_PC_NAME, PairedDeviceRecord, RemoteError};
+use crate::protocol::{
+    DEFAULT_PC_NAME, DEFAULT_REMOTE_PORT, PairedDeviceRecord, RemoteError, default_remote_port,
+};
 
 /// Persistence file name inside `$LILIA_HOME/remote/`.
 pub const STATE_FILE_NAME: &str = "state.json";
@@ -42,6 +44,8 @@ pub struct PersistedRemoteState {
     pub keep_awake_enabled: bool,
     #[serde(default)]
     pub require_hmac: bool,
+    #[serde(default = "default_remote_port")]
+    pub configured_port: u16,
     pub endpoint_id: String,
     #[serde(default)]
     pub paired_devices: Vec<PairedDeviceRecord>,
@@ -57,6 +61,7 @@ impl PersistedRemoteState {
             pc_name: default_pc_name(),
             keep_awake_enabled: false,
             require_hmac: false,
+            configured_port: DEFAULT_REMOTE_PORT,
             endpoint_id: format!("pc-{}", Uuid::new_v4()),
             paired_devices: Vec::new(),
             revoked_devices: Vec::new(),
@@ -112,6 +117,10 @@ impl RemoteStore {
                 }
                 if state.pc_name.trim().is_empty() {
                     state.pc_name = default_pc_name();
+                    needs_save = true;
+                }
+                if state.configured_port == 0 {
+                    state.configured_port = DEFAULT_REMOTE_PORT;
                     needs_save = true;
                 }
                 if needs_save {
@@ -316,5 +325,35 @@ mod tests {
             compute_hmac_sha256_hex(&key6, data6),
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
+    }
+
+    #[test]
+    fn persisted_state_defaults_and_preserves_configured_port() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = RemoteStore::new(dir.path().join("remote"));
+        let initial = store.load_or_init().expect("load default state");
+        assert_eq!(initial.configured_port, DEFAULT_REMOTE_PORT);
+
+        let mut updated = initial.clone();
+        updated.configured_port = 42123;
+        store.save(&updated).expect("save updated port");
+
+        let reloaded = store.load_or_init().expect("reload persisted state");
+        assert_eq!(reloaded.configured_port, 42123);
+
+        // Legacy JSON without configured_port should fall back cleanly to DEFAULT_REMOTE_PORT.
+        fs::write(
+            store.state_path(),
+            serde_json::json!({
+                "host_enabled": false,
+                "pc_name": "Legacy PC",
+                "keep_awake_enabled": false,
+                "endpoint_id": "pc-legacy"
+            })
+            .to_string(),
+        )
+        .expect("write legacy state");
+        let migrated = store.load_or_init().expect("load legacy state");
+        assert_eq!(migrated.configured_port, DEFAULT_REMOTE_PORT);
     }
 }

@@ -1,12 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lilia_storage::LiliaDataPaths;
-use mutsuki_agent_contracts::{AgentError, AgentResult, AgentSession};
+use mutsuki_agent_contracts::{AgentError, AgentEvent, AgentResult, AgentRole, AgentSession};
 use mutsuki_agent_services::SessionPersistence;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
 
 use crate::HarnessError;
 
@@ -84,6 +85,24 @@ impl SqliteSessionPersistence {
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
+    pub fn list_session_ids(&self) -> Result<Vec<String>, HarnessError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HarnessError::Persistence("session store mutex poisoned".into()))?;
+        let mut stmt = conn
+            .prepare("SELECT session_id FROM agent_sessions ORDER BY rowid ASC")
+            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row.map_err(|err| HarnessError::Persistence(err.to_string()))?);
+        }
+        Ok(ids)
+    }
+
     /// Loads the latest persisted version of a single session directly from SQLite and refreshes
     /// this process's observed version watermark for it.
     pub fn load_session(&self, session_id: &str) -> Result<Option<AgentSession>, HarnessError> {
@@ -145,6 +164,172 @@ impl SqliteSessionPersistence {
             .and_then(|guard| guard.get(&session.session_id).copied());
         Ok(observed.is_some_and(|obs| db_updated_at > obs.updated_at))
     }
+}
+
+/// Inspects a persisted [`AgentSession`] and returns all `turn_id`s of un-finalized / crashed
+/// turns (left in `running` state or with dangling tool calls that lack results and are not
+/// awaiting interactive approval/input) in deterministic event order.
+pub fn detect_interrupted_turns(session: &AgentSession) -> Vec<String> {
+    let mut turn_order: Vec<&str> = Vec::new();
+    let mut seen_turns: BTreeSet<&str> = BTreeSet::new();
+    let mut turn_states: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut completed_calls: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut started_calls: Vec<(&str, &str)> = Vec::new();
+    let mut last_turn_id: Option<&str> = None;
+
+    for env in &session.events {
+        if let Some(tid) = env.meta.turn_id.as_deref().filter(|t| !t.is_empty()) {
+            if seen_turns.insert(tid) {
+                turn_order.push(tid);
+            }
+            last_turn_id = Some(tid);
+        }
+        match &env.event {
+            AgentEvent::TurnState { turn_id, status } => {
+                if seen_turns.insert(turn_id.as_str()) {
+                    turn_order.push(turn_id.as_str());
+                }
+                turn_states.insert(turn_id.as_str(), status.as_str());
+                last_turn_id = Some(turn_id.as_str());
+            }
+            AgentEvent::FinalResponse { turn_id, .. } => {
+                if seen_turns.insert(turn_id.as_str()) {
+                    turn_order.push(turn_id.as_str());
+                }
+                turn_states.insert(turn_id.as_str(), "completed");
+                last_turn_id = Some(turn_id.as_str());
+            }
+            AgentEvent::Cancelled { turn_id } => {
+                if seen_turns.insert(turn_id.as_str()) {
+                    turn_order.push(turn_id.as_str());
+                }
+                turn_states.insert(turn_id.as_str(), "cancelled");
+                last_turn_id = Some(turn_id.as_str());
+            }
+            AgentEvent::Failed {
+                turn_id: Some(turn_id),
+                ..
+            } => {
+                if seen_turns.insert(turn_id.as_str()) {
+                    turn_order.push(turn_id.as_str());
+                }
+                turn_states.insert(turn_id.as_str(), "failed");
+                last_turn_id = Some(turn_id.as_str());
+            }
+            AgentEvent::ToolCall {
+                turn_id, call_id, ..
+            }
+            | AgentEvent::ToolCallStarted {
+                turn_id, call_id, ..
+            } => {
+                if seen_turns.insert(turn_id.as_str()) {
+                    turn_order.push(turn_id.as_str());
+                }
+                started_calls.push((turn_id.as_str(), call_id.as_str()));
+                last_turn_id = Some(turn_id.as_str());
+            }
+            AgentEvent::ToolCallCompleted {
+                turn_id, call_id, ..
+            }
+            | AgentEvent::ToolResult {
+                turn_id, call_id, ..
+            } => {
+                completed_calls.insert((turn_id.as_str(), call_id.as_str()));
+            }
+            AgentEvent::UserMessage { turn_id, .. } => {
+                if seen_turns.insert(turn_id.as_str()) {
+                    turn_order.push(turn_id.as_str());
+                }
+                last_turn_id = Some(turn_id.as_str());
+            }
+            _ => {}
+        }
+    }
+
+    let open_call_turns: BTreeSet<&str> = started_calls
+        .iter()
+        .filter(|(turn_id, call_id)| !completed_calls.contains(&(*turn_id, *call_id)))
+        .map(|(turn_id, _)| *turn_id)
+        .collect();
+
+    let mut interrupted: Vec<String> = Vec::new();
+    let mut added: BTreeSet<&str> = BTreeSet::new();
+
+    for &turn_id in &turn_order {
+        let state = turn_states.get(turn_id).copied();
+        let is_running = matches!(state, Some("running" | "started"));
+        let has_open_call = open_call_turns.contains(turn_id)
+            && !matches!(
+                state,
+                Some(
+                    "completed"
+                        | "failed"
+                        | "cancelled"
+                        | "interrupted"
+                        | "waiting_approval"
+                        | "waiting_interaction"
+                )
+            );
+        if (is_running || has_open_call) && added.insert(turn_id) {
+            interrupted.push(turn_id.to_owned());
+        }
+    }
+
+    if let Some(last_asst_pos) = session
+        .messages
+        .iter()
+        .rposition(|msg| msg.role == AgentRole::Assistant)
+    {
+        let replied_ids: BTreeSet<&str> = session.messages[last_asst_pos + 1..]
+            .iter()
+            .filter(|msg| msg.role == AgentRole::Tool)
+            .filter_map(|msg| {
+                msg.metadata
+                    .as_ref()
+                    .and_then(|meta| meta.get("tool_call_id").or_else(|| meta.get("call_id")))
+                    .and_then(Value::as_str)
+            })
+            .collect();
+        let has_dangling_msg_call = session.messages[last_asst_pos]
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.get("tool_calls"))
+            .and_then(Value::as_array)
+            .is_some_and(|calls| {
+                calls.iter().any(|c| {
+                    c.get("call_id")
+                        .or_else(|| c.get("id"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !replied_ids.contains(id))
+                })
+            });
+        if has_dangling_msg_call
+            && let Some(tid) = last_turn_id
+            && !matches!(
+                turn_states.get(tid).copied(),
+                Some(
+                    "completed"
+                        | "failed"
+                        | "cancelled"
+                        | "interrupted"
+                        | "waiting_approval"
+                        | "waiting_interaction"
+                )
+            )
+            && added.insert(tid)
+        {
+            interrupted.push(tid.to_owned());
+        }
+    }
+
+    interrupted
+}
+
+/// Inspects a persisted [`AgentSession`] and returns the `turn_id` of an un-finalized / crashed
+/// turn (a turn left in `running` state or with dangling tool calls that lack results and are
+/// not awaiting interactive approval/input).
+pub fn detect_interrupted_turn(session: &AgentSession) -> Option<String> {
+    detect_interrupted_turns(session).into_iter().next()
 }
 
 impl SessionPersistence for SqliteSessionPersistence {
@@ -365,5 +550,46 @@ mod tests {
         s3_a.next_event_sequence = 3;
         s3_a.turn_count = 3;
         proc_a.store(&s3_a).expect("A stores v3 after refresh");
+    }
+
+    #[test]
+    fn detect_interrupted_turns_discovers_all_unfinished_turns_in_order() {
+        use mutsuki_agent_contracts::{AgentEventEnvelope, AgentEventMeta};
+
+        let mut session = sample_session("sess-multi-int", 0, "hi");
+        session.events = vec![
+            AgentEventEnvelope {
+                session_id: "sess-multi-int".into(),
+                sequence: 1,
+                meta: AgentEventMeta::new("e1", "test").with_turn("turn-a"),
+                event: AgentEvent::ToolCall {
+                    turn_id: "turn-a".into(),
+                    call_id: "call-a".into(),
+                    name: "workspace.read_file".into(),
+                    input: serde_json::json!({}),
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "sess-multi-int".into(),
+                sequence: 2,
+                meta: AgentEventMeta::new("e2", "test").with_turn("turn-b"),
+                event: AgentEvent::TurnState {
+                    turn_id: "turn-b".into(),
+                    status: "started".into(),
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "sess-multi-int".into(),
+                sequence: 3,
+                meta: AgentEventMeta::new("e3", "test").with_turn("turn-c"),
+                event: AgentEvent::TurnState {
+                    turn_id: "turn-c".into(),
+                    status: "completed".into(),
+                },
+            },
+        ];
+
+        let detected = detect_interrupted_turns(&session);
+        assert_eq!(detected, vec!["turn-a", "turn-b"]);
     }
 }

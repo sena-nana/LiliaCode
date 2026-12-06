@@ -334,7 +334,7 @@ pub fn collect_context_items(
     let estimated_bytes = summary.len() as u64;
     let estimated_tokens = estimated_bytes.div_ceil(4).max(1);
 
-    Ok(vec![ContextItemRef {
+    let mut items = vec![ContextItemRef {
         item_id: "creator:plugins_runtime".to_owned(),
         category: "plugins_runtime".to_owned(),
         summary,
@@ -349,8 +349,20 @@ pub fn collect_context_items(
             source_version,
         ),
         required: false,
-        placement: ContextInjectionPlacement::Prefix,
-    }])
+        placement: ContextInjectionPlacement::Trailing,
+    }];
+    let mounted_set: std::collections::BTreeSet<String> = config
+        .mounted_context_providers
+        .iter()
+        .cloned()
+        .collect();
+    items.extend(config.runtime.try_collect_all_user_context_items(
+        source_version,
+        &json!({}),
+        None,
+        &mounted_set,
+    )?);
+    Ok(items)
 }
 
 fn format_introspection_summary(introspection: &RuntimeIntrospection) -> String {
@@ -464,7 +476,7 @@ impl CreatorContextRunner {
             estimated_bytes,
             priority: 0,
             required,
-            placement: ContextInjectionPlacement::Prefix,
+            placement: ContextInjectionPlacement::Trailing,
         };
         let output_value = serde_json::to_value(&output).map_err(|err| {
             runtime_failure(

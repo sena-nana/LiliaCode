@@ -38,6 +38,7 @@ pub const SKILLS_TOOL_PROTOCOL: &str = "lilia.skills.tool/execute@1";
 /// Tool name exposed by `lilia-plugin-extensions` for on-demand skill loading.
 pub const SKILL_LOAD_TOOL_NAME: &str = "skills.load";
 pub const SKILL_FILE_NAME: &str = "SKILL.md";
+pub const SKILLS_CONFIG_FILE_NAME: &str = "skills.json";
 pub const DEFAULT_MAX_SKILLS_SUMMARY_BYTES: usize = 16 * 1024;
 const MAX_DISCOVERY_DEPTH: usize = 4;
 
@@ -47,6 +48,150 @@ const MAX_DISCOVERY_DEPTH: usize = 4;
 pub enum SkillScope {
     Global,
     Workspace,
+}
+
+/// Non-fatal parse warning emitted when a `SKILL.md` file cannot be parsed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillParseWarning {
+    pub path: PathBuf,
+    pub scope: SkillScope,
+    pub reason: String,
+}
+
+/// Persisted skill enable/disable settings at `$LILIA_HOME/config/skills.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillsConfig {
+    #[serde(default)]
+    pub disabled_skills: Vec<String>,
+}
+
+pub fn skills_config_path(lilia_home: &Path) -> PathBuf {
+    lilia_home.join("config").join(SKILLS_CONFIG_FILE_NAME)
+}
+
+pub fn load_skills_config(lilia_home: &Path) -> Result<SkillsConfig, ExtensionsError> {
+    let path = skills_config_path(lilia_home);
+    if !path.exists() {
+        return Ok(SkillsConfig::default());
+    }
+    let raw = fs::read_to_string(&path)?;
+    if raw.trim().is_empty() {
+        return Ok(SkillsConfig::default());
+    }
+    let mut cfg: SkillsConfig = serde_json::from_str(&raw)?;
+    cfg.disabled_skills = normalize_disabled_list(cfg.disabled_skills);
+    Ok(cfg)
+}
+
+pub fn save_skills_config(
+    lilia_home: &Path,
+    config: &SkillsConfig,
+) -> Result<SkillsConfig, ExtensionsError> {
+    let normalized = SkillsConfig {
+        disabled_skills: normalize_disabled_list(config.disabled_skills.clone()),
+    };
+    let path = skills_config_path(lilia_home);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let encoded = serde_json::to_string_pretty(&normalized)?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, format!("{encoded}\n"))?;
+    fs::rename(&tmp, &path)?;
+    Ok(normalized)
+}
+
+/// Enables or disables a skill by name in `$LILIA_HOME/config/skills.json`.
+pub fn set_skill_enabled(
+    lilia_home: &Path,
+    name: &str,
+    enabled: bool,
+) -> Result<SkillsConfig, ExtensionsError> {
+    let target = name.trim().trim_start_matches('/').to_ascii_lowercase();
+    if target.is_empty() {
+        return Err(ExtensionsError::InvalidSkill {
+            path: skills_config_path(lilia_home),
+            reason: "skill name must not be empty".into(),
+        });
+    }
+    let mut cfg = load_skills_config(lilia_home)?;
+    cfg.disabled_skills
+        .retain(|item| !item.eq_ignore_ascii_case(&target));
+    if !enabled {
+        cfg.disabled_skills.push(target);
+    }
+    save_skills_config(lilia_home, &cfg)
+}
+
+pub fn is_skill_enabled(lilia_home: Option<&Path>, name: &str) -> Result<bool, ExtensionsError> {
+    let Some(home) = lilia_home else {
+        return Ok(true);
+    };
+    let target = name.trim().trim_start_matches('/');
+    let cfg = load_skills_config(home)?;
+    Ok(!cfg
+        .disabled_skills
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(target)))
+}
+
+fn normalize_disabled_list(items: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let cleaned = item.trim().trim_start_matches('/').to_ascii_lowercase();
+        if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
+/// Effective `allowed-tools` policy computed across a set of active skills.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveSkillToolPolicy {
+    pub restricted: bool,
+    pub allowed_patterns: Vec<String>,
+    pub restricting_skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_allowlists: Vec<Vec<String>>,
+}
+
+impl ActiveSkillToolPolicy {
+    pub fn allows_tool(&self, tool_name: &str) -> bool {
+        if !self.restricted {
+            return true;
+        }
+        let target = tool_name.trim();
+        if !self.tool_allowlists.is_empty() {
+            return self.tool_allowlists.iter().all(|allowlist| {
+                allowlist
+                    .iter()
+                    .any(|pattern| crate::hooks::glob_matches(pattern, target))
+            });
+        }
+        self.allowed_patterns
+            .iter()
+            .any(|pattern| crate::hooks::glob_matches(pattern, target))
+    }
+
+    pub fn enforce_tool(&self, tool_name: &str) -> Result<(), ExtensionsError> {
+        if self.allows_tool(tool_name) {
+            return Ok(());
+        }
+        Err(ExtensionsError::SkillToolDenied {
+            skill: self.restricting_skills.join(", "),
+            tool: tool_name.to_owned(),
+        })
+    }
+}
+
+/// Combined skill discovery output including active registry, full list (including disabled), and parse warnings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SkillDiscoveryReport {
+    pub registry: SkillRegistry,
+    pub all_skills: Vec<SkillDescriptor>,
+    pub warnings: Vec<SkillParseWarning>,
 }
 
 /// Parsed representation of a `SKILL.md` file (YAML frontmatter + Markdown body).
@@ -61,7 +206,13 @@ pub struct SkillDescriptor {
     pub allowed_tools: Vec<String>,
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub body: String,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl SkillDescriptor {
@@ -105,18 +256,48 @@ pub struct SkillRegistry {
 
 impl SkillRegistry {
     /// Auto-discovers `SKILL.md` files under `$LILIA_HOME/skills/`, `<workspace>/.claude/skills/`,
-    /// `<workspace>/.lilia/skills/`, and `<workspace>/.agents/skills/`.
+    /// `<workspace>/.lilia/skills/`, and `<workspace>/.agents/skills/`, filtering out any skills
+    /// disabled in `$LILIA_HOME/config/skills.json`.
     ///
     /// Workspace skills override global skills with the same `name` (case-insensitive).
     pub fn discover(
         lilia_home: Option<&Path>,
         workspace_root: Option<&Path>,
     ) -> Result<Self, ExtensionsError> {
+        Ok(Self::discover_with_report(lilia_home, workspace_root)?.registry)
+    }
+
+    /// Discovers skills and returns both the active [`SkillRegistry`] and non-fatal parse warnings.
+    pub fn discover_with_warnings(
+        lilia_home: Option<&Path>,
+        workspace_root: Option<&Path>,
+    ) -> Result<(Self, Vec<SkillParseWarning>), ExtensionsError> {
+        let report = Self::discover_with_report(lilia_home, workspace_root)?;
+        Ok((report.registry, report.warnings))
+    }
+
+    /// Discovers all global and workspace skills, annotating disabled status and collecting parse warnings.
+    pub fn discover_with_report(
+        lilia_home: Option<&Path>,
+        workspace_root: Option<&Path>,
+    ) -> Result<SkillDiscoveryReport, ExtensionsError> {
+        let disabled: std::collections::BTreeSet<String> = match lilia_home {
+            Some(home) => load_skills_config(home)?
+                .disabled_skills
+                .into_iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect(),
+            None => std::collections::BTreeSet::new(),
+        };
+
         let mut by_name: BTreeMap<String, SkillDescriptor> = BTreeMap::new();
+        let mut warnings = Vec::new();
 
         if let Some(home) = lilia_home {
             let global_root = home.join("skills");
-            for skill in discover_under_root(&global_root, SkillScope::Global)? {
+            let (found, mut root_warnings) = discover_under_root(&global_root, SkillScope::Global)?;
+            warnings.append(&mut root_warnings);
+            for skill in found {
                 by_name.insert(skill.name.to_ascii_lowercase(), skill);
             }
         }
@@ -126,22 +307,50 @@ impl SkillRegistry {
                 workspace.join(".lilia").join("skills"),
                 workspace.join(".agents").join("skills"),
             ] {
-                for skill in discover_under_root(&rel_dir, SkillScope::Workspace)? {
+                let (found, mut root_warnings) =
+                    discover_under_root(&rel_dir, SkillScope::Workspace)?;
+                warnings.append(&mut root_warnings);
+                for skill in found {
                     by_name.insert(skill.name.to_ascii_lowercase(), skill);
                 }
             }
         }
 
-        let mut skills: Vec<SkillDescriptor> = by_name.into_values().collect();
-        skills.sort_by(|a, b| {
+        let mut all_skills: Vec<SkillDescriptor> = by_name
+            .into_values()
+            .map(|mut s| {
+                let name_key = s.name.to_ascii_lowercase();
+                let cmd_key = s
+                    .slash_command
+                    .trim()
+                    .trim_start_matches('/')
+                    .to_ascii_lowercase();
+                if disabled.contains(&name_key) || (!cmd_key.is_empty() && disabled.contains(&cmd_key))
+                {
+                    s.enabled = false;
+                }
+                s
+            })
+            .collect();
+        all_skills.sort_by(|a, b| {
             a.name
                 .to_ascii_lowercase()
                 .cmp(&b.name.to_ascii_lowercase())
         });
-        Ok(Self { skills })
+
+        let active_skills: Vec<SkillDescriptor> =
+            all_skills.iter().filter(|s| s.enabled).cloned().collect();
+        Ok(SkillDiscoveryReport {
+            registry: Self {
+                skills: active_skills,
+            },
+            all_skills,
+            warnings,
+        })
     }
 
     pub fn from_skills(mut skills: Vec<SkillDescriptor>) -> Self {
+        skills.retain(|s| s.enabled);
         skills.sort_by(|a, b| {
             a.name
                 .to_ascii_lowercase()
@@ -185,6 +394,63 @@ impl SkillRegistry {
             return Ok(());
         };
         skill.enforce_tool(tool_name)
+    }
+
+    /// Computes the effective `allowed-tools` runtime enforcement policy across all active skills.
+    pub fn active_allowed_tools_policy(&self, active_skills: &[String]) -> ActiveSkillToolPolicy {
+        let mut restricting_skills = Vec::new();
+        let mut tool_allowlists: Vec<Vec<String>> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for name in active_skills {
+            let Some(skill) = self.get(name) else {
+                continue;
+            };
+            if skill.allowed_tools.is_empty() {
+                continue;
+            }
+            if !seen.insert(skill.name.to_ascii_lowercase()) {
+                continue;
+            }
+            restricting_skills.push(skill.name.clone());
+            tool_allowlists.push(skill.allowed_tools.clone());
+        }
+        if tool_allowlists.is_empty() {
+            return ActiveSkillToolPolicy::default();
+        }
+
+        // Compute an order-independent summary of patterns that satisfy every active allowlist.
+        let mut allowed_patterns = Vec::new();
+        let mut seen_patterns = std::collections::BTreeSet::new();
+        for allowlist in &tool_allowlists {
+            for pat in allowlist {
+                let covered_by_all = tool_allowlists.iter().all(|other| {
+                    other
+                        .iter()
+                        .any(|candidate| candidate == pat || crate::hooks::glob_matches(candidate, pat))
+                });
+                if covered_by_all && seen_patterns.insert(pat.clone()) {
+                    allowed_patterns.push(pat.clone());
+                }
+            }
+        }
+        allowed_patterns.sort();
+
+        ActiveSkillToolPolicy {
+            restricted: true,
+            allowed_patterns,
+            restricting_skills,
+            tool_allowlists,
+        }
+    }
+
+    /// Enforces the active skills' `allowed-tools` policy against `tool_name`.
+    pub fn enforce_active_skills_tool(
+        &self,
+        active_skills: &[String],
+        tool_name: &str,
+    ) -> Result<(), ExtensionsError> {
+        self.active_allowed_tools_policy(active_skills)
+            .enforce_tool(tool_name)
     }
 
     /// Resolves a user prompt beginning with `/<skill-name> [arguments]`.
@@ -333,6 +599,7 @@ pub fn parse_skill_markdown(
         path: path.to_path_buf(),
         allowed_tools,
         metadata: fields,
+        enabled: true,
         body: body.trim().to_owned(),
     })
 }
@@ -358,21 +625,72 @@ fn validate_skill_name(name: &str) -> Result<String, ExtensionsError> {
 }
 
 /// Creates or updates a global `SKILL.md` under `$LILIA_HOME/skills/<name>/SKILL.md`
-/// and returns its parsed [`SkillDescriptor`].
+/// while preserving any existing extra YAML frontmatter keys (`allowed-tools`, `command`,
+/// custom fields) and returns its parsed [`SkillDescriptor`].
 pub fn create_global_skill(
     lilia_home: &Path,
     name: &str,
     description: &str,
     body: &str,
 ) -> Result<SkillDescriptor, ExtensionsError> {
+    save_skill(
+        Some(lilia_home),
+        None,
+        SkillScope::Global,
+        name,
+        description,
+        body,
+        None,
+        None,
+    )
+}
+
+/// Creates or updates a `SKILL.md` in the specified `scope`, preserving existing extra YAML
+/// frontmatter keys (`allowed-tools`, `command`, custom fields) when updating an existing file.
+#[allow(clippy::too_many_arguments)]
+pub fn save_skill(
+    lilia_home: Option<&Path>,
+    workspace_root: Option<&Path>,
+    scope: SkillScope,
+    name: &str,
+    description: &str,
+    body: &str,
+    allowed_tools_override: Option<&[String]>,
+    extra_metadata_override: Option<&BTreeMap<String, String>>,
+) -> Result<SkillDescriptor, ExtensionsError> {
     let safe_name = validate_skill_name(name)?;
+    let dir = match scope {
+        SkillScope::Global => {
+            let root = lilia_home
+                .map(|h| h.join("skills"))
+                .ok_or_else(|| ExtensionsError::InvalidSkill {
+                    path: PathBuf::from(&safe_name),
+                    reason: "global skill scope requires lilia_home".into(),
+                })?;
+            root.join(&safe_name)
+        }
+        SkillScope::Workspace => {
+            let workspace = workspace_root.ok_or_else(|| ExtensionsError::InvalidSkill {
+                path: PathBuf::from(&safe_name),
+                reason: "workspace skill scope requires workspace_root".into(),
+            })?;
+            // Preserve the actual active discovery directory (`.agents/skills` -> `.lilia/skills` -> `.claude/skills`)
+            // so edits to an existing skill are never shadowed by a higher-precedence folder.
+            [
+                workspace.join(".agents").join("skills").join(&safe_name),
+                workspace.join(".lilia").join("skills").join(&safe_name),
+                workspace.join(".claude").join("skills").join(&safe_name),
+            ]
+            .into_iter()
+            .find(|candidate| candidate.join(SKILL_FILE_NAME).exists())
+            .unwrap_or_else(|| workspace.join(".lilia").join("skills").join(&safe_name))
+        }
+    };
+    let skill_path = dir.join(SKILL_FILE_NAME);
     let trimmed_body = body.trim();
     if trimmed_body.is_empty() {
         return Err(ExtensionsError::InvalidSkill {
-            path: lilia_home
-                .join("skills")
-                .join(&safe_name)
-                .join(SKILL_FILE_NAME),
+            path: skill_path,
             reason: "skill body must not be empty".into(),
         });
     }
@@ -382,48 +700,217 @@ pub fn create_global_skill(
     } else {
         desc_raw
     };
+
+    let override_keys: std::collections::BTreeSet<String> = extra_metadata_override
+        .map(|extra| {
+            extra
+                .keys()
+                .map(|k| k.trim().to_owned())
+                .filter(|k| !k.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let existing_extra_lines = if skill_path.exists() {
+        fs::read_to_string(&skill_path)
+            .ok()
+            .map(|raw| {
+                extract_preserved_frontmatter_lines(
+                    &raw,
+                    allowed_tools_override.is_some(),
+                    &override_keys,
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let quoted_desc = serde_json::to_string(desc).unwrap_or_else(|_| format!("\"{safe_name}\""));
-    let dir = lilia_home.join("skills").join(&safe_name);
+    let mut fm_lines = vec![
+        format!("name: {safe_name}"),
+        format!("description: {quoted_desc}"),
+    ];
+    fm_lines.extend(existing_extra_lines);
+    if let Some(tools) = allowed_tools_override
+        && !tools.is_empty()
+    {
+        let encoded_tools = serde_json::to_string(tools).unwrap_or_else(|_| "[]".to_owned());
+        fm_lines.push(format!("allowed-tools: {encoded_tools}"));
+    }
+    if let Some(extra) = extra_metadata_override {
+        for (k, v) in extra {
+            let key = k.trim();
+            if key.is_empty()
+                || matches!(
+                    key,
+                    "name" | "description" | "allowed-tools" | "allowed_tools"
+                )
+            {
+                continue;
+            }
+            let serialized = format_yaml_scalar_value(v);
+            fm_lines.push(format!("{key}: {serialized}"));
+        }
+    }
+
     fs::create_dir_all(&dir)?;
-    let skill_path = dir.join(SKILL_FILE_NAME);
-    let content =
-        format!("---\nname: {safe_name}\ndescription: {quoted_desc}\n---\n\n{trimmed_body}\n");
+    let content = format!("---\n{}\n---\n\n{trimmed_body}\n", fm_lines.join("\n"));
     fs::write(&skill_path, &content)?;
-    parse_skill_markdown(&skill_path, &content, SkillScope::Global)
+    parse_skill_markdown(&skill_path, &content, scope)
+}
+
+fn format_yaml_scalar_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let needs_quoting = trimmed.is_empty()
+        || raw != trimmed
+        || trimmed.contains([
+            '\n', '\r', ':', '#', '"', '\'', '[', ']', '{', '}', '&', '*', '!', '|', '>', '%',
+            '@', '`', ',', '\\',
+        ])
+        || trimmed.starts_with(['-', '?']);
+    if needs_quoting {
+        serde_json::to_string(raw).unwrap_or_else(|_| format!("\"{}\"", raw.replace('"', "\\\"")))
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn extract_preserved_frontmatter_lines(
+    raw: &str,
+    drop_allowed_tools: bool,
+    override_keys: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    let cleaned = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let normalized = cleaned.replace("\r\n", "\n");
+    let trimmed_start = normalized.trim_start_matches('\n');
+    let Some(after_open) = trimmed_start
+        .strip_prefix("---\n")
+        .or_else(|| trimmed_start.strip_prefix("--- \n"))
+    else {
+        return Vec::new();
+    };
+    let Some((frontmatter, _)) = split_frontmatter(after_open) else {
+        return Vec::new();
+    };
+    let mut preserved = Vec::new();
+    let mut skipping_key = false;
+    let mut in_block_scalar = false;
+    let mut block_parent_indent = 0usize;
+    for line in frontmatter.lines() {
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let trimmed = line.trim();
+        if in_block_scalar {
+            if trimmed.is_empty() || indent > block_parent_indent {
+                if !skipping_key {
+                    preserved.push(line.to_owned());
+                }
+                continue;
+            }
+            in_block_scalar = false;
+        }
+        if indent == 0 && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if let Some((key_raw, val_raw)) = trimmed.split_once(':') {
+                let key = key_raw.trim();
+                skipping_key = matches!(key, "name" | "description")
+                    || (drop_allowed_tools && matches!(key, "allowed-tools" | "allowed_tools"))
+                    || override_keys.contains(key);
+                let val_trimmed = val_raw.trim();
+                if is_yaml_block_scalar_header(val_trimmed) {
+                    in_block_scalar = true;
+                    block_parent_indent = indent;
+                }
+            } else {
+                skipping_key = false;
+            }
+        }
+        if !skipping_key && !trimmed.is_empty() {
+            preserved.push(line.to_owned());
+        }
+    }
+    while preserved.last().is_some_and(|l| l.trim().is_empty()) {
+        preserved.pop();
+    }
+    preserved
 }
 
 /// Deletes `$LILIA_HOME/skills/<name>` if it exists. Returns `true` if a skill directory was removed.
 pub fn delete_global_skill(lilia_home: &Path, name: &str) -> Result<bool, ExtensionsError> {
+    delete_skill(Some(lilia_home), None, SkillScope::Global, name)
+}
+
+/// Scope-qualified skill deletion: deletes from global `$LILIA_HOME/skills/<name>` or
+/// workspace `.lilia/skills`, `.claude/skills`, `.agents/skills` strictly matching `scope`.
+pub fn delete_skill(
+    lilia_home: Option<&Path>,
+    workspace_root: Option<&Path>,
+    scope: SkillScope,
+    name: &str,
+) -> Result<bool, ExtensionsError> {
     let safe_name = validate_skill_name(name)?;
-    let dir = lilia_home.join("skills").join(&safe_name);
-    if !dir.exists() {
-        return Ok(false);
+    let mut candidate_dirs = Vec::new();
+    match scope {
+        SkillScope::Global => {
+            let home = lilia_home.ok_or_else(|| ExtensionsError::InvalidSkill {
+                path: PathBuf::from(&safe_name),
+                reason: "global skill deletion requires lilia_home".into(),
+            })?;
+            candidate_dirs.push(home.join("skills").join(&safe_name));
+        }
+        SkillScope::Workspace => {
+            let workspace = workspace_root.ok_or_else(|| ExtensionsError::InvalidSkill {
+                path: PathBuf::from(&safe_name),
+                reason: "workspace skill deletion requires workspace_root".into(),
+            })?;
+            candidate_dirs.push(workspace.join(".lilia").join("skills").join(&safe_name));
+            candidate_dirs.push(workspace.join(".claude").join("skills").join(&safe_name));
+            candidate_dirs.push(workspace.join(".agents").join("skills").join(&safe_name));
+        }
     }
-    fs::remove_dir_all(&dir)?;
-    Ok(true)
+    let mut removed = false;
+    for dir in candidate_dirs {
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+            removed = true;
+        }
+    }
+    Ok(removed)
 }
 
 fn discover_under_root(
     root: &Path,
     scope: SkillScope,
-) -> Result<Vec<SkillDescriptor>, ExtensionsError> {
+) -> Result<(Vec<SkillDescriptor>, Vec<SkillParseWarning>), ExtensionsError> {
     if !root.exists() || !root.is_dir() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let mut skill_files = Vec::new();
     collect_skill_files(root, 0, &mut skill_files)?;
     skill_files.sort();
 
     let mut parsed = Vec::with_capacity(skill_files.len());
+    let mut warnings = Vec::new();
     for file_path in skill_files {
-        let Ok(raw) = fs::read_to_string(&file_path) else {
-            continue;
+        let raw = match fs::read_to_string(&file_path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                warnings.push(SkillParseWarning {
+                    path: file_path,
+                    scope,
+                    reason: format!("failed to read SKILL.md: {err}"),
+                });
+                continue;
+            }
         };
-        if let Ok(skill) = parse_skill_markdown(&file_path, &raw, scope) {
-            parsed.push(skill);
+        match parse_skill_markdown(&file_path, &raw, scope) {
+            Ok(skill) => parsed.push(skill),
+            Err(err) => warnings.push(SkillParseWarning {
+                path: file_path,
+                scope,
+                reason: err.to_string(),
+            }),
         }
     }
-    Ok(parsed)
+    Ok((parsed, warnings))
 }
 
 fn collect_skill_files(
@@ -561,29 +1048,55 @@ fn parse_yaml_frontmatter_with_lists(
             continue;
         }
 
-        if matches!(val, "|" | ">" | "|-" | ">-") {
+        if is_yaml_block_scalar_header(val) {
             let folded = val.starts_with('>');
-            let mut block_lines = Vec::new();
+            let keep_trailing = val.contains('+');
+            let strip_trailing = val.contains('-');
+            let mut raw_block_lines: Vec<&str> = Vec::new();
             i += 1;
+            let mut base_indent: Option<usize> = None;
             while i < lines.len() {
                 let next_line = lines[i];
-                let next_indent = next_line.len() - next_line.trim_start_matches([' ', '\t']).len();
                 if next_line.trim().is_empty() {
-                    block_lines.push(String::new());
+                    raw_block_lines.push("");
                     i += 1;
                     continue;
                 }
+                let next_indent = next_line.len() - next_line.trim_start_matches([' ', '\t']).len();
                 if next_indent <= indent {
                     break;
                 }
-                block_lines.push(next_line.trim().to_owned());
+                if base_indent.is_none() {
+                    base_indent = Some(next_indent);
+                }
+                raw_block_lines.push(next_line);
                 i += 1;
             }
-            let joined = if folded {
-                block_lines.join(" ").trim().to_owned()
+            let dedent = base_indent.unwrap_or(indent + 2);
+            let block_lines: Vec<String> = raw_block_lines
+                .into_iter()
+                .map(|line| {
+                    if line.trim().is_empty() {
+                        String::new()
+                    } else {
+                        let leading = line.len() - line.trim_start_matches([' ', '\t']).len();
+                        let strip = leading.min(dedent);
+                        line[strip..].to_owned()
+                    }
+                })
+                .collect();
+            let mut joined = if folded {
+                fold_yaml_block_lines(&block_lines)
             } else {
-                block_lines.join("\n").trim().to_owned()
+                block_lines.join("\n")
             };
+            if keep_trailing && !joined.is_empty() {
+                joined.push('\n');
+            } else if strip_trailing {
+                while joined.ends_with('\n') {
+                    joined.pop();
+                }
+            }
             map.insert(full_key, joined);
             continue;
         }
@@ -667,14 +1180,72 @@ fn extract_allowed_tools(
     deduped
 }
 
+fn is_yaml_block_scalar_header(val: &str) -> bool {
+    let trimmed = val.trim();
+    if !trimmed.starts_with(['|', '>']) {
+        return false;
+    }
+    trimmed[1..]
+        .chars()
+        .all(|c| matches!(c, '-' | '+' | '0'..='9'))
+}
+
+fn fold_yaml_block_lines(lines: &[String]) -> String {
+    let mut out = String::new();
+    let mut prev_was_blank = false;
+    let mut prev_was_indented = false;
+    for (idx, line) in lines.iter().enumerate() {
+        if line.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            prev_was_blank = true;
+            prev_was_indented = false;
+            continue;
+        }
+        let is_indented = line.starts_with([' ', '\t']);
+        if idx > 0 && !out.is_empty() {
+            if prev_was_blank || prev_was_indented || is_indented {
+                if !prev_was_blank {
+                    out.push('\n');
+                }
+            } else {
+                out.push(' ');
+            }
+        }
+        out.push_str(line);
+        prev_was_blank = false;
+        prev_was_indented = is_indented;
+    }
+    out
+}
+
 fn unquote_yaml_scalar(val: &str) -> String {
     let trimmed = val.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
         let inner = &trimmed[1..trimmed.len() - 1];
-        inner
-            .replace("\\\"", "\"")
-            .replace("\\n", "\n")
-            .replace("\\\\", "\\")
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('/') => out.push('/'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
     } else if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
         trimmed[1..trimmed.len() - 1].replace("''", "'")
     } else {

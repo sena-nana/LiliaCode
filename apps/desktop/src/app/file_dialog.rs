@@ -20,6 +20,7 @@ pub(super) enum FileDialogPurpose {
     LegacyDatabase,
     BrowserUpload { request_id: u64, multiple: bool },
     TrajectoryExport { jsonl: String, file_name: String },
+    MarkdownExport { markdown: String, file_name: String },
 }
 
 impl FileDialogPurpose {
@@ -49,6 +50,12 @@ impl FileDialogPurpose {
                 FileDialogRequest::new(id, FileDialogKind::SaveFile)
                     .title("导出执行轨迹")
                     .file_name(file_name.as_str())
+            }
+            Self::MarkdownExport { file_name, .. } => {
+                FileDialogRequest::new(id, FileDialogKind::SaveFile)
+                    .title("导出对话为 Markdown")
+                    .file_name(file_name.as_str())
+                    .filters([FileFilter::new("Markdown 文档", ["md", "markdown"])])
             }
         }
     }
@@ -93,6 +100,18 @@ impl FileDialogPurpose {
                     let result = write_atomic_trajectory_file(&target, &jsonl)
                         .map(|()| Some(target.to_string_lossy().into_owned()));
                     dispatch_ctx.dispatch(CodingMsg::TrajectoryExportCompleted { result }.into());
+                });
+            }
+            Self::MarkdownExport { markdown, .. } => {
+                let Some(target) = paths.into_iter().next() else {
+                    return;
+                };
+                let dispatch_ctx = context.clone();
+                std::thread::spawn(move || {
+                    let result = write_atomic_trajectory_file(&target, &markdown)
+                        .map(|()| Some(target.to_string_lossy().into_owned()));
+                    dispatch_ctx
+                        .dispatch(ConversationMsg::MarkdownExportCompleted { result }.into());
                 });
             }
         }

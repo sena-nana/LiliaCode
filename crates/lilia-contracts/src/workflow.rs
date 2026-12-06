@@ -136,10 +136,17 @@ pub struct ProductWorkflow {
 pub enum ProductWorkflowRunStatus {
     Queued,
     Running,
+    #[serde(alias = "waiting_approval")]
     Waiting,
     Completed,
     Cancelled,
     Failed,
+}
+
+impl ProductWorkflowRunStatus {
+    pub const fn is_waiting_approval(self) -> bool {
+        matches!(self, Self::Waiting)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

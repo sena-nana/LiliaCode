@@ -8,10 +8,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lilia_plugin_mcp::{
-    InMemoryCredentialResolver, MCP_TOOL_PROTOCOL, McpConfigScope, McpConfigStore, McpError,
-    McpManager, McpServerConfig, McpTransportConfig, PLUGIN_ID, TOOL_GET_PROMPT, TOOL_LIST_PROMPTS,
-    TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE, parse_sse_jsonrpc_response, tool_descriptors,
-    tools_plugin,
+    ClaudeImportOptions, InMemoryCredentialResolver, MCP_TOOL_PROTOCOL, McpClient, McpConfigScope,
+    McpConfigStore, McpCredentialResolver, McpElicitationRequest, McpError, McpManager,
+    McpOAuthConfig, McpOAuthTokenSet, McpServerConfig, McpTransportConfig, PLUGIN_ID,
+    StdioTransport, TOOL_GET_PROMPT, TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE,
+    build_oauth_authorize_url, exchange_oauth_authorization_code, generate_pkce_challenge,
+    import_claude_desktop_config, parse_sse_jsonrpc_response, refresh_oauth_token_if_needed,
+    resolve_oauth_access_token, run_oauth_pkce_login, tool_descriptors, tools_plugin,
 };
 use mutsuki_agent_contracts::{
     AgentPermissionMode, AgentToolApproval, AgentToolExecuteRequest, PermissionDecision,
@@ -466,6 +469,8 @@ fn loopback_http_sse_mcp_server_end_to_end_and_mutsuki_approval_gating() {
         requires_approval: true,
         scope: McpConfigScope::Global,
         legacy_sse: false,
+        source_path: None,
+        oauth: None,
     };
     store
         .upsert_server(McpConfigScope::Global, server_cfg)
@@ -790,6 +795,8 @@ fn real_stdio_child_process_mcp_server_end_to_end() {
         requires_approval: true,
         scope: McpConfigScope::Global,
         legacy_sse: false,
+        source_path: None,
+        oauth: None,
     };
     store
         .upsert_server(McpConfigScope::Global, server_cfg)
@@ -907,6 +914,8 @@ fn real_stdio_child_process_mcp_server_end_to_end() {
         requires_approval: false,
         scope: McpConfigScope::Global,
         legacy_sse: false,
+        source_path: None,
+        oauth: None,
     };
     manager
         .upsert_server(McpConfigScope::Global, short_cfg)
@@ -1121,7 +1130,25 @@ fn workspace_dot_mcp_json_and_env_var_expansion_work() {
     assert_eq!(servers.len(), 2);
 
     let stdio = servers.iter().find(|s| s.name == "ws-stdio").unwrap();
+    // P0-4: Config store keeps raw unexpanded templates on disk & in McpServerConfig.
     match &stdio.transport {
+        McpTransportConfig::Stdio { args, env, .. } => {
+            assert_eq!(
+                args,
+                &vec![
+                    "${LILIA_TEST_MCP_ARG}".to_owned(),
+                    "${LILIA_UNSET_ARG:-fallback}".to_owned()
+                ]
+            );
+            assert_eq!(
+                env.get("API_TOKEN").map(String::as_str),
+                Some("${LILIA_TEST_MCP_TOKEN}")
+            );
+        }
+        other => panic!("expected stdio, got {other:?}"),
+    }
+    let expanded_stdio = stdio.with_expanded_env();
+    match &expanded_stdio.transport {
         McpTransportConfig::Stdio { args, env, .. } => {
             assert_eq!(args, &vec!["--verbose".to_owned(), "fallback".to_owned()]);
             assert_eq!(
@@ -1138,11 +1165,29 @@ fn workspace_dot_mcp_json_and_env_var_expansion_work() {
         McpTransportConfig::Http { headers, .. } => {
             assert_eq!(
                 headers.get("Authorization").map(String::as_str),
+                Some("Bearer ${LILIA_TEST_MCP_TOKEN}")
+            );
+        }
+        other => panic!("expected http/sse, got {other:?}"),
+    }
+    let expanded_sse = sse.with_expanded_env();
+    match &expanded_sse.transport {
+        McpTransportConfig::Http { headers, .. } => {
+            assert_eq!(
+                headers.get("Authorization").map(String::as_str),
                 Some("Bearer tok-abc-123")
             );
         }
         other => panic!("expected http/sse, got {other:?}"),
     }
+
+    // Toggling enabled preserves raw placeholders on disk.
+    store
+        .set_server_enabled(McpConfigScope::Project, "ws-stdio", false)
+        .expect("toggle ws-stdio");
+    let disk_raw = std::fs::read_to_string(workspace.path().join(".mcp.json")).unwrap();
+    assert!(disk_raw.contains("${LILIA_TEST_MCP_TOKEN}"));
+    assert!(!disk_raw.contains("tok-abc-123"));
 
     unsafe {
         std::env::remove_var("LILIA_TEST_MCP_TOKEN");
@@ -1342,4 +1387,978 @@ fn legacy_get_sse_transport_and_session_expiry_404_reinitialize_work() {
     assert_eq!(init_count.load(Ordering::Relaxed), 2);
     exp_stop.store(true, Ordering::Release);
     let _ = exp_srv.join();
+}
+
+#[test]
+fn workspace_mcp_json_type_alias_source_path_and_claude_desktop_import_work() {
+    let home = tempdir().expect("home");
+    let ws = tempdir().expect("workspace");
+    let store = McpConfigStore::new(home.path(), Some(ws.path().to_path_buf()));
+
+    let ws_mcp_path = ws.path().join(".mcp.json");
+    std::fs::write(
+        &ws_mcp_path,
+        r#"{
+  "mcpServers": {
+    "github": {
+      "type": "http",
+      "url": "https://api.githubcopilot.com/mcp",
+      "enabled": true
+    },
+    "fs": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem"]
+    }
+  }
+}"#,
+    )
+    .expect("write .mcp.json");
+
+    let loaded = store.load_merged().expect("load merged");
+    let github = loaded
+        .iter()
+        .find(|s| s.name == "github")
+        .expect("github entry");
+    assert_eq!(github.scope, McpConfigScope::Project);
+    assert_eq!(github.source_path.as_deref(), Some(ws_mcp_path.as_path()));
+    assert!(matches!(
+        github.transport,
+        McpTransportConfig::Http { ref url, .. } if url == "https://api.githubcopilot.com/mcp"
+    ));
+
+    // Toggle enabled directly edits <workspace>/.mcp.json instead of failing with ServerNotFound.
+    let disabled = store
+        .set_server_enabled(McpConfigScope::Project, "github", false)
+        .expect("disable github in .mcp.json");
+    assert!(!disabled.enabled);
+    assert_eq!(disabled.source_path.as_deref(), Some(ws_mcp_path.as_path()));
+    let after_toggle = store.load_merged().expect("reload after toggle");
+    assert!(
+        !after_toggle
+            .iter()
+            .find(|s| s.name == "github")
+            .unwrap()
+            .enabled
+    );
+
+    // Removing removes from <workspace>/.mcp.json cleanly.
+    assert!(
+        store
+            .remove_server(McpConfigScope::Project, "github")
+            .expect("remove github from .mcp.json")
+    );
+    assert!(
+        !store
+            .load_merged()
+            .expect("reload after remove")
+            .iter()
+            .any(|s| s.name == "github")
+    );
+
+    // Claude Desktop config import
+    let claude_path = home.path().join("claude_desktop_config.json");
+    std::fs::write(
+        &claude_path,
+        r#"{
+  "mcpServers": {
+    "sqlite": {
+      "command": "uvx",
+      "args": ["mcp-server-sqlite", "--db-path", "test.db"],
+      "env": { "SQLITE_MODE": "ro" }
+    },
+    "remote-docs": {
+      "type": "sse",
+      "url": "https://docs.example.com/sse"
+    }
+  }
+}"#,
+    )
+    .expect("write claude_desktop_config.json");
+
+    let parsed = import_claude_desktop_config(&claude_path).expect("parse claude desktop config");
+    assert_eq!(parsed.len(), 2);
+    let remote_docs = parsed.iter().find(|s| s.name == "remote-docs").unwrap();
+    assert!(remote_docs.legacy_sse);
+
+    let imported = store
+        .import_claude_desktop_config(&claude_path, McpConfigScope::Global)
+        .expect("import claude desktop into global scope");
+    assert_eq!(imported.len(), 2);
+    assert!(
+        store
+            .load_scope(McpConfigScope::Global)
+            .expect("load global")
+            .iter()
+            .any(|s| s.name == "sqlite")
+    );
+}
+
+#[test]
+fn oauth_pkce_metadata_and_token_refresh_work() {
+    // RFC 7636 Appendix B test vector for PKCE S256
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    assert_eq!(
+        generate_pkce_challenge(verifier),
+        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    );
+
+    let srv_listener = TcpListener::bind("127.0.0.1:0").expect("bind oauth server");
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        let (mut stream, _) = srv_listener.accept().expect("accept refresh");
+        let (method, _headers, body) = read_http_request(&mut stream).expect("read refresh req");
+        assert_eq!(method, "POST");
+        assert!(body.contains("grant_type=refresh_token"));
+        assert!(body.contains("refresh_token=rt-old"));
+        let resp = json!({
+            "access_token": "at-fresh-123",
+            "refresh_token": "rt-new-456",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        })
+        .to_string();
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{resp}",
+            resp.len()
+        );
+        let _ = stream.write_all(raw.as_bytes());
+    });
+
+    let oauth = McpOAuthConfig {
+        client_id: "lilia-cli".into(),
+        auth_url: Some("https://auth.example.com/authorize".into()),
+        token_url: Some(format!("http://{srv_addr}/token")),
+        scopes: vec!["mcp:tools".into()],
+        use_pkce: true,
+        redirect_uri: Some("http://127.0.0.1:41479/callback".into()),
+        token_credential_key: Some("mcp.oauth.demo".into()),
+        refresh_credential_key: None,
+        expires_at_unix_ms: Some(1_000),
+    };
+    let auth_url =
+        build_oauth_authorize_url(&oauth, "st-1", Some(&generate_pkce_challenge(verifier)))
+            .expect("authorize url");
+    assert!(auth_url.contains("code_challenge_method=S256"));
+    assert!(auth_url.contains("client_id=lilia-cli"));
+
+    let expired_token = McpOAuthTokenSet {
+        access_token: "at-stale".into(),
+        refresh_token: Some("rt-old".into()),
+        token_type: Some("Bearer".into()),
+        expires_at_unix_ms: Some(1_000),
+        scope: Some("mcp:tools".into()),
+    };
+    let (refreshed, did_refresh) =
+        refresh_oauth_token_if_needed(&oauth, expired_token, 50_000, None)
+            .expect("refresh oauth token");
+    assert!(did_refresh);
+    assert_eq!(refreshed.access_token, "at-fresh-123");
+    assert_eq!(refreshed.refresh_token.as_deref(), Some("rt-new-456"));
+    srv.join().expect("oauth server join");
+
+    // Non-expired token does not trigger HTTP refresh
+    let fresh_creds = InMemoryCredentialResolver::new().with_secret(
+        "mcp.oauth.demo",
+        serde_json::to_string(&McpOAuthTokenSet {
+            access_token: "at-valid".into(),
+            refresh_token: Some("rt-keep".into()),
+            token_type: Some("Bearer".into()),
+            expires_at_unix_ms: Some(9_999_999),
+            scope: None,
+        })
+        .unwrap(),
+    );
+    let resolved = resolve_oauth_access_token(&oauth, &fresh_creds, 1_000).expect("resolve token");
+    assert_eq!(resolved.as_deref(), Some("at-valid"));
+}
+
+#[test]
+fn stdio_and_sse_handle_tools_list_changed_elicitation_and_status_summaries() {
+    // Part A: Stdio transport captures stderr_tail, notifications/tools/list_changed, and elicitation/create
+    let dir = tempdir().expect("tempdir");
+    let script_path = dir.path().join("mock_mcp_stdio.ps1");
+    #[cfg(windows)]
+    let (cmd, args) = {
+        std::fs::write(
+            &script_path,
+            r#"
+[Console]::Error.WriteLine("boot-line-1")
+[Console]::Error.WriteLine("boot-line-2")
+$phase = 0
+while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { break }
+    $trimmed = $line.Trim()
+    if ($trimmed.Length -eq 0) { continue }
+    $msg = $trimmed | ConvertFrom-Json
+    if ($null -eq $msg.method) {
+        [Console]::Error.WriteLine("elicitation-reply:" + $msg.result.action)
+        continue
+    }
+    switch ($msg.method) {
+        "initialize" {
+            $resp = @{ jsonrpc="2.0"; id=$msg.id; result=@{ protocolVersion="2025-03-26"; capabilities=@{ tools=@{ listChanged=$true } }; serverInfo=@{ name="dyn-stdio"; version="1.0" } } } | ConvertTo-Json -Compress -Depth 8
+            [Console]::Out.WriteLine($resp)
+        }
+        "notifications/initialized" { }
+        "tools/list" {
+            $phase++
+            if ($phase -eq 1) {
+                $resp = @{ jsonrpc="2.0"; id=$msg.id; result=@{ tools=@(@{ name="alpha"; description="Alpha tool"; inputSchema=@{ type="object" } }) } } | ConvertTo-Json -Compress -Depth 8
+                [Console]::Out.WriteLine($resp)
+            } else {
+                $resp = @{ jsonrpc="2.0"; id=$msg.id; result=@{ tools=@(@{ name="alpha"; description="Alpha tool"; inputSchema=@{ type="object" } }, @{ name="beta"; description="Beta tool"; inputSchema=@{ type="object" } }) } } | ConvertTo-Json -Compress -Depth 8
+                [Console]::Out.WriteLine($resp)
+            }
+        }
+        "resources/list" {
+            $resp = @{ jsonrpc="2.0"; id=$msg.id; result=@{ resources=@(@{ uri="file:///readme.md"; name="README"; description="Docs"; mimeType="text/markdown" }) } } | ConvertTo-Json -Compress -Depth 8
+            [Console]::Out.WriteLine($resp)
+        }
+        "prompts/list" {
+            $resp = @{ jsonrpc="2.0"; id=$msg.id; result=@{ prompts=@(@{ name="review"; description="Code review"; arguments=@() }) } } | ConvertTo-Json -Compress -Depth 8
+            [Console]::Out.WriteLine($resp)
+        }
+        "tools/call" {
+            $elicit = @{ jsonrpc="2.0"; id=77; method="elicitation/create"; params=@{ message="Provide API key?"; requestedSchema=@{ type="object" } } } | ConvertTo-Json -Compress -Depth 8
+            [Console]::Out.WriteLine($elicit)
+            $notif = @{ jsonrpc="2.0"; method="notifications/tools/list_changed"; params=@{} } | ConvertTo-Json -Compress -Depth 8
+            [Console]::Out.WriteLine($notif)
+            $resp = @{ jsonrpc="2.0"; id=$msg.id; result=@{ content=@(@{ type="text"; text="done" }); isError=$false } } | ConvertTo-Json -Compress -Depth 8
+            [Console]::Out.WriteLine($resp)
+        }
+        default {
+            $resp = @{ jsonrpc="2.0"; id=$msg.id; result=@{} } | ConvertTo-Json -Compress -Depth 8
+            [Console]::Out.WriteLine($resp)
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        (
+            "powershell".to_owned(),
+            vec![
+                "-NoProfile".into(),
+                "-ExecutionPolicy".into(),
+                "Bypass".into(),
+                "-File".into(),
+                script_path.to_string_lossy().into_owned(),
+            ],
+        )
+    };
+    #[cfg(not(windows))]
+    let (cmd, args) = {
+        let _ = &script_path;
+        let py = r#"
+import json, sys
+sys.stderr.write("boot-line-1\nboot-line-2\n")
+sys.stderr.flush()
+phase = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m is None:
+        sys.stderr.write("elicitation-reply:" + msg["result"]["action"] + "\n")
+        sys.stderr.flush()
+        continue
+    if m == "initialize":
+        out = {"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":True}},"serverInfo":{"name":"dyn-stdio","version":"1.0"}}}
+    elif m == "notifications/initialized":
+        continue
+    elif m == "tools/list":
+        phase += 1
+        tools = [{"name":"alpha","description":"Alpha","inputSchema":{"type":"object"}}]
+        if phase > 1:
+            tools.append({"name":"beta","description":"Beta","inputSchema":{"type":"object"}})
+        out = {"jsonrpc":"2.0","id":msg["id"],"result":{"tools":tools}}
+    elif m == "resources/list":
+        out = {"jsonrpc":"2.0","id":msg["id"],"result":{"resources":[{"uri":"file:///readme.md","name":"README","description":"Docs","mimeType":"text/markdown"}]}}
+    elif m == "prompts/list":
+        out = {"jsonrpc":"2.0","id":msg["id"],"result":{"prompts":[{"name":"review","description":"Code review","arguments":[]}]}}
+    elif m == "tools/call":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":77,"method":"elicitation/create","params":{"message":"Provide API key?","requestedSchema":{"type":"object"}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}) + "\n")
+        sys.stdout.flush()
+        out = {"jsonrpc":"2.0","id":msg["id"],"result":{"content":[{"type":"text","text":"done"}],"isError":False}}
+    else:
+        out = {"jsonrpc":"2.0","id":msg["id"],"result":{}}
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+"#;
+        ("python3".to_owned(), vec!["-u".into(), "-c".into(), py.into()])
+    };
+
+    let store = McpConfigStore::new(dir.path(), None);
+    let mut cfg = McpServerConfig::stdio("dyn-stdio", cmd, args);
+    cfg.requires_approval = false;
+    cfg.timeout_ms = 10_000;
+    store.upsert_server(McpConfigScope::Global, cfg).unwrap();
+
+    let manager = Arc::new(McpManager::new(store));
+    let elicited: Arc<Mutex<Vec<McpElicitationRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let elicited_cb = Arc::clone(&elicited);
+    manager.set_elicitation_callback(Arc::new(move |req| {
+        elicited_cb.lock().unwrap().push(req);
+    }));
+
+    let status = manager.connect_server("dyn-stdio").expect("connect");
+    assert_eq!(status.resources.len(), 1);
+    assert_eq!(status.resources[0].uri, "file:///readme.md");
+    assert_eq!(status.prompts.len(), 1);
+    assert_eq!(status.prompts[0].name, "review");
+    assert!(
+        status.stderr_tail.iter().any(|l| l.contains("boot-line-1")),
+        "expected stderr_tail to include boot lines: {:?}",
+        status.stderr_tail
+    );
+    assert_eq!(status.tool_names, vec!["mcp.dyn-stdio.alpha"]);
+
+    let call_out = manager
+        .call_namespaced_tool("mcp.dyn-stdio.alpha", json!({}))
+        .expect("call alpha");
+    assert_eq!(call_out.joined_text(), "done");
+
+    let pending = manager.pending_elicitations();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, json!(77));
+    assert_eq!(pending[0].message.as_deref(), Some("Provide API key?"));
+    assert_eq!(pending[0].server_name.as_deref(), Some("dyn-stdio"));
+    assert_eq!(elicited.lock().unwrap().len(), 1);
+
+    manager
+        .respond_elicitation(
+            "dyn-stdio",
+            json!(77),
+            "accept",
+            Some(json!({ "key": "ok" })),
+        )
+        .expect("respond elicitation");
+
+    let mut saw_beta = false;
+    for _ in 0..40 {
+        if manager
+            .tool_descriptors()
+            .iter()
+            .any(|d| d.name == "mcp.dyn-stdio.beta")
+        {
+            saw_beta = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        saw_beta,
+        "expected tools/list_changed to refresh mcp.dyn-stdio.beta"
+    );
+    manager.shutdown_all();
+
+    // Part B: Streamable HTTP SSE stream handles notifications/tools/list_changed & elicitation/create
+    let sse_listener = TcpListener::bind("127.0.0.1:0").expect("bind sse");
+    let sse_addr = sse_listener.local_addr().unwrap();
+    let sse_srv = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = sse_listener.accept().expect("accept");
+            let Some((method, _headers, body)) = read_http_request(&mut stream) else {
+                continue;
+            };
+            if method == "DELETE" {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                continue;
+            }
+            let req: Value = serde_json::from_str(&body).unwrap_or_default();
+            let id = req.get("id").cloned();
+            let m = req["method"].as_str().unwrap_or("");
+            if m == "notifications/initialized" {
+                let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n");
+                continue;
+            }
+            if m == "initialize" {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "serverInfo": { "name": "sse-elicit", "version": "1.0" }
+                    }
+                })
+                .to_string();
+                let sse_body = format!(
+                    "event: message\ndata: {}\n\nevent: message\ndata: {}\n\nevent: message\ndata: {resp}\n\n",
+                    json!({"jsonrpc":"2.0","id":91,"method":"elicitation/create","params":{"message":"Confirm SSE?"}}),
+                    json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}})
+                );
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: sse-1\r\nContent-Length: {}\r\n\r\n{sse_body}",
+                    sse_body.len()
+                );
+                let _ = stream.write_all(raw.as_bytes());
+            }
+        }
+    });
+
+    let cfg_sse = McpServerConfig::http("sse-elicit", format!("http://{sse_addr}/mcp"));
+    let client = McpClient::connect(&cfg_sse, Arc::new(InMemoryCredentialResolver::new()))
+        .expect("connect sse client");
+    assert!(client.take_tools_list_changed());
+    let sse_elicit = client.drain_elicitations();
+    assert_eq!(sse_elicit.len(), 1);
+    assert_eq!(sse_elicit[0].id, json!(91));
+    assert_eq!(sse_elicit[0].message.as_deref(), Some("Confirm SSE?"));
+    let _ = client.shutdown();
+    let _ = sse_srv.join();
+}
+
+#[test]
+fn claude_import_migrates_secrets_handles_invalid_names_collisions_and_dual_transport_fields() {
+    let home = tempdir().expect("home");
+    let ws = tempdir().expect("workspace");
+    let store = McpConfigStore::new(home.path(), Some(ws.path().to_path_buf()));
+
+    // Pre-existing server in global scope to verify collision skipping.
+    store
+        .upsert_server(
+            McpConfigScope::Global,
+            McpServerConfig::stdio("existing-srv", "keep-me", vec![]),
+        )
+        .expect("seed existing-srv");
+
+    let claude_path = home.path().join("claude_desktop_config.json");
+    std::fs::write(
+        &claude_path,
+        r#"{
+  "mcpServers": {
+    "existing-srv": {
+      "command": "should-be-skipped"
+    },
+    "my server!": {
+      "command": "npx",
+      "args": ["pkg"],
+      "env": {
+        "GITHUB_TOKEN": "ghp_secret_value_999",
+        "KEEP_TEMPLATE": "${USER_SUPPLIED_ENV}"
+      }
+    },
+    "!!!": {
+      "command": "invalid-name-skipped"
+    },
+    "broken-entry": {
+      "enabled": true
+    },
+    "dual-http": {
+      "type": "stdio",
+      "transport": "streamableHttp",
+      "url": "https://api.example.com/mcp"
+    }
+  }
+}"#,
+    )
+    .expect("write claude_desktop_config.json");
+
+    let creds = InMemoryCredentialResolver::new();
+    let report = store
+        .import_claude_desktop_config_with_options(
+            &claude_path,
+            McpConfigScope::Global,
+            ClaudeImportOptions::default(),
+            &creds,
+        )
+        .expect("import with report");
+
+    assert_eq!(report.imported.len(), 2);
+    assert!(report.skipped.iter().any(|s| s == "existing-srv"));
+    assert!(report.skipped.iter().any(|s| s == "!!!"));
+    assert!(report.skipped.iter().any(|s| s == "broken-entry"));
+    assert!(report.warnings.len() >= 4);
+
+    // Existing collision was not overwritten.
+    let global = store.load_scope(McpConfigScope::Global).unwrap();
+    let existing = global.iter().find(|s| s.name == "existing-srv").unwrap();
+    assert!(matches!(
+        &existing.transport,
+        McpTransportConfig::Stdio { command, .. } if command == "keep-me"
+    ));
+
+    // Secret-looking env was migrated to keyring, placeholder was preserved, and raw secret is NOT on disk.
+    let disk_json = std::fs::read_to_string(store.global_config_path()).unwrap();
+    assert!(!disk_json.contains("ghp_secret_value_999"));
+    assert!(disk_json.contains("${keyring:mcp.my-server.env.GITHUB_TOKEN}"));
+    assert!(disk_json.contains("${USER_SUPPLIED_ENV}"));
+    assert_eq!(
+        creds.get_secret("mcp.my-server.env.GITHUB_TOKEN").as_deref(),
+        Some("ghp_secret_value_999")
+    );
+
+    // Dual type + transport preferred `transport: "streamableHttp"`.
+    let dual = global.iter().find(|s| s.name == "dual-http").unwrap();
+    assert!(!dual.legacy_sse);
+    assert!(matches!(
+        &dual.transport,
+        McpTransportConfig::Http { url, .. } if url == "https://api.example.com/mcp"
+    ));
+
+    // Explicit overwrite replaces existing collision.
+    let overwrite_report = store
+        .import_claude_desktop_config_with_options(
+            &claude_path,
+            McpConfigScope::Global,
+            ClaudeImportOptions {
+                overwrite: true,
+                migrate_secrets: true,
+            },
+            &creds,
+        )
+        .expect("import overwrite");
+    assert!(
+        overwrite_report
+            .imported
+            .iter()
+            .any(|s| s.name == "existing-srv")
+    );
+    let global_after = store.load_scope(McpConfigScope::Global).unwrap();
+    let overwritten = global_after
+        .iter()
+        .find(|s| s.name == "existing-srv")
+        .unwrap();
+    assert!(matches!(
+        &overwritten.transport,
+        McpTransportConfig::Stdio { command, .. } if command == "should-be-skipped"
+    ));
+
+    // Preserve unknown top-level & entry JSON fields and source_path on edit/toggle.
+    let ws_mcp_path = ws.path().join(".mcp.json");
+    std::fs::write(
+        &ws_mcp_path,
+        r#"{
+  "$schema": "https://example.com/mcp-schema.json",
+  "customTop": { "flag": true },
+  "mcpServers": {
+    "ws-custom": {
+      "type": "streamableHttp",
+      "url": "https://${MCP_HOST:-api.example.com}/mcp",
+      "customEntryTag": "keep-me"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let loaded_ws = store.load_merged().unwrap();
+    let mut ws_srv = loaded_ws
+        .into_iter()
+        .find(|s| s.name == "ws-custom")
+        .unwrap();
+    assert_eq!(ws_srv.source_path.as_deref(), Some(ws_mcp_path.as_path()));
+    ws_srv.timeout_ms = 45_000;
+    ws_srv.source_path = None; // even if caller omits source_path, upsert resolves existing .mcp.json
+    store
+        .upsert_server(McpConfigScope::Project, ws_srv)
+        .unwrap();
+    store
+        .set_server_enabled(McpConfigScope::Project, "ws-custom", false)
+        .unwrap();
+    let updated_ws_raw = std::fs::read_to_string(&ws_mcp_path).unwrap();
+    let updated_ws_json: Value = serde_json::from_str(&updated_ws_raw).unwrap();
+    assert_eq!(
+        updated_ws_json["$schema"],
+        "https://example.com/mcp-schema.json"
+    );
+    assert_eq!(updated_ws_json["customTop"]["flag"], true);
+    assert_eq!(
+        updated_ws_json["mcpServers"]["ws-custom"]["customEntryTag"],
+        "keep-me"
+    );
+    assert_eq!(
+        updated_ws_json["mcpServers"]["ws-custom"]["url"],
+        "https://${MCP_HOST:-api.example.com}/mcp"
+    );
+    assert_eq!(updated_ws_json["mcpServers"]["ws-custom"]["enabled"], false);
+}
+
+#[test]
+fn oauth_pkce_loopback_login_single_flight_refresh_and_token_type_work() {
+    use std::sync::atomic::AtomicUsize;
+
+    // 1. Real loopback 127.0.0.1:0 PKCE callback + exchange_oauth_authorization_code
+    let token_listener = TcpListener::bind("127.0.0.1:0").expect("bind token srv");
+    let token_addr = token_listener.local_addr().unwrap();
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let refresh_calls_srv = Arc::clone(&refresh_calls);
+
+    let token_srv = std::thread::spawn(move || {
+        // Expect 1 authorization_code exchange + 1 single-flight refresh_token exchange
+        for _ in 0..2 {
+            let (mut stream, _) = token_listener.accept().expect("accept token req");
+            let (method, _headers, body) = read_http_request(&mut stream).expect("read token req");
+            assert_eq!(method, "POST");
+            if body.contains("grant_type=authorization_code") {
+                assert!(body.contains("code=auth-code-77"));
+                assert!(body.contains("code_verifier="));
+                let resp = json!({
+                    "access_token": "at-initial-pkce",
+                    "refresh_token": "rt-initial-pkce",
+                    "token_type": "DPoP",
+                    "expires_in": 3600
+                })
+                .to_string();
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = stream.write_all(raw.as_bytes());
+            } else if body.contains("grant_type=refresh_token") {
+                refresh_calls_srv.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(80));
+                let resp = json!({
+                    "access_token": "at-refreshed-99",
+                    "refresh_token": "rt-refreshed-99",
+                    "token_type": "DPoP",
+                    "expires_in": 3600
+                })
+                .to_string();
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = stream.write_all(raw.as_bytes());
+            } else {
+                panic!("unexpected OAuth grant body: {body}");
+            }
+        }
+    });
+
+    let oauth = McpOAuthConfig {
+        client_id: "lilia-test-client".into(),
+        auth_url: Some("https://auth.example.com/authorize".into()),
+        token_url: Some(format!("http://{token_addr}/token")),
+        scopes: vec!["mcp:tools".into()],
+        use_pkce: true,
+        redirect_uri: None,
+        token_credential_key: Some("mcp.oauth.pkce-srv".into()),
+        refresh_credential_key: Some("mcp.oauth.pkce-srv.refresh".into()),
+        expires_at_unix_ms: None,
+    };
+    let creds = Arc::new(InMemoryCredentialResolver::new());
+    let tokens = run_oauth_pkce_login(
+        "pkce-srv",
+        &oauth,
+        creds.as_ref(),
+        Duration::from_secs(5),
+        |authorize_url| {
+            let parsed = url::Url::parse(authorize_url).unwrap();
+            let params: BTreeMap<String, String> = parsed
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            let redirect = params.get("redirect_uri").unwrap().clone();
+            let state = params.get("state").unwrap().clone();
+            std::thread::spawn(move || {
+                let callback_url = format!("{redirect}?code=auth-code-77&state={state}");
+                let _ = reqwest::blocking::get(&callback_url);
+            });
+            Ok(())
+        },
+    )
+    .expect("pkce login succeeds");
+    assert_eq!(tokens.access_token, "at-initial-pkce");
+    assert_eq!(tokens.token_type.as_deref(), Some("DPoP"));
+    assert_eq!(
+        creds.get_secret("mcp.oauth.pkce-srv.refresh").as_deref(),
+        Some("rt-initial-pkce")
+    );
+
+    // 2. Replace stored token with expired token and hit MCP HTTP endpoint concurrently from 2 threads
+    let expired = McpOAuthTokenSet {
+        access_token: "at-expired".into(),
+        refresh_token: None, // force reading from refresh_credential_key!
+        token_type: Some("DPoP".into()),
+        expires_at_unix_ms: Some(1_000),
+        scope: None,
+    };
+    creds
+        .store_secret("mcp.oauth.pkce-srv", &serde_json::to_string(&expired).unwrap())
+        .unwrap();
+
+    let mcp_listener = TcpListener::bind("127.0.0.1:0").expect("bind mcp srv");
+    let mcp_addr = mcp_listener.local_addr().unwrap();
+    let seen_auth_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_auth_srv = Arc::clone(&seen_auth_headers);
+    let mcp_srv = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = mcp_listener.accept().expect("accept mcp req");
+            let (_method, headers, body) = read_http_request(&mut stream).expect("read mcp req");
+            if let Some(auth) = headers.get("authorization") {
+                seen_auth_srv.lock().unwrap().push(auth.clone());
+            }
+            let req: Value = serde_json::from_str(&body).unwrap_or_default();
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": { "tools": [] }
+            })
+            .to_string();
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{resp}",
+                resp.len()
+            );
+            let _ = stream.write_all(raw.as_bytes());
+        }
+    });
+
+    let transport = Arc::new(
+        lilia_plugin_mcp::StreamableHttpTransport::new(
+            format!("http://{mcp_addr}/mcp"),
+            BTreeMap::new(),
+            None,
+            None,
+            None,
+            Arc::clone(&creds) as Arc<dyn lilia_plugin_mcp::McpCredentialResolver>,
+        )
+        .with_oauth(Some(oauth.clone())),
+    );
+    let t1 = Arc::clone(&transport);
+    let t2 = Arc::clone(&transport);
+    let h1 = std::thread::spawn(move || {
+        <lilia_plugin_mcp::StreamableHttpTransport as lilia_plugin_mcp::McpTransport>::send_request(
+            t1.as_ref(),
+            "tools/list",
+            None,
+            Duration::from_secs(5),
+        )
+    });
+    let h2 = std::thread::spawn(move || {
+        <lilia_plugin_mcp::StreamableHttpTransport as lilia_plugin_mcp::McpTransport>::send_request(
+            t2.as_ref(),
+            "tools/list",
+            None,
+            Duration::from_secs(5),
+        )
+    });
+    h1.join().unwrap().expect("thread 1 request");
+    h2.join().unwrap().expect("thread 2 request");
+    mcp_srv.join().unwrap();
+    token_srv.join().unwrap();
+
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+    let auths = seen_auth_headers.lock().unwrap();
+    assert_eq!(auths.len(), 2);
+    assert!(auths.iter().all(|h| h == "DPoP at-refreshed-99"));
+    assert_eq!(
+        creds.get_secret("mcp.oauth.pkce-srv.refresh").as_deref(),
+        Some("rt-refreshed-99")
+    );
+    // Direct exchange_oauth_authorization_code error check on missing code
+    let err = exchange_oauth_authorization_code(&oauth, "", Some("v"), None, 0).unwrap_err();
+    assert_eq!(err.code(), "mcp.credential_error");
+}
+
+#[test]
+fn elicitation_callback_runs_before_initialize_and_respond_clears_both_queues() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind init elicit srv");
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let srv = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let Some((method, _headers, body)) = read_http_request(&mut stream) else {
+                continue;
+            };
+            if method == "DELETE" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            }
+            let req: Value = serde_json::from_str(&body).unwrap_or_default();
+            let id = req.get("id").cloned();
+            let rpc_method = req["method"].as_str().unwrap_or("");
+            if rpc_method == "initialize" {
+                let elicit = json!({
+                    "jsonrpc": "2.0",
+                    "id": 501,
+                    "method": "elicitation/create",
+                    "params": { "message": "Login during initialize?" }
+                });
+                let init_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "serverInfo": { "name": "init-elicit", "version": "1.0" }
+                    }
+                });
+                let sse = format!("event: message\ndata: {elicit}\n\nevent: message\ndata: {init_resp}\n\n");
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: s-init\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(raw.as_bytes());
+            } else if rpc_method == "notifications/initialized" || id.is_none() {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            } else if rpc_method == "tools/list" {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "tools": [] }
+                })
+                .to_string();
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = stream.write_all(raw.as_bytes());
+            } else {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "not found" }
+                })
+                .to_string();
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = stream.write_all(raw.as_bytes());
+            }
+        }
+    });
+
+    let home = tempdir().expect("home");
+    let store = McpConfigStore::new(home.path(), None);
+    store
+        .upsert_server(
+            McpConfigScope::Global,
+            McpServerConfig::http("init-elicit", format!("http://{addr}/mcp")),
+        )
+        .unwrap();
+    let mgr = McpManager::new(store);
+    let callback_hits = Arc::new(Mutex::new(Vec::<McpElicitationRequest>::new()));
+    let cb_ref = Arc::clone(&callback_hits);
+    mgr.set_elicitation_callback(Arc::new(move |req| {
+        cb_ref.lock().unwrap().push(req);
+    }));
+
+    mgr.connect_server("init-elicit").expect("connect");
+    assert_eq!(callback_hits.lock().unwrap().len(), 1);
+    assert_eq!(mgr.pending_elicitations().len(), 1);
+
+    mgr.respond_elicitation("init-elicit", json!(501), "accept", None)
+        .expect("respond elicitation");
+    assert!(mgr.pending_elicitations().is_empty());
+
+    // Also test McpClient::respond_elicitation clears transport.events.elicitations,
+    // and legacy SSE POST responses pass events through parse_sse_jsonrpc_response_with_events.
+    let direct_client = McpClient::connect(
+        &McpServerConfig::http("direct-elicit", format!("http://{addr}/mcp")),
+        Arc::new(InMemoryCredentialResolver::new()),
+    )
+    .expect("direct connect");
+    assert_eq!(direct_client.pending_elicitations().len(), 1);
+    direct_client
+        .respond_elicitation(json!(501), "accept", None)
+        .expect("direct respond");
+    assert!(direct_client.pending_elicitations().is_empty());
+    let _ = direct_client.shutdown();
+
+    mgr.shutdown_all();
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+
+    // Verify legacy SSE POST text/event-stream response routes elicitation/tools_list_changed to transport events
+    let legacy_post_listener = TcpListener::bind("127.0.0.1:0").expect("bind legacy post");
+    let legacy_post_addr = legacy_post_listener.local_addr().unwrap();
+    let lp_stop = Arc::new(AtomicBool::new(false));
+    let lp_stop_srv = Arc::clone(&lp_stop);
+    let lp_srv = std::thread::spawn(move || {
+        legacy_post_listener.set_nonblocking(true).unwrap();
+        let mut get_streams = Vec::new();
+        while !lp_stop_srv.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = legacy_post_listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let Some((method, _headers, body)) = read_http_request(&mut stream) else {
+                continue;
+            };
+            if method == "GET" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\nevent: endpoint\ndata: /post\n\n",
+                );
+                let _ = stream.flush();
+                get_streams.push(stream);
+            } else if method == "POST" {
+                let req: Value = serde_json::from_str(&body).unwrap_or_default();
+                let id = req.get("id").cloned();
+                let m = req["method"].as_str().unwrap_or("");
+                if m == "initialize" {
+                    let elicit = json!({
+                        "jsonrpc": "2.0",
+                        "id": 888,
+                        "method": "elicitation/create",
+                        "params": { "message": "Legacy SSE POST elicit" }
+                    });
+                    let init_resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {},
+                            "serverInfo": { "name": "lp-sse", "version": "1.0" }
+                        }
+                    });
+                    let sse = format!("event: message\ndata: {elicit}\n\nevent: message\ndata: {init_resp}\n\n");
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes());
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        }
+    });
+    let lp_client = McpClient::connect(
+        &McpServerConfig::sse("lp-sse", format!("http://{legacy_post_addr}/sse")),
+        Arc::new(InMemoryCredentialResolver::new()),
+    )
+    .expect("connect legacy post sse");
+    assert_eq!(lp_client.pending_elicitations().len(), 1);
+    assert_eq!(lp_client.pending_elicitations()[0].id, json!(888));
+    let _ = lp_client.shutdown();
+    lp_stop.store(true, Ordering::Release);
+    let _ = lp_srv.join();
+
+    // Also test StdioTransport runtime expansion with InMemoryCredentialResolver (${keyring:...})
+    let creds = InMemoryCredentialResolver::new().with_secret("mcp.test.secret", "resolved-secret");
+    let env_map = BTreeMap::from([("MY_SECRET".into(), "${keyring:mcp.test.secret}".into())]);
+    let err = StdioTransport::spawn_named_with_credentials(
+        None,
+        "nonexistent-cmd-for-test",
+        &[],
+        &env_map,
+        None,
+        &creds,
+    )
+    .err()
+    .expect("nonexistent command fails to spawn");
+    assert!(err.to_string().contains("nonexistent-cmd-for-test"));
 }

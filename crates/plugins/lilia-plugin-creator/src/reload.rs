@@ -1,9 +1,11 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mutsuki_agent_contracts::AgentToolDescriptor;
+use mutsuki_agent_contracts::{AgentToolDescriptor, AgentToolListRequest};
+use mutsuki_agent_services::ToolRegistry;
 use mutsuki_runtime_host::{PluginLifetime, PluginScopeManager, ScopeId, ScopeState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -13,8 +15,8 @@ use crate::manifest::{
     read_manifest_from_sandbox, validate_plugin_id,
 };
 use crate::process_runtime::{
-    LoadedUserPlugin, ProcessPluginClient, descriptor_for_user_tool, resolve_plugin_entrypoint,
-    run_process_conformance_and_keep_client,
+    CreatorPluginRuntime, LoadedUserPlugin, ProcessPluginClient, descriptor_for_user_tool,
+    resolve_plugin_entrypoint, run_process_conformance_and_keep_client,
 };
 use crate::validate::{ValidationOptions, validate_user_plugin_with_options};
 use crate::{CreatorError, CreatorPluginConfig};
@@ -246,8 +248,10 @@ pub fn reload_user_plugin_live(
         scope_id: new_scope_id.as_str().to_owned(),
         client: candidate_client,
         descriptors,
+        context_providers: manifest.context_providers.clone(),
     };
     let (previous_loaded, removed_tools) = config.runtime.swap_plugin_with_diff(loaded);
+    sync_tool_registry_allowlist(&config.tools, &config.runtime);
 
     // Stage 6: Dispose prior generation's Mutsuki scopes and shut down prior process cleanly.
     let previous_scope_disposed = match dispose_previous_scopes(
@@ -269,12 +273,21 @@ pub fn reload_user_plugin_live(
                 for desc in &prev.descriptors {
                     let _ = config.tools.register(desc.clone());
                 }
-                if let Some(failed_new) = config.runtime.swap_plugin(prev)
+                let (failed_new, _) = config.runtime.swap_plugin_with_diff(prev);
+                if let Some(failed_new) = failed_new
                     && let Some(c) = failed_new.client
                 {
                     c.shutdown();
                 }
+            } else {
+                let (removed_new, _) = config.runtime.unload_plugin(plugin_id);
+                if let Some(removed_new) = removed_new
+                    && let Some(c) = removed_new.client
+                {
+                    c.shutdown();
+                }
             }
+            sync_tool_registry_allowlist(&config.tools, &config.runtime);
             let _ = config
                 .scope_manager
                 .dispose_scope_blocking(&new_scope_id, DEFAULT_SCOPE_TIMEOUT);
@@ -301,6 +314,7 @@ pub fn unload_user_plugin(
 ) -> Result<PluginUnloadReceipt, CreatorError> {
     validate_plugin_id(plugin_id)?;
     let (removed_entry, removed_tools) = config.runtime.unload_plugin(plugin_id);
+    sync_tool_registry_allowlist(&config.tools, &config.runtime);
     let unloaded = removed_entry.is_some();
     if let Some(entry) = removed_entry
         && let Some(client) = entry.client
@@ -511,4 +525,41 @@ fn dispose_previous_scopes(
 
 const fn default_true() -> bool {
     true
+}
+
+/// Synchronizes `ToolRegistry` execution allowlist so retired/unloaded user plugin tools are
+/// immediately excluded from `ToolRegistry::list` and `ToolRegistry::get` without an unprotected
+/// `None` window.
+pub fn sync_tool_registry_allowlist(tools: &ToolRegistry, runtime: &CreatorPluginRuntime) {
+    sync_tool_registry_allowlist_with_extra(tools, runtime, &[]);
+}
+
+/// Atomically synchronizes `ToolRegistry` execution allowlist, including any `extra_active`
+/// newly registered tool names (e.g., dynamically discovered MCP tools).
+pub fn sync_tool_registry_allowlist_with_extra(
+    tools: &ToolRegistry,
+    runtime: &CreatorPluginRuntime,
+    extra_active: &[String],
+) {
+    let _sync_guard = runtime.allowlist_sync_lock();
+    let retired = runtime.retired_tools();
+    if retired.is_empty() {
+        tools.set_execution_allowlist(None);
+        return;
+    }
+    let mut active: BTreeSet<String> = tools
+        .list(AgentToolListRequest { profile_id: None })
+        .tools
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    active.extend(runtime.active_tools());
+    for name in extra_active {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            active.insert(trimmed.to_owned());
+        }
+    }
+    active.retain(|name| !retired.contains(name));
+    tools.set_execution_allowlist(Some(active.into_iter().collect()));
 }

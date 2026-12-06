@@ -3,10 +3,98 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use lilia_contracts::{TerminalGridDelta, TerminalGridSnapshot};
 use lilia_harness::{
     AgentMessage, AgentRole, BrowserControl, BrowserHostRequest, BrowserHostRequestKind,
-    BrowserState, DiffLine, GitDiffResult, GitStatusSnapshot, LiliaTrajectoryView, SubagentNode,
-    redact_url,
+    BrowserState, DiffLine, GitDetailedStatusSnapshot, GitDiffResult, GitStatusSnapshot,
+    LiliaTrajectoryView, SubagentNode, redact_url,
 };
 use nana_ui::runtime::view::Store;
+
+pub const WORKSPACE_SEARCH_PAGE_SIZE: usize = 50;
+pub const WORKSPACE_SEARCH_MAX_FILE_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct OpenFileTab {
+    pub path: String,
+    pub content: String,
+    pub language: String,
+    pub truncated: bool,
+    pub readonly: bool,
+    pub dirty: bool,
+    pub is_image: bool,
+    pub image_slot: String,
+    pub image_size: Option<[u32; 2]>,
+    pub disk_mtime_nanos: u128,
+    pub disk_hash: u64,
+    pub conflict_detected: bool,
+    pub conflict_disk_content: String,
+    pub conflict_disk_mtime_nanos: u128,
+    pub conflict_disk_hash: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct StashedProjectTabs {
+    pub project_id: String,
+    pub active_path: String,
+    pub tabs: Vec<OpenFileTab>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct LspLocationRow {
+    pub path: String,
+    pub line: u32,
+    pub character: u32,
+    pub preview: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct GitConflictEntryRow {
+    pub path: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct GitBranchDetailRow {
+    pub name: String,
+    pub is_current: bool,
+    pub upstream: String,
+    pub ahead: usize,
+    pub behind: usize,
+    pub gone: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct GitRemoteBranchRow {
+    pub name: String,
+    pub remote: String,
+    pub branch: String,
+    pub commit: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct PtyDetectedLinkRow {
+    pub label: String,
+    pub target: String,
+    pub is_url: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct BrowserConsoleRow {
+    pub level: String,
+    pub text: String,
+    pub url: String,
+    pub line: Option<u32>,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct BrowserNetworkRow {
+    pub request_id: String,
+    pub method: String,
+    pub url: String,
+    pub status: Option<u16>,
+    pub mime_type: String,
+    pub failed: bool,
+    pub error_text: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct WorkspaceFileEntryRow {
@@ -114,6 +202,14 @@ pub struct TrajectoryRow {
     pub step_duration_ms: u64,
     pub step_duration_label: String,
     pub duration_ratio_bp: u16,
+    pub start_offset_bp: u16,
+    pub span_width_bp: u16,
+    pub total_span_ms: u64,
+    pub provenance_provider_id: String,
+    pub provenance_source_kind: String,
+    pub provenance_source_id: String,
+    pub provenance_source_version: String,
+    pub backend_cache_hit_bp: Option<u16>,
     pub turn_id: String,
     pub call_id: String,
     pub subagent_id: String,
@@ -284,7 +380,20 @@ pub fn trajectory_rows_from_view(view: &LiliaTrajectoryView) -> Vec<TrajectoryRo
     let mut used_sequences = HashSet::new();
     let mut next_fallback = 1_u64;
 
+    let backend_cache_hit_bp = view
+        .cache_hit_ratio()
+        .map(|ratio| (ratio.clamp(0.0, 1.0) * 10_000.0).round() as u16);
+
     for group in &view.groups {
+        let (prov_provider, prov_kind, prov_id, prov_version) = match group.provenance.as_ref() {
+            Some(prov) => (
+                prov.provider_id.clone(),
+                prov.source_kind.clone(),
+                prov.source_id.clone(),
+                prov.source_version.clone(),
+            ),
+            None => (String::new(), String::new(), String::new(), String::new()),
+        };
         for item in &group.items {
             let mut sequence = item.sequence.unwrap_or(next_fallback);
             while !used_sequences.insert(sequence) {
@@ -336,6 +445,14 @@ pub fn trajectory_rows_from_view(view: &LiliaTrajectoryView) -> Vec<TrajectoryRo
                     step_duration_ms: u64::default(),
                     step_duration_label: String::new(),
                     duration_ratio_bp: 0,
+                    start_offset_bp: 0,
+                    span_width_bp: 0,
+                    total_span_ms: 0,
+                    provenance_provider_id: prov_provider.clone(),
+                    provenance_source_kind: prov_kind.clone(),
+                    provenance_source_id: prov_id.clone(),
+                    provenance_source_version: prov_version.clone(),
+                    backend_cache_hit_bp,
                     turn_id: item.turn_id.clone().unwrap_or_default(),
                     call_id: item.call_id.clone().unwrap_or_default(),
                     subagent_id: item.subagent_id.clone().unwrap_or_default(),
@@ -354,7 +471,9 @@ pub fn trajectory_rows_from_view(view: &LiliaTrajectoryView) -> Vec<TrajectoryRo
 
     let mut prev_ts: Option<u64> = None;
     let mut max_step_ms: u64 = 0;
+    let mut max_offset_ms: u64 = 0;
     for (raw_ts, row) in &mut staged {
+        max_offset_ms = max_offset_ms.max(row.offset_ms);
         if let Some(ts) = *raw_ts {
             if let Some(prev) = prev_ts
                 && ts >= prev
@@ -368,16 +487,35 @@ pub fn trajectory_rows_from_view(view: &LiliaTrajectoryView) -> Vec<TrajectoryRo
         }
     }
 
+    let total_span_ms = view.total_duration_ms().unwrap_or(0).max(max_offset_ms);
     let mut rows: Vec<TrajectoryRow> = staged.into_iter().map(|(_, row)| row).collect();
-    if max_step_ms > 0 {
-        for row in &mut rows {
+    for row in &mut rows {
+        row.total_span_ms = total_span_ms;
+        if max_step_ms > 0 && row.step_duration_ms > 0 {
+            let ratio = row
+                .step_duration_ms
+                .saturating_mul(10_000)
+                .div_ceil(max_step_ms)
+                .clamp(400, 10_000);
+            row.duration_ratio_bp = ratio as u16;
+        }
+        if total_span_ms > 0 {
             if row.step_duration_ms > 0 {
-                let ratio = row
+                let start_ms = row.offset_ms.saturating_sub(row.step_duration_ms);
+                let start_bp = (start_ms.saturating_mul(10_000) / total_span_ms).min(9_700) as u16;
+                let max_width = 10_000_u64.saturating_sub(start_bp as u64).max(300);
+                let width_bp = row
                     .step_duration_ms
                     .saturating_mul(10_000)
-                    .div_ceil(max_step_ms)
-                    .clamp(400, 10_000);
-                row.duration_ratio_bp = ratio as u16;
+                    .div_ceil(total_span_ms)
+                    .clamp(300, max_width) as u16;
+                row.start_offset_bp = start_bp;
+                row.span_width_bp = width_bp;
+            } else if row.offset_ms > 0 {
+                let start_bp =
+                    (row.offset_ms.saturating_mul(10_000) / total_span_ms).min(9_800) as u16;
+                row.start_offset_bp = start_bp;
+                row.span_width_bp = 200;
             }
         }
     }
@@ -434,6 +572,97 @@ pub fn git_status_summary_text(snapshot: &GitStatusSnapshot) -> String {
         snapshot.unstaged.len(),
         snapshot.untracked.len()
     )
+}
+
+pub fn git_detailed_status_entries_from_snapshot_with_truncated(
+    snapshot: &GitDetailedStatusSnapshot,
+) -> (Vec<GitStatusEntryRow>, bool) {
+    let basic = GitStatusSnapshot {
+        branch: snapshot.branch.clone(),
+        staged: snapshot.staged.clone(),
+        unstaged: snapshot.unstaged.clone(),
+        untracked: snapshot.untracked.clone(),
+        is_git_repo: snapshot.is_git_repo,
+    };
+    git_status_entries_from_snapshot_with_truncated(&basic)
+}
+
+pub fn git_detailed_status_summary_text(snapshot: &GitDetailedStatusSnapshot) -> String {
+    if !snapshot.is_git_repo {
+        return String::from("非 Git 仓库");
+    }
+    let branch = snapshot.branch.as_deref().unwrap_or("游离指针");
+    let tracking = match (snapshot.ahead, snapshot.behind) {
+        (0, 0) => String::new(),
+        (a, 0) => format!(" · ↑{a}"),
+        (0, b) => format!(" · ↓{b}"),
+        (a, b) => format!(" · ↑{a} ↓{b}"),
+    };
+    let conflict_part = if snapshot.unmerged.is_empty() {
+        String::new()
+    } else {
+        format!(" · {} 冲突", snapshot.unmerged.len())
+    };
+    format!(
+        "分支 {branch}{tracking}{conflict_part} · {} 已暂存 · {} 未暂存 · {} 未跟踪",
+        snapshot.staged.len(),
+        snapshot.unstaged.len(),
+        snapshot.untracked.len()
+    )
+}
+
+pub fn extract_terminal_links(text: &str) -> Vec<PtyDetectedLinkRow> {
+    let mut seen = HashSet::new();
+    let mut links = Vec::new();
+    for raw_token in text.split_whitespace() {
+        let token = raw_token
+            .trim_end_matches('.')
+            .trim_matches(|ch: char| {
+                matches!(
+                    ch,
+                    '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | ',' | ';'
+                )
+            })
+            .trim_end_matches('.');
+        if token.len() < 4 {
+            continue;
+        }
+        let is_url = token.starts_with("http://") || token.starts_with("https://");
+        let is_path = !is_url
+            && !token.starts_with("http")
+            && (token.contains('/') || token.contains('\\'))
+            && token
+                .chars()
+                .all(|ch| !ch.is_control() && ch != '=' && ch != '*');
+        if !is_url && !is_path {
+            continue;
+        }
+        if !seen.insert(token.to_owned()) {
+            continue;
+        }
+        let label = if token.chars().count() > 48 {
+            let tail: String = token
+                .chars()
+                .rev()
+                .take(44)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("...{tail}")
+        } else {
+            token.to_owned()
+        };
+        links.push(PtyDetectedLinkRow {
+            label,
+            target: token.to_owned(),
+            is_url,
+        });
+        if links.len() >= 12 {
+            break;
+        }
+    }
+    links
 }
 
 pub fn diff_file_rows_from_result(diff: &GitDiffResult) -> Vec<DiffFileRow> {
@@ -493,6 +722,125 @@ pub fn diff_file_rows_from_result_with_truncated(diff: &GitDiffResult) -> (Vec<D
         })
         .collect();
     (rows, truncated)
+}
+
+pub fn parse_unified_diff_to_rows(raw: &str) -> (Vec<DiffFileRow>, bool) {
+    let mut files: Vec<DiffFileRow> = Vec::new();
+    let mut cur_path = String::new();
+    let mut cur_binary = false;
+    let mut cur_hunks: Vec<DiffHunkRow> = Vec::new();
+    let mut cur_hunk_header = String::new();
+    let mut cur_lines: Vec<DiffLineRow> = Vec::new();
+    let mut truncated = false;
+    let mut total_lines = 0usize;
+
+    let flush_hunk = |path: &str,
+                      hunks: &mut Vec<DiffHunkRow>,
+                      header: &mut String,
+                      lines: &mut Vec<DiffLineRow>| {
+        if !header.is_empty() || !lines.is_empty() {
+            let idx = hunks.len();
+            hunks.push(DiffHunkRow {
+                id: format!("{path}:{idx}"),
+                header: std::mem::take(header),
+                lines: std::mem::take(lines),
+            });
+        }
+    };
+
+    let flush_file = |files: &mut Vec<DiffFileRow>,
+                      path: &mut String,
+                      binary: &mut bool,
+                      hunks: &mut Vec<DiffHunkRow>,
+                      header: &mut String,
+                      lines: &mut Vec<DiffLineRow>| {
+        flush_hunk(path, hunks, header, lines);
+        if !path.is_empty() {
+            let p = std::mem::take(path);
+            let h = std::mem::take(hunks);
+            let b = *binary;
+            *binary = false;
+            files.push(DiffFileRow {
+                path: p,
+                is_binary: b,
+                hunk_count: h.len(),
+                hunks: h,
+            });
+        }
+    };
+
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush_file(
+                &mut files,
+                &mut cur_path,
+                &mut cur_binary,
+                &mut cur_hunks,
+                &mut cur_hunk_header,
+                &mut cur_lines,
+            );
+            if files.len() >= MAX_DIFF_FILES {
+                truncated = true;
+                break;
+            }
+            cur_path = rest
+                .split_whitespace()
+                .last()
+                .map(|s| s.strip_prefix("b/").unwrap_or(s))
+                .unwrap_or("unknown")
+                .to_owned();
+            total_lines = 0;
+        } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
+            cur_binary = true;
+        } else if let Some(p) = line.strip_prefix("+++ b/") {
+            if cur_path.is_empty() {
+                cur_path = p.to_owned();
+            }
+        } else if line.starts_with("@@") {
+            flush_hunk(
+                &cur_path,
+                &mut cur_hunks,
+                &mut cur_hunk_header,
+                &mut cur_lines,
+            );
+            cur_hunk_header = line.to_owned();
+        } else if !cur_hunk_header.is_empty() {
+            if total_lines >= MAX_DIFF_LINES_PER_FILE {
+                truncated = true;
+                continue;
+            }
+            let hunk_idx = cur_hunks.len();
+            let line_idx = cur_lines.len();
+            let (kind, prefix, text) = if let Some(t) = line.strip_prefix('+') {
+                ("added", "+", t)
+            } else if let Some(t) = line.strip_prefix('-') {
+                ("removed", "-", t)
+            } else {
+                let t = line.strip_prefix(' ').unwrap_or(line);
+                ("context", " ", t)
+            };
+            cur_lines.push(DiffLineRow {
+                id: format!("{cur_path}:{hunk_idx}:{line_idx}"),
+                kind: kind.to_owned(),
+                prefix: prefix.to_owned(),
+                text: text.to_owned(),
+            });
+            total_lines += 1;
+        }
+    }
+
+    if files.len() < MAX_DIFF_FILES {
+        flush_file(
+            &mut files,
+            &mut cur_path,
+            &mut cur_binary,
+            &mut cur_hunks,
+            &mut cur_hunk_header,
+            &mut cur_lines,
+        );
+    }
+
+    (files, truncated)
 }
 
 fn format_terminal_command_from_input(input: &serde_json::Value) -> Option<String> {
@@ -857,6 +1205,54 @@ pub struct ToolsStore {
     pub subagents_subtab: String,
     pub expanded_subagent_id: String,
     pub active_subagent_transcript: Vec<SubagentTranscriptRow>,
+    // Wave 2 desktop-workbench extensions:
+    pub open_files_project_id: String,
+    pub open_files: Vec<OpenFileTab>,
+    pub stashed_open_files: Vec<StashedProjectTabs>,
+    pub pending_close_dirty_tab: String,
+    pub pending_close_panel_confirm: bool,
+    pub selected_file_is_image: bool,
+    pub selected_file_image_slot: String,
+    pub selected_file_image_size: Option<[u32; 2]>,
+    pub selected_file_disk_conflict: bool,
+    pub workspace_search_case_sensitive: bool,
+    pub workspace_search_use_regex: bool,
+    pub workspace_search_file_glob: String,
+    pub files_find_open_seq: u64,
+    pub lsp_status_label: String,
+    pub lsp_hover_location: String,
+    pub lsp_hover_contents: String,
+    pub lsp_references_query: String,
+    pub lsp_references: Vec<LspLocationRow>,
+    pub git_upstream: String,
+    pub git_ahead: usize,
+    pub git_behind: usize,
+    pub git_conflicts: Vec<GitConflictEntryRow>,
+    pub git_branch_details: Vec<GitBranchDetailRow>,
+    pub git_remote_branches: Vec<GitRemoteBranchRow>,
+    pub git_commit_amend: bool,
+    pub git_commit_generating: bool,
+    pub git_stash_preview_ref: String,
+    pub git_stash_preview_files: Vec<DiffFileRow>,
+    pub git_stash_preview_truncated: bool,
+    pub git_worktree_force_remove: bool,
+    pub pending_git_confirm_kind: String,
+    pub pending_git_confirm_target: String,
+    pub right_terminal_dock_open: bool,
+    pub pty_scrollback_offset: usize,
+    pub pty_scrollback_len: usize,
+    pub pty_search_open: bool,
+    pub pty_search_query: String,
+    pub pty_search_matches: Vec<usize>,
+    pub pty_search_current: usize,
+    pub pty_detected_links: Vec<PtyDetectedLinkRow>,
+    pub browser_allow_localhost: bool,
+    pub browser_binary_hint: String,
+    pub browser_inspector_subtab: String,
+    pub browser_console_logs: Vec<BrowserConsoleRow>,
+    pub browser_network_logs: Vec<BrowserNetworkRow>,
+    pub subagent_worktree_diff_id: String,
+    pub subagent_worktree_diff_files: Vec<DiffFileRow>,
 }
 
 impl ToolsStore {
@@ -948,6 +1344,53 @@ impl ToolsStore {
             subagents_subtab: String::from("subagents"),
             expanded_subagent_id: String::new(),
             active_subagent_transcript: Vec::new(),
+            open_files_project_id: String::new(),
+            open_files: Vec::new(),
+            stashed_open_files: Vec::new(),
+            pending_close_dirty_tab: String::new(),
+            pending_close_panel_confirm: false,
+            selected_file_is_image: false,
+            selected_file_image_slot: String::new(),
+            selected_file_image_size: None,
+            selected_file_disk_conflict: false,
+            workspace_search_case_sensitive: false,
+            workspace_search_use_regex: false,
+            workspace_search_file_glob: String::new(),
+            files_find_open_seq: 0,
+            lsp_status_label: String::from("语言服务：未检测"),
+            lsp_hover_location: String::new(),
+            lsp_hover_contents: String::new(),
+            lsp_references_query: String::new(),
+            lsp_references: Vec::new(),
+            git_upstream: String::new(),
+            git_ahead: 0,
+            git_behind: 0,
+            git_conflicts: Vec::new(),
+            git_branch_details: Vec::new(),
+            git_remote_branches: Vec::new(),
+            git_commit_amend: false,
+            git_commit_generating: false,
+            git_stash_preview_ref: String::new(),
+            git_stash_preview_files: Vec::new(),
+            git_stash_preview_truncated: false,
+            git_worktree_force_remove: false,
+            pending_git_confirm_kind: String::new(),
+            pending_git_confirm_target: String::new(),
+            right_terminal_dock_open: false,
+            pty_scrollback_offset: 0,
+            pty_scrollback_len: 0,
+            pty_search_open: false,
+            pty_search_query: String::new(),
+            pty_search_matches: Vec::new(),
+            pty_search_current: 0,
+            pty_detected_links: Vec::new(),
+            browser_allow_localhost: false,
+            browser_binary_hint: String::new(),
+            browser_inspector_subtab: String::from("details"),
+            browser_console_logs: Vec::new(),
+            browser_network_logs: Vec::new(),
+            subagent_worktree_diff_id: String::new(),
+            subagent_worktree_diff_files: Vec::new(),
         }
     }
 }

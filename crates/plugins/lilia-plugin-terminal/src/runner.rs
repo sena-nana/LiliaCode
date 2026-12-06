@@ -551,7 +551,7 @@ pub(crate) fn drain_valid_utf8(buf: &mut Vec<u8>) -> String {
 
 fn claim_budget(remaining: &AtomicUsize, want: usize) -> usize {
     let mut granted = 0;
-    let _ = remaining.fetch_update(Ordering::AcqRel, Ordering::Acquire, |avail| {
+    let _ = remaining.try_update(Ordering::AcqRel, Ordering::Acquire, |avail| {
         let take = avail.min(want);
         granted = take;
         Some(avail - take)

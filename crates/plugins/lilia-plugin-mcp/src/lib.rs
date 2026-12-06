@@ -8,18 +8,24 @@ pub mod transport;
 
 pub use client::McpClient;
 pub use config::{
-    CREDENTIAL_SERVICE, DEFAULT_MCP_TIMEOUT_MS, InMemoryCredentialResolver,
-    KeyringCredentialResolver, MCP_CONFIG_FILE_NAME, McpConfigScope, McpConfigStore,
-    McpCredentialResolver, McpServerConfig, McpTransportConfig, WORKSPACE_MCP_CONFIG_FILE_NAME,
-    delete_server_auth_token, expand_env_vars, read_server_auth_token, store_server_auth_token,
+    CREDENTIAL_SERVICE, ClaudeImportOptions, ClaudeImportReport, DEFAULT_MCP_TIMEOUT_MS,
+    InMemoryCredentialResolver, KeyringCredentialResolver, MCP_CONFIG_FILE_NAME, McpConfigScope,
+    McpConfigStore, McpCredentialResolver, McpOAuthConfig, McpOAuthTokenSet, McpServerConfig,
+    McpTransportConfig, WORKSPACE_MCP_CONFIG_FILE_NAME, build_oauth_authorize_url,
+    delete_oauth_tokens, delete_server_auth_token, exchange_oauth_authorization_code,
+    expand_env_vars, generate_pkce_challenge, import_claude_desktop_config,
+    parse_claude_desktop_config_with_report, persist_oauth_tokens, read_oauth_tokens,
+    read_server_auth_token, refresh_oauth_token_if_needed, resolve_oauth_access_token,
+    resolve_oauth_token_set, run_oauth_pkce_login, store_oauth_tokens, store_server_auth_token,
     validate_server_name,
 };
 pub use error::McpError;
 pub use manager::{McpManager, McpServerStatus};
 pub use protocol::{
     JSONRPC_VERSION, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION,
-    McpContentBlock, McpImplementation, McpInitializeResult, McpPromptArgument,
-    McpPromptDefinition, McpResourceDefinition, McpToolCallResult, McpToolDefinition,
+    McpContentBlock, McpElicitationRequest, McpImplementation, McpInitializeResult,
+    McpPromptArgument, McpPromptDefinition, McpResourceDefinition, McpToolCallResult,
+    McpToolDefinition,
 };
 pub use tools::{
     MCP_TOOL_PROTOCOL, McpToolProtocol, McpToolRunner, PLUGIN_ID, TOOL_GET_PROMPT,
@@ -28,6 +34,6 @@ pub use tools::{
     parse_mcp_tool_name, tool_descriptors, tools_plugin,
 };
 pub use transport::{
-    McpTransport, StdioTransport, StreamableHttpTransport, filtered_stdio_environment,
-    parse_sse_jsonrpc_response,
+    ElicitationCallback, McpTransport, StdioTransport, StreamableHttpTransport,
+    ToolsChangedCallback, filtered_stdio_environment, parse_sse_jsonrpc_response,
 };

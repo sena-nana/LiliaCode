@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lilia_platform::process_tree::ProcessTreeGuard;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -12,9 +12,12 @@ use serde_json::Value;
 
 use url::Url;
 
-use crate::config::McpCredentialResolver;
+use crate::config::{
+    KeyringCredentialResolver, McpCredentialResolver, McpOAuthConfig, expand_env_vars,
+    resolve_oauth_token_set,
+};
 use crate::error::McpError;
-use crate::protocol::{JsonRpcRequest, JsonRpcResponse};
+use crate::protocol::{JSONRPC_VERSION, JsonRpcRequest, JsonRpcResponse, McpElicitationRequest};
 
 const STDERR_BUFFER_LIMIT: usize = 16 * 1024;
 const SHUTDOWN_GRACE_MS: u64 = 300;
@@ -30,6 +33,110 @@ const SECRET_PREFIXES: &[&str] = &[
     "GITHUB_",
 ];
 
+const MAX_ELICITATION_QUEUE: usize = 256;
+
+/// Callback invoked when a server emits `notifications/tools/list_changed`.
+pub type ToolsChangedCallback = Arc<dyn Fn() + Send + Sync>;
+/// Callback invoked when a server sends an `elicitation/create` request.
+pub type ElicitationCallback = Arc<dyn Fn(McpElicitationRequest) + Send + Sync>;
+
+#[derive(Default)]
+struct McpEventHub {
+    server_name: Mutex<Option<String>>,
+    tools_list_changed: AtomicBool,
+    tools_changed_cb: Mutex<Option<ToolsChangedCallback>>,
+    elicitations: Mutex<VecDeque<McpElicitationRequest>>,
+    elicitation_cb: Mutex<Option<ElicitationCallback>>,
+}
+
+impl McpEventHub {
+    fn new(server_name: Option<String>) -> Self {
+        Self {
+            server_name: Mutex::new(server_name),
+            tools_list_changed: AtomicBool::new(false),
+            tools_changed_cb: Mutex::new(None),
+            elicitations: Mutex::new(VecDeque::new()),
+            elicitation_cb: Mutex::new(None),
+        }
+    }
+
+    fn handle_incoming_line(&self, trimmed: &str) -> Option<JsonRpcResponse> {
+        let val: Value = serde_json::from_str(trimmed).ok()?;
+        if let Some(method) = val.get("method").and_then(Value::as_str) {
+            if method == "notifications/tools/list_changed" {
+                self.tools_list_changed.store(true, Ordering::Release);
+                let cb = self.tools_changed_cb.lock().ok().and_then(|g| g.clone());
+                if let Some(callback) = cb {
+                    callback();
+                }
+            } else if method == "elicitation/create" {
+                let params = val.get("params").cloned().unwrap_or(Value::Null);
+                let server_name = self.server_name.lock().ok().and_then(|g| g.clone());
+                let req = McpElicitationRequest {
+                    id: val.get("id").cloned().unwrap_or(Value::Null),
+                    server_name,
+                    message: params
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    requested_schema: params.get("requestedSchema").cloned(),
+                    params,
+                };
+                if let Ok(mut queue) = self.elicitations.lock() {
+                    if queue.len() >= MAX_ELICITATION_QUEUE {
+                        queue.pop_front();
+                    }
+                    queue.push_back(req.clone());
+                }
+                let cb = self.elicitation_cb.lock().ok().and_then(|g| g.clone());
+                if let Some(callback) = cb {
+                    callback(req);
+                }
+            }
+            return None;
+        }
+        serde_json::from_value::<JsonRpcResponse>(val).ok()
+    }
+
+    fn take_tools_list_changed(&self) -> bool {
+        self.tools_list_changed.swap(false, Ordering::AcqRel)
+    }
+
+    fn set_tools_changed_callback(&self, cb: ToolsChangedCallback) {
+        if let Ok(mut guard) = self.tools_changed_cb.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    fn drain_elicitations(&self) -> Vec<McpElicitationRequest> {
+        self.elicitations
+            .lock()
+            .ok()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    fn pending_elicitations(&self) -> Vec<McpElicitationRequest> {
+        self.elicitations
+            .lock()
+            .ok()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn remove_elicitation(&self, id: &Value) {
+        if let Ok(mut queue) = self.elicitations.lock() {
+            queue.retain(|req| &req.id != id);
+        }
+    }
+
+    fn set_elicitation_callback(&self, cb: ElicitationCallback) {
+        if let Ok(mut guard) = self.elicitation_cb.lock() {
+            *guard = Some(cb);
+        }
+    }
+}
+
 /// Abstract JSON-RPC 2.0 transport used by [`crate::client::McpClient`].
 pub trait McpTransport: Send + Sync {
     fn send_request(
@@ -40,6 +147,34 @@ pub trait McpTransport: Send + Sync {
     ) -> Result<Value, McpError>;
 
     fn send_notification(&self, method: &str, params: Option<Value>) -> Result<(), McpError>;
+
+    fn send_response(&self, _id: Value, _result: Value) -> Result<(), McpError> {
+        Err(McpError::Transport(
+            "JSON-RPC response sending is not supported by this transport".into(),
+        ))
+    }
+
+    fn stderr_tail(&self, _max_lines: usize) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn take_tools_list_changed(&self) -> bool {
+        false
+    }
+
+    fn set_tools_changed_callback(&self, _cb: ToolsChangedCallback) {}
+
+    fn drain_elicitations(&self) -> Vec<McpElicitationRequest> {
+        Vec::new()
+    }
+
+    fn pending_elicitations(&self) -> Vec<McpElicitationRequest> {
+        Vec::new()
+    }
+
+    fn remove_elicitation(&self, _id: &Value) {}
+
+    fn set_elicitation_callback(&self, _cb: ElicitationCallback) {}
 
     fn is_closed(&self) -> bool {
         false
@@ -84,6 +219,7 @@ pub struct StdioTransport {
     pending: Arc<Mutex<PendingMap>>,
     stderr_buf: Arc<Mutex<String>>,
     closed: Arc<AtomicBool>,
+    events: Arc<McpEventHub>,
 }
 
 impl StdioTransport {
@@ -93,8 +229,46 @@ impl StdioTransport {
         env_overrides: &BTreeMap<String, String>,
         cwd: Option<&Path>,
     ) -> Result<Self, McpError> {
-        let env = filtered_stdio_environment(env_overrides);
-        let mut cmd = build_stdio_command(command, args, cwd, &env);
+        Self::spawn_named(None, command, args, env_overrides, cwd)
+    }
+
+    pub fn spawn_named(
+        server_name: Option<String>,
+        command: &str,
+        args: &[String],
+        env_overrides: &BTreeMap<String, String>,
+        cwd: Option<&Path>,
+    ) -> Result<Self, McpError> {
+        Self::spawn_named_with_credentials(
+            server_name,
+            command,
+            args,
+            env_overrides,
+            cwd,
+            &KeyringCredentialResolver,
+        )
+    }
+
+    pub fn spawn_named_with_credentials(
+        server_name: Option<String>,
+        command: &str,
+        args: &[String],
+        env_overrides: &BTreeMap<String, String>,
+        cwd: Option<&Path>,
+        credentials: &dyn McpCredentialResolver,
+    ) -> Result<Self, McpError> {
+        let expanded_command = expand_runtime_template(command, credentials)?;
+        let expanded_args = args
+            .iter()
+            .map(|a| expand_runtime_template(a, credentials))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut expanded_overrides = BTreeMap::new();
+        for (k, v) in env_overrides {
+            expanded_overrides.insert(k.clone(), expand_runtime_template(v, credentials)?);
+        }
+
+        let env = filtered_stdio_environment(&expanded_overrides);
+        let mut cmd = build_stdio_command(&expanded_command, &expanded_args, cwd, &env);
         ProcessTreeGuard::configure_command(&mut cmd, true);
         cmd.env_clear()
             .envs(env)
@@ -106,7 +280,9 @@ impl StdioTransport {
         }
 
         let mut child = cmd.spawn().map_err(|err| {
-            McpError::Transport(format!("failed to spawn MCP command `{command}`: {err}"))
+            McpError::Transport(format!(
+                "failed to spawn MCP command `{expanded_command}`: {err}"
+            ))
         })?;
         let tree_guard = ProcessTreeGuard::attach(&child);
         let stdin = child
@@ -122,6 +298,7 @@ impl StdioTransport {
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
         let stderr_buf = Arc::new(Mutex::new(String::new()));
         let closed = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(McpEventHub::new(server_name));
 
         if let Some(mut err_pipe) = stderr {
             let stderr_ref = Arc::clone(&stderr_buf);
@@ -152,6 +329,7 @@ impl StdioTransport {
             let pending_ref = Arc::clone(&pending);
             let stderr_ref = Arc::clone(&stderr_buf);
             let closed_ref = Arc::clone(&closed);
+            let events_ref = Arc::clone(&events);
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 let mut line = String::new();
@@ -164,8 +342,7 @@ impl StdioTransport {
                             if trimmed.is_empty() {
                                 continue;
                             }
-                            let Ok(response) = serde_json::from_str::<JsonRpcResponse>(trimmed)
-                            else {
+                            let Some(response) = events_ref.handle_incoming_line(trimmed) else {
                                 continue;
                             };
                             let Some(id) = response.id.as_ref().and_then(Value::as_u64) else {
@@ -205,11 +382,12 @@ impl StdioTransport {
             pending,
             stderr_buf,
             closed,
+            events,
         })
     }
 
-    fn write_message(&self, request: &JsonRpcRequest) -> Result<(), McpError> {
-        let mut encoded = serde_json::to_string(request)?;
+    fn write_json_line(&self, payload: &impl serde::Serialize) -> Result<(), McpError> {
+        let mut encoded = serde_json::to_string(payload)?;
         encoded.push('\n');
         let mut guard = self
             .stdin
@@ -245,6 +423,10 @@ impl StdioTransport {
             )));
         }
         Ok(())
+    }
+
+    fn write_message(&self, request: &JsonRpcRequest) -> Result<(), McpError> {
+        self.write_json_line(request)
     }
 
     fn stderr_snapshot(&self) -> String {
@@ -308,6 +490,57 @@ impl McpTransport for StdioTransport {
     fn send_notification(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
         let rpc = JsonRpcRequest::notification(method, params);
         self.write_message(&rpc)
+    }
+
+    fn send_response(&self, id: Value, result: Value) -> Result<(), McpError> {
+        let response = serde_json::json!({
+            "jsonrpc": JSONRPC_VERSION,
+            "id": id,
+            "result": result,
+        });
+        self.write_json_line(&response)
+    }
+
+    fn stderr_tail(&self, max_lines: usize) -> Vec<String> {
+        if max_lines == 0 {
+            return Vec::new();
+        }
+        let Ok(guard) = self.stderr_buf.lock() else {
+            return Vec::new();
+        };
+        let mut lines: Vec<String> = guard
+            .lines()
+            .map(|l| l.trim_end_matches('\r').to_owned())
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        if lines.len() > max_lines {
+            lines.drain(..lines.len() - max_lines);
+        }
+        lines
+    }
+
+    fn take_tools_list_changed(&self) -> bool {
+        self.events.take_tools_list_changed()
+    }
+
+    fn set_tools_changed_callback(&self, cb: ToolsChangedCallback) {
+        self.events.set_tools_changed_callback(cb);
+    }
+
+    fn drain_elicitations(&self) -> Vec<McpElicitationRequest> {
+        self.events.drain_elicitations()
+    }
+
+    fn pending_elicitations(&self) -> Vec<McpElicitationRequest> {
+        self.events.pending_elicitations()
+    }
+
+    fn remove_elicitation(&self, id: &Value) {
+        self.events.remove_elicitation(id);
+    }
+
+    fn set_elicitation_callback(&self, cb: ElicitationCallback) {
+        self.events.set_elicitation_callback(cb);
     }
 
     fn is_closed(&self) -> bool {
@@ -460,11 +693,14 @@ pub struct StreamableHttpTransport {
     auth_credential_key: Option<String>,
     auth_header: String,
     auth_scheme: String,
+    oauth: Option<McpOAuthConfig>,
+    oauth_refresh_lock: Mutex<()>,
     credentials: Arc<dyn McpCredentialResolver>,
     legacy_sse: bool,
     legacy_state: Mutex<Option<LegacySseSession>>,
     session_id: Mutex<Option<String>>,
     next_id: AtomicU64,
+    events: Arc<McpEventHub>,
 }
 
 #[derive(Clone)]
@@ -489,16 +725,35 @@ impl StreamableHttpTransport {
             auth_credential_key,
             auth_header: auth_header.unwrap_or_else(|| "Authorization".to_owned()),
             auth_scheme: auth_scheme.unwrap_or_else(|| "Bearer".to_owned()),
+            oauth: None,
+            oauth_refresh_lock: Mutex::new(()),
             credentials,
             legacy_sse: false,
             legacy_state: Mutex::new(None),
             session_id: Mutex::new(None),
             next_id: AtomicU64::new(1),
+            events: Arc::new(McpEventHub::new(None)),
         }
+    }
+
+    fn effective_endpoint(&self) -> Result<String, McpError> {
+        expand_runtime_template(&self.endpoint, self.credentials.as_ref())
     }
 
     pub fn with_legacy_sse(mut self, legacy_sse: bool) -> Self {
         self.legacy_sse = legacy_sse;
+        self
+    }
+
+    pub fn with_server_name(self, server_name: impl Into<String>) -> Self {
+        if let Ok(mut guard) = self.events.server_name.lock() {
+            *guard = Some(server_name.into());
+        }
+        self
+    }
+
+    pub fn with_oauth(mut self, oauth: Option<McpOAuthConfig>) -> Self {
+        self.oauth = oauth;
         self
     }
 
@@ -530,6 +785,7 @@ impl StreamableHttpTransport {
         if let Some(existing) = self.active_legacy_session() {
             return Ok(existing);
         }
+        let endpoint = self.effective_endpoint()?;
         let mut headers = self.build_headers()?;
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         let client = reqwest::blocking::Client::builder()
@@ -539,26 +795,25 @@ impl StreamableHttpTransport {
                 McpError::Transport(format!("failed to build SSE HTTP client: {err}"))
             })?;
         let response = client
-            .get(&self.endpoint)
+            .get(&endpoint)
             .headers(headers)
             .send()
             .map_err(|err| {
-                McpError::Transport(format!("HTTP GET `{}` failed: {err}", self.endpoint))
+                McpError::Transport(format!("HTTP GET `{endpoint}` failed: {err}"))
             })?;
         self.capture_session_header(response.headers());
         let status = response.status();
         if !status.is_success() {
             let body = response.text().unwrap_or_default();
             return Err(McpError::Transport(format!(
-                "MCP legacy SSE GET `{}` returned status {}: {}",
-                self.endpoint,
+                "MCP legacy SSE GET `{endpoint}` returned status {}: {}",
                 status.as_u16(),
                 truncate_for_error(&body, 300)
             )));
         }
 
-        let base_url = Url::parse(&self.endpoint).map_err(|err| {
-            McpError::InvalidConfig(format!("invalid MCP SSE URL `{}`: {err}", self.endpoint))
+        let base_url = Url::parse(&endpoint).map_err(|err| {
+            McpError::InvalidConfig(format!("invalid MCP SSE URL `{endpoint}`: {err}"))
         })?;
         let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<JsonRpcResponse>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -567,6 +822,7 @@ impl StreamableHttpTransport {
 
         let reader_pending = Arc::clone(&pending);
         let reader_closed = Arc::clone(&closed);
+        let reader_events = Arc::clone(&self.events);
         std::thread::spawn(move || {
             let mut buf_reader = BufReader::new(response);
             let mut raw_line = String::new();
@@ -610,7 +866,7 @@ impl StreamableHttpTransport {
                             }
                         } else if !trimmed.is_empty()
                             && trimmed != "[DONE]"
-                            && let Ok(resp) = serde_json::from_str::<JsonRpcResponse>(trimmed)
+                            && let Some(resp) = reader_events.handle_incoming_line(trimmed)
                             && let Some(id) = resp.id.as_ref().and_then(Value::as_u64)
                             && let Ok(mut map) = reader_pending.lock()
                             && let Some(tx) = map.remove(&id)
@@ -733,7 +989,8 @@ impl StreamableHttpTransport {
                 map.remove(&id);
             }
             if content_type.contains("text/event-stream") {
-                let parsed = parse_sse_jsonrpc_response(&body, id)?;
+                let parsed =
+                    parse_sse_jsonrpc_response_with_events(&body, id, Some(&self.events))?;
                 return unwrap_jsonrpc_response(parsed);
             }
             let parsed: JsonRpcResponse = serde_json::from_str(&body).map_err(|err| {
@@ -764,10 +1021,11 @@ impl StreamableHttpTransport {
             HeaderValue::from_static("application/json, text/event-stream"),
         );
         for (name, value) in &self.headers {
+            let expanded_value = expand_runtime_template(value, self.credentials.as_ref())?;
             let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
                 McpError::InvalidConfig(format!("invalid HTTP header `{name}`: {err}"))
             })?;
-            let header_val = HeaderValue::from_str(value).map_err(|err| {
+            let header_val = HeaderValue::from_str(&expanded_value).map_err(|err| {
                 McpError::InvalidConfig(format!("invalid HTTP header value for `{name}`: {err}"))
             })?;
             map.insert(header_name, header_val);
@@ -791,6 +1049,30 @@ impl StreamableHttpTransport {
             let header_val = HeaderValue::from_str(&formatted)
                 .map_err(|err| McpError::Credential(format!("invalid auth header value: {err}")))?;
             map.insert(header_name, header_val);
+        } else if let Some(ref oauth) = self.oauth {
+            let _refresh_guard = self
+                .oauth_refresh_lock
+                .lock()
+                .map_err(|_| McpError::Transport("MCP OAuth refresh lock poisoned".into()))?;
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            if let Some(resolved) =
+                resolve_oauth_token_set(oauth, self.credentials.as_ref(), now_ms)?
+            {
+                let scheme = resolved
+                    .token_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Bearer");
+                let formatted = format!("{scheme} {}", resolved.access_token);
+                let header_val = HeaderValue::from_str(&formatted).map_err(|err| {
+                    McpError::Credential(format!("invalid OAuth header value: {err}"))
+                })?;
+                map.insert(HeaderName::from_static("authorization"), header_val);
+            }
         }
         if let Some(session_id) = self.session_id()
             && let Ok(val) = HeaderValue::from_str(&session_id)
@@ -833,10 +1115,11 @@ impl McpTransport for StreamableHttpTransport {
             return self.send_via_legacy_sse(id, &rpc, timeout, method);
         }
 
+        let endpoint = self.effective_endpoint()?;
         let headers = self.build_headers()?;
         let client = Self::client_with_timeout(timeout)?;
         let response = client
-            .post(&self.endpoint)
+            .post(&endpoint)
             .headers(headers)
             .json(&rpc)
             .send()
@@ -847,7 +1130,7 @@ impl McpTransport for StreamableHttpTransport {
                         timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                     }
                 } else {
-                    McpError::Transport(format!("HTTP POST `{}` failed: {err}", self.endpoint))
+                    McpError::Transport(format!("HTTP POST `{endpoint}` failed: {err}"))
                 }
             })?;
 
@@ -881,7 +1164,8 @@ impl McpTransport for StreamableHttpTransport {
         }
 
         if content_type.contains("text/event-stream") {
-            let parsed = read_sse_jsonrpc_response(response, id, timeout, method)?;
+            let parsed =
+                read_sse_jsonrpc_response(response, id, timeout, method, Some(&self.events))?;
             unwrap_jsonrpc_response(parsed)
         } else {
             let body = response
@@ -906,7 +1190,7 @@ impl McpTransport for StreamableHttpTransport {
             self.ensure_legacy_sse_connected(Duration::from_secs(10))?
                 .post_endpoint
         } else {
-            self.endpoint.clone()
+            self.effective_endpoint()?
         };
         let response = client
             .post(&target_url)
@@ -939,6 +1223,66 @@ impl McpTransport for StreamableHttpTransport {
         Ok(())
     }
 
+    fn send_response(&self, id: Value, result: Value) -> Result<(), McpError> {
+        let payload = serde_json::json!({
+            "jsonrpc": JSONRPC_VERSION,
+            "id": id,
+            "result": result,
+        });
+        let headers = self.build_headers()?;
+        let client = Self::client_with_timeout(Duration::from_secs(10))?;
+        let target_url = if let Some(session) = self.active_legacy_session() {
+            session.post_endpoint
+        } else if self.legacy_sse {
+            self.ensure_legacy_sse_connected(Duration::from_secs(10))?
+                .post_endpoint
+        } else {
+            self.effective_endpoint()?
+        };
+        let response = client
+            .post(&target_url)
+            .headers(headers)
+            .json(&payload)
+            .send()
+            .map_err(|err| {
+                McpError::Transport(format!("HTTP response POST failed on `{target_url}`: {err}"))
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().unwrap_or_default();
+            return Err(McpError::Transport(format!(
+                "MCP HTTP response rejected with HTTP {}: {}",
+                status.as_u16(),
+                truncate_for_error(&body, 200)
+            )));
+        }
+        Ok(())
+    }
+
+    fn take_tools_list_changed(&self) -> bool {
+        self.events.take_tools_list_changed()
+    }
+
+    fn set_tools_changed_callback(&self, cb: ToolsChangedCallback) {
+        self.events.set_tools_changed_callback(cb);
+    }
+
+    fn drain_elicitations(&self) -> Vec<McpElicitationRequest> {
+        self.events.drain_elicitations()
+    }
+
+    fn pending_elicitations(&self) -> Vec<McpElicitationRequest> {
+        self.events.pending_elicitations()
+    }
+
+    fn remove_elicitation(&self, id: &Value) {
+        self.events.remove_elicitation(id);
+    }
+
+    fn set_elicitation_callback(&self, cb: ElicitationCallback) {
+        self.events.set_elicitation_callback(cb);
+    }
+
     fn shutdown(&self) -> Result<(), McpError> {
         let session = self
             .session_id
@@ -951,12 +1295,13 @@ impl McpTransport for StreamableHttpTransport {
             sse.closed.store(true, Ordering::Release);
         }
         if let Some(session_id) = session
+            && let Ok(endpoint) = self.effective_endpoint()
             && let Ok(client) = Self::client_with_timeout(Duration::from_secs(5))
             && let Ok(mut headers) = self.build_headers()
             && let Ok(val) = HeaderValue::from_str(&session_id)
         {
             headers.insert(HeaderName::from_static(MCP_SESSION_ID_HEADER), val);
-            let _ = client.delete(&self.endpoint).headers(headers).send();
+            let _ = client.delete(&endpoint).headers(headers).send();
         }
         Ok(())
     }
@@ -969,6 +1314,7 @@ fn read_sse_jsonrpc_response<R: Read>(
     expected_id: u64,
     timeout: Duration,
     operation: &str,
+    events: Option<&McpEventHub>,
 ) -> Result<JsonRpcResponse, McpError> {
     let mut buf_reader = BufReader::new(reader);
     let mut data_lines: Vec<String> = Vec::new();
@@ -996,15 +1342,19 @@ fn read_sse_jsonrpc_response<R: Read>(
                 let payload = data_lines.join("\n");
                 data_lines.clear();
                 let trimmed = payload.trim();
-                if !trimmed.is_empty()
-                    && trimmed != "[DONE]"
-                    && let Ok(response) = serde_json::from_str::<JsonRpcResponse>(trimmed)
-                {
-                    if response.id.as_ref().and_then(Value::as_u64) == Some(expected_id) {
-                        return Ok(response);
-                    }
-                    if response.id.is_some() {
-                        last_response = Some(response);
+                if !trimmed.is_empty() && trimmed != "[DONE]" {
+                    let parsed_resp = if let Some(hub) = events {
+                        hub.handle_incoming_line(trimmed)
+                    } else {
+                        serde_json::from_str::<JsonRpcResponse>(trimmed).ok()
+                    };
+                    if let Some(response) = parsed_resp {
+                        if response.id.as_ref().and_then(Value::as_u64) == Some(expected_id) {
+                            return Ok(response);
+                        }
+                        if response.id.is_some() {
+                            last_response = Some(response);
+                        }
                     }
                 }
             }
@@ -1033,43 +1383,50 @@ pub fn parse_sse_jsonrpc_response(
     body: &str,
     expected_id: u64,
 ) -> Result<JsonRpcResponse, McpError> {
-    let mut data_lines: Vec<&str> = Vec::new();
-    let mut last_response: Option<JsonRpcResponse> = None;
+    parse_sse_jsonrpc_response_with_events(body, expected_id, None)
+}
 
-    for raw_line in body.lines().chain(std::iter::once("")) {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            if !data_lines.is_empty() {
-                let payload = data_lines.join("\n");
-                data_lines.clear();
-                let trimmed = payload.trim();
-                if trimmed.is_empty() || trimmed == "[DONE]" {
-                    continue;
-                }
-                if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(trimmed) {
-                    if response.id.as_ref().and_then(Value::as_u64) == Some(expected_id) {
-                        return Ok(response);
-                    }
-                    if response.id.is_some() {
-                        last_response = Some(response);
-                    }
-                }
+fn parse_sse_jsonrpc_response_with_events(
+    body: &str,
+    expected_id: u64,
+    events: Option<&McpEventHub>,
+) -> Result<JsonRpcResponse, McpError> {
+    read_sse_jsonrpc_response(
+        std::io::Cursor::new(body.as_bytes()),
+        expected_id,
+        Duration::ZERO,
+        "sse",
+        events,
+    )
+}
+
+fn expand_runtime_template(
+    raw: &str,
+    credentials: &dyn McpCredentialResolver,
+) -> Result<String, McpError> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(idx) = rest.find("${") {
+        out.push_str(&rest[..idx]);
+        let after_open = &rest[idx + 2..];
+        let Some(close_rel) = after_open.find('}') else {
+            out.push_str(&rest[idx..]);
+            return Ok(out);
+        };
+        let expr = &after_open[..close_rel];
+        if let Some(cred_key) = expr.strip_prefix("keyring:") {
+            let trimmed_key = cred_key.trim();
+            if let Some(secret) = credentials.read_secret(trimmed_key)? {
+                out.push_str(&secret);
             }
-            continue;
+        } else {
+            let slice = &rest[idx..idx + 2 + close_rel + 1];
+            out.push_str(&expand_env_vars(slice));
         }
-        if line.starts_with(':') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
-        }
+        rest = &after_open[close_rel + 1..];
     }
-
-    last_response.ok_or_else(|| {
-        McpError::Protocol(format!(
-            "SSE response stream did not contain a JSON-RPC response for id {expected_id}"
-        ))
-    })
+    out.push_str(rest);
+    Ok(out)
 }
 
 fn unwrap_jsonrpc_response(response: JsonRpcResponse) -> Result<Value, McpError> {

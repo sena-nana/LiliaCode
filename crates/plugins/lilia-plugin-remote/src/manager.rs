@@ -5,15 +5,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use crate::protocol::{
-    ActivePairingView, DEFAULT_PAIRING_TTL_MS, DEFAULT_REPLAY_WINDOW_MS, KeepAwakeBackend,
-    PROTOCOL_VERSION, PairDeviceInput, PairedDeviceGrant, PairedDeviceRecord, PairedDeviceSummary,
-    PairingTicket, RemoteAuthHeaders, RemoteBridgeEvent, RemoteCapabilities, RemoteCommandHandler,
-    RemoteControlStatus, RemoteDispatchEnvelope, RemoteError, build_pairing_uri,
-    validate_bridge_url,
+    ActivePairingView, DEFAULT_PAIRING_TTL_MS, DEFAULT_REMOTE_PORT, DEFAULT_REPLAY_WINDOW_MS,
+    KeepAwakeBackend, PROTOCOL_VERSION, PairDeviceInput, PairedDeviceGrant, PairedDeviceRecord,
+    PairedDeviceSummary, PairingTicket, RemoteAuthHeaders, RemoteBridgeEvent, RemoteCapabilities,
+    RemoteCommandHandler, RemoteControlStatus, RemoteDispatchEnvelope, RemoteError,
+    build_pairing_uri, validate_bridge_url,
 };
 use crate::store::{
     PersistedRemoteState, RemoteStore, RevokedDeviceRecord, compute_hmac_sha256_hex,
@@ -62,6 +62,7 @@ pub struct RemoteControlManager {
     replay_window_ms: AtomicU64,
     event_tx: broadcast::Sender<RemoteBridgeEvent>,
     revocation_tx: broadcast::Sender<String>,
+    configured_port_tx: watch::Sender<u16>,
 }
 
 impl RemoteControlManager {
@@ -78,6 +79,12 @@ impl RemoteControlManager {
             .collect();
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (revocation_tx, _) = broadcast::channel(REVOCATION_CHANNEL_CAPACITY);
+        let initial_port = if persisted.configured_port == 0 {
+            DEFAULT_REMOTE_PORT
+        } else {
+            persisted.configured_port
+        };
+        let (configured_port_tx, _) = watch::channel(initial_port);
         Ok(Self {
             store,
             state: Mutex::new(RuntimeState {
@@ -94,6 +101,7 @@ impl RemoteControlManager {
             replay_window_ms: AtomicU64::new(DEFAULT_REPLAY_WINDOW_MS),
             event_tx,
             revocation_tx,
+            configured_port_tx,
         })
     }
 
@@ -141,6 +149,58 @@ impl RemoteControlManager {
             }),
         );
         Ok(status)
+    }
+
+    /// Returns the persisted preferred LAN/service bridge port (defaults to [`DEFAULT_REMOTE_PORT`]).
+    pub fn configured_port(&self) -> u16 {
+        self.state
+            .lock()
+            .map(|guard| {
+                if guard.persisted.configured_port == 0 {
+                    DEFAULT_REMOTE_PORT
+                } else {
+                    guard.persisted.configured_port
+                }
+            })
+            .unwrap_or(DEFAULT_REMOTE_PORT)
+    }
+
+    /// Persists the preferred LAN/service bridge port in `remote/state.json`.
+    pub fn set_configured_port(&self, port: u16) -> Result<RemoteControlStatus, RemoteError> {
+        if port == 0 {
+            return Err(RemoteError::invalid_request(
+                "configured_port must be greater than zero",
+            ));
+        }
+        let status = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| RemoteError::internal("remote control state lock poisoned"))?;
+            guard.persisted.configured_port = port;
+            self.store.save(&guard.persisted)?;
+            expire_stale_pairing(&mut guard, now_unix_ms());
+            build_status(&guard)
+        };
+        let _ = self.configured_port_tx.send(port);
+        self.publish_event(
+            "host.status",
+            None,
+            None,
+            json!({
+                "hostEnabled": status.host_enabled,
+                "state": status.state,
+                "keepAwakeEnabled": status.keep_awake_enabled,
+                "requireHmac": status.require_hmac,
+                "configuredPort": status.configured_port,
+            }),
+        );
+        Ok(status)
+    }
+
+    /// Subscribes to changes in the persisted preferred bridge port.
+    pub fn subscribe_configured_port(&self) -> watch::Receiver<u16> {
+        self.configured_port_tx.subscribe()
     }
 
     /// Installs or clears the OS keep-awake backend, immediately reconciling the active
@@ -934,6 +994,11 @@ fn build_status(state: &RuntimeState) -> RemoteControlStatus {
         pc_name: state.persisted.pc_name.clone(),
         keep_awake_enabled: state.persisted.keep_awake_enabled,
         require_hmac: state.persisted.require_hmac,
+        configured_port: if state.persisted.configured_port == 0 {
+            DEFAULT_REMOTE_PORT
+        } else {
+            state.persisted.configured_port
+        },
         endpoint_id: state.persisted.endpoint_id.clone(),
         paired_devices: state
             .persisted

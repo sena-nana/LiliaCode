@@ -547,6 +547,106 @@ impl SqliteProductStore {
         })
     }
 
+    pub fn set_task_pinned(&self, task_id: &TaskId, pinned: bool) -> ProductResult<ProductTask> {
+        let _mutation = self.lock_mutation()?;
+        self.with_conn(|conn| {
+            let transaction = conn.unchecked_transaction().map_err(db_err)?;
+            let mut task = load_task_on(&transaction, task_id)?.ok_or_else(|| {
+                ProductError::NotFound {
+                    entity: "task".into(),
+                    id: task_id.as_str().into(),
+                }
+            })?;
+            let current_rev = task.revision;
+            if task.pinned != pinned {
+                task.pinned = pinned;
+                task.updated_at = current_unix_ms_i64();
+                task.revision = current_rev.next();
+                update_entity_on(
+                    &transaction,
+                    &ProductEntity::Task(task.clone()),
+                    ExpectedRevision::new(current_rev.get())?,
+                )?;
+            }
+            transaction.commit().map_err(db_err)?;
+            Ok(task)
+        })
+    }
+
+    pub fn set_task_archived(
+        &self,
+        task_id: &TaskId,
+        archived: bool,
+    ) -> ProductResult<ProductTask> {
+        let _mutation = self.lock_mutation()?;
+        self.with_conn(|conn| {
+            let transaction = conn.unchecked_transaction().map_err(db_err)?;
+            let mut task = load_task_on(&transaction, task_id)?.ok_or_else(|| {
+                ProductError::NotFound {
+                    entity: "task".into(),
+                    id: task_id.as_str().into(),
+                }
+            })?;
+            let current_rev = task.revision;
+            if task.archived != archived {
+                task.archived = archived;
+                task.updated_at = current_unix_ms_i64();
+                task.revision = current_rev.next();
+                update_entity_on(
+                    &transaction,
+                    &ProductEntity::Task(task.clone()),
+                    ExpectedRevision::new(current_rev.get())?,
+                )?;
+            }
+            transaction.commit().map_err(db_err)?;
+            Ok(task)
+        })
+    }
+
+    pub fn move_task_project(
+        &self,
+        task_id: &TaskId,
+        project_id: Option<&ProjectId>,
+    ) -> ProductResult<ProductTask> {
+        let _mutation = self.lock_mutation()?;
+        self.with_conn(|conn| {
+            let transaction = conn.unchecked_transaction().map_err(db_err)?;
+            let mut task = load_task_on(&transaction, task_id)?.ok_or_else(|| {
+                ProductError::NotFound {
+                    entity: "task".into(),
+                    id: task_id.as_str().into(),
+                }
+            })?;
+            if let Some(target_pid) = project_id {
+                let project = load_project_on(&transaction, target_pid)?.ok_or_else(|| {
+                    ProductError::NotFound {
+                        entity: "project".into(),
+                        id: target_pid.as_str().into(),
+                    }
+                })?;
+                if project.archive == ProjectArchiveState::Archived {
+                    return Err(ProductError::InvalidState {
+                        message: format!("cannot move task to archived project `{target_pid}`"),
+                    });
+                }
+            }
+            let next_pid = project_id.cloned();
+            if task.project_id != next_pid {
+                let current_rev = task.revision;
+                task.project_id = next_pid;
+                task.updated_at = current_unix_ms_i64();
+                task.revision = current_rev.next();
+                update_entity_on(
+                    &transaction,
+                    &ProductEntity::Task(task.clone()),
+                    ExpectedRevision::new(current_rev.get())?,
+                )?;
+            }
+            transaction.commit().map_err(db_err)?;
+            Ok(task)
+        })
+    }
+
     pub fn delete_task(&self, task_id: &TaskId) -> ProductResult<()> {
         let _mutation = self.lock_mutation()?;
         self.with_conn(|conn| {
@@ -4600,4 +4700,43 @@ mod tests {
                 .is_empty()
         );
     }
+
+    #[test]
+    fn direct_task_pin_archive_and_move_project_methods_work() {
+        let store = SqliteProductStore::open_in_memory().unwrap();
+        let p1 = Project::new(ProjectId::new("p-1").unwrap(), "Proj 1").unwrap();
+        let p2 = Project::new(ProjectId::new("p-2").unwrap(), "Proj 2").unwrap();
+        store.upsert_project(&p1).unwrap();
+        store.upsert_project(&p2).unwrap();
+
+        let task = ProductTask::new(
+            TaskId::new("t-direct").unwrap(),
+            Some(p1.id.clone()),
+            "Direct Task",
+        )
+        .unwrap();
+        store.upsert_task(&task).unwrap();
+
+        let pinned = store.set_task_pinned(&task.id, true).unwrap();
+        assert!(pinned.pinned);
+        assert!(store.get_task(&task.id).unwrap().pinned);
+
+        let moved = store.move_task_project(&task.id, Some(&p2.id)).unwrap();
+        assert_eq!(moved.project_id, Some(p2.id.clone()));
+        assert_eq!(store.get_task(&task.id).unwrap().project_id, Some(p2.id));
+
+        let unlinked = store.move_task_project(&task.id, None).unwrap();
+        assert_eq!(unlinked.project_id, None);
+
+        let archived = store.set_task_archived(&task.id, true).unwrap();
+        assert!(archived.archived);
+        assert!(store.get_task(&task.id).unwrap().archived);
+    }
+}
+
+fn current_unix_ms_i64() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }

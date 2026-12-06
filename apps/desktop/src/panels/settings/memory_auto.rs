@@ -29,12 +29,46 @@ fn automation_run_status_display(raw: &str) -> (&'static str, StatusTone) {
     match raw.trim().to_ascii_lowercase().as_str() {
         "已完成" | "succeeded" | "completed" => ("已完成", StatusTone::Success),
         "失败" | "failed" => ("失败", StatusTone::Danger),
-        "等待审批" | "等待中" | "waiting" => ("等待审批", StatusTone::Warning),
+        "等待审批" | "等待中" | "waiting" | "waiting_approval" => ("等待审批", StatusTone::Warning),
         "已取消" | "cancelled" | "canceled" => ("已取消", StatusTone::Warning),
         "运行中" | "running" => ("运行中", StatusTone::Info),
         "排队中" | "queued" => ("排队中", StatusTone::Neutral),
         _ => ("已记录", StatusTone::Neutral),
     }
+}
+
+fn local_timezone_hint_label() -> String {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let offset_secs = lilia_harness::automation_service::local_timezone_offset_secs(now_secs);
+    let sign = if offset_secs >= 0 { '+' } else { '-' };
+    let abs = offset_secs.abs();
+    let hours = abs / 3600;
+    let mins = (abs % 3600) / 60;
+    format!("UTC{sign}{hours:02}:{mins:02}")
+}
+
+fn validate_cron_timezone_error(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("local")
+        || trimmed.eq_ignore_ascii_case("utc")
+        || trimmed.eq_ignore_ascii_case("z")
+    {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 6 && matches!(bytes[0], b'+' | b'-') && bytes[3] == b':' {
+        if let (Ok(h), Ok(m)) = (trimmed[1..3].parse::<u8>(), trimmed[4..6].parse::<u8>())
+            && h <= 14
+            && m < 60
+        {
+            return None;
+        }
+    }
+    Some("时区格式无效，请输入 local、UTC 或 ±HH:MM（如 +08:00）")
 }
 
 fn memory_source_label_zh(source: &str) -> &'static str {
@@ -102,7 +136,10 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
             let scope_pills = bind_target(
                 segmented().label("作用域").children((
                     segmented_option("全局")
-                        .selected(move || settings.draft_memory_scope().get() != "project")
+                        .selected(move || {
+                            let s = settings.draft_memory_scope().get();
+                            s != "project" && s != "task"
+                        })
                         .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                             cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                 SettingsMsg::SetDraftMemoryScope("global"),
@@ -114,6 +151,14 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
                         .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                             cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                 SettingsMsg::SetDraftMemoryScope("project"),
+                            ));
+                        }),
+                    segmented_option("当前任务")
+                        .disabled(move || shell.active_task_id().get().is_empty())
+                        .selected(move || settings.draft_memory_scope().get() == "task")
+                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetDraftMemoryScope("task"),
                             ));
                         }),
                 )),
@@ -129,7 +174,7 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
                 vec![
                     group_row_on_line(
                         settings_row("作用域")
-                            .hint("项目级记忆仅在打开对应项目时生效")
+                            .hint("项目级与任务级记忆分别绑定对应项目或会话任务")
                             .control(scope_pills),
                     ),
                     group_row_on_line(
@@ -226,6 +271,13 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
                             SettingsMsg::SetMemoryFilterScope("project"),
                         ));
                     }),
+                segmented_option("任务")
+                    .selected(move || settings.memory_scope_filter().get() == "task")
+                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            SettingsMsg::SetMemoryFilterScope("task"),
+                        ));
+                    }),
             )),
             target_ids::SETTINGS_MEMORY_FILTER_SCOPE,
         ),
@@ -244,6 +296,7 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
             .keyed(|row| row.id.clone())
             .each(move |row| {
                 let id_val = row.id().get_untracked();
+                let filter_id = id_val.clone();
                 let edit_id = id_val.clone();
                 let delete_id = id_val.clone();
                 let edit_target = format!("{}{}", target_ids::SETTINGS_MEMORY_EDIT_PREFIX, id_val);
@@ -256,7 +309,18 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
                         if scope_filter == "global" && row.scope().get() != "global" {
                             return false;
                         }
-                        if scope_filter == "project" && row.scope().get() != "project" {
+                        if scope_filter == "project" {
+                            if shell.active_project_id().get().trim().is_empty() {
+                                return false;
+                            }
+                            let in_active_project = settings
+                                .active_project_memory_ids()
+                                .with(|ids| ids.iter().any(|id| id == &filter_id));
+                            if !in_active_project {
+                                return false;
+                            }
+                        }
+                        if scope_filter == "task" && row.scope().get() != "task" {
                             return false;
                         }
                         let q = settings.memory_search_query().get();
@@ -463,7 +527,10 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                     .visible(move || settings.draft_automation_schedule_kind().get() != "cron"),
                     group_row_on_line(
                         settings_row("Cron 表达式")
-                            .hint("5 段标准 Cron（分 时 日 月 周），如 0 9 * * 1-5")
+                            .hint(format!(
+                                "5 段标准 Cron（分 时 日 月 周），如 0 9 * * 1-5 · 当前系统时区：{}",
+                                local_timezone_hint_label()
+                            ))
                             .stacked(true)
                             .error(move || {
                                 if settings.draft_automation_schedule_kind().get() != "cron" {
@@ -480,6 +547,70 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                                     .model(settings.draft_automation_cron_expr()),
                                 target_ids::SETTINGS_AUTOMATION_CRON,
                             )),
+                    )
+                    .visible(move || settings.draft_automation_schedule_kind().get() == "cron"),
+                    group_row_on_line(
+                        settings_row("调度时区（可选）")
+                            .hint(format!(
+                                "留空使用本机时区（{}），或输入 UTC、+08:00、-05:00",
+                                local_timezone_hint_label()
+                            ))
+                            .stacked(true)
+                            .error(move || {
+                                if settings.draft_automation_schedule_kind().get() != "cron" {
+                                    return None;
+                                }
+                                validate_cron_timezone_error(
+                                    &settings.draft_automation_timezone().get(),
+                                )
+                                .map(Arc::from)
+                            })
+                            .control(
+                                widget(
+                                    Stack::row(0.0)
+                                        .gap_step(SpacingStep::Xs)
+                                        .align(AlignSpec::Center)
+                                        .width(LengthSpec::Fill)
+                                        .min_width(LengthSpec::Px(0.0)),
+                                )
+                                .children((
+                                    bind_target(
+                                        text_input()
+                                            .placeholder(format!(
+                                                "留空使用本机时区 ({})",
+                                                local_timezone_hint_label()
+                                            ))
+                                            .model(settings.draft_automation_timezone()),
+                                        target_ids::SETTINGS_AUTOMATION_TIMEZONE,
+                                    )
+                                    .flex_grow(1.0)
+                                    .flex_shrink(1.0)
+                                    .min_width(LengthSpec::Px(0.0)),
+                                    when(
+                                        move || {
+                                            !settings
+                                                .draft_automation_timezone()
+                                                .get()
+                                                .trim()
+                                                .is_empty()
+                                        },
+                                        || {
+                                            bind_target(
+                                                subtle_small_button("恢复本机时区").on_cx(
+                                                    |_, _: &Activate, cx| {
+                                                        cx.dispatch_program_all(
+                                                            crate::messages::DesktopMessage::from(
+                                                                SettingsMsg::ClearDraftAutomationTimezone,
+                                                            ),
+                                                        );
+                                                    },
+                                                ),
+                                                target_ids::SETTINGS_AUTOMATION_TIMEZONE_CLEAR,
+                                            )
+                                        },
+                                    ),
+                                )),
+                            ),
                     )
                     .visible(move || settings.draft_automation_schedule_kind().get() == "cron"),
                     group_row_on_line(settings_row("目标项目").control(project_select)),
@@ -500,6 +631,10 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                             .split_whitespace()
                             .count()
                             == 5
+                            && validate_cron_timezone_error(
+                                &settings.draft_automation_timezone().get(),
+                            )
+                            .is_none()
                     } else {
                         settings
                             .draft_automation_interval_secs()
@@ -565,6 +700,10 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                             }
                             format_interval_zh(row.interval_secs().get())
                         }),
+                        when(
+                            move || !row.timezone().get().trim().is_empty(),
+                            move || reactive_tag(move || row.timezone().get()),
+                        ),
                         status_badge(move || {
                             if row.enabled().get() {
                                 Arc::from("运行中")

@@ -16,11 +16,14 @@ const MENU_SHOW_WINDOW: u32 = 1001;
 const MENU_HIDE_WINDOW: u32 = 1002;
 const MENU_TOGGLE_KEEP_AWAKE: u32 = 1003;
 const MENU_QUIT: u32 = 1004;
+const MENU_NEW_TASK: u32 = 1005;
+const MENU_STATUS_INFO: u32 = 1006;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayEvent {
     ShowWindow,
     HideWindow,
+    NewTask,
     ToggleKeepAwake,
     Quit,
 }
@@ -30,6 +33,7 @@ impl TrayEvent {
         match id {
             MENU_SHOW_WINDOW => Some(Self::ShowWindow),
             MENU_HIDE_WINDOW => Some(Self::HideWindow),
+            MENU_NEW_TASK => Some(Self::NewTask),
             MENU_TOGGLE_KEEP_AWAKE => Some(Self::ToggleKeepAwake),
             MENU_QUIT => Some(Self::Quit),
             _ => None,
@@ -42,13 +46,34 @@ pub(super) struct SystemTray {
     native_active: bool,
     keep_awake_enabled: bool,
     remote_host_enabled: bool,
+    running_task_count: usize,
 }
 
 impl SystemTray {
+    fn tooltip_text(&self) -> String {
+        if self.running_task_count > 0 {
+            format!("LiliaCode（{} 个任务运行中）", self.running_task_count)
+        } else {
+            TRAY_TOOLTIP.to_owned()
+        }
+    }
+
     fn menu(&self) -> Vec<MenuEntry> {
-        vec![
+        let mut entries = Vec::new();
+        if self.running_task_count > 0 {
+            entries.push(
+                MenuEntry::item(
+                    MENU_STATUS_INFO,
+                    format!("{} 个任务运行中", self.running_task_count),
+                )
+                .enabled(false),
+            );
+            entries.push(MenuEntry::Separator);
+        }
+        entries.extend([
             MenuEntry::item(MENU_SHOW_WINDOW, "显示 LiliaCode"),
             MenuEntry::item(MENU_HIDE_WINDOW, "隐藏窗口"),
+            MenuEntry::item(MENU_NEW_TASK, "新建会话"),
             MenuEntry::item(
                 MENU_TOGGLE_KEEP_AWAKE,
                 if self.remote_host_enabled {
@@ -60,7 +85,8 @@ impl SystemTray {
             .checked(self.keep_awake_enabled),
             MenuEntry::Separator,
             MenuEntry::item(MENU_QUIT, "退出"),
-        ]
+        ]);
+        entries
     }
 
     fn present(&mut self) {
@@ -68,7 +94,7 @@ impl SystemTray {
             return;
         };
         let tray = Tray {
-            tooltip: TRAY_TOOLTIP.to_owned(),
+            tooltip: self.tooltip_text(),
             icon_png: TRAY_ICON_PNG.to_vec(),
             menu: self.menu(),
             primary: Some(MENU_SHOW_WINDOW),
@@ -107,6 +133,7 @@ impl LiliaDesktopApp {
             native_active: false,
             keep_awake_enabled,
             remote_host_enabled: remote.as_ref().is_some_and(|r| r.host_enabled),
+            running_task_count: 0,
         };
         tray.present();
         self.tray = Some(tray);
@@ -172,6 +199,26 @@ impl LiliaDesktopApp {
                     },
                 ])
             }
+            TrayEvent::NewTask => {
+                self.window_hidden = false;
+                let active_project = self
+                    .windows
+                    .get(&window_id)
+                    .map(|s| s.store.shell().active_project_id().get_untracked())
+                    .unwrap_or_default();
+                self.new_task_in_project(window_id, cx, &active_project)?;
+                Ok(vec![
+                    WindowCommand::SetSkipTaskbar {
+                        id: window_id,
+                        skip_taskbar: false,
+                    },
+                    WindowCommand::SetMinimized {
+                        id: window_id,
+                        minimized: false,
+                    },
+                    WindowCommand::Focus(window_id),
+                ])
+            }
             TrayEvent::ToggleKeepAwake => {
                 let current = self
                     .harness_read()
@@ -229,6 +276,15 @@ impl LiliaDesktopApp {
         }
     }
 
+    pub(super) fn sync_tray_running_count(&mut self, count: usize) {
+        if let Some(tray) = &mut self.tray
+            && tray.running_task_count != count
+        {
+            tray.running_task_count = count;
+            tray.present();
+        }
+    }
+
     pub(super) fn is_tray_native_active(&self) -> bool {
         self.tray.as_ref().is_some_and(|tray| tray.native_active)
     }
@@ -248,6 +304,7 @@ impl LiliaDesktopApp {
                 native_active: active,
                 keep_awake_enabled: false,
                 remote_host_enabled: false,
+                running_task_count: 0,
             });
         }
     }

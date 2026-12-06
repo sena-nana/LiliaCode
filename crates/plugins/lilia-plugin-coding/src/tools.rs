@@ -25,7 +25,7 @@ use mutsuki_runtime_sdk::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::git::{git_diff_bounded, git_status, git_worktree_list};
+use crate::git::{git_diff_bounded, git_status_detailed, git_worktree_list};
 use crate::index::index_symbols_bounded;
 use crate::{CodingError, CodingPluginConfig};
 
@@ -331,7 +331,7 @@ pub fn execute_tool_request(
 
     match request.name.as_str() {
         "coding.git_status" => {
-            let status = git_status(sandbox).map_err(coding_to_agent_error)?;
+            let status = git_status_detailed(sandbox).map_err(coding_to_agent_error)?;
             serialize_tool_output(status)
         }
         "coding.git_diff" => {
@@ -497,7 +497,7 @@ pub fn collect_context_items(
     sandbox: &WorkspaceSandbox,
     source_version: &str,
 ) -> Result<Vec<ContextItemRef>, CodingError> {
-    let status = git_status(sandbox)?;
+    let status = git_status_detailed(sandbox)?;
     if !status.is_git_repo {
         return Ok(Vec::new());
     }
@@ -506,13 +506,28 @@ pub fn collect_context_items(
     let mut lines = vec![
         "Git repository status:".to_owned(),
         format!("- branch: {branch_label}"),
-        format!("- staged: {}", status.staged.len()),
-        format!("- unstaged: {}", status.unstaged.len()),
-        format!("- untracked: {}", status.untracked.len()),
     ];
+    if status.ahead > 0 || status.behind > 0 {
+        lines.push(format!(
+            "- tracking: ahead {}, behind {}",
+            status.ahead, status.behind
+        ));
+    }
+    lines.push(format!("- staged: {}", status.staged.len()));
+    lines.push(format!("- unstaged: {}", status.unstaged.len()));
+    lines.push(format!("- untracked: {}", status.untracked.len()));
+    if !status.unmerged.is_empty() {
+        lines.push(format!("- unmerged: {}", status.unmerged.len()));
+    }
     append_bucket_paths(&mut lines, "staged files", &status.staged);
     append_bucket_paths(&mut lines, "unstaged files", &status.unstaged);
     append_bucket_paths(&mut lines, "untracked files", &status.untracked);
+    let unmerged_paths: Vec<String> = status
+        .unmerged
+        .iter()
+        .map(|entry| format!("{} ({})", entry.path, entry.status))
+        .collect();
+    append_bucket_paths(&mut lines, "unmerged conflicts", &unmerged_paths);
 
     let summary = lines.join("\n");
     let estimated_bytes = summary.len() as u64;

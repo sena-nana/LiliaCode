@@ -3,30 +3,34 @@ use std::sync::Arc;
 use lilia_contracts::{
     TerminalCellColor, TerminalCursorShape as ContractCursorShape, TerminalGridSnapshot,
 };
-use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
     IntoView, Signal, Store, StoreList, StorePath, callout, divider, dynamic, empty_state,
-    segmented, segmented_option, signal, status_badge, text, theme_signal, when, widget,
+    node_ref, on_mount, segmented, segmented_option, signal, status_badge, text, text_input,
+    theme_signal, use_context, when, widget,
 };
 use nana_ui::runtime::{
-    ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, FileTab, FileTabEvent,
-    LengthSpec, PathText, PopoverPlacement, SegmentedOptionChosen, SemanticColorRole, Stack,
-    StatusTone, TerminalCell, TerminalCursor, TerminalCursorShape, TerminalEvent, TerminalPosition,
-    TerminalScreen, TerminalView, Text, Toolbar, WhiteSpaceSpec,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, Entity, FileTab,
+    FileTabEvent, IconButton, LengthSpec, PathText, PopoverPlacement, SegmentedOptionChosen,
+    SemanticColorRole, Stack, StatusTone, TerminalCell, TerminalCursor, TerminalCursorShape,
+    TerminalEvent, TerminalPosition, TerminalScreen, TerminalView, Text, TextChanged,
+    TextSubmitted, Toolbar, WhiteSpaceSpec,
 };
 use nana_ui::theme::{
     CompiledTheme, HAIRLINE, RadiusTier, SpacingStep, TextWeight, ThemeAppearance, TypeRole,
 };
+use nana_ui::{ButtonKind, KeyInput, KeyState};
 
-use crate::messages::{ShellMsg, TerminalBrowserMsg};
+use crate::messages::{DesktopMessage, ShellMsg, TerminalBrowserMsg};
 use crate::panels::{outlined_item_card, vertical_fill_scroll};
 use crate::store::{
-    PtyTabRowStoreFields, ShellStoreStoreFields, TerminalRecordRowStoreFields,
-    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    PtyDetectedLinkRowStoreFields, PtyTabRowStoreFields, ShellStoreStoreFields,
+    TerminalRecordRowStoreFields, ToolsStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkbenchTab,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
+use crate::view::DesktopDispatcher;
 
 const TERMINAL_PANE_MIN_HEIGHT_PX: f32 = 220.0;
 
@@ -258,6 +262,35 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             ));
                         }),
                         target_ids::TERMINAL_CMD_INTERRUPT,
+                    ),
+                    bind_target(
+                        widget(
+                            Button::new("清空")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::from(
+                                TerminalBrowserMsg::PtyClearScreen,
+                            ));
+                        }),
+                        target_ids::TERMINAL_CMD_CLEAR,
+                    ),
+                    bind_target(
+                        widget(IconButton::new(tabler::SEARCH, "搜索终端输出").size(ControlSize::Small))
+                            .bind(move |btn| {
+                                btn.kind = if tools.pty_search_open().get() {
+                                    ButtonKind::Selected
+                                } else {
+                                    ButtonKind::Subtle
+                                };
+                            })
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    TerminalBrowserMsg::PtyToggleSearch,
+                                ));
+                            }),
+                        target_ids::TERMINAL_CMD_SEARCH_TOGGLE,
                     ),
                 ))
             },
@@ -508,6 +541,7 @@ fn build_interactive_pty_track(
                 .into_any();
             }
 
+            let dispatcher = use_context::<DesktopDispatcher>();
             let initial_snapshot = tools.pty_screen().get_untracked();
             let initial_appearance = theme.get_untracked().appearance();
             let screen = grid_snapshot_to_terminal_screen(&initial_snapshot, initial_appearance);
@@ -524,8 +558,37 @@ fn build_interactive_pty_track(
             let event_session_id = active_id.clone();
             let mut cached_snapshot = initial_snapshot;
             let mut cached_appearance = initial_appearance;
+            let term_ref = node_ref();
+            let key_dispatcher = dispatcher.clone();
+            on_mount(move |cx| {
+                let Some(id) = term_ref.get_untracked() else {
+                    return;
+                };
+                let entity = Entity::<TerminalView>::from_stable_id(id);
+                let _ = cx.on_view_key(entity, move |_, key: &KeyInput| {
+                    if key.state == KeyState::Pressed && key.modifiers.shift {
+                        match key.logical.0.as_ref() {
+                            "PageUp" => {
+                                if let Some(ref d) = key_dispatcher {
+                                    d.dispatch(TerminalBrowserMsg::PtyScrollbackStep(12).into());
+                                    return true;
+                                }
+                            }
+                            "PageDown" => {
+                                if let Some(ref d) = key_dispatcher {
+                                    d.dispatch(TerminalBrowserMsg::PtyScrollbackStep(-12).into());
+                                    return true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    false
+                });
+            });
             let terminal_widget = bind_target(
                 widget(view)
+                    .node_ref(term_ref)
                     .bind(move |tv| {
                         let snapshot = tools.pty_screen().get();
                         let appearance = theme.get().appearance();
@@ -537,17 +600,21 @@ fn build_interactive_pty_track(
                     })
                     .on_cx(move |tv, event: &TerminalEvent, cx| match event {
                         TerminalEvent::Input(bytes) => {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::PtySendInput {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                TerminalBrowserMsg::PtySendInput {
                                     session_id: event_session_id.clone(),
                                     bytes: bytes.clone(),
-                                }));
+                                },
+                            ));
                         }
                         TerminalEvent::Resize { columns, rows } => {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::PtyResize {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                TerminalBrowserMsg::PtyResize {
                                     session_id: event_session_id.clone(),
                                     cols: *columns,
                                     rows: *rows,
-                                }));
+                                },
+                            ));
                         }
                         TerminalEvent::SelectionChanged(sel) => {
                             let text = if sel.is_some() {
@@ -565,6 +632,7 @@ fn build_interactive_pty_track(
             let pty_status_bar = widget(
                 Stack::bar(0.0)
                     .gap_step(SpacingStep::Xs)
+                    .wrap(true)
                     .align(AlignSpec::Center)
                     .padding_step(SpacingStep::Md, SpacingStep::Xs)
                     .surface(SemanticColorRole::Subtle)
@@ -589,6 +657,74 @@ fn build_interactive_pty_track(
                     .flex_shrink(1.0)
                     .min_width(LengthSpec::Px(0.0)),
                 widget(Stack::spacer()),
+                when(
+                    move || tools.pty_scrollback_len().get() > 0,
+                    move || {
+                        widget(
+                            Stack::row(0.0)
+                                .gap_step(SpacingStep::Xxs)
+                                .align(AlignSpec::Center)
+                                .shrink(0.0),
+                        )
+                            .children((
+                                bind_target(
+                                    widget(
+                                        IconButton::new(tabler::CHEVRON_UP, "向上回看")
+                                            .kind(ButtonKind::Text)
+                                            .size(ControlSize::Small),
+                                    )
+                                    .disabled(move || {
+                                        tools.pty_scrollback_offset().get()
+                                            >= tools.pty_scrollback_len().get()
+                                    })
+                                    .on_cx(|_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            TerminalBrowserMsg::PtyScrollbackStep(12),
+                                        ));
+                                    }),
+                                    target_ids::TERMINAL_SCROLL_UP,
+                                ),
+                                bind_target(
+                                    widget(
+                                        IconButton::new(tabler::CHEVRON_DOWN, "向下滚动")
+                                            .kind(ButtonKind::Text)
+                                            .size(ControlSize::Small),
+                                    )
+                                    .disabled(move || tools.pty_scrollback_offset().get() == 0)
+                                    .on_cx(|_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            TerminalBrowserMsg::PtyScrollbackStep(-12),
+                                        ));
+                                    }),
+                                    target_ids::TERMINAL_SCROLL_DOWN,
+                                ),
+                                when(
+                                    move || tools.pty_scrollback_offset().get() > 0,
+                                    move || {
+                                        bind_target(
+                                            widget(
+                                                Button::new("回到底部")
+                                                    .kind(ButtonKind::Subtle)
+                                                    .size(ControlSize::Small),
+                                            )
+                                            .label(move || {
+                                                format!(
+                                                    "回到底部 (-{})",
+                                                    tools.pty_scrollback_offset().get()
+                                                )
+                                            })
+                                            .on_cx(|_, _: &Activate, cx| {
+                                                cx.dispatch_program_all(DesktopMessage::from(
+                                                    TerminalBrowserMsg::PtyScrollbackBottom,
+                                                ));
+                                            }),
+                                            target_ids::TERMINAL_SCROLL_BOTTOM,
+                                        )
+                                    },
+                                ),
+                            ))
+                    },
+                ),
                 {
                     let shell_sid = active_id.clone();
                     status_badge(move || {
@@ -641,6 +777,154 @@ fn build_interactive_pty_track(
                 },
             ));
 
+            let search_bar = when(
+                move || tools.pty_search_open().get(),
+                move || {
+                    widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .padding_step(SpacingStep::Md, SpacingStep::Xs)
+                            .surface(SemanticColorRole::Subtle)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        widget(
+                            Stack::fill_row(0.0)
+                                .min_width(LengthSpec::Px(0.0))
+                                .with_layout(|layout| {
+                                    layout.allow_shrink = true;
+                                }),
+                        )
+                        .children(
+                            bind_target(
+                                text_input()
+                                    .label("终端搜索")
+                                    .placeholder("在终端缓冲区中搜索...")
+                                    .model(tools.pty_search_query())
+                                    .on_cx(|_, ev: &TextChanged, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            TerminalBrowserMsg::PtySearchQueryChanged(
+                                                ev.value.to_string(),
+                                            ),
+                                        ));
+                                    })
+                                    .on_cx(|_, _: &TextSubmitted, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            TerminalBrowserMsg::PtySearchStep(-1),
+                                        ));
+                                    }),
+                                target_ids::TERMINAL_SEARCH_INPUT,
+                            ),
+                        ),
+                        widget(
+                            Text::new("")
+                                .role(TypeRole::Hint)
+                                .color(SemanticColorRole::Muted),
+                        )
+                        .value(move || {
+                            let total = tools.pty_search_matches().len();
+                            if total == 0 {
+                                if tools.pty_search_query().get().trim().is_empty() {
+                                    String::new()
+                                } else {
+                                    String::from("无匹配")
+                                }
+                            } else {
+                                let cur = tools.pty_search_current().get().min(total - 1) + 1;
+                                format!("{cur}/{total}")
+                            }
+                        }),
+                        bind_target(
+                            widget(
+                                IconButton::new(tabler::CHEVRON_UP, "上一个匹配")
+                                    .kind(ButtonKind::Text)
+                                    .size(ControlSize::Small),
+                            )
+                            .disabled(move || tools.pty_search_matches().is_empty())
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    TerminalBrowserMsg::PtySearchStep(-1),
+                                ));
+                            }),
+                            target_ids::TERMINAL_SEARCH_PREV,
+                        ),
+                        bind_target(
+                            widget(
+                                IconButton::new(tabler::CHEVRON_DOWN, "下一个匹配")
+                                    .kind(ButtonKind::Text)
+                                    .size(ControlSize::Small),
+                            )
+                            .disabled(move || tools.pty_search_matches().is_empty())
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    TerminalBrowserMsg::PtySearchStep(1),
+                                ));
+                            }),
+                            target_ids::TERMINAL_SEARCH_NEXT,
+                        ),
+                    ))
+                },
+            );
+
+            let detected_links_bar = when(
+                move || !tools.pty_detected_links().is_empty(),
+                move || {
+                    widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .wrap(true)
+                            .padding_step(SpacingStep::Md, SpacingStep::Xxs)
+                            .surface(SemanticColorRole::Subtle)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        widget(
+                            Text::new("可跳转链接：")
+                                .role(TypeRole::Hint)
+                                .color(SemanticColorRole::Muted),
+                        ),
+                        tools
+                            .pty_detected_links()
+                            .keyed(|link| link.target.clone())
+                            .each(|link| {
+                                let target = link.target().get_untracked();
+                                let label = link.label().get_untracked();
+                                let is_url = link.is_url().get_untracked();
+                                let click_target = target.clone();
+                                let tid = format!("{}{target}", target_ids::TERMINAL_LINK_PREFIX);
+                                bind_target_dynamic(
+                                    widget(
+                                        Button::new(label)
+                                            .kind(ButtonKind::Text)
+                                            .size(ControlSize::Small)
+                                            .icon(if is_url {
+                                                tabler::WORLD
+                                            } else {
+                                                tabler::FILE_CODE
+                                            }),
+                                    )
+                                    .on_cx(move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            TerminalBrowserMsg::PtyOpenDetectedLink(
+                                                click_target.clone(),
+                                            ),
+                                        ));
+                                    }),
+                                    tid,
+                                )
+                            })
+                            .container(widget(
+                                Stack::bar(0.0)
+                                    .gap_step(SpacingStep::Xxs)
+                                    .wrap(true)
+                                    .align(AlignSpec::Center),
+                            )),
+                    ))
+                },
+            );
+
             widget(
                 Stack::fill_column(0.0)
                     .padding_step(SpacingStep::Md, SpacingStep::Md)
@@ -656,7 +940,13 @@ fn build_interactive_pty_track(
                         .min_width(LengthSpec::Px(0.0))
                         .min_height(LengthSpec::Px(0.0)),
                 )
-                .children((pty_status_bar, divider(), terminal_widget)),
+                .children((
+                    pty_status_bar,
+                    search_bar,
+                    divider(),
+                    terminal_widget,
+                    detected_links_bar,
+                )),
             )
             .into_any()
         },

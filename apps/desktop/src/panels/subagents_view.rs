@@ -3,19 +3,21 @@ use std::sync::Arc;
 
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
+use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
     IntoView, Store, StoreList, StorePath, callout, css, divider, dynamic, empty_state,
     expansion_body, heading_row, heading_tools, segmented, segmented_option, signal, status_badge,
     text, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, LengthSpec, LevelMeter, NativeMarkdown, NodeStyle,
-    ScrollAxes, ScrollView, SegmentedOptionChosen, SemanticColorRole, Stack, StatusTone, Text,
-    Toolbar,
+    Activate, AlignSpec, Button, ControlSize, DiffLayout, DiffReviewActions, DiffView, IconButton,
+    LengthSpec, LevelMeter, NativeMarkdown, NodeStyle, PathText, ScrollAxes, ScrollView,
+    SegmentedOptionChosen, SemanticColorRole, Stack, StatusTone, Text, Toolbar,
 };
-use nana_ui::theme::{SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole, space};
+use nana_ui::theme::{RadiusTier, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole, space};
 
-use crate::messages::{CodingMsg, PendingConfirmAction, ShellMsg};
+use crate::messages::{CodingMsg, DesktopMessage, PendingConfirmAction, ShellMsg};
+use crate::panels::diff_view::map_diff_hunks;
 use crate::panels::{outlined_item_card, vertical_fill_scroll};
 use crate::store::{
     ConversationStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
@@ -57,6 +59,14 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
             ),
         )),
         widget(Stack::spacer()),
+        bind_target(
+            widget(IconButton::tool(tabler::REFRESH, "刷新子代理与轨迹").kind(ButtonKind::Text))
+                .disabled(move || shell.active_task_id().get().is_empty())
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(CodingMsg::RefreshSubagents));
+                }),
+            target_ids::SUBAGENTS_REFRESH,
+        ),
         when(
             move || tools.subagents_subtab().get() == "trajectory",
             move || {
@@ -382,6 +392,98 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             );
                         });
 
+                    let wt_diff_sub_id = subagent_id.clone();
+                    let worktree_diff_panel = when(
+                        move || tools.subagent_worktree_diff_id().get() == wt_diff_sub_id,
+                        move || {
+                            let files = tools.subagent_worktree_diff_files().get();
+                            let title = tools.subagent_worktree_diff_title().get();
+                            let truncated = tools.subagent_worktree_diff_truncated().get();
+                            let is_split = shell.diff_split_layout().get();
+                            let layout = if is_split {
+                                DiffLayout::Split
+                            } else {
+                                DiffLayout::Unified
+                            };
+                            expansion_body(
+                                space::MD,
+                                widget(
+                                    Stack::column(0.0)
+                                        .gap_step(SpacingStep::Sm)
+                                        .min_width(LengthSpec::Px(0.0)),
+                                )
+                                .children((
+                                    widget(
+                                        Stack::bar(0.0)
+                                            .gap_step(SpacingStep::Xs)
+                                            .align(AlignSpec::Center),
+                                    )
+                                        .children((
+                                            widget(
+                                                Text::new(title)
+                                                    .role(TypeRole::Hint)
+                                                    .color(SemanticColorRole::Muted)
+                                                    .truncating(),
+                                            )
+                                            .flex_grow(1.0)
+                                            .flex_shrink(1.0),
+                                            truncated.then(|| {
+                                                status_badge("已截断")
+                                                    .tone(StatusTone::Warning)
+                                                    .compact(true)
+                                            }),
+                                            bind_target(
+                                                widget(
+                                                    IconButton::tool(
+                                                        tabler::X,
+                                                        "关闭工作区变更预览",
+                                                    )
+                                                    .kind(ButtonKind::Text),
+                                                )
+                                                .on_cx(|_, _: &Activate, cx| {
+                                                    cx.dispatch_program_all(DesktopMessage::from(
+                                                        CodingMsg::CloseSubagentWorktreeDiff,
+                                                    ));
+                                                }),
+                                                target_ids::SUBAGENT_WORKTREE_DIFF_CLOSE,
+                                            ),
+                                        )),
+                                    if files.is_empty() {
+                                        empty_state("暂无文本差异").compact(true).into_any()
+                                    } else {
+                                        widget(
+                                            Stack::column(0.0)
+                                                .gap_step(SpacingStep::Sm)
+                                                .min_width(LengthSpec::Px(0.0)),
+                                        )
+                                        .children(
+                                            files
+                                                .into_iter()
+                                                .map(|file| {
+                                                    let hunks = map_diff_hunks(&file.hunks);
+                                                    widget(Stack::column(0.0).gap_step(SpacingStep::Xxs))
+                                                        .children((
+                                                            widget(PathText::new(display_path(
+                                                                &file.path, false,
+                                                            ))),
+                                                            widget(
+                                                                DiffView::new(hunks)
+                                                                    .review_actions(
+                                                                        DiffReviewActions::None,
+                                                                    )
+                                                                    .layout(layout),
+                                                            ),
+                                                        ))
+                                                })
+                                                .collect::<Vec<_>>(),
+                                        )
+                                        .into_any()
+                                    },
+                                )),
+                            )
+                        },
+                    );
+
                     widget(outlined_item_card(SpacingStep::Sm))
                         .visible(move || {
                             let focus = shell.activity_focus_id().get();
@@ -390,6 +492,7 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         .children((
                             card_header,
                             text(node.summary()).foreground(Some(SemanticColorRole::Muted)),
+                            worktree_diff_panel,
                             when(
                                 move || tools.expanded_subagent_id().get() == expanded_match_id,
                                 move || {
@@ -727,6 +830,13 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                 let timestamp_label = row.timestamp_label.clone();
                                 let step_duration_label = row.step_duration_label.clone();
                                 let duration_ratio_bp = row.duration_ratio_bp;
+                                let start_offset_bp = row.start_offset_bp;
+                                let span_width_bp = row.span_width_bp;
+                                let total_span_ms = row.total_span_ms;
+                                let prov_provider = row.provenance_provider_id.clone();
+                                let prov_kind = row.provenance_source_kind.clone();
+                                let prov_id = row.provenance_source_id.clone();
+                                let prov_version = row.provenance_source_version.clone();
                                 let usage_label = row.usage_label.clone();
                                 let call_id = row.call_id.clone();
                                 let subagent_id = row.subagent_id.clone();
@@ -735,6 +845,12 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                 let detail_timing = format_step_timing_detail(
                                     &timestamp_label,
                                     &step_duration_label,
+                                );
+                                let provenance_detail = format_provenance_detail(
+                                    &prov_provider,
+                                    &prov_kind,
+                                    &prov_id,
+                                    &prov_version,
                                 );
 
                                 let mut traj_card = outlined_item_card(SpacingStep::Xs);
@@ -748,10 +864,79 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                 } else {
                                     StatusTone::Info
                                 };
-                                let duration_bar = (duration_ratio_bp > 0).then(|| {
-                                    let ratio =
-                                        (duration_ratio_bp as f32 / 10_000.0).clamp(0.0, 1.0);
-                                    widget(LevelMeter::new(ratio).tone(step_tone))
+                                let span_color_role = if duration_ratio_bp >= SLOW_STEP_RATIO_BP {
+                                    SemanticColorRole::Warning
+                                } else {
+                                    SemanticColorRole::Accent
+                                };
+                                let gantt_bar = (span_width_bp > 0 || duration_ratio_bp > 0).then(|| {
+                                    let active_bp = if span_width_bp > 0 {
+                                        span_width_bp
+                                    } else {
+                                        duration_ratio_bp
+                                    };
+                                    let lead_bp = if span_width_bp > 0 {
+                                        start_offset_bp
+                                    } else {
+                                        0
+                                    };
+                                    let tail_bp = 10_000_u16
+                                        .saturating_sub(lead_bp)
+                                        .saturating_sub(active_bp);
+                                    let total_label = if total_span_ms > 0 {
+                                        format!(
+                                            "{} / {}",
+                                            if timestamp_label.is_empty() {
+                                                "+0ms"
+                                            } else {
+                                                timestamp_label.as_str()
+                                            },
+                                            format_duration_compact(total_span_ms)
+                                        )
+                                    } else {
+                                        timestamp_label.clone()
+                                    };
+                                    let track = Stack::row(0.0)
+                                        .width(LengthSpec::Fill)
+                                        .surface(SemanticColorRole::Subtle)
+                                        .radius(RadiusTier::Sm)
+                                        .with_layout(|layout| {
+                                            layout.theme.min_height = Some(ThemeExpr::from(
+                                                ThemeToken::Space(SpacingStep::Sm),
+                                            ));
+                                        });
+                                    let fill = Stack::row(0.0)
+                                        .surface(span_color_role)
+                                        .radius(RadiusTier::Sm)
+                                        .grow(active_bp as f32)
+                                        .with_layout(|layout| {
+                                            layout.theme.min_height = Some(ThemeExpr::from(
+                                                ThemeToken::Space(SpacingStep::Sm),
+                                            ));
+                                        });
+                                    widget(
+                                        Stack::bar(0.0)
+                                            .gap_step(SpacingStep::Xs)
+                                            .align(AlignSpec::Center),
+                                    )
+                                    .children((
+                                        widget(track).flex_grow(1.0).flex_shrink(1.0).children((
+                                            (lead_bp > 0).then(|| {
+                                                widget(Stack::row(0.0).grow(lead_bp as f32))
+                                            }),
+                                            widget(fill),
+                                            (tail_bp > 0).then(|| {
+                                                widget(Stack::row(0.0).grow(tail_bp as f32))
+                                            }),
+                                        )),
+                                        (!total_label.is_empty()).then(|| {
+                                            widget(
+                                                Text::new(total_label)
+                                                    .role(TypeRole::Hint)
+                                                    .color(SemanticColorRole::Muted),
+                                            )
+                                        }),
+                                    ))
                                 });
 
                                 steps_col.add(
@@ -772,6 +957,13 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                             )))
                                             .tone(trajectory_kind_tone(&source_kind))
                                             .compact(true),
+                                            (!prov_kind.is_empty()).then(|| {
+                                                status_badge(Arc::<str>::from(format!(
+                                                    "上下文：{prov_kind}"
+                                                )))
+                                                .tone(StatusTone::Info)
+                                                .compact(true)
+                                            }),
                                             (!timestamp_label.is_empty()).then(|| {
                                                 status_badge(Arc::<str>::from(timestamp_label))
                                                     .tone(StatusTone::Neutral)
@@ -812,12 +1004,13 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                                 },
                                             ),
                                         )),
-                                        duration_bar,
+                                        gantt_bar,
                                         when(
                                             move || expanded_trajectory_seqs.get().contains(&seq),
                                             move || {
                                                 let detail_summary = detail_summary.clone();
                                                 let detail_timing = detail_timing.clone();
+                                                let provenance_detail = provenance_detail.clone();
                                                 let usage_label = usage_label.clone();
                                                 let call_id = call_id.clone();
                                                 let subagent_id = subagent_id.clone();
@@ -837,6 +1030,11 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                                         (!detail_timing.is_empty()).then(|| {
                                                             text(detail_timing).foreground(Some(
                                                                 SemanticColorRole::Muted,
+                                                            ))
+                                                        }),
+                                                        (!provenance_detail.is_empty()).then(|| {
+                                                            text(provenance_detail).foreground(Some(
+                                                                SemanticColorRole::Accent,
                                                             ))
                                                         }),
                                                         (!usage_label.is_empty()).then(|| {
@@ -1004,13 +1202,17 @@ fn compute_trajectory_token_summary(
     let mut row_cache_read = 0u64;
     let mut row_total = 0u64;
     let mut total_span_ms = 0u64;
+    let mut backend_cache_bp: Option<u16> = None;
 
     for row in rows {
         input_tokens = input_tokens.saturating_add(row.input_tokens);
         output_tokens = output_tokens.saturating_add(row.output_tokens);
         row_cache_read = row_cache_read.saturating_add(row.cache_read_tokens);
         row_total = row_total.saturating_add(row.total_tokens);
-        total_span_ms = total_span_ms.max(row.offset_ms);
+        total_span_ms = total_span_ms.max(row.offset_ms).max(row.total_span_ms);
+        if backend_cache_bp.is_none() {
+            backend_cache_bp = row.backend_cache_hit_bp;
+        }
     }
 
     let cache_read_tokens = settings_cache_read.max(row_cache_read);
@@ -1018,7 +1220,9 @@ fn compute_trajectory_token_summary(
     let cache_denom = input_tokens
         .saturating_add(cache_read_tokens)
         .max(total_tokens);
-    let cache_hit_ratio = if cache_denom > 0 {
+    let cache_hit_ratio = if let Some(bp) = backend_cache_bp {
+        (bp as f32 / 10_000.0).clamp(0.0, 1.0)
+    } else if cache_denom > 0 {
         (cache_read_tokens as f32 / cache_denom as f32).clamp(0.0, 1.0)
     } else {
         0.0
@@ -1073,6 +1277,32 @@ fn format_step_timing_detail(offset_label: &str, duration_label: &str) -> String
         (false, true) => format!("时间线偏移：{offset_label}"),
         (true, false) => format!("步骤耗时：{duration_label}"),
         (true, true) => String::new(),
+    }
+}
+
+fn format_provenance_detail(
+    provider_id: &str,
+    source_kind: &str,
+    source_id: &str,
+    source_version: &str,
+) -> String {
+    let mut parts = Vec::new();
+    if !provider_id.is_empty() {
+        parts.push(provider_id.to_owned());
+    }
+    if !source_kind.is_empty() {
+        parts.push(source_kind.to_owned());
+    }
+    if !source_id.is_empty() {
+        parts.push(source_id.to_owned());
+    }
+    if !source_version.is_empty() {
+        parts.push(format!("v{source_version}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("上下文来源：{}", parts.join(" · "))
     }
 }
 
@@ -1148,6 +1378,14 @@ mod tests {
             step_duration_ms: step_ms,
             step_duration_label: format_duration_compact(step_ms),
             duration_ratio_bp: if step_ms > 0 { 5_000 } else { 0 },
+            start_offset_bp: 0,
+            span_width_bp: if step_ms > 0 { 2_500 } else { 0 },
+            total_span_ms: 2250,
+            provenance_provider_id: String::new(),
+            provenance_source_kind: String::new(),
+            provenance_source_id: String::new(),
+            provenance_source_version: String::new(),
+            backend_cache_hit_bp: None,
             turn_id: turn_id.to_owned(),
             call_id: String::new(),
             subagent_id: String::new(),

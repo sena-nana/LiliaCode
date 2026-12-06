@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use lilia_contracts::{ChatAttachment, ChatAttachmentKind};
 use lilia_harness::{LiliaMode, LiliaTrajectoryView, PermissionRequest, PreparedChatAttachment};
 use nana_ui::runtime::view::Store;
+use serde::{Deserialize, Serialize};
 
 use crate::timeline::TimelineEntryRow;
 
@@ -15,7 +16,7 @@ pub struct CustomProfileRow {
     pub is_active: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Store)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Store)]
 pub struct ComposerAttachmentRow {
     pub id: String,
     pub filename: String,
@@ -64,7 +65,7 @@ impl ComposerAttachmentRow {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Store)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Store)]
 pub struct QueuedPromptItem {
     pub id: String,
     pub prompt: String,
@@ -237,6 +238,13 @@ pub struct ConversationStore {
     pub markdown_lightbox_slot: String,
     pub markdown_lightbox_size: Option<(u32, u32)>,
     pub markdown_lightbox_mermaid: String,
+    // --- desktop-chat Wave 2 ConversationStore additions ---
+    pub approval_rejection_reasons: BTreeMap<String, String>,
+    pub expanded_live_tool_ids: Vec<String>,
+    pub artifact_preview_open: bool,
+    pub artifact_preview_title: String,
+    pub artifact_preview_kind: String,
+    pub artifact_preview_source: String,
 }
 
 impl ConversationStore {
@@ -291,6 +299,12 @@ impl ConversationStore {
             markdown_lightbox_slot: String::new(),
             markdown_lightbox_size: None,
             markdown_lightbox_mermaid: String::new(),
+            approval_rejection_reasons: BTreeMap::new(),
+            expanded_live_tool_ids: Vec::new(),
+            artifact_preview_open: false,
+            artifact_preview_title: String::new(),
+            artifact_preview_kind: String::new(),
+            artifact_preview_source: String::new(),
         }
     }
 }

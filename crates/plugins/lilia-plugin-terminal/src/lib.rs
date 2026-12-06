@@ -1130,4 +1130,85 @@ mod tests {
         );
         manager.close_session(&info.session_id).expect("close");
     }
+
+    #[test]
+    fn cancel_session_is_scoped_and_does_not_kill_other_sessions() {
+        let root = tempdir().expect("workspace tempdir");
+        let tracker = TerminalExecutionTracker::new();
+        let config_a = TerminalPluginConfig::new(root.path())
+            .with_max_timeout_ms(15_000)
+            .with_execution_tracker(tracker.clone());
+        let config_b = TerminalPluginConfig::new(root.path())
+            .with_max_timeout_ms(15_000)
+            .with_execution_tracker(tracker.clone());
+
+        let (sleep_prog, sleep_args) = sleep_program_and_args();
+        let (short_prog, short_args) = if cfg!(windows) {
+            (
+                "ping".to_owned(),
+                vec!["-n".to_owned(), "2".to_owned(), "127.0.0.1".to_owned()],
+            )
+        } else {
+            ("sh".to_owned(), vec!["-c".to_owned(), "sleep 0.4; echo B_OK".to_owned()])
+        };
+
+        let root_a = root.path().to_path_buf();
+        let root_b = root.path().to_path_buf();
+        let handle_a = std::thread::spawn(move || {
+            let sandbox = WorkspaceSandbox::new(&root_a).expect("sandbox a");
+            let req = AgentToolExecuteRequest {
+                call_id: Some("call-a".into()),
+                name: TERMINAL_EXEC_TOOL_NAME.into(),
+                input: json!({ "program": sleep_prog, "args": sleep_args }),
+                session_id: Some("sess-a".into()),
+                approval: Some(approval_for_exec(
+                    "sess-a",
+                    "turn-1",
+                    "call-a",
+                    1,
+                    PermissionDecisionKind::Approved,
+                )),
+                context: None,
+                permission_mode: AgentPermissionMode::Ask,
+            };
+            let raw = execute_tool_request(&sandbox, &config_a, &req).expect("exec a");
+            serde_json::from_value::<TerminalExecOutput>(raw).expect("decode a")
+        });
+
+        let handle_b = std::thread::spawn(move || {
+            let sandbox = WorkspaceSandbox::new(&root_b).expect("sandbox b");
+            let req = AgentToolExecuteRequest {
+                call_id: Some("call-b".into()),
+                name: TERMINAL_EXEC_TOOL_NAME.into(),
+                input: json!({ "program": short_prog, "args": short_args }),
+                session_id: Some("sess-b".into()),
+                approval: Some(approval_for_exec(
+                    "sess-b",
+                    "turn-1",
+                    "call-b",
+                    1,
+                    PermissionDecisionKind::Approved,
+                )),
+                context: None,
+                permission_mode: AgentPermissionMode::Ask,
+            };
+            let raw = execute_tool_request(&sandbox, &config_b, &req).expect("exec b");
+            serde_json::from_value::<TerminalExecOutput>(raw).expect("decode b")
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tracker.active_count() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(tracker.active_count(), 2);
+
+        let cancelled = tracker.cancel_session("sess-a");
+        assert_eq!(cancelled, 1);
+
+        let out_a = handle_a.join().expect("join a");
+        let out_b = handle_b.join().expect("join b");
+        assert!(out_a.cancelled);
+        assert!(!out_b.cancelled);
+        assert_eq!(out_b.exit_code, Some(0));
+    }
 }

@@ -123,6 +123,72 @@ pub fn has_secret(key: &str) -> bool {
     read_secret(key).ok().flatten().is_some()
 }
 
+/// Diagnostic snapshot describing whether the OS keyring backend is accessible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyringStatus {
+    pub service: String,
+    pub available: bool,
+    pub probe_succeeded: bool,
+    pub backend_detail: String,
+    pub error: Option<String>,
+}
+
+/// Probes the default LiliaCode OS keyring backend without persisting test secrets.
+pub fn check_keyring_status() -> KeyringStatus {
+    check_keyring_status_for(DEFAULT_CREDENTIAL_SERVICE)
+}
+
+/// Probes an explicit OS keyring `service` backend without persisting test secrets.
+pub fn check_keyring_status_for(service: &str) -> KeyringStatus {
+    let backend_detail = if cfg!(windows) {
+        "windows-credential-manager"
+    } else if cfg!(target_os = "macos") {
+        "macos-keychain"
+    } else if cfg!(target_os = "linux") {
+        "linux-secret-service"
+    } else {
+        "unknown-keyring"
+    }
+    .to_owned();
+
+    let clean_service = service.trim();
+    if clean_service.is_empty() {
+        return KeyringStatus {
+            service: String::new(),
+            available: false,
+            probe_succeeded: false,
+            backend_detail,
+            error: Some("keyring service name must not be empty".to_owned()),
+        };
+    }
+
+    match CredentialEntry::open(clean_service, "__lilia_keyring_probe__") {
+        Ok(entry) => match entry.read() {
+            Ok(_) => KeyringStatus {
+                service: clean_service.to_owned(),
+                available: true,
+                probe_succeeded: true,
+                backend_detail,
+                error: None,
+            },
+            Err(err) => KeyringStatus {
+                service: clean_service.to_owned(),
+                available: false,
+                probe_succeeded: false,
+                backend_detail,
+                error: Some(err.to_string()),
+            },
+        },
+        Err(err) => KeyringStatus {
+            service: clean_service.to_owned(),
+            available: false,
+            probe_succeeded: false,
+            backend_detail,
+            error: Some(err.to_string()),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,5 +206,13 @@ mod tests {
         assert_eq!(read_secret("   ").expect("empty key reads None"), None);
         assert!(!has_secret("   "));
         delete_secret("   ").expect("empty key delete is idempotent");
+
+        let bad_status = check_keyring_status_for("   ");
+        assert!(!bad_status.available);
+        assert!(bad_status.error.is_some());
+
+        let status = check_keyring_status();
+        assert_eq!(status.service, DEFAULT_CREDENTIAL_SERVICE);
+        assert!(!status.backend_detail.is_empty());
     }
 }

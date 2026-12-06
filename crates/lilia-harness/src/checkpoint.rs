@@ -73,6 +73,8 @@ pub struct CheckpointRestorePreview {
 pub enum PreTurnFileState {
     Existed { bytes_blob: String, sha256: String },
     DidNotExist,
+    ExistedDir,
+    DidNotExistDir,
 }
 
 /// In-memory pre-mutation file capture staged before a mutating tool executes.
@@ -86,6 +88,8 @@ pub struct StagedFileSnapshot {
 pub enum StagedPreState {
     Existed { bytes: Vec<u8>, sha256: String },
     DidNotExist,
+    ExistedDir,
+    DidNotExistDir,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +118,7 @@ impl std::fmt::Debug for WorkspaceCheckpointStore {
     }
 }
 
-type NetRestorePlan = (Vec<String>, BTreeMap<String, Option<Vec<u8>>>);
+type NetRestorePlan = (Vec<String>, BTreeMap<String, Option<Vec<u8>>>, BTreeSet<String>);
 
 impl WorkspaceCheckpointStore {
     pub fn from_lilia_home(lilia_home: impl AsRef<Path>) -> Self {
@@ -138,6 +142,14 @@ impl WorkspaceCheckpointStore {
         sandbox: &WorkspaceSandbox,
         raw_path: &str,
     ) -> Result<StagedFileSnapshot, HarnessError> {
+        Self::capture_pre_mutation_entry(sandbox, raw_path, false)
+    }
+
+    pub fn capture_pre_mutation_entry(
+        sandbox: &WorkspaceSandbox,
+        raw_path: &str,
+        create_dir_intent: bool,
+    ) -> Result<StagedFileSnapshot, HarnessError> {
         let target = sandbox
             .resolve_for_write(raw_path)
             .map_err(|err| HarnessError::Agent(err.to_string()))?;
@@ -149,7 +161,11 @@ impl WorkspaceCheckpointStore {
         match fs::symlink_metadata(&target) {
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(StagedFileSnapshot {
                 rel_path,
-                pre_state: StagedPreState::DidNotExist,
+                pre_state: if create_dir_intent {
+                    StagedPreState::DidNotExistDir
+                } else {
+                    StagedPreState::DidNotExist
+                },
             }),
             Err(err) => Err(HarnessError::Io(err)),
             Ok(sym_meta) => {
@@ -158,6 +174,12 @@ impl WorkspaceCheckpointStore {
                         .resolve_existing(raw_path)
                         .map_err(|err| HarnessError::Agent(err.to_string()))?;
                     let meta = fs::metadata(&resolved)?;
+                    if meta.is_dir() {
+                        return Ok(StagedFileSnapshot {
+                            rel_path,
+                            pre_state: StagedPreState::ExistedDir,
+                        });
+                    }
                     if !meta.is_file() {
                         return Err(HarnessError::Agent(format!(
                             "checkpoint target `{rel_path}` is not a regular file"
@@ -173,6 +195,11 @@ impl WorkspaceCheckpointStore {
                     Ok(StagedFileSnapshot {
                         rel_path,
                         pre_state: StagedPreState::Existed { bytes, sha256 },
+                    })
+                } else if sym_meta.is_dir() {
+                    Ok(StagedFileSnapshot {
+                        rel_path,
+                        pre_state: StagedPreState::ExistedDir,
                     })
                 } else {
                     if !sym_meta.is_file() {
@@ -194,6 +221,59 @@ impl WorkspaceCheckpointStore {
                 }
             }
         }
+    }
+
+    /// Captures pre-mutation snapshots for `raw_path`, recursively including regular files if
+    /// `raw_path` is an existing directory being moved/renamed.
+    pub fn capture_pre_mutation_recursive(
+        sandbox: &WorkspaceSandbox,
+        raw_path: &str,
+        create_dir_intent: bool,
+    ) -> Result<Vec<StagedFileSnapshot>, HarnessError> {
+        let primary = Self::capture_pre_mutation_entry(sandbox, raw_path, create_dir_intent)?;
+        if !matches!(primary.pre_state, StagedPreState::ExistedDir) || create_dir_intent {
+            return Ok(vec![primary]);
+        }
+        let dir_path = sandbox
+            .resolve_existing(raw_path)
+            .map_err(|err| HarnessError::Agent(err.to_string()))?;
+        let mut out = vec![primary];
+        let mut stack = vec![dir_path];
+        while let Some(dir) = stack.pop() {
+            if out.len() >= 256 {
+                break;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if out.len() >= 256 {
+                    break;
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if meta.is_file()
+                    && let Ok(rel) = sandbox.relative_path(&path)
+                    && validate_checkpoint_rel_path(&rel).is_ok()
+                    && meta.len() <= MAX_CHECKPOINT_FILE_BYTES
+                    && let Ok(bytes) = fs::read(&path)
+                {
+                    let sha256 = sha256_hex(&bytes);
+                    out.push(StagedFileSnapshot {
+                        rel_path: rel,
+                        pre_state: StagedPreState::Existed { bytes, sha256 },
+                    });
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Returns true if `(session_id, turn_id, rel_path)` already has a recorded pre-turn state.
@@ -248,6 +328,8 @@ impl WorkspaceCheckpointStore {
 
         let state = match staged.pre_state {
             StagedPreState::DidNotExist => PreTurnFileState::DidNotExist,
+            StagedPreState::ExistedDir => PreTurnFileState::ExistedDir,
+            StagedPreState::DidNotExistDir => PreTurnFileState::DidNotExistDir,
             StagedPreState::Existed { bytes, sha256 } => {
                 let blobs_dir = turn_dir.join(BLOBS_DIR_NAME);
                 fs::create_dir_all(&blobs_dir)?;
@@ -325,9 +407,9 @@ impl WorkspaceCheckpointStore {
         let turn_id = validate_id("turn_id", turn_id)?;
         let _guard = self.lock_io()?;
 
-        let (reverted_turns, plan) =
+        let (reverted_turns, plan, dir_removals) =
             self.build_cascading_restore_plan(sandbox, session_id, turn_id)?;
-        let mut files = Vec::with_capacity(plan.len());
+        let mut files = Vec::with_capacity(plan.len() + dir_removals.len());
         for (rel_path, target_bytes) in plan {
             let target = sandbox
                 .resolve_existing(&rel_path)
@@ -371,6 +453,18 @@ impl WorkspaceCheckpointStore {
                 unified_diff,
             });
         }
+        for dir_rel in dir_removals {
+            let exists = sandbox.root().join(&dir_rel).is_dir();
+            files.push(CheckpointFilePreview {
+                path: dir_rel,
+                action: if exists {
+                    CheckpointFileAction::Remove
+                } else {
+                    CheckpointFileAction::Unchanged
+                },
+                unified_diff: String::new(),
+            });
+        }
 
         Ok(CheckpointRestorePreview {
             turn_id: turn_id.to_owned(),
@@ -393,7 +487,7 @@ impl WorkspaceCheckpointStore {
         let turn_id = validate_id("turn_id", turn_id)?;
         let _guard = self.lock_io()?;
 
-        let (reverted_turns, plan) =
+        let (reverted_turns, plan, dir_removals) =
             self.build_cascading_restore_plan(sandbox, session_id, turn_id)?;
 
         // Phase 2: Execute validated net restores atomically within the sandbox jail.
@@ -445,6 +539,27 @@ impl WorkspaceCheckpointStore {
                             removed_files.push(rel_path);
                         }
                     }
+                }
+            }
+        }
+
+        let mut dirs_to_remove: Vec<String> = dir_removals.into_iter().collect();
+        dirs_to_remove.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| b.cmp(a)));
+        for dir_rel in dirs_to_remove {
+            let target = sandbox
+                .resolve_for_write(&dir_rel)
+                .map_err(|err| HarnessError::Agent(err.to_string()))?;
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                if meta.file_type().is_symlink() {
+                    return Err(HarnessError::Agent(format!(
+                        "refusing to remove symlink `{dir_rel}` during checkpoint restore"
+                    )));
+                }
+                if meta.is_dir() {
+                    ensure_tree_has_no_symlinks(&target, &dir_rel)?;
+                    fs::remove_dir_all(&target)?;
+                    affected_set.insert(dir_rel.clone());
+                    removed_files.push(dir_rel);
                 }
             }
         }
@@ -508,6 +623,7 @@ impl WorkspaceCheckpointStore {
         // Walk later turns -> target turn in reverse chronological order so the earliest
         // turn's pre-turn snapshot becomes the net final target state for each touched file.
         let mut net_plan: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+        let mut dir_removals: BTreeSet<String> = BTreeSet::new();
         for manifest in cascade.iter().rev() {
             if manifest.session_id != session_id {
                 return Err(HarnessError::Agent(format!(
@@ -528,6 +644,7 @@ impl WorkspaceCheckpointStore {
 
                 match state {
                     PreTurnFileState::Existed { bytes_blob, sha256 } => {
+                        dir_removals.remove(&normalized);
                         if let Ok(sym_meta) = fs::symlink_metadata(&target)
                             && sym_meta.file_type().is_symlink()
                         {
@@ -550,6 +667,7 @@ impl WorkspaceCheckpointStore {
                         net_plan.insert(normalized, Some(bytes));
                     }
                     PreTurnFileState::DidNotExist => {
+                        dir_removals.remove(&normalized);
                         if let Ok(sym_meta) = fs::symlink_metadata(&target) {
                             if sym_meta.file_type().is_symlink() {
                                 return Err(HarnessError::Agent(format!(
@@ -564,10 +682,24 @@ impl WorkspaceCheckpointStore {
                         }
                         net_plan.insert(normalized, None);
                     }
+                    PreTurnFileState::ExistedDir => {
+                        dir_removals.remove(&normalized);
+                    }
+                    PreTurnFileState::DidNotExistDir => {
+                        if let Ok(sym_meta) = fs::symlink_metadata(&target)
+                            && sym_meta.file_type().is_symlink()
+                        {
+                            return Err(HarnessError::Agent(format!(
+                                "refusing to remove symlink `{normalized}` during checkpoint restore"
+                            )));
+                        }
+                        net_plan.remove(&normalized);
+                        dir_removals.insert(normalized);
+                    }
                 }
             }
         }
-        Ok((reverted_turns, net_plan))
+        Ok((reverted_turns, net_plan, dir_removals))
     }
 
     /// Copies all checkpoints from `source_session_id` to `target_session_id` when a session is
@@ -671,6 +803,27 @@ fn read_manifest_if_exists(
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(HarnessError::Io(err)),
     }
+}
+
+fn ensure_tree_has_no_symlinks(root: &Path, root_rel: &str) -> Result<(), HarnessError> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                return Err(HarnessError::Agent(format!(
+                    "refusing to remove directory tree `{root_rel}` containing symlink `{}`",
+                    path.display()
+                )));
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve_blob_path(turn_dir: &Path, bytes_blob: &str) -> Result<PathBuf, HarnessError> {

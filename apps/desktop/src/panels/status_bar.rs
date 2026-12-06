@@ -186,7 +186,8 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
                         .size(ControlSize::Small)
                         .icon(tabler::GIT_BRANCH),
                 )
-                .flex_shrink(0.0)
+                .flex_shrink(1.0)
+                .min_width(LengthSpec::Px(0.0))
                 .label(move || tools.git_branch().get().trim().to_owned())
                 .on_cx(|_, _: &Activate, cx| {
                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
@@ -211,8 +212,11 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
     let telemetry_readout = widget(
         Text::new("")
             .role(TypeRole::Hint)
-            .color(SemanticColorRole::Muted),
+            .color(SemanticColorRole::Muted)
+            .truncating(),
     )
+    .flex_shrink(1.0)
+    .min_width(LengthSpec::Px(0.0))
     .visible(move || {
         settings.total_tokens().get() > 0
             || conv.telemetry_context_window().get() > 0
@@ -250,11 +254,16 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
         format!("{ctx_part} · 缓存 {cache} · {cost}")
     });
 
-    widget(StatusBar::new().label("工作区上下文状态").chrome(false)).children((
-        left_group,
-        widget(Stack::spacer()),
-        telemetry_readout,
-    ))
+    let status_row = widget(
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Sm)
+            .align(AlignSpec::Center)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((left_group, widget(Stack::spacer()), telemetry_readout));
+
+    widget(StatusBar::new().label("工作区上下文状态").chrome(false)).children(status_row)
 }
 
 fn format_compact_tokens(tokens: u64) -> String {

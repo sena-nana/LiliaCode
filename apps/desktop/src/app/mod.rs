@@ -4,17 +4,17 @@ mod settings;
 mod terminal_browser;
 pub mod tray;
 pub(crate) mod turn;
-mod workbench;
+pub(crate) mod workbench;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use lilia_harness::{
     AgentMessage, HarnessError, LiliaHarnessRuntime, LiliaMode, LiliaTrajectoryView, Project,
-    RemoteBridgeServer, SubagentNode,
+    RemoteBridgeServer, SubagentNode, TaskId,
 };
 use lilia_storage::LiliaDataPaths;
 use nana_ui::runtime::view::{Store, StorePath};
@@ -33,7 +33,9 @@ use nana_ui::{
     RuntimeProgramUpdate,
 };
 use nana_ui_platform::host::WindowCommand;
-use nana_ui_platform::{FileDragKind, InputPayload, PointerPhase, WindowEvent, WindowId};
+use nana_ui_platform::{
+    FileDragKind, InputPayload, PointerPhase, SystemAppearance, WindowEvent, WindowId,
+};
 use thiserror::Error;
 
 use crate::actions::{build_action_keymap, build_action_registry};
@@ -41,9 +43,9 @@ use crate::messages::{
     CodingMsg, DesktopMessage, PendingConfirmAction, SettingsMsg, ShellMsg, TerminalBrowserMsg,
 };
 use crate::store::{
-    ComposerAttachmentRow, ConversationStoreStoreFields, ShellStoreStoreFields,
-    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
-    WorkspaceLayoutPrefs, current_unix_ms, effective_right_panel,
+    ComposerAttachmentRow, ConversationStoreStoreFields, QueuedPromptItem,
+    ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkbenchTab, WorkspaceLayoutPrefs, current_unix_ms, effective_right_panel,
 };
 use crate::view::{mount_workbench_view_with_handles, place_toast_stack, toast_tone_from_str};
 
@@ -81,6 +83,26 @@ struct ResolvedSelection {
     subagents: Vec<SubagentNode>,
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum PendingProviderInitAction {
+    SyncSubmit {
+        window_id: WindowId,
+    },
+    AsyncSubmit {
+        window_id: WindowId,
+        override_prompt: Option<String>,
+        clear_draft: bool,
+    },
+    Regenerate {
+        window_id: WindowId,
+        row_id: String,
+    },
+    Retry {
+        window_id: WindowId,
+        row_id: String,
+    },
+}
+
 pub struct WindowSession {
     pub document: DocumentId,
     pub store: Store<WorkbenchStore>,
@@ -100,6 +122,7 @@ pub struct WindowSession {
     pub markdown_diagram_dialog: Entity<Dialog>,
     pub checkpoint_restore_dialog: Entity<Dialog>,
     pub subagent_worktree_diff_dialog: Entity<Dialog>,
+    pub artifact_preview_dialog: Entity<Dialog>,
     pub targets: crate::target_ids::TargetRegistry,
     pub dispatcher: crate::view::DesktopDispatcher,
     pub program_context: Option<RuntimeProgramContext<DesktopMessage>>,
@@ -109,6 +132,61 @@ pub struct WindowSession {
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
 const MIN_VALID_WINDOW_EXTENT: f32 = 100.0;
+pub(super) const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(33);
+const MAX_PROMPT_HISTORY_ITEMS: usize = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemePreference {
+    Light,
+    Dark,
+    System,
+}
+
+impl ThemePreference {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::System => "system",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("light") {
+            Self::Light
+        } else if trimmed.eq_ignore_ascii_case("system") {
+            Self::System
+        } else {
+            Self::Dark
+        }
+    }
+
+    pub fn resolve(self, sys: Option<SystemAppearance>) -> ThemeAppearance {
+        match self {
+            Self::Light => ThemeAppearance::Light,
+            Self::Dark => ThemeAppearance::Dark,
+            Self::System => match sys {
+                Some(SystemAppearance::Light) => ThemeAppearance::Light,
+                Some(SystemAppearance::Dark) | None => ThemeAppearance::Dark,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct PendingStreamDelta {
+    pub reasoning: String,
+    pub reply: String,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PersistedDraftsState {
+    #[serde(default)]
+    pub task_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
+    #[serde(default)]
+    pub queued_prompts: HashMap<String, Vec<QueuedPromptItem>>,
+}
 
 pub(super) fn compute_next_automation_wakeup_from_specs(
     specs: &[lilia_harness::AutomationSpec],
@@ -153,6 +231,9 @@ pub struct LiliaDesktopApp {
     task_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
     queued_prompts: HashMap<String, Vec<crate::store::QueuedPromptItem>>,
     next_queued_prompt_seq: AtomicU64,
+    prompt_history: Vec<String>,
+    prompt_history_cursor: Option<usize>,
+    prompt_history_stash: String,
     active_task_checkpoints: Vec<crate::messages::TaskCheckpointInfo>,
     pre_edit_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
     last_submitted_draft: Option<(String, String, Vec<ComposerAttachmentRow>)>,
@@ -163,6 +244,8 @@ pub struct LiliaDesktopApp {
     remote_bridge: Arc<std::sync::Mutex<Option<RemoteBridgeServer>>>,
     tray: Option<tray::SystemTray>,
     keep_awake_guard: Option<lilia_platform::power::KeepAwakeGuard>,
+    theme_preference: ThemePreference,
+    system_appearance: Option<SystemAppearance>,
     appearance: ThemeAppearance,
     appearance_settings: AppearanceSettings,
     layout_prefs: WorkspaceLayoutPrefs,
@@ -174,6 +257,18 @@ pub struct LiliaDesktopApp {
     automation_tick_at: Option<Instant>,
     automation_tick_in_flight: Arc<AtomicBool>,
     timestamp_refresh_at: Option<Instant>,
+    pub(super) pending_stream_deltas: HashMap<String, PendingStreamDelta>,
+    pub(super) last_stream_flush: Option<Instant>,
+    pub(super) stream_flush_at: Option<Instant>,
+    pub(super) pending_cli_prompts: VecDeque<String>,
+    pub(super) interrupted_banner_dismissed: bool,
+    attachment_cleanup_handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    notify_ipc_server: Option<lilia_platform::notification::NotificationFocusIpcServer>,
+    pending_provider_init_actions: Vec<PendingProviderInitAction>,
+    pending_sidebar_search: Option<(WindowId, String, Instant)>,
+    pub(super) sidebar_search_seq: Arc<AtomicU64>,
+    browser_poll_at: Option<Instant>,
+    pub(super) browser_dirty_capture_in_flight: Arc<AtomicBool>,
     host_textures: HashMap<WindowId, nana_ui::HostTextureRegistry>,
     gpu_context: Option<nana_ui::GpuContext>,
     uploaded_image_slots: HashMap<String, (String, u32, u32)>,
@@ -195,10 +290,49 @@ pub struct LiliaDesktopApp {
 
 impl LiliaDesktopApp {
     pub fn from_harness(mut harness: LiliaHarnessRuntime) -> Result<Self, DesktopError> {
-        let existing_tasks = harness.list_tasks()?.len() as u64;
-        let appearance = read_appearance_from_home(harness.paths().home());
-        let appearance_settings = read_appearance_settings_from_home(harness.paths().home());
-        let layout_prefs = read_workspace_layout_prefs_from_home(harness.paths().home());
+        let existing_tasks_list = harness.list_tasks()?;
+        let existing_tasks = existing_tasks_list.len() as u64;
+        let valid_task_ids: HashSet<String> = existing_tasks_list
+            .iter()
+            .map(|t| t.id.as_str().to_owned())
+            .collect();
+        let home = harness.paths().home().to_path_buf();
+        let theme_preference = read_theme_preference_from_home(&home);
+        let appearance = theme_preference.resolve(None);
+        let appearance_settings = read_appearance_settings_from_home(&home);
+        let layout_prefs = read_workspace_layout_prefs_from_home(&home);
+        // Migrate legacy layout_prefs task pins/archives to SqliteProductStore if not yet persisted.
+        for pinned_id in &layout_prefs.pinned_task_ids {
+            if let Ok(tid) = lilia_harness::TaskId::new(pinned_id)
+                && existing_tasks_list.iter().any(|t| t.id == tid && !t.pinned)
+            {
+                let _ = harness.product_store().set_task_pinned(&tid, true);
+            }
+        }
+        for archived_id in &layout_prefs.archived_task_ids {
+            if let Ok(tid) = lilia_harness::TaskId::new(archived_id)
+                && existing_tasks_list.iter().any(|t| t.id == tid && !t.archived)
+            {
+                let _ = harness.product_store().set_task_archived(&tid, true);
+            }
+        }
+        let mut persisted_drafts = read_drafts_from_home(&home);
+        let (drafts_mutated, removed_draft_paths) =
+            prune_orphaned_drafts_state(&valid_task_ids, &mut persisted_drafts);
+        if drafts_mutated {
+            let _ = write_drafts_to_home(&home, &persisted_drafts);
+        }
+        let cleanup_draft_snapshot = persisted_drafts.clone();
+        let cleanup_task_ids: Vec<TaskId> =
+            existing_tasks_list.iter().map(|t| t.id.clone()).collect();
+        let cleanup_home = home.clone();
+        let max_queue_seq = persisted_drafts
+            .queued_prompts
+            .values()
+            .flatten()
+            .filter_map(|item| item.id.strip_prefix("queue-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
         if !layout_prefs.active_mode.is_empty() {
             let saved_mode = match layout_prefs.active_mode.as_str() {
                 "standard" => Some(LiliaMode::Standard),
@@ -225,8 +359,35 @@ impl LiliaDesktopApp {
         } else {
             None
         };
+        harness.browser_set_allow_localhost(layout_prefs.browser_allow_localhost);
+        let harness = Arc::new(RwLock::new(harness));
+        let cleanup_harness = Arc::clone(&harness);
+        let attachment_cleanup_handle = std::thread::Builder::new()
+            .name(String::from("lilia-attachment-cleanup"))
+            .spawn(move || {
+                let history_refs = {
+                    let guard = match cleanup_harness.read() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    let mut collected = Vec::new();
+                    for tid in &cleanup_task_ids {
+                        if let Ok(msgs) = guard.task_messages(tid) {
+                            collected.extend(msgs);
+                        }
+                    }
+                    HistoryAttachmentRefs::from_messages(&collected)
+                };
+                cleanup_orphaned_attachment_files(
+                    &cleanup_home,
+                    &cleanup_draft_snapshot,
+                    &removed_draft_paths,
+                    |file_name| history_refs.contains_file(file_name, None),
+                );
+            })
+            .ok();
         Ok(Self {
-            harness: Arc::new(RwLock::new(harness)),
+            harness,
             windows: HashMap::new(),
             expanded_timeline_ids: HashSet::new(),
             next_task_seq: AtomicU64::new(existing_tasks + 1),
@@ -234,9 +395,12 @@ impl LiliaDesktopApp {
             next_selection_req_seq: AtomicU64::new(1),
             latest_selection_req_seq: AtomicU64::new(0),
             next_markdown_texture_seq: AtomicU64::new(1),
-            task_drafts: HashMap::new(),
-            queued_prompts: HashMap::new(),
-            next_queued_prompt_seq: AtomicU64::new(1),
+            task_drafts: persisted_drafts.task_drafts,
+            queued_prompts: persisted_drafts.queued_prompts,
+            next_queued_prompt_seq: AtomicU64::new(max_queue_seq + 1),
+            prompt_history: Vec::new(),
+            prompt_history_cursor: None,
+            prompt_history_stash: String::new(),
             active_task_checkpoints: Vec::new(),
             pre_edit_drafts: HashMap::new(),
             last_submitted_draft: None,
@@ -247,6 +411,8 @@ impl LiliaDesktopApp {
             remote_bridge: Arc::new(std::sync::Mutex::new(remote_bridge)),
             tray: None,
             keep_awake_guard: None,
+            theme_preference,
+            system_appearance: None,
             appearance,
             appearance_settings,
             layout_prefs,
@@ -258,6 +424,18 @@ impl LiliaDesktopApp {
             automation_tick_at,
             automation_tick_in_flight: Arc::new(AtomicBool::new(false)),
             timestamp_refresh_at: Some(Instant::now() + Duration::from_secs(30)),
+            pending_stream_deltas: HashMap::new(),
+            last_stream_flush: None,
+            stream_flush_at: None,
+            pending_cli_prompts: VecDeque::new(),
+            interrupted_banner_dismissed: false,
+            attachment_cleanup_handle: std::sync::Mutex::new(attachment_cleanup_handle),
+            notify_ipc_server: None,
+            pending_provider_init_actions: Vec::new(),
+            pending_sidebar_search: None,
+            sidebar_search_seq: Arc::new(AtomicU64::new(0)),
+            browser_poll_at: None,
+            browser_dirty_capture_in_flight: Arc::new(AtomicBool::new(false)),
             host_textures: HashMap::new(),
             gpu_context: None,
             uploaded_image_slots: HashMap::new(),
@@ -305,6 +483,15 @@ impl LiliaDesktopApp {
             .compile()
             .map(Arc::new)
             .unwrap_or_else(|_| builtin_theme_arc(self.appearance))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_attachment_cleanup(&self) {
+        if let Ok(mut guard) = self.attachment_cleanup_handle.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -366,7 +553,7 @@ impl LiliaDesktopApp {
         self.harness.read().expect("harness lock poisoned")
     }
 
-    pub(super) fn harness_read(&self) -> RwLockReadGuard<'_, LiliaHarnessRuntime> {
+    pub(crate) fn harness_read(&self) -> RwLockReadGuard<'_, LiliaHarnessRuntime> {
         self.harness.read().expect("harness lock poisoned")
     }
 
@@ -436,16 +623,34 @@ impl LiliaDesktopApp {
                     .into(),
                 );
             }
-            if let Ok(providers) = settings::collect_providers_sync_payload(&guard) {
-                dispatch_ctx.dispatch(
-                    crate::messages::SettingsMsg::ProvidersSynced {
-                        payload: Box::new(providers),
-                        toast: None,
-                        reset_form: false,
-                        error: None,
-                    }
-                    .into(),
-                );
+            match settings::collect_providers_sync_payload(&guard) {
+                Ok(providers) => {
+                    dispatch_ctx.dispatch(
+                        crate::messages::SettingsMsg::ProvidersSynced {
+                            payload: Box::new(providers),
+                            toast: None,
+                            reset_form: false,
+                            error: None,
+                        }
+                        .into(),
+                    );
+                }
+                Err(err) => {
+                    dispatch_ctx.dispatch(
+                        crate::messages::SettingsMsg::ProvidersSynced {
+                            payload: Box::new(crate::messages::ProvidersSyncPayload {
+                                rows: Vec::new(),
+                                env_rows: Vec::new(),
+                                provider_ready: false,
+                                web_search_cfg: None,
+                            }),
+                            toast: Some(("error", format!("模型服务初始化失败：{err}"))),
+                            reset_form: false,
+                            error: Some(err),
+                        }
+                        .into(),
+                    );
+                }
             }
             let mcp_rows = settings::collect_mcp_server_rows(&guard);
             dispatch_ctx.dispatch(
@@ -530,6 +735,7 @@ impl LiliaDesktopApp {
                 markdown_diagram_dialog: handles.markdown_diagram_dialog,
                 checkpoint_restore_dialog: handles.checkpoint_restore_dialog,
                 subagent_worktree_diff_dialog: handles.subagent_worktree_diff_dialog,
+                artifact_preview_dialog: handles.artifact_preview_dialog,
                 targets: handles.targets,
                 dispatcher: handles.dispatcher,
                 program_context: None,
@@ -916,13 +1122,423 @@ impl LiliaDesktopApp {
         self.window_size = (width, height);
         self.viewport_width_px = width;
     }
+
+    pub(super) fn record_prompt_history(&mut self, prompt: &str) {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.prompt_history.last().is_some_and(|p| p == trimmed) {
+            self.prompt_history_cursor = None;
+            self.prompt_history_stash.clear();
+            return;
+        }
+        self.prompt_history.push(trimmed.to_owned());
+        if self.prompt_history.len() > MAX_PROMPT_HISTORY_ITEMS {
+            let overflow = self.prompt_history.len() - MAX_PROMPT_HISTORY_ITEMS;
+            self.prompt_history.drain(..overflow);
+        }
+        self.prompt_history_cursor = None;
+        self.prompt_history_stash.clear();
+    }
+
+    pub(super) fn persist_drafts_sync(&self) {
+        let mut drafts = self.task_drafts.clone();
+        if let Some(session) = self.windows.get(&WindowId::PRIMARY) {
+            let store = session.store;
+            let active_task = store.shell().active_task_id().get_untracked();
+            if !active_task.is_empty() {
+                let draft = store.conversation().draft_prompt().get_untracked();
+                let atts = store.conversation().composer_attachments().get_untracked();
+                if draft.is_empty() && atts.is_empty() {
+                    drafts.remove(&active_task);
+                } else {
+                    drafts.insert(active_task, (draft, atts));
+                }
+            }
+        }
+        let state = PersistedDraftsState {
+            task_drafts: drafts,
+            queued_prompts: self.queued_prompts.clone(),
+        };
+        let home = self.harness_read().paths().home().to_path_buf();
+        let _ = write_drafts_to_home(&home, &state);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_stream_flush(&self) -> bool {
+        self.stream_flush_at.is_some()
+    }
+
+    pub(super) fn queue_pending_provider_init_action(
+        &mut self,
+        action: PendingProviderInitAction,
+    ) {
+        self.pending_provider_init_actions.push(action);
+    }
+
+    pub(super) fn drain_pending_provider_init_actions(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        provider_ready: bool,
+    ) -> Result<(), DesktopError> {
+        let queued = std::mem::take(&mut self.pending_provider_init_actions);
+        if queued.is_empty() {
+            return Ok(());
+        }
+        if !provider_ready && !self.harness_read().has_registered_provider() {
+            if let Some(session) = self.windows.get(&window_id) {
+                self.show_toast(
+                    session.store,
+                    "warning",
+                    "模型服务初始化完成但尚未可用，请检查模型配置",
+                );
+            }
+            return Ok(());
+        }
+        for action in queued {
+            match action {
+                PendingProviderInitAction::SyncSubmit { window_id: wid } => {
+                    self.submit_prompt(wid, cx)?;
+                }
+                PendingProviderInitAction::AsyncSubmit {
+                    window_id: wid,
+                    override_prompt,
+                    clear_draft,
+                } => {
+                    if let Some(ctx) = self.dispatch_context_for(wid, context) {
+                        self.start_async_submit_prompt(wid, cx, &ctx, override_prompt, clear_draft)?;
+                    } else {
+                        self.submit_prompt(wid, cx)?;
+                    }
+                }
+                PendingProviderInitAction::Regenerate {
+                    window_id: wid,
+                    row_id,
+                } => {
+                    if let Some(ctx) = self.dispatch_context_for(wid, context) {
+                        self.start_async_regenerate(wid, cx, &ctx, &row_id)?;
+                    }
+                }
+                PendingProviderInitAction::Retry {
+                    window_id: wid,
+                    row_id,
+                } => {
+                    self.retry_timeline_entry(wid, cx, context, &row_id)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn schedule_sidebar_search(&mut self, window_id: WindowId, query: String) -> u64 {
+        let seq = self.sidebar_search_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.pending_sidebar_search = Some((
+            window_id,
+            query,
+            Instant::now() + Duration::from_millis(180),
+        ));
+        seq
+    }
+
+    pub(super) fn cancel_pending_sidebar_search(&mut self) -> u64 {
+        self.pending_sidebar_search = None;
+        self.sidebar_search_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(super) fn sync_browser_poll_schedule(&mut self, window_id: WindowId) {
+        let should_poll = self.is_browser_panel_visible(window_id)
+            && self.windows.get(&window_id).is_some_and(|s| {
+                !s.store
+                    .tools()
+                    .active_browser_tab_key()
+                    .get_untracked()
+                    .is_empty()
+            });
+        if should_poll {
+            if self.browser_poll_at.is_none() {
+                self.browser_poll_at = Some(Instant::now() + Duration::from_millis(250));
+            }
+        } else {
+            self.browser_poll_at = None;
+        }
+    }
+
+    fn start_notification_focus_ipc(&mut self, context: &RuntimeProgramContext<DesktopMessage>) {
+        if self.notify_ipc_server.is_some() {
+            return;
+        }
+        let home = self.harness_read().paths().home().to_path_buf();
+        let notify_ctx = context.clone();
+        if let Ok(server) = lilia_platform::notification::NotificationFocusIpcServer::start(
+            Some(home),
+            move |tag| {
+                notify_ctx.dispatch(ShellMsg::NotificationActivated { tag }.into());
+            },
+        ) {
+            self.notify_ipc_server = Some(server);
+        }
+    }
 }
 
-fn write_home_file_atomically(home: &Path, name: &str, contents: &str) -> std::io::Result<()> {
+pub(crate) fn write_home_file_atomically(
+    home: &Path,
+    name: &str,
+    contents: &str,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(home)?;
     let tmp = home.join(format!(".{name}.tmp"));
     std::fs::write(&tmp, contents)?;
     std::fs::rename(&tmp, home.join(name))
+}
+
+pub(crate) fn read_drafts_from_home(home: &Path) -> PersistedDraftsState {
+    let path = home.join("view-state").join("drafts.json");
+    let mut state = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PersistedDraftsState>(&raw).ok())
+        .unwrap_or_default();
+    for (_, atts) in state.task_drafts.values_mut() {
+        atts.retain(|att| !att.stored_path.is_empty() && Path::new(&att.stored_path).is_file());
+    }
+    state
+        .task_drafts
+        .retain(|_, (prompt, atts)| !prompt.is_empty() || !atts.is_empty());
+    for queue in state.queued_prompts.values_mut() {
+        for item in queue.iter_mut() {
+            item.attachments
+                .retain(|att| !att.stored_path.is_empty() && Path::new(&att.stored_path).is_file());
+        }
+        queue.retain(|item| !item.prompt.trim().is_empty() || !item.attachments.is_empty());
+    }
+    state.queued_prompts.retain(|_, queue| !queue.is_empty());
+    state
+}
+
+pub(crate) fn write_drafts_to_home(
+    home: &Path,
+    state: &PersistedDraftsState,
+) -> std::io::Result<()> {
+    let view_state_dir = home.join("view-state");
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    write_home_file_atomically(&view_state_dir, "drafts.json", &json)
+}
+
+pub(crate) struct HistoryAttachmentRefs {
+    exact_names: HashSet<String>,
+    exact_paths: HashSet<String>,
+    slot_ids: HashSet<String>,
+    text_blobs: Vec<String>,
+}
+
+impl HistoryAttachmentRefs {
+    pub(crate) fn from_messages<'a>(
+        msgs: impl IntoIterator<Item = &'a lilia_harness::AgentMessage>,
+    ) -> Self {
+        let mut out = Self {
+            exact_names: HashSet::new(),
+            exact_paths: HashSet::new(),
+            slot_ids: HashSet::new(),
+            text_blobs: Vec::new(),
+        };
+        for msg in msgs {
+            if !msg.content.is_empty() {
+                out.text_blobs.push(msg.content.clone());
+            }
+            for part in &msg.parts {
+                match part {
+                    lilia_harness::AgentContentPart::Text { text } => {
+                        if !text.is_empty() {
+                            out.text_blobs.push(text.clone());
+                        }
+                    }
+                    lilia_harness::AgentContentPart::RemoteUrl { url, .. } => {
+                        if !url.is_empty() {
+                            out.text_blobs.push(url.clone());
+                        }
+                    }
+                    lilia_harness::AgentContentPart::Image { resource, .. }
+                    | lilia_harness::AgentContentPart::Audio { resource, .. }
+                    | lilia_harness::AgentContentPart::Document { resource, .. } => {
+                        if let lilia_harness::ResourceAccess::MmapFile { path, .. } =
+                            &resource.access
+                        {
+                            let trimmed = path.trim();
+                            if !trimmed.is_empty() {
+                                out.exact_paths.insert(trimmed.to_owned());
+                                if let Some(name) =
+                                    Path::new(trimmed).file_name().and_then(|n| n.to_str())
+                                {
+                                    out.exact_names.insert(name.to_owned());
+                                }
+                            }
+                        }
+                        let slot_id = resource.resource_id.slot_id.trim();
+                        if !slot_id.is_empty() {
+                            out.slot_ids.insert(slot_id.to_owned());
+                        }
+                        if let Some(id_part) =
+                            resource.ref_id.as_str().trim().strip_prefix("attachment:")
+                        {
+                            let trimmed = id_part.trim();
+                            if !trimmed.is_empty() {
+                                out.slot_ids.insert(trimmed.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn contains_file(&self, file_name: &str, full_path: Option<&str>) -> bool {
+        if let Some(path) = full_path
+            && self.exact_paths.contains(path)
+        {
+            return true;
+        }
+        if self.exact_names.contains(file_name) {
+            return true;
+        }
+        if self.slot_ids.iter().any(|id| {
+            file_name == id
+                || file_name.starts_with(&format!("{id}-"))
+                || file_name == format!("clipboard-{id}.png")
+        }) {
+            return true;
+        }
+        self.text_blobs
+            .iter()
+            .any(|blob| blob.contains(file_name) || full_path.is_some_and(|p| blob.contains(p)))
+    }
+}
+
+pub(crate) fn prune_orphaned_drafts_state(
+    valid_task_ids: &HashSet<String>,
+    state: &mut PersistedDraftsState,
+) -> (bool, Vec<String>) {
+    let mut removed_paths = Vec::new();
+    let mut mutated = false;
+    state.task_drafts.retain(|task_id, (_, atts)| {
+        if valid_task_ids.contains(task_id) {
+            true
+        } else {
+            mutated = true;
+            for att in atts.iter() {
+                removed_paths.push(att.stored_path.clone());
+            }
+            false
+        }
+    });
+    state.queued_prompts.retain(|task_id, queue| {
+        if valid_task_ids.contains(task_id) {
+            true
+        } else {
+            mutated = true;
+            for item in queue.iter() {
+                for att in &item.attachments {
+                    removed_paths.push(att.stored_path.clone());
+                }
+            }
+            false
+        }
+    });
+    (mutated, removed_paths)
+}
+
+pub(crate) fn cleanup_orphaned_attachment_files<F>(
+    home: &Path,
+    state: &PersistedDraftsState,
+    removed_paths: &[String],
+    is_referenced_in_history: F,
+) where
+    F: Fn(&str) -> bool,
+{
+    let still_referenced: HashSet<String> = state
+        .task_drafts
+        .values()
+        .flat_map(|(_, atts)| atts.iter().map(|a| a.stored_path.clone()))
+        .chain(state.queued_prompts.values().flat_map(|q| {
+            q.iter()
+                .flat_map(|item| item.attachments.iter().map(|a| a.stored_path.clone()))
+        }))
+        .collect();
+    let still_referenced_names: HashSet<String> = still_referenced
+        .iter()
+        .filter_map(|p| {
+            Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    let att_root = crate::composer::attachments_dir(home);
+    for path_str in removed_paths {
+        if !still_referenced.contains(path_str.as_str()) {
+            let p = Path::new(path_str);
+            let referenced_in_history = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(&is_referenced_in_history);
+            if !referenced_in_history && p.starts_with(&att_root) && p.is_file() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    if att_root.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&att_root)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if still_referenced_names.contains(name) {
+                continue;
+            }
+            if !is_referenced_in_history(name) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+pub fn enqueue_cli_prompt(home: &Path, prompt: &str) -> std::io::Result<()> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let run_dir = home.join("run");
+    std::fs::create_dir_all(&run_dir)?;
+    let path = run_dir.join("pending-prompts.json");
+    let mut list: Vec<String> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    list.push(trimmed.to_owned());
+    let json = serde_json::to_string(&list)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    write_home_file_atomically(&run_dir, "pending-prompts.json", &json)
+}
+
+pub(crate) fn take_cli_prompts(home: &Path) -> Vec<String> {
+    let run_dir = home.join("run");
+    let path = run_dir.join("pending-prompts.json");
+    let list: Vec<String> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if !list.is_empty() {
+        let _ = std::fs::remove_file(&path);
+    }
+    list
 }
 
 pub(crate) fn read_appearance_settings_from_home(home: &Path) -> AppearanceSettings {
@@ -961,19 +1577,26 @@ pub(crate) fn write_workspace_layout_prefs_to_home(
     write_home_file_atomically(home, "workspace-layout.json", &json)
 }
 
-fn appearance_name(appearance: ThemeAppearance) -> &'static str {
+pub(crate) fn appearance_name(appearance: ThemeAppearance) -> &'static str {
     match appearance {
         ThemeAppearance::Light => "light",
         ThemeAppearance::Dark | ThemeAppearance::Custom => "dark",
     }
 }
 
-fn read_appearance_from_home(home: &std::path::Path) -> ThemeAppearance {
+pub(crate) fn read_theme_preference_from_home(home: &std::path::Path) -> ThemePreference {
     let path = home.join("appearance.theme");
     match std::fs::read_to_string(path) {
-        Ok(raw) if raw.trim().eq_ignore_ascii_case("light") => ThemeAppearance::Light,
-        _ => ThemeAppearance::Dark,
+        Ok(raw) => ThemePreference::from_str_lossy(&raw),
+        Err(_) => ThemePreference::Dark,
     }
+}
+
+pub(crate) fn write_theme_preference_to_home(
+    home: &std::path::Path,
+    pref: ThemePreference,
+) -> std::io::Result<()> {
+    write_home_file_atomically(home, "appearance.theme", pref.as_str())
 }
 
 fn has_bound_workspace(project: &Project) -> bool {
@@ -1000,8 +1623,21 @@ impl ApplicationState for LiliaDesktopApp {
 
     fn window_closed(&mut self, id: WindowId) {
         self.persist_workspace_layout_prefs_sync(id);
+        self.persist_drafts_sync();
         if id == WindowId::PRIMARY {
             lilia_platform::launcher::set_launch_request_callback(None);
+            lilia_platform::register_notification_activation_callback(None);
+            if let Some(handle) = self
+                .attachment_cleanup_handle
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+            {
+                let _ = handle.join();
+            }
+            if let Some(server) = self.notify_ipc_server.take() {
+                server.shutdown();
+            }
             let terminal_service = self.harness_read().terminal_service();
             terminal_service.set_wakeup_sink(None);
             terminal_service.close_all();
@@ -1033,6 +1669,11 @@ impl ApplicationState for LiliaDesktopApp {
         context: &RuntimeProgramContext<Self::Message>,
     ) -> Result<(), Self::Error> {
         let window_id = context.window_id();
+        if window_id == WindowId::PRIMARY {
+            let sys = context.system_appearance();
+            self.system_appearance = sys;
+            self.appearance = self.theme_preference.resolve(sys);
+        }
         let (width, height) = context.geometry().logical_size;
         self.set_viewport_size(width, height);
         self.host_textures
@@ -1051,6 +1692,18 @@ impl ApplicationState for LiliaDesktopApp {
             lilia_platform::launcher::set_launch_request_callback(Some(Arc::new(move |req| {
                 launch_ctx.dispatch(ShellMsg::ApplyLaunchRequest(req).into());
             })));
+            let notify_ctx = context.clone();
+            lilia_platform::register_notification_activation_callback(Some(Arc::new(
+                move |activation| {
+                    notify_ctx.dispatch(
+                        ShellMsg::NotificationActivated {
+                            tag: activation.tag.clone(),
+                        }
+                        .into(),
+                    );
+                },
+            )));
+            self.start_notification_focus_ipc(context);
             let pty_ctx = context.clone();
             self.harness_read()
                 .terminal_service()
@@ -1059,6 +1712,14 @@ impl ApplicationState for LiliaDesktopApp {
                 })));
             self.start_system_tray(window_id, Some(context), cfg!(test));
             self.kick_initial_background_sync(window_id, context);
+            self.sync_browser_poll_schedule(window_id);
+            let cli_prompts = take_cli_prompts(self.harness_read().paths().home());
+            for prompt in cli_prompts {
+                self.pending_cli_prompts.push_back(prompt);
+            }
+            if let Some(first) = self.pending_cli_prompts.front().cloned() {
+                context.dispatch(ShellMsg::ApplyPendingCliPrompt(first).into());
+            }
         }
         #[cfg(debug_assertions)]
         if window_id == WindowId::PRIMARY && !self.debug_listener_started {
@@ -1106,6 +1767,14 @@ impl ApplicationState for LiliaDesktopApp {
             && *win_id == WindowId::PRIMARY
         {
             self.window_hidden = *hidden;
+        }
+        if let WindowEvent::AppearanceChanged {
+            id: win_id,
+            appearance,
+        } = event
+            && *win_id == WindowId::PRIMARY
+        {
+            context.dispatch(ShellMsg::SystemAppearanceChanged(*appearance).into());
         }
         if let WindowEvent::Resized { geometry, .. } = event {
             let prev = self.window_size;
@@ -1168,6 +1837,7 @@ impl ApplicationState for LiliaDesktopApp {
                         .browser_image_preview_open()
                         .get_untracked()
                     || conv.markdown_lightbox_open().get_untracked()
+                    || conv.artifact_preview_open().get_untracked()
                     || conv.checkpoint_restore_open().get_untracked()
                     || session
                         .store
@@ -1182,10 +1852,17 @@ impl ApplicationState for LiliaDesktopApp {
                     }
                     return Ok(RuntimeProgramUpdate::default());
                 }
+                let over_chat_drop_zone = input.pointer_hit.is_some_and(|hit| {
+                    session
+                        .targets
+                        .mounted_node_id(cx.world(), crate::target_ids::CHAT_DROP_ZONE)
+                        .is_some_and(|zone| workbench::is_same_or_descendant(cx.world(), hit, zone))
+                });
                 match drag.kind {
                     FileDragKind::Hover => {
-                        if !conv.file_drag_hovering().get_untracked() {
-                            conv.file_drag_hovering().set(true);
+                        let next_hover = over_chat_drop_zone;
+                        if conv.file_drag_hovering().get_untracked() != next_hover {
+                            conv.file_drag_hovering().set(next_hover);
                             let _ = cx.flush_reactive();
                             return Ok(RuntimeProgramUpdate::redraw(id));
                         }
@@ -1202,9 +1879,20 @@ impl ApplicationState for LiliaDesktopApp {
                             conv.file_drag_hovering().set(false);
                         }
                         if !drag.paths.is_empty() {
-                            if let Err(err) = self.attach_composer_files(id, cx, drag.paths.clone())
-                            {
-                                self.record_error_status(id, cx, &err);
+                            let (dirs, files): (Vec<_>, Vec<_>) =
+                                drag.paths.iter().cloned().partition(|p| p.is_dir());
+                            for dir in dirs {
+                                let dir_str = dir.to_string_lossy().into_owned();
+                                if let Err(err) = self.open_project_folder(id, cx, &dir_str) {
+                                    self.record_error_status(id, cx, &err);
+                                }
+                            }
+                            if !files.is_empty() && over_chat_drop_zone {
+                                if let Err(err) = self.attach_composer_files(id, cx, files) {
+                                    self.record_error_status(id, cx, &err);
+                                }
+                            } else {
+                                let _ = cx.flush_reactive();
                             }
                         } else {
                             let _ = cx.flush_reactive();
@@ -1240,12 +1928,78 @@ impl ApplicationState for LiliaDesktopApp {
                         session.store.shell().inspector_user_resized().set(true);
                         if matches!(pointer.phase, PointerPhase::Up) {
                             self.persist_workspace_layout_prefs(id);
+                            self.sync_browser_viewport_to_panel_size(id, cx, Some(context));
                         }
                         let _ = cx.flush_reactive();
                         return Ok(RuntimeProgramUpdate::redraw(id));
                     }
                     if matches!(pointer.phase, PointerPhase::Up) {
                         self.persist_workspace_layout_prefs(id);
+                        self.sync_browser_viewport_to_panel_size(id, cx, Some(context));
+                    }
+                }
+            }
+            InputPayload::Wheel(wheel) => {
+                let hit_terminal = self.windows.get(&id).is_some_and(|session| {
+                    let shell = session.store.shell();
+                    let active_tab = shell.active_tab().get_untracked();
+                    let terminal_visible = active_tab == WorkbenchTab::Terminal
+                        || (!active_tab.is_full_page()
+                            && shell.inspector_visible().get_untracked()
+                            && effective_right_panel(session.store) == WorkbenchTab::Terminal);
+                    let modal_blocking = shell.confirm_open().get_untracked()
+                        || shell.command_palette_open().get_untracked()
+                        || session
+                            .store
+                            .tools()
+                            .browser_image_preview_open()
+                            .get_untracked()
+                        || session
+                            .store
+                            .conversation()
+                            .markdown_lightbox_open()
+                            .get_untracked()
+                        || session
+                            .store
+                            .conversation()
+                            .artifact_preview_open()
+                            .get_untracked()
+                        || session
+                            .store
+                            .conversation()
+                            .checkpoint_restore_open()
+                            .get_untracked()
+                        || session
+                            .store
+                            .tools()
+                            .subagent_worktree_diff_open()
+                            .get_untracked();
+                    terminal_visible
+                        && !modal_blocking
+                        && input.pointer_hit.is_some_and(|hit| {
+                            session
+                                .targets
+                                .mounted_node_id(cx.world(), crate::target_ids::TERMINAL_PTY_VIEW)
+                                .is_some_and(|node| {
+                                    workbench::is_same_or_descendant(cx.world(), hit, node)
+                                })
+                        })
+                });
+                if hit_terminal {
+                    let lines = match wheel.unit {
+                        nana_ui_platform::WheelUnit::Lines => wheel.delta_y.round() as isize,
+                        nana_ui_platform::WheelUnit::Pixels => {
+                            let approx = (wheel.delta_y / 18.0).round() as isize;
+                            if approx == 0 && wheel.delta_y.abs() > f32::EPSILON {
+                                if wheel.delta_y > 0.0 { 1 } else { -1 }
+                            } else {
+                                approx
+                            }
+                        }
+                    };
+                    if lines != 0 {
+                        let _ = self.pty_scrollback_step(id, cx, lines);
+                        return Ok(RuntimeProgramUpdate::redraw(id));
                     }
                 }
             }
@@ -1255,12 +2009,16 @@ impl ApplicationState for LiliaDesktopApp {
     }
 
     fn next_wakeup(&self) -> Option<Instant> {
-        match (self.automation_tick_at, self.timestamp_refresh_at) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+        [
+            self.automation_tick_at,
+            self.timestamp_refresh_at,
+            self.stream_flush_at,
+            self.pending_sidebar_search.as_ref().map(|(_, _, at)| *at),
+            self.browser_poll_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn wake(
@@ -1269,6 +2027,20 @@ impl ApplicationState for LiliaDesktopApp {
         windows: &mut HashMap<WindowId, ApplicationWindow>,
         context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
+        let mut needs_redraw = false;
+        if self
+            .stream_flush_at
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.stream_flush_at = None;
+            if let Some(window) = windows.get_mut(&WindowId::PRIMARY)
+                && self
+                    .flush_pending_stream_deltas(WindowId::PRIMARY, window.document.context_mut())
+                    .is_ok()
+            {
+                needs_redraw = true;
+            }
+        }
         if self
             .automation_tick_at
             .is_some_and(|deadline| now >= deadline)
@@ -1286,10 +2058,61 @@ impl ApplicationState for LiliaDesktopApp {
                 if let Some(window) = windows.get_mut(&WindowId::PRIMARY) {
                     let _ = window.document.context_mut().flush_reactive();
                 }
-                return RuntimeProgramUpdate::redraw(WindowId::PRIMARY);
+                needs_redraw = true;
             }
         }
-        RuntimeProgramUpdate::default()
+        if let Some((_, _, deadline)) = &self.pending_sidebar_search
+            && now >= *deadline
+            && let Some((win_id, trimmed, _)) = self.pending_sidebar_search.take()
+        {
+            let expected_seq = self.sidebar_search_seq.load(Ordering::Acquire);
+            let seq_ref = Arc::clone(&self.sidebar_search_seq);
+            let harness = self.harness_arc();
+            let dispatch_ctx = context.clone();
+            std::thread::spawn(move || {
+                if seq_ref.load(Ordering::Acquire) != expected_seq {
+                    return;
+                }
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                let hits = workbench::search_messages_across_tasks(&guard, &trimmed);
+                drop(guard);
+                if seq_ref.load(Ordering::Acquire) == expected_seq {
+                    dispatch_ctx.dispatch(
+                        ShellMsg::SidebarMessageSearchCompleted {
+                            seq: expected_seq,
+                            query: trimmed,
+                            hits,
+                        }
+                        .into(),
+                    );
+                }
+            });
+            let _ = win_id;
+        }
+        if self
+            .browser_poll_at
+            .is_some_and(|deadline| now >= deadline)
+        {
+            if self.is_browser_panel_visible(WindowId::PRIMARY)
+                && self.windows.get(&WindowId::PRIMARY).is_some_and(|s| {
+                    !s.store
+                        .tools()
+                        .active_browser_tab_key()
+                        .get_untracked()
+                        .is_empty()
+                })
+            {
+                self.trigger_browser_dirty_capture(WindowId::PRIMARY, context);
+                self.browser_poll_at = Some(now + Duration::from_millis(250));
+            } else {
+                self.browser_poll_at = None;
+            }
+        }
+        if needs_redraw {
+            RuntimeProgramUpdate::redraw(WindowId::PRIMARY)
+        } else {
+            RuntimeProgramUpdate::default()
+        }
     }
 
     fn close_requested(
@@ -1359,7 +2182,11 @@ impl LiliaDesktopApp {
                 self.handle_terminal_browser_message(window_id, cx, context, msg)?;
             }
             DesktopMessage::Settings(msg) => {
-                if matches!(msg, SettingsMsg::ProvidersSynced { .. })
+                let synced_ready = match &msg {
+                    SettingsMsg::ProvidersSynced { payload, .. } => Some(payload.provider_ready),
+                    _ => None,
+                };
+                if synced_ready.is_some()
                     && let Some(session) = self.windows.get(&window_id)
                     && !session
                         .store
@@ -1370,10 +2197,14 @@ impl LiliaDesktopApp {
                     session.store.shell().providers_initialized().set(true);
                 }
                 self.handle_settings_message(window_id, cx, context, msg)?;
+                if let Some(provider_ready) = synced_ready {
+                    self.drain_pending_provider_init_actions(window_id, cx, context, provider_ready)?;
+                }
             }
             #[cfg(debug_assertions)]
             DesktopMessage::AgentDebug(_) => unreachable!(),
         }
+        self.sync_browser_poll_schedule(window_id);
         self.sync_window_toast(window_id, cx)?;
         Ok(window_commands)
     }

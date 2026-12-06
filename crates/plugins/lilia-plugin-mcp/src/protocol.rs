@@ -190,3 +190,18 @@ pub struct McpPromptListPage {
     #[serde(default)]
     pub next_cursor: Option<String>,
 }
+
+/// Server-initiated `elicitation/create` request captured from stdio or SSE streams.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpElicitationRequest {
+    pub id: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_schema: Option<Value>,
+    #[serde(default)]
+    pub params: Value,
+}

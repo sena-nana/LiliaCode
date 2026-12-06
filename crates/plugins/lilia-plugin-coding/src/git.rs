@@ -31,6 +31,35 @@ pub struct GitStatusSnapshot {
     pub is_git_repo: bool,
 }
 
+/// Unmerged/conflicted path entry with two-letter git porcelain status code (e.g. `UU`, `AA`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStatusEntry {
+    pub path: String,
+    pub status: String,
+}
+
+/// Rich git status snapshot including unmerged conflict entries and ahead/behind tracking counts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDetailedStatusSnapshot {
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead: usize,
+    pub behind: usize,
+    pub staged: Vec<String>,
+    pub unstaged: Vec<String>,
+    pub untracked: Vec<String>,
+    pub unmerged: Vec<GitStatusEntry>,
+    pub is_git_repo: bool,
+}
+
+/// Conflict resolution side for [`git_resolve_conflict`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitConflictSide {
+    Ours,
+    Theirs,
+}
+
 /// Bounded unified diff result paired with structured [`DiffFile`] entries.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitDiffResult {
@@ -75,6 +104,26 @@ pub struct GitBranchInfo {
     pub upstream: Option<String>,
 }
 
+/// Detailed local branch summary including ahead/behind tracking counts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchDetail {
+    pub name: String,
+    pub is_current: bool,
+    pub upstream: Option<String>,
+    pub ahead: usize,
+    pub behind: usize,
+    pub gone: bool,
+}
+
+/// Summary of a remote tracking branch returned by [`git_list_remote_branches`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitRemoteBranchInfo {
+    pub name: String,
+    pub remote: String,
+    pub branch: String,
+    pub commit: String,
+}
+
 /// Result of a git remote transfer command (`fetch`, `pull`, `push`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitTransferResult {
@@ -116,7 +165,7 @@ struct BoundedProcessOutput {
 pub fn git_status(sandbox: &WorkspaceSandbox) -> Result<GitStatusSnapshot, CodingError> {
     let output = run_git_bounded(
         sandbox,
-        &["status", "--porcelain=v1", "-b", "-z"],
+        &["status", "--porcelain=v1", "-b", "-uall", "-z"],
         DEFAULT_MAX_GIT_OUTPUT_BYTES,
     )?;
 
@@ -142,6 +191,41 @@ pub fn git_status(sandbox: &WorkspaceSandbox) -> Result<GitStatusSnapshot, Codin
     }
 
     Ok(parse_git_status_porcelain_z(&output.stdout))
+}
+
+/// Inspects detailed git status (including `unmerged` conflicts, `upstream`, `ahead`, and `behind`
+/// via `git status --porcelain=v2 --branch -z`) inside `sandbox.root()`.
+pub fn git_status_detailed(
+    sandbox: &WorkspaceSandbox,
+) -> Result<GitDetailedStatusSnapshot, CodingError> {
+    let output = run_git_bounded(
+        sandbox,
+        &["status", "--porcelain=v2", "--branch", "-uall", "-z"],
+        DEFAULT_MAX_GIT_OUTPUT_BYTES,
+    )?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if is_not_git_repo_error(&stderr) {
+            return Ok(GitDetailedStatusSnapshot {
+                is_git_repo: false,
+                ..Default::default()
+            });
+        }
+        return Err(CodingError::GitFailed {
+            command: "git status --porcelain=v2 --branch -z".to_owned(),
+            code: output.status.code(),
+            stderr,
+        });
+    }
+
+    if output.stdout_truncated {
+        return Err(CodingError::OutputTooLarge {
+            limit: DEFAULT_MAX_GIT_OUTPUT_BYTES,
+        });
+    }
+
+    Ok(parse_git_status_porcelain_v2_z(&output.stdout))
 }
 
 /// Collects a bounded unified diff (staged + unstaged against `HEAD`, or cached + working tree
@@ -322,11 +406,25 @@ fn git_worktree_add_internal(
 
     let mut args: Vec<OsString> = vec![OsString::from("worktree"), OsString::from("add")];
     let cmd_label = if let Some(ref branch) = validated_branch {
-        args.push(OsString::from("-b"));
-        args.push(OsString::from(branch));
-        args.push(clean_path.as_os_str().to_os_string());
-        args.push(OsString::from("HEAD"));
-        format!("git worktree add -b {branch} {}", clean_path.display())
+        let local_ref = format!("refs/heads/{branch}");
+        let branch_exists = run_git_bounded(
+            sandbox,
+            &["show-ref", "--verify", "--quiet", local_ref.as_str()],
+            1024,
+        )?
+        .status
+        .success();
+        if branch_exists {
+            args.push(clean_path.as_os_str().to_os_string());
+            args.push(OsString::from(branch));
+            format!("git worktree add {} {branch}", clean_path.display())
+        } else {
+            args.push(OsString::from("-b"));
+            args.push(OsString::from(branch));
+            args.push(clean_path.as_os_str().to_os_string());
+            args.push(OsString::from("HEAD"));
+            format!("git worktree add -b {branch} {}", clean_path.display())
+        }
     } else {
         args.push(OsString::from("--detach"));
         args.push(clean_path.as_os_str().to_os_string());
@@ -567,19 +665,42 @@ pub fn git_commit(
     sandbox: &WorkspaceSandbox,
     message: &str,
 ) -> Result<GitCommitResult, CodingError> {
+    git_commit_with_options(sandbox, message, false)
+}
+
+/// Creates a git commit (or amends the current `HEAD` commit when `amend == true`) for
+/// currently staged changes in `sandbox`.
+pub fn git_commit_with_options(
+    sandbox: &WorkspaceSandbox,
+    message: &str,
+    amend: bool,
+) -> Result<GitCommitResult, CodingError> {
     ensure_git_repo(sandbox)?;
     let trimmed = message.trim();
-    if trimmed.is_empty() {
+    if !amend && trimmed.is_empty() {
         return Err(CodingError::InvalidInput(
             "commit message must not be empty".into(),
         ));
     }
-    let output = run_git_bounded(
-        sandbox,
-        &["commit", "-m", trimmed],
-        DEFAULT_MAX_GIT_OUTPUT_BYTES,
+    let mut args: Vec<&str> = vec!["commit"];
+    if amend {
+        args.push("--amend");
+    }
+    if trimmed.is_empty() {
+        args.push("--no-edit");
+    } else {
+        args.push("-m");
+        args.push(trimmed);
+    }
+    let output = run_git_bounded(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+    check_git_success(
+        &output,
+        if amend {
+            "git commit --amend"
+        } else {
+            "git commit"
+        },
     )?;
-    check_git_success(&output, "git commit")?;
     let head = run_git_bounded(sandbox, &["rev-parse", "HEAD"], 1024)?;
     check_git_success(&head, "git rev-parse HEAD")?;
     let commit_hash = String::from_utf8_lossy(&head.stdout).trim().to_owned();
@@ -670,6 +791,205 @@ pub fn git_list_branches(sandbox: &WorkspaceSandbox) -> Result<Vec<GitBranchInfo
         }
     }
     Ok(branches)
+}
+
+/// Lists local git branches with upstream tracking and ahead/behind counts parsed from
+/// `%(upstream:track)` without stripping `[ahead N, behind M]`.
+pub fn git_list_branch_details(
+    sandbox: &WorkspaceSandbox,
+) -> Result<Vec<GitBranchDetail>, CodingError> {
+    if !is_inside_work_tree(sandbox)? {
+        return Ok(Vec::new());
+    }
+    let output = run_git_bounded(
+        sandbox,
+        &[
+            "for-each-ref",
+            "--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(upstream:track)",
+            "refs/heads",
+        ],
+        DEFAULT_MAX_GIT_OUTPUT_BYTES,
+    )?;
+    check_git_success(&output, "git for-each-ref refs/heads (track)")?;
+    if output.stdout_truncated {
+        return Err(CodingError::OutputTooLarge {
+            limit: DEFAULT_MAX_GIT_OUTPUT_BYTES,
+        });
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut branches = Vec::new();
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(4, '\t');
+        let head = parts.next().unwrap_or_default().trim();
+        let name = parts.next().unwrap_or_default().trim();
+        let upstream = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let track = parts.next().unwrap_or_default().trim();
+        let (ahead, behind, gone) = parse_track_counts(track);
+        if !name.is_empty() {
+            branches.push(GitBranchDetail {
+                name: name.to_owned(),
+                is_current: head == "*",
+                upstream,
+                ahead,
+                behind,
+                gone,
+            });
+        }
+    }
+    Ok(branches)
+}
+
+/// Deletes a local git branch (`git branch -d` or `-D` when `force == true`).
+pub fn git_branch_delete(
+    sandbox: &WorkspaceSandbox,
+    branch: &str,
+    force: bool,
+) -> Result<Vec<GitBranchInfo>, CodingError> {
+    ensure_git_repo(sandbox)?;
+    let trimmed = validate_branch_name(branch)?;
+    let flag = if force { "-D" } else { "-d" };
+    let output = run_git_bounded(
+        sandbox,
+        &["branch", flag, trimmed.as_str()],
+        DEFAULT_MAX_GIT_OUTPUT_BYTES,
+    )?;
+    check_git_success(&output, &format!("git branch {flag} {trimmed}"))?;
+    git_list_branches(sandbox)
+}
+
+/// Lists remote tracking branches (optionally filtered to `remote`) excluding `*/HEAD`.
+pub fn git_list_remote_branches(
+    sandbox: &WorkspaceSandbox,
+    remote: Option<&str>,
+) -> Result<Vec<GitRemoteBranchInfo>, CodingError> {
+    if !is_inside_work_tree(sandbox)? {
+        return Ok(Vec::new());
+    }
+    let validated_remote = match remote.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => Some(validate_remote_name(r)?),
+        None => None,
+    };
+    let ref_prefix = match &validated_remote {
+        Some(r) => format!("refs/remotes/{r}"),
+        None => "refs/remotes".to_owned(),
+    };
+    let output = run_git_bounded(
+        sandbox,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)\t%(objectname:short)\t%(symref)",
+            ref_prefix.as_str(),
+        ],
+        DEFAULT_MAX_GIT_OUTPUT_BYTES,
+    )?;
+    check_git_success(&output, &format!("git for-each-ref {ref_prefix}"))?;
+    if output.stdout_truncated {
+        return Err(CodingError::OutputTooLarge {
+            limit: DEFAULT_MAX_GIT_OUTPUT_BYTES,
+        });
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, '\t');
+        let full_name = parts.next().unwrap_or_default().trim();
+        let commit = parts.next().unwrap_or_default().trim();
+        let symref = parts.next().unwrap_or_default().trim();
+        if full_name.is_empty() || !symref.is_empty() || full_name.ends_with("/HEAD") {
+            continue;
+        }
+        let Some((rem, br)) = full_name.split_once('/') else {
+            continue;
+        };
+        out.push(GitRemoteBranchInfo {
+            name: full_name.to_owned(),
+            remote: rem.to_owned(),
+            branch: br.to_owned(),
+            commit: commit.to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+/// Resolves a merge/rebase conflict on `path` by checking out `ours` or `theirs` and staging it.
+pub fn git_resolve_conflict(
+    sandbox: &WorkspaceSandbox,
+    path: &str,
+    side: GitConflictSide,
+) -> Result<GitDetailedStatusSnapshot, CodingError> {
+    ensure_git_repo(sandbox)?;
+    let rel = normalize_sandbox_git_path(sandbox, path)?;
+    let side_flag = match side {
+        GitConflictSide::Ours => "--ours",
+        GitConflictSide::Theirs => "--theirs",
+    };
+    let checkout_out = run_git_bounded(
+        sandbox,
+        &["checkout", side_flag, "--", rel.as_str()],
+        DEFAULT_MAX_GIT_OUTPUT_BYTES,
+    )?;
+    if !checkout_out.status.success() {
+        let stderr = String::from_utf8_lossy(&checkout_out.stderr).trim().to_owned();
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("does not have our version")
+            || lower.contains("does not have their version")
+        {
+            let rm_out = run_git_bounded(
+                sandbox,
+                &["rm", "-f", "--", rel.as_str()],
+                DEFAULT_MAX_GIT_OUTPUT_BYTES,
+            )?;
+            check_git_success(&rm_out, &format!("git rm -f -- {rel}"))?;
+            return git_status_detailed(sandbox);
+        }
+        return Err(CodingError::GitFailed {
+            command: format!("git checkout {side_flag} -- {rel}"),
+            code: checkout_out.status.code(),
+            stderr,
+        });
+    }
+    let add_out = run_git_bounded(
+        sandbox,
+        &["add", "--", rel.as_str()],
+        DEFAULT_MAX_GIT_OUTPUT_BYTES,
+    )?;
+    check_git_success(&add_out, &format!("git add -- {rel}"))?;
+    git_status_detailed(sandbox)
+}
+
+/// Aborts an in-progress git merge (`git merge --abort`).
+pub fn git_merge_abort(sandbox: &WorkspaceSandbox) -> Result<GitDetailedStatusSnapshot, CodingError> {
+    ensure_git_repo(sandbox)?;
+    let output = run_git_bounded(sandbox, &["merge", "--abort"], DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+    check_git_success(&output, "git merge --abort")?;
+    git_status_detailed(sandbox)
+}
+
+/// Continues an in-progress git rebase non-interactively (`GIT_EDITOR=: git -c core.editor=: rebase --continue`).
+pub fn git_rebase_continue(
+    sandbox: &WorkspaceSandbox,
+) -> Result<GitDetailedStatusSnapshot, CodingError> {
+    ensure_git_repo(sandbox)?;
+    let output = run_git_bounded_with_env(
+        sandbox,
+        &["-c", "core.editor=:", "rebase", "--continue"],
+        &[("GIT_EDITOR", ":")],
+        DEFAULT_MAX_GIT_OUTPUT_BYTES,
+    )?;
+    check_git_success(&output, "git rebase --continue")?;
+    git_status_detailed(sandbox)
 }
 
 /// Checks out an existing local branch (`create == false`) or creates and switches to a new branch
@@ -792,11 +1112,11 @@ pub fn git_push(
     set_upstream: bool,
 ) -> Result<GitTransferResult, CodingError> {
     ensure_git_repo(sandbox)?;
-    let validated_remote = match remote.map(str::trim).filter(|r| !r.is_empty()) {
+    let mut validated_remote = match remote.map(str::trim).filter(|r| !r.is_empty()) {
         Some(r) => Some(validate_remote_name(r)?),
         None => None,
     };
-    let validated_branch = match branch.map(str::trim).filter(|b| !b.is_empty()) {
+    let mut validated_branch = match branch.map(str::trim).filter(|b| !b.is_empty()) {
         Some(b) => Some(validate_branch_name(b)?),
         None => None,
     };
@@ -804,6 +1124,39 @@ pub fn git_push(
         return Err(CodingError::InvalidInput(
             "git_push requires `remote` when `branch` is specified".into(),
         ));
+    }
+    if set_upstream && validated_remote.is_none() && validated_branch.is_none() {
+        let has_upstream = run_git_bounded(
+            sandbox,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            1024,
+        )?
+        .status
+        .success();
+        if !has_upstream {
+            let head_branch = run_git_bounded(sandbox, &["symbolic-ref", "--short", "HEAD"], 1024)?;
+            let current_branch = String::from_utf8_lossy(&head_branch.stdout).trim().to_owned();
+            if head_branch.status.success() && !current_branch.is_empty() {
+                let remotes_out = run_git_bounded(sandbox, &["remote"], 4096)?;
+                if remotes_out.status.success() {
+                    let remotes: Vec<String> = String::from_utf8_lossy(&remotes_out.stdout)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    let default_remote = remotes
+                        .iter()
+                        .find(|r| r.as_str() == "origin")
+                        .or_else(|| remotes.first())
+                        .cloned();
+                    if let Some(rem) = default_remote {
+                        validated_remote = Some(rem);
+                        validated_branch = Some(current_branch);
+                    }
+                }
+            }
+        }
     }
     let mut args: Vec<&str> = vec!["push"];
     if set_upstream {
@@ -880,6 +1233,58 @@ pub fn git_stash_pop(
     let output = run_git_bounded(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
     check_git_success(&output, "git stash pop")?;
     git_status(sandbox)
+}
+
+/// Applies a stash entry without dropping it (`git stash apply [stash@{index}]`).
+pub fn git_stash_apply(
+    sandbox: &WorkspaceSandbox,
+    index: Option<usize>,
+) -> Result<GitStatusSnapshot, CodingError> {
+    ensure_git_repo(sandbox)?;
+    let stash_ref = index.map(|i| format!("stash@{{{i}}}"));
+    let mut args: Vec<&str> = vec!["stash", "apply"];
+    if let Some(ref r) = stash_ref {
+        args.push(r.as_str());
+    }
+    let output = run_git_bounded(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+    check_git_success(&output, "git stash apply")?;
+    git_status(sandbox)
+}
+
+/// Drops a stash entry (`git stash drop [stash@{index}]`) and returns the remaining stashes.
+pub fn git_stash_drop(
+    sandbox: &WorkspaceSandbox,
+    index: Option<usize>,
+) -> Result<Vec<GitStashEntry>, CodingError> {
+    ensure_git_repo(sandbox)?;
+    let stash_ref = index.map(|i| format!("stash@{{{i}}}"));
+    let mut args: Vec<&str> = vec!["stash", "drop"];
+    if let Some(ref r) = stash_ref {
+        args.push(r.as_str());
+    }
+    let output = run_git_bounded(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+    check_git_success(&output, "git stash drop")?;
+    git_stash_list(sandbox)
+}
+
+/// Shows the bounded unified diff for a stash entry (`git stash show -p [stash@{index}]`).
+pub fn git_stash_show(
+    sandbox: &WorkspaceSandbox,
+    index: Option<usize>,
+    max_bytes: usize,
+) -> Result<GitDiffResult, CodingError> {
+    if max_bytes == 0 {
+        return Err(CodingError::InvalidInput(
+            "max_bytes must be greater than zero".into(),
+        ));
+    }
+    ensure_git_repo(sandbox)?;
+    let stash_ref = index.map(|i| format!("stash@{{{i}}}"));
+    let mut args: Vec<&str> = vec!["stash", "show", "-p", "--no-color", "--no-ext-diff"];
+    if let Some(ref r) = stash_ref {
+        args.push(r.as_str());
+    }
+    git_diff_with_args(sandbox, &args, max_bytes)
 }
 
 /// Lists stash entries inside `sandbox` (`git stash list`).
@@ -1341,6 +1746,8 @@ where
         .current_dir(sandbox.root())
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     ProcessTreeGuard::configure_command(&mut command, true);
@@ -1450,9 +1857,38 @@ fn run_git_bounded(
     )
 }
 
+fn run_git_bounded_with_env(
+    sandbox: &WorkspaceSandbox,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    max_stdout_bytes: usize,
+) -> Result<BoundedProcessOutput, CodingError> {
+    run_git_bounded_with_timeout_and_env(
+        sandbox,
+        args,
+        envs,
+        max_stdout_bytes,
+        Duration::from_millis(DEFAULT_GIT_TIMEOUT_MS),
+    )
+}
+
 fn run_git_bounded_with_timeout<I, S>(
     sandbox: &WorkspaceSandbox,
     args: I,
+    max_stdout_bytes: usize,
+    timeout: Duration,
+) -> Result<BoundedProcessOutput, CodingError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_git_bounded_with_timeout_and_env(sandbox, args, &[], max_stdout_bytes, timeout)
+}
+
+fn run_git_bounded_with_timeout_and_env<I, S>(
+    sandbox: &WorkspaceSandbox,
+    args: I,
+    envs: &[(&str, &str)],
     max_stdout_bytes: usize,
     timeout: Duration,
 ) -> Result<BoundedProcessOutput, CodingError>
@@ -1467,6 +1903,9 @@ where
         .collect();
 
     let mut command = git_command(sandbox, &collected_args);
+    for (k, v) in envs {
+        command.env(k, v);
+    }
     command.stdin(Stdio::null());
 
     let mut child = command.spawn().map_err(CodingError::GitSpawn)?;
@@ -1607,8 +2046,24 @@ fn is_not_git_repo_error(stderr: &str) -> bool {
     lower.contains("not a git repository") || lower.contains("must be run in a work tree")
 }
 
-fn parse_git_status_porcelain_z(raw: &[u8]) -> GitStatusSnapshot {
-    let mut snapshot = GitStatusSnapshot {
+fn is_unmerged_xy(x: u8, y: u8) -> bool {
+    matches!(
+        (x, y),
+        (b'U', b'U')
+            | (b'A', b'A')
+            | (b'D', b'D')
+            | (b'A', b'U')
+            | (b'U', b'A')
+            | (b'D', b'U')
+            | (b'U', b'D')
+    )
+}
+
+/// Parses `git status --porcelain=v1 -b -z` into a [`GitDetailedStatusSnapshot`], placing
+/// unmerged conflict entries (`UU`/`AA`/`DD`/`AU`/`UA`/`DU`/`UD`) in `unmerged` instead of
+/// duplicating them into `staged` and `unstaged`, and parsing `[ahead N, behind M]`.
+pub fn parse_git_status_porcelain_z_detailed(raw: &[u8]) -> GitDetailedStatusSnapshot {
+    let mut snapshot = GitDetailedStatusSnapshot {
         is_git_repo: true,
         ..Default::default()
     };
@@ -1620,7 +2075,11 @@ fn parse_git_status_porcelain_z(raw: &[u8]) -> GitStatusSnapshot {
         }
         if let Some(branch_bytes) = record.strip_prefix(b"## ") {
             let line = String::from_utf8_lossy(branch_bytes);
-            snapshot.branch = parse_branch_header(&line);
+            let (branch, upstream, ahead, behind, _) = parse_branch_header_detailed(&line);
+            snapshot.branch = branch;
+            snapshot.upstream = upstream;
+            snapshot.ahead = ahead;
+            snapshot.behind = behind;
             continue;
         }
         if record.len() < 4 || record[2] != b' ' {
@@ -1631,6 +2090,13 @@ fn parse_git_status_porcelain_z(raw: &[u8]) -> GitStatusSnapshot {
         let path = String::from_utf8_lossy(&record[3..]).into_owned();
         if x == b'?' && y == b'?' {
             snapshot.untracked.push(path);
+            continue;
+        }
+        if is_unmerged_xy(x, y) {
+            snapshot.unmerged.push(GitStatusEntry {
+                path,
+                status: format!("{}{}", x as char, y as char),
+            });
             continue;
         }
         if x != b' ' && x != b'?' {
@@ -1648,31 +2114,191 @@ fn parse_git_status_porcelain_z(raw: &[u8]) -> GitStatusSnapshot {
     snapshot.staged.sort();
     snapshot.unstaged.sort();
     snapshot.untracked.sort();
+    snapshot.unmerged.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.status.cmp(&b.status)));
     snapshot
 }
 
-fn parse_branch_header(header: &str) -> Option<String> {
+/// Parses `git status --porcelain=v2 --branch -z` output into [`GitDetailedStatusSnapshot`].
+pub fn parse_git_status_porcelain_v2_z(raw: &[u8]) -> GitDetailedStatusSnapshot {
+    let mut snapshot = GitDetailedStatusSnapshot {
+        is_git_repo: true,
+        ..Default::default()
+    };
+
+    let mut records = raw.split(|byte| *byte == 0).peekable();
+    while let Some(record) = records.next() {
+        if record.is_empty() {
+            continue;
+        }
+        if let Some(rest) = record.strip_prefix(b"# ") {
+            let line = String::from_utf8_lossy(rest);
+            if let Some(head) = line.strip_prefix("branch.head ") {
+                let h = head.trim();
+                snapshot.branch = if h.is_empty() || h == "(detached)" {
+                    None
+                } else {
+                    Some(h.to_owned())
+                };
+            } else if let Some(up) = line.strip_prefix("branch.upstream ") {
+                let u = up.trim();
+                if !u.is_empty() {
+                    snapshot.upstream = Some(u.to_owned());
+                }
+            } else if let Some(ab) = line.strip_prefix("branch.ab ") {
+                for tok in ab.split_whitespace() {
+                    if let Some(n) = tok.strip_prefix('+').and_then(|s| s.parse::<usize>().ok()) {
+                        snapshot.ahead = n;
+                    } else if let Some(n) = tok.strip_prefix('-').and_then(|s| s.parse::<usize>().ok()) {
+                        snapshot.behind = n;
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(path_bytes) = record.strip_prefix(b"? ") {
+            snapshot
+                .untracked
+                .push(String::from_utf8_lossy(path_bytes).into_owned());
+            continue;
+        }
+        if record.starts_with(b"1 ") {
+            let line = String::from_utf8_lossy(record);
+            let mut parts = line.splitn(9, ' ');
+            let _tag = parts.next();
+            let xy = parts.next().unwrap_or("");
+            for _ in 0..6 {
+                let _ = parts.next();
+            }
+            if let Some(path) = parts.next() {
+                let bytes = xy.as_bytes();
+                if bytes.len() == 2 {
+                    if bytes[0] != b'.' {
+                        snapshot.staged.push(path.to_owned());
+                    }
+                    if bytes[1] != b'.' {
+                        snapshot.unstaged.push(path.to_owned());
+                    }
+                }
+            }
+            continue;
+        }
+        if record.starts_with(b"2 ") {
+            let line = String::from_utf8_lossy(record);
+            let mut parts = line.splitn(10, ' ');
+            let _tag = parts.next();
+            let xy = parts.next().unwrap_or("");
+            for _ in 0..7 {
+                let _ = parts.next();
+            }
+            if let Some(path) = parts.next() {
+                let bytes = xy.as_bytes();
+                if bytes.len() == 2 {
+                    if bytes[0] != b'.' {
+                        snapshot.staged.push(path.to_owned());
+                    }
+                    if bytes[1] != b'.' {
+                        snapshot.unstaged.push(path.to_owned());
+                    }
+                }
+            }
+            // Porcelain v2 `-z` appends `<origPath>` as the next NUL record for type `2`.
+            let _ = records.next();
+            continue;
+        }
+        if record.starts_with(b"u ") {
+            let line = String::from_utf8_lossy(record);
+            let mut parts = line.splitn(11, ' ');
+            let _tag = parts.next();
+            let xy = parts.next().unwrap_or("");
+            for _ in 0..8 {
+                let _ = parts.next();
+            }
+            if let Some(path) = parts.next() {
+                snapshot.unmerged.push(GitStatusEntry {
+                    path: path.to_owned(),
+                    status: xy.to_owned(),
+                });
+            }
+        }
+    }
+
+    snapshot.staged.sort();
+    snapshot.unstaged.sort();
+    snapshot.untracked.sort();
+    snapshot.unmerged.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.status.cmp(&b.status)));
+    snapshot
+}
+
+fn parse_git_status_porcelain_z(raw: &[u8]) -> GitStatusSnapshot {
+    let detailed = parse_git_status_porcelain_z_detailed(raw);
+    GitStatusSnapshot {
+        branch: detailed.branch,
+        staged: detailed.staged,
+        unstaged: detailed.unstaged,
+        untracked: detailed.untracked,
+        is_git_repo: detailed.is_git_repo,
+    }
+}
+
+fn parse_branch_header_detailed(header: &str) -> (Option<String>, Option<String>, usize, usize, bool) {
     let trimmed = header.trim();
     if trimmed.starts_with("HEAD (no branch)") || trimmed.is_empty() {
-        return None;
+        return (None, None, 0, 0, false);
     }
     if let Some(branch) = trimmed.strip_prefix("No commits yet on ") {
-        return Some(branch.trim().to_owned());
+        return (Some(branch.trim().to_owned()), None, 0, 0, false);
     }
     if let Some(branch) = trimmed.strip_prefix("Initial commit on ") {
-        return Some(branch.trim().to_owned());
+        return (Some(branch.trim().to_owned()), None, 0, 0, false);
     }
-    let before_upstream = trimmed.split("...").next().unwrap_or(trimmed);
-    let before_ahead = before_upstream
-        .split(" [")
-        .next()
-        .unwrap_or(before_upstream);
-    let clean = before_ahead.trim();
-    if clean.is_empty() {
-        None
+    let (ahead, behind, gone) = if let Some(bracket_start) = trimmed.rfind(" [") {
+        parse_track_counts(&trimmed[bracket_start + 1..])
     } else {
-        Some(clean.to_owned())
+        (0, 0, false)
+    };
+    let head_part = trimmed
+        .rfind(" [")
+        .map(|idx| &trimmed[..idx])
+        .unwrap_or(trimmed);
+    let (branch, upstream) = if let Some((b, u)) = head_part.split_once("...") {
+        (
+            Some(b.trim().to_owned()).filter(|s| !s.is_empty()),
+            Some(u.trim().to_owned()).filter(|s| !s.is_empty()),
+        )
+    } else {
+        (
+            Some(head_part.trim().to_owned()).filter(|s| !s.is_empty()),
+            None,
+        )
+    };
+    (branch, upstream, ahead, behind, gone)
+}
+
+fn parse_track_counts(track: &str) -> (usize, usize, bool) {
+    let inner = track
+        .trim()
+        .strip_prefix('[')
+        .unwrap_or(track.trim())
+        .strip_suffix(']')
+        .unwrap_or(track.trim());
+    let mut ahead = 0usize;
+    let mut behind = 0usize;
+    let mut gone = false;
+    for part in inner.split(',') {
+        let p = part.trim();
+        if let Some(num) = p.strip_prefix("ahead ") {
+            if let Ok(n) = num.trim().parse::<usize>() {
+                ahead = n;
+            }
+        } else if let Some(num) = p.strip_prefix("behind ") {
+            if let Ok(n) = num.trim().parse::<usize>() {
+                behind = n;
+            }
+        } else if p == "gone" {
+            gone = true;
+        }
     }
+    (ahead, behind, gone)
 }
 
 fn parse_worktree_porcelain(raw: &str) -> Vec<WorktreeInfo> {

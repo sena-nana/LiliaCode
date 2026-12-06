@@ -1,5 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lilia_platform::credential::{
     DEFAULT_CREDENTIAL_SERVICE, delete_secret, read_secret, store_secret,
@@ -27,6 +31,12 @@ pub enum McpConfigScope {
 /// Resolves secret authentication tokens referenced by `auth_credential_key`.
 pub trait McpCredentialResolver: Send + Sync {
     fn read_secret(&self, credential_key: &str) -> Result<Option<String>, McpError>;
+
+    fn store_secret(&self, _credential_key: &str, _secret: &str) -> Result<(), McpError> {
+        Err(McpError::Credential(
+            "MCP credential resolver does not support storing secrets".into(),
+        ))
+    }
 }
 
 /// Production credential resolver backed by the OS keyring (`lilia-platform::credential`).
@@ -37,12 +47,16 @@ impl McpCredentialResolver for KeyringCredentialResolver {
     fn read_secret(&self, credential_key: &str) -> Result<Option<String>, McpError> {
         read_server_auth_token(credential_key)
     }
+
+    fn store_secret(&self, credential_key: &str, secret: &str) -> Result<(), McpError> {
+        store_server_auth_token(credential_key, secret)
+    }
 }
 
 /// In-memory credential resolver for tests or explicit host injection.
 #[derive(Clone, Debug, Default)]
 pub struct InMemoryCredentialResolver {
-    secrets: BTreeMap<String, String>,
+    secrets: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl InMemoryCredentialResolver {
@@ -50,15 +64,43 @@ impl InMemoryCredentialResolver {
         Self::default()
     }
 
-    pub fn with_secret(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.secrets.insert(key.into(), value.into());
+    pub fn with_secret(self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        if let Ok(mut guard) = self.secrets.lock() {
+            guard.insert(key.into(), value.into());
+        }
         self
+    }
+
+    pub fn get_secret(&self, key: &str) -> Option<String> {
+        self.secrets
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(key).cloned())
     }
 }
 
 impl McpCredentialResolver for InMemoryCredentialResolver {
     fn read_secret(&self, credential_key: &str) -> Result<Option<String>, McpError> {
-        Ok(self.secrets.get(credential_key).cloned())
+        Ok(self
+            .secrets
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(credential_key).cloned()))
+    }
+
+    fn store_secret(&self, credential_key: &str, secret: &str) -> Result<(), McpError> {
+        validate_credential_key(credential_key)?;
+        if secret.trim().is_empty() {
+            return Err(McpError::Credential(
+                "MCP auth secret must not be empty".into(),
+            ));
+        }
+        let mut guard = self
+            .secrets
+            .lock()
+            .map_err(|_| McpError::Credential("in-memory credential mutex poisoned".into()))?;
+        guard.insert(credential_key.to_owned(), secret.to_owned());
+        Ok(())
     }
 }
 
@@ -80,6 +122,633 @@ pub fn read_server_auth_token(credential_key: &str) -> Result<Option<String>, Mc
 pub fn delete_server_auth_token(credential_key: &str) -> Result<(), McpError> {
     validate_credential_key(credential_key)?;
     delete_secret(credential_key).map_err(|err| McpError::Credential(err.to_string()))
+}
+
+/// OAuth 2.0 / PKCE metadata attached to an HTTP/SSE MCP server configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthConfig {
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    #[serde(default = "default_true")]
+    pub use_pkce: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+    /// Keyring key storing serialized [`McpOAuthTokenSet`] JSON (never stored in `mcp.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_credential_key: Option<String>,
+    /// Optional separate keyring key for a refresh token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_credential_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+}
+
+/// OAuth token payload stored in the OS keyring (referenced by `token_credential_key`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthTokenSet {
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+pub fn store_oauth_tokens(
+    credential_key: &str,
+    tokens: &McpOAuthTokenSet,
+) -> Result<(), McpError> {
+    validate_credential_key(credential_key)?;
+    if tokens.access_token.trim().is_empty() {
+        return Err(McpError::Credential(
+            "MCP OAuth access_token must not be empty".into(),
+        ));
+    }
+    let encoded = serde_json::to_string(tokens)?;
+    store_secret(credential_key, &encoded).map_err(|err| McpError::Credential(err.to_string()))
+}
+
+pub fn read_oauth_tokens(credential_key: &str) -> Result<Option<McpOAuthTokenSet>, McpError> {
+    validate_credential_key(credential_key)?;
+    let Some(raw) =
+        read_secret(credential_key).map_err(|err| McpError::Credential(err.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        let parsed: McpOAuthTokenSet = serde_json::from_str(trimmed).map_err(|err| {
+            McpError::Credential(format!(
+                "invalid MCP OAuth token JSON in keyring `{credential_key}`: {err}"
+            ))
+        })?;
+        Ok(Some(parsed))
+    } else {
+        Ok(Some(McpOAuthTokenSet {
+            access_token: trimmed.to_owned(),
+            refresh_token: None,
+            token_type: Some("Bearer".to_owned()),
+            expires_at_unix_ms: None,
+            scope: None,
+        }))
+    }
+}
+
+pub fn delete_oauth_tokens(credential_key: &str) -> Result<(), McpError> {
+    delete_server_auth_token(credential_key)
+}
+
+/// Computes RFC 7636 S256 PKCE `code_challenge` (`BASE64URL-ENCODE(SHA256(ASCII(verifier)))`).
+pub fn generate_pkce_challenge(verifier: &str) -> String {
+    let digest = sha256_bytes(verifier.as_bytes());
+    base64url_encode_no_pad(&digest)
+}
+
+/// Builds an OAuth 2.0 authorization URL with optional PKCE parameters.
+pub fn build_oauth_authorize_url(
+    oauth: &McpOAuthConfig,
+    state: &str,
+    code_challenge: Option<&str>,
+) -> Result<String, McpError> {
+    let auth_url = oauth
+        .auth_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| McpError::InvalidConfig("OAuth `auth_url` must be configured".into()))?;
+    let mut url = Url::parse(auth_url).map_err(|err| {
+        McpError::InvalidConfig(format!("invalid OAuth auth_url `{auth_url}`: {err}"))
+    })?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("response_type", "code");
+        pairs.append_pair("client_id", oauth.client_id.trim());
+        if let Some(redirect) = oauth.redirect_uri.as_deref().filter(|s| !s.trim().is_empty()) {
+            pairs.append_pair("redirect_uri", redirect.trim());
+        }
+        if !oauth.scopes.is_empty() {
+            pairs.append_pair("scope", &oauth.scopes.join(" "));
+        }
+        if !state.trim().is_empty() {
+            pairs.append_pair("state", state.trim());
+        }
+        if oauth.use_pkce
+            && let Some(challenge) = code_challenge.filter(|c| !c.trim().is_empty())
+        {
+            pairs.append_pair("code_challenge", challenge.trim());
+            pairs.append_pair("code_challenge_method", "S256");
+        }
+    }
+    Ok(url.into())
+}
+
+/// Refreshes an OAuth token set via `grant_type=refresh_token` when expired (or within 30s).
+pub fn refresh_oauth_token_if_needed(
+    oauth: &McpOAuthConfig,
+    current: McpOAuthTokenSet,
+    now_unix_ms: u64,
+    refresh_override: Option<&str>,
+) -> Result<(McpOAuthTokenSet, bool), McpError> {
+    const EXPIRY_SKEW_MS: u64 = 30_000;
+    let expires_at = current.expires_at_unix_ms.or(oauth.expires_at_unix_ms);
+    let is_expired = expires_at.is_some_and(|exp| now_unix_ms.saturating_add(EXPIRY_SKEW_MS) >= exp);
+    if !is_expired {
+        return Ok((current, false));
+    }
+    let refresh_token = current
+        .refresh_token
+        .as_deref()
+        .or(refresh_override)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            McpError::Credential("MCP OAuth access token expired and no refresh_token available".into())
+        })?
+        .to_owned();
+    let token_url = oauth
+        .token_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            McpError::InvalidConfig("MCP OAuth `token_url` is required to refresh expired token".into())
+        })?;
+    let refreshed = exchange_refresh_token(
+        token_url,
+        oauth.client_id.trim(),
+        &refresh_token,
+        &oauth.scopes,
+        now_unix_ms,
+    )?;
+    Ok((refreshed, true))
+}
+
+/// Persists an OAuth token set through the active [`McpCredentialResolver`], updating
+/// both `token_credential_key` and optional `refresh_credential_key`.
+pub fn persist_oauth_tokens(
+    oauth: &McpOAuthConfig,
+    token_key: &str,
+    tokens: &McpOAuthTokenSet,
+    credentials: &dyn McpCredentialResolver,
+) -> Result<(), McpError> {
+    validate_credential_key(token_key)?;
+    if tokens.access_token.trim().is_empty() {
+        return Err(McpError::Credential(
+            "MCP OAuth access_token must not be empty".into(),
+        ));
+    }
+    let encoded = serde_json::to_string(tokens)?;
+    credentials.store_secret(token_key, &encoded)?;
+    if let Some(refresh_key) = oauth
+        .refresh_credential_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(refresh_token) = tokens
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        validate_credential_key(refresh_key)?;
+        credentials.store_secret(refresh_key, refresh_token)?;
+    }
+    Ok(())
+}
+
+/// Resolves an active OAuth token set from the credential resolver, refreshing and persisting if expired.
+pub fn resolve_oauth_token_set(
+    oauth: &McpOAuthConfig,
+    credentials: &dyn McpCredentialResolver,
+    now_unix_ms: u64,
+) -> Result<Option<McpOAuthTokenSet>, McpError> {
+    let Some(token_key) = oauth
+        .token_credential_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let Some(raw) = credentials.read_secret(token_key)? else {
+        return Ok(None);
+    };
+    let parsed: McpOAuthTokenSet = if raw.trim().starts_with('{') {
+        serde_json::from_str(raw.trim()).map_err(|err| {
+            McpError::Credential(format!("invalid MCP OAuth token payload: {err}"))
+        })?
+    } else {
+        McpOAuthTokenSet {
+            access_token: raw.trim().to_owned(),
+            refresh_token: None,
+            token_type: Some("Bearer".to_owned()),
+            expires_at_unix_ms: oauth.expires_at_unix_ms,
+            scope: None,
+        }
+    };
+    let refresh_override = oauth
+        .refresh_credential_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|k| credentials.read_secret(k).ok().flatten());
+    let (resolved, did_refresh) =
+        refresh_oauth_token_if_needed(oauth, parsed, now_unix_ms, refresh_override.as_deref())?;
+    if did_refresh {
+        persist_oauth_tokens(oauth, token_key, &resolved, credentials)?;
+    }
+    Ok(Some(resolved))
+}
+
+/// Resolves an active OAuth access token from the credential resolver, refreshing and persisting if expired.
+pub fn resolve_oauth_access_token(
+    oauth: &McpOAuthConfig,
+    credentials: &dyn McpCredentialResolver,
+    now_unix_ms: u64,
+) -> Result<Option<String>, McpError> {
+    Ok(resolve_oauth_token_set(oauth, credentials, now_unix_ms)?.map(|set| set.access_token))
+}
+
+/// Exchanges an OAuth 2.1 authorization code (with optional PKCE `code_verifier`) at `token_url`.
+pub fn exchange_oauth_authorization_code(
+    oauth: &McpOAuthConfig,
+    code: &str,
+    code_verifier: Option<&str>,
+    redirect_uri_override: Option<&str>,
+    now_unix_ms: u64,
+) -> Result<McpOAuthTokenSet, McpError> {
+    let token_url = oauth
+        .token_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            McpError::InvalidConfig(
+                "MCP OAuth `token_url` is required to exchange authorization code".into(),
+            )
+        })?;
+    let client_id = oauth.client_id.trim();
+    if client_id.is_empty() {
+        return Err(McpError::InvalidConfig(
+            "MCP OAuth `client_id` must not be empty".into(),
+        ));
+    }
+    let clean_code = code.trim();
+    if clean_code.is_empty() {
+        return Err(McpError::Credential(
+            "MCP OAuth authorization `code` must not be empty".into(),
+        ));
+    }
+    let verifier = code_verifier.map(str::trim).filter(|s| !s.is_empty());
+    if oauth.use_pkce && verifier.is_none() {
+        return Err(McpError::InvalidConfig(
+            "MCP OAuth PKCE `code_verifier` is required".into(),
+        ));
+    }
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|err| McpError::Transport(format!("failed building OAuth HTTP client: {err}")))?;
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.append_pair("grant_type", "authorization_code");
+    serializer.append_pair("client_id", client_id);
+    serializer.append_pair("code", clean_code);
+    if let Some(redirect_uri) = redirect_uri_override
+        .or(oauth.redirect_uri.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        serializer.append_pair("redirect_uri", redirect_uri);
+    }
+    if oauth.use_pkce
+        && let Some(v) = verifier
+    {
+        serializer.append_pair("code_verifier", v);
+    }
+    let body = serializer.finish();
+    let resp = client
+        .post(token_url)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(body)
+        .send()
+        .map_err(|err| {
+            McpError::Transport(format!("OAuth authorization_code request failed: {err}"))
+        })?;
+    let status = resp.status();
+    let payload: serde_json::Value = resp.json().map_err(|err| {
+        McpError::Protocol(format!(
+            "invalid JSON from OAuth token endpoint (status={}): {err}",
+            status.as_u16()
+        ))
+    })?;
+    parse_oauth_token_response(status, &payload, None, now_unix_ms, "authorization_code")
+}
+
+/// Runs a real loopback `127.0.0.1:0` OAuth 2.1 PKCE login flow, exchanging the callback code
+/// and persisting tokens under `mcp.oauth.<server>` (or `oauth.token_credential_key`).
+pub fn run_oauth_pkce_login<F>(
+    server_name: &str,
+    oauth: &McpOAuthConfig,
+    credentials: &dyn McpCredentialResolver,
+    timeout: Duration,
+    open_authorize_url: F,
+) -> Result<McpOAuthTokenSet, McpError>
+where
+    F: FnOnce(&str) -> Result<(), McpError>,
+{
+    let clean_server = server_name.trim();
+    validate_server_name(clean_server)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|err| {
+        McpError::Transport(format!("failed binding OAuth loopback callback: {err}"))
+    })?;
+    let addr = listener.local_addr().map_err(|err| {
+        McpError::Transport(format!("failed reading OAuth loopback address: {err}"))
+    })?;
+    listener.set_nonblocking(true).map_err(|err| {
+        McpError::Transport(format!(
+            "failed configuring OAuth loopback listener: {err}"
+        ))
+    })?;
+
+    let callback_path = oauth
+        .redirect_uri
+        .as_deref()
+        .and_then(|u| Url::parse(u).ok())
+        .map(|u| u.path().to_owned())
+        .filter(|p| !p.is_empty() && p != "/")
+        .unwrap_or_else(|| "/callback".to_owned());
+    let redirect_uri = format!("http://127.0.0.1:{}{}", addr.port(), callback_path);
+
+    let state = random_base64url_token(16);
+    let verifier = oauth.use_pkce.then(|| random_base64url_token(32));
+    let challenge = verifier.as_deref().map(generate_pkce_challenge);
+
+    let mut effective_oauth = oauth.clone();
+    effective_oauth.redirect_uri = Some(redirect_uri.clone());
+    let authorize_url = build_oauth_authorize_url(&effective_oauth, &state, challenge.as_deref())?;
+    open_authorize_url(&authorize_url)?;
+
+    let deadline = Instant::now() + timeout;
+    let code = loop {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let Some(target) = read_http_request_target(&mut stream) else {
+                    continue;
+                };
+                if target.starts_with("/favicon.ico") {
+                    let _ = write_http_html_response(&mut stream, "404 Not Found", "Not found");
+                    continue;
+                }
+                let parsed_url = Url::parse(&format!("http://127.0.0.1{target}")).map_err(|err| {
+                    McpError::Protocol(format!("invalid OAuth callback request URI: {err}"))
+                })?;
+                if parsed_url.path() != callback_path {
+                    let _ = write_http_html_response(&mut stream, "404 Not Found", "Not found");
+                    continue;
+                }
+                let params: BTreeMap<String, String> = parsed_url
+                    .query_pairs()
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                if let Some(err_code) = params.get("error") {
+                    let desc = params
+                        .get("error_description")
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let _ = write_http_html_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "OAuth authorization failed. You may close this window.",
+                    );
+                    return Err(McpError::Credential(format!(
+                        "OAuth authorization error `{err_code}`: {desc}"
+                    )));
+                }
+                let returned_state = params.get("state").map(String::as_str).unwrap_or("");
+                if returned_state != state {
+                    let _ = write_http_html_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "Invalid OAuth state parameter.",
+                    );
+                    return Err(McpError::Credential("OAuth callback state mismatch".into()));
+                }
+                let Some(auth_code) = params
+                    .get("code")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                else {
+                    let _ = write_http_html_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "Missing OAuth authorization code.",
+                    );
+                    return Err(McpError::Credential(
+                        "OAuth callback missing authorization `code`".into(),
+                    ));
+                };
+                let _ = write_http_html_response(
+                    &mut stream,
+                    "200 OK",
+                    "Authentication complete. You may close this window.",
+                );
+                break auth_code;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(McpError::Timeout {
+                        operation: "oauth/pkce_callback".into(),
+                        timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                return Err(McpError::Transport(format!(
+                    "OAuth loopback callback accept failed: {err}"
+                )));
+            }
+        }
+    };
+
+    let now_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let tokens = exchange_oauth_authorization_code(
+        &effective_oauth,
+        &code,
+        verifier.as_deref(),
+        Some(&redirect_uri),
+        now_unix_ms,
+    )?;
+
+    let token_key = oauth
+        .token_credential_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("mcp.oauth.{clean_server}"));
+    persist_oauth_tokens(oauth, &token_key, &tokens, credentials)?;
+    Ok(tokens)
+}
+
+fn exchange_refresh_token(
+    token_url: &str,
+    client_id: &str,
+    refresh_token: &str,
+    scopes: &[String],
+    now_unix_ms: u64,
+) -> Result<McpOAuthTokenSet, McpError> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|err| McpError::Transport(format!("failed building OAuth HTTP client: {err}")))?;
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.append_pair("grant_type", "refresh_token");
+    serializer.append_pair("client_id", client_id);
+    serializer.append_pair("refresh_token", refresh_token);
+    if !scopes.is_empty() {
+        serializer.append_pair("scope", &scopes.join(" "));
+    }
+    let body = serializer.finish();
+    let resp = client
+        .post(token_url)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(body)
+        .send()
+        .map_err(|err| McpError::Transport(format!("OAuth token refresh request failed: {err}")))?;
+    let status = resp.status();
+    let payload: serde_json::Value = resp.json().map_err(|err| {
+        McpError::Protocol(format!(
+            "invalid JSON from OAuth token endpoint (status={}): {err}",
+            status.as_u16()
+        ))
+    })?;
+    parse_oauth_token_response(status, &payload, Some(refresh_token), now_unix_ms, "refresh")
+}
+
+fn parse_oauth_token_response(
+    status: reqwest::StatusCode,
+    payload: &serde_json::Value,
+    fallback_refresh_token: Option<&str>,
+    now_unix_ms: u64,
+    context: &str,
+) -> Result<McpOAuthTokenSet, McpError> {
+    if !status.is_success() {
+        return Err(McpError::Credential(format!(
+            "OAuth token {context} failed with HTTP {}: {payload}",
+            status.as_u16()
+        )));
+    }
+    let access_token = payload
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            McpError::Protocol(format!("OAuth {context} response missing `access_token`"))
+        })?
+        .to_owned();
+    let new_refresh = payload
+        .get("refresh_token")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback_refresh_token.map(str::to_owned));
+    let expires_at_unix_ms = payload
+        .get("expires_in")
+        .and_then(serde_json::Value::as_u64)
+        .map(|secs| now_unix_ms.saturating_add(secs.saturating_mul(1_000)));
+    Ok(McpOAuthTokenSet {
+        access_token,
+        refresh_token: new_refresh,
+        token_type: payload
+            .get("token_type")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        expires_at_unix_ms,
+        scope: payload
+            .get("scope")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
+fn random_base64url_token(byte_len: usize) -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut out = Vec::with_capacity(byte_len);
+    let mut counter = 0u64;
+    while out.len() < byte_len {
+        let state = RandomState::new();
+        let mut hasher = state.build_hasher();
+        hasher.write_u64(counter);
+        if let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            hasher.write_u128(dur.as_nanos());
+        }
+        let digest = sha256_bytes(&hasher.finish().to_le_bytes());
+        out.extend_from_slice(&digest);
+        counter = counter.wrapping_add(1);
+    }
+    out.truncate(byte_len);
+    base64url_encode_no_pad(&out)
+}
+
+fn read_http_request_target(stream: &mut std::net::TcpStream) -> Option<String> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).ok()? == 0 {
+        return None;
+    }
+    let mut parts = request_line.split_whitespace();
+    let _method = parts.next()?;
+    let target = parts.next()?.to_owned();
+    // Drain headers cleanly before replying.
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if line.trim().is_empty() => break,
+            Ok(_) => {}
+        }
+    }
+    Some(target)
+}
+
+fn write_http_html_response(
+    stream: &mut std::net::TcpStream,
+    status: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    let body = format!("<!doctype html><html><body><p>{message}</p></body></html>");
+    let raw = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(raw.as_bytes())?;
+    stream.flush()
 }
 
 /// Transport definition for an MCP server.
@@ -123,6 +792,10 @@ pub struct McpServerConfig {
     pub scope: McpConfigScope,
     #[serde(default, skip_serializing_if = "is_false")]
     pub legacy_sse: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<McpOAuthConfig>,
 }
 
 impl McpServerConfig {
@@ -140,6 +813,8 @@ impl McpServerConfig {
             requires_approval: true,
             scope: McpConfigScope::Global,
             legacy_sse: false,
+            source_path: None,
+            oauth: None,
         }
     }
 
@@ -158,6 +833,8 @@ impl McpServerConfig {
             requires_approval: true,
             scope: McpConfigScope::Global,
             legacy_sse: false,
+            source_path: None,
+            oauth: None,
         }
     }
 
@@ -222,7 +899,8 @@ impl McpServerConfig {
                 ..
             } => {
                 *url = url.trim().to_owned();
-                let parsed = Url::parse(url).map_err(|err| {
+                let validation_url = sanitize_url_for_validation(url);
+                let parsed = Url::parse(&validation_url).map_err(|err| {
                     McpError::InvalidConfig(format!(
                         "MCP HTTP server `{}` has invalid url `{url}`: {err}",
                         self.name
@@ -259,9 +937,11 @@ impl McpServerConfig {
 struct McpConfigFile {
     #[serde(rename = "mcpServers", default)]
     mcp_servers: BTreeMap<String, McpServerDiskEntry>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 struct McpServerDiskEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transport: Option<String>,
@@ -283,12 +963,77 @@ struct McpServerDiskEntry {
     auth_header: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auth_scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oauth: Option<McpOAuthConfig>,
     #[serde(default = "default_true")]
     enabled: bool,
     #[serde(default = "default_timeout_ms")]
     timeout_ms: u64,
     #[serde(default = "default_true")]
     requires_approval: bool,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for McpServerDiskEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+
+        fn take_opt<T: serde::de::DeserializeOwned, E: serde::de::Error>(
+            map: &mut serde_json::Map<String, serde_json::Value>,
+            key: &str,
+        ) -> Result<Option<T>, E> {
+            let Some(val) = map.remove(key) else {
+                return Ok(None);
+            };
+            if val.is_null() {
+                return Ok(None);
+            }
+            serde_json::from_value(val).map(Some).map_err(E::custom)
+        }
+
+        let transport_field: Option<String> = take_opt(&mut map, "transport")?;
+        let type_field: Option<String> = take_opt(&mut map, "type")?;
+        let transport = transport_field
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| type_field.filter(|s| !s.trim().is_empty()));
+
+        let command = take_opt(&mut map, "command")?;
+        let args = take_opt(&mut map, "args")?.unwrap_or_default();
+        let env = take_opt(&mut map, "env")?.unwrap_or_default();
+        let cwd = take_opt(&mut map, "cwd")?;
+        let url = take_opt(&mut map, "url")?;
+        let headers = take_opt(&mut map, "headers")?.unwrap_or_default();
+        let auth_credential_key = take_opt(&mut map, "auth_credential_key")?;
+        let auth_header = take_opt(&mut map, "auth_header")?;
+        let auth_scheme = take_opt(&mut map, "auth_scheme")?;
+        let oauth = take_opt(&mut map, "oauth")?;
+        let enabled = take_opt(&mut map, "enabled")?.unwrap_or(true);
+        let timeout_ms = take_opt(&mut map, "timeout_ms")?.unwrap_or(DEFAULT_MCP_TIMEOUT_MS);
+        let requires_approval = take_opt(&mut map, "requires_approval")?.unwrap_or(true);
+        let extra = map.into_iter().collect();
+
+        Ok(Self {
+            transport,
+            command,
+            args,
+            env,
+            cwd,
+            url,
+            headers,
+            auth_credential_key,
+            auth_header,
+            auth_scheme,
+            oauth,
+            enabled,
+            timeout_ms,
+            requires_approval,
+            extra,
+        })
+    }
 }
 
 impl McpServerDiskEntry {
@@ -310,9 +1055,11 @@ impl McpServerDiskEntry {
                 auth_credential_key: None,
                 auth_header: None,
                 auth_scheme: None,
+                oauth: config.oauth.clone(),
                 enabled: config.enabled,
                 timeout_ms: config.timeout_ms,
                 requires_approval: config.requires_approval,
+                extra: BTreeMap::new(),
             },
             McpTransportConfig::Http {
                 url,
@@ -331,14 +1078,21 @@ impl McpServerDiskEntry {
                 auth_credential_key: auth_credential_key.clone(),
                 auth_header: auth_header.clone(),
                 auth_scheme: auth_scheme.clone(),
+                oauth: config.oauth.clone(),
                 enabled: config.enabled,
                 timeout_ms: config.timeout_ms,
                 requires_approval: config.requires_approval,
+                extra: BTreeMap::new(),
             },
         }
     }
 
-    fn into_config(self, name: String, scope: McpConfigScope) -> Result<McpServerConfig, McpError> {
+    fn into_config(
+        self,
+        name: String,
+        scope: McpConfigScope,
+        source_path: Option<PathBuf>,
+    ) -> Result<McpServerConfig, McpError> {
         let inferred = self
             .transport
             .as_deref()
@@ -346,25 +1100,24 @@ impl McpServerDiskEntry {
         let is_legacy_sse = matches!(inferred.as_deref(), Some("sse"));
         let transport = match inferred.as_deref() {
             Some("stdio") | None if self.command.is_some() => McpTransportConfig::Stdio {
-                command: expand_env_vars(&self.command.unwrap_or_default()),
-                args: self.args.into_iter().map(|a| expand_env_vars(&a)).collect(),
-                env: self
-                    .env
-                    .into_iter()
-                    .map(|(k, v)| (k, expand_env_vars(&v)))
-                    .collect(),
+                command: self.command.unwrap_or_default(),
+                args: self.args,
+                env: self.env,
                 cwd: self.cwd,
             },
-            Some("http" | "sse" | "streamable_http" | "streamable-http") | None
+            Some(
+                "http"
+                | "sse"
+                | "streamable_http"
+                | "streamable-http"
+                | "streamablehttp",
+            )
+            | None
                 if self.url.is_some() =>
             {
                 McpTransportConfig::Http {
-                    url: expand_env_vars(&self.url.unwrap_or_default()),
-                    headers: self
-                        .headers
-                        .into_iter()
-                        .map(|(k, v)| (k, expand_env_vars(&v)))
-                        .collect(),
+                    url: self.url.unwrap_or_default(),
+                    headers: self.headers,
                     auth_credential_key: self.auth_credential_key,
                     auth_header: self.auth_header,
                     auth_scheme: self.auth_scheme,
@@ -389,6 +1142,8 @@ impl McpServerDiskEntry {
             requires_approval: self.requires_approval,
             scope,
             legacy_sse: is_legacy_sse,
+            source_path,
+            oauth: self.oauth,
         }
         .normalized()
     }
@@ -481,17 +1236,31 @@ impl McpConfigStore {
         {
             let file = read_config_file(&ws_mcp_json)?;
             for (name, entry) in file.mcp_servers {
-                let cfg = entry.into_config(name, scope)?;
+                let cfg = entry.into_config(name, scope, Some(ws_mcp_json.clone()))?;
                 merged.insert(cfg.name.clone(), cfg);
             }
         }
         let path = self.path_for_scope(scope)?;
         let file = read_config_file(&path)?;
         for (name, entry) in file.mcp_servers {
-            let cfg = entry.into_config(name, scope)?;
+            let cfg = entry.into_config(name, scope, Some(path.clone()))?;
             merged.insert(cfg.name.clone(), cfg);
         }
         Ok(merged.into_values().collect())
+    }
+
+    fn candidate_paths_for_scope(&self, scope: McpConfigScope) -> Result<Vec<PathBuf>, McpError> {
+        match scope {
+            McpConfigScope::Global => Ok(vec![self.global_config_path()]),
+            McpConfigScope::Project => {
+                let primary = self.path_for_scope(McpConfigScope::Project)?;
+                let mut paths = vec![primary];
+                if let Some(ws_mcp) = self.workspace_mcp_json_path() {
+                    paths.push(ws_mcp);
+                }
+                Ok(paths)
+            }
+        }
     }
 
     /// Adds or updates a server entry in the specified scope and returns the updated merged list.
@@ -502,49 +1271,382 @@ impl McpConfigStore {
     ) -> Result<Vec<McpServerConfig>, McpError> {
         server.scope = scope;
         let server = server.normalized()?;
-        let path = self.path_for_scope(scope)?;
+        let valid_paths = self.candidate_paths_for_scope(scope)?;
+        let path = server
+            .source_path
+            .as_ref()
+            .filter(|p| valid_paths.iter().any(|candidate| candidate == *p))
+            .cloned()
+            .or_else(|| {
+                valid_paths
+                    .iter()
+                    .find(|candidate| {
+                        candidate.exists()
+                            && read_config_file(candidate)
+                                .ok()
+                                .is_some_and(|f| f.mcp_servers.contains_key(&server.name))
+                    })
+                    .cloned()
+            })
+            .unwrap_or_else(|| valid_paths.into_iter().next().expect("non-empty scope paths"));
         let mut file = read_config_file(&path)?;
-        file.mcp_servers.insert(
-            server.name.clone(),
-            McpServerDiskEntry::from_config(&server),
-        );
+        let existing_extra = file
+            .mcp_servers
+            .get(&server.name)
+            .map(|existing| existing.extra.clone())
+            .unwrap_or_default();
+        let mut entry = McpServerDiskEntry::from_config(&server);
+        entry.extra = existing_extra;
+        file.mcp_servers.insert(server.name.clone(), entry);
         write_config_file(&path, &file)?;
         self.load_merged()
     }
 
-    /// Removes a server entry from the specified scope. Returns `true` if removed.
+    /// Removes a server entry from its defining file in the specified scope. Returns `true` if removed.
     pub fn remove_server(&self, scope: McpConfigScope, name: &str) -> Result<bool, McpError> {
-        let path = self.path_for_scope(scope)?;
-        if !path.exists() {
-            return Ok(false);
+        let key = name.trim();
+        let mut any_removed = false;
+        for path in self.candidate_paths_for_scope(scope)? {
+            if !path.exists() {
+                continue;
+            }
+            let mut file = read_config_file(&path)?;
+            if file.mcp_servers.remove(key).is_some() {
+                write_config_file(&path, &file)?;
+                any_removed = true;
+            }
         }
-        let mut file = read_config_file(&path)?;
-        let removed = file.mcp_servers.remove(name.trim()).is_some();
-        if removed {
-            write_config_file(&path, &file)?;
-        }
-        Ok(removed)
+        Ok(any_removed)
     }
 
-    /// Enables or disables a server in the specified scope.
+    /// Enables or disables a server in its defining file within the specified scope.
     pub fn set_server_enabled(
         &self,
         scope: McpConfigScope,
         name: &str,
         enabled: bool,
     ) -> Result<McpServerConfig, McpError> {
-        let path = self.path_for_scope(scope)?;
-        let mut file = read_config_file(&path)?;
         let key = name.trim();
-        let entry = file
-            .mcp_servers
-            .get_mut(key)
-            .ok_or_else(|| McpError::ServerNotFound(key.to_owned()))?;
-        entry.enabled = enabled;
-        let updated = entry.clone().into_config(key.to_owned(), scope)?;
-        write_config_file(&path, &file)?;
-        Ok(updated)
+        for path in self.candidate_paths_for_scope(scope)? {
+            if !path.exists() {
+                continue;
+            }
+            let mut file = read_config_file(&path)?;
+            if let Some(entry) = file.mcp_servers.get_mut(key) {
+                entry.enabled = enabled;
+                let updated = entry
+                    .clone()
+                    .into_config(key.to_owned(), scope, Some(path.clone()))?;
+                write_config_file(&path, &file)?;
+                return Ok(updated);
+            }
+        }
+        Err(McpError::ServerNotFound(key.to_owned()))
     }
+
+    /// Imports servers from a Claude Desktop `claude_desktop_config.json` file into `scope`
+    /// without overwriting existing server definitions, migrating secret-looking env keys safely.
+    pub fn import_claude_desktop_config(
+        &self,
+        path: &Path,
+        scope: McpConfigScope,
+    ) -> Result<Vec<McpServerConfig>, McpError> {
+        let report = self.import_claude_desktop_config_with_options(
+            path,
+            scope,
+            ClaudeImportOptions::default(),
+            &KeyringCredentialResolver,
+        )?;
+        Ok(report.imported)
+    }
+
+    /// Imports servers from a Claude Desktop config with explicit collision/secret-migration options
+    /// and a full per-server [`ClaudeImportReport`].
+    pub fn import_claude_desktop_config_with_options(
+        &self,
+        path: &Path,
+        scope: McpConfigScope,
+        options: ClaudeImportOptions,
+        credentials: &dyn McpCredentialResolver,
+    ) -> Result<ClaudeImportReport, McpError> {
+        let mut parsed_report = parse_claude_desktop_config_raw(path)?;
+        let existing_names: BTreeSet<String> = self
+            .load_scope(scope)?
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+
+        let mut report = ClaudeImportReport {
+            imported: Vec::new(),
+            skipped: parsed_report.skipped,
+            warnings: parsed_report.warnings,
+        };
+
+        for mut server in parsed_report.imported.drain(..) {
+            if !options.overwrite && existing_names.contains(&server.name) {
+                report.warnings.push(format!(
+                    "skipped MCP server `{}`: already exists in {:?} scope",
+                    server.name, scope
+                ));
+                report.skipped.push(server.name);
+                continue;
+            }
+            if options.migrate_secrets {
+                migrate_server_secrets(
+                    &mut server,
+                    Some(credentials),
+                    &mut report.warnings,
+                );
+            }
+            server.scope = scope;
+            server.source_path = None;
+            let name = server.name.clone();
+            let merged = self.upsert_server(scope, server)?;
+            if let Some(saved) = merged.into_iter().find(|s| s.name == name) {
+                report.imported.push(saved);
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// Options controlling Claude Desktop MCP config import behavior.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaudeImportOptions {
+    pub overwrite: bool,
+    pub migrate_secrets: bool,
+}
+
+impl Default for ClaudeImportOptions {
+    fn default() -> Self {
+        Self {
+            overwrite: false,
+            migrate_secrets: true,
+        }
+    }
+}
+
+/// Per-server outcome and diagnostics from importing a Claude Desktop config.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClaudeImportReport {
+    pub imported: Vec<McpServerConfig>,
+    pub skipped: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Parses a Claude Desktop `claude_desktop_config.json` file (`mcpServers` map) into
+/// normalized [`McpServerConfig`] entries without modifying disk state or keeping raw secret env values.
+pub fn import_claude_desktop_config(path: &Path) -> Result<Vec<McpServerConfig>, McpError> {
+    Ok(parse_claude_desktop_config_with_report(path)?.imported)
+}
+
+/// Parses a Claude Desktop `claude_desktop_config.json` file with per-server warnings and
+/// sanitized names/secret placeholders without aborting on individual invalid entries.
+pub fn parse_claude_desktop_config_with_report(path: &Path) -> Result<ClaudeImportReport, McpError> {
+    let mut report = parse_claude_desktop_config_raw(path)?;
+    for server in &mut report.imported {
+        migrate_server_secrets(server, None, &mut report.warnings);
+    }
+    Ok(report)
+}
+
+fn parse_claude_desktop_config_raw(path: &Path) -> Result<ClaudeImportReport, McpError> {
+    if !path.exists() {
+        return Err(McpError::InvalidConfig(format!(
+            "Claude Desktop config `{}` does not exist",
+            path.display()
+        )));
+    }
+    let file = read_config_file(path)?;
+    let mut report = ClaudeImportReport::default();
+    let mut seen_names = HashSet::new();
+
+    for (raw_name, entry) in file.mcp_servers {
+        let trimmed_raw = raw_name.trim();
+        let name = if validate_server_name(trimmed_raw).is_ok() {
+            trimmed_raw.to_owned()
+        } else {
+            let sanitized = sanitize_server_name(trimmed_raw);
+            if sanitized.is_empty() || validate_server_name(&sanitized).is_err() {
+                report.warnings.push(format!(
+                    "skipped MCP server `{raw_name}`: invalid server name"
+                ));
+                report.skipped.push(raw_name);
+                continue;
+            }
+            report.warnings.push(format!(
+                "sanitized MCP server name `{raw_name}` -> `{sanitized}`"
+            ));
+            sanitized
+        };
+        if !seen_names.insert(name.clone()) {
+            report.warnings.push(format!(
+                "skipped MCP server `{raw_name}`: duplicate normalized name `{name}`"
+            ));
+            report.skipped.push(raw_name);
+            continue;
+        }
+        match entry.into_config(name.clone(), McpConfigScope::Global, Some(path.to_path_buf())) {
+            Ok(cfg) => report.imported.push(cfg),
+            Err(err) => {
+                report.warnings.push(format!(
+                    "skipped MCP server `{name}`: {err}"
+                ));
+                report.skipped.push(name);
+            }
+        }
+    }
+    Ok(report)
+}
+
+fn sanitize_server_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+            last_dash = ch == '-';
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    out.trim_matches(['-', '_']).to_owned()
+}
+
+fn migrate_server_secrets(
+    server: &mut McpServerConfig,
+    credentials: Option<&dyn McpCredentialResolver>,
+    warnings: &mut Vec<String>,
+) {
+    let server_name = server.name.clone();
+    match &mut server.transport {
+        McpTransportConfig::Stdio { env, .. } => {
+            for (key, value) in env.iter_mut() {
+                let trimmed = value.trim();
+                if trimmed.is_empty() || contains_env_placeholder(trimmed) {
+                    continue;
+                }
+                if is_secret_env_key(key) || looks_like_raw_secret(trimmed) {
+                    let cred_key = format!("mcp.{server_name}.env.{key}");
+                    if let Some(resolver) = credentials
+                        && resolver.store_secret(&cred_key, trimmed).is_ok()
+                    {
+                        *value = format!("${{keyring:{cred_key}}}");
+                        warnings.push(format!(
+                            "migrated secret env `{key}` for MCP server `{server_name}` to credential `{cred_key}`"
+                        ));
+                    } else {
+                        *value = format!("${{{key}}}");
+                        warnings.push(format!(
+                            "replaced raw secret env `{key}` for MCP server `{server_name}` with `${{{key}}}` placeholder"
+                        ));
+                    }
+                }
+            }
+        }
+        McpTransportConfig::Http { headers, .. } => {
+            for (header_name, value) in headers.iter_mut() {
+                let trimmed = value.trim();
+                if trimmed.is_empty() || contains_env_placeholder(trimmed) {
+                    continue;
+                }
+                let upper = header_name.to_ascii_uppercase();
+                if upper == "AUTHORIZATION"
+                    || upper.contains("API-KEY")
+                    || upper.contains("API_KEY")
+                    || upper.contains("TOKEN")
+                    || looks_like_raw_secret(trimmed)
+                {
+                    let sanitized_header = sanitize_server_name(&upper);
+                    let cred_key = format!("mcp.{server_name}.header.{sanitized_header}");
+                    if let Some(resolver) = credentials
+                        && resolver.store_secret(&cred_key, trimmed).is_ok()
+                    {
+                        *value = format!("${{keyring:{cred_key}}}");
+                        warnings.push(format!(
+                            "migrated secret header `{header_name}` for MCP server `{server_name}` to credential `{cred_key}`"
+                        ));
+                    } else {
+                        let env_placeholder = format!(
+                            "MCP_{}_{}",
+                            server_name.to_ascii_uppercase().replace('-', "_"),
+                            sanitized_header.replace('-', "_")
+                        );
+                        *value = format!("${{{env_placeholder}}}");
+                        warnings.push(format!(
+                            "replaced raw secret header `{header_name}` for MCP server `{server_name}` with `${{{env_placeholder}}}` placeholder"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn contains_env_placeholder(raw: &str) -> bool {
+    if let Some(start) = raw.find("${") {
+        raw[start + 2..].contains('}')
+    } else {
+        false
+    }
+}
+
+fn is_secret_env_key(key: &str) -> bool {
+    const SECRET_SUBSTRINGS: &[&str] =
+        &["API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "PRIVATE_KEY"];
+    const SECRET_PREFIXES: &[&str] = &[
+        "AWS_",
+        "OPENAI_",
+        "ANTHROPIC_",
+        "DEEPSEEK_",
+        "GH_",
+        "GITHUB_",
+    ];
+    let upper = key.to_ascii_uppercase();
+    SECRET_SUBSTRINGS.iter().any(|s| upper.contains(s))
+        || SECRET_PREFIXES.iter().any(|p| upper.starts_with(p))
+}
+
+fn looks_like_raw_secret(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.starts_with("sk-")
+        || lower.starts_with("ghp_")
+        || lower.starts_with("gho_")
+        || lower.starts_with("github_pat_")
+        || lower.starts_with("xoxb-")
+        || lower.starts_with("xoxp-")
+        || lower.starts_with("bearer ")
+        || value.starts_with("AIza")
+}
+
+fn sanitize_url_for_validation(raw: &str) -> String {
+    let expanded = expand_env_vars(raw);
+    let candidate = if expanded.trim().is_empty() && raw.trim().starts_with("${") {
+        "https://placeholder.invalid".to_owned()
+    } else {
+        let mut out = String::with_capacity(expanded.len());
+        let mut rest = expanded.as_str();
+        while let Some(idx) = rest.find("${") {
+            out.push_str(&rest[..idx]);
+            let after = &rest[idx + 2..];
+            if let Some(close) = after.find('}') {
+                if out.is_empty() {
+                    out.push_str("https://placeholder.invalid");
+                } else {
+                    out.push_str("placeholder");
+                }
+                rest = &after[close + 1..];
+            } else {
+                out.push_str(&rest[idx..]);
+                rest = "";
+                break;
+            }
+        }
+        out.push_str(rest);
+        out
+    };
+    candidate
 }
 
 fn read_config_file(path: &Path) -> Result<McpConfigFile, McpError> {
@@ -656,4 +1758,109 @@ const fn default_timeout_ms() -> u64 {
 
 const fn default_global_scope() -> McpConfigScope {
     McpConfigScope::Global
+}
+
+fn base64url_encode_no_pad(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let n = (bytes[i] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+    } else if rem == 2 {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+    }
+    out
+}
+
+fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut padded = input.to_vec();
+    let bit_len = (input.len() as u64).saturating_mul(8);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }

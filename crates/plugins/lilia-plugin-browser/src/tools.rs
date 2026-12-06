@@ -131,6 +131,40 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                 "additionalProperties": true
             }),
         ),
+        routed_tool(
+            "browser.console_logs",
+            "Read recent redacted console log entries captured from the task-scoped browser tab",
+            ToolSideEffect::ExternalRead,
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "scope": scope_schema_properties(),
+                    "projectId": { "type": "string" },
+                    "taskId": { "type": "string" },
+                    "tabId": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                },
+                "additionalProperties": true
+            }),
+        ),
+        routed_tool(
+            "browser.network_logs",
+            "Read recent redacted network request/response/failure entries captured from the task-scoped browser tab",
+            ToolSideEffect::ExternalRead,
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "scope": scope_schema_properties(),
+                    "projectId": { "type": "string" },
+                    "taskId": { "type": "string" },
+                    "tabId": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                },
+                "additionalProperties": true
+            }),
+        ),
     ]
 }
 
@@ -318,6 +352,30 @@ pub fn execute_tool_request(
                 execute_mutating_op(session_manager, scope, versions, operation)?
             };
             serialize_tool_output(state)
+        }
+        "browser.console_logs" => {
+            let (scope, _) = parse_scope_and_versions(input, request.context.as_ref())?;
+            let limit = optional_positive_u64(input, "limit")?
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(100)
+                .min(200);
+            let entries = session_manager.console_logs(&scope, limit);
+            serialize_tool_output(json!({
+                "scope": scope,
+                "entries": entries,
+            }))
+        }
+        "browser.network_logs" => {
+            let (scope, _) = parse_scope_and_versions(input, request.context.as_ref())?;
+            let limit = optional_positive_u64(input, "limit")?
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(100)
+                .min(200);
+            let entries = session_manager.network_logs(&scope, limit);
+            serialize_tool_output(json!({
+                "scope": scope,
+                "entries": entries,
+            }))
         }
         other => Err(AgentError::not_found(format!(
             "unknown browser tool `{other}`"

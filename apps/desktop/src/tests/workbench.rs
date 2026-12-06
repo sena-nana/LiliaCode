@@ -93,10 +93,33 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
     .expect("new task action");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert_eq!(session.store.shell().projects().len(), 0);
+        assert_eq!(session.store.shell().tasks().len(), 1);
+        assert!(session.store.shell().active_project_id().get_untracked().is_empty());
+    }
+
+    let explicit_dir = home.path().join("explicit-project");
+    std::fs::create_dir_all(&explicit_dir).expect("create explicit project dir");
+    app.open_project_folder(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        explicit_dir.to_str().expect("utf8 path"),
+    )
+    .expect("open explicit project");
+    let explicit_project_id = {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        session.store.shell().active_project_id().get_untracked()
+    };
+    app.new_task_in_project(WindowId::PRIMARY, document.context_mut(), &explicit_project_id)
+        .expect("new task in project");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+
     let (created_project_id, created_task_id) = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(session.store.shell().projects().len(), 1);
-        assert_eq!(session.store.shell().tasks().len(), 1);
+        assert_eq!(session.store.shell().tasks().len(), 2);
         let project_id = session.store.shell().active_project_id().get_untracked();
         let task_id = session.store.shell().active_task_id().get_untracked();
         assert!(!project_id.is_empty());
@@ -149,7 +172,7 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
         .window_session(WindowId::PRIMARY)
         .expect("reopened session");
     assert_eq!(reopened_session.store.shell().projects().len(), 1);
-    assert_eq!(reopened_session.store.shell().tasks().len(), 1);
+    assert_eq!(reopened_session.store.shell().tasks().len(), 2);
     assert_eq!(
         reopened_session
             .store
@@ -1458,7 +1481,7 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
         }),
     );
     assert_eq!(new_task_res["ok"], true);
-    assert_eq!(new_task_res["observation"]["projectCount"], 1);
+    assert_eq!(new_task_res["observation"]["projectCount"], 0);
     assert_eq!(new_task_res["observation"]["taskCount"], 1);
 
     let toggle_res = crate::agent_debug::handle_sync_request(
@@ -1553,6 +1576,21 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
         .filter_map(|item| item["id"].as_str())
         .collect();
     assert!(files_target_ids.contains(&crate::target_ids::FILES_REFRESH));
+
+    let proj_dir = tempfile::tempdir().expect("temp proj");
+    std::fs::write(proj_dir.path().join("README.md"), "# Agent Debug Proj\n").expect("write");
+    let open_proj_res = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({
+            "command": "ui-click",
+            "targetId": crate::target_ids::STATUS_PROJECT_OPEN,
+            "path": proj_dir.path().display().to_string(),
+        }),
+    );
+    assert_eq!(open_proj_res["ok"], true);
+    assert_eq!(open_proj_res["observation"]["projectCount"], 1);
 
     let settings_res = crate::agent_debug::handle_sync_request(
         &mut app,
@@ -2554,11 +2592,11 @@ fn whole_app_settings_sections_and_provider_presets() {
         (SettingsSection::Profiles, "自定义配置"),
         (SettingsSection::Mcp, "MCP 服务"),
         (SettingsSection::Skills, "技能管理"),
-        (SettingsSection::Hooks, "生命周期 Hooks"),
+        (SettingsSection::Hooks, "生命周期钩子"),
         (SettingsSection::Extensions, "本地扩展"),
         (SettingsSection::WebSearch, "联网搜索"),
         (SettingsSection::Memories, "长期记忆"),
-        (SettingsSection::Automations, "定时自动化"),
+        (SettingsSection::Automations, "定时任务"),
         (SettingsSection::DataImport, "旧数据导入"),
         (SettingsSection::Remote, "远程控制"),
         (SettingsSection::Telemetry, "运行概览"),
@@ -3021,6 +3059,14 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects() {
         .expect("delete keyed provider");
 
     // 3. Project & Task rename and delete
+    let explicit_ws = home.path().join("project-rename-ws");
+    std::fs::create_dir_all(&explicit_ws).expect("create project dir");
+    app.open_project_folder(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        explicit_ws.to_str().expect("utf8 path"),
+    )
+    .expect("open explicit project");
     app.dispatch_window_action(
         WindowId::PRIMARY,
         document.context_mut(),
@@ -3948,6 +3994,7 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
             name: String::from("Nightly Check"),
             prompt: String::from("Run cargo check"),
             interval_secs: 3600,
+            timezone: String::new(),
             enabled: true,
             last_run_label: String::new(),
         });
@@ -5631,6 +5678,7 @@ fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
         prompt: String::from("noop"),
         interval_secs: 60,
         cron_expr: None,
+        timezone: None,
         permission_mode: None,
         project_id: None,
         task_id: None,
@@ -5652,6 +5700,7 @@ fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
         prompt: String::from("check"),
         interval_secs: 60,
         cron_expr: None,
+        timezone: None,
         permission_mode: None,
         project_id: None,
         task_id: None,
@@ -7993,4 +8042,2257 @@ fn conversation_search_and_four_tier_permission_mode_work_cleanly() {
         vec![String::from("r1")]
     );
     assert!(crate::app::turn::search_matches_for_entries(&entries, "   ").is_empty());
+}
+
+#[test]
+fn wave2_cold_start_guard_and_unscoped_new_task_behavior() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(8101).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+
+    // Zero projects -> NEW_TASK creates unscoped chat without silently binding cwd as Default Workspace.
+    app.dispatch_window_action(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &ActionId::new(ACTION_NEW_TASK),
+    )
+    .expect("new unscoped task");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert_eq!(session.store.shell().projects().len(), 0);
+        assert_eq!(session.store.shell().tasks().len(), 1);
+        assert!(session.store.shell().active_project_id().get_untracked().is_empty());
+
+        // Simulate cold start before background provider sync completes.
+        session.store.shell().providers_initialized().set(false);
+        session.store.settings().provider_ready().set(false);
+        session
+            .store
+            .conversation()
+            .draft_prompt()
+            .set(String::from("hello during cold start"));
+    }
+
+    // Should NOT error while providers are still initializing; shows non-blocking toast instead.
+    app.submit_prompt(WindowId::PRIMARY, document.context_mut())
+        .expect("cold start submit should not hard-error before init completes");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(session.store.shell().toast_visible().get_untracked());
+        assert!(
+            session
+                .store
+                .shell()
+                .toast_message()
+                .get_untracked()
+                .contains("初始化")
+        );
+
+        // Once initialized with no provider configured, submit must report missing provider cleanly.
+        session.store.shell().providers_initialized().set(true);
+    }
+    let err = app
+        .submit_prompt(WindowId::PRIMARY, document.context_mut())
+        .expect_err("submit after init with no provider should error");
+    assert!(err.to_string().contains("尚未配置模型服务"));
+}
+
+#[test]
+fn wave2_drafts_and_queued_prompts_persist_and_cleanup_orphaned_attachments() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let att_dir = crate::composer::attachments_dir(home.path());
+    std::fs::create_dir_all(&att_dir).expect("create attachments dir");
+    let kept_file = att_dir.join("kept-note.txt");
+    let orphan_file = att_dir.join("orphan-temp.txt");
+
+    let task_id = {
+        let runtime =
+            LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+        let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+        let doc_id = DocumentId::new(8102).expect("doc id");
+        let mut document = RuntimeDocument::new(doc_id);
+        app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+            .expect("mount");
+        app.dispatch_window_action(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            &ActionId::new(ACTION_NEW_TASK),
+        )
+        .expect("new task");
+
+        std::fs::write(&kept_file, b"keep me").expect("write kept");
+        let tid = {
+            let session = app.window_session(WindowId::PRIMARY).expect("session");
+            let tid = session.store.shell().active_task_id().get_untracked();
+            session.store.conversation().composer_attachments().set(vec![
+                crate::store::ComposerAttachmentRow {
+                    id: String::from("att-kept"),
+                    filename: String::from("kept-note.txt"),
+                    mime_type: String::from("text/plain"),
+                    stored_path: kept_file.to_string_lossy().into_owned(),
+                    size_bytes: 7,
+                    is_image: false,
+                    width: None,
+                    height: None,
+                },
+            ]);
+            session
+                .store
+                .conversation()
+                .draft_prompt()
+                .set(String::from("queued follow-up"));
+            tid
+        };
+        app.enqueue_active_composer_prompt(WindowId::PRIMARY, document.context_mut())
+            .expect("enqueue active composer prompt");
+        {
+            let session = app.window_session(WindowId::PRIMARY).expect("session");
+            session
+                .store
+                .conversation()
+                .draft_prompt()
+                .set(String::from("persisted draft body"));
+        }
+        app.persist_drafts_sync();
+        tid
+    };
+
+    std::fs::write(&orphan_file, b"delete orphan").expect("write orphan");
+    let drafts_path = home.path().join("view-state").join("drafts.json");
+    assert!(drafts_path.is_file(), "drafts.json must be persisted");
+
+    // Reopening cleans up orphan_file (not referenced by drafts/queue) while keeping kept_file and restoring draft+queue.
+    let runtime2 =
+        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    let mut app2 = LiliaDesktopApp::from_harness(runtime2).expect("app2");
+    app2.wait_for_attachment_cleanup();
+    let doc2_id = DocumentId::new(8103).expect("doc2 id");
+    let mut document2 = RuntimeDocument::new(doc2_id);
+    app2.mount_window(WindowId::PRIMARY, document2.context_mut(), doc2_id)
+        .expect("mount2");
+
+    assert!(kept_file.exists(), "draft-referenced attachment must survive cleanup");
+    assert!(!orphan_file.exists(), "orphaned un-sent attachment must be removed");
+
+    let session2 = app2.window_session(WindowId::PRIMARY).expect("session2");
+    assert_eq!(session2.store.shell().active_task_id().get_untracked(), task_id);
+    assert_eq!(
+        session2.store.conversation().draft_prompt().get_untracked(),
+        "persisted draft body"
+    );
+    let restored_queue: Vec<String> = session2
+        .store
+        .conversation()
+        .queued_prompts()
+        .get_untracked()
+        .into_iter()
+        .map(|q| q.prompt)
+        .collect();
+    assert_eq!(restored_queue, vec![String::from("queued follow-up")]);
+}
+
+#[test]
+fn wave2_queued_prompt_executes_slash_command_on_dequeue() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(8104).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+    app.dispatch_window_action(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &ActionId::new(ACTION_NEW_TASK),
+    )
+    .expect("new task");
+    let task_id = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store
+        .shell()
+        .active_task_id()
+        .get_untracked();
+
+    assert!(
+        !app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .conversation()
+            .plan_mode_enabled()
+            .get_untracked()
+    );
+    app.dispatch_queued_prompt_sync(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &task_id,
+        crate::store::QueuedPromptItem {
+            id: String::from("q1"),
+            prompt: String::from("/plan"),
+            attachments: Vec::new(),
+        },
+    )
+    .expect("dispatch queued /plan");
+    assert!(
+        app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .conversation()
+            .plan_mode_enabled()
+            .get_untracked(),
+        "queued /plan must execute slash command on dequeue"
+    );
+}
+
+#[test]
+fn wave2_at_file_mention_quotes_and_expands_paths_with_spaces() {
+    let ws = tempfile::tempdir().expect("ws");
+    let spaced_dir = ws.path().join("docs notes");
+    std::fs::create_dir_all(&spaced_dir).expect("mkdir");
+    let spaced_file = spaced_dir.join("design spec.md");
+    std::fs::write(&spaced_file, "# Design Spec\nLine 2\n").expect("write");
+
+    let token = crate::composer::format_mention_token("docs notes/design spec.md");
+    assert_eq!(token, "@\"docs notes/design spec.md\"");
+
+    let applied = crate::composer::apply_mention_selection(
+        "review @\"docs notes/des",
+        "docs notes/design spec.md",
+    );
+    assert_eq!(applied, "review @\"docs notes/design spec.md\" ");
+
+    let expanded = crate::composer::expand_workspace_mentions(
+        "Please inspect @\"docs notes/design spec.md\" carefully.",
+        Some(ws.path()),
+    );
+    assert!(
+        expanded.contains("<file path=\"docs notes/design spec.md\">")
+            && expanded.contains("# Design Spec"),
+        "expected quoted space path mention to expand: {expanded}"
+    );
+}
+
+#[test]
+fn wave2_approval_denial_reason_scoped_rule_and_diff_parsing() {
+    let (cmd_prefix, path_glob) = crate::app::turn::extract_approval_rule_scope(
+        "terminal.exec",
+        "执行命令: cargo test --locked -p lilia-desktop",
+        None,
+    );
+    assert_eq!(cmd_prefix.as_deref(), Some("cargo test"));
+    assert_eq!(path_glob, None);
+
+    let (json_cmd, json_glob) = crate::app::turn::extract_approval_rule_scope(
+        "terminal.exec",
+        "{\"command\":\"git status --short\"}",
+        None,
+    );
+    assert_eq!(json_cmd.as_deref(), Some("git status"));
+    assert_eq!(json_glob, None);
+
+    let (cmd_prefix2, path_glob2) = crate::app::turn::extract_approval_rule_scope(
+        "workspace.write_file",
+        "写入 apps/desktop/src/app/turn.rs",
+        None,
+    );
+    assert_eq!(cmd_prefix2, None);
+    assert_eq!(path_glob2.as_deref(), Some("apps/desktop/src/app/**"));
+
+    let (dir_cmd, dir_glob) = crate::app::turn::extract_approval_rule_scope(
+        "workspace.create_dir",
+        "{\"path\":\"apps/desktop/src/new_dir\"}",
+        None,
+    );
+    assert_eq!(dir_cmd, None);
+    assert_eq!(dir_glob.as_deref(), Some("apps/desktop/src/**"));
+
+    let (rename_cmd, rename_glob) = crate::app::turn::extract_approval_rule_scope(
+        "workspace.rename_path",
+        "重命名 apps/desktop/src/old.rs",
+        None,
+    );
+    assert_eq!(rename_cmd, None);
+    assert_eq!(rename_glob.as_deref(), Some("apps/desktop/src/**"));
+
+    let (del_cmd, del_glob) = crate::app::turn::extract_approval_rule_scope(
+        "workspace.delete_dir",
+        "删除目录 apps/desktop/tmp_dir/sub",
+        None,
+    );
+    assert_eq!(del_cmd, None);
+    assert_eq!(del_glob.as_deref(), Some("apps/desktop/tmp_dir/**"));
+
+    let diff = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n";
+    let hunks = crate::app::turn::parse_unified_diff_to_hunks(diff);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].lines.len(), 3);
+}
+
+#[test]
+fn wave2_streaming_delta_coalescing_batches_tokens_within_frame_budget() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(8105).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+    app.dispatch_window_action(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &ActionId::new(ACTION_NEW_TASK),
+    )
+    .expect("new task");
+
+    let task_id = {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let tid = session.store.shell().active_task_id().get_untracked();
+        session
+            .store
+            .conversation()
+            .generating_task_ids()
+            .set(vec![tid.clone()]);
+        tid
+    };
+
+    // First delta flushes (no prior flush); subsequent rapid deltas within 33ms must coalesce.
+    app.handle_stream_text_delta(WindowId::PRIMARY, document.context_mut(), &task_id, "Hello")
+        .expect("delta 1");
+    app.handle_stream_text_delta(WindowId::PRIMARY, document.context_mut(), &task_id, " ")
+        .expect("delta 2");
+    app.handle_stream_text_delta(WindowId::PRIMARY, document.context_mut(), &task_id, "World")
+        .expect("delta 3");
+    app.handle_stream_reasoning_delta(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &task_id,
+        "think-step",
+    )
+    .expect("reasoning delta");
+
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let streams = session.store.conversation().live_streams().get_untracked();
+        assert_eq!(
+            streams.get(&task_id).map(|s| s.reply_text.as_str()),
+            Some("Hello"),
+            "rapid tokens within 33ms must stay buffered instead of flushing every token"
+        );
+        assert!(
+            app.has_pending_stream_flush(),
+            "flush deadline must be scheduled"
+        );
+    }
+
+    app.flush_pending_stream_deltas(WindowId::PRIMARY, document.context_mut())
+        .expect("flush pending");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let streams = session.store.conversation().live_streams().get_untracked();
+        let state = streams.get(&task_id).expect("stream state");
+        assert_eq!(state.reply_text, "Hello World");
+        assert_eq!(state.reasoning_text, "think-step");
+    }
+}
+
+#[test]
+fn wave2_task_pin_archive_move_project_and_project_pin_archive_persist() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let proj_a_dir = home.path().join("proj-a");
+    let proj_b_dir = home.path().join("proj-b");
+    std::fs::create_dir_all(&proj_a_dir).expect("mkdir a");
+    std::fs::create_dir_all(&proj_b_dir).expect("mkdir b");
+
+    let (proj_a_id, proj_b_id, pinned_task_id, archived_task_id) = {
+        let runtime =
+            LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+        let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+        let doc_id = DocumentId::new(8106).expect("doc id");
+        let mut document = RuntimeDocument::new(doc_id);
+        app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+            .expect("mount");
+
+        app.open_project_folder(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            proj_a_dir.to_str().unwrap(),
+        )
+        .expect("open a");
+        let pa = app
+            .window_session(WindowId::PRIMARY)
+            .unwrap()
+            .store
+            .shell()
+            .active_project_id()
+            .get_untracked();
+        app.open_project_folder(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            proj_b_dir.to_str().unwrap(),
+        )
+        .expect("open b");
+        let pb = app
+            .window_session(WindowId::PRIMARY)
+            .unwrap()
+            .store
+            .shell()
+            .active_project_id()
+            .get_untracked();
+        app.new_task_in_project(WindowId::PRIMARY, document.context_mut(), &pa)
+            .expect("task 1 in a");
+        let tid_pinned = app
+            .window_session(WindowId::PRIMARY)
+            .unwrap()
+            .store
+            .shell()
+            .active_task_id()
+            .get_untracked();
+        app.new_task_in_project(WindowId::PRIMARY, document.context_mut(), &pa)
+            .expect("task 2 in a");
+        let tid_archived = app
+            .window_session(WindowId::PRIMARY)
+            .unwrap()
+            .store
+            .shell()
+            .active_task_id()
+            .get_untracked();
+
+        app.toggle_pin_task(WindowId::PRIMARY, document.context_mut(), &tid_pinned)
+            .expect("pin task");
+        app.toggle_archive_task(WindowId::PRIMARY, document.context_mut(), &tid_archived)
+            .expect("archive task");
+        app.move_task_to_project(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            &tid_pinned,
+            Some(&pb),
+        )
+        .expect("move task to b");
+        app.toggle_pin_project(WindowId::PRIMARY, document.context_mut(), &pb)
+            .expect("pin project b");
+        app.toggle_archive_project(WindowId::PRIMARY, document.context_mut(), &pa)
+            .expect("archive project a");
+        (pa, pb, tid_pinned, tid_archived)
+    };
+
+    let runtime2 =
+        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    let mut app2 = LiliaDesktopApp::from_harness(runtime2).expect("app2");
+    let doc2_id = DocumentId::new(8107).expect("doc2 id");
+    let mut document2 = RuntimeDocument::new(doc2_id);
+    app2.mount_window(WindowId::PRIMARY, document2.context_mut(), doc2_id)
+        .expect("mount2");
+    let shell2 = app2.window_session(WindowId::PRIMARY).unwrap().store.shell();
+    assert!(shell2.pinned_task_ids().get_untracked().contains(&pinned_task_id));
+    assert!(shell2.archived_task_ids().get_untracked().contains(&archived_task_id));
+    assert!(shell2.pinned_project_ids().get_untracked().contains(&proj_b_id));
+    assert!(shell2.archived_project_ids().get_untracked().contains(&proj_a_id));
+    let moved_task = shell2
+        .tasks()
+        .get_untracked()
+        .into_iter()
+        .find(|t| t.id == pinned_task_id)
+        .expect("task exists");
+    assert_eq!(moved_task.project_id, proj_b_id);
+}
+
+#[test]
+fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_history() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback mock");
+    let addr = listener.local_addr().expect("local addr");
+    let server_handle = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for idx in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            while raw.len() < 1024 * 1024 {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some((name, value)) = line.split_once(':')
+                                    && name.trim().eq_ignore_ascii_case("content-length")
+                                    && let Ok(len) = value.trim().parse::<usize>()
+                                {
+                                    content_length = len;
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end + content_length
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let reply_text = if idx == 0 {
+                "First reply with photon_flux_42"
+            } else {
+                "Regenerated clean reply"
+            };
+            let body = serde_json::json!({
+                "id": format!("chatcmpl-wave2-{idx}"),
+                "object": "chat.completion",
+                "model": "mock-model",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": reply_text },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9 }
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+
+    let home = tempfile::tempdir().expect("tempdir");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let profile = lilia_harness::LiliaProviderProfile {
+        id: String::from("mock-wave2"),
+        label: String::from("Mock Wave2"),
+        protocol_family: String::from("openai.chat-completions"),
+        endpoint: format!("http://{addr}/v1"),
+        model: String::from("mock-model"),
+        credential_key: String::new(),
+        is_default: true,
+        models: Vec::new(),
+        proxy_url: None,
+        custom_headers: std::collections::BTreeMap::new(),
+        context_window_override: None,
+    };
+    runtime
+        .save_provider_profile_with_secret(profile, None)
+        .expect("register mock provider");
+
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(8108).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+    app.dispatch_window_action(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &ActionId::new(ACTION_NEW_TASK),
+    )
+    .expect("new task");
+    let task_id = app
+        .window_session(WindowId::PRIMARY)
+        .unwrap()
+        .store
+        .shell()
+        .active_task_id()
+        .get_untracked();
+    app.window_session(WindowId::PRIMARY)
+        .unwrap()
+        .store
+        .conversation()
+        .draft_prompt()
+        .set(String::from("unique needle photon_flux_42 inside message"));
+    app.submit_prompt(WindowId::PRIMARY, document.context_mut())
+        .expect("submit initial turn");
+
+    let hits = crate::app::workbench::search_messages_across_tasks(&*app.harness(), "photon_flux_42");
+    assert!(hits.contains_key(&task_id), "cross-task search must match message body");
+
+    // TimelineRetry must regenerate without appending a duplicate user message.
+    let retry_row_id = {
+        let entries = app
+            .window_session(WindowId::PRIMARY)
+            .unwrap()
+            .store
+            .conversation()
+            .timeline_entries()
+            .get_untracked();
+        entries
+            .into_iter()
+            .find(|e| e.user_turn_index.is_some())
+            .expect("entry with user_turn_index")
+            .id
+    };
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        crate::messages::ConversationMsg::TimelineRetry(retry_row_id).into(),
+    )
+    .expect("timeline retry");
+    let parsed_tid = lilia_harness::TaskId::new(&task_id).unwrap();
+    let msgs = app.harness().task_messages(&parsed_tid).expect("task messages");
+    let user_msg_count = msgs
+        .iter()
+        .filter(|m| m.role == lilia_harness::AgentRole::User)
+        .count();
+    assert_eq!(
+        user_msg_count, 1,
+        "TimelineRetry must regenerate without appending duplicate user message"
+    );
+    let _ = server_handle.join();
+
+    let md = crate::app::turn::build_markdown_export_from_entries(
+        "Demo Chat",
+        &[
+            crate::timeline::TimelineEntryRow::user("u1", "Question?"),
+            crate::timeline::TimelineEntryRow::reply("r1", "Answer!"),
+        ],
+    );
+    assert!(md.contains("# Demo Chat") && md.contains("## 用户") && md.contains("## 助手"));
+
+    // Theme "system" atomic persistence + OS appearance sync
+    app.set_theme_preference(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        crate::app::ThemePreference::System,
+    )
+    .expect("set system theme");
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("appearance.theme")).unwrap().trim(),
+        "system"
+    );
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        crate::messages::ShellMsg::SystemAppearanceChanged(
+            nana_ui_platform::SystemAppearance::Light,
+        )
+        .into(),
+    )
+    .expect("os light");
+    assert_eq!(app.appearance(), nana_ui::theme::ThemeAppearance::Light);
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        crate::messages::ShellMsg::SystemAppearanceChanged(
+            nana_ui_platform::SystemAppearance::Dark,
+        )
+        .into(),
+    )
+    .expect("os dark");
+    assert_eq!(app.appearance(), nana_ui::theme::ThemeAppearance::Dark);
+
+    // Prompt history recall Up/Down
+    app.window_session(WindowId::PRIMARY)
+        .unwrap()
+        .store
+        .conversation()
+        .draft_prompt()
+        .set(String::new());
+    app.record_prompt_history("first prompt");
+    app.record_prompt_history("second prompt");
+    assert!(app.try_navigate_prompt_history(WindowId::PRIMARY, document.context_mut(), true).unwrap());
+    assert_eq!(
+        app.window_session(WindowId::PRIMARY)
+            .unwrap()
+            .store
+            .conversation()
+            .draft_prompt()
+            .get_untracked(),
+        "second prompt"
+    );
+    assert!(app.try_navigate_prompt_history(WindowId::PRIMARY, document.context_mut(), true).unwrap());
+    assert_eq!(
+        app.window_session(WindowId::PRIMARY)
+            .unwrap()
+            .store
+            .conversation()
+            .draft_prompt()
+            .get_untracked(),
+        "first prompt"
+    );
+    assert!(app.try_navigate_prompt_history(WindowId::PRIMARY, document.context_mut(), false).unwrap());
+    assert_eq!(
+        app.window_session(WindowId::PRIMARY)
+            .unwrap()
+            .store
+            .conversation()
+            .draft_prompt()
+            .get_untracked(),
+        "second prompt"
+    );
+}
+
+
+#[test]
+fn wave2_files_multi_tab_dirty_guards_and_project_stash_preservation() {
+    use crate::messages::{CodingMsg, DesktopMessage};
+    use crate::store::WorkbenchTab;
+
+    let home = tempfile::tempdir().expect("temp home");
+    let proj_a = tempfile::tempdir().expect("temp proj a");
+    let proj_b = tempfile::tempdir().expect("temp proj b");
+    std::fs::write(proj_a.path().join("a.rs"), "pub fn a() -> i32 { 1 }\n").expect("write a.rs");
+    std::fs::write(proj_a.path().join("b.rs"), "pub fn b() -> i32 { 2 }\n").expect("write b.rs");
+    std::fs::write(proj_b.path().join("other.rs"), "pub fn other() {}\n").expect("write other.rs");
+
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(2201).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1440.0, 900.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    app.set_viewport_size(1440.0, 900.0);
+
+    app.open_project_folder(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &proj_b.path().to_string_lossy(),
+    )
+    .expect("open proj b");
+    let proj_b_id = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store
+        .shell()
+        .active_project_id()
+        .get_untracked();
+
+    app.open_project_folder(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &proj_a.path().to_string_lossy(),
+    )
+    .expect("open proj a");
+    let proj_a_id = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store
+        .shell()
+        .active_project_id()
+        .get_untracked();
+
+    app.open_activity_detail(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        WorkbenchTab::Files,
+        None,
+    )
+    .expect("open files panel");
+    app.select_workspace_file(WindowId::PRIMARY, document.context_mut(), "a.rs")
+        .expect("open a.rs");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::ReplaceSelectedFileContent(String::from(
+            "pub fn a() -> i32 { 11 }\n",
+        ))),
+    )
+    .expect("edit a.rs");
+
+    app.select_workspace_file(WindowId::PRIMARY, document.context_mut(), "b.rs")
+        .expect("open b.rs");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::ReplaceSelectedFileContent(String::from(
+            "pub fn b() -> i32 { 22 }\n",
+        ))),
+    )
+    .expect("edit b.rs");
+
+    // Switching back to a.rs must preserve its unsaved edit buffer.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::ActivateWorkspaceTab(String::from("a.rs"))),
+    )
+    .expect("activate a.rs tab");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let tools = session.store.tools();
+        assert_eq!(tools.open_files().len(), 2);
+        assert_eq!(tools.selected_file_path().get_untracked(), "a.rs");
+        assert_eq!(
+            tools.selected_file_content().get_untracked(),
+            "pub fn a() -> i32 { 11 }\n"
+        );
+        assert!(tools.selected_file_dirty().get_untracked());
+    }
+
+    // Closing dirty tab opens inline guard instead of dropping edits.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::CloseWorkspaceTab(String::from("a.rs"))),
+    )
+    .expect("close dirty tab");
+    assert_eq!(
+        app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .tools()
+            .pending_close_dirty_tab()
+            .get_untracked(),
+        "a.rs"
+    );
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::CancelCloseDirtyTab),
+    )
+    .expect("cancel close dirty tab");
+    assert!(
+        app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .tools()
+            .pending_close_dirty_tab()
+            .get_untracked()
+            .is_empty()
+    );
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::ConfirmCloseDirtyTab {
+            path: String::from("a.rs"),
+            save: true,
+        }),
+    )
+    .expect("save and close a.rs");
+    assert_eq!(
+        std::fs::read_to_string(proj_a.path().join("a.rs")).expect("read a.rs"),
+        "pub fn a() -> i32 { 11 }\n"
+    );
+    assert_eq!(
+        app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .tools()
+            .open_files()
+            .len(),
+        1
+    );
+
+    // Switching project stashes dirty b.rs and restores it upon return.
+    app.select_project(WindowId::PRIMARY, document.context_mut(), &proj_b_id)
+        .expect("switch to proj b");
+    assert_ne!(
+        app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .tools()
+            .selected_file_path()
+            .get_untracked(),
+        "b.rs"
+    );
+    app.select_project(WindowId::PRIMARY, document.context_mut(), &proj_a_id)
+        .expect("switch back to proj a");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let tools = session.store.tools();
+        assert_eq!(tools.selected_file_path().get_untracked(), "b.rs");
+        assert_eq!(
+            tools.selected_file_content().get_untracked(),
+            "pub fn b() -> i32 { 22 }\n"
+        );
+        assert!(tools.selected_file_dirty().get_untracked());
+    }
+
+    // RequestCloseFilesPanel prompts while dirty and SaveAllDirtyWorkspaceFiles closes after saving.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::RequestCloseFilesPanel),
+    )
+    .expect("request close files panel");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(session.store.tools().pending_close_panel_confirm().get_untracked());
+        assert!(session.store.shell().inspector_visible().get_untracked());
+    }
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::SaveAllDirtyWorkspaceFiles {
+            close_panel_after: true,
+        }),
+    )
+    .expect("save all dirty and close panel");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(!session.store.tools().pending_close_panel_confirm().get_untracked());
+        assert!(!session.store.shell().inspector_visible().get_untracked());
+        assert!(!session.store.tools().selected_file_dirty().get_untracked());
+    }
+    assert_eq!(
+        std::fs::read_to_string(proj_a.path().join("b.rs")).expect("read b.rs"),
+        "pub fn b() -> i32 { 22 }\n"
+    );
+}
+
+#[test]
+fn wave2_files_disk_conflict_detection_and_search_pagination_filters() {
+    use crate::messages::{CodingMsg, DesktopMessage};
+    use crate::store::{
+        WORKSPACE_SEARCH_MAX_FILE_BYTES, WORKSPACE_SEARCH_PAGE_SIZE, WorkbenchTab,
+    };
+
+    assert_eq!(WORKSPACE_SEARCH_PAGE_SIZE, 50);
+    assert_eq!(WORKSPACE_SEARCH_MAX_FILE_BYTES, 256 * 1024);
+
+    let home = tempfile::tempdir().expect("temp home");
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    std::fs::create_dir_all(workspace.path().join("src")).expect("create src");
+    std::fs::write(workspace.path().join("src").join("c.rs"), "fn init() {}\n")
+        .expect("write c.rs");
+
+    let mut rs_lines = String::new();
+    for i in 0..55 {
+        rs_lines.push_str(&format!("let item_{i} = \"Needle_{i}\";\n"));
+    }
+    std::fs::write(workspace.path().join("src").join("hits.rs"), &rs_lines)
+        .expect("write hits.rs");
+    std::fs::write(workspace.path().join("notes.txt"), "needle in txt\n").expect("write notes.txt");
+    let oversized = "needle ".repeat(45_000);
+    assert!(oversized.len() > WORKSPACE_SEARCH_MAX_FILE_BYTES);
+    std::fs::write(workspace.path().join("huge.txt"), oversized).expect("write huge.txt");
+
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(2202).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    app.open_project_folder(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &workspace.path().to_string_lossy(),
+    )
+    .expect("open workspace");
+    app.open_activity_detail(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        WorkbenchTab::Files,
+        None,
+    )
+    .expect("open files");
+    app.select_workspace_file(WindowId::PRIMARY, document.context_mut(), "src/c.rs")
+        .expect("select src/c.rs");
+
+    // Edit in buffer, then simulate external agent edit on disk before saving.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::ReplaceSelectedFileContent(String::from(
+            "fn user_edit() {}\n",
+        ))),
+    )
+    .expect("edit c.rs");
+    std::fs::write(
+        workspace.path().join("src").join("c.rs"),
+        "fn agent_edit() {}\n",
+    )
+    .expect("external edit");
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::SaveWorkspaceFile),
+    )
+    .expect("save should detect conflict");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let tools = session.store.tools();
+        assert!(tools.selected_file_disk_conflict().get_untracked());
+        assert_eq!(
+            tools.selected_file_content().get_untracked(),
+            "fn user_edit() {}\n"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("src").join("c.rs")).expect("disk c.rs"),
+        "fn agent_edit() {}\n"
+    );
+
+    // Resolve by loading latest disk version.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::ResolveWorkspaceFileConflict {
+            path: String::from("src/c.rs"),
+            overwrite: false,
+        }),
+    )
+    .expect("reload from disk");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let tools = session.store.tools();
+        assert!(!tools.selected_file_disk_conflict().get_untracked());
+        assert!(!tools.selected_file_dirty().get_untracked());
+        assert_eq!(
+            tools.selected_file_content().get_untracked(),
+            "fn agent_edit() {}\n"
+        );
+    }
+
+    // Trigger second conflict and resolve by overwriting disk.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::ReplaceSelectedFileContent(String::from(
+            "fn keep_mine() {}\n",
+        ))),
+    )
+    .expect("edit c.rs again");
+    std::fs::write(
+        workspace.path().join("src").join("c.rs"),
+        "fn external_two() {}\n",
+    )
+    .expect("external edit 2");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::SaveWorkspaceFile),
+    )
+    .expect("detect conflict 2");
+    assert!(
+        app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .tools()
+            .selected_file_disk_conflict()
+            .get_untracked()
+    );
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::ResolveWorkspaceFileConflict {
+            path: String::from("src/c.rs"),
+            overwrite: true,
+        }),
+    )
+    .expect("overwrite disk");
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("src").join("c.rs")).expect("disk c.rs"),
+        "fn keep_mine() {}\n"
+    );
+
+    // Search pagination (page size = 50), skipped >256 KiB file, and glob/case/regex filters.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::SearchWorkspaceContent {
+            query: String::from("needle"),
+            offset: 0,
+        }),
+    )
+    .expect("search page 0");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let tools = session.store.tools();
+        assert_eq!(tools.workspace_search_hits().len(), 50);
+        assert!(tools.workspace_search_has_more().get_untracked());
+        assert_eq!(tools.workspace_search_skipped_files().get_untracked(), 1);
+    }
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::SearchWorkspaceContentPage(50)),
+    )
+    .expect("search page 1");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let tools = session.store.tools();
+        assert_eq!(tools.workspace_search_hits().len(), 6);
+        assert!(!tools.workspace_search_has_more().get_untracked());
+    }
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::ToggleWorkspaceSearchCaseSensitive),
+    )
+    .expect("toggle case");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::ToggleWorkspaceSearchUseRegex),
+    )
+    .expect("toggle regex");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::SetWorkspaceSearchFileGlob(String::from("*.rs"))),
+    )
+    .expect("set glob");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::SearchWorkspaceContent {
+            query: String::from("Needle_5[0-4]"),
+            offset: 0,
+        }),
+    )
+    .expect("regex glob search");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let hits = session
+            .store
+            .tools()
+            .workspace_search_hits()
+            .get_untracked();
+        assert_eq!(hits.len(), 5);
+        assert!(hits.iter().all(|h| h.path.ends_with(".rs")));
+    }
+}
+
+#[test]
+fn wave2_git_conflicts_amend_tracking_stash_and_subagent_diff_view() {
+    use crate::messages::{CodingMsg, DesktopMessage};
+    use crate::store::{
+        git_detailed_status_entries_from_snapshot_with_truncated,
+        git_detailed_status_summary_text, parse_unified_diff_to_rows,
+    };
+
+    let detailed = lilia_harness::GitDetailedStatusSnapshot {
+        branch: Some(String::from("feature/ui")),
+        upstream: Some(String::from("origin/feature/ui")),
+        ahead: 2,
+        behind: 1,
+        staged: vec![String::from("a.rs")],
+        unstaged: Vec::new(),
+        untracked: Vec::new(),
+        unmerged: vec![lilia_harness::GitStatusEntry {
+            path: String::from("lib.rs"),
+            status: String::from("UU"),
+        }],
+        is_git_repo: true,
+    };
+    let (entries, truncated) = git_detailed_status_entries_from_snapshot_with_truncated(&detailed);
+    assert!(!truncated);
+    assert_eq!(entries.len(), 1);
+    let summary = git_detailed_status_summary_text(&detailed);
+    assert!(summary.contains("↑2 ↓1"));
+    assert!(summary.contains("1 冲突"));
+
+    let (parsed_diff, diff_truncated) = parse_unified_diff_to_rows(
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n",
+    );
+    assert!(!diff_truncated);
+    assert_eq!(parsed_diff.len(), 1);
+    assert_eq!(parsed_diff[0].path, "src/lib.rs");
+    assert_eq!(parsed_diff[0].hunks[0].lines.len(), 2);
+
+    let home = tempfile::tempdir().expect("temp home");
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    run_git(workspace.path(), &["init"]);
+    run_git(workspace.path(), &["config", "user.name", "Lilia Test"]);
+    run_git(
+        workspace.path(),
+        &["config", "user.email", "lilia@example.com"],
+    );
+    std::fs::write(workspace.path().join("lib.rs"), "pub fn v() -> i32 { 1 }\n")
+        .expect("write lib.rs");
+    run_git(workspace.path(), &["add", "."]);
+    run_git(workspace.path(), &["commit", "-m", "base"]);
+    run_git(workspace.path(), &["branch", "-M", "main"]);
+
+    run_git(workspace.path(), &["checkout", "-b", "topic"]);
+    std::fs::write(workspace.path().join("lib.rs"), "pub fn v() -> i32 { 2 }\n")
+        .expect("write topic lib.rs");
+    run_git(workspace.path(), &["commit", "-am", "topic change"]);
+
+    run_git(workspace.path(), &["checkout", "main"]);
+    std::fs::write(workspace.path().join("lib.rs"), "pub fn v() -> i32 { 3 }\n")
+        .expect("write main lib.rs");
+    run_git(workspace.path(), &["commit", "-am", "main change"]);
+
+    let merge_out = std::process::Command::new("git")
+        .current_dir(workspace.path())
+        .args(["merge", "topic"])
+        .output()
+        .expect("run merge");
+    assert!(!merge_out.status.success(), "expected merge conflict");
+
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let _project = runtime
+        .create_project("GitConflict", Some(&workspace.path().display().to_string()))
+        .expect("create project");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(2203).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+    app.refresh_diff(WindowId::PRIMARY, document.context_mut())
+        .expect("refresh diff");
+
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let conflicts = session.store.tools().git_conflicts().get_untracked();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].path, "lib.rs");
+        assert_eq!(conflicts[0].status, "UU");
+    }
+
+    // Resolve using Ours and commit via --amend? First finish merge commit, then test --amend + stash.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::GitResolveConflict {
+            path: String::from("lib.rs"),
+            ours: true,
+        }),
+    )
+    .expect("resolve conflict ours");
+    assert!(
+        app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .tools()
+            .git_conflicts()
+            .is_empty()
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("lib.rs"))
+            .expect("read ours")
+            .replace("\r\n", "\n"),
+        "pub fn v() -> i32 { 3 }\n"
+    );
+    run_git(workspace.path(), &["commit", "--no-edit"]);
+
+    // Test --amend commit flow.
+    std::fs::write(workspace.path().join("lib.rs"), "pub fn v() -> i32 { 4 }\n")
+        .expect("modify lib.rs");
+    run_git(workspace.path(), &["add", "lib.rs"]);
+    app.window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store
+        .tools()
+        .draft_commit_message()
+        .set(String::from("amended message"));
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::ToggleGitCommitAmend),
+    )
+    .expect("toggle amend");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::GitCommitChanges),
+    )
+    .expect("commit amend");
+    let last_msg = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .current_dir(workspace.path())
+            .args(["log", "-1", "--pretty=%s"])
+            .output()
+            .expect("git log")
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+    assert_eq!(last_msg, "amended message");
+
+    // Test sequential Stash push -> show preview -> apply -> drop.
+    std::fs::write(workspace.path().join("lib.rs"), "pub fn v() -> i32 { 5 }\n")
+        .expect("dirty lib.rs for stash");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::GitStashPush(Some(String::from("wip-stash")))),
+    )
+    .expect("stash push");
+    assert_eq!(
+        app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .tools()
+            .git_stashes()
+            .len(),
+        1
+    );
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::GitStashShow(Some(0))),
+    )
+    .expect("stash show");
+    assert!(
+        !app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .tools()
+            .git_stash_preview_files()
+            .is_empty()
+    );
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::GitStashApply(Some(0))),
+    )
+    .expect("stash apply");
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("lib.rs"))
+            .expect("applied lib.rs")
+            .replace("\r\n", "\n"),
+        "pub fn v() -> i32 { 5 }\n"
+    );
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::GitStashDrop(Some(0))),
+    )
+    .expect("stash drop");
+    assert!(
+        app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .tools()
+            .git_stashes()
+            .is_empty()
+    );
+}
+
+#[test]
+fn wave2_right_terminal_dock_pty_links_and_browser_controls() {
+    use crate::messages::{DesktopMessage, TerminalBrowserMsg};
+    use crate::store::{WorkbenchTab, extract_terminal_links};
+    use nana_ui::runtime::TerminalView;
+
+    let links = extract_terminal_links(
+        "error at src/app/coding.rs:12:4 and see (https://lilia.dev/docs?q=1).",
+    );
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[0].target, "src/app/coding.rs:12:4");
+    assert!(!links[0].is_url);
+    assert_eq!(links[1].target, "https://lilia.dev/docs?q=1");
+    assert!(links[1].is_url);
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(2204).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1440.0, 900.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    app.open_activity_detail(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        WorkbenchTab::Diff,
+        None,
+    )
+    .expect("open diff right panel");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(TerminalBrowserMsg::ToggleRightTerminalDock),
+    )
+    .expect("open right terminal dock");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(session.store.tools().right_terminal_dock_open().get_untracked());
+        assert_eq!(
+            session.store.shell().active_right_panel().get_untracked(),
+            WorkbenchTab::Diff
+        );
+    }
+    let mounted_roots = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .mounted
+        .roots()
+        .to_vec();
+    let mounted_terminals = find_entities::<TerminalView>(document.context(), &mounted_roots);
+    assert_eq!(
+        mounted_terminals.len(),
+        1,
+        "terminal dock must mount TerminalView alongside Diff"
+    );
+
+    // Search bar, Clear, Browser allow_localhost & inspector subtabs.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(TerminalBrowserMsg::PtyToggleSearch),
+    )
+    .expect("toggle pty search");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(TerminalBrowserMsg::PtySearchQueryChanged(String::from("warn"))),
+    )
+    .expect("pty search query");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(TerminalBrowserMsg::BrowserToggleAllowLocalhost),
+    )
+    .expect("toggle localhost");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(TerminalBrowserMsg::BrowserSetInspectorSubtab("network")),
+    )
+    .expect("switch browser subtab");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(TerminalBrowserMsg::CancelActiveAgentTerminal),
+    )
+    .expect("session-scoped cancel");
+
+    let session = app.window_session(WindowId::PRIMARY).expect("session");
+    let tools = session.store.tools();
+    assert!(tools.pty_search_open().get_untracked());
+    assert_eq!(tools.pty_search_query().get_untracked(), "warn");
+    assert!(tools.browser_allow_localhost().get_untracked());
+    assert_eq!(tools.browser_inspector_subtab().get_untracked(), "network");
+}
+
+#[test]
+fn wave2_trajectory_gantt_offsets_provenance_and_cache_hit_ratio() {
+    use crate::store::trajectory_rows_from_view;
+
+    let mut metrics = lilia_harness::TrajectoryMetrics::default();
+    metrics.total_events = 3;
+    metrics.turn_count = 1;
+    metrics.cache_hit_ratio = Some(0.625);
+    metrics.usage.input_tokens = 100;
+    metrics.usage.output_tokens = 40;
+    metrics.usage.cache_read_tokens = 60;
+    metrics.usage.cache_creation_tokens = 10;
+    metrics.usage.total_tokens = 140;
+
+    let raw = serde_json::json!({
+        "session_id": "sess-gantt",
+        "total_events": 3,
+        "last_sequence": 3,
+        "groups": [
+            {
+                "source_kind": "model",
+                "provenance": {
+                    "provider_id": "ctx-files",
+                    "source_kind": "workspace_file",
+                    "source_id": "src/main.rs",
+                    "source_version": "v2"
+                },
+                "items": [
+                    {
+                        "sequence": 1,
+                        "summary": "step one",
+                        "timestamp_unix_ms": 1_000,
+                        "turn_id": "turn-1"
+                    },
+                    {
+                        "sequence": 3,
+                        "summary": "step three",
+                        "timestamp_unix_ms": 3_000,
+                        "turn_id": "turn-1"
+                    }
+                ]
+            },
+            {
+                "source_kind": "tool",
+                "items": [
+                    {
+                        "sequence": 2,
+                        "summary": "step two",
+                        "timestamp_unix_ms": 1_500,
+                        "turn_id": "turn-1",
+                        "call_id": "call-2"
+                    }
+                ]
+            }
+        ],
+        "pending_approvals": [],
+        "metrics": metrics
+    });
+    let view: LiliaTrajectoryView = serde_json::from_value(raw).expect("parse trajectory");
+    let rows = trajectory_rows_from_view(&view);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].backend_cache_hit_bp, Some(6250));
+    assert_eq!(rows[0].provenance_provider_id, "ctx-files");
+    assert_eq!(rows[0].provenance_source_id, "src/main.rs");
+    assert_eq!(rows[0].total_span_ms, 2_000);
+    assert_eq!(rows[1].start_offset_bp, 0);
+    assert_eq!(rows[1].span_width_bp, 2_500);
+    assert_eq!(rows[2].start_offset_bp, 2_500);
+    assert_eq!(rows[2].span_width_bp, 7_500);
+}
+
+fn spawn_openai_mock_server(replies: Vec<String>) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback mock");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = std::thread::spawn(move || {
+        let mut received_bodies = Vec::new();
+        for (idx, reply_text) in replies.into_iter().enumerate() {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            while raw.len() < 1024 * 1024 {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some((name, value)) = line.split_once(':')
+                                    && name.trim().eq_ignore_ascii_case("content-length")
+                                    && let Ok(len) = value.trim().parse::<usize>()
+                                {
+                                    content_length = len;
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end + content_length
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Some(end) = header_end {
+                received_bodies.push(String::from_utf8_lossy(&raw[end..]).into_owned());
+            }
+            let body = serde_json::json!({
+                "id": format!("chatcmpl-reg-{idx}"),
+                "object": "chat.completion",
+                "model": "mock-model",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": reply_text },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9 }
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+        received_bodies
+    });
+    (addr, handle)
+}
+
+#[test]
+fn p0_1_attachment_created_via_prepare_file_attachment_survives_restart() {
+    let (addr, server_handle) = spawn_openai_mock_server(vec![String::from("ack attachment")]);
+    let home = tempfile::tempdir().expect("temp home");
+    let src_dir = tempfile::tempdir().expect("temp src");
+    let src_file = src_dir.path().join("architecture-notes.txt");
+    std::fs::write(&src_file, "important architecture attachment").expect("write src");
+
+    let stored_path;
+    let orphan_path;
+    {
+        let runtime =
+            LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+        runtime
+            .save_provider_profile_with_secret(
+                lilia_harness::LiliaProviderProfile {
+                    id: String::from("mock-p01"),
+                    label: String::from("Mock"),
+                    protocol_family: String::from("openai.chat-completions"),
+                    endpoint: format!("http://{addr}/v1"),
+                    model: String::from("mock-model"),
+                    credential_key: String::new(),
+                    is_default: true,
+                    models: Vec::new(),
+                    proxy_url: None,
+                    custom_headers: std::collections::BTreeMap::new(),
+                    context_window_override: None,
+                },
+                None,
+            )
+            .expect("save provider");
+        let task = runtime.create_task(None, "Attachment Turn").expect("create task");
+        let prepared = runtime
+            .prepare_file_attachment(&src_file)
+            .expect("prepare_file_attachment");
+        stored_path = prepared.attachment.path.clone();
+        assert!(std::path::Path::new(&stored_path).is_file());
+
+        let row = crate::store::ComposerAttachmentRow::from_prepared(&prepared);
+        let parts = crate::composer::attachments_to_content_parts(std::slice::from_ref(&row));
+        runtime
+            .run_task_prompt_with_parts(&task.id, "please inspect attachment", parts)
+            .expect("submit turn with attachment parts");
+
+        let att_dir = lilia_harness::attachments_dir(home.path());
+        std::fs::create_dir_all(&att_dir).expect("mkdir attachments");
+        orphan_path = att_dir.join("deadbeef-orphan-file.txt");
+        std::fs::write(&orphan_path, "unreferenced").expect("write orphan");
+    }
+
+    let runtime2 =
+        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    let app2 = LiliaDesktopApp::from_harness(runtime2).expect("restart app");
+    app2.wait_for_attachment_cleanup();
+
+    assert!(
+        std::path::Path::new(&stored_path).is_file(),
+        "submitted attachment at {stored_path} must survive restart cleanup"
+    );
+    assert!(
+        !orphan_path.exists(),
+        "unreferenced orphan attachment must still be cleaned up"
+    );
+    drop(app2);
+    let _ = server_handle.join();
+}
+
+#[test]
+fn p1_1_mcp_edit_preserves_existing_dot_mcp_json_source_path() {
+    let home = tempfile::tempdir().expect("temp home");
+    let project_dir = tempfile::tempdir().expect("temp project");
+    let dot_mcp = project_dir.path().join(".mcp.json");
+    std::fs::write(
+        &dot_mcp,
+        serde_json::json!({
+            "mcpServers": {
+                "repo-helper": {
+                    "command": "echo",
+                    "args": ["initial"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write .mcp.json");
+
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(9101).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+    app.open_project_folder(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &project_dir.path().to_string_lossy(),
+    )
+    .expect("open project");
+    app.sync_extensions_config(
+        app.window_session(WindowId::PRIMARY).expect("session").store,
+    )
+    .expect("sync extensions");
+
+    app.edit_mcp_server_in_scope(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        "repo-helper",
+        "project",
+    )
+    .expect("edit mcp server");
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        store
+            .settings()
+            .draft_mcp_args()
+            .set(String::from("updated-arg"));
+    }
+    app.save_mcp_server(WindowId::PRIMARY, document.context_mut())
+        .expect("save mcp server");
+
+    let canonical_dot_mcp = std::fs::canonicalize(&dot_mcp).unwrap_or(dot_mcp.clone());
+    let updated_raw = std::fs::read_to_string(&dot_mcp).expect("read updated .mcp.json");
+    assert!(
+        updated_raw.contains("updated-arg"),
+        "editing server loaded from .mcp.json must write back to .mcp.json, got: {updated_raw}"
+    );
+    let configs = app
+        .harness_read()
+        .list_mcp_server_configs()
+        .expect("list mcp configs");
+    let cfg = configs
+        .into_iter()
+        .find(|c| c.name == "repo-helper")
+        .expect("find repo-helper");
+    assert_eq!(
+        cfg.source_path.as_deref().map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())),
+        Some(canonical_dot_mcp)
+    );
+}
+
+#[test]
+fn p1_2_artifact_browser_preview_writes_html_svg_and_keeps_modal_mermaid_only() {
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(9102).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+
+    let html_frag = crate::app::turn::write_artifact_preview_file(
+        home.path(),
+        "html",
+        "<section>Hello Preview</section>",
+    )
+    .expect("write html fragment");
+    assert!(html_frag.starts_with(home.path().join("artifacts").join("previews")));
+    assert_eq!(html_frag.extension().and_then(|e| e.to_str()), Some("html"));
+    let html_body = std::fs::read_to_string(&html_frag).expect("read html preview");
+    assert!(html_body.contains("<!doctype html>"));
+    assert!(html_body.contains("<section>Hello Preview</section>"));
+
+    let svg_file = crate::app::turn::write_artifact_preview_file(
+        home.path(),
+        "svg",
+        "<svg viewBox=\"0 0 10 10\"></svg>",
+    )
+    .expect("write svg preview");
+    assert_eq!(svg_file.extension().and_then(|e| e.to_str()), Some("svg"));
+    assert_eq!(
+        std::fs::read_to_string(&svg_file).expect("read svg"),
+        "<svg viewBox=\"0 0 10 10\"></svg>"
+    );
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        crate::messages::ConversationMsg::OpenArtifactPreview {
+            title: String::from("HTML Preview"),
+            kind: String::from("html"),
+            source: String::from("<div>raw</div>"),
+        }
+        .into(),
+    )
+    .expect("dispatch html OpenArtifactPreview");
+    let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+    assert!(
+        !store.conversation().artifact_preview_open().get_untracked(),
+        "HTML must not open the raw-source modal"
+    );
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        crate::messages::ConversationMsg::OpenArtifactPreview {
+            title: String::from("Mermaid Preview"),
+            kind: String::from("mermaid"),
+            source: String::from("graph TD; A-->B;"),
+        }
+        .into(),
+    )
+    .expect("dispatch mermaid OpenArtifactPreview");
+    assert!(store.conversation().artifact_preview_open().get_untracked());
+    assert_eq!(store.conversation().artifact_preview_kind().get_untracked(), "mermaid");
+}
+
+#[test]
+fn p1_4_providers_synced_error_unblocks_and_queued_submit_runs_when_ready() {
+    let (addr, server_handle) = spawn_openai_mock_server(vec![String::from("queued reply ok")]);
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(9104).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+
+    let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+    // Simulate background sync still in flight (as in RuntimeApplication::build with defer_heavy_io=true)
+    store.shell().providers_initialized().set(false);
+    assert!(!store.shell().providers_initialized().get_untracked());
+
+    // Queue a prompt while providers are still initializing
+    store
+        .conversation()
+        .draft_prompt()
+        .set(String::from("hello after init"));
+    app.submit_prompt(WindowId::PRIMARY, document.context_mut())
+        .expect("queue submit while initializing");
+    assert!(
+        store.shell().tasks().len() == 0,
+        "submit must wait in pending queue before provider init finishes"
+    );
+
+    // Register a real provider and complete ProvidersSynced -> queued submit auto-dispatches!
+    app.harness_read()
+        .save_provider_profile_with_secret(
+            lilia_harness::LiliaProviderProfile {
+                id: String::from("mock-p14"),
+                label: String::from("Mock"),
+                protocol_family: String::from("openai.chat-completions"),
+                endpoint: format!("http://{addr}/v1"),
+                model: String::from("mock-model"),
+                credential_key: String::new(),
+                is_default: true,
+                models: Vec::new(),
+                proxy_url: None,
+                custom_headers: std::collections::BTreeMap::new(),
+                context_window_override: None,
+            },
+            None,
+        )
+        .expect("save provider");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        crate::messages::SettingsMsg::ProvidersSynced {
+            payload: Box::new(crate::messages::ProvidersSyncPayload {
+                rows: Vec::new(),
+                env_rows: Vec::new(),
+                provider_ready: true,
+                web_search_cfg: None,
+            }),
+            toast: None,
+            reset_form: false,
+            error: None,
+        }
+        .into(),
+    )
+    .expect("ProvidersSynced ready");
+
+    assert!(store.shell().providers_initialized().get_untracked());
+    assert!(
+        store.conversation().draft_prompt().get_untracked().is_empty(),
+        "queued SyncSubmit must auto-dispatch once ProvidersSynced arrives"
+    );
+    let bodies = server_handle.join().expect("join server");
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].contains("hello after init"));
+
+    // Also verify error payload still sets providers_initialized = true
+    store.shell().providers_initialized().set(false);
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        crate::messages::SettingsMsg::ProvidersSynced {
+            payload: Box::new(crate::messages::ProvidersSyncPayload {
+                rows: Vec::new(),
+                env_rows: Vec::new(),
+                provider_ready: false,
+                web_search_cfg: None,
+            }),
+            toast: Some(("error", String::from("模型服务初始化失败：boom"))),
+            reset_form: false,
+            error: Some(String::from("boom")),
+        }
+        .into(),
+    )
+    .expect("ProvidersSynced error");
+    assert!(store.shell().providers_initialized().get_untracked());
+}
+
+#[test]
+fn p1_5_apply_launch_request_drains_all_queued_cli_prompts_sequentially() {
+    let (addr, server_handle) = spawn_openai_mock_server(vec![
+        String::from("reply one"),
+        String::from("reply two"),
+    ]);
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    runtime
+        .save_provider_profile_with_secret(
+            lilia_harness::LiliaProviderProfile {
+                id: String::from("mock-p15"),
+                label: String::from("Mock"),
+                protocol_family: String::from("openai.chat-completions"),
+                endpoint: format!("http://{addr}/v1"),
+                model: String::from("mock-model"),
+                credential_key: String::new(),
+                is_default: true,
+                models: Vec::new(),
+                proxy_url: None,
+                custom_headers: std::collections::BTreeMap::new(),
+                context_window_override: None,
+            },
+            None,
+        )
+        .expect("save provider");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(9105).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+
+    crate::app::enqueue_cli_prompt(home.path(), "first cli prompt").expect("enqueue 1");
+    crate::app::enqueue_cli_prompt(home.path(), "second cli prompt").expect("enqueue 2");
+
+    let req = lilia_platform::launcher::LaunchRequest {
+        mode: Some(String::from("code")),
+        ..Default::default()
+    };
+    app.apply_launch_request(WindowId::PRIMARY, document.context_mut(), req)
+        .expect("apply_launch_request");
+
+    let bodies = server_handle.join().expect("join server");
+    assert_eq!(bodies.len(), 2, "both queued CLI prompts must be executed");
+    assert!(bodies[0].contains("first cli prompt"));
+    assert!(bodies[1].contains("second cli prompt"));
+}
+
+#[test]
+fn p1_6_pty_open_detected_link_uses_one_based_coords_and_exits_settings() {
+    let home = tempfile::tempdir().expect("temp home");
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    std::fs::create_dir_all(workspace.path().join("src")).expect("mkdir src");
+    std::fs::write(workspace.path().join("src/lib.rs"), "line1\nline2\nline3\n").expect("write");
+
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(9106).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+    app.open_project_folder(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &workspace.path().to_string_lossy(),
+    )
+    .expect("open workspace");
+
+    // Switch to full-page Settings first
+    app.select_tab(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        crate::store::WorkbenchTab::Settings,
+    )
+    .expect("open settings");
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        crate::messages::TerminalBrowserMsg::PtyOpenDetectedLink(String::from("src/lib.rs:12:5"))
+            .into(),
+    )
+    .expect("pty open detected link");
+
+    let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+    assert_eq!(
+        store.shell().active_tab().get_untracked(),
+        crate::store::WorkbenchTab::Conversation
+    );
+    assert!(store.shell().inspector_visible().get_untracked());
+    assert_eq!(
+        crate::store::effective_right_panel(store),
+        crate::store::WorkbenchTab::Files
+    );
+    let jump = store
+        .tools()
+        .pending_editor_jump()
+        .get_untracked()
+        .expect("pending_editor_jump");
+    assert_eq!(jump.1, 12);
+    assert_eq!(jump.2, 5);
+
+    // Move live TextArea caret directly without TextChanged and verify resolve_live_editor_cursor reads it
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+    let editor_node = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .targets
+        .mounted_node_id(document.context().world(), crate::target_ids::FILES_EDITOR)
+        .expect("FILES_EDITOR mounted");
+    let ta_entity = nana_ui::runtime::Entity::<nana_ui::runtime::TextArea>::from_stable_id(editor_node);
+    document
+        .context_mut()
+        .update_component(ta_entity, |ta, _| {
+            let offset = "line1\nli".len();
+            ta.state.selection = nana_ui::runtime::TextSelection::new(offset, offset);
+        })
+        .expect("move caret");
+    assert_eq!(
+        app.resolve_live_editor_cursor(WindowId::PRIMARY, document.context()),
+        (1, 2)
+    );
+}
+
+#[test]
+fn p1_7_browser_allow_localhost_persists_across_restart() {
+    let home = tempfile::tempdir().expect("temp home");
+    {
+        let runtime =
+            LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+        let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+        let doc_id = DocumentId::new(9107).expect("doc id");
+        let mut document = RuntimeDocument::new(doc_id);
+        app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+            .expect("mount");
+
+        app.process_desktop_message(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            None,
+            crate::messages::TerminalBrowserMsg::BrowserToggleAllowLocalhost.into(),
+        )
+        .expect("toggle allow_localhost");
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        assert!(store.tools().browser_allow_localhost().get_untracked());
+        let prefs = app
+            .snapshot_workspace_layout_prefs(WindowId::PRIMARY)
+            .expect("snapshot prefs");
+        assert!(prefs.browser_allow_localhost);
+        crate::app::write_workspace_layout_prefs_to_home(home.path(), &prefs)
+            .expect("persist prefs");
+    }
+
+    let runtime2 =
+        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    let app2 = LiliaDesktopApp::from_harness(runtime2).expect("restart app");
+    assert!(app2.harness_read().browser_is_allow_localhost());
+}
+
+#[test]
+fn p1_8_unicode_sidebar_search_and_prompt_history_cursor_reset() {
+    let (addr, server_handle) = spawn_openai_mock_server(vec![String::from("ok")]);
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    runtime
+        .save_provider_profile_with_secret(
+            lilia_harness::LiliaProviderProfile {
+                id: String::from("mock-p18"),
+                label: String::from("Mock"),
+                protocol_family: String::from("openai.chat-completions"),
+                endpoint: format!("http://{addr}/v1"),
+                model: String::from("mock-model"),
+                credential_key: String::new(),
+                is_default: true,
+                models: Vec::new(),
+                proxy_url: None,
+                custom_headers: std::collections::BTreeMap::new(),
+                context_window_override: None,
+            },
+            None,
+        )
+        .expect("save provider");
+    let task = runtime.create_task(None, "Unicode Search").expect("task");
+    // Turkish dotted capital 'İ' expands from 2 bytes to 3 bytes on to_lowercase()
+    runtime
+        .run_task_prompt(&task.id, "İİİİİİİİİİ prefix before 中文target_token suffix")
+        .expect("run unicode prompt");
+    let _ = server_handle.join();
+
+    let hits = crate::app::workbench::search_messages_across_tasks(&runtime, "中文target_token");
+    let snippet = hits.get(task.id.as_str()).expect("must match task");
+    assert!(snippet.contains("中文target_token"), "got snippet: {snippet}");
+
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(9108).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+    app.record_prompt_history("older prompt");
+    assert!(
+        app.try_navigate_prompt_history(WindowId::PRIMARY, document.context_mut(), true)
+            .expect("navigate up")
+    );
+    let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+    assert_eq!(
+        store.conversation().draft_prompt().get_untracked(),
+        "older prompt"
+    );
+    // Simulate user editing the draft after recalling history
+    store
+        .conversation()
+        .draft_prompt()
+        .set(String::from("older prompt edited"));
+    assert!(
+        !app.try_navigate_prompt_history(WindowId::PRIMARY, document.context_mut(), false)
+            .expect("down after edit must be ignored instead of clobbering"),
+    );
+    assert_eq!(
+        store.conversation().draft_prompt().get_untracked(),
+        "older prompt edited"
+    );
+}
+
+#[test]
+fn p1_15_automation_edit_loads_and_clears_timezone() {
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(9115).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        store
+            .settings()
+            .draft_automation_name()
+            .set(String::from("tz-job"));
+        store
+            .settings()
+            .draft_automation_prompt()
+            .set(String::from("check tz"));
+        store
+            .settings()
+            .draft_automation_schedule_kind()
+            .set(String::from("cron"));
+        store
+            .settings()
+            .draft_automation_cron_expr()
+            .set(String::from("0 9 * * *"));
+        store
+            .settings()
+            .draft_automation_timezone()
+            .set(String::from("Asia/Shanghai"));
+    }
+    app.save_automation_action(WindowId::PRIMARY, document.context_mut())
+        .expect("save automation with tz");
+
+    let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+    let saved_id = store.settings().automations().get_untracked()[0].id.clone();
+    assert_eq!(
+        store.settings().automations().get_untracked()[0].timezone,
+        "Asia/Shanghai"
+    );
+
+    app.edit_automation_action(WindowId::PRIMARY, document.context_mut(), &saved_id)
+        .expect("edit automation");
+    assert_eq!(
+        store
+            .settings()
+            .draft_automation_timezone()
+            .get_untracked(),
+        "Asia/Shanghai"
+    );
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        crate::messages::SettingsMsg::ClearDraftAutomationTimezone.into(),
+    )
+    .expect("clear timezone");
+    assert!(
+        store
+            .settings()
+            .draft_automation_timezone()
+            .get_untracked()
+            .is_empty()
+    );
+
+    app.save_automation_action(WindowId::PRIMARY, document.context_mut())
+        .expect("save cleared tz");
+    assert!(
+        store.settings().automations().get_untracked()[0]
+            .timezone
+            .is_empty()
+    );
+    let specs = app.harness_read().list_automations().expect("list");
+    assert_eq!(specs[0].timezone, None);
+}
+
+#[test]
+fn p2_parse_unified_diff_rejects_plain_prose_bullets_and_select_task_exits_settings() {
+    let prose = "- first bullet item\n+ second bullet item\nnormal text\n";
+    assert!(
+        crate::app::turn::parse_unified_diff_to_hunks(prose).is_empty(),
+        "plain prose with leading -/+ must not produce fake diff hunks"
+    );
+    let valid = "@@ -1,2 +1,2 @@\n-old\n+new\n";
+    assert_eq!(crate::app::turn::parse_unified_diff_to_hunks(valid).len(), 1);
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let task = runtime.create_task(None, "Pending Task").expect("task");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(9200).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+
+    app.select_tab(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        crate::store::WorkbenchTab::Settings,
+    )
+    .expect("open settings");
+    app.select_task(WindowId::PRIMARY, document.context_mut(), task.id.as_str())
+        .expect("select task from settings");
+    let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+    assert_eq!(
+        store.shell().active_tab().get_untracked(),
+        crate::store::WorkbenchTab::Conversation
+    );
 }

@@ -260,9 +260,14 @@ pub const SETTINGS_PROVIDER_TEST_PREFIX: &str = "lilia.settings.provider.test.";
 pub const SETTINGS_PROVIDER_DELETE_PREFIX: &str = "lilia.settings.provider.delete.";
 pub const SETTINGS_PROVIDER_IMPORT_ENV_PREFIX: &str = "lilia.settings.provider.import-env.";
 pub const SETTINGS_PERMISSION_RULE_TOOL: &str = "lilia.settings.permission.tool";
-pub const SETTINGS_PERMISSION_RULE_PATTERN: &str = "lilia.settings.permission.pattern";
+pub const SETTINGS_PERMISSION_RULE_COMMAND_PREFIX: &str =
+    "lilia.settings.permission.command-prefix";
+pub const SETTINGS_PERMISSION_RULE_PATH_GLOB: &str = "lilia.settings.permission.path-glob";
 pub const SETTINGS_PERMISSION_RULE_ACTION: &str = "lilia.settings.permission.action";
+pub const SETTINGS_PERMISSION_RULE_CANCEL_EDIT: &str = "lilia.settings.permission.cancel-edit";
 pub const SETTINGS_PERMISSION_RULE_ADD: &str = "lilia.settings.permission.add";
+pub const SETTINGS_PERMISSION_RULE_EDIT_PREFIX: &str = "lilia.settings.permission.edit.";
+pub const SETTINGS_PERMISSION_RULE_TOGGLE_PREFIX: &str = "lilia.settings.permission.toggle.";
 pub const SETTINGS_PERMISSION_RULE_REMOVE_PREFIX: &str = "lilia.settings.permission.remove.";
 pub const SETTINGS_WEB_SEARCH_PROVIDER: &str = "lilia.settings.web-search.provider";
 pub const SETTINGS_WEB_SEARCH_API_KEY: &str = "lilia.settings.web-search.api-key";
@@ -360,6 +365,50 @@ pub const SETTINGS_IMPORT_PATH: &str = "lilia.settings.import.path";
 pub const SETTINGS_IMPORT_PREVIEW: &str = "lilia.settings.import.preview";
 pub const SETTINGS_IMPORT_EXECUTE: &str = "lilia.settings.import.execute";
 
+// Wave 2 desktop-settings target IDs
+pub const SETTINGS_PROFILE_TOOL_ALLOWLIST: &str = "lilia.settings.profile.tool-allowlist";
+pub const SETTINGS_PROFILE_CONTEXT_PROVIDERS: &str = "lilia.settings.profile.context-providers";
+pub const SETTINGS_PROFILE_MAX_STEPS: &str = "lilia.settings.profile.max-steps";
+pub const SETTINGS_PROFILE_DEFAULT_PERMISSION: &str = "lilia.settings.profile.default-permission";
+pub const SETTINGS_MCP_TIMEOUT_MS: &str = "lilia.settings.mcp.timeout-ms";
+pub const SETTINGS_MCP_AUTH_HEADER: &str = "lilia.settings.mcp.auth-header";
+pub const SETTINGS_MCP_AUTH_SCHEME: &str = "lilia.settings.mcp.auth-scheme";
+pub const SETTINGS_MCP_OAUTH_CLIENT_ID: &str = "lilia.settings.mcp.oauth.client-id";
+pub const SETTINGS_MCP_OAUTH_AUTH_URL: &str = "lilia.settings.mcp.oauth.auth-url";
+pub const SETTINGS_MCP_OAUTH_TOKEN_URL: &str = "lilia.settings.mcp.oauth.token-url";
+pub const SETTINGS_MCP_OAUTH_SCOPES: &str = "lilia.settings.mcp.oauth.scopes";
+pub const SETTINGS_MCP_IMPORT_PATH: &str = "lilia.settings.mcp.import-path";
+pub const SETTINGS_MCP_IMPORT_CLAUDE: &str = "lilia.settings.mcp.import-claude";
+pub const SETTINGS_MCP_STDERR_PREFIX: &str = "lilia.settings.mcp.stderr.";
+pub const SETTINGS_MCP_CATALOG_PREFIX: &str = "lilia.settings.mcp.catalog.";
+pub const SETTINGS_MCP_ELICITATION_ACCEPT_PREFIX: &str =
+    "lilia.settings.mcp.elicitation.accept.";
+pub const SETTINGS_MCP_ELICITATION_DECLINE_PREFIX: &str =
+    "lilia.settings.mcp.elicitation.decline.";
+pub const SETTINGS_MCP_OAUTH_LOGIN_PREFIX: &str = "lilia.settings.mcp.oauth-login.";
+pub const CENTER_MCP_ELICITATION_ACCEPT_PREFIX: &str =
+    "lilia.center.mcp.elicitation.accept.";
+pub const CENTER_MCP_ELICITATION_DECLINE_PREFIX: &str =
+    "lilia.center.mcp.elicitation.decline.";
+pub const SETTINGS_SKILL_TOGGLE_PREFIX: &str = "lilia.settings.skill.toggle.";
+pub const SETTINGS_HOOK_MATCHER_KIND: &str = "lilia.settings.hook.matcher-kind";
+pub const SETTINGS_HOOK_TIMEOUT_MS: &str = "lilia.settings.hook.timeout-ms";
+pub const SETTINGS_HOOK_TEST_TOOL: &str = "lilia.settings.hook.test-tool";
+pub const SETTINGS_HOOK_TEST_EXECUTE: &str = "lilia.settings.hook.test-execute";
+pub const SETTINGS_HOOK_DRY_RUN: &str = "lilia.settings.hook.dry-run";
+pub const SETTINGS_HOOK_IMPORT_PATH: &str = "lilia.settings.hook.import-path";
+pub const SETTINGS_HOOK_IMPORT_CLAUDE: &str = "lilia.settings.hook.import-claude";
+pub const SETTINGS_AUTOMATION_TIMEZONE: &str = "lilia.settings.automation.timezone";
+pub const SETTINGS_AUTOMATION_TIMEZONE_CLEAR: &str = "lilia.settings.automation.timezone-clear";
+pub const SETTINGS_REMOTE_PC_NAME_INPUT: &str = "lilia.settings.remote.pc-name.input";
+pub const SETTINGS_REMOTE_PC_NAME_SAVE: &str = "lilia.settings.remote.pc-name.save";
+pub const SETTINGS_REMOTE_PORT_INPUT: &str = "lilia.settings.remote.port.input";
+pub const SETTINGS_REMOTE_PORT_SAVE: &str = "lilia.settings.remote.port.save";
+pub const SETTINGS_SYSTEM_AUTOSTART: &str = "lilia.settings.system.autostart";
+pub const SETTINGS_SYSTEM_CHECK_UPDATES: &str = "lilia.settings.system.check-updates";
+pub const SETTINGS_SYSTEM_OPEN_RELEASE: &str = "lilia.settings.system.open-release";
+pub const SETTINGS_SYSTEM_REFRESH_KEYRING: &str = "lilia.settings.system.refresh-keyring";
+
 pub const BROWSER_BACK: &str = "lilia.browser.nav.back";
 pub const BROWSER_FORWARD: &str = "lilia.browser.nav.forward";
 pub const BROWSER_RELOAD: &str = "lilia.browser.nav.reload";
@@ -396,6 +445,27 @@ pub const APPROVAL_DENY_PREFIX: &str = "lilia.approval.deny.";
 pub const APPROVAL_APPROVE_ALL: &str = "lilia.approval.approve-all";
 pub const MARKDOWN_IMAGE_VIEWER: &str = "lilia.markdown.image-viewer";
 pub const MARKDOWN_DIAGRAM_DIALOG: &str = "lilia.markdown.diagram-dialog";
+
+// --- desktop-chat Wave 2 additions ---
+pub const THEME_SYSTEM: &str = "lilia.workbench.theme.system";
+pub const CHAT_DROP_ZONE: &str = "lilia.chat.drop-zone";
+pub const GLOBAL_PENDING_BADGE: &str = "lilia.workbench.global-pending";
+pub const INTERRUPTED_RECOVERY_BANNER: &str = "lilia.chat.interrupted-banner";
+pub const INTERRUPTED_RECOVERY_DISMISS: &str = "lilia.chat.interrupted-dismiss";
+pub const INTERRUPTED_RECOVERY_RESUME_PREFIX: &str = "lilia.chat.interrupted-resume.";
+pub const WELCOME_OPEN_PROJECT: &str = "lilia.welcome.open-project";
+pub const WELCOME_ENV_IMPORT_PREFIX: &str = "lilia.welcome.env-import.";
+pub const PROVIDER_MISSING_BANNER_CTA: &str = "lilia.composer.provider-cta";
+pub const COMPOSER_EXPORT_MARKDOWN: &str = "lilia.task-session.composer.export-markdown";
+pub const ARTIFACT_PREVIEW_DIALOG: &str = "lilia.artifact.preview-dialog";
+pub const MARKDOWN_ARTIFACT_PREVIEW_PREFIX: &str = "lilia.markdown.artifact-preview.";
+pub const APPROVAL_DENY_REASON_PREFIX: &str = "lilia.approval.deny-reason.";
+pub const APPROVAL_DENY_WITH_REASON_PREFIX: &str = "lilia.approval.deny-with-reason.";
+pub const PROJECT_PIN_PREFIX: &str = "lilia.project.pin.";
+pub const PROJECT_ARCHIVE_PREFIX: &str = "lilia.project.archive.";
+pub const TASK_MOVE_PROJECT_PREFIX: &str = "lilia.task.move-project.";
+pub const STREAMING_TOOL_TOGGLE_PREFIX: &str = "lilia.task-session.streaming-tool.toggle.";
+pub const STREAMING_TOOL_JUMP_PREFIX: &str = "lilia.task-session.streaming-tool.jump.";
 
 pub const CONFIRM_DIALOG_CONFIRM: &str = "lilia.confirm.confirm";
 pub const CONFIRM_DIALOG_CANCEL: &str = "lilia.confirm.cancel";
@@ -815,4 +885,114 @@ pub fn composer_attachment_preview_target_id(id: &str) -> String {
 
 pub fn approval_allow_durable_target_id(action_id: &str) -> String {
     format!("{APPROVAL_ALLOW_DURABLE_PREFIX}{action_id}")
+}
+
+// --- desktop-chat Wave 2 target id helpers ---
+pub fn interrupted_recovery_resume_target_id(task_id: &str) -> String {
+    format!("{INTERRUPTED_RECOVERY_RESUME_PREFIX}{task_id}")
+}
+
+pub fn welcome_env_import_target_id(env_var: &str) -> String {
+    format!("{WELCOME_ENV_IMPORT_PREFIX}{env_var}")
+}
+
+pub fn markdown_artifact_preview_target_id(id: &str) -> String {
+    format!("{MARKDOWN_ARTIFACT_PREVIEW_PREFIX}{id}")
+}
+
+pub fn approval_deny_reason_target_id(action_id: &str) -> String {
+    format!("{APPROVAL_DENY_REASON_PREFIX}{action_id}")
+}
+
+pub fn approval_deny_with_reason_target_id(action_id: &str) -> String {
+    format!("{APPROVAL_DENY_WITH_REASON_PREFIX}{action_id}")
+}
+
+pub fn project_pin_target_id(project_id: &str) -> String {
+    format!("{PROJECT_PIN_PREFIX}{project_id}")
+}
+
+pub fn project_archive_target_id(project_id: &str) -> String {
+    format!("{PROJECT_ARCHIVE_PREFIX}{project_id}")
+}
+
+pub fn task_move_project_target_id(task_id: &str, project_id: &str) -> String {
+    format!("{TASK_MOVE_PROJECT_PREFIX}{task_id}.{project_id}")
+}
+
+pub fn streaming_tool_toggle_target_id(call_id: &str) -> String {
+    format!("{STREAMING_TOOL_TOGGLE_PREFIX}{call_id}")
+}
+
+pub fn streaming_tool_jump_target_id(call_id: &str) -> String {
+    format!("{STREAMING_TOOL_JUMP_PREFIX}{call_id}")
+}
+
+// === Wave 2 desktop-workbench ===
+pub const INSPECTOR_TERMINAL_DOCK_TOGGLE: &str =
+    "lilia.task-session.inspector.terminal-dock-toggle";
+pub const INSPECTOR_CLOSE_SAVE_ALL: &str = "lilia.task-session.inspector.close-save-all";
+pub const INSPECTOR_CLOSE_KEEP_DRAFT: &str = "lilia.task-session.inspector.close-keep-draft";
+pub const INSPECTOR_CLOSE_CANCEL: &str = "lilia.task-session.inspector.close-cancel";
+
+pub const FILES_TAB_PREFIX: &str = "lilia.files.tab.";
+pub const FILES_TAB_CLOSE_PREFIX: &str = "lilia.files.tab.close.";
+pub const FILES_CONFLICT_RELOAD: &str = "lilia.files.conflict.reload";
+pub const FILES_CONFLICT_OVERWRITE: &str = "lilia.files.conflict.overwrite";
+pub const FILES_REVEAL_IN_FM: &str = "lilia.files.reveal-in-file-manager";
+pub const FILES_IMAGE_PREVIEW: &str = "lilia.files.image-preview";
+pub const FILES_SEARCH_CASE_TOGGLE: &str = "lilia.files.content-search.case-toggle";
+pub const FILES_SEARCH_REGEX_TOGGLE: &str = "lilia.files.content-search.regex-toggle";
+pub const FILES_SEARCH_GLOB_INPUT: &str = "lilia.files.content-search.glob-input";
+pub const FILES_LSP_STATUS: &str = "lilia.files.lsp.status";
+pub const FILES_LSP_DEFINITION: &str = "lilia.files.lsp.definition";
+pub const FILES_LSP_HOVER: &str = "lilia.files.lsp.hover";
+pub const FILES_LSP_REFERENCES: &str = "lilia.files.lsp.references";
+pub const FILES_LSP_REFRESH_DIAGS: &str = "lilia.files.lsp.refresh-diags";
+pub const FILES_LSP_REF_PREFIX: &str = "lilia.files.lsp.ref.";
+pub const FILES_DIRTY_TAB_SAVE: &str = "lilia.files.dirty-tab.save";
+pub const FILES_DIRTY_TAB_DISCARD: &str = "lilia.files.dirty-tab.discard";
+pub const FILES_DIRTY_TAB_CANCEL: &str = "lilia.files.dirty-tab.cancel";
+
+pub const DIFF_SUBTAB_BRANCHES: &str = "lilia.diff.subtab.branches";
+pub const DIFF_AHEAD_BEHIND_PILL: &str = "lilia.diff.ahead-behind";
+pub const DIFF_COMMIT_AMEND: &str = "lilia.diff.commit.amend";
+pub const DIFF_COMMIT_AI_GEN: &str = "lilia.diff.commit.ai-generate";
+pub const DIFF_GIT_PUSH_UPSTREAM: &str = "lilia.diff.git.push-upstream";
+pub const DIFF_CONFLICT_OURS_PREFIX: &str = "lilia.diff.conflict.ours.";
+pub const DIFF_CONFLICT_THEIRS_PREFIX: &str = "lilia.diff.conflict.theirs.";
+pub const DIFF_MERGE_ABORT: &str = "lilia.diff.merge-abort";
+pub const DIFF_BRANCH_DELETE_PREFIX: &str = "lilia.diff.branch.delete.";
+pub const DIFF_REMOTE_BRANCH_CHECKOUT_PREFIX: &str = "lilia.diff.remote-branch.checkout.";
+pub const DIFF_STASH_APPLY_PREFIX: &str = "lilia.diff.stash.apply.";
+pub const DIFF_STASH_DROP_PREFIX: &str = "lilia.diff.stash.drop.";
+pub const DIFF_STASH_PREVIEW_PREFIX: &str = "lilia.diff.stash.preview.";
+pub const DIFF_WORKTREE_FORCE_TOGGLE: &str = "lilia.diff.worktree.force-toggle";
+pub const DIFF_WORKTREE_OPEN_PREFIX: &str = "lilia.diff.worktree.open.";
+
+pub const TERMINAL_CMD_CLEAR: &str = "lilia.terminal.cmd.clear";
+pub const TERMINAL_CMD_SEARCH_TOGGLE: &str = "lilia.terminal.cmd.search-toggle";
+pub const TERMINAL_SEARCH_INPUT: &str = "lilia.terminal.search.input";
+pub const TERMINAL_SEARCH_PREV: &str = "lilia.terminal.search.prev";
+pub const TERMINAL_SEARCH_NEXT: &str = "lilia.terminal.search.next";
+pub const TERMINAL_SCROLL_UP: &str = "lilia.terminal.scroll.up";
+pub const TERMINAL_SCROLL_DOWN: &str = "lilia.terminal.scroll.down";
+pub const TERMINAL_SCROLL_BOTTOM: &str = "lilia.terminal.scroll.bottom";
+pub const TERMINAL_LINK_PREFIX: &str = "lilia.terminal.link.";
+
+pub const BROWSER_ALLOW_LOCALHOST_TOGGLE: &str = "lilia.browser.allow-localhost";
+pub const BROWSER_INSPECTOR_DETAILS: &str = "lilia.browser.inspector.details";
+pub const BROWSER_INSPECTOR_CONSOLE: &str = "lilia.browser.inspector.console";
+pub const BROWSER_INSPECTOR_NETWORK: &str = "lilia.browser.inspector.network";
+pub const BROWSER_CLEAR_LOGS: &str = "lilia.browser.inspector.clear-logs";
+
+pub const SUBAGENTS_REFRESH: &str = "lilia.subagents.refresh";
+pub const SUBAGENT_WORKTREE_DIFF_CLOSE: &str = "lilia.subagents.worktree.diff-close";
+
+pub fn files_tab_target_id(path: &str) -> String {
+    format!("{FILES_TAB_PREFIX}{path}")
+}
+
+pub fn files_tab_close_target_id(path: &str) -> String {
+    format!("{FILES_TAB_CLOSE_PREFIX}{path}")
 }

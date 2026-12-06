@@ -6,11 +6,14 @@ use serde_json::{Value, json};
 use crate::config::{McpCredentialResolver, McpServerConfig, McpTransportConfig};
 use crate::error::McpError;
 use crate::protocol::{
-    MCP_PROTOCOL_VERSION, McpImplementation, McpInitializeResult, McpPromptDefinition,
-    McpPromptListPage, McpResourceDefinition, McpResourceListPage, McpToolCallResult,
-    McpToolDefinition, McpToolListPage,
+    MCP_PROTOCOL_VERSION, McpElicitationRequest, McpImplementation, McpInitializeResult,
+    McpPromptDefinition, McpPromptListPage, McpResourceDefinition, McpResourceListPage,
+    McpToolCallResult, McpToolDefinition, McpToolListPage,
 };
-use crate::transport::{McpTransport, StdioTransport, StreamableHttpTransport};
+use crate::transport::{
+    ElicitationCallback, McpTransport, StdioTransport, StreamableHttpTransport,
+    ToolsChangedCallback,
+};
 
 const MAX_PAGINATION_PAGES: usize = 64;
 
@@ -29,10 +32,20 @@ impl McpClient {
         config: &McpServerConfig,
         credentials: Arc<dyn McpCredentialResolver>,
     ) -> Result<Self, McpError> {
+        let client = Self::create_uninitialized(config, credentials)?;
+        client.initialize()?;
+        Ok(client)
+    }
+
+    /// Creates a transport-backed MCP client without sending `initialize` yet, allowing callers
+    /// to register notification/elicitation callbacks before the handshake begins.
+    pub fn create_uninitialized(
+        config: &McpServerConfig,
+        credentials: Arc<dyn McpCredentialResolver>,
+    ) -> Result<Self, McpError> {
         if !config.enabled {
             return Err(McpError::ServerDisabled(config.name.clone()));
         }
-        let config = config.with_expanded_env();
         let timeout = Duration::from_millis(config.timeout_ms);
         let transport: Box<dyn McpTransport> = match &config.transport {
             McpTransportConfig::Stdio {
@@ -40,7 +53,14 @@ impl McpClient {
                 args,
                 env,
                 cwd,
-            } => Box::new(StdioTransport::spawn(command, args, env, cwd.as_deref())?),
+            } => Box::new(StdioTransport::spawn_named_with_credentials(
+                Some(config.name.clone()),
+                command,
+                args,
+                env,
+                cwd.as_deref(),
+                credentials.as_ref(),
+            )?),
             McpTransportConfig::Http {
                 url,
                 headers,
@@ -56,13 +76,13 @@ impl McpClient {
                     auth_scheme.clone(),
                     credentials,
                 )
+                .with_server_name(config.name.clone())
+                .with_oauth(config.oauth.clone())
                 .with_legacy_sse(config.legacy_sse),
             ),
         };
 
-        let client = Self::from_transport(config.name.clone(), transport, timeout);
-        client.initialize()?;
-        Ok(client)
+        Ok(Self::from_transport(config.name.clone(), transport, timeout))
     }
 
     pub fn from_transport(
@@ -95,6 +115,7 @@ impl McpClient {
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {
                 "roots": { "listChanged": false },
+                "elicitation": {},
             },
             "clientInfo": McpImplementation {
                 name: "LiliaCode".to_owned(),
@@ -234,6 +255,49 @@ impl McpClient {
             params.insert("arguments".to_owned(), args);
         }
         self.send_request_with_reinit("prompts/get", Some(Value::Object(params)))
+    }
+
+    /// Returns up to `max_lines` recent stderr lines captured from the transport (stdio).
+    pub fn stderr_tail(&self, max_lines: usize) -> Vec<String> {
+        self.transport.stderr_tail(max_lines)
+    }
+
+    pub fn take_tools_list_changed(&self) -> bool {
+        self.transport.take_tools_list_changed()
+    }
+
+    pub fn set_tools_changed_callback(&self, cb: ToolsChangedCallback) {
+        self.transport.set_tools_changed_callback(cb);
+    }
+
+    pub fn drain_elicitations(&self) -> Vec<McpElicitationRequest> {
+        self.transport.drain_elicitations()
+    }
+
+    pub fn pending_elicitations(&self) -> Vec<McpElicitationRequest> {
+        self.transport.pending_elicitations()
+    }
+
+    pub fn set_elicitation_callback(&self, cb: ElicitationCallback) {
+        self.transport.set_elicitation_callback(cb);
+    }
+
+    /// Sends a JSON-RPC response for a server-initiated `elicitation/create` request.
+    pub fn respond_elicitation(
+        &self,
+        request_id: Value,
+        action: &str,
+        content: Option<Value>,
+    ) -> Result<(), McpError> {
+        let mut result = serde_json::Map::new();
+        result.insert("action".to_owned(), Value::String(action.to_owned()));
+        if let Some(body) = content {
+            result.insert("content".to_owned(), body);
+        }
+        self.transport
+            .send_response(request_id.clone(), Value::Object(result))?;
+        self.transport.remove_elicitation(&request_id);
+        Ok(())
     }
 
     /// Returns `true` when the underlying transport (e.g. stdio child process) has closed/exited.

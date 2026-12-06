@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lilia_contracts::{
@@ -29,7 +31,8 @@ use crate::checkpoint::{
 use crate::compact::{
     ContextCompactionOptions, ContextCompactionReport, build_compacted_events,
     build_compaction_summary_message, build_deterministic_summary, build_model_compaction_prompt,
-    estimate_messages_tokens, partition_session_for_compaction,
+    estimate_messages_tokens, estimate_prompt_overhead_tokens,
+    partition_session_for_compaction_with_force,
 };
 use crate::engine::{LiliaAgentEngine, ReasoningEffort};
 use crate::permission_mode::{
@@ -126,10 +129,16 @@ impl<'a> LiliaTaskBridge<'a> {
     }
 
     pub fn task_lilia_permission_mode(&self, task_id: &TaskId) -> LiliaPermissionMode {
-        self.engine
-            .permission_modes()
-            .lilia_mode_for(task_id)
-            .unwrap_or_else(|| LiliaPermissionMode::from_agent_mode(self.default_permission_mode))
+        if let Some(explicit) = self.engine.permission_modes().lilia_mode_for(task_id) {
+            return explicit;
+        }
+        if let Some(mode) = self
+            .engine
+            .effective_lilia_permission_for_profile(&self.default_profile_id)
+        {
+            return mode;
+        }
+        LiliaPermissionMode::from_agent_mode(self.default_permission_mode)
     }
 
     pub fn set_task_permission_mode(
@@ -552,6 +561,54 @@ impl<'a> LiliaTaskBridge<'a> {
                 {
                     notices.push(reason.to_owned());
                 }
+                let stop_outcome = match hooks.run_stop(
+                    Some(session_id),
+                    Some(turn_id),
+                    serde_json::json!({ "status": format!("{status:?}") }),
+                ) {
+                    Ok(stop) => stop,
+                    Err(err) => {
+                        let _ = self.record_hook_notices_in_session(
+                            session_id,
+                            turn_id,
+                            "Stop",
+                            vec![format!("stop hook failed: {err}")],
+                        );
+                        return Err(HarnessError::from(err));
+                    }
+                };
+                notices.extend(normalize_hook_notices(stop_outcome.injected_messages));
+                if let Some(reason) = stop_outcome
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    && !notices.iter().any(|n| n == reason)
+                {
+                    notices.push(reason.to_owned());
+                }
+                if matches!(
+                    stop_outcome.decision,
+                    HookDecisionKind::Deny | HookDecisionKind::Ask
+                ) {
+                    let fallback = if stop_outcome.decision == HookDecisionKind::Deny {
+                        "stop denied by lifecycle hook"
+                    } else {
+                        "stop hook requires approval"
+                    };
+                    let reason = format_hook_denial_reason(
+                        stop_outcome.reason,
+                        &notices,
+                        fallback,
+                    );
+                    let _ = self.record_hook_notices_in_session(
+                        session_id,
+                        turn_id,
+                        "Stop",
+                        vec![reason.clone()],
+                    );
+                    return Err(HarnessError::Agent(reason));
+                }
                 let _ = self.record_hook_notices_in_session(
                     session_id,
                     turn_id,
@@ -560,6 +617,32 @@ impl<'a> LiliaTaskBridge<'a> {
                 );
                 Ok(notices)
             }
+        }
+    }
+
+    fn fire_notification_hook(&self, session_id: &str, message: &str) {
+        let ws = self.engine.resolve_effective_workspace(Some(session_id));
+        if let Ok(hooks) = self.engine.hook_engine(ws.as_deref()) {
+            let _ = hooks.run_notification(Some(session_id), message);
+        }
+    }
+
+    fn notify_turn_status_if_needed(
+        &self,
+        session_id: &str,
+        status: &AgentRunStatus,
+    ) {
+        match status {
+            AgentRunStatus::WaitingApproval => {
+                self.fire_notification_hook(session_id, "Agent turn waiting for approval");
+            }
+            AgentRunStatus::WaitingInteraction => {
+                self.fire_notification_hook(session_id, "Agent turn waiting for user interaction");
+            }
+            AgentRunStatus::Failed => {
+                self.fire_notification_hook(session_id, "Agent turn failed");
+            }
+            _ => {}
         }
     }
 
@@ -596,8 +679,64 @@ impl<'a> LiliaTaskBridge<'a> {
             return Err(HarnessError::Agent("task prompt must not be empty".into()));
         }
         let mut session = self.ensure_task_session(task_id)?;
-        if !prompt.trim().is_empty() {
-            let _ = self.auto_title_task_if_default(task_id, prompt);
+        let ws_for_prompt = self.engine.resolve_effective_workspace(Some(&session.session_id));
+        let mut effective_prompt =
+            self.prepare_slash_skill_prompt(&session.session_id, ws_for_prompt.as_deref(), prompt);
+        let hooks_for_prompt = self.engine.hook_engine(ws_for_prompt.as_deref())?;
+        let prompt_hook = hooks_for_prompt.run_user_prompt_submit(
+            Some(&session.session_id),
+            None,
+            &effective_prompt,
+        )?;
+        let mut prompt_notices = normalize_hook_notices(prompt_hook.injected_messages);
+        match prompt_hook.decision {
+            HookDecisionKind::Deny | HookDecisionKind::Ask => {
+                let fallback = if prompt_hook.decision == HookDecisionKind::Deny {
+                    "user_prompt_submit denied by lifecycle hook"
+                } else {
+                    "user_prompt_submit hook requires approval"
+                };
+                return Err(HarnessError::Agent(format_hook_denial_reason(
+                    prompt_hook.reason,
+                    &prompt_notices,
+                    fallback,
+                )));
+            }
+            HookDecisionKind::Allow => {
+                if let Some(modified) = prompt_hook.modified_input
+                    && let Some(rewritten) = modified
+                        .get("prompt")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| modified.as_str())
+                {
+                    let trimmed = rewritten.trim();
+                    if !trimmed.is_empty() {
+                        effective_prompt = rewritten.to_owned();
+                    }
+                }
+                if let Some(reason) = prompt_hook
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    && !prompt_notices.iter().any(|n| n == reason)
+                {
+                    prompt_notices.push(reason.to_owned());
+                }
+                if !prompt_notices.is_empty()
+                    && let Ok(Some(updated)) = self.record_hook_notices_in_session(
+                        &session.session_id,
+                        "user-prompt-submit",
+                        "UserPromptSubmit",
+                        prompt_notices,
+                    )
+                {
+                    session = updated;
+                }
+            }
+        }
+        if !effective_prompt.trim().is_empty() {
+            let _ = self.auto_title_task_if_default(task_id, &effective_prompt);
         }
         let effective_provider = self
             .engine
@@ -613,14 +752,28 @@ impl<'a> LiliaTaskBridge<'a> {
             .min((AUTO_COMPACT_TOKEN_THRESHOLD as f64).max((context_window as f64) * 0.80))
             as u64;
 
-        if estimate_messages_tokens(&session.messages) >= dynamic_compact_threshold
-            && let Ok(report) = self.compact_task_session_with_options(
+        let profile_tools = self.engine.tools_for_profile(&session.profile_id);
+        let profile_instructions: Vec<String> = self
+            .engine
+            .profile_system_injections(&session.profile_id)
+            .into_iter()
+            .map(|inj| inj.text)
+            .collect();
+        let estimated_context_tokens = estimate_messages_tokens(&session.messages)
+            .saturating_add(estimate_prompt_overhead_tokens(
+                &profile_instructions,
+                &profile_tools,
+            ));
+
+        if estimated_context_tokens >= dynamic_compact_threshold
+            && let Ok(report) = self.compact_task_session_with_force(
                 task_id,
                 ContextCompactionOptions {
                     keep_recent_turns: 2,
                     max_summary_chars: 4_000,
                     use_model_summary: true,
                 },
+                true,
             )
             && report.compacted
         {
@@ -632,7 +785,7 @@ impl<'a> LiliaTaskBridge<'a> {
         let mut auto_compacted_on_overflow = false;
 
         loop {
-            let mut user_message = AgentMessage::user(prompt).with_parts(parts.clone());
+            let mut user_message = AgentMessage::user(&effective_prompt).with_parts(parts.clone());
             let prefix_injections = self.engine.profile_system_injections(&session.profile_id);
             if !prefix_injections.is_empty()
                 && let Ok(encoded) = serde_json::to_value(prefix_injections)
@@ -659,7 +812,10 @@ impl<'a> LiliaTaskBridge<'a> {
                         AgentRunRequest::new(profile_id.clone(), vec![user_message.clone()]);
                     request.session_id = Some(sid.to_owned());
                     request.turn_id = Some(tid.to_owned());
-                    request.max_steps = DEFAULT_CODING_MAX_STEPS;
+                    request.max_steps = self
+                        .engine
+                        .effective_max_steps_for_profile(&profile_id)
+                        .unwrap_or(DEFAULT_CODING_MAX_STEPS);
                     request.permission_mode = permission_mode;
                     request.approval_denial_policy = ApprovalDenialPolicy::ContinueWithToolError;
                     request.stream = true;
@@ -685,8 +841,9 @@ impl<'a> LiliaTaskBridge<'a> {
                     )?;
                     self.sync_task_status_from_run(task_id, &result.status)?;
                     if result.status == AgentRunStatus::Completed {
-                        self.maybe_auto_extract_memories(task_id, prompt, &result);
+                        self.maybe_auto_extract_memories(task_id, &effective_prompt, &result);
                     }
+                    self.notify_turn_status_if_needed(&active_session_id, &result.status);
                     self.apply_terminal_turn_end_hooks(&active_session_id, &turn_id, &mut result)?;
                     return Ok(result);
                 }
@@ -710,13 +867,14 @@ impl<'a> LiliaTaskBridge<'a> {
                             pre_turn_seq,
                             &profile_id,
                         );
-                        if let Ok(report) = self.compact_task_session_with_options(
+                        if let Ok(report) = self.compact_task_session_with_force(
                             task_id,
                             ContextCompactionOptions {
                                 keep_recent_turns: 1,
                                 max_summary_chars: 4_000,
                                 use_model_summary: true,
                             },
+                            true,
                         ) && report.compacted
                         {
                             auto_compacted_on_overflow = true;
@@ -724,6 +882,7 @@ impl<'a> LiliaTaskBridge<'a> {
                             continue;
                         }
                     }
+                    self.fire_notification_hook(&active_session_id, &format!("Agent turn failed: {err}"));
                     let _ = self.fire_turn_end_hooks(
                         &active_session_id,
                         &turn_id,
@@ -868,6 +1027,8 @@ impl<'a> LiliaTaskBridge<'a> {
         let lilia_mode = self.effective_lilia_permission_mode_for_task(task_id);
         let model_override = self.task_model_override(task_id);
         let reasoning_effort = self.task_reasoning_effort(task_id);
+        let ws = self.engine.resolve_effective_workspace(Some(session_id));
+        let perm_hooks = self.engine.hook_engine(ws.as_deref())?;
 
         for _ in 0..MAX_SESSION_AUTO_APPROVAL_ROUNDS {
             if result.status != AgentRunStatus::WaitingApproval
@@ -877,29 +1038,31 @@ impl<'a> LiliaTaskBridge<'a> {
             }
             let session_opt = self.engine.get_session(session_id).ok();
             let mut decisions = Vec::with_capacity(result.pending_approvals.len());
+            let mut staged_denial_reasons: Vec<(String, String)> = Vec::new();
+            let mut staged_modified_inputs: Vec<(String, serde_json::Value)> = Vec::new();
             let mut needs_interactive_prompt = false;
 
             for req in &result.pending_approvals {
-                let (cmd, path) = session_opt
+                let tool_input = session_opt
                     .as_ref()
                     .and_then(|sess| find_tool_call_input_in_session(sess, &req.action_id))
-                    .map(|val| extract_command_and_path_from_args(&val))
-                    .unwrap_or((None, None));
+                    .unwrap_or(serde_json::Value::Null);
+                let (cmd, path) = extract_command_and_path_from_args(&tool_input);
                 let rule_decision = self.engine.permission_modes().evaluate_rule(
                     &req.tool,
                     cmd.as_deref(),
                     path.as_deref(),
                 );
-                let auto_kind = match rule_decision {
+                let session_allowed = self
+                    .engine
+                    .permission_modes()
+                    .is_tool_allowed_for_session(task_id, &req.tool);
+                let mut auto_kind = match rule_decision {
                     Some(PermissionRuleAction::Deny) => Some(PermissionDecisionKind::Rejected),
                     Some(PermissionRuleAction::Allow) => Some(PermissionDecisionKind::Approved),
                     Some(PermissionRuleAction::Ask) => None,
                     None => {
-                        if self
-                            .engine
-                            .permission_modes()
-                            .is_tool_allowed_for_session(task_id, &req.tool)
-                        {
+                        if session_allowed {
                             Some(PermissionDecisionKind::Approved)
                         } else if lilia_mode == LiliaPermissionMode::AutoEdit {
                             (req.side_effect == ToolSideEffect::WorkspaceWrite)
@@ -918,6 +1081,80 @@ impl<'a> LiliaTaskBridge<'a> {
                     }
                 };
 
+                if rule_decision != Some(PermissionRuleAction::Deny) && auto_kind.is_none() {
+                    let outcome = perm_hooks.run_permission_request(
+                        Some(session_id),
+                        Some(&req.turn_id),
+                        &req.tool,
+                        tool_input,
+                    )?;
+                    if !outcome.hook_results.is_empty() {
+                        let notices = normalize_hook_notices(outcome.injected_messages);
+                        if !notices.is_empty() {
+                            let _ = self.record_hook_notices_in_session(
+                                session_id,
+                                &req.turn_id,
+                                "PermissionRequest",
+                                notices,
+                            );
+                        }
+                        match outcome.decision {
+                            HookDecisionKind::Deny => {
+                                if let Some(reason) = outcome.reason {
+                                    staged_denial_reasons.push((req.action_id.clone(), reason));
+                                }
+                                auto_kind = Some(PermissionDecisionKind::Rejected);
+                            }
+                            HookDecisionKind::Allow => {
+                                if let Some(modified) = outcome.modified_input {
+                                    let (mod_cmd, mod_path) =
+                                        extract_command_and_path_from_args(&modified);
+                                    let mod_rule = self.engine.permission_modes().evaluate_rule(
+                                        &req.tool,
+                                        mod_cmd.as_deref(),
+                                        mod_path.as_deref(),
+                                    );
+                                    match mod_rule {
+                                        Some(PermissionRuleAction::Deny) => {
+                                            staged_denial_reasons.push((
+                                                req.action_id.clone(),
+                                                format!(
+                                                    "denied by durable permission rule after hook input modification for `{}`",
+                                                    req.tool
+                                                ),
+                                            ));
+                                            auto_kind = Some(PermissionDecisionKind::Rejected);
+                                        }
+                                        Some(PermissionRuleAction::Ask) => {
+                                            staged_modified_inputs
+                                                .push((req.action_id.clone(), modified));
+                                            auto_kind = None;
+                                        }
+                                        Some(PermissionRuleAction::Allow) | None => {
+                                            staged_modified_inputs
+                                                .push((req.action_id.clone(), modified));
+                                            let bypass_unsafe = lilia_mode
+                                                == LiliaPermissionMode::Bypass
+                                                && req.tool == "terminal.exec"
+                                                && mod_rule != Some(PermissionRuleAction::Allow)
+                                                && !session_allowed
+                                                && !mod_cmd
+                                                    .as_deref()
+                                                    .is_some_and(is_safe_bypass_command);
+                                            if outcome.decision_explicit && !bypass_unsafe {
+                                                auto_kind = Some(PermissionDecisionKind::Approved);
+                                            }
+                                        }
+                                    }
+                                } else if outcome.decision_explicit {
+                                    auto_kind = Some(PermissionDecisionKind::Approved);
+                                }
+                            }
+                            HookDecisionKind::Ask => {}
+                        }
+                    }
+                }
+
                 let Some(decision) = auto_kind else {
                     needs_interactive_prompt = true;
                     break;
@@ -931,8 +1168,18 @@ impl<'a> LiliaTaskBridge<'a> {
                 });
             }
 
+            for (action_id, modified) in staged_modified_inputs {
+                self.engine
+                    .record_pending_modified_input(session_id, &action_id, modified);
+            }
+
             if needs_interactive_prompt || decisions.is_empty() {
                 break;
+            }
+
+            for (action_id, reason) in staged_denial_reasons {
+                self.engine
+                    .record_pending_denial_reason(session_id, &action_id, &reason);
             }
 
             let resume_turn_id = result.pending_approvals[0].turn_id.clone();
@@ -1029,6 +1276,24 @@ impl<'a> LiliaTaskBridge<'a> {
             }
         }
         false
+    }
+
+    fn prepare_slash_skill_prompt(
+        &self,
+        session_id: &str,
+        workspace: Option<&Path>,
+        prompt: &str,
+    ) -> String {
+        if prompt.trim_start().starts_with('/')
+            && let Ok(registry) = self.engine.discover_skills(workspace)
+            && let Some(invocation) = registry.resolve_slash_command(prompt)
+        {
+            self.engine
+                .set_session_active_skills(session_id, vec![invocation.skill.name.clone()]);
+            return invocation.expanded_prompt;
+        }
+        self.engine.set_session_active_skills(session_id, Vec::new());
+        prompt.to_owned()
     }
 
     pub fn run_prepared_turn(
@@ -1381,11 +1646,23 @@ impl<'a> LiliaTaskBridge<'a> {
         if source_plan_mode {
             let _ = self.engine.plan_modes().set_enabled(&new_task.id, true);
         }
-        if let Some(source_perm) = self.engine.permission_modes().mode_for(task_id) {
+        if let Some(lilia_perm) = self.engine.permission_modes().lilia_mode_for(task_id) {
+            let _ = self
+                .engine
+                .permission_modes()
+                .set_lilia_mode(&new_task.id, lilia_perm);
+        } else if let Some(source_perm) = self.engine.permission_modes().mode_for(task_id) {
             let _ = self
                 .engine
                 .permission_modes()
                 .set_mode(&new_task.id, source_perm);
+        }
+        if let Some(model_override) = self.task_model_override(task_id) {
+            let _ = self.set_task_model_override(&new_task.id, Some(&model_override));
+        }
+        let reasoning_effort = self.task_reasoning_effort(task_id);
+        if reasoning_effort != ReasoningEffort::Auto {
+            let _ = self.set_task_reasoning_effort(&new_task.id, reasoning_effort);
         }
         if let Some(session) = forked_session {
             let binding = AgentSessionBinding {
@@ -1416,6 +1693,15 @@ impl<'a> LiliaTaskBridge<'a> {
         task_id: &TaskId,
         options: ContextCompactionOptions,
     ) -> Result<ContextCompactionReport, HarnessError> {
+        self.compact_task_session_with_force(task_id, options, false)
+    }
+
+    pub fn compact_task_session_with_force(
+        &self,
+        task_id: &TaskId,
+        options: ContextCompactionOptions,
+        force_intra_turn: bool,
+    ) -> Result<ContextCompactionReport, HarnessError> {
         let task = self.product_store.get_task(task_id)?;
         let bindings = self.product_store.list_bindings_for_task(task_id)?;
         let binding = bindings.first().ok_or_else(|| {
@@ -1425,8 +1711,61 @@ impl<'a> LiliaTaskBridge<'a> {
         let original_message_count = source.messages.len();
         let original_estimated_tokens = estimate_messages_tokens(&source.messages);
 
-        let Some(split) = partition_session_for_compaction(&source, options.keep_recent_turns)
-        else {
+        let ws_for_compact = self
+            .engine
+            .resolve_effective_workspace(Some(&source.session_id));
+        let compact_hooks = self.engine.hook_engine(ws_for_compact.as_deref())?;
+        let pre_compact = compact_hooks.run_pre_compact(
+            Some(&source.session_id),
+            serde_json::json!({
+                "task_id": task_id.as_str(),
+                "force": force_intra_turn,
+                "original_messages": original_message_count,
+                "original_estimated_tokens": original_estimated_tokens,
+            }),
+        )?;
+        let mut options = options;
+        let compact_notices = normalize_hook_notices(pre_compact.injected_messages);
+        if matches!(
+            pre_compact.decision,
+            HookDecisionKind::Deny | HookDecisionKind::Ask
+        ) {
+            let fallback = if pre_compact.decision == HookDecisionKind::Deny {
+                "pre_compact denied by lifecycle hook"
+            } else {
+                "pre_compact hook requires approval"
+            };
+            return Err(HarnessError::Agent(format_hook_denial_reason(
+                pre_compact.reason,
+                &compact_notices,
+                fallback,
+            )));
+        }
+        if !compact_notices.is_empty() {
+            let _ = self.record_hook_notices_in_session(
+                &source.session_id,
+                "pre-compact",
+                "PreCompact",
+                compact_notices,
+            );
+        }
+        if let Some(modified) = pre_compact.modified_input {
+            if let Some(keep) = modified.get("keep_recent_turns").and_then(|v| v.as_u64()) {
+                options.keep_recent_turns = keep as usize;
+            }
+            if let Some(max_chars) = modified.get("max_summary_chars").and_then(|v| v.as_u64()) {
+                options.max_summary_chars = (max_chars as usize).max(128);
+            }
+            if let Some(use_model) = modified.get("use_model_summary").and_then(|v| v.as_bool()) {
+                options.use_model_summary = use_model;
+            }
+        }
+
+        let Some(split) = partition_session_for_compaction_with_force(
+            &source,
+            options.keep_recent_turns,
+            force_intra_turn,
+        ) else {
             let turn_count = source
                 .messages
                 .iter()
@@ -1452,17 +1791,18 @@ impl<'a> LiliaTaskBridge<'a> {
         let summary = if options.use_model_summary && self.engine.has_registered_provider() {
             let prompt =
                 build_model_compaction_prompt(&split.earlier_messages, options.max_summary_chars);
-            self.engine
-                .summarize_messages_with_model_override(
-                    &target_profile_id,
-                    &prompt,
-                    model_override.as_deref(),
-                )
-                .ok()
-                .filter(|text| !text.trim().is_empty())
-                .unwrap_or_else(|| {
+            match self.engine.summarize_messages_with_model_override_for_session(
+                Some(&source.session_id),
+                &target_profile_id,
+                &prompt,
+                model_override.as_deref(),
+            ) {
+                Ok(text) if !text.trim().is_empty() => text,
+                Err(err @ HarnessError::Cancelled { .. }) => return Err(err),
+                _ => {
                     build_deterministic_summary(&split.earlier_messages, options.max_summary_chars)
-                })
+                }
+            }
         } else {
             build_deterministic_summary(&split.earlier_messages, options.max_summary_chars)
         };
@@ -1527,7 +1867,17 @@ impl<'a> LiliaTaskBridge<'a> {
         &self,
         task_id: &TaskId,
         turn_id: &str,
+        decisions: Vec<PermissionDecision>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.submit_task_approval_with_reasons(task_id, turn_id, decisions, HashMap::new())
+    }
+
+    pub fn submit_task_approval_with_reasons(
+        &self,
+        task_id: &TaskId,
+        turn_id: &str,
         mut decisions: Vec<PermissionDecision>,
+        rejection_reasons: HashMap<String, String>,
     ) -> Result<AgentRunResult, HarnessError> {
         let _ = self.product_store.get_task(task_id)?;
         let bindings = self.product_store.list_bindings_for_task(task_id)?;
@@ -1551,7 +1901,7 @@ impl<'a> LiliaTaskBridge<'a> {
         let model_override = self.task_model_override(task_id);
         let reasoning_effort = self.task_reasoning_effort(task_id);
         let last_user_prompt = last_user_prompt_from_session(&session);
-        match self.engine.resolve_approval_with_options(
+        match self.engine.resolve_approval_with_options_and_reasons(
             &session.session_id,
             &session.profile_id,
             turn_id,
@@ -1559,6 +1909,7 @@ impl<'a> LiliaTaskBridge<'a> {
             permission_mode,
             model_override.as_deref(),
             reasoning_effort,
+            rejection_reasons,
         ) {
             Ok(result) => {
                 let mut result = self.auto_resolve_session_allowed_approvals(
@@ -1572,6 +1923,7 @@ impl<'a> LiliaTaskBridge<'a> {
                 if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
                     self.maybe_auto_extract_memories(task_id, &last_user_prompt, &result);
                 }
+                self.notify_turn_status_if_needed(&session.session_id, &result.status);
                 self.apply_terminal_turn_end_hooks(&session.session_id, turn_id, &mut result)?;
                 Ok(result)
             }
@@ -1585,6 +1937,7 @@ impl<'a> LiliaTaskBridge<'a> {
                 Err(err)
             }
             Err(err) => {
+                self.fire_notification_hook(&session.session_id, &format!("Agent turn failed: {err}"));
                 let _ =
                     self.fire_turn_end_hooks(&session.session_id, turn_id, &AgentRunStatus::Failed);
                 Err(err)
@@ -1666,6 +2019,7 @@ impl<'a> LiliaTaskBridge<'a> {
                 if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
                     self.maybe_auto_extract_memories(task_id, &last_user_prompt, &result);
                 }
+                self.notify_turn_status_if_needed(&session.session_id, &result.status);
                 self.apply_terminal_turn_end_hooks(&session.session_id, turn_id, &mut result)?;
                 Ok(result)
             }
@@ -1679,6 +2033,7 @@ impl<'a> LiliaTaskBridge<'a> {
                 Err(err)
             }
             Err(err) => {
+                self.fire_notification_hook(&session.session_id, &format!("Agent turn failed: {err}"));
                 let _ =
                     self.fire_turn_end_hooks(&session.session_id, turn_id, &AgentRunStatus::Failed);
                 Err(err)

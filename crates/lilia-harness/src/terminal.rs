@@ -118,15 +118,27 @@ impl TerminalEmulator {
     }
 
     pub fn set_scrollback(&mut self, offset: usize) -> u64 {
-        if self.parser.screen().scrollback() != offset {
-            self.parser.screen_mut().set_scrollback(offset);
+        self.set_scrollback_checked(offset).0
+    }
+
+    pub fn set_scrollback_checked(&mut self, offset: usize) -> (u64, bool) {
+        let prev = self.parser.screen().scrollback();
+        self.parser.screen_mut().set_scrollback(offset);
+        let actual = self.parser.screen().scrollback();
+        if actual != prev {
             self.revision = self.revision.saturating_add(1);
+            (self.revision, true)
+        } else {
+            (self.revision, false)
         }
-        self.revision
     }
 
     pub fn scrollback_len(&self) -> usize {
         self.parser.screen().scrollback_len()
+    }
+
+    pub fn scrollback(&self) -> usize {
+        self.parser.screen().scrollback()
     }
 
     pub fn snapshot(&self) -> TerminalGridSnapshot {
@@ -451,6 +463,54 @@ impl LiliaPtyTerminalService {
         Ok(guard.take_delta())
     }
 
+    /// Sets the scrollback offset (lines above the live bottom) for `tab_id` (`session_id`)
+    /// so subsequent [`Self::screen_snapshot`] / [`Self::take_screen_delta`] calls render the
+    /// scrolled-back history, and notifies wakeup listeners.
+    pub fn set_scrollback(&self, tab_id: &str, lines: usize) -> Result<u64, TerminalError> {
+        let emu = self.lookup_emulator(tab_id)?;
+        let (rev, changed) = {
+            let mut guard = emu
+                .lock()
+                .map_err(|_| TerminalError::Pty("terminal emulator lock poisoned".into()))?;
+            guard.set_scrollback_checked(lines)
+        };
+        if changed {
+            let (exited, exit_code) = self
+                .pty
+                .get_session(tab_id)
+                .map_or((false, None), |info| (!info.alive, info.exit_code));
+            emit_wakeup(
+                &self.wakeup_subscribers,
+                &self.wakeup_sink,
+                TerminalWakeupEvent {
+                    session_id: tab_id.to_owned(),
+                    revision: rev,
+                    exited,
+                    exit_code,
+                },
+            );
+        }
+        Ok(rev)
+    }
+
+    /// Returns the number of scrollback lines currently buffered for `tab_id` (`session_id`).
+    pub fn scrollback_len(&self, tab_id: &str) -> Result<usize, TerminalError> {
+        let emu = self.lookup_emulator(tab_id)?;
+        let guard = emu
+            .lock()
+            .map_err(|_| TerminalError::Pty("terminal emulator lock poisoned".into()))?;
+        Ok(guard.scrollback_len())
+    }
+
+    /// Returns the current scrollback offset (lines above bottom) for `tab_id` (`session_id`).
+    pub fn scrollback_offset(&self, tab_id: &str) -> Result<usize, TerminalError> {
+        let emu = self.lookup_emulator(tab_id)?;
+        let guard = emu
+            .lock()
+            .map_err(|_| TerminalError::Pty("terminal emulator lock poisoned".into()))?;
+        Ok(guard.scrollback())
+    }
+
     pub fn list_sessions(&self) -> Vec<PtySessionInfo> {
         self.pty.list_sessions()
     }
@@ -649,6 +709,107 @@ mod tests {
             "expected event-driven wakeup to render LILIA_WAKEUP_OK"
         );
 
+        service
+            .close_session(&info.session_id)
+            .expect("close session");
+    }
+
+    #[test]
+    fn terminal_service_exposes_scrollback_len_and_renders_scrolled_snapshot() {
+        let mut emu = TerminalEmulator::new(80, 5, 100);
+        for i in 1..=20 {
+            emu.process(format!("row-{i:02}\r\n").as_bytes());
+        }
+        assert!(emu.scrollback_len() >= 15);
+        let bottom = emu.snapshot();
+        assert!(snapshot_row_text(&bottom, 0).contains("row-17"));
+
+        emu.set_scrollback(10);
+        let scrolled = emu.snapshot();
+        assert_eq!(emu.scrollback(), 10);
+        assert!(snapshot_row_text(&scrolled, 0).contains("row-07"));
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let pty = Arc::new(PtySessionManager::new());
+        let service = LiliaPtyTerminalService::new(pty);
+        let info = service
+            .spawn_session(temp.path(), None, 80, 10)
+            .expect("spawn pty session");
+        let len0 = service.scrollback_len(&info.session_id).expect("scrollback_len");
+        assert_eq!(len0, 0);
+
+        // Emit >10 lines in the live PTY so scrollback fills, then scroll back via service API.
+        if cfg!(windows) {
+            service
+                .write_input(
+                    &info.session_id,
+                    b"for /L %i in (1,1,25) do @echo SB_LINE_%i\r\n",
+                )
+                .expect("write loop");
+        } else {
+            service
+                .write_input(
+                    &info.session_id,
+                    b"i=1; while [ $i -le 25 ]; do echo SB_LINE_$i; i=$((i+1)); done\n",
+                )
+                .expect("write loop");
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if service.scrollback_len(&info.session_id).unwrap_or(0) >= 5 {
+                let snap = service.screen_snapshot(&info.session_id).expect("snap");
+                if (0..snap.rows).any(|r| snapshot_row_text(&snap, r).contains("SB_LINE_25")) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let total_sb = service
+            .scrollback_len(&info.session_id)
+            .expect("scrollback_len after output");
+        assert!(total_sb >= 5, "expected buffered scrollback >= 5, got {total_sb}");
+        let bottom_snap = service.screen_snapshot(&info.session_id).expect("bottom snap");
+        service
+            .set_scrollback(&info.session_id, 5)
+            .expect("set_scrollback");
+        assert_eq!(service.scrollback_offset(&info.session_id).unwrap(), 5);
+        let scrolled_snap = service
+            .screen_snapshot(&info.session_id)
+            .expect("scrolled snap");
+        assert_ne!(bottom_snap.cells, scrolled_snap.cells);
+
+        service
+            .close_session(&info.session_id)
+            .expect("close session");
+    }
+
+    #[test]
+    fn clamped_scrollback_emits_no_phantom_wakeup_and_preserves_exit_state() {
+        let mut emu = TerminalEmulator::new(80, 5, 10);
+        // With 0 scrollback lines, scrolling to 100 clamps to 0 and must not bump revision.
+        let (rev_before, changed) = emu.set_scrollback_checked(100);
+        assert!(!changed);
+        assert_eq!(emu.scrollback(), 0);
+        assert_eq!(rev_before, 0);
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let pty = Arc::new(PtySessionManager::new());
+        let service = LiliaPtyTerminalService::new(pty);
+        let rx = service.subscribe_wakeups();
+        let info = service
+            .spawn_session(temp.path(), None, 80, 10)
+            .expect("spawn pty session");
+        while rx.try_recv().is_ok() {}
+        let rev = service
+            .set_scrollback(&info.session_id, 50)
+            .expect("clamped scrollback");
+        assert_eq!(rev, 0);
+        assert!(
+            rx.try_recv().is_err(),
+            "clamped no-op scrollback must not emit phantom wakeup"
+        );
         service
             .close_session(&info.session_id)
             .expect("close session");

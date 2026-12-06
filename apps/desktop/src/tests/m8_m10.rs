@@ -285,6 +285,14 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
     );
 
     // Destructive actions go through ConfirmDialog overlay; Escape cancels safely, Confirm deletes
+    let explicit_proj = home.path().join("explicit-confirm-proj");
+    std::fs::create_dir_all(&explicit_proj).expect("mkdir explicit proj");
+    app.open_project_folder(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        explicit_proj.to_str().expect("utf8 path"),
+    )
+    .expect("open explicit proj");
     let active_project_id = app
         .window_session(WindowId::PRIMARY)
         .expect("session")
@@ -2057,3 +2065,542 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
             .is_empty()
     );
 }
+
+#[test]
+fn settings_wave2_permissions_and_custom_profile_extended_fields() {
+    let home = tempfile::tempdir().expect("temp home");
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let _ = runtime.set_active_workspace_root(Some(workspace.path().to_path_buf()));
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(1391).expect("valid doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let settings = store.settings();
+        settings.draft_permission_tool().set(String::from("terminal.exec"));
+        settings
+            .draft_permission_command_prefix()
+            .set(String::from("cargo test"));
+        settings
+            .draft_permission_path_glob()
+            .set(String::from("crates/**"));
+        settings.draft_permission_action().set(String::from("allow"));
+        settings.draft_permission_enabled().set(true);
+    }
+    app.add_permission_rule_action(WindowId::PRIMARY, document.context_mut())
+        .expect("add rule");
+    let rule_id = {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let rules = store.settings().permission_rules().get_untracked();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].tool_pattern, "terminal.exec");
+        assert_eq!(rules[0].command_prefix, "cargo test");
+        assert_eq!(rules[0].path_glob, "crates/**");
+        assert!(rules[0].enabled);
+        rules[0].id.clone()
+    };
+
+    app.edit_permission_rule_action(WindowId::PRIMARY, document.context_mut(), &rule_id)
+        .expect("edit rule");
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let settings = store.settings();
+        assert_eq!(settings.draft_editing_permission_rule_id().get_untracked(), rule_id);
+        assert_eq!(settings.draft_permission_command_prefix().get_untracked(), "cargo test");
+        assert_eq!(settings.draft_permission_path_glob().get_untracked(), "crates/**");
+        settings
+            .draft_permission_command_prefix()
+            .set(String::from("cargo clippy"));
+    }
+    app.add_permission_rule_action(WindowId::PRIMARY, document.context_mut())
+        .expect("save edited rule");
+    app.toggle_permission_rule_action(WindowId::PRIMARY, document.context_mut(), &rule_id, false)
+        .expect("disable rule");
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let rules = store.settings().permission_rules().get_untracked();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].command_prefix, "cargo clippy");
+        assert_eq!(rules[0].path_glob, "crates/**");
+        assert!(!rules[0].enabled);
+    }
+
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let settings = store.settings();
+        settings.draft_profile_name().set(String::from("ops-guard"));
+        settings.draft_profile_base_mode().set(String::from("code"));
+        settings.draft_profile_model_id().set(String::from("gpt-4o"));
+        settings
+            .draft_profile_instructions()
+            .set(String::from("Prefer minimal patches."));
+        settings
+            .draft_profile_tool_allowlist()
+            .set(String::from("fs.read, fs.write"));
+        settings
+            .draft_profile_context_providers()
+            .set(String::from("workspace, git"));
+        settings.draft_profile_max_steps().set(String::from("18"));
+        settings
+            .draft_profile_default_permission_mode()
+            .set(String::from("auto_edit"));
+    }
+    app.save_custom_profile_action(WindowId::PRIMARY, document.context_mut())
+        .expect("save expanded custom profile");
+    app.edit_custom_profile_action(WindowId::PRIMARY, document.context_mut(), "ops-guard")
+        .expect("edit expanded custom profile");
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let settings = store.settings();
+        assert_eq!(
+            settings.draft_profile_tool_allowlist().get_untracked(),
+            "fs.read, fs.write"
+        );
+        assert_eq!(
+            settings.draft_profile_context_providers().get_untracked(),
+            "workspace, git"
+        );
+        assert_eq!(settings.draft_profile_max_steps().get_untracked(), "18");
+        assert_eq!(
+            settings.draft_profile_default_permission_mode().get_untracked(),
+            "auto_edit"
+        );
+        let extras = settings.custom_profile_extras().get_untracked();
+        let extra = extras.get("ops-guard").expect("profile extra");
+        assert_eq!(extra.max_steps_label, "最多 18 步");
+        assert!(extra.tool_allowlist_summary.contains("fs.read"));
+    }
+}
+
+#[test]
+fn settings_wave2_memory_task_scope_and_project_filter() {
+    use lilia_harness::{MemoryScope, MemorySource, SaveMemoryInput};
+
+    assert_eq!(crate::panels::settings::scope_label_zh("task"), "任务");
+    assert_eq!(crate::panels::settings::scope_label_zh("project"), "当前项目");
+    assert_eq!(crate::panels::settings::scope_label_zh("global"), "全局");
+
+    let home = tempfile::tempdir().expect("temp home");
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    let other_workspace = tempfile::tempdir().expect("other workspace");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let project_a = runtime
+        .create_project("Project A", Some(&workspace.path().to_string_lossy()))
+        .expect("project a");
+    let project_b = runtime
+        .create_project("Project B", Some(&other_workspace.path().to_string_lossy()))
+        .expect("project b");
+    let task_a = runtime
+        .create_task(Some(&project_a.id), "Task A")
+        .expect("task a");
+    let _ = runtime.set_active_workspace_root(Some(workspace.path().to_path_buf()));
+
+    let global_mem = runtime
+        .save_memory(SaveMemoryInput {
+            id: None,
+            scope: MemoryScope::Global,
+            project_id: None,
+            task_id: None,
+            title: String::from("global note"),
+            content: String::from("global body"),
+            tags: Vec::new(),
+            source: MemorySource::default(),
+        })
+        .expect("global memory");
+    let proj_a_mem = runtime
+        .save_memory(SaveMemoryInput {
+            id: None,
+            scope: MemoryScope::Project,
+            project_id: Some(project_a.id.to_string()),
+            task_id: None,
+            title: String::from("proj a note"),
+            content: String::from("proj a body"),
+            tags: Vec::new(),
+            source: MemorySource::default(),
+        })
+        .expect("proj a memory");
+    let proj_b_mem = runtime
+        .save_memory(SaveMemoryInput {
+            id: None,
+            scope: MemoryScope::Project,
+            project_id: Some(project_b.id.to_string()),
+            task_id: None,
+            title: String::from("proj b note"),
+            content: String::from("proj b body"),
+            tags: Vec::new(),
+            source: MemorySource::default(),
+        })
+        .expect("proj b memory");
+
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(1392).expect("valid doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        store
+            .shell()
+            .active_project_id()
+            .set(project_a.id.to_string());
+        store
+            .shell()
+            .active_task_id()
+            .set(task_a.id.to_string());
+        store.settings().draft_memory_scope().set(String::from("task"));
+        store
+            .settings()
+            .draft_memory_title()
+            .set(String::from("task note"));
+        store
+            .settings()
+            .draft_memory_content()
+            .set(String::from("remember current task constraint"));
+    }
+    app.save_memory_action(WindowId::PRIMARY, document.context_mut())
+        .expect("save task memory");
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        app.sync_active_project_memory_ids(store);
+        let active_ids = store.settings().active_project_memory_ids().get_untracked();
+        assert!(active_ids.contains(&proj_a_mem.id));
+        assert!(!active_ids.contains(&proj_b_mem.id));
+        assert!(!active_ids.contains(&global_mem.id));
+
+        let memories = store.settings().memories().get_untracked();
+        assert!(
+            memories
+                .iter()
+                .any(|m| m.title == "task note" && m.scope == "task")
+        );
+    }
+}
+
+#[test]
+fn settings_wave2_skills_toggle_warnings_scope_delete_and_frontmatter() {
+    let home = tempfile::tempdir().expect("temp home");
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let project = runtime
+        .create_project("Skill Workspace", Some(&workspace.path().to_string_lossy()))
+        .expect("create project");
+    let _ = runtime.set_active_workspace_root(Some(workspace.path().to_path_buf()));
+
+    let global_skill_dir = home.path().join("skills").join("review-skill");
+    std::fs::create_dir_all(&global_skill_dir).expect("create global skill dir");
+    std::fs::write(
+        global_skill_dir.join("SKILL.md"),
+        "---\nname: review-skill\ndescription: Global review\nallowed-tools: [fs.read, fs.grep]\ndisable-model-invocation: true\n---\n\nOriginal global body.\n",
+    )
+    .expect("write global skill");
+
+    let ws_skill_dir = workspace.path().join(".lilia").join("skills").join("review-skill");
+    std::fs::create_dir_all(&ws_skill_dir).expect("create workspace skill dir");
+    std::fs::write(
+        ws_skill_dir.join("SKILL.md"),
+        "---\nname: review-skill\ndescription: Workspace review\n---\n\nWorkspace body.\n",
+    )
+    .expect("write workspace skill");
+
+    let broken_skill_dir = workspace.path().join(".lilia").join("skills").join("broken-skill");
+    std::fs::create_dir_all(&broken_skill_dir).expect("create broken skill dir");
+    std::fs::write(
+        broken_skill_dir.join("SKILL.md"),
+        "not valid skill markdown without frontmatter\n",
+    )
+    .expect("write broken skill");
+
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(1393).expect("valid doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        store
+            .shell()
+            .active_project_id()
+            .set(project.id.to_string());
+    }
+    app.sync_extensions_config(
+        app.window_session(WindowId::PRIMARY).expect("session").store,
+    )
+    .expect("sync extensions config");
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let warnings = store.settings().skill_warnings().get_untracked();
+        assert!(!warnings.is_empty());
+        let details = store.settings().skill_details().get_untracked();
+        assert!(details.iter().any(|s| s.name == "review-skill" && s.enabled));
+    }
+
+    app.toggle_skill_enabled_action(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        "review-skill",
+        false,
+    )
+    .expect("disable skill");
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let details = store.settings().skill_details().get_untracked();
+        assert!(details.iter().any(|s| s.name == "review-skill" && !s.enabled));
+        assert!(
+            !store
+                .conversation()
+                .discovered_skills()
+                .get_untracked()
+                .iter()
+                .any(|s| s.name == "review-skill")
+        );
+    }
+
+    app.delete_skill_in_scope_action(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        "review-skill",
+        "workspace",
+    )
+    .expect("delete workspace skill only");
+    assert!(!ws_skill_dir.exists());
+    assert!(global_skill_dir.join("SKILL.md").exists());
+
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let settings = store.settings();
+        settings.draft_editing_skill_name().set(String::from("review-skill"));
+        settings.draft_editing_skill_scope().set(String::from("global"));
+        settings.draft_skill_scope().set(String::from("global"));
+        settings.draft_skill_name().set(String::from("review-skill"));
+        settings
+            .draft_skill_description()
+            .set(String::from("Updated global review"));
+        settings
+            .draft_skill_body()
+            .set(String::from("Updated global body."));
+    }
+    app.create_global_skill_action(WindowId::PRIMARY, document.context_mut())
+        .expect("update global skill");
+    let updated_skill_md =
+        std::fs::read_to_string(global_skill_dir.join("SKILL.md")).expect("read updated SKILL.md");
+    assert!(updated_skill_md.contains("allowed-tools"));
+    assert!(updated_skill_md.contains("disable-model-invocation: true"));
+    assert!(updated_skill_md.contains("Updated global body."));
+}
+
+#[test]
+fn settings_wave2_hooks_dry_run_and_scope_update_no_duplicate() {
+    let home = tempfile::tempdir().expect("temp home");
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let project = runtime
+        .create_project("Hook Workspace", Some(&workspace.path().to_string_lossy()))
+        .expect("create project");
+    let _ = runtime.set_active_workspace_root(Some(workspace.path().to_path_buf()));
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(1394).expect("valid doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        store
+            .shell()
+            .active_project_id()
+            .set(project.id.to_string());
+        let settings = store.settings();
+        settings.draft_hook_id().set(String::from("deploy-guard"));
+        settings
+            .draft_hook_event()
+            .set(String::from("UserPromptSubmit"));
+        settings
+            .draft_hook_matcher_kind()
+            .set(String::from("regex"));
+        settings
+            .draft_hook_matcher()
+            .set(String::from("^deploy.*"));
+        settings.draft_hook_command().set(String::from("echo ok"));
+        settings.draft_hook_timeout_ms().set(String::from("4500"));
+        settings.draft_hook_scope().set(String::from("global"));
+    }
+    app.save_hook_rule(WindowId::PRIMARY, document.context_mut())
+        .expect("save hook");
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let rules = store.settings().hook_rules().get_untracked();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].event, "UserPromptSubmit");
+        let extras = store.settings().hook_extras().get_untracked();
+        let extra = extras.get("global::deploy-guard").expect("hook extra");
+        assert_eq!(extra.matcher_kind, "regex");
+        assert_eq!(extra.timeout_ms, 4500);
+    }
+    app.edit_hook_rule(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        "deploy-guard",
+        "global",
+    )
+    .expect("edit hook");
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        store
+            .settings()
+            .draft_hook_test_tool()
+            .set(String::from("deploy-prod"));
+    }
+    app.test_hook_dry_run_action(WindowId::PRIMARY, document.context_mut())
+        .expect("dry run hook");
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        assert!(store.settings().hook_dry_run_ok().get_untracked());
+        let output = store.settings().hook_dry_run_summary().get_untracked();
+        assert!(output.contains("命中"));
+        store.settings().draft_hook_scope().set(String::from("project"));
+    }
+    app.save_hook_rule(WindowId::PRIMARY, document.context_mut())
+        .expect("move hook scope");
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let rules = store.settings().hook_rules().get_untracked();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].scope, "project");
+    }
+}
+
+#[test]
+fn settings_wave2_remote_and_follow_system_theme_actions() {
+    use nana_ui::runtime::{AppearanceSection, Entity};
+    use nana_ui_platform::SystemAppearance;
+
+    use crate::app::ThemePreference;
+    use crate::messages::{DesktopMessage, ShellMsg};
+    use crate::store::SettingsSection;
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(1395).expect("valid doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        store
+            .settings()
+            .draft_remote_pc_name()
+            .set(String::from("Studio-PC"));
+        store
+            .settings()
+            .draft_remote_port()
+            .set(String::from("48888"));
+    }
+    app.save_remote_pc_name_action(WindowId::PRIMARY, document.context_mut())
+        .expect("save pc name");
+    app.save_remote_port_action(WindowId::PRIMARY, document.context_mut())
+        .expect("save remote port");
+    app.select_settings_section(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        SettingsSection::Appearance,
+    )
+    .expect("open appearance settings");
+    app.set_theme_preference(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        ThemePreference::System,
+    )
+    .expect("enable follow system theme");
+    document.flush(viewport, &mut shaper).expect("layout");
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        assert_eq!(
+            store.shell().remote_pc_name().get_untracked(),
+            "Studio-PC"
+        );
+        assert_eq!(
+            store.settings().remote_configured_port().get_untracked(),
+            48888
+        );
+        assert_eq!(store.shell().theme_preference().get_untracked(), "system");
+    }
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::SystemAppearanceChanged(SystemAppearance::Light)),
+    )
+    .expect("os light change");
+    {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        assert_eq!(store.shell().theme_preference().get_untracked(), "system");
+        assert_eq!(store.shell().theme_name().get_untracked(), "light");
+    }
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::SystemAppearanceChanged(SystemAppearance::Dark)),
+    )
+    .expect("os dark change");
+    document.flush(viewport, &mut shaper).expect("layout after os change");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert_eq!(session.store.shell().theme_preference().get_untracked(), "system");
+        assert_eq!(session.store.shell().theme_name().get_untracked(), "dark");
+        let sec_id = session
+            .targets
+            .mounted_node_id(
+                document.context().world(),
+                crate::target_ids::SETTINGS_APPEARANCE_SECTION,
+            )
+            .expect("appearance section mounted");
+        let theme_id = document
+            .context()
+            .read(Entity::<AppearanceSection>::from_stable_id(sec_id), |sec| {
+                sec.theme_id.as_str().to_owned()
+            })
+            .expect("read appearance section");
+        assert_eq!(theme_id, "lilia.system");
+    }
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::SetThemePreference(String::from("light"))),
+    )
+    .expect("switch to explicit light");
+    document.flush(viewport, &mut shaper).expect("layout after light");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert_eq!(session.store.shell().theme_preference().get_untracked(), "light");
+        let sec_id = session
+            .targets
+            .mounted_node_id(
+                document.context().world(),
+                crate::target_ids::SETTINGS_APPEARANCE_SECTION,
+            )
+            .expect("appearance section mounted");
+        let theme_id = document
+            .context()
+            .read(Entity::<AppearanceSection>::from_stable_id(sec_id), |sec| {
+                sec.theme_id.as_str().to_owned()
+            })
+            .expect("read appearance section");
+        assert_eq!(theme_id, "nana.light");
+    }
+}
+

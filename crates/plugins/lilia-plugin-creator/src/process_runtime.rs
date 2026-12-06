@@ -8,15 +8,18 @@ use std::time::{Duration, Instant};
 
 use lilia_platform::process_tree::ProcessTreeGuard;
 use mutsuki_agent_contracts::{
-    AgentError, AgentPermissionMode, AgentResult, AgentToolDescriptor, AgentToolExecuteRequest,
-    PermissionDecisionKind, ToolSideEffect, ToolTargetPayloadMode,
+    AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentError, AgentPermissionMode, AgentResult,
+    AgentToolDescriptor, AgentToolExecuteRequest, CONTEXT_SOURCE_PROVIDER,
+    ContextInjectionPlacement, ContextItemRef, ContextPriority, ContextProvenance,
+    ContextProviderRequest, ContextProviderResult, PermissionDecisionKind, ToolSideEffect,
+    ToolTargetPayloadMode,
 };
 use mutsuki_agent_sdk::{
-    ToolBuilder, orchestration_runner, result_event, runtime_failure, task_payload,
-    unsupported_protocol,
+    AgentContextProviderCollectProtocol, ToolBuilder, orchestration_runner, result_event,
+    runtime_failure, task_payload, unsupported_protocol,
 };
 use mutsuki_runtime_contracts::{
-    CompletionBatch, RunnerContext, RunnerDescriptor, RunnerResult, Task, WorkBatch,
+    CompletionBatch, DomainEvent, RunnerContext, RunnerDescriptor, RunnerResult, Task, WorkBatch,
 };
 use mutsuki_runtime_sdk::{
     PluginBuilder, ProtocolSpec, Runner, RuntimeResult, SdkProtocol, map_work_batch_entries,
@@ -82,6 +85,8 @@ pub struct LoadedPluginSnapshot {
     pub generation: u64,
     pub scope_id: String,
     pub tools: Vec<String>,
+    #[serde(default)]
+    pub context_providers: Vec<String>,
     pub live_process: bool,
 }
 
@@ -272,6 +277,23 @@ impl ProcessPluginClient {
             json!({
                 "name": name,
                 "arguments": arguments,
+            }),
+        )?;
+        Ok(result.get("output").cloned().unwrap_or(result))
+    }
+
+    pub fn collect_context(
+        &self,
+        provider_id: &str,
+        input: Value,
+        query: Option<&str>,
+    ) -> Result<Value, CreatorError> {
+        let result = self.send_request(
+            "context/collect",
+            json!({
+                "provider_id": provider_id,
+                "input": input,
+                "query": query,
             }),
         )?;
         Ok(result.get("output").cloned().unwrap_or(result))
@@ -577,6 +599,7 @@ pub(crate) struct LoadedUserPlugin {
     pub scope_id: String,
     pub client: Option<Arc<ProcessPluginClient>>,
     pub descriptors: Vec<AgentToolDescriptor>,
+    pub context_providers: Vec<String>,
 }
 
 /// Thread-safe runtime registry of live loaded user plugins and their tool routing table.
@@ -584,17 +607,14 @@ pub(crate) struct LoadedUserPlugin {
 pub struct CreatorPluginRuntime {
     plugins: Mutex<BTreeMap<String, LoadedUserPlugin>>,
     tool_routes: Mutex<BTreeMap<String, String>>,
+    context_routes: Mutex<BTreeMap<String, String>>,
     retired_tools: Mutex<BTreeSet<String>>,
+    allowlist_sync: Mutex<()>,
 }
 
 impl CreatorPluginRuntime {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub(crate) fn swap_plugin(&self, loaded: LoadedUserPlugin) -> Option<LoadedUserPlugin> {
-        let (previous, _) = self.swap_plugin_with_diff(loaded);
-        previous
     }
 
     pub(crate) fn swap_plugin_with_diff(
@@ -604,6 +624,7 @@ impl CreatorPluginRuntime {
         let plugin_id = loaded.plugin_id.clone();
         let new_tool_names: BTreeSet<String> =
             loaded.descriptors.iter().map(|d| d.name.clone()).collect();
+        let new_context_providers: Vec<String> = loaded.context_providers.clone();
 
         let previous = {
             let mut plugins = self
@@ -617,6 +638,10 @@ impl CreatorPluginRuntime {
             .tool_routes
             .lock()
             .expect("creator runtime tool_routes mutex poisoned");
+        let mut ctx_routes = self
+            .context_routes
+            .lock()
+            .expect("creator runtime context_routes mutex poisoned");
         let mut retired = self
             .retired_tools
             .lock()
@@ -632,10 +657,23 @@ impl CreatorPluginRuntime {
                     removed_tools.push(desc.name.clone());
                 }
             }
+            for cp in &prev.context_providers {
+                if !new_context_providers.contains(cp)
+                    && ctx_routes.get(cp).is_some_and(|p| p == &plugin_id)
+                {
+                    ctx_routes.remove(cp);
+                }
+            }
         }
         for name in new_tool_names {
             retired.remove(&name);
             routes.insert(name, plugin_id.clone());
+        }
+        for cp in new_context_providers {
+            let trimmed = cp.trim();
+            if !trimmed.is_empty() {
+                ctx_routes.insert(trimmed.to_owned(), plugin_id.clone());
+            }
         }
         removed_tools.sort();
         (previous, removed_tools)
@@ -656,6 +694,10 @@ impl CreatorPluginRuntime {
             .tool_routes
             .lock()
             .expect("creator runtime tool_routes mutex poisoned");
+        let mut ctx_routes = self
+            .context_routes
+            .lock()
+            .expect("creator runtime context_routes mutex poisoned");
         let mut retired = self
             .retired_tools
             .lock()
@@ -682,6 +724,7 @@ impl CreatorPluginRuntime {
                 true
             }
         });
+        ctx_routes.retain(|_, owner| owner != plugin_id);
         removed_tools.sort();
         removed_tools.dedup();
         (removed_entry, removed_tools)
@@ -701,6 +744,12 @@ impl CreatorPluginRuntime {
             .lock()
             .map(|retired| retired.clone())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn allowlist_sync_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.allowlist_sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Returns `true` when `tool_name` is currently backed by a loaded user plugin.
@@ -757,6 +806,137 @@ impl CreatorPluginRuntime {
         client.call_tool(tool_name, arguments)
     }
 
+    /// Returns the list of active context provider IDs declared by loaded user plugins.
+    pub fn active_context_providers(&self) -> Vec<String> {
+        self.context_routes
+            .lock()
+            .map(|routes| routes.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Collects context from a loaded user plugin's declared context provider via `context/collect`.
+    pub fn collect_user_context(
+        &self,
+        provider_id: &str,
+        input: Value,
+        query: Option<&str>,
+    ) -> Result<ContextProviderResult, CreatorError> {
+        let plugin_id = {
+            let routes = self
+                .context_routes
+                .lock()
+                .map_err(|_| CreatorError::Runtime("context_routes mutex poisoned".into()))?;
+            routes.get(provider_id).cloned().ok_or_else(|| {
+                CreatorError::InvalidInput(format!(
+                    "no loaded user plugin provides context provider `{provider_id}`"
+                ))
+            })?
+        };
+        let client = {
+            let plugins = self
+                .plugins
+                .lock()
+                .map_err(|_| CreatorError::Runtime("plugins mutex poisoned".into()))?;
+            let entry = plugins.get(&plugin_id).ok_or_else(|| {
+                CreatorError::Runtime(format!("user plugin `{plugin_id}` is not loaded"))
+            })?;
+            entry.client.clone().ok_or_else(|| {
+                CreatorError::Runtime(format!(
+                    "user plugin `{plugin_id}` has no runnable process backend"
+                ))
+            })?
+        };
+        let raw = client.collect_context(provider_id, input, query)?;
+        let summary = match &raw {
+            Value::String(text) => text.clone(),
+            Value::Object(map) => map
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| raw.to_string()),
+            _ => raw.to_string(),
+        };
+        let estimated_bytes = summary.len() as u64;
+        let estimated_tokens = estimated_bytes.div_ceil(4).max(1);
+        let priority = raw
+            .get("priority")
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32;
+        let required = raw.get("required").and_then(Value::as_bool).unwrap_or(false);
+        Ok(ContextProviderResult {
+            provider_id: provider_id.to_owned(),
+            summary,
+            details: raw
+                .get("details")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok()),
+            estimated_tokens,
+            estimated_bytes,
+            priority,
+            required,
+            placement: ContextInjectionPlacement::Trailing,
+        })
+    }
+
+    /// Collects context items from all loaded user plugins declaring `context_providers`.
+    pub fn collect_all_user_context_items(
+        &self,
+        source_version: &str,
+        input: &Value,
+        query: Option<&str>,
+    ) -> Vec<ContextItemRef> {
+        self.try_collect_all_user_context_items(source_version, input, query, &BTreeSet::new())
+            .unwrap_or_default()
+    }
+
+    /// Collects context items from loaded user plugins declaring `context_providers` that are not
+    /// in `skip_providers`, propagating collection errors and preserving priority.
+    pub fn try_collect_all_user_context_items(
+        &self,
+        source_version: &str,
+        input: &Value,
+        query: Option<&str>,
+        skip_providers: &BTreeSet<String>,
+    ) -> Result<Vec<ContextItemRef>, CreatorError> {
+        let mut items = Vec::new();
+        for provider_id in self.active_context_providers() {
+            if skip_providers.contains(&provider_id) {
+                continue;
+            }
+            let res = self.collect_user_context(&provider_id, input.clone(), query)?;
+            if res.summary.trim().is_empty() {
+                continue;
+            }
+            let priority = if res.required {
+                ContextPriority::Required
+            } else if res.priority > 0 {
+                ContextPriority::High
+            } else if res.priority < 0 {
+                ContextPriority::Low
+            } else {
+                ContextPriority::Normal
+            };
+            items.push(ContextItemRef {
+                item_id: format!("user_plugin:{provider_id}"),
+                category: "user_plugin_context".to_owned(),
+                summary: res.summary,
+                details: res.details,
+                priority,
+                estimated_tokens: res.estimated_tokens,
+                estimated_bytes: res.estimated_bytes,
+                provenance: ContextProvenance::new(
+                    provider_id.clone(),
+                    CONTEXT_SOURCE_PROVIDER,
+                    format!("user_plugin:{provider_id}"),
+                    source_version,
+                ),
+                required: res.required,
+                placement: ContextInjectionPlacement::Trailing,
+            });
+        }
+        Ok(items)
+    }
+
     pub fn loaded_plugins(&self) -> Vec<LoadedPluginSnapshot> {
         let Ok(plugins) = self.plugins.lock() else {
             return Vec::new();
@@ -769,6 +949,7 @@ impl CreatorPluginRuntime {
                 generation: p.generation,
                 scope_id: p.scope_id.clone(),
                 tools: p.descriptors.iter().map(|d| d.name.clone()).collect(),
+                context_providers: p.context_providers.clone(),
                 live_process: p.client.is_some(),
             })
             .collect()
@@ -791,6 +972,9 @@ impl CreatorPluginRuntime {
                 removed.push(tool);
             }
         }
+        if let Ok(mut ctx_routes) = self.context_routes.lock() {
+            ctx_routes.clear();
+        }
         if let Ok(mut retired) = self.retired_tools.lock() {
             for tool in removed {
                 retired.insert(tool);
@@ -805,11 +989,118 @@ impl Drop for CreatorPluginRuntime {
     }
 }
 
-/// Builds the Mutsuki `PluginBuilder` hosting [`CreatorPluginRunner`] for dynamically loaded user tools.
+/// Builds the Mutsuki `PluginBuilder` hosting [`CreatorPluginRunner`] for dynamically loaded user tools
+/// plus any statically declared user-plugin `context_providers`.
 pub fn user_plugins_plugin(runtime: Arc<CreatorPluginRuntime>) -> PluginBuilder {
-    PluginBuilder::new(USER_PLUGINS_HOST_PLUGIN_ID)
+    user_plugins_plugin_with_context_providers(runtime, &[])
+}
+
+/// Builds the Mutsuki `PluginBuilder` hosting [`CreatorPluginRunner`] plus direct
+/// `AgentContextProviderCollectProtocol` runners for declared user-plugin context provider IDs.
+pub fn user_plugins_plugin_with_context_providers(
+    runtime: Arc<CreatorPluginRuntime>,
+    context_provider_ids: &[String],
+) -> PluginBuilder {
+    let mut builder = PluginBuilder::new(USER_PLUGINS_HOST_PLUGIN_ID)
         .protocol::<UserPluginToolProtocol>()
-        .runner(Box::new(CreatorPluginRunner::new(runtime)))
+        .runner(Box::new(CreatorPluginRunner::new(Arc::clone(&runtime))));
+    if !context_provider_ids.is_empty() {
+        builder = builder.protocol::<AgentContextProviderCollectProtocol>();
+        let mut seen = BTreeSet::new();
+        for provider_id in context_provider_ids {
+            let trimmed = provider_id.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                builder = builder.runner(Box::new(UserPluginContextRunner::new(
+                    trimmed.to_owned(),
+                    Arc::clone(&runtime),
+                )));
+            }
+        }
+    }
+    builder
+}
+
+/// Mutsuki [`Runner`] handling `AgentContextProviderCollectProtocol` for a user plugin context provider.
+pub struct UserPluginContextRunner {
+    descriptor: RunnerDescriptor,
+    provider_id: String,
+    runtime: Arc<CreatorPluginRuntime>,
+}
+
+impl UserPluginContextRunner {
+    pub fn new(provider_id: String, runtime: Arc<CreatorPluginRuntime>) -> Self {
+        let descriptor = orchestration_runner(provider_id.clone(), USER_PLUGINS_HOST_PLUGIN_ID)
+            .accepts::<AgentContextProviderCollectProtocol>()
+            .build();
+        Self {
+            descriptor,
+            provider_id,
+            runtime,
+        }
+    }
+
+    fn run_task(&self, task: &Task) -> RuntimeResult<RunnerResult> {
+        if task.protocol_id != AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL {
+            return Err(unsupported_protocol(USER_PLUGINS_HOST_PLUGIN_ID, task));
+        }
+        let request: ContextProviderRequest = task_payload(USER_PLUGINS_HOST_PLUGIN_ID, task)?;
+        if request.provider_id != self.provider_id {
+            return Err(runtime_failure(
+                USER_PLUGINS_HOST_PLUGIN_ID,
+                &task.task_id,
+                AgentError::invalid_input(format!(
+                    "user plugin context runner `{}` cannot serve `{}`",
+                    self.provider_id, request.provider_id
+                )),
+            ));
+        }
+        let output = self
+            .runtime
+            .collect_user_context(
+                &request.provider_id,
+                request.input,
+                request.query.as_deref(),
+            )
+            .map_err(|err| {
+                runtime_failure(
+                    USER_PLUGINS_HOST_PLUGIN_ID,
+                    &task.task_id,
+                    AgentError::provider_unavailable(err.to_string()),
+                )
+            })?;
+        let encoded = serde_json::to_value(&output).map_err(|err| {
+            runtime_failure(
+                USER_PLUGINS_HOST_PLUGIN_ID,
+                &task.task_id,
+                AgentError::invalid_input(err.to_string()),
+            )
+        })?;
+        let mut result = RunnerResult::completed(task.task_id.clone());
+        result.output = Some(encoded.clone());
+        result.events.push(DomainEvent {
+            event_id: format!("{}:{}", task.task_id, self.provider_id),
+            kind: "lilia.creator.user_plugin.context_collected".into(),
+            payload: encoded,
+        });
+        Ok(result)
+    }
+}
+
+impl Runner for UserPluginContextRunner {
+    fn descriptor(&self) -> &RunnerDescriptor {
+        &self.descriptor
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn run_batch(
+        &mut self,
+        _ctx: RunnerContext,
+        batch: WorkBatch,
+    ) -> RuntimeResult<CompletionBatch> {
+        map_work_batch_entries(&batch, |task| {
+            self.run_task(task).map_err(|failure| *failure.0)
+        })
+    }
 }
 
 /// Mutsuki [`Runner`] executing dynamically loaded user plugin tools via [`CreatorPluginRuntime`].

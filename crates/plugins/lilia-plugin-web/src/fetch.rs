@@ -27,6 +27,14 @@ pub struct WebFetchRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebCitation {
+    pub title: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebFetchResult {
     pub url: String,
     pub final_url: String,
@@ -36,6 +44,8 @@ pub struct WebFetchResult {
     pub content: String,
     pub bytes_read: usize,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<WebCitation>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,15 +203,34 @@ pub fn fetch_url(
         (None, raw_text)
     };
 
+    let final_url_str = final_url.to_string();
+    let citation_title = title
+        .clone()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| final_url_str.clone());
+    let citation_snippet: String = content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(240)
+        .collect();
+    let citations = vec![WebCitation {
+        title: citation_title,
+        url: final_url_str.clone(),
+        snippet: citation_snippet,
+    }];
+
     Ok(WebFetchResult {
         url: initial_target.to_string(),
-        final_url: final_url.to_string(),
+        final_url: final_url_str,
         status_code,
         content_type,
         title,
         content,
         bytes_read,
         truncated,
+        citations,
     })
 }
 

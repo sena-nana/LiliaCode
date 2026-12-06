@@ -25,12 +25,14 @@ pub use manifest::{
 pub use process_runtime::{
     CreatorPluginRunner, CreatorPluginRuntime, LoadedPluginSnapshot, ProcessConformanceReport,
     ProcessHandshakeResult, ProcessPluginClient, USER_PLUGIN_RUNNER_ID, USER_PLUGIN_TOOL_PROTOCOL,
-    USER_PLUGINS_HOST_PLUGIN_ID, UserPluginToolProtocol, descriptor_for_user_tool,
-    run_process_conformance_check, user_plugins_plugin,
+    USER_PLUGINS_HOST_PLUGIN_ID, UserPluginContextRunner, UserPluginToolProtocol,
+    descriptor_for_user_tool, run_process_conformance_check, user_plugins_plugin,
+    user_plugins_plugin_with_context_providers,
 };
 pub use reload::{
     PluginDeleteReceipt, PluginReloadReceipt, PluginUnloadReceipt, ReloadOptions,
-    delete_user_plugin, reload_user_plugin, reload_user_plugin_live, unload_user_plugin,
+    delete_user_plugin, reload_user_plugin, reload_user_plugin_live,
+    sync_tool_registry_allowlist, sync_tool_registry_allowlist_with_extra, unload_user_plugin,
 };
 pub use scaffold::{ScaffoldPluginRequest, ScaffoldPluginResult, scaffold_user_plugin};
 pub use tools::{
@@ -670,7 +672,7 @@ mod tests {
         assert_eq!(provider_res.provider_id, CONTEXT_PROVIDER_ID);
         assert_eq!(
             provider_res.placement,
-            mutsuki_agent_contracts::ContextInjectionPlacement::Prefix
+            mutsuki_agent_contracts::ContextInjectionPlacement::Trailing
         );
         assert!(provider_res.summary.contains("lilia.harness.root"));
         assert!(provider_res.summary.contains("runner-plugin"));
@@ -687,7 +689,7 @@ mod tests {
         assert_eq!(items[0].provenance.source_kind, CONTEXT_SOURCE_PROVIDER);
         assert_eq!(
             items[0].placement,
-            mutsuki_agent_contracts::ContextInjectionPlacement::Prefix
+            mutsuki_agent_contracts::ContextInjectionPlacement::Trailing
         );
     }
 

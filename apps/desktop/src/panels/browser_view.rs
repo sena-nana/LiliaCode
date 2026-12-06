@@ -1,27 +1,30 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use lilia_harness::{BrowserMouseButton, BrowserPointerEventKind, BrowserScope, ProjectId, TaskId};
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
     IntoView, Signal, Store, StoreList, StorePath, callout, chip, divider, dynamic, empty_state,
-    host_surface, signal, status_badge, text, text_input, when, widget,
+    host_surface, segmented, segmented_option, signal, status_badge, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
-    AccessibilityRole, Activate, AlignSpec, Button, ContentFit, ControlSize, HostSurfaceEvent,
-    IconButton, InputModifiers, LengthSpec, OverflowSpec, PointerButton, ScrollAxes, ScrollView,
-    SemanticColorRole, SplitPane, SplitPaneModel, Stack, StatusTone, Text, TextSubmitted,
-    TextureSlotName, Toolbar, WhiteSpaceSpec,
+    AccessibilityRole, Activate, AlignSpec, Button, Checkbox, ContentFit, ControlSize,
+    HostSurfaceEvent, IconButton, InputModifiers, LengthSpec, OverflowSpec, PointerButton,
+    ScrollAxes, ScrollView, SegmentedOptionChosen, SemanticColorRole, SplitPane, SplitPaneModel,
+    Stack, StatusTone, Text, TextSubmitted, TextureSlotName, ToggleChanged, Toolbar,
+    WhiteSpaceSpec,
 };
 use nana_ui::theme::{
     HAIRLINE, RadiusTier, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
 };
 use nana_ui::{ButtonKind, CardKind, SplitAxis};
 
-use crate::messages::{ShellMsg, TerminalBrowserMsg};
+use crate::messages::{DesktopMessage, ShellMsg, TerminalBrowserMsg};
 use crate::panels::{outlined_item_card, vertical_fill_scroll};
 use crate::store::{
-    BrowserHostRequestRowStoreFields, BrowserTabRowStoreFields, ShellStoreStoreFields,
-    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    BrowserConsoleRowStoreFields, BrowserHostRequestRowStoreFields, BrowserNetworkRowStoreFields,
+    BrowserTabRowStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkbenchTab,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
@@ -178,13 +181,27 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         move || {
             widget(
                 Stack::column(0.0)
+                    .gap_step(SpacingStep::Xs)
                     .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
                     .min_width(LengthSpec::Px(0.0)),
             )
-            .children(callout(
-                tabler::ALERT_CIRCLE,
-                StatusTone::Warning,
-                "当前未检测到可用的 Chromium/Edge 浏览器引擎",
+            .children((
+                callout(
+                    tabler::ALERT_CIRCLE,
+                    StatusTone::Warning,
+                    "当前未检测到可用的 Chromium/Edge 浏览器引擎",
+                ),
+                when(
+                    move || !tools.browser_binary_hint().get().trim().is_empty(),
+                    move || {
+                        widget(
+                            Text::new("")
+                                .role(TypeRole::Hint)
+                                .color(SemanticColorRole::Muted),
+                        )
+                        .value(move || tools.browser_binary_hint().get())
+                    },
+                ),
             ))
         },
     );
@@ -622,11 +639,21 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 .min_width(LengthSpec::Px(0.0))
                 .value(move || {
                     if tools.browser_visible_window().get() {
-                        String::from("可在可见浏览器窗口中完成登录或人机验证")
+                        String::from("可在可见浏览器窗口中完成登录或人机验证，当前标签与会话状态将持续保留")
                     } else {
-                        String::from("需人工登录或验证时可切换为可见窗口")
+                        String::from("需人工登录或验证时可无损切换为可见窗口，状态自动保留")
                     }
                 }),
+                bind_target(
+                    widget(Checkbox::new("允许 localhost", false))
+                        .checked(move || tools.browser_allow_localhost().get())
+                        .on_cx(|_, _: &ToggleChanged, cx| {
+                            cx.dispatch_program_all(DesktopMessage::from(
+                                TerminalBrowserMsg::BrowserToggleAllowLocalhost,
+                            ));
+                        }),
+                    target_ids::BROWSER_ALLOW_LOCALHOST_TOGGLE,
+                ),
                 widget(Stack::spacer()),
                 bind_target_dynamic(
                     widget(
@@ -850,12 +877,11 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
                 },
             );
 
-            // Keep HostSurface mounted stably inside `when(has_snapshot)` so
-            // screenshot/page_version refreshes update texture_size/resource
-            // in-place without unmounting or losing keyboard focus.
+            let last_synced_vp = Arc::new(AtomicU64::new(0));
             let interactive_surface_block = when(
                 move || !tools.browser_viewport_slot().get().is_empty(),
                 move || {
+                    let vp_tracker = Arc::clone(&last_synced_vp);
                     let surface_view = bind_target(
                         host_surface(move || {
                             TextureSlotName::from(tools.browser_viewport_slot().get())
@@ -871,7 +897,26 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
                         .height(LengthSpec::Fill)
                         .min_width(LengthSpec::Px(0.0))
                         .min_height(LengthSpec::Px(0.0))
-                        .on_event_cx(|_, ev: &HostSurfaceEvent, cx| {
+                        .on_event_cx(move |_, ev: &HostSurfaceEvent, cx| {
+                            if let Some((bw, bh)) = host_surface_event_bounds(ev) {
+                                let w = (bw.round() as u32).clamp(320, 2560);
+                                let h = (bh.round() as u32).clamp(240, 1600);
+                                let prev = vp_tracker.load(Ordering::Relaxed);
+                                let prev_w = (prev >> 32) as u32;
+                                let prev_h = prev as u32;
+                                if prev_w.abs_diff(w) >= 24 || prev_h.abs_diff(h) >= 24 {
+                                    vp_tracker.store(
+                                        ((w as u64) << 32) | (h as u64),
+                                        Ordering::Relaxed,
+                                    );
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        TerminalBrowserMsg::BrowserSyncViewportSize {
+                                            width: w,
+                                            height: h,
+                                        },
+                                    ));
+                                }
+                            }
                             if let Some(msg) = map_host_surface_event_to_browser_msg(ev) {
                                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(msg));
                             }
@@ -932,16 +977,113 @@ fn build_active_details_section(store: Store<WorkbenchStore>) -> impl IntoView {
     when(
         move || !tools.browser_tabs().is_empty(),
         move || {
-            let details_block = dynamic(
+            let inspector_tabs = widget(
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .wrap(true)
+                    .align(AlignSpec::Center)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                segmented().label("浏览器检查器").children((
+                    bind_target(
+                        segmented_option("页面详情")
+                            .selected(move || {
+                                let t = tools.browser_inspector_subtab().get();
+                                t.is_empty() || t == "details"
+                            })
+                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    TerminalBrowserMsg::BrowserSetInspectorSubtab("details"),
+                                ));
+                            }),
+                        target_ids::BROWSER_INSPECTOR_DETAILS,
+                    ),
+                    bind_target(
+                        segmented_option("控制台")
+                            .selected(move || tools.browser_inspector_subtab().get() == "console")
+                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    TerminalBrowserMsg::BrowserSetInspectorSubtab("console"),
+                                ));
+                            }),
+                        target_ids::BROWSER_INSPECTOR_CONSOLE,
+                    ),
+                    bind_target(
+                        segmented_option("网络")
+                            .selected(move || tools.browser_inspector_subtab().get() == "network")
+                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    TerminalBrowserMsg::BrowserSetInspectorSubtab("network"),
+                                ));
+                            }),
+                        target_ids::BROWSER_INSPECTOR_NETWORK,
+                    ),
+                )),
+                when(
+                    move || {
+                        let sub = tools.browser_inspector_subtab().get();
+                        sub == "console" || sub == "network"
+                    },
+                    move || {
+                        status_badge(move || {
+                            if tools.browser_inspector_subtab().get() == "console" {
+                                Arc::<str>::from(format!("{} 条", tools.browser_console_logs().len()))
+                            } else {
+                                Arc::<str>::from(format!("{} 条", tools.browser_network_logs().len()))
+                            }
+                        })
+                        .tone(StatusTone::Neutral)
+                        .compact(true)
+                    },
+                ),
+                widget(Stack::spacer()),
+                when(
+                    move || {
+                        let sub = tools.browser_inspector_subtab().get();
+                        (sub == "console" || sub == "network") && active_browser_scope(store).is_some()
+                    },
+                    move || {
+                        bind_target(
+                            widget(
+                                Button::new("清空日志")
+                                    .kind(ButtonKind::Text)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                if let Some(scope) = active_browser_scope(store) {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        TerminalBrowserMsg::BrowserClearLogs(scope),
+                                    ));
+                                }
+                            }),
+                            target_ids::BROWSER_CLEAR_LOGS,
+                        )
+                    },
+                ),
+            ));
+
+            let inspector_body = dynamic(
                 move || {
-                    let targets = active_browser_tab_row(store)
-                        .map(|tab| tab.targets)
-                        .unwrap_or_default();
-                    let excerpt = tools.browser_page_excerpt().get();
-                    let has_snapshot = !tools.browser_viewport_slot().get().is_empty();
-                    (targets, excerpt, has_snapshot)
+                    let subtab = tools.browser_inspector_subtab().get();
+                    if subtab == "console" || subtab == "network" {
+                        (subtab, Vec::new(), String::new(), false)
+                    } else {
+                        let targets = active_browser_tab_row(store)
+                            .map(|tab| tab.targets)
+                            .unwrap_or_default();
+                        let excerpt = tools.browser_page_excerpt().get();
+                        let has_snapshot = !tools.browser_viewport_slot().get().is_empty();
+                        (subtab, targets, excerpt, has_snapshot)
+                    }
                 },
-                move |(targets, excerpt, has_snapshot)| {
+                move |(subtab, targets, excerpt, has_snapshot)| {
+                    if subtab == "console" {
+                        return build_browser_console_pane(store).into_any();
+                    }
+                    if subtab == "network" {
+                        return build_browser_network_pane(store).into_any();
+                    }
                     let trimmed_excerpt = excerpt.trim();
                     let excerpt_block = if trimmed_excerpt.is_empty() {
                         (!*has_snapshot).then(|| {
@@ -1025,12 +1167,163 @@ fn build_active_details_section(store: Store<WorkbenchStore>) -> impl IntoView {
                             .min_width(LengthSpec::Px(0.0)),
                     )
                     .children((target_chips, excerpt_block))
+                    .into_any()
                 },
             );
 
-            widget(outlined_item_card(SpacingStep::Sm)).children(details_block)
+            widget(outlined_item_card(SpacingStep::Sm)).children((
+                inspector_tabs,
+                divider(),
+                inspector_body,
+            ))
         },
     )
+}
+
+fn build_browser_console_pane(store: Store<WorkbenchStore>) -> impl IntoView {
+    let tools = store.tools();
+    widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xs)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        when(
+            move || tools.browser_console_logs().is_empty(),
+            || empty_state("暂无控制台日志").compact(true),
+        ),
+        tools
+            .browser_console_logs()
+            .keyed(|entry| format!("{}:{}:{}", entry.timestamp_ms, entry.level, entry.text))
+            .each(|entry| {
+                let level = entry.level().get_untracked();
+                let url = entry.url().get_untracked();
+                let line = entry.line().get_untracked();
+                let tone = match level.as_str() {
+                    "error" => StatusTone::Danger,
+                    "warning" | "warn" => StatusTone::Warning,
+                    _ => StatusTone::Neutral,
+                };
+                widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Xxs)
+                        .padding_step(SpacingStep::Xs, SpacingStep::Xxs),
+                )
+                .children((
+                    widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        status_badge(Arc::<str>::from(level)).tone(tone).compact(true),
+                        (!url.is_empty()).then(|| {
+                            let loc = match line {
+                                Some(l) => format!("{url}:{l}"),
+                                None => url,
+                            };
+                            widget(
+                                Text::new(loc)
+                                    .role(TypeRole::Hint)
+                                    .color(SemanticColorRole::Muted)
+                                    .truncating(),
+                            )
+                            .flex_shrink(1.0)
+                            .min_width(LengthSpec::Px(0.0))
+                        }),
+                    )),
+                    text(entry.text()),
+                ))
+            })
+            .container(widget(Stack::column(0.0).gap_step(SpacingStep::Xs))),
+    ))
+}
+
+fn build_browser_network_pane(store: Store<WorkbenchStore>) -> impl IntoView {
+    let tools = store.tools();
+    widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xs)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        when(
+            move || tools.browser_network_logs().is_empty(),
+            || empty_state("暂无网络请求记录").compact(true),
+        ),
+        tools
+            .browser_network_logs()
+            .keyed(|entry| entry.request_id.clone())
+            .each(|entry| {
+                let method = entry.method().get_untracked();
+                let status = entry.status().get_untracked();
+                let failed = entry.failed().get_untracked();
+                let mime = entry.mime_type().get_untracked();
+                let err_txt = entry.error_text().get_untracked();
+                let status_label = if failed {
+                    if err_txt.is_empty() {
+                        String::from("失败")
+                    } else {
+                        format!("失败: {err_txt}")
+                    }
+                } else if let Some(code) = status {
+                    code.to_string()
+                } else {
+                    String::from("等待中")
+                };
+                let tone = if failed || status.is_some_and(|c| c >= 400) {
+                    StatusTone::Danger
+                } else if status.is_some_and(|c| (200..300).contains(&c)) {
+                    StatusTone::Success
+                } else {
+                    StatusTone::Neutral
+                };
+                widget(
+                    Stack::bar(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .wrap(true)
+                        .align(AlignSpec::Center)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    status_badge(Arc::<str>::from(method))
+                        .tone(StatusTone::Info)
+                        .compact(true),
+                    status_badge(Arc::<str>::from(status_label))
+                        .tone(tone)
+                        .compact(true),
+                    widget(
+                        Text::new("")
+                            .role(TypeRole::Hint)
+                            .color(SemanticColorRole::Text)
+                            .truncating(),
+                    )
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0))
+                    .value(move || entry.url().get()),
+                    (!mime.is_empty()).then(|| {
+                        status_badge(Arc::<str>::from(mime))
+                            .tone(StatusTone::Neutral)
+                            .compact(true)
+                    }),
+                ))
+            })
+            .container(widget(Stack::column(0.0).gap_step(SpacingStep::Xs))),
+    ))
+}
+
+fn host_surface_event_bounds(event: &HostSurfaceEvent) -> Option<(f32, f32)> {
+    match event {
+        HostSurfaceEvent::PointerDown { bounds, .. }
+        | HostSurfaceEvent::PointerUp { bounds, .. }
+        | HostSurfaceEvent::PointerMove { bounds, .. }
+        | HostSurfaceEvent::Wheel { bounds, .. } => {
+            (bounds.width > 0.0 && bounds.height > 0.0).then_some((bounds.width, bounds.height))
+        }
+        _ => None,
+    }
 }
 
 fn build_collapsible_excerpt_block(full_text: String, expanded: Signal<bool>) -> impl IntoView {
@@ -1454,6 +1747,26 @@ fn build_host_requests_section(store: Store<WorkbenchStore>) -> impl IntoView {
                             }),
                     )),
                     text(req.detail()).foreground(Some(SemanticColorRole::Muted)),
+                    when(
+                        move || {
+                            let k = req.kind_label().get();
+                            k == "下载" || k == "新窗口"
+                        },
+                        move || {
+                            widget(
+                                Text::new("")
+                                    .role(TypeRole::Hint)
+                                    .color(SemanticColorRole::Muted),
+                            )
+                            .value(move || {
+                                if req.kind_label().get() == "下载" {
+                                    String::from("批准后将安全保存至工作区产物 downloads 目录")
+                                } else {
+                                    String::from("批准后将在工作台自动打开并切换到新弹窗标签页")
+                                }
+                            })
+                        },
+                    ),
                     widget(
                         Stack::row(0.0)
                             .gap_step(SpacingRole::Buttons)

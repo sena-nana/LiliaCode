@@ -63,7 +63,14 @@ pub fn lookup_model_spec(model_id: &str) -> Option<ModelPricingSpec> {
         return Some(ModelPricingSpec::new(128_000, 0.27, 1.10, 0.07, 0.27));
     }
 
-    // Anthropic Claude
+    // Anthropic Claude (4.x / 4.5 / 4.6 and 3.x)
+    if normalized.starts_with("claude-opus-4-6")
+        || normalized.starts_with("claude-opus-4.6")
+        || normalized.starts_with("claude-opus-4-5")
+        || normalized.starts_with("claude-opus-4.5")
+    {
+        return Some(ModelPricingSpec::new(200_000, 5.0, 25.0, 0.50, 6.25));
+    }
     if normalized.starts_with("claude-opus-4") {
         return Some(ModelPricingSpec::new(200_000, 15.0, 75.0, 1.50, 18.75));
     }
@@ -75,6 +82,13 @@ pub fn lookup_model_spec(model_id: &str) -> Option<ModelPricingSpec> {
     {
         return Some(ModelPricingSpec::new(200_000, 3.0, 15.0, 0.30, 3.75));
     }
+    if normalized.starts_with("claude-haiku-4-5")
+        || normalized.starts_with("claude-haiku-4.5")
+        || normalized.starts_with("claude-4-5-haiku")
+        || normalized.starts_with("claude-4.5-haiku")
+    {
+        return Some(ModelPricingSpec::new(200_000, 1.0, 5.0, 0.10, 1.25));
+    }
     if normalized.starts_with("claude-3-5-haiku") || normalized.starts_with("claude-3.5-haiku") {
         return Some(ModelPricingSpec::new(200_000, 0.80, 4.0, 0.08, 1.0));
     }
@@ -85,7 +99,16 @@ pub fn lookup_model_spec(model_id: &str) -> Option<ModelPricingSpec> {
         return Some(ModelPricingSpec::new(200_000, 3.0, 15.0, 0.30, 3.75));
     }
 
-    // Google Gemini
+    // Google Gemini (2.5 / 3.x)
+    if normalized.starts_with("gemini-3") && normalized.contains("pro") {
+        return Some(ModelPricingSpec::new(1_048_576, 2.0, 12.0, 0.20, 2.0));
+    }
+    if normalized.starts_with("gemini-3") && normalized.contains("flash-lite") {
+        return Some(ModelPricingSpec::new(1_048_576, 0.25, 1.50, 0.025, 0.25));
+    }
+    if normalized.starts_with("gemini-3") && normalized.contains("flash") {
+        return Some(ModelPricingSpec::new(1_048_576, 0.50, 3.0, 0.05, 0.50));
+    }
     if normalized.starts_with("gemini-2.5-pro") || normalized.starts_with("gemini-1.5-pro") {
         return Some(ModelPricingSpec::new(1_048_576, 1.25, 10.0, 0.3125, 1.25));
     }
@@ -99,7 +122,7 @@ pub fn lookup_model_spec(model_id: &str) -> Option<ModelPricingSpec> {
         return Some(ModelPricingSpec::new(1_048_576, 0.50, 1.50, 0.125, 0.50));
     }
 
-    // OpenAI
+    // OpenAI (GPT-4o / GPT-4.1 / GPT-5 / o-series)
     if normalized.starts_with("gpt-4o-mini") {
         return Some(ModelPricingSpec::new(128_000, 0.15, 0.60, 0.075, 0.15));
     }
@@ -115,17 +138,120 @@ pub fn lookup_model_spec(model_id: &str) -> Option<ModelPricingSpec> {
     if normalized.starts_with("gpt-4.1") {
         return Some(ModelPricingSpec::new(1_047_576, 2.0, 8.0, 0.50, 2.0));
     }
+    if normalized.starts_with("gpt-5-mini") {
+        return Some(ModelPricingSpec::new(400_000, 0.25, 2.0, 0.025, 0.25));
+    }
+    if normalized.starts_with("gpt-5-nano") {
+        return Some(ModelPricingSpec::new(400_000, 0.05, 0.40, 0.005, 0.05));
+    }
+    if normalized.starts_with("gpt-5.4")
+        || normalized.starts_with("gpt-5.3")
+        || normalized.starts_with("gpt-5.2")
+        || normalized.starts_with("gpt-5.1")
+    {
+        return Some(ModelPricingSpec::new(400_000, 1.75, 14.0, 0.175, 1.75));
+    }
     if normalized.starts_with("gpt-5") {
         return Some(ModelPricingSpec::new(400_000, 1.25, 10.0, 0.125, 1.25));
     }
+    if normalized.starts_with("o3-pro") || normalized.starts_with("o1-pro") {
+        return Some(ModelPricingSpec::new(200_000, 20.0, 80.0, 5.0, 20.0));
+    }
     if normalized.starts_with("o3-mini") || normalized.starts_with("o4-mini") {
         return Some(ModelPricingSpec::new(200_000, 1.10, 4.40, 0.275, 1.10));
+    }
+    if normalized.starts_with("o1-mini") {
+        return Some(ModelPricingSpec::new(128_000, 1.10, 4.40, 0.55, 1.10));
     }
     if normalized.starts_with("o1") || normalized.starts_with("o3") {
         return Some(ModelPricingSpec::new(200_000, 10.0, 40.0, 2.50, 10.0));
     }
 
+    // Local models (Ollama / llama.cpp / vLLM / LM Studio) — zero API cost
+    if normalized.starts_with("qwen3")
+        || normalized.starts_with("qwen2.5")
+        || normalized.starts_with("qwen-2.5")
+        || normalized.starts_with("llama3.1")
+        || normalized.starts_with("llama3.2")
+        || normalized.starts_with("llama3.3")
+        || normalized.starts_with("llama-3.1")
+        || normalized.starts_with("llama-3.2")
+        || normalized.starts_with("llama-3.3")
+        || normalized.starts_with("gemma3")
+        || normalized.starts_with("gemma-3")
+        || normalized.starts_with("glm-4")
+    {
+        return Some(ModelPricingSpec::new(128_000, 0.0, 0.0, 0.0, 0.0));
+    }
+    if normalized.starts_with("llama3")
+        || normalized.starts_with("llama-3")
+        || normalized.starts_with("gemma2")
+        || normalized.starts_with("gemma-2")
+        || normalized.starts_with("mistral")
+        || normalized.starts_with("mixtral")
+        || normalized.starts_with("codellama")
+        || normalized.starts_with("phi-4")
+        || normalized.starts_with("phi4")
+        || normalized.starts_with("phi-3")
+        || normalized.starts_with("phi3")
+    {
+        return Some(ModelPricingSpec::new(32_768, 0.0, 0.0, 0.0, 0.0));
+    }
+
     None
+}
+
+/// Determines whether `input_tokens` excludes cached tokens from an explicit provider/adapter
+/// `protocol_family` or `adapter_id` (e.g. `"anthropic.messages"` -> `Some(true)`,
+/// `"openai.chat-completions"` -> `Some(false)`). Returns `None` when the protocol is unknown.
+pub fn protocol_excludes_cache(protocol_family: Option<&str>) -> Option<bool> {
+    let proto = protocol_family?.trim().to_ascii_lowercase();
+    if proto.is_empty() {
+        return None;
+    }
+    if proto.contains("anthropic") {
+        return Some(true);
+    }
+    if proto.contains("openai")
+        || proto.contains("deepseek")
+        || proto.contains("gemini")
+        || proto.contains("google")
+        || proto.contains("azure")
+        || proto.contains("openrouter")
+        || proto.contains("ollama")
+    {
+        return Some(false);
+    }
+    None
+}
+
+/// Returns `true` when `input_tokens` excludes `cache_read_tokens` and `cache_creation_tokens`
+/// (Anthropic Messages semantics), vs `false` when `input_tokens` already includes cached tokens
+/// (OpenAI / DeepSeek / Gemini OpenAI-compatible semantics).
+///
+/// Prefers the explicit `protocol_family` when known; falls back to usage/model-prefix heuristics
+/// only when the protocol is unknown.
+pub fn input_tokens_exclude_cache_for_protocol(
+    protocol_family: Option<&str>,
+    model_id: Option<&str>,
+    usage: &AgentUsage,
+) -> bool {
+    if let Some(excludes) = protocol_excludes_cache(protocol_family) {
+        return excludes;
+    }
+    if usage.cache_creation_tokens > 0 {
+        return true;
+    }
+    model_id
+        .map(normalize_model_id)
+        .is_some_and(|m| m.starts_with("claude-"))
+}
+
+/// Returns `true` when `input_tokens` excludes `cache_read_tokens` and `cache_creation_tokens`
+/// (Anthropic Messages semantics), vs `false` when `input_tokens` already includes cached tokens
+/// (OpenAI / DeepSeek / Gemini OpenAI-compatible semantics).
+pub fn input_tokens_exclude_cache(model_id: Option<&str>, usage: &AgentUsage) -> bool {
+    input_tokens_exclude_cache_for_protocol(None, model_id, usage)
 }
 
 /// Resolves the effective context window (in tokens) for `model_id`, honoring `override_window`
@@ -139,17 +265,26 @@ pub fn effective_context_window(model_id: Option<&str>, override_window: Option<
         .map_or(DEFAULT_CONTEXT_WINDOW, |spec| spec.context_window)
 }
 
-/// Estimates USD cost from `usage` and an optional `model_id`.
+/// Estimates USD cost from `usage`, an optional `model_id`, and an optional `protocol_family`.
 ///
 /// Returns `0.0` when `model_id` is unknown or usage is zero.
-pub fn estimate_usage_cost_usd(model_id: Option<&str>, usage: &AgentUsage) -> f64 {
+pub fn estimate_usage_cost_usd_for_protocol(
+    protocol_family: Option<&str>,
+    model_id: Option<&str>,
+    usage: &AgentUsage,
+) -> f64 {
     let Some(spec) = model_id.and_then(lookup_model_spec) else {
         return 0.0;
     };
-    let uncached_input = usage
-        .input_tokens
-        .saturating_sub(usage.cache_read_tokens)
-        .saturating_sub(usage.cache_creation_tokens);
+    let uncached_input =
+        if input_tokens_exclude_cache_for_protocol(protocol_family, model_id, usage) {
+            usage.input_tokens
+        } else {
+            usage
+                .input_tokens
+                .saturating_sub(usage.cache_read_tokens)
+                .saturating_sub(usage.cache_creation_tokens)
+        };
     let cost = (uncached_input as f64 * spec.input_usd_per_1m
         + usage.output_tokens as f64 * spec.output_usd_per_1m
         + usage.cache_read_tokens as f64 * spec.cache_read_usd_per_1m
@@ -160,6 +295,13 @@ pub fn estimate_usage_cost_usd(model_id: Option<&str>, usage: &AgentUsage) -> f6
     } else {
         0.0
     }
+}
+
+/// Estimates USD cost from `usage` and an optional `model_id`.
+///
+/// Returns `0.0` when `model_id` is unknown or usage is zero.
+pub fn estimate_usage_cost_usd(model_id: Option<&str>, usage: &AgentUsage) -> f64 {
+    estimate_usage_cost_usd_for_protocol(None, model_id, usage)
 }
 
 #[cfg(test)]
@@ -175,8 +317,17 @@ mod tests {
             lookup_model_spec("anthropic/claude-sonnet-4-20250514").expect("openrouter claude");
         assert_eq!(claude.context_window, 200_000);
 
+        let opus_46 = lookup_model_spec("claude-opus-4-6").expect("claude opus 4.6");
+        assert_eq!(opus_46.input_usd_per_1m, 5.0);
+
         let gemini = lookup_model_spec("google/gemini-2.5-flash").expect("gemini");
         assert_eq!(gemini.context_window, 1_048_576);
+
+        let gemini_3 = lookup_model_spec("gemini-3-pro").expect("gemini 3 pro");
+        assert_eq!(gemini_3.context_window, 1_048_576);
+
+        let local = lookup_model_spec("ollama/qwen2.5-coder:7b").expect("local qwen");
+        assert_eq!(local.input_usd_per_1m, 0.0);
 
         assert_eq!(
             effective_context_window(Some("deepseek-chat"), Some(64_000)),
@@ -187,9 +338,51 @@ mod tests {
             128_000
         );
 
+        // Anthropic: input_tokens excludes cache_read_tokens and cache_creation_tokens.
+        let anthropic_usage = AgentUsage::with_cache(1_000_000, 500_000, 500_000, 100_000);
+        let anthropic_cost =
+            estimate_usage_cost_usd(Some("claude-sonnet-4-20250514"), &anthropic_usage);
+        // 1M uncached input ($3.00) + 500k cache read ($0.15) + 100k cache write ($0.375) + 500k output ($7.50) = $11.025
+        assert!(
+            (anthropic_cost - 11.025).abs() < 1e-6,
+            "unexpected anthropic cost: {anthropic_cost}"
+        );
+
+        // OpenAI / DeepSeek: input_tokens includes cached tokens.
+        let openai_usage = AgentUsage::with_cache(1_000_000, 500_000, 500_000, 0);
+        let openai_cost = estimate_usage_cost_usd(Some("gpt-4o"), &openai_usage);
+        // 500k uncached ($1.25) + 500k cached ($0.625) + 500k output ($5.00) = $6.875
+        assert!(
+            (openai_cost - 6.875).abs() < 1e-6,
+            "unexpected openai cost: {openai_cost}"
+        );
+    }
+
+    #[test]
+    fn protocol_overrides_model_prefix_for_cache_token_exclusion() {
         let usage = AgentUsage::with_cache(1_000_000, 500_000, 500_000, 0);
-        let cost = estimate_usage_cost_usd(Some("claude-sonnet-4-20250514"), &usage);
-        // 500k uncached input ($1.50) + 500k cache read ($0.15) + 500k output ($7.50) = $9.15
-        assert!((cost - 9.15).abs() < 1e-6, "unexpected cost: {cost}");
+        // Claude model on OpenAI/compatible protocol (`openai_responses`): input_tokens includes cache_read!
+        let cost_as_openai = estimate_usage_cost_usd_for_protocol(
+            Some("openai_responses"),
+            Some("claude-sonnet-4-20250514"),
+            &usage,
+        );
+        // 500k uncached ($1.50) + 500k cache read ($0.15) + 500k output ($7.50) = $9.15
+        assert!(
+            (cost_as_openai - 9.15).abs() < 1e-6,
+            "expected OpenAI-inclusive cost on openai_responses protocol, got {cost_as_openai}"
+        );
+
+        // Non-claude model on Anthropic Messages protocol: input_tokens excludes cache_read!
+        let cost_as_anthropic = estimate_usage_cost_usd_for_protocol(
+            Some("anthropic_messages"),
+            Some("gpt-4o"),
+            &usage,
+        );
+        // 1M uncached ($2.50) + 500k cache read ($0.625) + 500k output ($5.00) = $8.125
+        assert!(
+            (cost_as_anthropic - 8.125).abs() < 1e-6,
+            "expected Anthropic-exclusive cost on anthropic_messages protocol, got {cost_as_anthropic}"
+        );
     }
 }

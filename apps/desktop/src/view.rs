@@ -3,18 +3,19 @@ use std::time::Duration;
 
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    Store, StorePath, button, entity_ref, provide, store, when, widget, with_refs,
+    IntoView, Store, StoreList, StorePath, button, dynamic, entity_ref, provide, store, when,
+    widget, with_refs,
 };
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, AppContext, Breadcrumb, BreadcrumbItem,
     BreadcrumbTone, Checkbox, CommandPalette, CommandPaletteEvent, CommandPaletteItem,
-    ConfirmDialog, ConfirmIntent, ControlSize, DesktopShell, Dialog, DialogToggled, DocumentId,
-    Entity, FrameworkError, Icon, IconButton, ImageViewer, ImageViewerContent, ImageViewerEvent,
-    LanguageTag, LayoutBox, LengthSpec, MarkdownBlock, MenuItemMark, MountedView, NativeMarkdown,
-    NodeStyle, OverlayChanged, OverlayClosing, OverlayHost, PanelInsets, PopoverAlignment,
-    PopoverPlacement, PositionSpec, ScrollAxes, ScrollView, SemanticColorRole, Spinner, Stack,
-    StatusTone, TITLE_BAR_HEIGHT, Text, ToastStack, ToastTone, ToggleChanged, WhiteSpaceSpec,
-    WorkspaceModel, WorkspaceMutation,
+    ConfirmDialog, ConfirmIntent, ControlSize, DesktopShell, Dialog, DialogToggled, DiffLayout,
+    DiffReviewActions, DiffView, DocumentId, Entity, FrameworkError, Icon, IconButton, ImageViewer,
+    ImageViewerContent, ImageViewerEvent, LanguageTag, LayoutBox, LengthSpec, MarkdownBlock,
+    MenuItemMark, MountedView, NativeMarkdown, NodeStyle, OverlayChanged, OverlayClosing,
+    OverlayHost, PanelInsets, PopoverAlignment, PopoverPlacement, PositionSpec, ScrollAxes,
+    ScrollView, SemanticColorRole, Spinner, Stack, StatusTone, TITLE_BAR_HEIGHT, Text, ToastStack,
+    ToastTone, ToggleChanged, WhiteSpaceSpec, WorkspaceModel, WorkspaceMutation,
 };
 use nana_ui::theme::{
     HAIRLINE, RadiusTier, SpacingStep, ThemeAppearance, TypeRole, space, type_scale,
@@ -110,6 +111,7 @@ pub struct MountedWorkbenchHandles {
     pub markdown_diagram_dialog: Entity<Dialog>,
     pub checkpoint_restore_dialog: Entity<Dialog>,
     pub subagent_worktree_diff_dialog: Entity<Dialog>,
+    pub artifact_preview_dialog: Entity<Dialog>,
     pub targets: crate::target_ids::TargetRegistry,
     pub dispatcher: DesktopDispatcher,
 }
@@ -259,7 +261,11 @@ pub fn mount_workbench_view_with_handles(
                     markdown_image_viewer,
                     markdown_diagram_dialog,
                 ),
-                (checkpoint_restore_dialog, subagent_worktree_diff_dialog),
+                (
+                    checkpoint_restore_dialog,
+                    subagent_worktree_diff_dialog,
+                    artifact_preview_dialog,
+                ),
             ),
         ),
     ) = cx.mount_view_root(document, || {
@@ -282,6 +288,7 @@ pub fn mount_workbench_view_with_handles(
         let markdown_diagram_dialog_ref = entity_ref::<Dialog>();
         let checkpoint_restore_dialog_ref = entity_ref::<Dialog>();
         let subagent_worktree_diff_dialog_ref = entity_ref::<Dialog>();
+        let artifact_preview_dialog_ref = entity_ref::<Dialog>();
 
         let sidebar_toggle = widget(
             IconButton::new(BuiltinIcon::Sidebar, "")
@@ -434,15 +441,85 @@ pub fn mount_workbench_view_with_handles(
                             }),
                         crate::target_ids::THEME_TOGGLE,
                     ));
+                    menu.add(crate::target_ids::bind_target(
+                        widget(ActionMenuItem::new("外观跟随系统").leading(tabler::DEVICE_DESKTOP))
+                            .bind(move |item| {
+                                let is_system =
+                                    shell_store.theme_preference().get() == "system";
+                                item.mark = MenuItemMark::Check(is_system);
+                            })
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::SetThemePreference(String::from("system")),
+                                ));
+                            }),
+                        crate::target_ids::THEME_SYSTEM,
+                    ));
                 }),
                 crate::target_ids::MORE_PANELS_MENU,
             )
         };
 
-        let title_trailing =
+        let global_pending_badge = when(
+            move || !shell_store.global_pending_interactions().is_empty(),
+            move || {
+                dynamic(
+                    move || shell_store.global_pending_interactions().get(),
+                    move |items| {
+                        let total: usize = items.iter().map(|row| row.count.max(1)).sum();
+                        let rows = items.clone();
+                        crate::target_ids::bind_target(
+                            widget(
+                                ActionMenu::new()
+                                    .trigger_tool(
+                                        tabler::BELL,
+                                        format!("待处理 ({total})"),
+                                        ButtonKind::Subtle,
+                                    )
+                                    .compact_trigger(true)
+                                    .placement(PopoverPlacement::Bottom),
+                            )
+                            .with(move |menu| {
+                                for row in rows {
+                                    let tid = row.task_id.clone();
+                                    let label = if row.count > 1 {
+                                        format!(
+                                            "{} · {} ({})",
+                                            row.task_title, row.kind_label, row.count
+                                        )
+                                    } else {
+                                        format!("{} · {}", row.task_title, row.kind_label)
+                                    };
+                                    menu.add(
+                                        widget(
+                                            ActionMenuItem::new(label)
+                                                .leading(tabler::ALERT_CIRCLE),
+                                        )
+                                        .on_cx(move |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    ShellMsg::SelectTask(tid.clone()),
+                                                ),
+                                            );
+                                        }),
+                                    );
+                                }
+                            }),
+                            crate::target_ids::GLOBAL_PENDING_BADGE,
+                        )
+                    },
+                )
+            },
+        );
+
+        let workspace_trailing_tools =
             widget(Stack::row(space::XS).align(nana_ui::runtime::AlignSpec::Center))
                 .visible(move || !shell_store.active_tab().get().is_full_page())
                 .children((diff_toggle, terminal_toggle, more_menu));
+
+        let title_trailing =
+            widget(Stack::row(space::XS).align(nana_ui::runtime::AlignSpec::Center))
+                .children((global_pending_badge, workspace_trailing_tools));
 
         let left_rail = build_left_rail(store);
         let center_stage = build_center_stage(store);
@@ -761,15 +838,32 @@ pub fn mount_workbench_view_with_handles(
                                 .is_empty()
                         },
                         move || {
-                            widget({
-                                let mut t = Text::new("")
-                                    .role(TypeRole::Meta)
-                                    .color(SemanticColorRole::Text);
-                                t.style.layout_mut().width = Some(LengthSpec::Fill);
-                                t.style.layout_mut().white_space = WhiteSpaceSpec::PreWrap;
-                                t
-                            })
-                            .value(move || conv_store.checkpoint_restore_diff_summary().get())
+                            dynamic(
+                                move || conv_store.checkpoint_restore_diff_summary().get(),
+                                move |diff_raw| {
+                                    let hunks =
+                                        crate::app::turn::parse_unified_diff_to_hunks(diff_raw);
+                                    if hunks.is_empty() {
+                                        widget({
+                                            let mut t = Text::new(diff_raw.clone())
+                                                .role(TypeRole::Meta)
+                                                .color(SemanticColorRole::Text);
+                                            t.style.layout_mut().width = Some(LengthSpec::Fill);
+                                            t.style.layout_mut().white_space =
+                                                WhiteSpaceSpec::PreWrap;
+                                            t
+                                        })
+                                        .into_any()
+                                    } else {
+                                        widget(
+                                            DiffView::new(hunks)
+                                                .review_actions(DiffReviewActions::None)
+                                                .layout(DiffLayout::Unified),
+                                        )
+                                        .into_any()
+                                    }
+                                },
+                            )
                         },
                     ),
                 )),
@@ -949,6 +1043,84 @@ pub fn mount_workbench_view_with_handles(
             crate::target_ids::SUBAGENT_WORKTREE_DIFF_DIALOG,
         );
 
+        let artifact_preview_body = widget(
+            ScrollView::new(ScrollAxes::Both)
+                .label("产物预览内容")
+                .with_layout(|layout| {
+                    layout.width = Some(LengthSpec::Fill);
+                    layout.max_height = Some(LengthSpec::Px(DIAGRAM_DIALOG_MAX_HEIGHT_PX));
+                    layout.min_width = Some(LengthSpec::Px(0.0));
+                    layout.min_height = Some(LengthSpec::Px(DIAGRAM_DIALOG_MIN_HEIGHT_PX));
+                    layout.allow_shrink = true;
+                }),
+        )
+        .children(dynamic(
+            move || {
+                (
+                    conv_store.artifact_preview_kind().get(),
+                    conv_store.artifact_preview_source().get(),
+                )
+            },
+            move |(kind, source)| {
+                if kind == "mermaid" {
+                    let mut md_style = NodeStyle::default();
+                    md_style.layout_mut().width = Some(LengthSpec::Fill);
+                    widget(
+                        NativeMarkdown::from_blocks([MarkdownBlock::Mermaid(source.clone())])
+                            .style(md_style),
+                    )
+                    .into_any()
+                } else {
+                    ().into_any()
+                }
+            },
+        ));
+
+        let artifact_preview_dialog = crate::target_ids::bind_target(
+            widget(Dialog::new("产物预览").size(DialogSize::Wide))
+                .entity_ref(artifact_preview_dialog_ref)
+                .open(move || conv_store.artifact_preview_open().get())
+                .bind(move |dialog| {
+                    let next_title = conv_store.artifact_preview_title().get();
+                    let resolved = if next_title.trim().is_empty() {
+                        "产物预览"
+                    } else {
+                        next_title.as_str()
+                    };
+                    if dialog.title.as_ref() != resolved {
+                        dialog.title = Arc::from(resolved);
+                    }
+                })
+                .body(artifact_preview_body)
+                .footer(
+                    widget(Stack::row(space::XS)).children((
+                        button("复制源码").kind(ButtonKind::Subtle).on_cx(
+                            move |_, _: &Activate, cx| {
+                                let source = conv_store.artifact_preview_source().get_untracked();
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ConversationMsg::CopyMarkdownCode(source),
+                                ));
+                            },
+                        ),
+                        button("关闭").kind(ButtonKind::Primary).on_cx(
+                            |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ConversationMsg::CloseArtifactPreview,
+                                ));
+                            },
+                        ),
+                    )),
+                )
+                .on_cx(move |_, toggled: &DialogToggled, cx| {
+                    if !toggled.open && conv_store.artifact_preview_open().get_untracked() {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ConversationMsg::MarkArtifactPreviewClosed,
+                        ));
+                    }
+                }),
+            crate::target_ids::ARTIFACT_PREVIEW_DIALOG,
+        );
+
         let shell = widget(
             DesktopShell::from_model(initial_model)
                 .title("LiliaCode")
@@ -1018,7 +1190,8 @@ pub fn mount_workbench_view_with_handles(
         .overlay(markdown_image_viewer)
         .overlay(markdown_diagram_dialog)
         .overlay(checkpoint_restore_dialog)
-        .overlay(subagent_worktree_diff_dialog);
+        .overlay(subagent_worktree_diff_dialog)
+        .overlay(artifact_preview_dialog);
 
         let root = widget(Stack::fill_column(0.0).with_layout(|layout| {
             layout.position = PositionSpec::Relative;
@@ -1042,6 +1215,7 @@ pub fn mount_workbench_view_with_handles(
                     (
                         checkpoint_restore_dialog_ref,
                         subagent_worktree_diff_dialog_ref,
+                        artifact_preview_dialog_ref,
                     ),
                 ),
             ),
@@ -1057,7 +1231,18 @@ pub fn mount_workbench_view_with_handles(
         let markdown_image_viewer_id = markdown_image_viewer.stable_id();
         let checkpoint_restore_dialog_id = checkpoint_restore_dialog.stable_id();
         let subagent_worktree_diff_dialog_id = subagent_worktree_diff_dialog.stable_id();
+        let artifact_preview_dialog_id = artifact_preview_dialog.stable_id();
         cx.on(overlay_host, move |_, closing: &OverlayClosing, view_cx| {
+            if closing.root == artifact_preview_dialog_id
+                && store
+                    .conversation()
+                    .artifact_preview_open()
+                    .get_untracked()
+            {
+                view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ConversationMsg::MarkArtifactPreviewClosed,
+                ));
+            }
             if closing.root == checkpoint_restore_dialog_id
                 && store
                     .conversation()
@@ -1145,6 +1330,7 @@ pub fn mount_workbench_view_with_handles(
         markdown_diagram_dialog,
         checkpoint_restore_dialog,
         subagent_worktree_diff_dialog,
+        artifact_preview_dialog,
         targets,
         dispatcher,
     })

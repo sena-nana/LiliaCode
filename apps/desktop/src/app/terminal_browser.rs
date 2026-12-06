@@ -16,11 +16,12 @@ use nana_ui::runtime::{AppContext, Entity, OverlayHost};
 use nana_ui::{HostTextureRegistry, HostTextureRgba8Format};
 use nana_ui_platform::WindowId;
 
-use crate::messages::{DesktopMessage, TerminalBrowserMsg};
+use crate::messages::{CodingMsg, DesktopMessage, TerminalBrowserMsg};
 use crate::store::{
-    BrowserHostRequestRow, BrowserTabRow, PtyTabRow, ShellStoreStoreFields, ToolsStoreStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields, apply_grid_delta_to_snapshot,
-    browser_host_request_rows_from_requests, browser_tab_rows_from_states,
+    BrowserConsoleRow, BrowserHostRequestRow, BrowserNetworkRow, BrowserTabRow, PtyTabRow,
+    ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkbenchTab, apply_grid_delta_to_snapshot, browser_host_request_rows_from_requests,
+    browser_tab_rows_from_states, extract_terminal_links,
 };
 
 use super::file_dialog::FileDialogPurpose;
@@ -367,6 +368,69 @@ impl LiliaDesktopApp {
             TerminalBrowserMsg::BrowserVisibleWindowChanged { result } => {
                 self.handle_browser_visible_window_changed(window_id, cx, result)
             }
+            TerminalBrowserMsg::ToggleRightTerminalDock => {
+                self.toggle_right_terminal_dock(window_id, cx, context)
+            }
+            TerminalBrowserMsg::PtyScrollbackStep(delta) => {
+                self.pty_scrollback_step(window_id, cx, delta)
+            }
+            TerminalBrowserMsg::PtyScrollbackBottom => self.pty_scrollback_bottom(window_id, cx),
+            TerminalBrowserMsg::PtyClearScreen => self.pty_clear_screen(window_id, cx),
+            TerminalBrowserMsg::PtyToggleSearch => self.pty_toggle_search(window_id, cx),
+            TerminalBrowserMsg::PtySearchQueryChanged(query) => {
+                self.pty_search_query_changed(window_id, cx, &query)
+            }
+            TerminalBrowserMsg::PtySearchStep(delta) => self.pty_search_step(window_id, cx, delta),
+            TerminalBrowserMsg::PtyOpenDetectedLink(target) => {
+                self.pty_open_detected_link(window_id, cx, context, &target)
+            }
+            TerminalBrowserMsg::BrowserToggleAllowLocalhost => {
+                self.browser_toggle_allow_localhost(window_id, cx)
+            }
+            TerminalBrowserMsg::BrowserSyncViewportSize { width, height } => {
+                self.browser_sync_viewport_size(window_id, cx, context, width, height)
+            }
+            TerminalBrowserMsg::BrowserViewportSynced {
+                width: _,
+                height: _,
+                state,
+            } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    if let Some(st) = state {
+                        self.sync_browser_viewport(store, Some(&st.scope));
+                    } else {
+                        self.sync_browser_viewport(store, None);
+                    }
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            TerminalBrowserMsg::BrowserSetInspectorSubtab(subtab) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .tools()
+                        .browser_inspector_subtab()
+                        .set(subtab.to_owned());
+                    let store = session.store;
+                    self.sync_browser_logs_for_active_tab(store);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            TerminalBrowserMsg::BrowserClearLogs(scope) => {
+                self.harness_read().browser_clear_logs(&scope);
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    store.tools().browser_console_logs().set(Vec::new());
+                    store.tools().browser_network_logs().set(Vec::new());
+                    self.show_toast(store, "info", "已清空当前标签页日志");
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -513,6 +577,20 @@ impl LiliaDesktopApp {
         if store.tools().browser_available().get_untracked() != available {
             store.tools().browser_available().set(available);
         }
+        let allow_localhost = self.harness_read().browser_is_allow_localhost();
+        if store.tools().browser_allow_localhost().get_untracked() != allow_localhost {
+            store.tools().browser_allow_localhost().set(allow_localhost);
+        }
+        let binary_hint = if available {
+            String::new()
+        } else if let Some(path) = lilia_harness::discover_chromium_executable() {
+            format!("已检测到浏览器路径：{}（请点击重试或检查启动配置）", path.display())
+        } else {
+            String::from("未检测到 Chrome 或 Edge 浏览器，请先安装 Microsoft Edge / Google Chrome")
+        };
+        if store.tools().browser_binary_hint().get_untracked() != binary_hint {
+            store.tools().browser_binary_hint().set(binary_hint);
+        }
         let visible_window = self.harness_read().browser_is_visible_window();
         if store.tools().browser_visible_window().get_untracked() != visible_window {
             store.tools().browser_visible_window().set(visible_window);
@@ -602,6 +680,7 @@ impl LiliaDesktopApp {
         if let Ok(snap) = terminal_service.screen_snapshot(&sid) {
             store.tools().pty_screen().set(snap);
         }
+        self.sync_active_pty_scrollback_and_links(store, &sid);
         self.show_toast(store, "info", "已启动交互终端");
         cx.flush_reactive()?;
         Ok(sid)
@@ -710,6 +789,7 @@ impl LiliaDesktopApp {
         store.tools().pty_tabs().set(pty_tab_rows_from_sessions(
             &terminal_service.list_sessions(),
         ));
+        self.sync_active_pty_scrollback_and_links(store, session_id);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -764,6 +844,7 @@ impl LiliaDesktopApp {
         bytes: &[u8],
     ) -> Result<(), DesktopError> {
         let terminal_service = self.harness_read().terminal_service();
+        let _ = terminal_service.set_scrollback(session_id, 0);
         terminal_service
             .write_input(session_id, bytes)
             .map_err(|err| DesktopError::Harness(HarnessError::Agent(err.to_string())))?;
@@ -821,6 +902,7 @@ impl LiliaDesktopApp {
             } else if let Ok(snap) = terminal_service.screen_snapshot(session_id) {
                 store.tools().pty_screen().set(snap);
             }
+            self.sync_active_pty_scrollback_and_links(store, session_id);
         }
         cx.flush_reactive()?;
         Ok(())
@@ -840,22 +922,32 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
-        let cancelled = self
-            .harness_read()
-            .terminal_execution_tracker()
-            .cancel_all();
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
+        let active_task = store.shell().active_task_id().get_untracked();
+        let cancelled = {
+            let guard = self.harness_read();
+            let target_session_id = (!active_task.is_empty())
+                .then(|| TaskId::new(&active_task).ok())
+                .flatten()
+                .and_then(|tid| guard.task_trajectory(&tid).ok().map(|v| v.session_id));
+            if let Some(session_id) = target_session_id.filter(|s| !s.trim().is_empty()) {
+                guard.terminal_execution_tracker().cancel_session(&session_id)
+            } else {
+                0
+            }
+        };
         store.tools().agent_terminal_running().set(false);
         let msg = if cancelled > 0 {
-            format!("已中止 {cancelled} 个运行中的终端命令")
+            format!("已中止当前任务中的 {cancelled} 个运行终端命令")
         } else {
-            String::from("已发送命令停止请求")
+            String::from("当前任务无正在运行的代理终端命令")
         };
         self.show_toast(store, "info", msg);
         cx.flush_reactive()?;
+        self.sync_window_toast(window_id, cx)?;
         Ok(())
     }
 
@@ -1160,11 +1252,14 @@ impl LiliaDesktopApp {
                     .browser_page_text_excerpt(&scope)
                     .unwrap_or_default();
                 store.tools().browser_page_excerpt().set(excerpt);
+                self.sync_browser_logs_for_scope(store, &scope);
             }
         } else {
             store.tools().browser_page_excerpt().set(String::new());
             store.tools().browser_viewport_slot().set(String::new());
             store.tools().browser_viewport_size().set(None);
+            store.tools().browser_console_logs().set(Vec::new());
+            store.tools().browser_network_logs().set(Vec::new());
         }
     }
 
@@ -1948,6 +2043,612 @@ impl LiliaDesktopApp {
         }
         cx.flush_reactive()?;
         Ok(())
+    }
+
+    // === Wave 2 Dual-Pane Terminal Dock, Scrollback/Search/Links & Browser Inspector ===
+
+    fn toggle_right_terminal_dock(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let next = !store.tools().right_terminal_dock_open().get_untracked();
+        store.tools().right_terminal_dock_open().set(next);
+        if next {
+            let mut active_panel = store.shell().active_right_panel().get_untracked();
+            if active_panel == WorkbenchTab::Terminal {
+                active_panel = WorkbenchTab::Files;
+                store.shell().active_right_panel().set(active_panel);
+            }
+            if !store.shell().inspector_visible().get_untracked() {
+                store.shell().inspector_visible().set(true);
+            }
+            cx.flush_reactive()?;
+            if store.tools().pty_tabs().is_empty() {
+                let _ = self.pty_auto_spawn_if_needed(window_id, cx, context);
+            }
+        } else {
+            cx.flush_reactive()?;
+        }
+        Ok(())
+    }
+
+    fn sync_active_pty_scrollback_and_links(&self, store: Store<WorkbenchStore>, session_id: &str) {
+        let terminal_service = self.harness_read().terminal_service();
+        let len = terminal_service.scrollback_len(session_id).unwrap_or(0);
+        let offset = terminal_service.scrollback_offset(session_id).unwrap_or(0);
+        if store.tools().pty_scrollback_len().get_untracked() != len {
+            store.tools().pty_scrollback_len().set(len);
+        }
+        if store.tools().pty_scrollback_offset().get_untracked() != offset {
+            store.tools().pty_scrollback_offset().set(offset);
+        }
+        let buf = terminal_service.read_buffer(session_id).unwrap_or_default();
+        let tail_start = buf.len().saturating_sub(4096);
+        let mut idx = tail_start;
+        while idx < buf.len() && !buf.is_char_boundary(idx) {
+            idx += 1;
+        }
+        let links = extract_terminal_links(&buf[idx..]);
+        if store.tools().pty_detected_links().get_untracked() != links {
+            store.tools().pty_detected_links().set(links);
+        }
+        if store.tools().pty_search_open().get_untracked() {
+            let query = store.tools().pty_search_query().get_untracked();
+            let matches = compute_pty_search_matches(&buf, &query);
+            if store.tools().pty_search_matches().get_untracked() != matches {
+                store.tools().pty_search_matches().set(matches);
+            }
+        }
+    }
+
+    pub(super) fn pty_scrollback_step(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        delta: isize,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let active_id = store.tools().active_pty_id().get_untracked();
+        if active_id.is_empty() {
+            return Ok(());
+        }
+        let terminal_service = self.harness_read().terminal_service();
+        let max_len = terminal_service.scrollback_len(&active_id).unwrap_or(0);
+        let current = terminal_service.scrollback_offset(&active_id).unwrap_or(0);
+        let target = (current as isize + delta).clamp(0, max_len as isize) as usize;
+        if let Ok(actual) = terminal_service.set_scrollback(&active_id, target) {
+            store.tools().pty_scrollback_offset().set(actual as usize);
+            store.tools().pty_scrollback_len().set(max_len);
+            if let Ok(snap) = terminal_service.screen_snapshot(&active_id) {
+                store.tools().pty_screen().set(snap);
+            }
+            cx.flush_reactive()?;
+        }
+        Ok(())
+    }
+
+    fn pty_scrollback_jump_to_line(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        line_idx: usize,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let active_id = store.tools().active_pty_id().get_untracked();
+        if active_id.is_empty() {
+            return Ok(());
+        }
+        let terminal_service = self.harness_read().terminal_service();
+        let max_len = terminal_service.scrollback_len(&active_id).unwrap_or(0);
+        let buf = terminal_service.read_buffer(&active_id).unwrap_or_default();
+        let total_lines = buf.lines().count();
+        let rows = store.tools().pty_rows().get_untracked() as usize;
+        let target = total_lines
+            .saturating_sub(line_idx.saturating_add(rows / 2))
+            .min(max_len);
+        if let Ok(actual) = terminal_service.set_scrollback(&active_id, target) {
+            store.tools().pty_scrollback_offset().set(actual as usize);
+            store.tools().pty_scrollback_len().set(max_len);
+            if let Ok(snap) = terminal_service.screen_snapshot(&active_id) {
+                store.tools().pty_screen().set(snap);
+            }
+            cx.flush_reactive()?;
+        }
+        Ok(())
+    }
+
+    fn pty_scrollback_bottom(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let active_id = store.tools().active_pty_id().get_untracked();
+        if active_id.is_empty() {
+            return Ok(());
+        }
+        let terminal_service = self.harness_read().terminal_service();
+        let _ = terminal_service.set_scrollback(&active_id, 0);
+        store.tools().pty_scrollback_offset().set(0);
+        if let Ok(snap) = terminal_service.screen_snapshot(&active_id) {
+            store.tools().pty_screen().set(snap);
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    fn pty_clear_screen(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let active_id = self
+            .windows
+            .get(&window_id)
+            .map(|s| s.store.tools().active_pty_id().get_untracked())
+            .unwrap_or_default();
+        if active_id.is_empty() {
+            return Ok(());
+        }
+        self.pty_send_input(window_id, cx, &active_id, b"\x0c")
+    }
+
+    fn pty_toggle_search(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let next = !store.tools().pty_search_open().get_untracked();
+        store.tools().pty_search_open().set(next);
+        if next {
+            let query = store.tools().pty_search_query().get_untracked();
+            if !query.is_empty() {
+                return self.pty_search_query_changed(window_id, cx, &query);
+            }
+        } else {
+            store.tools().pty_search_matches().set(Vec::new());
+            store.tools().pty_search_current().set(0);
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    fn pty_search_query_changed(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        query: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        store.tools().pty_search_query().set(query.to_owned());
+        let active_id = store.tools().active_pty_id().get_untracked();
+        if active_id.is_empty() || query.trim().is_empty() {
+            store.tools().pty_search_matches().set(Vec::new());
+            store.tools().pty_search_current().set(0);
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let buf = self
+            .harness_read()
+            .terminal_service()
+            .read_buffer(&active_id)
+            .unwrap_or_default();
+        let matches = compute_pty_search_matches(&buf, query);
+        let match_line = matches.last().copied();
+        let current_idx = matches.len().saturating_sub(1);
+        store.tools().pty_search_matches().set(matches);
+        store.tools().pty_search_current().set(current_idx);
+        if let Some(line) = match_line {
+            return self.pty_scrollback_jump_to_line(window_id, cx, line);
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    fn pty_search_step(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        delta: isize,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let matches = store.tools().pty_search_matches().get_untracked();
+        if matches.is_empty() {
+            return Ok(());
+        }
+        let len = matches.len() as isize;
+        let cur = store.tools().pty_search_current().get_untracked() as isize;
+        let next = ((cur + delta).rem_euclid(len)) as usize;
+        store.tools().pty_search_current().set(next);
+        let target_line = matches[next];
+        self.pty_scrollback_jump_to_line(window_id, cx, target_line)
+    }
+
+    fn pty_open_detected_link(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        target: &str,
+    ) -> Result<(), DesktopError> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let Some(session) = self.windows.get(&window_id) else {
+                return Ok(());
+            };
+            let store = session.store;
+            if store.tools().browser_available().get_untracked() {
+                store.tools().browser_address_input().set(trimmed.to_owned());
+                if store.shell().active_tab().get_untracked().is_full_page() {
+                    store.shell().active_tab().set(WorkbenchTab::Conversation);
+                }
+                store
+                    .shell()
+                    .active_right_panel()
+                    .set(WorkbenchTab::Browser);
+                if !store.shell().inspector_visible().get_untracked() {
+                    store.shell().inspector_visible().set(true);
+                }
+                self.sync_breadcrumb(window_id, cx)?;
+                cx.flush_reactive()?;
+                return self.browser_host_navigate(window_id, cx, context);
+            }
+            let _ = open_url_in_system_browser(trimmed);
+            return Ok(());
+        }
+
+        let (raw_path, line, col) = split_path_with_line_col(trimmed);
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let rel_path = if let Some(root) = self.active_workspace_root(store)? {
+            let norm_root = root.to_string_lossy().replace('\\', "/");
+            let norm_raw = raw_path.replace('\\', "/");
+            norm_raw
+                .strip_prefix(&norm_root)
+                .map(|s| s.trim_start_matches('/').to_owned())
+                .unwrap_or(norm_raw)
+        } else {
+            raw_path.replace('\\', "/")
+        };
+        if store.shell().active_tab().get_untracked().is_full_page() {
+            store.shell().active_tab().set(WorkbenchTab::Conversation);
+        }
+        store.shell().active_right_panel().set(WorkbenchTab::Files);
+        if !store.shell().inspector_visible().get_untracked() {
+            store.shell().inspector_visible().set(true);
+        }
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        self.handle_coding_message(
+            window_id,
+            cx,
+            context,
+            CodingMsg::OpenWorkspaceFileAt {
+                path: rel_path,
+                line: line.max(1),
+                character: col.max(1),
+            },
+        )
+    }
+
+    fn browser_toggle_allow_localhost(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let next = !self.harness_read().browser_is_allow_localhost();
+        let actual = self.harness_read().browser_set_allow_localhost(next);
+        store.tools().browser_allow_localhost().set(actual);
+        self.persist_workspace_layout_prefs(window_id);
+        let msg = if actual {
+            "已允许内置浏览器访问 localhost / 127.0.0.1"
+        } else {
+            "已禁用内置浏览器访问本地回环地址"
+        };
+        self.show_toast(store, "info", msg);
+        cx.flush_reactive()?;
+        self.sync_window_toast(window_id, cx)?;
+        Ok(())
+    }
+
+    fn browser_sync_viewport_size(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        width: u32,
+        height: u32,
+    ) -> Result<(), DesktopError> {
+        let clamped_w = width.clamp(320, 2560);
+        let clamped_h = height.clamp(240, 1600);
+        if self.harness_read().browser_viewport() == (clamped_w, clamped_h) {
+            return Ok(());
+        }
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let active_scope = self.active_existing_browser_scope(store);
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            let turn_executor = self.harness_read().turn_executor();
+            std::thread::spawn(move || {
+                let (w, h) = turn_executor
+                    .browser_set_viewport(clamped_w, clamped_h)
+                    .unwrap_or((clamped_w, clamped_h));
+                let state = active_scope.and_then(|scope| {
+                    turn_executor
+                        .browser_capture_viewport_if_dirty(&scope)
+                        .ok()
+                        .flatten()
+                });
+                dispatch_ctx.dispatch(
+                    TerminalBrowserMsg::BrowserViewportSynced {
+                        width: w,
+                        height: h,
+                        state,
+                    }
+                    .into(),
+                );
+            });
+            return Ok(());
+        }
+        let _ = self
+            .harness_read()
+            .browser_set_viewport(clamped_w, clamped_h);
+        if let Some(scope) = active_scope {
+            let _ = self
+                .harness_read()
+                .browser_capture_viewport_if_dirty(&scope);
+            self.sync_browser_viewport(store, Some(&scope));
+            cx.flush_reactive()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_browser_panel_visible(&self, window_id: WindowId) -> bool {
+        let Some(session) = self.windows.get(&window_id) else {
+            return false;
+        };
+        let shell = session.store.shell();
+        let active_tab = shell.active_tab().get_untracked();
+        if active_tab == WorkbenchTab::Browser {
+            return true;
+        }
+        !active_tab.is_full_page()
+            && shell.inspector_visible().get_untracked()
+            && crate::store::effective_right_panel(session.store) == WorkbenchTab::Browser
+    }
+
+    pub(super) fn trigger_browser_dirty_capture(
+        &self,
+        window_id: WindowId,
+        context: &RuntimeProgramContext<DesktopMessage>,
+    ) {
+        if !self.is_browser_panel_visible(window_id) {
+            return;
+        }
+        let Some(session) = self.windows.get(&window_id) else {
+            return;
+        };
+        let Some(scope) = self.active_existing_browser_scope(session.store) else {
+            return;
+        };
+        if self
+            .browser_dirty_capture_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let in_flight = Arc::clone(&self.browser_dirty_capture_in_flight);
+        let turn_executor = self.harness_read().turn_executor();
+        let dispatch_ctx = context.clone();
+        std::thread::spawn(move || {
+            let captured = turn_executor.browser_capture_viewport_if_dirty(&scope);
+            in_flight.store(false, Ordering::Release);
+            if let Ok(Some(state)) = captured {
+                dispatch_ctx.dispatch(
+                    TerminalBrowserMsg::BrowserViewportSynced {
+                        width: 0,
+                        height: 0,
+                        state: Some(state),
+                    }
+                    .into(),
+                );
+            }
+        });
+    }
+
+    pub(super) fn sync_browser_viewport_to_panel_size(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) {
+        if !self.is_browser_panel_visible(window_id) {
+            return;
+        }
+        let Some(session) = self.windows.get(&window_id) else {
+            return;
+        };
+        let bounds = session
+            .targets
+            .mounted_node_id(cx.world(), crate::target_ids::BROWSER_VIEWPORT_SURFACE)
+            .and_then(|node| cx.world().layout_box(node))
+            .map(|b| (b.width, b.height))
+            .filter(|(w, h)| *w >= 100.0 && *h >= 100.0)
+            .unwrap_or_else(|| {
+                let insp_w = session.store.shell().inspector_width_px().get_untracked() as f32;
+                let w = if session.store.shell().active_tab().get_untracked() == WorkbenchTab::Browser
+                {
+                    self.window_size.0.max(320.0)
+                } else {
+                    insp_w.max(320.0)
+                };
+                let h = (self.window_size.1 - 180.0).max(240.0);
+                (w, h)
+            });
+        let w = (bounds.0.round() as u32).clamp(320, 2560);
+        let h = (bounds.1.round() as u32).clamp(240, 1600);
+        let (cur_w, cur_h) = self.harness_read().browser_viewport();
+        if cur_w.abs_diff(w) >= 24 || cur_h.abs_diff(h) >= 24 {
+            let _ = self.browser_sync_viewport_size(window_id, cx, context, w, h);
+        }
+    }
+
+    fn sync_browser_logs_for_active_tab(&self, store: Store<WorkbenchStore>) {
+        let active_key = store.tools().active_browser_tab_key().get_untracked();
+        let tabs = store.tools().browser_tabs().get_untracked();
+        if let Some(tab) = tabs.iter().find(|t| t.key == active_key)
+            && let (Ok(pid), Ok(tid)) = (
+                ProjectId::new(&tab.project_id),
+                TaskId::new(&tab.task_id),
+            )
+        {
+            let scope = BrowserScope {
+                project_id: pid,
+                task_id: tid,
+                tab_id: tab.tab_id.clone(),
+            };
+            self.sync_browser_logs_for_scope(store, &scope);
+        }
+    }
+
+    fn sync_browser_logs_for_scope(&self, store: Store<WorkbenchStore>, scope: &BrowserScope) {
+        let guard = self.harness_read();
+        let console_rows: Vec<BrowserConsoleRow> = guard
+            .browser_console_logs(scope, 100)
+            .into_iter()
+            .map(|entry| BrowserConsoleRow {
+                level: entry.level,
+                text: entry.text,
+                url: entry.url.unwrap_or_default(),
+                line: entry.line.map(|v| v as u32),
+                timestamp_ms: entry.timestamp_ms,
+            })
+            .collect();
+        let network_rows: Vec<BrowserNetworkRow> = guard
+            .browser_network_logs(scope, 100)
+            .into_iter()
+            .map(|entry| BrowserNetworkRow {
+                request_id: entry.request_id,
+                method: entry.method,
+                url: redact_url_or_raw(&entry.url),
+                status: entry.status,
+                mime_type: entry.mime_type.unwrap_or_default(),
+                failed: entry.failed,
+                error_text: entry.error_text.unwrap_or_default(),
+            })
+            .collect();
+        if store.tools().browser_console_logs().get_untracked() != console_rows {
+            store.tools().browser_console_logs().set(console_rows);
+        }
+        if store.tools().browser_network_logs().get_untracked() != network_rows {
+            store.tools().browser_network_logs().set(network_rows);
+        }
+    }
+}
+
+fn compute_pty_search_matches(buffer: &str, query: &str) -> Vec<usize> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    buffer
+        .lines()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            line.to_ascii_lowercase()
+                .contains(&needle)
+                .then_some(idx)
+        })
+        .collect()
+}
+
+fn split_path_with_line_col(raw: &str) -> (String, u32, u32) {
+    let parts: Vec<&str> = raw.rsplitn(3, ':').collect();
+    match parts.as_slice() {
+        [col_s, line_s, path]
+            if col_s.chars().all(|c| c.is_ascii_digit())
+                && line_s.chars().all(|c| c.is_ascii_digit())
+                && !path.is_empty() =>
+        {
+            let line = line_s.parse::<u32>().unwrap_or(1).max(1);
+            let col = col_s.parse::<u32>().unwrap_or(1).max(1);
+            ((*path).to_owned(), line, col)
+        }
+        [line_s, path]
+            if line_s.chars().all(|c| c.is_ascii_digit()) && !path.is_empty() =>
+        {
+            let line = line_s.parse::<u32>().unwrap_or(1).max(1);
+            ((*path).to_owned(), line, 1)
+        }
+        _ => (raw.to_owned(), 1, 1),
+    }
+}
+
+fn redact_url_or_raw(url: &str) -> String {
+    lilia_harness::redact_url(url)
+}
+
+fn open_url_in_system_browser(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法打开外部浏览器: {e}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法打开外部浏览器: {e}"))
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法打开外部浏览器: {e}"))
     }
 }
 

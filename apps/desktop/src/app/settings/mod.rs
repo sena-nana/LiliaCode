@@ -11,17 +11,19 @@ use nana_ui_platform::WindowId;
 
 use crate::messages::{DesktopMessage, SettingsMsg};
 use crate::store::{
-    ContextProviderRow, ConversationStoreStoreFields, RuntimeScopeRow, RuntimeToolRow,
-    SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, TelemetrySnapshot,
-    UserPluginRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
-    context_provider_rows_from_introspection, runtime_scope_rows_from_introspection,
-    runtime_tool_rows_from_introspection, user_plugin_rows_from_summaries,
+    ContextProviderRow, RuntimeScopeRow, RuntimeToolRow, SettingsSection, SettingsStoreStoreFields,
+    ShellStoreStoreFields, TelemetrySnapshot, UserPluginRow, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkbenchTab, context_provider_rows_from_introspection,
+    runtime_scope_rows_from_introspection, runtime_tool_rows_from_introspection,
+    user_plugin_rows_from_summaries,
 };
 
 use super::file_dialog::FileDialogPurpose;
 use super::{DesktopError, LiliaDesktopApp};
 
-pub(in crate::app) use capabilities::collect_mcp_server_rows;
+pub(in crate::app) use capabilities::{
+    collect_mcp_elicitation_rows, collect_mcp_extras_and_elicitations, collect_mcp_server_rows,
+};
 pub(in crate::app) use memory_auto::{
     apply_m10_settings_payload, automation_row_from_spec, automation_run_row_from_record,
     collect_m10_settings_payload, memory_row_from_record,
@@ -111,6 +113,9 @@ impl LiliaDesktopApp {
             SettingsMsg::ReconnectMcpServer(name) => {
                 self.reconnect_mcp_server(window_id, cx, &name)
             }
+            SettingsMsg::OAuthLoginMcpServer { name, scope } => {
+                self.oauth_login_mcp_server(window_id, cx, &name, &scope)
+            }
             SettingsMsg::SetDraftHookEvent(event) => {
                 if let Some(session) = self.windows.get(&window_id) {
                     session
@@ -194,15 +199,7 @@ impl LiliaDesktopApp {
                 self.handle_automation_tick_completed(window_id, cx, runs, error)
             }
             SettingsMsg::SetDraftProfileBaseMode(mode) => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    session
-                        .store
-                        .settings()
-                        .draft_profile_base_mode()
-                        .set(mode.to_owned());
-                    let _ = cx.flush_reactive();
-                }
-                Ok(())
+                self.set_draft_profile_base_mode_action(window_id, cx, mode)
             }
             SettingsMsg::SaveCustomProfile => self.save_custom_profile_action(window_id, cx),
             SettingsMsg::EditCustomProfile(name) => {
@@ -349,6 +346,7 @@ impl LiliaDesktopApp {
             SettingsMsg::M10SettingsLoaded(payload) => {
                 if let Some(session) = self.windows.get(&window_id) {
                     apply_m10_settings_payload(session.store, *payload);
+                    self.sync_active_project_memory_ids(session.store);
                     self.sync_automation_extra_maps(session.store);
                     let _ = cx.flush_reactive();
                 }
@@ -394,6 +392,7 @@ impl LiliaDesktopApp {
                 if let Some(session) = self.windows.get(&window_id) {
                     let store = session.store;
                     apply_m10_settings_payload(store, *payload);
+                    self.sync_active_project_memory_ids(store);
                     self.sync_automation_extra_maps(store);
                     if clear_memory_draft {
                         Self::clear_memory_draft(store);
@@ -515,11 +514,11 @@ impl LiliaDesktopApp {
             }
             SettingsMsg::SetMemoryFilterScope(scope) => {
                 if let Some(session) = self.windows.get(&window_id) {
-                    session
-                        .store
-                        .settings()
-                        .memory_scope_filter()
-                        .set(scope.to_owned());
+                    let store = session.store;
+                    store.settings().memory_scope_filter().set(scope.to_owned());
+                    if scope == "project" {
+                        self.sync_active_project_memory_ids(store);
+                    }
                     let _ = cx.flush_reactive();
                 }
                 Ok(())
@@ -538,6 +537,17 @@ impl LiliaDesktopApp {
                         .settings()
                         .draft_automation_schedule_kind()
                         .set(kind.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::ClearDraftAutomationTimezone => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .draft_automation_timezone()
+                        .set(String::new());
                     let _ = cx.flush_reactive();
                 }
                 Ok(())
@@ -567,6 +577,268 @@ impl LiliaDesktopApp {
             SettingsMsg::OpenAutomationRunTask(task_id) => {
                 self.open_automation_run_task_action(window_id, cx, &task_id)
             }
+            SettingsMsg::EditPermissionRule(rule_id) => {
+                self.edit_permission_rule_action(window_id, cx, &rule_id)
+            }
+            SettingsMsg::CancelEditPermissionRule => {
+                self.cancel_edit_permission_rule_action(window_id, cx)
+            }
+            SettingsMsg::TogglePermissionRule { id, enabled } => {
+                self.toggle_permission_rule_action(window_id, cx, &id, enabled)
+            }
+            SettingsMsg::SetDraftProfileDefaultPermissionMode(mode) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .draft_profile_default_permission_mode()
+                        .set(mode);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::ToggleDraftProfileContextProvider(provider_id) => {
+                self.toggle_draft_profile_context_provider_action(window_id, cx, &provider_id)
+            }
+            SettingsMsg::ToggleMcpStderr(key) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session.store.settings().expanded_mcp_stderr().update(|list| {
+                        if let Some(pos) = list.iter().position(|item| item == &key) {
+                            list.remove(pos);
+                        } else {
+                            list.push(key);
+                        }
+                    });
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::ToggleMcpCatalog(key) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session.store.settings().expanded_mcp_catalog().update(|list| {
+                        if let Some(pos) = list.iter().position(|item| item == &key) {
+                            list.remove(pos);
+                        } else {
+                            list.push(key);
+                        }
+                    });
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::ImportClaudeDesktopMcp => {
+                self.import_claude_desktop_mcp_action(window_id, cx)
+            }
+            SettingsMsg::SetMcpElicitationInput { key, value } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .mcp_elicitation_inputs()
+                        .update(|map| {
+                            map.insert(key, value);
+                        });
+                }
+                Ok(())
+            }
+            SettingsMsg::RespondMcpElicitation {
+                key,
+                server_name,
+                request_id_json,
+                action,
+            } => self.respond_mcp_elicitation_action(
+                window_id,
+                cx,
+                &key,
+                &server_name,
+                &request_id_json,
+                &action,
+            ),
+            SettingsMsg::McpExtrasSynced {
+                extras,
+                elicitations,
+            } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    let settings = store.settings();
+                    if settings.mcp_extras().get_untracked() != extras {
+                        settings.mcp_extras().set(extras);
+                    }
+                    self.apply_mcp_elicitations_update(window_id, store, elicitations);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::McpElicitationsSynced(elicitations) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    self.apply_mcp_elicitations_update(window_id, store, elicitations);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::McpElicitationResponded {
+                key,
+                server_name,
+                action,
+                extras,
+                elicitations,
+                error,
+            } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    let settings = store.settings();
+                    settings.mcp_extras().set(extras);
+                    settings.mcp_elicitations().set(elicitations);
+                    settings.mcp_elicitation_inputs().update(|m| {
+                        m.remove(&key);
+                    });
+                    if let Some(err) = error {
+                        self.show_toast(store, "error", err);
+                    } else {
+                        self.show_toast(
+                            store,
+                            "info",
+                            match action.as_str() {
+                                "accept" => format!("已响应 MCP 服务 `{server_name}` 的请求"),
+                                "decline" => format!("已拒绝 MCP 服务 `{server_name}` 的请求"),
+                                _ => format!("已取消 MCP 服务 `{server_name}` 的请求"),
+                            },
+                        );
+                    }
+                    let _ = self.sync_window_toast(window_id, cx);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::ClaudeDesktopMcpImported {
+                rows,
+                extras,
+                elicitations,
+                introspection,
+                count,
+                error,
+            } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    let settings = store.settings();
+                    if settings.mcp_servers().get_untracked() != rows {
+                        settings.mcp_servers().set(rows);
+                    }
+                    settings.mcp_extras().set(extras);
+                    self.apply_mcp_elicitations_update(window_id, store, elicitations);
+                    if let Some(intro) = introspection {
+                        Self::apply_runtime_introspection(store, &intro);
+                    }
+                    let _ = self.sync_extensions_config_lightweight(store);
+                    if let Some(err) = error {
+                        self.show_toast(store, "error", err);
+                    } else {
+                        self.show_toast(
+                            store,
+                            if count > 0 { "success" } else { "info" },
+                            if count > 0 {
+                                format!("已从 Claude Desktop 导入 {count} 个 MCP 服务")
+                            } else {
+                                String::from("Claude Desktop 配置中未发现可导入的 MCP 服务")
+                            },
+                        );
+                    }
+                    let _ = self.sync_window_toast(window_id, cx);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::ToggleSkillEnabled { name, enabled } => {
+                self.toggle_skill_enabled_action(window_id, cx, &name, enabled)
+            }
+            SettingsMsg::DeleteSkillInScope { name, source } => {
+                self.delete_skill_in_scope_action(window_id, cx, &name, &source)
+            }
+            SettingsMsg::SetDraftHookMatcherKind(kind) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .draft_hook_matcher_kind()
+                        .set(kind.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::TestHookDryRun => self.test_hook_dry_run_action(window_id, cx),
+            SettingsMsg::HookDryRunCompleted {
+                ok,
+                matched,
+                summary,
+                error,
+            } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    let settings = store.settings();
+                    if let Some(err) = error {
+                        self.show_toast(store, "error", err);
+                    } else {
+                        settings.hook_dry_run_ok().set(ok);
+                        settings.hook_dry_run_summary().set(summary);
+                        self.show_toast(
+                            store,
+                            if matched { "success" } else { "info" },
+                            if matched {
+                                "Hook 测试命中"
+                            } else {
+                                "Hook 测试未命中当前样例工具"
+                            },
+                        );
+                    }
+                    let _ = self.sync_window_toast(window_id, cx);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::ToggleDraftHookTestExecute(execute) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .draft_hook_test_execute()
+                        .set(execute);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::ImportClaudeSettingsHooks => {
+                self.import_claude_settings_hooks_action(window_id, cx)
+            }
+            SettingsMsg::SaveRemotePcName => self.save_remote_pc_name_action(window_id, cx),
+            SettingsMsg::SaveRemotePort => self.save_remote_port_action(window_id, cx),
+            SettingsMsg::ToggleAutostart(enabled) => {
+                self.toggle_autostart_action(window_id, cx, enabled)
+            }
+            SettingsMsg::CheckForUpdates => self.check_for_updates_action(window_id, cx),
+            SettingsMsg::UpdateCheckCompleted(outcome) => {
+                self.handle_update_check_completed(window_id, cx, outcome)
+            }
+            SettingsMsg::OpenUpdateReleaseUrl(url) => {
+                self.open_update_release_url_action(window_id, cx, &url)
+            }
+            SettingsMsg::RefreshKeyringStatus => self.sync_system_diagnostics(window_id, cx),
+            SettingsMsg::SystemDiagnosticsSynced {
+                autostart_enabled,
+                autostart_error,
+                keyring_status,
+            } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    Self::apply_system_diagnostics(
+                        session.store,
+                        autostart_enabled,
+                        autostart_error,
+                        keyring_status,
+                    );
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
         }
     }
 
@@ -577,19 +849,16 @@ impl LiliaDesktopApp {
         let workspace = self.active_workspace_root(store)?;
         let guard = self.harness_read();
         guard.set_active_workspace_root(workspace);
+        drop(guard);
         let settings = store.settings();
-        let hooks = self.load_hook_rule_rows();
+        let (hooks, hook_extras) = self.load_hook_rule_rows_and_extras();
         if settings.hook_rules().get_untracked() != hooks {
             settings.hook_rules().set(hooks);
         }
-        let skills = guard
-            .list_skills()
-            .map(|list| crate::composer::skill_rows_from_descriptors(&list))
-            .unwrap_or_default();
-        let conv = store.conversation();
-        if conv.discovered_skills().get_untracked() != skills {
-            conv.discovered_skills().set(skills);
+        if settings.hook_extras().get_untracked() != hook_extras {
+            settings.hook_extras().set(hook_extras);
         }
+        self.sync_skills_from_report(store);
         Ok(())
     }
 
@@ -610,7 +879,15 @@ impl LiliaDesktopApp {
                 guard.set_active_workspace_root(workspace);
                 let introspection = guard.inspect_runtime().ok();
                 let mcp_rows = collect_mcp_server_rows(&guard);
+                let (extras, elicitations) = collect_mcp_extras_and_elicitations(&guard);
                 drop(guard);
+                dispatch_ctx.dispatch(
+                    SettingsMsg::McpExtrasSynced {
+                        extras,
+                        elicitations,
+                    }
+                    .into(),
+                );
                 dispatch_ctx.dispatch(
                     SettingsMsg::McpRowsLoaded {
                         rows: mcp_rows,
@@ -661,8 +938,12 @@ impl LiliaDesktopApp {
             shell.activity_focus_id().set(String::new());
         }
         self.sync_permission_rules(store);
+        if section == SettingsSection::Memories {
+            self.sync_active_project_memory_ids(store);
+        }
         if section == SettingsSection::Telemetry {
             self.sync_telemetry_extras(store);
+            let _ = self.sync_system_diagnostics(window_id, cx);
         }
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             self.sync_remote(store)?;
@@ -694,7 +975,15 @@ impl LiliaDesktopApp {
                 dispatch_ctx.dispatch(SettingsMsg::M10SettingsLoaded(Box::new(m10)).into());
                 if needs_extensions {
                     let mcp_rows = collect_mcp_server_rows(&guard);
+                    let (extras, elicitations) = collect_mcp_extras_and_elicitations(&guard);
                     let introspection = guard.inspect_runtime().ok();
+                    dispatch_ctx.dispatch(
+                        SettingsMsg::McpExtrasSynced {
+                            extras,
+                            elicitations,
+                        }
+                        .into(),
+                    );
                     dispatch_ctx.dispatch(
                         SettingsMsg::McpRowsLoaded {
                             rows: mcp_rows,
@@ -714,6 +1003,9 @@ impl LiliaDesktopApp {
                             .into(),
                         );
                     }
+                } else {
+                    let elicitations = collect_mcp_elicitation_rows(&guard);
+                    dispatch_ctx.dispatch(SettingsMsg::McpElicitationsSynced(elicitations).into());
                 }
             });
             self.sync_breadcrumb(window_id, cx)?;
@@ -780,6 +1072,41 @@ impl LiliaDesktopApp {
             user_plugin_rows_from_summaries(&introspection.user_plugins);
         if settings.user_plugins().get_untracked() != user_plugins {
             settings.user_plugins().set(user_plugins);
+        }
+    }
+
+    pub(in crate::app) fn apply_mcp_elicitations_update(
+        &mut self,
+        _window_id: WindowId,
+        store: Store<WorkbenchStore>,
+        elicitations: Vec<crate::store::McpElicitationRow>,
+    ) {
+        let settings = store.settings();
+        let prev = settings.mcp_elicitations().get_untracked();
+        if prev != elicitations {
+            let prev_keys: std::collections::HashSet<&str> =
+                prev.iter().map(|r| r.key.as_str()).collect();
+            let newly_added = elicitations.iter().find(|r| !prev_keys.contains(r.key.as_str()));
+            if let Some(new_req) = newly_added {
+                self.show_toast(
+                    store,
+                    "warning",
+                    format!(
+                        "MCP 服务 `{}` 需要确认或输入：{}",
+                        new_req.server_name, new_req.message
+                    ),
+                );
+                if !self.window_focused {
+                    let title = format!("MCP 服务 {} 等待确认", new_req.server_name);
+                    let body = new_req.message.clone();
+                    let _ = lilia_platform::send_desktop_notification_with_tag(
+                        &title,
+                        &body,
+                        Some(&new_req.key),
+                    );
+                }
+            }
+            settings.mcp_elicitations().set(elicitations);
         }
     }
 

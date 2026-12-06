@@ -6,7 +6,10 @@ use mutsuki_agent_contracts::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::pricing::{effective_context_window, estimate_usage_cost_usd};
+use crate::pricing::{
+    effective_context_window, estimate_usage_cost_usd_for_protocol,
+    input_tokens_exclude_cache_for_protocol,
+};
 
 /// UI-friendly summary projection over Mutsuki's append-only [`SessionTrajectory`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -31,6 +34,10 @@ pub struct LiliaTrajectoryView {
     pub subagent_usage: Option<AgentUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub settled_turn_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub interrupted_turn_ids: BTreeSet<String>,
 }
 
 impl LiliaTrajectoryView {
@@ -48,6 +55,8 @@ impl LiliaTrajectoryView {
             context_utilization: None,
             subagent_usage: None,
             subagent_cost_usd: None,
+            settled_turn_ids: BTreeSet::new(),
+            interrupted_turn_ids: BTreeSet::new(),
         }
     }
 
@@ -55,6 +64,7 @@ impl LiliaTrajectoryView {
         let trajectory: SessionTrajectory = project_session_trajectory(session_id, events);
         let last_sequence = events.iter().map(|env| env.sequence).max();
         let pending_approvals = pending_approvals_from_events(events);
+        let (settled_turn_ids, interrupted_turn_ids) = turn_settlement_from_events(events);
         Self {
             session_id: trajectory.session_id,
             total_events: events.len(),
@@ -68,6 +78,8 @@ impl LiliaTrajectoryView {
             context_utilization: None,
             subagent_usage: None,
             subagent_cost_usd: None,
+            settled_turn_ids,
+            interrupted_turn_ids,
         }
     }
 
@@ -75,6 +87,26 @@ impl LiliaTrajectoryView {
         session_id: &str,
         events: &[AgentEventEnvelope],
         model_id: Option<&str>,
+        context_window_override: Option<u64>,
+        subagent_usage: Option<AgentUsage>,
+        subagent_cost_usd: Option<f64>,
+    ) -> Self {
+        Self::from_events_with_protocol_telemetry(
+            session_id,
+            events,
+            model_id,
+            None,
+            context_window_override,
+            subagent_usage,
+            subagent_cost_usd,
+        )
+    }
+
+    pub fn from_events_with_protocol_telemetry(
+        session_id: &str,
+        events: &[AgentEventEnvelope],
+        model_id: Option<&str>,
+        protocol_family: Option<&str>,
         context_window_override: Option<u64>,
         subagent_usage: Option<AgentUsage>,
         subagent_cost_usd: Option<f64>,
@@ -92,12 +124,22 @@ impl LiliaTrajectoryView {
             .iter()
             .rev()
             .find_map(|env| match &env.event {
-                AgentEvent::Usage { usage, .. } => Some(
-                    usage
-                        .input_tokens
-                        .saturating_add(usage.cache_read_tokens)
-                        .saturating_add(usage.cache_creation_tokens),
-                ),
+                AgentEvent::Usage { usage, .. } => {
+                    if input_tokens_exclude_cache_for_protocol(
+                        protocol_family,
+                        clean_model.as_deref(),
+                        usage,
+                    ) {
+                        Some(
+                            usage
+                                .input_tokens
+                                .saturating_add(usage.cache_read_tokens)
+                                .saturating_add(usage.cache_creation_tokens),
+                        )
+                    } else {
+                        Some(usage.input_tokens)
+                    }
+                }
                 _ => None,
             })
             .unwrap_or(0);
@@ -107,7 +149,8 @@ impl LiliaTrajectoryView {
         }
 
         if let Some(ref model) = clean_model {
-            view.estimated_cost_usd = Some(estimate_usage_cost_usd(
+            view.estimated_cost_usd = Some(estimate_usage_cost_usd_for_protocol(
+                protocol_family,
                 Some(model.as_str()),
                 &view.metrics.usage,
             ));
@@ -209,4 +252,42 @@ pub fn pending_approvals_from_events(events: &[AgentEventEnvelope]) -> Vec<Permi
             _ => None,
         })
         .collect()
+}
+
+fn turn_settlement_from_events(events: &[AgentEventEnvelope]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut latest_states: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    let mut settled = BTreeSet::new();
+    let mut interrupted = BTreeSet::new();
+    for env in events {
+        match &env.event {
+            AgentEvent::TurnState { turn_id, status } => {
+                latest_states.insert(turn_id.as_str(), status.as_str());
+            }
+            AgentEvent::FinalResponse { turn_id, .. } => {
+                latest_states.insert(turn_id.as_str(), "completed");
+            }
+            AgentEvent::Cancelled { turn_id } => {
+                latest_states.insert(turn_id.as_str(), "cancelled");
+            }
+            AgentEvent::Failed {
+                turn_id: Some(turn_id),
+                ..
+            } => {
+                latest_states.insert(turn_id.as_str(), "failed");
+            }
+            _ => {}
+        }
+    }
+    for (turn_id, status) in latest_states {
+        if matches!(
+            status,
+            "completed" | "failed" | "cancelled" | "interrupted"
+        ) {
+            settled.insert(turn_id.to_owned());
+        }
+        if matches!(status, "failed" | "cancelled" | "interrupted") {
+            interrupted.insert(turn_id.to_owned());
+        }
+    }
+    (settled, interrupted)
 }

@@ -16,7 +16,10 @@ const VALID_MODES: [&str; 4] = ["standard", "code", "minimal", "creator"];
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
     Help,
-    Launch(LaunchRequest),
+    Launch {
+        request: LaunchRequest,
+        prompt: Option<String>,
+    },
 }
 
 fn format_help_text() -> &'static str {
@@ -28,6 +31,7 @@ fn format_help_text() -> &'static str {
         "    --open <path>                            Open a project directory on launch\n",
         "    --mode <standard|code|minimal|creator>   Select initial or target harness mode\n",
         "    --new-task <title>                       Create a new task with the given title\n",
+        "    --prompt <text>                          Start with an initial prompt to submit\n",
         "    --import-legacy <path>                   Request explicit import from a legacy database path\n",
         "    -h, --help                               Show this help message and exit\n"
     )
@@ -60,6 +64,7 @@ where
 {
     let mut iter = args.into_iter().map(Into::into);
     let mut request = LaunchRequest::default();
+    let mut prompt: Option<String> = None;
     let mut positional_only = false;
 
     while let Some(raw_arg) = iter.next() {
@@ -127,6 +132,25 @@ where
                 request.new_task_title = Some(title);
                 continue;
             }
+            if arg == "--prompt" {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --prompt".to_string())?;
+                let text = value.to_string_lossy().trim().to_string();
+                if text.is_empty() {
+                    return Err("--prompt text cannot be empty".to_string());
+                }
+                prompt = Some(text);
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--prompt=") {
+                let text = value.trim().to_string();
+                if text.is_empty() {
+                    return Err("--prompt text cannot be empty".to_string());
+                }
+                prompt = Some(text);
+                continue;
+            }
             if arg == "--import-legacy" {
                 let value = iter
                     .next()
@@ -165,17 +189,17 @@ where
         request.project_path = Some(resolve_cli_path(trimmed, cwd));
     }
 
-    Ok(CliAction::Launch(request))
+    Ok(CliAction::Launch { request, prompt })
 }
 
 fn main() -> Result<(), HostedRunError> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let launch_request = match parse_cli_args(std::env::args_os().skip(1), &cwd) {
+    let (mut launch_request, cli_prompt) = match parse_cli_args(std::env::args_os().skip(1), &cwd) {
         Ok(CliAction::Help) => {
             print!("{}", format_help_text());
             return Ok(());
         }
-        Ok(CliAction::Launch(req)) => req,
+        Ok(CliAction::Launch { request, prompt }) => (request, prompt),
         Err(err) => {
             eprintln!("error: {err}\n\n{}", format_help_text());
             std::process::exit(2);
@@ -183,6 +207,13 @@ fn main() -> Result<(), HostedRunError> {
     };
 
     let paths = LiliaDataPaths::resolve();
+    if let Some(prompt) = cli_prompt.as_deref() {
+        let _ = liliacode_host::app::enqueue_cli_prompt(paths.home(), prompt);
+        if launch_request.new_task_title.is_none() && launch_request.project_path.is_none() {
+            let preview: String = prompt.chars().take(36).collect();
+            launch_request.new_task_title = Some(preview);
+        }
+    }
     let _single_instance_guard = match acquire_single_instance(paths.home(), launch_request.clone())
     {
         Ok(SingleInstanceOutcome::Forwarded) => return Ok(()),
@@ -253,7 +284,10 @@ mod tests {
         assert_eq!(parse_cli_args(["-h"], &cwd).unwrap(), CliAction::Help);
         assert_eq!(
             parse_cli_args(Vec::<&str>::new(), &cwd).unwrap(),
-            CliAction::Launch(LaunchRequest::default())
+            CliAction::Launch {
+                request: LaunchRequest::default(),
+                prompt: None,
+            }
         );
 
         let full = parse_cli_args(
@@ -263,6 +297,8 @@ mod tests {
                 "Code",
                 "--new-task",
                 "Implement remote SSE",
+                "--prompt",
+                "Check build status",
                 "--import-legacy",
                 "backup/lilia.db",
             ],
@@ -271,29 +307,36 @@ mod tests {
         .expect("parse full args");
         assert_eq!(
             full,
-            CliAction::Launch(LaunchRequest {
-                project_path: Some(cwd.join("repo-a")),
-                mode: Some("code".to_string()),
-                new_task_title: Some("Implement remote SSE".to_string()),
-                import_legacy_path: Some(cwd.join("backup/lilia.db")),
-            })
+            CliAction::Launch {
+                request: LaunchRequest {
+                    project_path: Some(cwd.join("repo-a")),
+                    mode: Some("code".to_string()),
+                    new_task_title: Some("Implement remote SSE".to_string()),
+                    import_legacy_path: Some(cwd.join("backup/lilia.db")),
+                },
+                prompt: Some("Check build status".to_string()),
+            }
         );
 
         let open_flag = parse_cli_args(["--open", "repo-open"], &cwd).expect("parse --open");
         assert_eq!(
             open_flag,
-            CliAction::Launch(LaunchRequest {
-                project_path: Some(cwd.join("repo-open")),
-                mode: None,
-                new_task_title: None,
-                import_legacy_path: None,
-            })
+            CliAction::Launch {
+                request: LaunchRequest {
+                    project_path: Some(cwd.join("repo-open")),
+                    mode: None,
+                    new_task_title: None,
+                    import_legacy_path: None,
+                },
+                prompt: None,
+            }
         );
 
         let equals_syntax = parse_cli_args(
             [
                 "--mode=creator",
                 "--new-task=Build plugin",
+                "--prompt=Summarize repo",
                 "--import-legacy=old.db",
                 "--",
                 "-weird-dir",
@@ -303,12 +346,15 @@ mod tests {
         .expect("parse equals syntax");
         assert_eq!(
             equals_syntax,
-            CliAction::Launch(LaunchRequest {
-                project_path: Some(cwd.join("-weird-dir")),
-                mode: Some("creator".to_string()),
-                new_task_title: Some("Build plugin".to_string()),
-                import_legacy_path: Some(cwd.join("old.db")),
-            })
+            CliAction::Launch {
+                request: LaunchRequest {
+                    project_path: Some(cwd.join("-weird-dir")),
+                    mode: Some("creator".to_string()),
+                    new_task_title: Some("Build plugin".to_string()),
+                    import_legacy_path: Some(cwd.join("old.db")),
+                },
+                prompt: Some("Summarize repo".to_string()),
+            }
         );
     }
 
@@ -319,6 +365,8 @@ mod tests {
         assert!(parse_cli_args(["--mode"], &cwd).is_err());
         assert!(parse_cli_args(["--new-task"], &cwd).is_err());
         assert!(parse_cli_args(["--new-task", "   "], &cwd).is_err());
+        assert!(parse_cli_args(["--prompt"], &cwd).is_err());
+        assert!(parse_cli_args(["--prompt", "   "], &cwd).is_err());
         assert!(parse_cli_args(["--import-legacy"], &cwd).is_err());
         assert!(parse_cli_args(["--unknown-flag"], &cwd).is_err());
         assert!(parse_cli_args(["path-1", "path-2"], &cwd).is_err());
@@ -343,11 +391,14 @@ mod tests {
             SingleInstanceOutcome::Forwarded => panic!("expected primary"),
         };
 
-        let CliAction::Launch(cli_req) = parse_cli_args(
+        let CliAction::Launch {
+            request: cli_req, ..
+        } = parse_cli_args(
             ["my-project", "--mode", "minimal", "--new-task", "Quick fix"],
             &cwd,
         )
-        .expect("parse second cli") else {
+        .expect("parse second cli")
+        else {
             panic!("expected launch action");
         };
 

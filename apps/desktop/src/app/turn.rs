@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lilia_harness::{
     AgentEvent, AskUserAnswer, ContextCompactionReport, HarnessError, InteractionRequest,
@@ -13,13 +14,14 @@ use lilia_harness::{
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::view::StorePath;
-use nana_ui::runtime::{AppContext, Entity, NativeMarkdown, OverlayHost};
+use nana_ui::runtime::{AppContext, DiffHunk, DiffLine, Entity, NativeMarkdown, OverlayHost};
 use nana_ui_platform::WindowId;
 
 use crate::composer::{
     attachments_to_content_parts, expand_workspace_mentions, format_prompt_with_attachments,
+    parse_slash_command,
 };
-use crate::messages::{ConversationMsg, DesktopMessage, TerminalBrowserMsg};
+use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg, TerminalBrowserMsg};
 use crate::store::{
     AskUserCardRow, AskUserOptionRow, AskUserQuestionRow, ConversationStoreStoreFields,
     LiveTaskStreamState, LiveToolCallRow, PlanReviewCardRow, PlanStepRow, SettingsStoreStoreFields,
@@ -61,6 +63,7 @@ impl LiliaDesktopApp {
                             store.conversation().composer_attachments().get_untracked();
                         attachments.extend(rows.iter().cloned());
                         store.conversation().composer_attachments().set(attachments);
+                        self.persist_drafts_sync();
                         self.schedule_attachment_thumbnails(window_id, context, &rows);
                     }
                     if let Some((tone, msg)) = toast {
@@ -150,39 +153,7 @@ impl LiliaDesktopApp {
             ConversationMsg::TimelineQuote(row_id) => self.timeline_quote(window_id, cx, &row_id),
             ConversationMsg::TimelineCopy(row_id) => self.timeline_copy(window_id, cx, &row_id),
             ConversationMsg::TimelineRetry(row_id) => {
-                let Some(session) = self.windows.get(&window_id) else {
-                    return Ok(());
-                };
-                let store = session.store;
-                if has_blocking_interaction_untracked(store) {
-                    self.show_toast(store, "warning", "请先处理当前待确认的审批或交互请求");
-                    self.sync_window_toast(window_id, cx)?;
-                    cx.flush_reactive()?;
-                    return Ok(());
-                }
-                let entries = store.conversation().timeline_entries().get_untracked();
-                let Some(idx) = entries.iter().position(|item| item.id == row_id) else {
-                    return Ok(());
-                };
-                let entry = &entries[idx];
-                if !entry.can_retry {
-                    return Ok(());
-                }
-                let retry_prompt = if entry.role() == TimelineRole::Step(StepKind::Error) {
-                    entries[..idx]
-                        .iter()
-                        .rev()
-                        .find(|item| item.role() == TimelineRole::User)
-                        .map(|user_entry| user_entry.copy_text())
-                } else {
-                    Some(entry.copy_text())
-                };
-                match (retry_prompt, context) {
-                    (Some(text), Some(ctx)) if !text.trim().is_empty() => {
-                        self.start_async_submit_prompt(window_id, cx, ctx, Some(text), false)
-                    }
-                    _ => Ok(()),
-                }
+                self.retry_timeline_entry(window_id, cx, context, &row_id)
             }
             ConversationMsg::TimelineRegenerate(row_id) => match context {
                 Some(ctx) => self.start_async_regenerate(window_id, cx, ctx, &row_id),
@@ -323,6 +294,19 @@ impl LiliaDesktopApp {
                 version,
                 approved,
             } => {
+                let reason = if !approved {
+                    self.windows.get(&window_id).and_then(|s| {
+                        s.store
+                            .conversation()
+                            .approval_rejection_reasons()
+                            .get_untracked()
+                            .get(&action_id)
+                            .map(|r| r.trim().to_owned())
+                            .filter(|r| !r.is_empty())
+                    })
+                } else {
+                    None
+                };
                 let resolution = ApprovalResolution {
                     session_id,
                     turn_id,
@@ -331,9 +315,135 @@ impl LiliaDesktopApp {
                     approved,
                 };
                 match context {
-                    Some(ctx) => self.start_async_approval(window_id, cx, ctx, resolution),
-                    None => self.resolve_approval(window_id, cx, resolution),
+                    Some(ctx) => self.start_async_approval_with_reason(
+                        window_id, cx, ctx, resolution, reason,
+                    ),
+                    None => self.resolve_approval_with_reason(window_id, cx, resolution, reason),
                 }
+            }
+            ConversationMsg::SetApprovalRejectionReason { action_id, reason } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let mut map = session
+                        .store
+                        .conversation()
+                        .approval_rejection_reasons()
+                        .get_untracked();
+                    if reason.is_empty() {
+                        map.remove(&action_id);
+                    } else {
+                        map.insert(action_id, reason);
+                    }
+                    session
+                        .store
+                        .conversation()
+                        .approval_rejection_reasons()
+                        .set(map);
+                }
+                Ok(())
+            }
+            ConversationMsg::ResolveApprovalWithReason {
+                session_id,
+                turn_id,
+                action_id,
+                version,
+                approved,
+                reason,
+            } => {
+                let resolution = ApprovalResolution {
+                    session_id,
+                    turn_id,
+                    action_id,
+                    version,
+                    approved,
+                };
+                let cleaned_reason = reason
+                    .map(|r| r.trim().to_owned())
+                    .filter(|r| !r.is_empty());
+                match context {
+                    Some(ctx) => self.start_async_approval_with_reason(
+                        window_id,
+                        cx,
+                        ctx,
+                        resolution,
+                        cleaned_reason,
+                    ),
+                    None => self.resolve_approval_with_reason(
+                        window_id,
+                        cx,
+                        resolution,
+                        cleaned_reason,
+                    ),
+                }
+            }
+            ConversationMsg::ToggleLiveToolExpand(call_id) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let conv = session.store.conversation();
+                    let mut ids = conv.expanded_live_tool_ids().get_untracked();
+                    if ids.iter().any(|id| id == &call_id) {
+                        ids.retain(|id| id != &call_id);
+                    } else {
+                        ids.push(call_id);
+                    }
+                    conv.expanded_live_tool_ids().set(ids);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            ConversationMsg::InspectLiveTool {
+                tool_name,
+                summary,
+                detail,
+            } => self.inspect_live_tool(window_id, cx, &tool_name, &summary, &detail),
+            ConversationMsg::ExportConversationMarkdown => {
+                self.export_conversation_markdown(window_id, cx, context)
+            }
+            ConversationMsg::MarkdownExportPrepared {
+                markdown,
+                file_name,
+            } => {
+                if context.is_some() {
+                    self.request_file_dialog(
+                        window_id,
+                        FileDialogPurpose::MarkdownExport {
+                            markdown,
+                            file_name,
+                        },
+                    );
+                }
+                Ok(())
+            }
+            ConversationMsg::MarkdownExportCompleted { result } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    match result {
+                        Ok(Some(path)) => {
+                            self.show_toast(store, "success", format!("已导出对话：{path}"));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            self.show_toast(store, "danger", format!("导出对话失败：{err}"));
+                        }
+                    }
+                    self.sync_window_toast(window_id, cx)?;
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            ConversationMsg::OpenArtifactPreview {
+                title,
+                kind,
+                source,
+            } => self.open_artifact_preview(window_id, cx, &title, &kind, &source),
+            ConversationMsg::OpenArtifactInBrowser { kind, source } => {
+                self.open_artifact_in_browser(window_id, cx, &kind, &source)
+            }
+            ConversationMsg::CloseArtifactPreview => self.close_artifact_preview(window_id, cx),
+            ConversationMsg::MarkArtifactPreviewClosed => {
+                self.mark_artifact_preview_closed(window_id, cx)
+            }
+            ConversationMsg::ResetPromptHistoryCursor => {
+                self.prompt_history_cursor = None;
+                Ok(())
             }
             ConversationMsg::AllowToolForSession {
                 session_id,
@@ -487,6 +597,15 @@ impl LiliaDesktopApp {
         }
 
         if !self.harness_read().has_registered_provider() {
+            if !store.shell().providers_initialized().get_untracked() {
+                self.queue_pending_provider_init_action(
+                    crate::app::PendingProviderInitAction::SyncSubmit { window_id },
+                );
+                self.show_toast(store, "info", "正在初始化模型服务，就绪后将自动发送...");
+                self.sync_window_toast(window_id, cx)?;
+                cx.flush_reactive()?;
+                return Ok(());
+            }
             store.settings().provider_ready().set(false);
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
                 "尚未配置模型服务，请先在设置中添加模型服务",
@@ -496,14 +615,7 @@ impl LiliaDesktopApp {
         let current_project = store.shell().active_project_id().get_untracked();
         let current_task = store.shell().active_task_id().get_untracked();
         let (project_id, task_id) = if current_task.is_empty() {
-            let (pid, tid, _, created_default) = self.create_bound_task(&current_project)?;
-            if created_default {
-                self.show_toast(
-                    store,
-                    "info",
-                    "未打开本地项目，已默认关联当前目录，可随时在左下角切换项目",
-                );
-            }
+            let (pid, tid, _, _) = self.create_bound_task(&current_project)?;
             (pid, tid)
         } else {
             (current_project, current_task)
@@ -515,7 +627,10 @@ impl LiliaDesktopApp {
         let _result = self
             .harness_read()
             .run_task_prompt(&parsed_task, &expanded_prompt)?;
+        self.record_prompt_history(&prompt);
         store.conversation().draft_prompt().set(String::new());
+        self.task_drafts.remove(&task_id);
+        self.persist_drafts_sync();
         self.sync_store_from_harness(
             store,
             (!project_id.is_empty()).then_some(project_id.as_str()),
@@ -596,6 +711,7 @@ impl LiliaDesktopApp {
         store.conversation().draft_prompt().set(String::new());
         store.conversation().composer_attachments().set(Vec::new());
         self.task_drafts.remove(&active_task);
+        self.persist_drafts_sync();
         self.sync_active_queued_prompts_to_store(store, &active_task);
         self.show_toast(store, "info", "已加入待发送队列，当前回复完成后将自动发送");
         self.sync_window_toast(window_id, cx)?;
@@ -649,6 +765,7 @@ impl LiliaDesktopApp {
                 .composer_attachments()
                 .set(next_attachments);
         }
+        self.persist_drafts_sync();
         self.sync_active_queued_prompts_to_store(store, &active_task);
         cx.flush_reactive()?;
         self.focus_composer(window_id, cx);
@@ -704,6 +821,7 @@ impl LiliaDesktopApp {
                     }
                 });
             }
+            self.persist_drafts_sync();
             self.sync_active_queued_prompts_to_store(store, &active_task);
             cx.flush_reactive()?;
         }
@@ -732,9 +850,27 @@ impl LiliaDesktopApp {
         task_id: &str,
         item: crate::store::QueuedPromptItem,
     ) -> Result<(), DesktopError> {
-        let workspace_root = self.workspace_root_for_task(task_id);
         let trimmed_raw = item.prompt.trim().to_owned();
         let attachments = item.attachments.clone();
+        if attachments.is_empty() && trimmed_raw.starts_with('/') {
+            let is_active_task = self
+                .windows
+                .get(&window_id)
+                .is_some_and(|s| s.store.shell().active_task_id().get_untracked() == task_id);
+            let skills = self
+                .windows
+                .get(&window_id)
+                .map(|s| s.store.conversation().discovered_skills().get_untracked())
+                .unwrap_or_default();
+            if is_active_task
+                && parse_slash_command(&trimmed_raw, &skills).is_some()
+                && self.execute_slash_command(window_id, cx, Some(context), &trimmed_raw)?
+            {
+                self.persist_drafts_sync();
+                return Ok(());
+            }
+        }
+        let workspace_root = self.workspace_root_for_task(task_id);
         let parts = attachments_to_content_parts(&attachments);
         let spawn_res = self.spawn_turn_worker(
             window_id,
@@ -754,23 +890,45 @@ impl LiliaDesktopApp {
                 .entry(task_id.to_owned())
                 .or_default()
                 .insert(0, item);
+            self.persist_drafts_sync();
             if let Some(session) = self.windows.get(&window_id) {
                 let active_task = session.store.shell().active_task_id().get_untracked();
                 self.sync_active_queued_prompts_to_store(session.store, &active_task);
             }
+        } else {
+            self.record_prompt_history(&item.prompt);
+            self.persist_drafts_sync();
         }
         spawn_res
     }
 
-    fn dispatch_queued_prompt_sync(
+    pub(crate) fn dispatch_queued_prompt_sync(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
         task_id: &str,
         item: crate::store::QueuedPromptItem,
     ) -> Result<(), DesktopError> {
-        let workspace_root = self.workspace_root_for_task(task_id);
         let trimmed_raw = item.prompt.trim().to_owned();
+        if item.attachments.is_empty() && trimmed_raw.starts_with('/') {
+            let is_active_task = self
+                .windows
+                .get(&window_id)
+                .is_some_and(|s| s.store.shell().active_task_id().get_untracked() == task_id);
+            let skills = self
+                .windows
+                .get(&window_id)
+                .map(|s| s.store.conversation().discovered_skills().get_untracked())
+                .unwrap_or_default();
+            if is_active_task
+                && parse_slash_command(&trimmed_raw, &skills).is_some()
+                && self.execute_slash_command(window_id, cx, None, &trimmed_raw)?
+            {
+                self.persist_drafts_sync();
+                return Ok(());
+            }
+        }
+        let workspace_root = self.workspace_root_for_task(task_id);
         let expanded_raw = expand_workspace_mentions(&trimmed_raw, workspace_root.as_deref());
         let effective_prompt = format_prompt_with_attachments(&expanded_raw, &item.attachments);
         let parts = attachments_to_content_parts(&item.attachments);
@@ -783,12 +941,15 @@ impl LiliaDesktopApp {
                 .entry(task_id.to_owned())
                 .or_default()
                 .insert(0, item);
+            self.persist_drafts_sync();
             if let Some(session) = self.windows.get(&window_id) {
                 let active_task = session.store.shell().active_task_id().get_untracked();
                 self.sync_active_queued_prompts_to_store(session.store, &active_task);
             }
             return Err(DesktopError::Harness(err));
         }
+        self.record_prompt_history(&item.prompt);
+        self.persist_drafts_sync();
         if let Some(session) = self.windows.get(&window_id) {
             let store = session.store;
             let active_project = store.shell().active_project_id().get_untracked();
@@ -1532,32 +1693,49 @@ impl LiliaDesktopApp {
         let store = session.store;
         if !tool.trim().is_empty() {
             let trimmed_tool = tool.trim().to_owned();
-            let clean_pattern = pattern
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let rule_id = format!("allow-{trimmed_tool}");
+            let approval_summary = store
+                .conversation()
+                .approvals()
+                .get_untracked()
+                .into_iter()
+                .find(|item| item.action_id == resolution.action_id)
+                .map(|item| item.summary)
+                .unwrap_or_default();
+            let (command_prefix, path_glob) =
+                extract_approval_rule_scope(&trimmed_tool, &approval_summary, pattern);
+            let scope_tag = command_prefix
+                .as_deref()
+                .or(path_glob.as_deref())
+                .unwrap_or("all");
+            let slug: String = scope_tag
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .take(36)
+                .collect();
+            let rule_id = format!("allow-{trimmed_tool}-{slug}");
             let rule = PermissionRule {
                 id: rule_id,
                 tool: trimmed_tool.clone(),
-                command_prefix: clean_pattern.clone(),
-                path_glob: None,
+                command_prefix: command_prefix.clone(),
+                path_glob: path_glob.clone(),
                 action: PermissionRuleAction::Allow,
                 enabled: true,
             };
             self.harness_read().upsert_permission_rule(rule)?;
-            let current_task = store.shell().active_task_id().get_untracked();
-            if !current_task.is_empty()
-                && let Ok(parsed_task) = TaskId::new(&current_task)
-            {
-                let _ = self
-                    .harness_read()
-                    .allow_tool_for_session(&parsed_task, &trimmed_tool);
-            }
+            let scope_desc = command_prefix
+                .or(path_glob)
+                .map(|s| format!("（范围：{s}）"))
+                .unwrap_or_default();
             self.show_toast(
                 store,
                 "success",
-                format!("已添加永久允许规则：`{trimmed_tool}`"),
+                format!("已添加永久允许规则：`{trimmed_tool}`{scope_desc}"),
             );
             self.sync_window_toast(window_id, cx)?;
         }
@@ -1702,6 +1880,16 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         resolution: ApprovalResolution,
     ) -> Result<(), DesktopError> {
+        self.resolve_approval_with_reason(window_id, cx, resolution, None)
+    }
+
+    pub fn resolve_approval_with_reason(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        resolution: ApprovalResolution,
+        reason: Option<String>,
+    ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
@@ -1720,6 +1908,7 @@ impl LiliaDesktopApp {
         } else {
             PermissionDecisionKind::Rejected
         };
+        let action_id_key = resolution.action_id.clone();
         let decision = PermissionDecision {
             session_id: resolution.session_id,
             turn_id: resolution.turn_id.clone(),
@@ -1727,10 +1916,30 @@ impl LiliaDesktopApp {
             version: resolution.version,
             decision: kind,
         };
-        let result = self.harness_read().submit_task_approval(
+        let mut reasons_map = HashMap::new();
+        if !resolution.approved
+            && let Some(r) = reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            reasons_map.insert(action_id_key.clone(), r.to_owned());
+        }
+        let mut stored_reasons = store
+            .conversation()
+            .approval_rejection_reasons()
+            .get_untracked();
+        if stored_reasons.remove(&action_id_key).is_some() {
+            store
+                .conversation()
+                .approval_rejection_reasons()
+                .set(stored_reasons);
+        }
+        let result = self.harness_read().submit_task_approval_with_reasons(
             &parsed_task,
             &resolution.turn_id,
             vec![decision],
+            reasons_map,
         )?;
         self.sync_store_from_harness(
             store,
@@ -1782,7 +1991,7 @@ impl LiliaDesktopApp {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn spawn_turn_worker_with_prepare<T, P, R>(
+    pub(super) fn spawn_turn_worker_with_prepare<T, P, R>(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
@@ -1819,6 +2028,8 @@ impl LiliaDesktopApp {
             gen_ids.push(task_id.clone());
             store.conversation().generating_task_ids().set(gen_ids);
         }
+        let running_count = store.conversation().generating_task_ids().get_untracked().len();
+        self.sync_tray_running_count(running_count);
         let mut streams = store.conversation().live_streams().get_untracked();
         let mut stream_state = LiveTaskStreamState::empty(task_id.clone());
         stream_state.status_label = initial_status.to_owned();
@@ -1846,6 +2057,7 @@ impl LiliaDesktopApp {
         );
 
         let turn_executor = self.harness_read().turn_executor();
+        let elicit_harness = self.harness_arc();
         let dispatch_ctx = context.clone();
         std::thread::spawn(move || {
             let _turn_keep_awake = lilia_platform::power::KeepAwakeGuard::acquire().ok();
@@ -2039,6 +2251,35 @@ impl LiliaDesktopApp {
                 }
             }));
 
+            let elicit_stop = Arc::clone(&stop_flag);
+            let elicit_ctx = dispatch_ctx.clone();
+            forwarder_handles.push(std::thread::spawn(move || {
+                let mut last_elicitations: Vec<crate::store::McpElicitationRow> = Vec::new();
+                while !elicit_stop.load(Ordering::Acquire) {
+                    if let Ok(guard) = elicit_harness.try_read() {
+                        let next = crate::app::settings::collect_mcp_elicitation_rows(&guard);
+                        drop(guard);
+                        if next != last_elicitations {
+                            last_elicitations = next.clone();
+                            elicit_ctx.dispatch(SettingsMsg::McpElicitationsSynced(next).into());
+                        }
+                    }
+                    for _ in 0..5 {
+                        if elicit_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+                if let Ok(guard) = elicit_harness.try_read() {
+                    let next = crate::app::settings::collect_mcp_elicitation_rows(&guard);
+                    drop(guard);
+                    if next != last_elicitations {
+                        elicit_ctx.dispatch(SettingsMsg::McpElicitationsSynced(next).into());
+                    }
+                }
+            }));
+
             let outcome = run_fn(&turn_executor, &parsed_task, prepared_payload);
             stop_flag.store(true, Ordering::Release);
             let _ = forwarder_handles;
@@ -2143,7 +2384,22 @@ impl LiliaDesktopApp {
             cx.flush_reactive()?;
             return Ok(());
         }
-        if !store.settings().provider_ready().get_untracked() {
+        let has_provider = store.settings().provider_ready().get_untracked()
+            || self.harness_read().has_registered_provider();
+        if !has_provider {
+            if !store.shell().providers_initialized().get_untracked() {
+                self.queue_pending_provider_init_action(
+                    crate::app::PendingProviderInitAction::AsyncSubmit {
+                        window_id,
+                        override_prompt,
+                        clear_draft,
+                    },
+                );
+                self.show_toast(store, "info", "模型服务正在初始化，就绪后将自动发送...");
+                self.sync_window_toast(window_id, cx)?;
+                cx.flush_reactive()?;
+                return Ok(());
+            }
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
                 "尚未配置模型服务，请先在设置中添加模型服务",
             ))));
@@ -2153,18 +2409,11 @@ impl LiliaDesktopApp {
         let current_task = store.shell().active_task_id().get_untracked();
         let selected_perm_mode = store.conversation().permission_mode().get_untracked();
         let (project_id, task_id) = if current_task.is_empty() {
-            let (pid, tid, _, created_default) = self.create_bound_task(&current_project)?;
+            let (pid, tid, _, _) = self.create_bound_task(&current_project)?;
             if let Ok(parsed_new_task) = TaskId::new(&tid) {
                 let _ = self.harness_read().set_task_lilia_permission_mode(
                     &parsed_new_task,
                     parse_lilia_permission_mode(&selected_perm_mode),
-                );
-            }
-            if created_default {
-                self.show_toast(
-                    store,
-                    "info",
-                    "未打开本地项目，已默认关联当前目录，可随时在左下角切换项目",
                 );
             }
             (pid, tid)
@@ -2201,6 +2450,9 @@ impl LiliaDesktopApp {
         let saved_for_recovery =
             clear_draft.then(|| (task_id.clone(), raw_prompt.clone(), attachments.clone()));
         if clear_draft {
+            if !trimmed_raw.is_empty() {
+                self.record_prompt_history(&trimmed_raw);
+            }
             store.conversation().draft_prompt().set(String::new());
             store.conversation().composer_attachments().set(Vec::new());
             store
@@ -2210,6 +2462,7 @@ impl LiliaDesktopApp {
             store.conversation().editing_user_turn_index().set(None);
             self.pre_edit_drafts.remove(&task_id);
             self.task_drafts.remove(&task_id);
+            self.persist_drafts_sync();
         }
         self.sync_active_task_projection(
             store,
@@ -2297,7 +2550,21 @@ impl LiliaDesktopApp {
             cx.flush_reactive()?;
             return Ok(());
         }
-        if !store.settings().provider_ready().get_untracked() {
+        let has_provider = store.settings().provider_ready().get_untracked()
+            || self.harness_read().has_registered_provider();
+        if !has_provider {
+            if !store.shell().providers_initialized().get_untracked() {
+                self.queue_pending_provider_init_action(
+                    crate::app::PendingProviderInitAction::Regenerate {
+                        window_id,
+                        row_id: row_id.to_owned(),
+                    },
+                );
+                self.show_toast(store, "info", "模型服务正在初始化，就绪后将自动重新生成...");
+                self.sync_window_toast(window_id, cx)?;
+                cx.flush_reactive()?;
+                return Ok(());
+            }
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
                 "尚未配置模型服务，请先在设置中添加模型服务",
             ))));
@@ -2658,6 +2925,91 @@ impl LiliaDesktopApp {
         )
     }
 
+    pub(super) fn start_async_approval_with_reason(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        resolution: ApprovalResolution,
+        reason: Option<String>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let task_id = store.shell().active_task_id().get_untracked();
+        if Self::is_task_generating(store, &task_id) {
+            let msg = "当前会话正在生成回复，请等待完成或先点击停止";
+            self.show_toast(store, "warning", msg);
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        if task_id.is_empty() {
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "当前没有选中用于交互确认的任务",
+            ))));
+        }
+        let kind = if resolution.approved {
+            PermissionDecisionKind::Approved
+        } else {
+            PermissionDecisionKind::Rejected
+        };
+        let turn_id = resolution.turn_id.clone();
+        let resolved_action_id = resolution.action_id.clone();
+        let decision = PermissionDecision {
+            session_id: resolution.session_id,
+            turn_id: resolution.turn_id,
+            action_id: resolution.action_id,
+            version: resolution.version,
+            decision: kind,
+        };
+        let mut reasons_map = HashMap::new();
+        if !resolution.approved
+            && let Some(r) = reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            reasons_map.insert(resolved_action_id.clone(), r.to_owned());
+        }
+        let mut stored_reasons = store
+            .conversation()
+            .approval_rejection_reasons()
+            .get_untracked();
+        if stored_reasons.remove(&resolved_action_id).is_some() {
+            store
+                .conversation()
+                .approval_rejection_reasons()
+                .set(stored_reasons);
+        }
+        let mut remaining_approvals = store.conversation().approvals().get_untracked();
+        remaining_approvals.retain(|item| item.action_id != resolved_action_id);
+        let remaining_count = remaining_approvals.len();
+        store.conversation().approvals().set(remaining_approvals);
+        store
+            .conversation()
+            .pending_approval_count()
+            .set(remaining_count);
+        let initial_status = if resolution.approved {
+            "正在继续执行..."
+        } else {
+            self.show_toast(store, "info", "已拒绝本次调用，代理将继续调整方案");
+            self.sync_window_toast(window_id, cx)?;
+            "已拒绝本次调用，代理将继续调整方案..."
+        };
+        self.spawn_turn_worker(
+            window_id,
+            cx,
+            context,
+            task_id,
+            initial_status,
+            move |exec, tid| {
+                exec.submit_task_approval_with_reasons(tid, &turn_id, vec![decision], reasons_map)
+            },
+        )
+    }
+
     fn publish_desktop_remote_event(
         &self,
         event_type: &str,
@@ -2679,7 +3031,7 @@ impl LiliaDesktopApp {
         }
     }
 
-    pub(super) fn handle_stream_reasoning_delta(
+    pub(crate) fn handle_stream_reasoning_delta(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
@@ -2693,25 +3045,20 @@ impl LiliaDesktopApp {
         if !Self::is_task_generating(store, task_id) {
             return Ok(());
         }
-        let mut streams = store.conversation().live_streams().get_untracked();
-        let entry = streams
+        self.pending_stream_deltas
             .entry(task_id.to_owned())
-            .or_insert_with(|| LiveTaskStreamState::empty(task_id.to_owned()));
-        entry.reasoning_text.push_str(delta);
-        if entry.reply_text.is_empty() {
-            entry.status_label = String::from("正在思考...");
-        }
-        store.conversation().live_streams().set(streams);
+            .or_default()
+            .reasoning
+            .push_str(delta);
         self.publish_desktop_remote_event(
             "turn.event",
             task_id,
             serde_json::json!({ "kind": "reasoning.delta", "text": delta }),
         );
-        cx.flush_reactive()?;
-        Ok(())
+        self.maybe_flush_stream_deltas(window_id, cx, false)
     }
 
-    pub(super) fn handle_stream_text_delta(
+    pub(crate) fn handle_stream_text_delta(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
@@ -2725,28 +3072,17 @@ impl LiliaDesktopApp {
         if !Self::is_task_generating(store, task_id) {
             return Ok(());
         }
-        let mut streams = store.conversation().live_streams().get_untracked();
-        let entry = streams
+        self.pending_stream_deltas
             .entry(task_id.to_owned())
-            .or_insert_with(|| LiveTaskStreamState::empty(task_id.to_owned()));
-        entry.reply_text.push_str(delta);
-        let maybe_image_reply = (entry.reply_text.contains("![")
-            && (delta.contains(')') || delta.contains('\n')))
-        .then(|| entry.reply_text.clone());
-        store.conversation().live_streams().set(streams);
-        if let Some(reply_snapshot) = maybe_image_reply
-            && store.shell().active_task_id().get_untracked() == task_id
-        {
-            let texts = vec![reply_snapshot];
-            self.schedule_inline_markdown_images(window_id, None, &texts);
-        }
+            .or_default()
+            .reply
+            .push_str(delta);
         self.publish_desktop_remote_event(
             "turn.event",
             task_id,
             serde_json::json!({ "kind": "message.delta", "text": delta }),
         );
-        cx.flush_reactive()?;
-        Ok(())
+        self.maybe_flush_stream_deltas(window_id, cx, false)
     }
 
     pub(super) fn handle_stream_status_note(
@@ -2756,6 +3092,7 @@ impl LiliaDesktopApp {
         task_id: &str,
         note: &str,
     ) -> Result<(), DesktopError> {
+        self.flush_pending_stream_deltas(window_id, cx)?;
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
@@ -2788,6 +3125,7 @@ impl LiliaDesktopApp {
         summary: &str,
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
+        self.flush_pending_stream_deltas(window_id, cx)?;
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
@@ -2830,6 +3168,7 @@ impl LiliaDesktopApp {
         detail: &str,
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
+        self.flush_pending_stream_deltas(window_id, cx)?;
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
@@ -2862,6 +3201,7 @@ impl LiliaDesktopApp {
         cancelled: bool,
         completed_cleanly: bool,
     ) -> Result<(), DesktopError> {
+        self.flush_pending_stream_deltas(window_id, cx)?;
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
@@ -2918,8 +3258,10 @@ impl LiliaDesktopApp {
 
         let mut gen_ids = store.conversation().generating_task_ids().get_untracked();
         gen_ids.retain(|id| id != task_id);
+        let running_count = gen_ids.len();
         let any_still_generating = !gen_ids.is_empty();
         store.conversation().generating_task_ids().set(gen_ids);
+        self.sync_tray_running_count(running_count);
 
         if is_background_task && !cancelled {
             let mut unread = store.conversation().unread_task_ids().get_untracked();
@@ -3048,9 +3390,14 @@ impl LiliaDesktopApp {
                 None
             };
             if let Some((title, body)) = notification {
-                let _ = lilia_platform::send_desktop_notification(title, &body);
+                let _ = lilia_platform::send_desktop_notification_with_tag(
+                    title,
+                    &body,
+                    Some(task_id),
+                );
             }
         }
+        self.refresh_global_pending_interactions(window_id, None);
 
         if is_background_task {
             if cancelled {
@@ -3114,6 +3461,7 @@ impl LiliaDesktopApp {
                     self.queued_prompts.remove(task_id);
                 }
                 if let Some(item) = next_item {
+                    self.persist_drafts_sync();
                     if !is_background_task {
                         self.sync_active_queued_prompts_to_store(store, &active_task);
                     }
@@ -3128,6 +3476,19 @@ impl LiliaDesktopApp {
                     } else {
                         let _ = self.dispatch_queued_prompt_sync(window_id, cx, task_id, item);
                     }
+                }
+            }
+        } else if completed_cleanly
+            && !cancelled
+            && !has_error
+            && !self.pending_cli_prompts.is_empty()
+            && self.harness_read().has_registered_provider()
+        {
+            if let Some(next_cli) = self.pending_cli_prompts.front().cloned() {
+                if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
+                    dispatch_ctx.dispatch(ShellMsg::ApplyPendingCliPrompt(next_cli).into());
+                } else {
+                    let _ = self.apply_pending_cli_prompt(window_id, cx, None, &next_cli);
                 }
             }
         }
@@ -3257,6 +3618,14 @@ impl LiliaDesktopApp {
         conv.search_match_ids().set(matches);
         conv.search_active_index().set(0);
         cx.flush_reactive()?;
+        if let Some(session) = self.windows.get(&window_id)
+            && let Some(composer_node) = session
+                .targets
+                .mounted_node_id(cx.world(), crate::target_ids::COMPOSER_INPUT)
+        {
+            let doc = session.document;
+            let _ = cx.focus_node(doc, composer_node);
+        }
         Ok(())
     }
 
@@ -3273,6 +3642,14 @@ impl LiliaDesktopApp {
         conv.search_match_ids().set(Vec::new());
         conv.search_active_index().set(0);
         cx.flush_reactive()?;
+        if let Some(session) = self.windows.get(&window_id)
+            && let Some(composer_node) = session
+                .targets
+                .mounted_node_id(cx.world(), crate::target_ids::COMPOSER_INPUT)
+        {
+            let doc = session.document;
+            let _ = cx.focus_node(doc, composer_node);
+        }
         Ok(())
     }
 
@@ -3292,6 +3669,14 @@ impl LiliaDesktopApp {
         conv.search_match_ids().set(matches);
         conv.search_active_index().set(0);
         cx.flush_reactive()?;
+        if let Some(session) = self.windows.get(&window_id)
+            && let Some(composer_node) = session
+                .targets
+                .mounted_node_id(cx.world(), crate::target_ids::COMPOSER_INPUT)
+        {
+            let doc = session.document;
+            let _ = cx.focus_node(doc, composer_node);
+        }
         Ok(())
     }
 
@@ -3532,6 +3917,449 @@ impl LiliaDesktopApp {
         }
         Ok(())
     }
+
+    pub(super) fn maybe_flush_stream_deltas(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        force: bool,
+    ) -> Result<(), DesktopError> {
+        if self.pending_stream_deltas.is_empty() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let interval = super::STREAM_FLUSH_INTERVAL;
+        let should_flush = force
+            || self
+                .last_stream_flush
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= interval);
+        if should_flush {
+            self.flush_pending_stream_deltas(window_id, cx)
+        } else {
+            let next_at = self
+                .last_stream_flush
+                .map(|prev| prev + interval)
+                .unwrap_or_else(|| now + interval);
+            self.stream_flush_at = Some(match self.stream_flush_at {
+                Some(existing) => existing.min(next_at),
+                None => next_at,
+            });
+            Ok(())
+        }
+    }
+
+    pub(crate) fn flush_pending_stream_deltas(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        if self.pending_stream_deltas.is_empty() {
+            self.stream_flush_at = None;
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending_stream_deltas);
+        self.stream_flush_at = None;
+        self.last_stream_flush = Some(Instant::now());
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let active_task = store.shell().active_task_id().get_untracked();
+        let mut streams = store.conversation().live_streams().get_untracked();
+        let mut image_texts = Vec::new();
+        let mut changed = false;
+        for (task_id, delta) in pending {
+            if delta.reasoning.is_empty() && delta.reply.is_empty() {
+                continue;
+            }
+            if !Self::is_task_generating(store, &task_id) {
+                continue;
+            }
+            changed = true;
+            let entry = streams
+                .entry(task_id.clone())
+                .or_insert_with(|| LiveTaskStreamState::empty(task_id.clone()));
+            if !delta.reasoning.is_empty() {
+                entry.reasoning_text.push_str(&delta.reasoning);
+                if entry.reply_text.is_empty() && entry.status_label.is_empty() {
+                    entry.status_label = String::from("正在思考...");
+                }
+            }
+            if !delta.reply.is_empty() {
+                entry.reply_text.push_str(&delta.reply);
+                if task_id == active_task
+                    && entry.reply_text.contains("![")
+                    && (delta.reply.contains(')') || delta.reply.contains('\n'))
+                {
+                    image_texts.push(entry.reply_text.clone());
+                }
+            }
+        }
+        if changed {
+            store.conversation().live_streams().set(streams);
+            if !image_texts.is_empty() {
+                self.schedule_inline_markdown_images(window_id, None, &image_texts);
+            }
+            cx.flush_reactive()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn retry_timeline_entry(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        row_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let task_id = store.shell().active_task_id().get_untracked();
+        if Self::is_task_generating(store, &task_id) {
+            self.show_toast(store, "warning", "当前会话正在生成回复，请等待完成或先点击停止");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        if has_blocking_interaction_untracked(store) {
+            self.show_toast(store, "warning", "请先处理当前待确认的审批或交互请求");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        if task_id.is_empty() {
+            return Ok(());
+        }
+        let has_provider = store.settings().provider_ready().get_untracked()
+            || self.harness_read().has_registered_provider();
+        if !has_provider {
+            if !store.shell().providers_initialized().get_untracked() {
+                self.queue_pending_provider_init_action(
+                    crate::app::PendingProviderInitAction::Retry {
+                        window_id,
+                        row_id: row_id.to_owned(),
+                    },
+                );
+                self.show_toast(store, "info", "模型服务正在初始化，就绪后将自动重试...");
+                self.sync_window_toast(window_id, cx)?;
+                cx.flush_reactive()?;
+                return Ok(());
+            }
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "尚未配置模型服务，请先在设置中添加模型服务",
+            ))));
+        }
+
+        let entries = store.conversation().timeline_entries().get_untracked();
+        let Some(idx) = entries.iter().position(|e| e.id == row_id) else {
+            return Ok(());
+        };
+        let target_turn = entries[idx].user_turn_index.or_else(|| {
+            entries[..=idx]
+                .iter()
+                .rev()
+                .find_map(|e| e.user_turn_index)
+        });
+        let Some(target_turn) = target_turn else {
+            self.show_toast(store, "warning", "未找到可重试的对话轮次");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        };
+
+        if let Some(ctx) = context {
+            self.spawn_turn_worker_with_prepare(
+                window_id,
+                cx,
+                ctx,
+                task_id,
+                "正在重试本轮...",
+                move |exec, tid| {
+                    let prepared = exec.prepare_regenerate_session(tid, Some(target_turn))?;
+                    Ok((prepared.session_id.clone(), prepared))
+                },
+                |exec, _tid, prepared| exec.run_prepared_turn(&prepared),
+            )
+        } else {
+            let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+            let exec = self.harness_read().turn_executor();
+            let prepared = exec.prepare_regenerate_session(&parsed_task, Some(target_turn))?;
+            let _ = exec.run_prepared_turn(&prepared)?;
+            let current_project = store.shell().active_project_id().get_untracked();
+            self.sync_store_from_harness(
+                store,
+                (!current_project.is_empty()).then_some(current_project.as_str()),
+                Some(&task_id),
+                None,
+            )?;
+            cx.flush_reactive()?;
+            Ok(())
+        }
+    }
+
+    pub(super) fn inspect_live_tool(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        tool_name: &str,
+        summary: &str,
+        detail: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let kind = StepKind::from_tool(tool_name);
+        let haystack = format!("{tool_name} {summary} {detail}");
+        let focus_file = store
+            .tools()
+            .diff_files()
+            .get_untracked()
+            .into_iter()
+            .map(|f| f.path)
+            .chain(
+                store
+                    .tools()
+                    .git_entries()
+                    .get_untracked()
+                    .into_iter()
+                    .map(|e| e.path),
+            )
+            .chain(
+                store
+                    .tools()
+                    .workspace_files()
+                    .get_untracked()
+                    .into_iter()
+                    .filter(|e| !e.is_dir)
+                    .map(|e| e.path),
+            )
+            .find(|p| !p.is_empty() && haystack.contains(p.as_str()));
+
+        match kind {
+            StepKind::Read => {
+                if let Some(rel_path) = focus_file {
+                    self.open_activity_detail(
+                        window_id,
+                        cx,
+                        crate::store::WorkbenchTab::Files,
+                        Some(rel_path.clone()),
+                    )?;
+                    return self.select_workspace_file_with_ctx(window_id, cx, None, &rel_path);
+                }
+                self.open_activity_detail(
+                    window_id,
+                    cx,
+                    crate::store::WorkbenchTab::Files,
+                    None,
+                )
+            }
+            StepKind::Search => {
+                if let Some(rel_path) = focus_file {
+                    self.open_activity_detail(
+                        window_id,
+                        cx,
+                        crate::store::WorkbenchTab::Files,
+                        Some(rel_path),
+                    )
+                } else {
+                    let q = summary.trim();
+                    if !q.is_empty() {
+                        store.tools().workspace_search_query().set(q.to_owned());
+                    }
+                    self.open_activity_detail(
+                        window_id,
+                        cx,
+                        crate::store::WorkbenchTab::Files,
+                        None,
+                    )
+                }
+            }
+            StepKind::Edit | StepKind::FileChange => self.open_activity_detail(
+                window_id,
+                cx,
+                crate::store::WorkbenchTab::Diff,
+                focus_file,
+            ),
+            StepKind::Run => self.open_activity_detail(
+                window_id,
+                cx,
+                crate::store::WorkbenchTab::Terminal,
+                None,
+            ),
+            StepKind::Web => self.open_activity_detail(
+                window_id,
+                cx,
+                crate::store::WorkbenchTab::Browser,
+                None,
+            ),
+            StepKind::Agent => self.open_activity_detail(
+                window_id,
+                cx,
+                crate::store::WorkbenchTab::Subagents,
+                None,
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn export_conversation_markdown(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let task_id = store.shell().active_task_id().get_untracked();
+        if task_id.is_empty() {
+            self.show_toast(store, "warning", "当前没有可导出的会话");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let entries = store.conversation().timeline_entries().get_untracked();
+        if entries.is_empty() {
+            self.show_toast(store, "warning", "当前会话暂无消息可导出");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let title = store
+            .shell()
+            .tasks()
+            .get_untracked()
+            .into_iter()
+            .find(|t| t.id == task_id)
+            .map(|t| t.title)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| String::from("LiliaCode 对话"));
+        let markdown = build_markdown_export_from_entries(&title, &entries);
+        let safe_slug: String = title
+            .chars()
+            .map(|ch| {
+                if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+                    ch
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = safe_slug.trim_matches('-');
+        let file_name = if slug.is_empty() {
+            format!("conversation-{task_id}.md")
+        } else {
+            format!("{slug}.md")
+        };
+        if context.is_some() {
+            self.request_file_dialog(
+                window_id,
+                FileDialogPurpose::MarkdownExport {
+                    markdown,
+                    file_name,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_artifact_in_browser(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        kind: &str,
+        source: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let home = self.harness_read().paths().home().to_path_buf();
+        let preview_path = write_artifact_preview_file(&home, kind, source)?;
+        #[cfg(not(test))]
+        {
+            lilia_platform::launcher::open_path(preview_path.clone()).map_err(|err| {
+                DesktopError::Harness(HarnessError::Agent(format!("无法在浏览器中打开预览：{err}")))
+            })?;
+        }
+        self.show_toast(
+            store,
+            "info",
+            format!("已在浏览器中打开预览：{}", preview_path.display()),
+        );
+        self.sync_window_toast(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(super) fn open_artifact_preview(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        title: &str,
+        kind: &str,
+        source: &str,
+    ) -> Result<(), DesktopError> {
+        if !kind.trim().eq_ignore_ascii_case("mermaid") {
+            return self.open_artifact_in_browser(window_id, cx, kind, source);
+        }
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let conv = store.conversation();
+        conv.artifact_preview_title().set(title.to_owned());
+        conv.artifact_preview_kind().set(kind.to_owned());
+        conv.artifact_preview_source().set(source.to_owned());
+        conv.artifact_preview_open().set(true);
+        let dialog = session.artifact_preview_dialog;
+        if let Some(overlay_id) = cx.read(session.shell, |s| s.overlay)? {
+            let _ = cx.activate_overlay(Entity::<OverlayHost>::from_stable_id(overlay_id), dialog);
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(super) fn close_artifact_preview(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let dialog_id = session.artifact_preview_dialog.stable_id();
+        if let Some(overlay_id) = cx.read(session.shell, |s| s.overlay)? {
+            let active = cx
+                .world()
+                .overlay_host(overlay_id)
+                .and_then(|state| state.active);
+            if active == Some(dialog_id) {
+                let _ = cx.dismiss_overlay(Entity::<OverlayHost>::from_stable_id(overlay_id));
+            }
+        }
+        self.mark_artifact_preview_closed(window_id, cx)
+    }
+
+    pub(super) fn mark_artifact_preview_closed(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let conv = session.store.conversation();
+        if conv.artifact_preview_open().get_untracked() {
+            conv.artifact_preview_open().set(false);
+            cx.flush_reactive()?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn search_matches_for_entries(
@@ -3734,4 +4562,315 @@ pub(crate) fn interaction_rows_from_requests(
         }
     }
     (ask_rows, plan_rows)
+}
+
+pub(crate) fn extract_approval_rule_scope(
+    tool_name: &str,
+    summary: &str,
+    fallback_pattern: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let tool_lower = tool_name.trim().to_ascii_lowercase();
+    let trimmed_summary = summary.trim();
+    let fallback = fallback_pattern
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let parsed_json = trimmed_summary
+        .starts_with('{')
+        .then(|| serde_json::from_str::<serde_json::Value>(trimmed_summary).ok())
+        .flatten();
+
+    let is_shell_tool = matches!(
+        tool_lower.as_str(),
+        "terminal.exec"
+            | "bash"
+            | "shell"
+            | "run_command"
+            | "terminal"
+            | "execute"
+            | "exec"
+            | "cmd"
+            | "powershell"
+    ) || tool_lower.contains("bash")
+        || tool_lower.contains("shell")
+        || tool_lower.contains("command")
+        || tool_lower.contains("terminal")
+        || tool_lower.contains("exec");
+
+    if is_shell_tool {
+        let json_cmd = parsed_json.as_ref().and_then(|val| {
+            val.get("command")
+                .or_else(|| val.get("cmd"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+        let mut line = json_cmd
+            .as_deref()
+            .unwrap_or_else(|| trimmed_summary.lines().next().unwrap_or("").trim())
+            .trim();
+        for prefix in ["执行命令:", "执行命令：", "命令:", "命令：", "Run:", "run:"] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                line = rest.trim();
+                break;
+            }
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let cmd_prefix = if let Some(first) = tokens.first() {
+            let clean_first = first.trim_matches(|c| c == '"' || c == '\'' || c == '`');
+            if clean_first.is_empty() || clean_first.starts_with('{') {
+                None
+            } else if tokens.len() >= 2
+                && matches!(
+                    clean_first.to_ascii_lowercase().as_str(),
+                    "cargo" | "git" | "npm" | "pnpm" | "yarn" | "python" | "python3" | "pytest"
+                        | "go" | "docker" | "kubectl" | "uv" | "pip" | "rustup"
+                )
+            {
+                let second = tokens[1].trim_matches(|c| c == '"' || c == '\'' || c == '`');
+                if !second.is_empty() && !second.starts_with('-') {
+                    Some(format!("{clean_first} {second}"))
+                } else {
+                    Some(clean_first.to_owned())
+                }
+            } else {
+                Some(clean_first.to_owned())
+            }
+        } else {
+            None
+        };
+        return (cmd_prefix.or(fallback), None);
+    }
+
+    let is_file_tool = tool_lower.starts_with("workspace.")
+        || tool_lower == "coding.apply_patch"
+        || matches!(
+            tool_lower.as_str(),
+            "read_file"
+                | "write_file"
+                | "edit_file"
+                | "replace_file_content"
+                | "multi_replace_file_content"
+                | "apply_patch"
+                | "delete_file"
+                | "list_dir"
+                | "search_files"
+                | "find_by_name"
+                | "grep_search"
+                | "glob"
+        )
+        || tool_lower.contains("file")
+        || tool_lower.contains("dir")
+        || tool_lower.contains("path")
+        || tool_lower.contains("patch")
+        || tool_lower.contains("edit")
+        || tool_lower.contains("write")
+        || tool_lower.contains("read");
+
+    if is_file_tool {
+        let mut candidate_path = parsed_json.as_ref().and_then(|val| {
+            [
+                "path",
+                "file_path",
+                "target_path",
+                "new_path",
+                "old_path",
+                "directory",
+                "dir",
+            ]
+            .into_iter()
+            .find_map(|key| val.get(key).and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.replace('\\', "/"))
+        });
+        if candidate_path.is_none() {
+            for raw_tok in trimmed_summary.split_whitespace() {
+                let tok = raw_tok.trim_matches(|c: char| {
+                    matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']')
+                });
+                if tok.is_empty() || tok.starts_with('{') || tok.contains("://") {
+                    continue;
+                }
+                if tok.contains('/') || tok.contains('\\') || tok.contains('.') {
+                    candidate_path = Some(tok.replace('\\', "/"));
+                    break;
+                }
+            }
+        }
+        let glob = candidate_path.map(|path| {
+            let trimmed = path.trim_end_matches('/');
+            if let Some((parent, _file)) = trimmed.rsplit_once('/') {
+                if parent.is_empty() {
+                    trimmed.to_owned()
+                } else {
+                    format!("{parent}/**")
+                }
+            } else {
+                trimmed.to_owned()
+            }
+        });
+        return (None, glob.or(fallback));
+    }
+
+    (fallback, None)
+}
+
+pub(crate) fn parse_unified_diff_to_hunks(raw: &str) -> Vec<DiffHunk> {
+    let mut hunks = Vec::new();
+    let mut current_header: Option<String> = None;
+    let mut current_lines: Vec<DiffLine> = Vec::new();
+    let mut old_line: u32 = 1;
+    let mut new_line: u32 = 1;
+    let mut saw_diff_marker = false;
+
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("@@")
+            && (rest.is_empty() || rest.starts_with(' ') || rest.starts_with('-'))
+        {
+            if let Some(header) = current_header.take()
+                && !current_lines.is_empty()
+            {
+                hunks.push(DiffHunk::new(header, std::mem::take(&mut current_lines)));
+            }
+            saw_diff_marker = true;
+            current_header = Some(line.to_owned());
+            if let Some((old_part, new_part)) = rest.split_once('+') {
+                if let Some(num) = old_part
+                    .trim()
+                    .trim_start_matches('-')
+                    .split(',')
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    old_line = num;
+                }
+                if let Some(num) = new_part
+                    .trim()
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    new_line = num;
+                }
+            }
+            continue;
+        }
+        if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("diff --git ")
+        {
+            saw_diff_marker = true;
+            if current_header.is_none() && !current_lines.is_empty() {
+                current_lines.clear();
+            }
+            if let Some(path) = line.strip_prefix("+++ ").or_else(|| line.strip_prefix("--- ")) {
+                let cleaned = path.trim_start_matches("b/").trim_start_matches("a/").trim();
+                if !cleaned.is_empty() && cleaned != "/dev/null" {
+                    current_header = Some(format!("文件 {cleaned}"));
+                }
+            }
+            continue;
+        }
+        if !saw_diff_marker {
+            continue;
+        }
+        if let Some(added) = line.strip_prefix('+') {
+            if current_header.is_none() {
+                current_header = Some(String::from("变更预览"));
+            }
+            current_lines.push(DiffLine::added(new_line, added));
+            new_line = new_line.saturating_add(1);
+        } else if let Some(removed) = line.strip_prefix('-') {
+            if current_header.is_none() {
+                current_header = Some(String::from("变更预览"));
+            }
+            current_lines.push(DiffLine::removed(old_line, removed));
+            old_line = old_line.saturating_add(1);
+        } else if current_header.is_some() {
+            let ctx = line.strip_prefix(' ').unwrap_or(line);
+            current_lines.push(DiffLine::context(old_line, new_line, ctx));
+            old_line = old_line.saturating_add(1);
+            new_line = new_line.saturating_add(1);
+        }
+    }
+
+    if !current_lines.is_empty() {
+        let header = current_header.unwrap_or_else(|| String::from("变更预览"));
+        hunks.push(DiffHunk::new(header, current_lines));
+    }
+
+    if saw_diff_marker {
+        hunks
+    } else {
+        Vec::new()
+    }
+}
+
+pub(crate) fn build_markdown_export_from_entries(
+    title: &str,
+    entries: &[crate::timeline::TimelineEntryRow],
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# {title}\n\n"));
+    for entry in entries {
+        let heading = match entry.role() {
+            TimelineRole::User => "## 用户",
+            TimelineRole::Reply => "## 助手",
+            TimelineRole::Step(_) | TimelineRole::Group => "### 工具调用",
+        };
+        out.push_str(heading);
+        if !entry.title.trim().is_empty()
+            && !matches!(entry.role(), TimelineRole::User | TimelineRole::Reply)
+        {
+            out.push_str(&format!(" · {}", entry.title.trim()));
+        }
+        out.push_str("\n\n");
+        let body = if !entry.markdown.trim().is_empty() {
+            entry.markdown.trim()
+        } else {
+            entry.detail.trim()
+        };
+        if !body.is_empty() {
+            out.push_str(body);
+            out.push_str("\n\n");
+        }
+    }
+    out
+}
+
+pub(crate) fn write_artifact_preview_file(
+    home: &Path,
+    kind: &str,
+    source: &str,
+) -> Result<PathBuf, DesktopError> {
+    static PREVIEW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let previews_dir = home.join("artifacts").join("previews");
+    std::fs::create_dir_all(&previews_dir).map_err(|err| {
+        DesktopError::Harness(HarnessError::Agent(format!("无法创建预览目录：{err}")))
+    })?;
+    let ext = match kind.trim().to_ascii_lowercase().as_str() {
+        "svg" => "svg",
+        _ => "html",
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = PREVIEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_path = previews_dir.join(format!("preview-{ts}-{seq}.{ext}"));
+    let content = if ext == "svg" {
+        source.to_owned()
+    } else if source.to_ascii_lowercase().contains("<html")
+        || source.to_ascii_lowercase().contains("<!doctype")
+    {
+        source.to_owned()
+    } else {
+        format!(
+            "<!doctype html>\n<html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body>\n{source}\n</body></html>\n"
+        )
+    };
+    std::fs::write(&file_path, content).map_err(|err| {
+        DesktopError::Harness(HarnessError::Agent(format!("无法写入预览文件：{err}")))
+    })?;
+    Ok(file_path)
 }
