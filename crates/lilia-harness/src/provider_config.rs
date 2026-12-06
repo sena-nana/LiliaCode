@@ -540,6 +540,162 @@ pub fn test_provider_connection(
     }
 }
 
+/// Parses model IDs from standard OpenAI (`{ data: [{ id }] }`), Anthropic (`{ data: [{ id }] }`),
+/// or Ollama (`{ models: [{ name | model }] }`) JSON responses.
+pub fn parse_models_response_json(body: &serde_json::Value) -> Vec<String> {
+    let mut ids = std::collections::BTreeSet::new();
+
+    if let Some(items) = body.get("data").and_then(serde_json::Value::as_array) {
+        for item in items {
+            if let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ids.insert(id.to_owned());
+            } else if let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                ids.insert(raw.to_owned());
+            }
+        }
+    }
+
+    if let Some(items) = body.get("models").and_then(serde_json::Value::as_array) {
+        for item in items {
+            if let Some(name) = item
+                .get("name")
+                .or_else(|| item.get("model"))
+                .or_else(|| item.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ids.insert(name.to_owned());
+            } else if let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                ids.insert(raw.to_owned());
+            }
+        }
+    }
+
+    if ids.is_empty()
+        && let Some(items) = body.as_array()
+    {
+        for item in items {
+            if let Some(name) = item
+                .as_str()
+                .or_else(|| {
+                    item.get("id")
+                        .or_else(|| item.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ids.insert(name.to_owned());
+            }
+        }
+    }
+
+    ids.into_iter().collect()
+}
+
+fn ollama_tags_fallback_url(endpoint: &str) -> Option<String> {
+    if !is_local_keyless_endpoint(endpoint) {
+        return None;
+    }
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    let base = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    if base.is_empty() {
+        None
+    } else {
+        Some(format!("{base}/api/tags"))
+    }
+}
+
+/// Discovers available model IDs from `GET {endpoint}/models` (or `/v1/models` for Anthropic,
+/// with automatic `/api/tags` fallback for local Ollama endpoints).
+pub fn list_provider_models(
+    profile: &LiliaProviderProfile,
+    secret_override: Option<&str>,
+) -> Result<Vec<String>, HarnessError> {
+    let resolved_override = secret_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let secret = match resolved_override {
+        Some(value) => Some(value),
+        None => resolve_provider_credential(&profile.credential_key)?,
+    };
+
+    let endpoint = profile.endpoint.trim().trim_end_matches('/');
+    if endpoint.is_empty() {
+        return Err(HarnessError::Agent("接口地址不能为空".into()));
+    }
+
+    let family = profile.protocol_family.to_ascii_lowercase();
+    let is_anthropic = family.starts_with("anthropic");
+    if secret.is_none() && (is_anthropic || !is_local_keyless_endpoint(endpoint)) {
+        return Err(HarnessError::Agent("未配置 API 密钥".into()));
+    }
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|err| HarnessError::Agent(err.to_string()))?;
+
+    let probe_url = if is_anthropic {
+        if endpoint.ends_with("/v1") {
+            format!("{endpoint}/models")
+        } else {
+            format!("{endpoint}/v1/models")
+        }
+    } else {
+        format!("{endpoint}/models")
+    };
+
+    let fetch_models = |url: &str| -> Result<Vec<String>, HarnessError> {
+        let mut req = client.get(url);
+        if is_anthropic {
+            if let Some(key) = secret.as_deref() {
+                req = req
+                    .header("x-api-key", key)
+                    .header("anthropic-version", "2023-06-01");
+            }
+        } else if let Some(key) = secret.as_deref() {
+            req = req.bearer_auth(key);
+        }
+        let response = req
+            .send()
+            .map_err(|err| HarnessError::Agent(format!("获取模型列表失败: {err}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(HarnessError::Agent(format!(
+                "获取模型列表失败 (HTTP {})",
+                status.as_u16()
+            )));
+        }
+        let body: serde_json::Value = response
+            .json()
+            .map_err(|err| HarnessError::Agent(format!("解析模型列表响应失败: {err}")))?;
+        Ok(parse_models_response_json(&body))
+    };
+
+    match fetch_models(&probe_url) {
+        Ok(models) if !models.is_empty() => Ok(models),
+        primary_result => {
+            if !is_anthropic
+                && let Some(tags_url) = ollama_tags_fallback_url(endpoint)
+                && let Ok(models) = fetch_models(&tags_url)
+                && !models.is_empty()
+            {
+                return Ok(models);
+            }
+            primary_result
+        }
+    }
+}
+
 /// Converts a persisted [`LiliaProviderProfile`] into a live [`LiliaProviderConfig`] when
 /// a keychain credential exists, or when an OpenAI-compatible provider targets a loopback endpoint.
 pub fn profile_to_provider_config(
@@ -644,5 +800,87 @@ mod tests {
         };
         let err = save_provider_profile(&paths, bad).expect_err("must reject raw secret");
         assert!(err.to_string().contains("credential_key"));
+    }
+
+    #[test]
+    fn parse_models_response_supports_openai_anthropic_and_ollama_shapes() {
+        let openai = serde_json::json!({
+            "object": "list",
+            "data": [
+                { "id": "gpt-4o" },
+                { "id": "gpt-4o-mini" },
+                { "id": "gpt-4o" }
+            ]
+        });
+        assert_eq!(
+            parse_models_response_json(&openai),
+            vec!["gpt-4o", "gpt-4o-mini"]
+        );
+
+        let anthropic = serde_json::json!({
+            "data": [
+                { "id": "claude-sonnet-4-20250514", "type": "model" },
+                { "id": "claude-3-5-haiku-20241022", "type": "model" }
+            ]
+        });
+        assert_eq!(
+            parse_models_response_json(&anthropic),
+            vec!["claude-3-5-haiku-20241022", "claude-sonnet-4-20250514"]
+        );
+
+        let ollama = serde_json::json!({
+            "models": [
+                { "name": "qwen2.5-coder:14b" },
+                { "model": "llama3.2:latest" }
+            ]
+        });
+        assert_eq!(
+            parse_models_response_json(&ollama),
+            vec!["llama3.2:latest", "qwen2.5-coder:14b"]
+        );
+    }
+
+    #[test]
+    fn list_provider_models_queries_loopback_endpoint_and_falls_back_to_ollama_tags() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /v1/models") {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if req.starts_with("GET /api/tags") {
+                    let body =
+                        r#"{"models":[{"name":"deepseek-r1:8b"},{"name":"qwen2.5-coder:7b"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let profile = LiliaProviderProfile {
+            id: "ollama-local".into(),
+            label: "Ollama".into(),
+            protocol_family: "openai.chat-completions".into(),
+            endpoint: format!("http://{addr}/v1"),
+            model: "qwen2.5-coder:7b".into(),
+            credential_key: String::new(),
+            is_default: false,
+        };
+        let models = list_provider_models(&profile, None).expect("list ollama models");
+        assert_eq!(models, vec!["deepseek-r1:8b", "qwen2.5-coder:7b"]);
+        let _ = server.join();
     }
 }

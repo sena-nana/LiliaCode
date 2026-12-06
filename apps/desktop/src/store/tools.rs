@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use lilia_contracts::{TerminalGridDelta, TerminalGridSnapshot};
 use lilia_harness::{
@@ -109,6 +109,20 @@ pub struct TrajectoryRow {
     pub sequence: u64,
     pub source_kind: String,
     pub summary: String,
+    pub timestamp_label: String,
+    pub offset_ms: u64,
+    pub step_duration_ms: u64,
+    pub step_duration_label: String,
+    pub duration_ratio_bp: u16,
+    pub turn_id: String,
+    pub call_id: String,
+    pub subagent_id: String,
+    pub event_id: String,
+    pub usage_label: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub total_tokens: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -205,10 +219,9 @@ impl BrowserHostRequestRow {
             request.scope.tab_id
         );
         let (kind_label, detail) = match &request.kind {
-            BrowserHostRequestKind::Download { suggested_filename } => (
-                String::from("下载"),
-                format!("文件: {suggested_filename}"),
-            ),
+            BrowserHostRequestKind::Download { suggested_filename } => {
+                (String::from("下载"), format!("文件: {suggested_filename}"))
+            }
             BrowserHostRequestKind::Upload { multiple } => (
                 String::from("上传"),
                 if *multiple {
@@ -233,8 +246,41 @@ impl BrowserHostRequestRow {
     }
 }
 
+pub fn format_duration_compact(ms: u64) -> String {
+    if ms == 0 {
+        String::new()
+    } else if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        let total_secs = ms / 1_000;
+        format!("{}m{:02}s", total_secs / 60, total_secs % 60)
+    }
+}
+
+fn format_trajectory_offset(ts_ms: u64, base_ms: u64) -> String {
+    let delta_ms = ts_ms.saturating_sub(base_ms);
+    if delta_ms < 1_000 {
+        format!("+{delta_ms}ms")
+    } else if delta_ms < 60_000 {
+        format!("+{:.1}s", delta_ms as f64 / 1_000.0)
+    } else {
+        let total_secs = delta_ms / 1_000;
+        format!("+{}m{:02}s", total_secs / 60, total_secs % 60)
+    }
+}
+
 pub fn trajectory_rows_from_view(view: &LiliaTrajectoryView) -> Vec<TrajectoryRow> {
-    let mut rows = Vec::new();
+    let min_ts_ms = view
+        .groups
+        .iter()
+        .flat_map(|g| g.items.iter())
+        .filter_map(|item| item.timestamp_unix_ms)
+        .filter(|&ts| ts > 0)
+        .min();
+
+    let mut staged: Vec<(Option<u64>, TrajectoryRow)> = Vec::new();
     let mut used_sequences = HashSet::new();
     let mut next_fallback = 1_u64;
 
@@ -245,15 +291,97 @@ pub fn trajectory_rows_from_view(view: &LiliaTrajectoryView) -> Vec<TrajectoryRo
                 sequence = sequence.saturating_add(1);
             }
             next_fallback = next_fallback.max(sequence.saturating_add(1));
-            rows.push(TrajectoryRow {
-                sequence,
-                source_kind: group.source_kind.clone(),
-                summary: item.summary.clone(),
-            });
+            let raw_ts = item.timestamp_unix_ms.filter(|&ts| ts > 0);
+            let (offset_ms, timestamp_label) = match (raw_ts, min_ts_ms) {
+                (Some(ts), Some(base)) => {
+                    (ts.saturating_sub(base), format_trajectory_offset(ts, base))
+                }
+                _ => (0, String::new()),
+            };
+            let (input_tokens, output_tokens, cache_read_tokens, total_tokens) = item
+                .usage
+                .as_ref()
+                .map(|u| {
+                    (
+                        u.input_tokens,
+                        u.output_tokens,
+                        u.cache_read_tokens,
+                        u.total_tokens,
+                    )
+                })
+                .unwrap_or((0, 0, 0, 0));
+            let usage_label = item
+                .usage
+                .as_ref()
+                .filter(|u| u.total_tokens > 0 || u.input_tokens > 0 || u.output_tokens > 0)
+                .map(|u| {
+                    if u.cache_read_tokens > 0 {
+                        format!(
+                            "输入 {} / 输出 {} / 缓存命中 {}",
+                            u.input_tokens, u.output_tokens, u.cache_read_tokens
+                        )
+                    } else {
+                        format!("输入 {} / 输出 {}", u.input_tokens, u.output_tokens)
+                    }
+                })
+                .unwrap_or_default();
+            staged.push((
+                raw_ts,
+                TrajectoryRow {
+                    sequence,
+                    source_kind: group.source_kind.clone(),
+                    summary: item.summary.clone(),
+                    timestamp_label,
+                    offset_ms,
+                    step_duration_ms: 0,
+                    step_duration_label: String::new(),
+                    duration_ratio_bp: 0,
+                    turn_id: item.turn_id.clone().unwrap_or_default(),
+                    call_id: item.call_id.clone().unwrap_or_default(),
+                    subagent_id: item.subagent_id.clone().unwrap_or_default(),
+                    event_id: item.event_id.clone().unwrap_or_default(),
+                    usage_label,
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    total_tokens,
+                },
+            ));
         }
     }
 
-    rows.sort_by_key(|row| row.sequence);
+    staged.sort_by_key(|(_, row)| row.sequence);
+
+    let mut prev_ts: Option<u64> = None;
+    let mut max_step_ms: u64 = 0;
+    for (raw_ts, row) in &mut staged {
+        if let Some(ts) = *raw_ts {
+            if let Some(prev) = prev_ts
+                && ts >= prev
+            {
+                let delta = ts - prev;
+                row.step_duration_ms = delta;
+                row.step_duration_label = format_duration_compact(delta);
+                max_step_ms = max_step_ms.max(delta);
+            }
+            prev_ts = Some(ts);
+        }
+    }
+
+    let mut rows: Vec<TrajectoryRow> = staged.into_iter().map(|(_, row)| row).collect();
+    if max_step_ms > 0 {
+        for row in &mut rows {
+            if row.step_duration_ms > 0 {
+                let ratio = row
+                    .step_duration_ms
+                    .saturating_mul(10_000)
+                    .div_ceil(max_step_ms)
+                    .clamp(400, 10_000);
+                row.duration_ratio_bp = ratio as u16;
+            }
+        }
+    }
+
     rows
 }
 
@@ -262,7 +390,14 @@ const MAX_DIFF_FILES: usize = 60;
 const MAX_DIFF_LINES_PER_FILE: usize = 200;
 
 pub fn git_status_entries_from_snapshot(snapshot: &GitStatusSnapshot) -> Vec<GitStatusEntryRow> {
+    git_status_entries_from_snapshot_with_truncated(snapshot).0
+}
+
+pub fn git_status_entries_from_snapshot_with_truncated(
+    snapshot: &GitStatusSnapshot,
+) -> (Vec<GitStatusEntryRow>, bool) {
     let mut entries = Vec::new();
+    let mut truncated = false;
     for (bucket, paths) in [
         ("Staged", &snapshot.staged),
         ("Unstaged", &snapshot.unstaged),
@@ -275,7 +410,8 @@ pub fn git_status_entries_from_snapshot(snapshot: &GitStatusSnapshot) -> Vec<Git
         };
         for path in paths {
             if entries.len() >= MAX_GIT_STATUS_ENTRIES {
-                return entries;
+                truncated = true;
+                return (entries, truncated);
             }
             entries.push(GitStatusEntryRow {
                 id: format!("{prefix}:{path}"),
@@ -284,7 +420,7 @@ pub fn git_status_entries_from_snapshot(snapshot: &GitStatusSnapshot) -> Vec<Git
             });
         }
     }
-    entries
+    (entries, truncated)
 }
 
 pub fn git_status_summary_text(snapshot: &GitStatusSnapshot) -> String {
@@ -301,7 +437,13 @@ pub fn git_status_summary_text(snapshot: &GitStatusSnapshot) -> String {
 }
 
 pub fn diff_file_rows_from_result(diff: &GitDiffResult) -> Vec<DiffFileRow> {
-    diff.files
+    diff_file_rows_from_result_with_truncated(diff).0
+}
+
+pub fn diff_file_rows_from_result_with_truncated(diff: &GitDiffResult) -> (Vec<DiffFileRow>, bool) {
+    let mut truncated = diff.files.len() > MAX_DIFF_FILES;
+    let rows = diff
+        .files
         .iter()
         .take(MAX_DIFF_FILES)
         .map(|file| {
@@ -309,7 +451,11 @@ pub fn diff_file_rows_from_result(diff: &GitDiffResult) -> Vec<DiffFileRow> {
             let mut hunks = Vec::new();
             for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
                 if remaining_lines == 0 {
+                    truncated = true;
                     break;
+                }
+                if hunk.lines.len() > remaining_lines {
+                    truncated = true;
                 }
                 let take_count = hunk.lines.len().min(remaining_lines);
                 remaining_lines -= take_count;
@@ -345,13 +491,107 @@ pub fn diff_file_rows_from_result(diff: &GitDiffResult) -> Vec<DiffFileRow> {
                 hunks,
             }
         })
-        .collect()
+        .collect();
+    (rows, truncated)
+}
+
+fn format_terminal_command_from_input(input: &serde_json::Value) -> Option<String> {
+    let obj = input.as_object()?;
+    let cmd_str = if let Some(program) = obj
+        .get("program")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let args: Vec<&str> = obj
+            .get("args")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if args.is_empty() {
+            program.to_owned()
+        } else {
+            format!("{program} {}", args.join(" "))
+        }
+    } else {
+        let command = obj
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        command.to_owned()
+    };
+
+    let cwd = obj
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".");
+    Some(match cwd {
+        Some(dir) => format!("[{dir}] {cmd_str}"),
+        None => cmd_str,
+    })
+}
+
+fn extract_terminal_commands_by_call_id(messages: &[AgentMessage]) -> HashMap<String, String> {
+    let mut commands = HashMap::new();
+    for message in messages {
+        if message.role != AgentRole::Assistant {
+            continue;
+        }
+        let Some(calls) = message
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.get("tool_calls"))
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        for call in calls {
+            let call_id = call
+                .get("call_id")
+                .or_else(|| call.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let name = call
+                .get("name")
+                .or_else(|| call.get("function").and_then(|f| f.get("name")))
+                .and_then(serde_json::Value::as_str);
+            if name.is_some_and(|n| n != "terminal.exec") {
+                continue;
+            }
+            let Some(cid) = call_id else {
+                continue;
+            };
+            let input_val = call.get("input").cloned().or_else(|| {
+                call.get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(|args| match args {
+                        serde_json::Value::String(s) => serde_json::from_str(s).ok(),
+                        other => Some(other.clone()),
+                    })
+            });
+            if let Some(cmd) = input_val
+                .as_ref()
+                .and_then(format_terminal_command_from_input)
+            {
+                commands.insert(cid.to_owned(), cmd);
+            }
+        }
+    }
+    commands
 }
 
 pub fn terminal_rows_from_task(
     messages: &[AgentMessage],
     trajectory_view: Option<&LiliaTrajectoryView>,
 ) -> Vec<TerminalRecordRow> {
+    let commands_by_call_id = extract_terminal_commands_by_call_id(messages);
     let mut rows = Vec::new();
     let mut seen_calls = 0usize;
 
@@ -380,12 +620,22 @@ pub fn terminal_rows_from_task(
         }
 
         seen_calls += 1;
-        let call_summary = message
+        let call_id = message
             .metadata
             .as_ref()
             .and_then(|meta| meta.get("call_id"))
             .and_then(serde_json::Value::as_str)
-            .map(|call_id| format!("terminal.exec ({call_id})"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let call_summary = call_id
+            .and_then(|cid| commands_by_call_id.get(cid).cloned())
+            .or_else(|| {
+                message
+                    .metadata
+                    .as_ref()
+                    .and_then(format_terminal_command_from_input)
+            })
+            .or_else(|| call_id.map(|cid| format!("terminal.exec ({cid})")))
             .unwrap_or_else(|| format!("terminal.exec #{seen_calls}"));
 
         if let Some(json_out) = parsed_json.filter(|_| looks_like_terminal_json) {
@@ -498,17 +748,26 @@ pub fn browser_host_request_rows_from_requests(
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct ToolsStore {
     pub workspace_files: Vec<WorkspaceFileEntryRow>,
+    pub workspace_files_truncated: bool,
     pub selected_file_path: String,
     pub selected_file_content: String,
     pub selected_file_truncated: bool,
     pub selected_file_dirty: bool,
     pub selected_file_readonly: bool,
     pub selected_file_language: String,
+    pub selected_dir_path: String,
     pub new_file_form_open: bool,
     pub draft_new_file_path: String,
+    pub new_dir_form_open: bool,
+    pub draft_new_dir_path: String,
+    pub rename_path_target: String,
+    pub draft_rename_path: String,
     pub lsp_diagnostics: Vec<LspDiagnosticRow>,
     pub git_is_repo: bool,
     pub git_branch: String,
+    pub git_branches: Vec<String>,
+    pub new_branch_form_open: bool,
+    pub draft_new_branch_name: String,
     pub git_status_summary: String,
     pub git_diff_truncated: bool,
     pub git_entries: Vec<GitStatusEntryRow>,
@@ -516,6 +775,10 @@ pub struct ToolsStore {
     pub diff_view_staged: bool,
     pub staged_diff_truncated: bool,
     pub staged_diff_files: Vec<DiffFileRow>,
+    pub untracked_preview_path: String,
+    pub untracked_preview_lines: Vec<String>,
+    pub untracked_preview_binary: bool,
+    pub untracked_preview_truncated: bool,
     pub draft_commit_message: String,
     pub terminal_records: Vec<TerminalRecordRow>,
     pub terminal_subtab: String,
@@ -529,13 +792,15 @@ pub struct ToolsStore {
     pub live_terminal_stderr: String,
     pub live_terminal_elapsed_ms: u64,
     pub browser_available: bool,
+    pub browser_visible_window: bool,
+    pub browser_visible_window_busy: bool,
     pub browser_tabs: Vec<BrowserTabRow>,
     pub browser_host_requests: Vec<BrowserHostRequestRow>,
     pub browser_address_input: String,
     pub active_browser_tab_key: String,
     pub browser_page_excerpt: String,
     pub browser_viewport_slot: String,
-    pub browser_viewport_size: Option<(u32, u32)>,
+    pub browser_viewport_size: Option<[u32; 2]>,
     pub browser_image_preview_open: bool,
     pub browser_click_target: String,
     pub browser_type_target: String,
@@ -551,17 +816,26 @@ impl ToolsStore {
     pub fn initial(git_status_summary: String) -> Self {
         Self {
             workspace_files: Vec::new(),
+            workspace_files_truncated: false,
             selected_file_path: String::new(),
             selected_file_content: String::new(),
             selected_file_truncated: false,
             selected_file_dirty: false,
             selected_file_readonly: false,
             selected_file_language: String::new(),
+            selected_dir_path: String::new(),
             new_file_form_open: false,
             draft_new_file_path: String::new(),
+            new_dir_form_open: false,
+            draft_new_dir_path: String::new(),
+            rename_path_target: String::new(),
+            draft_rename_path: String::new(),
             lsp_diagnostics: Vec::new(),
             git_is_repo: false,
             git_branch: String::new(),
+            git_branches: Vec::new(),
+            new_branch_form_open: false,
+            draft_new_branch_name: String::new(),
             git_status_summary,
             git_diff_truncated: false,
             git_entries: Vec::new(),
@@ -569,6 +843,10 @@ impl ToolsStore {
             diff_view_staged: false,
             staged_diff_truncated: false,
             staged_diff_files: Vec::new(),
+            untracked_preview_path: String::new(),
+            untracked_preview_lines: Vec::new(),
+            untracked_preview_binary: false,
+            untracked_preview_truncated: false,
             draft_commit_message: String::new(),
             terminal_records: Vec::new(),
             terminal_subtab: String::from("interactive"),
@@ -582,6 +860,8 @@ impl ToolsStore {
             live_terminal_stderr: String::new(),
             live_terminal_elapsed_ms: 0,
             browser_available: false,
+            browser_visible_window: false,
+            browser_visible_window_busy: false,
             browser_tabs: Vec::new(),
             browser_host_requests: Vec::new(),
             browser_address_input: String::from("https://"),
@@ -649,4 +929,178 @@ pub fn terminal_snapshot_plain_text(snapshot: &TerminalGridSnapshot) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lilia_harness::{DiffFile, DiffHunk};
+    use serde_json::json;
+
+    #[test]
+    fn terminal_rows_extract_command_from_assistant_tool_calls() {
+        let messages = vec![
+            AgentMessage {
+                role: AgentRole::Assistant,
+                content: String::new(),
+                name: None,
+                metadata: Some(json!({
+                    "tool_calls": [
+                        {
+                            "call_id": "call-42",
+                            "name": "terminal.exec",
+                            "input": {
+                                "program": "cargo",
+                                "args": ["test", "--locked"],
+                                "cwd": "apps/desktop"
+                            }
+                        }
+                    ]
+                })),
+                parts: Vec::new(),
+            },
+            AgentMessage {
+                role: AgentRole::Tool,
+                content: json!({
+                    "exit_code": 0,
+                    "timed_out": false,
+                    "truncated": false,
+                    "stdout": "ok",
+                    "stderr": "",
+                    "duration_ms": 120
+                })
+                .to_string(),
+                name: Some(String::from("terminal.exec")),
+                metadata: Some(json!({ "call_id": "call-42" })),
+                parts: Vec::new(),
+            },
+        ];
+
+        let rows = terminal_rows_from_task(&messages, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].call_summary, "[apps/desktop] cargo test --locked");
+        assert_eq!(rows[0].exit_label, "exit 0");
+        assert!(!rows[0].is_error);
+    }
+
+    #[test]
+    fn git_status_and_diff_truncation_flags_are_reported_honestly() {
+        let mut snapshot = GitStatusSnapshot {
+            is_git_repo: true,
+            branch: Some(String::from("main")),
+            staged: Vec::new(),
+            unstaged: Vec::new(),
+            untracked: Vec::new(),
+        };
+        for i in 0..(MAX_GIT_STATUS_ENTRIES + 5) {
+            snapshot.untracked.push(format!("file_{i}.txt"));
+        }
+        let (entries, entries_truncated) =
+            git_status_entries_from_snapshot_with_truncated(&snapshot);
+        assert_eq!(entries.len(), MAX_GIT_STATUS_ENTRIES);
+        assert!(entries_truncated);
+
+        let lines = (0..(MAX_DIFF_LINES_PER_FILE + 10))
+            .map(|i| DiffLine::Added(format!("line {i}")))
+            .collect();
+        let diff = GitDiffResult {
+            is_git_repo: true,
+            raw_diff: String::new(),
+            truncated: false,
+            files: vec![DiffFile {
+                old_path: None,
+                new_path: Some(String::from("big.rs")),
+                path: String::from("big.rs"),
+                is_binary: false,
+                hunks: vec![DiffHunk {
+                    header: String::from("@@ -0,0 +1,210 @@"),
+                    old_start: 0,
+                    old_lines: 0,
+                    new_start: 1,
+                    new_lines: MAX_DIFF_LINES_PER_FILE + 10,
+                    lines,
+                }],
+            }],
+        };
+        let (diff_rows, diff_truncated) = diff_file_rows_from_result_with_truncated(&diff);
+        assert_eq!(diff_rows.len(), 1);
+        assert_eq!(diff_rows[0].hunks[0].lines.len(), MAX_DIFF_LINES_PER_FILE);
+        assert!(diff_truncated);
+    }
+
+    #[test]
+    fn trajectory_rows_compute_offsets_step_durations_and_ratios() {
+        let raw = json!({
+            "session_id": "sess-test",
+            "total_events": 3,
+            "last_sequence": 3,
+            "groups": [
+                {
+                    "source_kind": "model",
+                    "items": [
+                        {
+                            "sequence": 1,
+                            "summary": "first prompt",
+                            "timestamp_unix_ms": 1_000,
+                            "turn_id": "turn-1",
+                            "usage": {
+                                "input_tokens": 200,
+                                "output_tokens": 50,
+                                "cache_read_tokens": 100,
+                                "total_tokens": 250
+                            }
+                        },
+                        {
+                            "sequence": 3,
+                            "summary": "final reply",
+                            "timestamp_unix_ms": 3_400,
+                            "turn_id": "turn-1",
+                            "usage": {
+                                "input_tokens": 100,
+                                "output_tokens": 100,
+                                "cache_read_tokens": 0,
+                                "total_tokens": 200
+                            }
+                        }
+                    ]
+                },
+                {
+                    "source_kind": "tool",
+                    "items": [
+                        {
+                            "sequence": 2,
+                            "summary": "tool call",
+                            "timestamp_unix_ms": 1_400,
+                            "turn_id": "turn-1",
+                            "call_id": "call-1"
+                        }
+                    ]
+                }
+            ],
+            "pending_approvals": [],
+            "metrics": lilia_harness::TrajectoryMetrics::default()
+        });
+        let view: LiliaTrajectoryView = serde_json::from_value(raw).expect("parse trajectory view");
+        let rows = trajectory_rows_from_view(&view);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].sequence, 1);
+        assert_eq!(rows[0].timestamp_label, "+0ms");
+        assert_eq!(rows[0].step_duration_ms, 0);
+        assert_eq!(rows[0].duration_ratio_bp, 0);
+        assert_eq!(rows[0].input_tokens, 200);
+        assert_eq!(rows[0].output_tokens, 50);
+        assert_eq!(rows[0].cache_read_tokens, 100);
+
+        assert_eq!(rows[1].sequence, 2);
+        assert_eq!(rows[1].timestamp_label, "+400ms");
+        assert_eq!(rows[1].step_duration_ms, 400);
+        assert_eq!(rows[1].step_duration_label, "400ms");
+        assert_eq!(rows[1].duration_ratio_bp, 2_000);
+
+        assert_eq!(rows[2].sequence, 3);
+        assert_eq!(rows[2].timestamp_label, "+2.4s");
+        assert_eq!(rows[2].step_duration_ms, 2_000);
+        assert_eq!(rows[2].step_duration_label, "2.0s");
+        assert_eq!(rows[2].duration_ratio_bp, 10_000);
+    }
 }

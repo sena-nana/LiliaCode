@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use lilia_contracts::{
-    AgentSessionRef, ProjectionEventId, TaskId, TimelineProjectionEvent,
-    normalize_timeline_status, sanitize_timeline_payload, timeline_action_kind_for_event,
-    timeline_contract, truncate_timeline_text,
+    AgentSessionRef, ProjectionEventId, TaskId, TimelineProjectionEvent, normalize_timeline_status,
+    sanitize_timeline_payload, timeline_action_kind_for_event, timeline_contract,
+    truncate_timeline_text,
 };
 use mutsuki_agent_contracts::{AgentMessage, AgentRole};
 use serde_json::{Map, Value as JsonValue, json};
@@ -587,7 +587,8 @@ fn build_step_projection(args: StepProjectionArgs<'_>) -> TimelineProjectionEven
         kind: contract_kind.to_owned(),
         status: normalize_timeline_status(args.raw_status),
         title: truncate_timeline_text(args.kind.label(), limits.title),
-        summary: (!args.detail.is_empty()).then(|| truncate_timeline_text(&args.detail, limits.summary)),
+        summary: (!args.detail.is_empty())
+            .then(|| truncate_timeline_text(&args.detail, limits.summary)),
         payload: sanitize_timeline_payload(JsonValue::Object(payload)),
         projected: args.projected,
     }
@@ -792,18 +793,19 @@ fn build_step_detail_and_markdown(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| first.summary.trim());
 
-    let detail_raw =
-        if let Some(src) = source_id.filter(|s| !s.is_empty() && kind == TimelineStepKind::Context) {
-            if primary.is_empty() {
-                src.to_owned()
-            } else {
-                format!("{src} · {primary}")
-            }
-        } else if primary.is_empty() {
-            first.turn_id.unwrap_or_default().to_owned()
+    let detail_raw = if let Some(src) =
+        source_id.filter(|s| !s.is_empty() && kind == TimelineStepKind::Context)
+    {
+        if primary.is_empty() {
+            src.to_owned()
         } else {
-            primary.to_owned()
-        };
+            format!("{src} · {primary}")
+        }
+    } else if primary.is_empty() {
+        first.turn_id.unwrap_or_default().to_owned()
+    } else {
+        primary.to_owned()
+    };
 
     let detail = single_line_summary(&detail_raw, limits.tiny);
 
@@ -829,9 +831,7 @@ fn build_step_detail_and_markdown(
         } else {
             format!("{call_line}\n\n{done_text}")
         }
-    } else if primary.contains('\n')
-        || primary.chars().count() > limits.tiny
-        || source_id.is_some()
+    } else if primary.contains('\n') || primary.chars().count() > limits.tiny || source_id.is_some()
     {
         primary.to_owned()
     } else if let Some(sub_id) = first.subagent_id.filter(|s| !s.is_empty()) {
@@ -902,6 +902,7 @@ mod tests {
                     turn_id: "t1".into(),
                     text: "workspace rules".into(),
                     provenance: ContextProvenance::new("p", "workspace", "AGENTS.md", "1"),
+                    placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
                 },
             },
             AgentEventEnvelope {
@@ -943,12 +944,8 @@ mod tests {
             AgentMessage::user("Check files"),
             AgentMessage::assistant("Done"),
         ];
-        let projected = project_trajectory_to_timeline_events(
-            &task_id,
-            &session,
-            &messages,
-            Some(&view),
-        );
+        let projected =
+            project_trajectory_to_timeline_events(&task_id, &session, &messages, Some(&view));
 
         assert_eq!(projected.len(), 4);
         assert_eq!(projected[0].kind, "user_message");

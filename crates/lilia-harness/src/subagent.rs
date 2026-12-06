@@ -1,16 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use lilia_plugin_coding::{git_diff_bounded, git_status, git_worktree_add, git_worktree_remove};
 use lilia_plugin_terminal::TerminalExecutionTracker;
+use lilia_plugin_workspace::{WorkspaceResolver, WorkspaceSandbox};
 use mutsuki_agent_bundle::{AgentLoop, ModelGateway, SessionStore, ToolRegistry};
 use mutsuki_agent_contracts::{
     AgentError, AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentMessage,
     AgentModelGenerateRequest, AgentPermissionMode, AgentRole, AgentRuntimeProfile,
     AgentSessionAppendRequest, AgentSessionCreateRequest, AgentSessionGetRequest,
-    AgentToolDescriptor, AgentToolExecuteRequest, AgentToolListRequest, AgentToolResultMetadata,
-    AgentUsage, DelegationBudget, DelegationScope, SubAgentRunStatus, SubAgentStatusUpdate,
+    AgentToolApproval, AgentToolDescriptor, AgentToolExecuteRequest, AgentToolListRequest,
+    AgentToolResultMetadata, AgentUsage, DelegationBudget, DelegationScope, PermissionDecision,
+    PermissionDecisionKind, PermissionRequest, SubAgentRunStatus, SubAgentStatusUpdate,
     ToolSideEffect, ToolTargetPayloadMode,
 };
 use mutsuki_agent_sdk::{
@@ -45,6 +49,43 @@ const DEFAULT_SUBAGENT_MAX_STEPS: u32 = 6;
 const MAX_SUBAGENT_STEPS: u32 = 12;
 const MAX_PARALLEL_SUBAGENTS: usize = 8;
 const CHILD_SESSION_PREFIX: &str = "sess-subagent-";
+const MAX_WORKTREE_DIFF_EXCERPT_BYTES: usize = 4 * 1024;
+
+/// Thread-safe per-session workspace root overrides (used by Git worktree-isolated subagents).
+#[derive(Clone, Debug, Default)]
+pub struct SessionWorkspaceOverrides {
+    overrides: Arc<RwLock<HashMap<String, PathBuf>>>,
+}
+
+impl SessionWorkspaceOverrides {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&self, session_id: impl Into<String>, path: PathBuf) {
+        let key = session_id.into();
+        if key.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.overrides.write() {
+            guard.insert(key, path);
+        }
+    }
+
+    pub fn unregister(&self, session_id: &str) -> Option<PathBuf> {
+        self.overrides
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.remove(session_id))
+    }
+
+    pub fn resolve(&self, session_id: &str) -> Option<PathBuf> {
+        self.overrides
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(session_id).cloned())
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SubagentToolProtocol;
@@ -63,7 +104,7 @@ pub enum SubagentExecutionMode {
     Parallel,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentTaskSpec {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,9 +119,11 @@ pub struct SubagentTaskSpec {
     pub read_only: bool,
     #[serde(default)]
     pub inherit_conversation: bool,
+    #[serde(default)]
+    pub isolate_worktree: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentSpawnRequest {
     #[serde(default)]
     pub mode: SubagentExecutionMode,
@@ -100,6 +143,8 @@ pub struct SubagentSpawnRequest {
     pub read_only: bool,
     #[serde(default)]
     pub inherit_conversation: bool,
+    #[serde(default)]
+    pub isolate_worktree: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +157,10 @@ pub struct SubagentRunOutcome {
     pub output: String,
     pub effective_budget: DelegationBudget,
     pub effective_scope: DelegationScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_diff_summary: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,7 +291,8 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                                 "max_steps": { "type": "integer", "minimum": 1, "maximum": 12 },
                                 "max_total_tokens": { "type": "integer", "minimum": 1 },
                                 "read_only": { "type": "boolean" },
-                                "inherit_conversation": { "type": "boolean" }
+                                "inherit_conversation": { "type": "boolean" },
+                                "isolate_worktree": { "type": "boolean", "description": "Run this child inside a dedicated Git worktree" }
                             }
                         }
                     },
@@ -250,7 +300,8 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                     "max_steps": { "type": "integer", "minimum": 1, "maximum": 12 },
                     "max_total_tokens": { "type": "integer", "minimum": 1 },
                     "read_only": { "type": "boolean" },
-                    "inherit_conversation": { "type": "boolean" }
+                    "inherit_conversation": { "type": "boolean" },
+                    "isolate_worktree": { "type": "boolean", "description": "Run child subagents inside dedicated Git worktrees" }
                 }
             }),
         ),
@@ -346,6 +397,11 @@ pub struct SubagentManager {
     pending_parent_events: Mutex<BTreeMap<String, Vec<PendingParentStatus>>>,
     parent_sessions: Arc<RwLock<HashMap<String, String>>>,
     tool_hook: Option<Arc<dyn SubagentToolHook>>,
+    lilia_home: Option<PathBuf>,
+    workspace_root: Option<PathBuf>,
+    workspace_resolver: Option<Arc<dyn WorkspaceResolver>>,
+    session_workspace_overrides: SessionWorkspaceOverrides,
+    worktree_git_lock: Arc<Mutex<()>>,
 }
 
 impl SubagentManager {
@@ -374,6 +430,11 @@ impl SubagentManager {
             pending_parent_events: Mutex::new(BTreeMap::new()),
             parent_sessions: Arc::new(RwLock::new(HashMap::new())),
             tool_hook: None,
+            lilia_home: None,
+            workspace_root: None,
+            workspace_resolver: None,
+            session_workspace_overrides: SessionWorkspaceOverrides::new(),
+            worktree_git_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -388,6 +449,37 @@ impl SubagentManager {
     pub fn with_tool_hook(mut self, tool_hook: Arc<dyn SubagentToolHook>) -> Self {
         self.tool_hook = Some(tool_hook);
         self
+    }
+
+    pub fn with_lilia_home(mut self, lilia_home: PathBuf) -> Self {
+        self.lilia_home = Some(lilia_home);
+        self
+    }
+
+    pub fn with_workspace_isolation(
+        mut self,
+        workspace_root: Option<PathBuf>,
+        workspace_resolver: Option<Arc<dyn WorkspaceResolver>>,
+        session_workspace_overrides: SessionWorkspaceOverrides,
+    ) -> Self {
+        self.workspace_root = workspace_root;
+        self.workspace_resolver = workspace_resolver;
+        self.session_workspace_overrides = session_workspace_overrides;
+        self
+    }
+
+    fn resolve_parent_workspace_sandbox(
+        &self,
+        parent_session_id: &str,
+    ) -> Option<WorkspaceSandbox> {
+        if let Some(resolver) = &self.workspace_resolver
+            && let Ok(sandbox) = resolver.resolve_workspace(Some(parent_session_id))
+        {
+            return Some(sandbox);
+        }
+        self.workspace_root
+            .as_deref()
+            .and_then(|root| WorkspaceSandbox::new(root).ok())
     }
 
     pub fn list_for_parent(&self, parent_session_id: &str) -> Vec<SubagentRecord> {
@@ -690,6 +782,7 @@ impl SubagentManager {
                             parent_scope_ref,
                             inherited_ref,
                             defer_parent_persist,
+                            true,
                             spec,
                         )
                     }));
@@ -714,6 +807,7 @@ impl SubagentManager {
                 runs,
             })
         } else {
+            let is_parallel = effective_mode == SubagentExecutionMode::Parallel;
             let mut runs = Vec::with_capacity(task_specs.len());
             for spec in &task_specs {
                 runs.push(self.run_single_child(
@@ -727,6 +821,7 @@ impl SubagentManager {
                     &parent_scope,
                     inherited_summary.as_deref(),
                     defer_parent_persist,
+                    is_parallel,
                     spec,
                 )?);
             }
@@ -750,6 +845,7 @@ impl SubagentManager {
         parent_scope: &DelegationScope,
         inherited_summary: Option<&str>,
         defer_parent_persist: bool,
+        is_parallel: bool,
         spec: &SubagentTaskSpec,
     ) -> Result<SubagentRunOutcome, HarnessError> {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -933,7 +1029,47 @@ impl SubagentManager {
             );
         }
 
-        let (status, summary, output) = self.execute_child_loop(
+        let want_worktree =
+            (is_parallel && !spec.read_only && !parent_plan_mode && write_permitted)
+                || spec.isolate_worktree;
+        let mut worktree_guard: Option<WorktreeIsolationGuard> = None;
+        if want_worktree
+            && let Some(parent_sandbox) = self.resolve_parent_workspace_sandbox(parent_session_id)
+            && git_status(&parent_sandbox)
+                .map(|st| st.is_git_repo)
+                .unwrap_or(false)
+        {
+            let worktrees_root = self
+                .lilia_home
+                .as_ref()
+                .map(|home| home.join("worktrees"))
+                .unwrap_or_else(|| std::env::temp_dir().join("lilia-worktrees"));
+            std::fs::create_dir_all(&worktrees_root)?;
+            let wt_target = worktrees_root.join(&subagent_id);
+            let created = {
+                let _git_guard = self.worktree_git_lock.lock().map_err(|_| {
+                    HarnessError::Runtime("subagent worktree git mutex poisoned".into())
+                })?;
+                git_worktree_add(&parent_sandbox, &wt_target, None).map_err(|err| {
+                    HarnessError::Agent(format!(
+                        "failed creating isolated git worktree for subagent `{subagent_id}`: {err}"
+                    ))
+                })?
+            };
+            self.session_workspace_overrides
+                .register(child_session_id.clone(), created.path.clone());
+            worktree_guard = Some(WorktreeIsolationGuard {
+                parent_sandbox,
+                worktree_path: created.path,
+                child_session_id: child_session_id.clone(),
+                overrides: self.session_workspace_overrides.clone(),
+                git_lock: Arc::clone(&self.worktree_git_lock),
+                preserve: false,
+            });
+        }
+        let isolated_worktree = worktree_guard.is_some();
+
+        let (status, summary, mut output) = self.execute_child_loop(
             &subagent_id,
             &child_session_id,
             &role,
@@ -943,6 +1079,7 @@ impl SubagentManager {
             &child_tool_map,
             child_permission_mode,
             write_permitted,
+            isolated_worktree,
             &effective_budget,
             max_steps,
             &model_name,
@@ -957,6 +1094,25 @@ impl SubagentManager {
         } else {
             status
         };
+
+        let mut worktree_path: Option<String> = None;
+        let mut worktree_diff_summary: Option<String> = None;
+        if let Some(mut guard) = worktree_guard {
+            if already_cancelled || final_status == SubAgentRunStatus::Cancelled {
+                guard.cleanup_now();
+            } else if let Some(diff_summary) = inspect_worktree_changes(&guard.worktree_path) {
+                let preserved = guard.worktree_path.display().to_string();
+                guard.disarm_preserve();
+                if !output.is_empty() {
+                    output.push_str("\n\n");
+                }
+                output.push_str(&diff_summary);
+                worktree_path = Some(preserved);
+                worktree_diff_summary = Some(diff_summary);
+            } else {
+                guard.cleanup_now();
+            }
+        }
 
         if let Ok(mut guard) = self.entries.lock()
             && let Some(entry) = guard.get_mut(&subagent_id)
@@ -990,6 +1146,8 @@ impl SubagentManager {
             output,
             effective_budget,
             effective_scope,
+            worktree_path,
+            worktree_diff_summary,
         })
     }
 
@@ -1005,6 +1163,7 @@ impl SubagentManager {
         child_tool_map: &BTreeMap<String, AgentToolDescriptor>,
         child_permission_mode: AgentPermissionMode,
         write_permitted: bool,
+        isolated_worktree: bool,
         effective_budget: &DelegationBudget,
         max_steps: u32,
         model_name: &str,
@@ -1233,7 +1392,13 @@ impl SubagentManager {
                             Some(err),
                         )
                     }
-                    Some(descriptor) if descriptor.requires_approval => {
+                    Some(descriptor)
+                        if descriptor.requires_approval
+                            && !(isolated_worktree
+                                && write_permitted
+                                && child_permission_mode != AgentPermissionMode::ReadOnly
+                                && descriptor.side_effect == ToolSideEffect::WorkspaceWrite) =>
+                    {
                         let err = AgentError::new(
                             "agent.permission.read_only",
                             format!(
@@ -1309,12 +1474,41 @@ impl SubagentManager {
                                 Some(err),
                             ),
                             Ok(effective_input) => {
+                                let approval = if descriptor.requires_approval
+                                    && isolated_worktree
+                                    && write_permitted
+                                    && child_permission_mode != AgentPermissionMode::ReadOnly
+                                    && descriptor.side_effect == ToolSideEffect::WorkspaceWrite
+                                {
+                                    Some(AgentToolApproval {
+                                        request: PermissionRequest {
+                                            session_id: child_session_id.to_owned(),
+                                            turn_id: turn_id.clone(),
+                                            action_id: tool_call.call_id.clone(),
+                                            tool: tool_call.name.clone(),
+                                            side_effect: descriptor.side_effect,
+                                            summary: format!(
+                                                "Isolated worktree write by subagent `{subagent_id}`"
+                                            ),
+                                            version: 1,
+                                        },
+                                        decision: PermissionDecision {
+                                            session_id: child_session_id.to_owned(),
+                                            turn_id: turn_id.clone(),
+                                            action_id: tool_call.call_id.clone(),
+                                            version: 1,
+                                            decision: PermissionDecisionKind::Approved,
+                                        },
+                                    })
+                                } else {
+                                    None
+                                };
                                 let exec_req = AgentToolExecuteRequest {
                                     call_id: Some(tool_call.call_id.clone()),
                                     name: tool_call.name.clone(),
                                     input: effective_input.clone(),
                                     session_id: Some(child_session_id.to_owned()),
-                                    approval: None,
+                                    approval,
                                     context: None,
                                     permission_mode: child_permission_mode,
                                 };
@@ -1721,6 +1915,7 @@ fn normalize_spawn_tasks(
             }
             task.read_only = task.read_only || request.read_only;
             task.inherit_conversation = task.inherit_conversation || request.inherit_conversation;
+            task.isolate_worktree = task.isolate_worktree || request.isolate_worktree;
             out.push(task);
         }
         return Ok(out);
@@ -1745,7 +1940,77 @@ fn normalize_spawn_tasks(
         max_total_tokens: request.max_total_tokens,
         read_only: request.read_only,
         inherit_conversation: request.inherit_conversation,
+        isolate_worktree: request.isolate_worktree,
     }])
+}
+
+struct WorktreeIsolationGuard {
+    parent_sandbox: WorkspaceSandbox,
+    worktree_path: PathBuf,
+    child_session_id: String,
+    overrides: SessionWorkspaceOverrides,
+    git_lock: Arc<Mutex<()>>,
+    preserve: bool,
+}
+
+impl WorktreeIsolationGuard {
+    fn disarm_preserve(&mut self) {
+        self.overrides.unregister(&self.child_session_id);
+        self.preserve = true;
+    }
+
+    fn cleanup_now(&mut self) {
+        self.overrides.unregister(&self.child_session_id);
+        if !self.preserve {
+            let _guard = self.git_lock.lock().ok();
+            let _ = git_worktree_remove(&self.parent_sandbox, &self.worktree_path, true);
+            self.preserve = true;
+        }
+    }
+}
+
+impl Drop for WorktreeIsolationGuard {
+    fn drop(&mut self) {
+        self.overrides.unregister(&self.child_session_id);
+        if !self.preserve {
+            let _guard = self.git_lock.lock().ok();
+            let _ = git_worktree_remove(&self.parent_sandbox, &self.worktree_path, true);
+        }
+    }
+}
+
+fn inspect_worktree_changes(worktree_path: &std::path::Path) -> Option<String> {
+    let sandbox = WorkspaceSandbox::new(worktree_path).ok()?;
+    let status = git_status(&sandbox).ok()?;
+    let has_changes =
+        !status.staged.is_empty() || !status.unstaged.is_empty() || !status.untracked.is_empty();
+    if !has_changes {
+        return None;
+    }
+
+    let mut lines = vec![format!(
+        "Isolated Git worktree preserved at: {}",
+        worktree_path.display()
+    )];
+    if !status.staged.is_empty() {
+        lines.push(format!("Staged files: {}", status.staged.join(", ")));
+    }
+    if !status.unstaged.is_empty() {
+        lines.push(format!("Modified files: {}", status.unstaged.join(", ")));
+    }
+    if !status.untracked.is_empty() {
+        lines.push(format!("Untracked files: {}", status.untracked.join(", ")));
+    }
+    if let Ok(diff) = git_diff_bounded(&sandbox, MAX_WORKTREE_DIFF_EXCERPT_BYTES)
+        && !diff.raw_diff.trim().is_empty()
+    {
+        lines.push(String::new());
+        lines.push(diff.raw_diff.trim_end().to_owned());
+        if diff.truncated {
+            lines.push("... (diff truncated)".to_owned());
+        }
+    }
+    Some(lines.join("\n"))
 }
 
 fn collect_profile_tools(profile: &AgentRuntimeProfile) -> Vec<String> {

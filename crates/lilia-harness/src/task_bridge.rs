@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lilia_contracts::{
     AgentSessionBinding, AgentSessionRef, BindingId, ExpectedRevision, ProductEntity,
@@ -9,13 +9,19 @@ use lilia_storage::ProductRepository;
 use mutsuki_agent_contracts::{
     AGENT_MESSAGE_CONTEXT_INJECTIONS_META, AgentContentPart, AgentEvent, AgentEventEnvelope,
     AgentEventMeta, AgentMessage, AgentPermissionMode, AgentRole, AgentRunRequest, AgentRunResult,
-    AgentRunStatus, AgentSession, InteractionRequest, InteractionResolution, PermissionDecision,
-    PermissionRequest,
+    AgentRunStatus, AgentSession, ApprovalDenialPolicy, InteractionRequest, InteractionResolution,
+    PermissionDecision, PermissionDecisionKind, PermissionRequest,
 };
+
+const DEFAULT_CODING_MAX_STEPS: u32 = 24;
+const MAX_TRANSIENT_TURN_RETRIES: usize = 2;
+const AUTO_COMPACT_TOKEN_THRESHOLD: u64 = 100_000;
+const MAX_SESSION_AUTO_APPROVAL_ROUNDS: usize = 32;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::HarnessError;
+use crate::checkpoint::{CheckpointRestoreResult, WorkspaceCheckpointSummary};
 use crate::compact::{
     ContextCompactionOptions, ContextCompactionReport, build_compacted_events,
     build_compaction_summary_message, build_deterministic_summary, build_model_compaction_prompt,
@@ -76,8 +82,48 @@ impl<'a> LiliaTaskBridge<'a> {
         if self.is_task_plan_mode(task_id) {
             AgentPermissionMode::ReadOnly
         } else {
-            self.default_permission_mode
+            self.task_permission_mode(task_id)
         }
+    }
+
+    pub fn task_permission_mode(&self, task_id: &TaskId) -> AgentPermissionMode {
+        self.engine
+            .permission_modes()
+            .mode_for(task_id)
+            .unwrap_or(self.default_permission_mode)
+    }
+
+    pub fn set_task_permission_mode(
+        &self,
+        task_id: &TaskId,
+        mode: AgentPermissionMode,
+    ) -> Result<(), HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        self.engine.permission_modes().set_mode(task_id, mode)
+    }
+
+    pub fn allow_tool_for_session(
+        &self,
+        task_id: &TaskId,
+        tool_name: &str,
+    ) -> Result<(), HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        self.engine
+            .permission_modes()
+            .allow_tool_for_session(task_id, tool_name)
+    }
+
+    pub fn session_allowed_tools(&self, task_id: &TaskId) -> Vec<String> {
+        self.engine
+            .permission_modes()
+            .session_allowed_tools(task_id)
+    }
+
+    pub fn clear_session_allowed_tools(&self, task_id: &TaskId) -> Result<(), HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        self.engine
+            .permission_modes()
+            .clear_session_allowed_tools(task_id)
     }
 
     pub fn create_project(
@@ -288,49 +334,283 @@ impl<'a> LiliaTaskBridge<'a> {
         if prompt.trim().is_empty() && parts.is_empty() {
             return Err(HarnessError::Agent("task prompt must not be empty".into()));
         }
-        let session = self.ensure_task_session(task_id)?;
+        let mut session = self.ensure_task_session(task_id)?;
         if !prompt.trim().is_empty() {
             let _ = self.auto_title_task_if_default(task_id, prompt);
         }
-        let mut user_message = AgentMessage::user(prompt).with_parts(parts);
-        let prefix_injections = self.engine.profile_system_injections(&session.profile_id);
-        if !prefix_injections.is_empty()
-            && let Ok(encoded) = serde_json::to_value(prefix_injections)
+        if estimate_messages_tokens(&session.messages) >= AUTO_COMPACT_TOKEN_THRESHOLD
+            && let Ok(report) = self.compact_task_session_with_options(
+                task_id,
+                ContextCompactionOptions {
+                    keep_recent_turns: 2,
+                    max_summary_chars: 4_000,
+                    use_model_summary: false,
+                },
+            )
+            && report.compacted
         {
-            user_message.metadata = Some(serde_json::json!({
-                AGENT_MESSAGE_CONTEXT_INJECTIONS_META: encoded,
-            }));
+            session = self.ensure_task_session(task_id)?;
         }
-        let turn_id = format!("turn-{}", Uuid::new_v4());
-        let session_id = session.session_id.clone();
-        let mut request = AgentRunRequest::new(session.profile_id.clone(), vec![user_message]);
-        request.session_id = Some(session.session_id);
-        request.turn_id = Some(turn_id.clone());
-        request.permission_mode = self.effective_permission_mode_for_task(task_id);
-        request.stream = true;
-        request.provider_hint = self.engine.default_provider_id();
-        request.model = self.engine.effective_model_for_profile(&session.profile_id);
-        match self.engine.run_turn(request) {
-            Ok(result) => {
-                self.sync_task_status_from_run(task_id, &result.status)?;
-                if result.status == AgentRunStatus::Completed {
-                    self.maybe_auto_extract_memories(task_id, prompt, &result);
-                }
-                if is_terminal_run_status(&result.status) {
-                    self.fire_turn_end_hooks(&session_id, &turn_id, &result.status);
-                }
-                Ok(result)
+
+        let permission_mode = self.effective_permission_mode_for_task(task_id);
+        let mut auto_compacted_on_overflow = false;
+
+        loop {
+            let mut user_message = AgentMessage::user(prompt).with_parts(parts.clone());
+            let prefix_injections = self.engine.profile_system_injections(&session.profile_id);
+            if !prefix_injections.is_empty()
+                && let Ok(encoded) = serde_json::to_value(prefix_injections)
+            {
+                user_message.metadata = Some(serde_json::json!({
+                    AGENT_MESSAGE_CONTEXT_INJECTIONS_META: encoded,
+                }));
             }
-            Err(err @ HarnessError::Cancelled { .. }) => {
-                let _ = self.sync_task_status_from_run(task_id, &AgentRunStatus::Cancelled);
-                self.fire_turn_end_hooks(&session_id, &turn_id, &AgentRunStatus::Cancelled);
-                Err(err)
-            }
-            Err(err) => {
-                self.fire_turn_end_hooks(&session_id, &turn_id, &AgentRunStatus::Failed);
-                Err(err)
+            let pre_turn_session_id = session.session_id.clone();
+            let pre_turn_seq = session.next_event_sequence;
+            let profile_id = session.profile_id.clone();
+            let mut active_session_id = pre_turn_session_id.clone();
+            let mut turn_id = format!("turn-{}", Uuid::new_v4());
+
+            let run_outcome = self.execute_turn_with_retry(
+                task_id,
+                &pre_turn_session_id,
+                pre_turn_seq,
+                &profile_id,
+                &mut active_session_id,
+                &mut turn_id,
+                |sid, tid| {
+                    let mut request =
+                        AgentRunRequest::new(profile_id.clone(), vec![user_message.clone()]);
+                    request.session_id = Some(sid.to_owned());
+                    request.turn_id = Some(tid.to_owned());
+                    request.max_steps = DEFAULT_CODING_MAX_STEPS;
+                    request.permission_mode = permission_mode;
+                    request.approval_denial_policy = ApprovalDenialPolicy::ContinueWithToolError;
+                    request.stream = true;
+                    request.provider_hint = self.engine.default_provider_id();
+                    request.model = self.engine.effective_model_for_profile(&profile_id);
+                    request
+                },
+            );
+
+            match run_outcome {
+                Ok(result) => {
+                    let result = self.auto_resolve_session_allowed_approvals(
+                        task_id,
+                        &active_session_id,
+                        &profile_id,
+                        permission_mode,
+                        result,
+                    )?;
+                    self.sync_task_status_from_run(task_id, &result.status)?;
+                    if result.status == AgentRunStatus::Completed {
+                        self.maybe_auto_extract_memories(task_id, prompt, &result);
+                    }
+                    if is_terminal_run_status(&result.status) {
+                        self.fire_turn_end_hooks(&active_session_id, &turn_id, &result.status);
+                    }
+                    return Ok(result);
+                }
+                Err(err @ HarnessError::Cancelled { .. }) => {
+                    let _ = self.sync_task_status_from_run(task_id, &AgentRunStatus::Cancelled);
+                    self.fire_turn_end_hooks(
+                        &active_session_id,
+                        &turn_id,
+                        &AgentRunStatus::Cancelled,
+                    );
+                    return Err(err);
+                }
+                Err(err) => {
+                    if !auto_compacted_on_overflow && is_context_overflow_error(&err) {
+                        // Rewind the failed attempt's emitted UserMessage/TurnState events before
+                        // compacting so neither session.events nor session.messages contains a
+                        // duplicate trailing user turn when we retry on the compacted session.
+                        let _ = self.rewind_task_session_if_advanced(
+                            task_id,
+                            &pre_turn_session_id,
+                            pre_turn_seq,
+                            &profile_id,
+                        );
+                        if let Ok(report) = self.compact_task_session_with_options(
+                            task_id,
+                            ContextCompactionOptions {
+                                keep_recent_turns: 1,
+                                max_summary_chars: 4_000,
+                                use_model_summary: false,
+                            },
+                        ) && report.compacted
+                        {
+                            auto_compacted_on_overflow = true;
+                            session = self.ensure_task_session(task_id)?;
+                            continue;
+                        }
+                    }
+                    self.fire_turn_end_hooks(&active_session_id, &turn_id, &AgentRunStatus::Failed);
+                    return Err(err);
+                }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_turn_with_retry<F>(
+        &self,
+        task_id: &TaskId,
+        pre_turn_session_id: &str,
+        pre_turn_seq: u64,
+        profile_id: &str,
+        active_session_id: &mut String,
+        turn_id: &mut String,
+        mut build_request: F,
+    ) -> Result<AgentRunResult, HarnessError>
+    where
+        F: FnMut(&str, &str) -> AgentRunRequest,
+    {
+        let mut attempt = 0usize;
+        loop {
+            let initial_cancel_gen = self.engine.session_cancel_generation(active_session_id);
+            let request = build_request(active_session_id, turn_id);
+            match self.engine.run_turn(request) {
+                Ok(result) => return Ok(result),
+                Err(err @ HarnessError::Cancelled { .. }) => return Err(err),
+                Err(err) => {
+                    if attempt >= MAX_TRANSIENT_TURN_RETRIES || !is_retryable_turn_error(&err) {
+                        return Err(err);
+                    }
+                    let backoff = transient_retry_backoff(attempt);
+                    if !self.sleep_unless_cancelled(active_session_id, initial_cancel_gen, backoff)
+                    {
+                        return Err(HarnessError::Cancelled {
+                            reason: "agent turn cancelled during retry backoff".into(),
+                            partial_output: None,
+                        });
+                    }
+                    // Rewind the failed attempt's emitted events/messages to `pre_turn_seq`
+                    // so retrying with the same user message never duplicates it in history.
+                    if let Ok(rewound) = self.rewind_task_session_if_advanced(
+                        task_id,
+                        pre_turn_session_id,
+                        pre_turn_seq,
+                        profile_id,
+                    ) {
+                        *active_session_id = rewound.session_id;
+                    }
+                    attempt += 1;
+                    *turn_id = format!("turn-{}", Uuid::new_v4());
+                }
+            }
+        }
+    }
+
+    /// Rewinds `task_id` back to `(source_session_id, pre_turn_seq)` when a failed turn attempt
+    /// already appended events (such as `UserMessage` / `TurnState`) to the active session.
+    fn rewind_task_session_if_advanced(
+        &self,
+        task_id: &TaskId,
+        source_session_id: &str,
+        pre_turn_seq: u64,
+        profile_id: &str,
+    ) -> Result<AgentSession, HarnessError> {
+        let task = self.product_store.get_task(task_id)?;
+        let bindings = self.product_store.list_bindings_for_task(task_id)?;
+        let current_binding = bindings.first();
+        if let Some(binding) = current_binding
+            && let Ok(current) = self.engine.get_session(binding.agent_session.as_str())
+            && current.session_id == source_session_id
+            && current.next_event_sequence <= pre_turn_seq
+        {
+            return Ok(current);
+        }
+
+        let clean_session = if pre_turn_seq == 0 {
+            self.engine
+                .create_session(profile_id, Some(task.title.clone()))?
+        } else {
+            let target_session_id = format!("sess-{}", Uuid::new_v4());
+            self.engine.fork_session_with_profile(
+                source_session_id,
+                &target_session_id,
+                Some(pre_turn_seq),
+                Some(profile_id),
+            )?
+        };
+        let replacement = AgentSessionBinding {
+            binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
+            task_id: task.id,
+            conversation_id: current_binding.and_then(|b| b.conversation_id.clone()),
+            agent_session: AgentSessionRef::new(clean_session.session_id.clone())?,
+            profile_id: Some(clean_session.profile_id.clone()),
+            revision: ProductRevision::INITIAL,
+        };
+        self.product_store.replace_binding_for_task(replacement)?;
+        Ok(clean_session)
+    }
+
+    fn sleep_unless_cancelled(
+        &self,
+        session_id: &str,
+        initial_cancel_gen: u64,
+        total: Duration,
+    ) -> bool {
+        let step = Duration::from_millis(50);
+        let mut slept = Duration::ZERO;
+        while slept < total {
+            if self.engine.session_cancel_generation(session_id) != initial_cancel_gen {
+                return false;
+            }
+            let wait = (total - slept).min(step);
+            std::thread::sleep(wait);
+            slept += wait;
+        }
+        self.engine.session_cancel_generation(session_id) == initial_cancel_gen
+    }
+
+    fn auto_resolve_session_allowed_approvals(
+        &self,
+        task_id: &TaskId,
+        session_id: &str,
+        profile_id: &str,
+        permission_mode: AgentPermissionMode,
+        mut result: AgentRunResult,
+    ) -> Result<AgentRunResult, HarnessError> {
+        if permission_mode == AgentPermissionMode::ReadOnly {
+            return Ok(result);
+        }
+        for _ in 0..MAX_SESSION_AUTO_APPROVAL_ROUNDS {
+            if result.status != AgentRunStatus::WaitingApproval
+                || result.pending_approvals.is_empty()
+            {
+                break;
+            }
+            let all_allowed = result.pending_approvals.iter().all(|req| {
+                self.engine
+                    .permission_modes()
+                    .is_tool_allowed_for_session(task_id, &req.tool)
+            });
+            if !all_allowed {
+                break;
+            }
+            let resume_turn_id = result.pending_approvals[0].turn_id.clone();
+            let decisions: Vec<PermissionDecision> = result
+                .pending_approvals
+                .iter()
+                .map(|req| PermissionDecision {
+                    session_id: req.session_id.clone(),
+                    turn_id: req.turn_id.clone(),
+                    action_id: req.action_id.clone(),
+                    version: req.version,
+                    decision: PermissionDecisionKind::Approved,
+                })
+                .collect();
+            result = self.engine.resolve_approval_with_profile(
+                session_id,
+                profile_id,
+                &resume_turn_id,
+                decisions,
+                permission_mode,
+            )?;
+        }
+        Ok(result)
     }
 
     pub fn run_prepared_turn(
@@ -382,6 +662,7 @@ impl<'a> LiliaTaskBridge<'a> {
             }
         }
         let _ = self.engine.plan_modes().remove_task(task_id);
+        let _ = self.engine.permission_modes().remove_task(task_id);
         Ok(self.product_store.delete_task(task_id)?)
     }
 
@@ -682,6 +963,12 @@ impl<'a> LiliaTaskBridge<'a> {
         if source_plan_mode {
             let _ = self.engine.plan_modes().set_enabled(&new_task.id, true);
         }
+        if let Some(source_perm) = self.engine.permission_modes().mode_for(task_id) {
+            let _ = self
+                .engine
+                .permission_modes()
+                .set_mode(&new_task.id, source_perm);
+        }
         if let Some(session) = forked_session {
             let binding = AgentSessionBinding {
                 binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
@@ -844,6 +1131,13 @@ impl<'a> LiliaTaskBridge<'a> {
             permission_mode,
         ) {
             Ok(result) => {
+                let result = self.auto_resolve_session_allowed_approvals(
+                    task_id,
+                    &session.session_id,
+                    &session.profile_id,
+                    permission_mode,
+                    result,
+                )?;
                 self.sync_task_status_from_run(task_id, &result.status)?;
                 if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
                     self.maybe_auto_extract_memories(task_id, &last_user_prompt, &result);
@@ -924,6 +1218,13 @@ impl<'a> LiliaTaskBridge<'a> {
             permission_mode,
         ) {
             Ok(result) => {
+                let result = self.auto_resolve_session_allowed_approvals(
+                    task_id,
+                    &session.session_id,
+                    &session.profile_id,
+                    permission_mode,
+                    result,
+                )?;
                 self.sync_task_status_from_run(task_id, &result.status)?;
                 if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
                     self.maybe_auto_extract_memories(task_id, &last_user_prompt, &result);
@@ -983,16 +1284,16 @@ impl<'a> LiliaTaskBridge<'a> {
             return Ok(Vec::new());
         };
         let session = self.engine.get_session(binding.agent_session.as_str())?;
-        let trajectory = LiliaTrajectoryView::from_events(
-            binding.agent_session.as_str(),
-            &session.events,
-        );
-        Ok(crate::timeline_projection::project_trajectory_to_timeline_events(
-            task_id,
-            &binding.agent_session,
-            &session.messages,
-            Some(&trajectory),
-        ))
+        let trajectory =
+            LiliaTrajectoryView::from_events(binding.agent_session.as_str(), &session.events);
+        Ok(
+            crate::timeline_projection::project_trajectory_to_timeline_events(
+                task_id,
+                &binding.agent_session,
+                &session.messages,
+                Some(&trajectory),
+            ),
+        )
     }
 
     pub fn task_events(&self, task_id: &TaskId) -> Result<Vec<AgentEventEnvelope>, HarnessError> {
@@ -1046,6 +1347,38 @@ impl<'a> LiliaTaskBridge<'a> {
         let permission_mode = self.effective_permission_mode_for_task(task_id);
         self.engine
             .spawn_subagent(&session.session_id, permission_mode, request)
+    }
+
+    pub fn list_task_checkpoints(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<WorkspaceCheckpointSummary>, HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        let bindings = self.product_store.list_bindings_for_task(task_id)?;
+        let Some(binding) = bindings.first() else {
+            return Ok(Vec::new());
+        };
+        self.engine
+            .list_session_checkpoints(binding.agent_session.as_str())
+    }
+
+    pub fn restore_task_checkpoint(
+        &self,
+        task_id: &TaskId,
+        turn_id: &str,
+    ) -> Result<CheckpointRestoreResult, HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        let bindings = self.product_store.list_bindings_for_task(task_id)?;
+        let binding = bindings.first().ok_or_else(|| {
+            HarnessError::Agent(format!(
+                "task `{}` has no session checkpoints to restore",
+                task_id.as_str()
+            ))
+        })?;
+        let session_id = binding.agent_session.as_str();
+        let sandbox = self.engine.resolve_workspace_sandbox(Some(session_id))?;
+        self.engine
+            .restore_session_checkpoint(session_id, turn_id, &sandbox)
     }
 
     fn maybe_auto_extract_memories(&self, task_id: &TaskId, prompt: &str, result: &AgentRunResult) {
@@ -1103,6 +1436,59 @@ fn is_terminal_run_status(status: &AgentRunStatus) -> bool {
         status,
         AgentRunStatus::Completed | AgentRunStatus::Failed | AgentRunStatus::Cancelled
     )
+}
+
+pub(crate) fn is_retryable_turn_error(err: &HarnessError) -> bool {
+    if err.is_cancelled() {
+        return false;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    if msg.contains("http 401")
+        || msg.contains("http 403")
+        || msg.contains("http 400")
+        || msg.contains("http 404")
+        || msg.contains("http 422")
+        || msg.contains("invalid_request")
+        || msg.contains("provider_unavailable")
+        || msg.contains("credential")
+    {
+        return false;
+    }
+    msg.contains("http 429")
+        || msg.contains("http 500")
+        || msg.contains("http 502")
+        || msg.contains("http 503")
+        || msg.contains("http 504")
+        || msg.contains("http 529")
+        || msg.contains("rate_limited")
+        || msg.contains("ratelimited")
+        || msg.contains("agent.adapter.transport")
+        || msg.contains("agent.adapter.retry_exhausted")
+        || msg.contains("connection reset")
+        || msg.contains("broken pipe")
+}
+
+pub(crate) fn is_context_overflow_error(err: &HarnessError) -> bool {
+    if err.is_cancelled() {
+        return false;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("context_length_exceeded")
+        || msg.contains("maximum context length")
+        || msg.contains("prompt is too long")
+        || msg.contains("input is too long")
+        || msg.contains("too many tokens")
+        || msg.contains("exceeds the context window")
+        || msg.contains("context window")
+        || msg.contains("token limit exceeded")
+        || msg.contains("request too large")
+}
+
+fn transient_retry_backoff(attempt: usize) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(500),
+        _ => Duration::from_millis(1_500),
+    }
 }
 
 fn last_user_prompt_from_session(session: &AgentSession) -> String {

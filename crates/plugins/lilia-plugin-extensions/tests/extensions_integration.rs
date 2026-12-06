@@ -96,9 +96,34 @@ fn skills_auto_discovery_frontmatter_slash_lookup_and_mutsuki_context_provider()
     )
     .unwrap();
 
+    // Additional workspace skill directories: `.claude/skills/` and `.lilia/skills/`
+    let claude_skill = workspace.path().join(".claude/skills/claude-helper");
+    fs::create_dir_all(&claude_skill).unwrap();
+    fs::write(
+        claude_skill.join("SKILL.md"),
+        "---\nname: claude-helper\ndescription: Claude project skill\n---\nUse concise diffs.\n",
+    )
+    .unwrap();
+
+    let lilia_skill = workspace.path().join(".lilia/skills/lilia-helper");
+    fs::create_dir_all(&lilia_skill).unwrap();
+    fs::write(
+        lilia_skill.join("SKILL.md"),
+        "---\nname: lilia-helper\ndescription: Lilia project skill\n---\nRun verify.\n",
+    )
+    .unwrap();
+
     let registry = SkillRegistry::discover(Some(home.path()), Some(workspace.path()))
         .expect("discover skills");
-    assert_eq!(registry.len(), 2);
+    assert_eq!(registry.len(), 4);
+    assert_eq!(
+        registry.get("claude-helper").expect("claude-helper").scope,
+        SkillScope::Workspace
+    );
+    assert_eq!(
+        registry.get("lilia-helper").expect("lilia-helper").scope,
+        SkillScope::Workspace
+    );
 
     let review = registry.get("code-review").expect("code-review present");
     assert_eq!(review.scope, SkillScope::Workspace);
@@ -162,6 +187,7 @@ fn skills_auto_discovery_frontmatter_slash_lookup_and_mutsuki_context_provider()
             "source_version": "3",
             "slash_command": "/code-review inspect diff"
         }),
+        query: None,
     };
     let res = run_single_task(
         &mut runner,
@@ -205,6 +231,7 @@ fn skills_auto_discovery_frontmatter_slash_lookup_and_mutsuki_context_provider()
         turn_id: "turn-1".into(),
         provider_id: SKILLS_CONTEXT_PROVIDER_ID.into(),
         input: serde_json::Value::Null,
+        query: None,
     };
     let empty_res = run_single_task(
         &mut empty_runner,

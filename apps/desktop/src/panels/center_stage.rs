@@ -3,26 +3,25 @@ use std::sync::Arc;
 use lilia_harness::LiliaMode;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, button, callout, dynamic, empty_state, status_badge,
-    text, text_input, when, widget,
+    IntoView, Store, StoreList, StorePath, callout, disclosure_toggle, dynamic, empty_state,
+    entity_ref, signal, status_badge, text, text_input, watch_effect, when, widget,
 };
 use nana_ui::runtime::{
-    ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Checkbox, Chip,
-    ChipDismissed, ControlSize, FormField, Icon, IconGlyph, InteractionRequestCard, JustifySpec,
-    LengthSpec, MenuItemMark, NativeMarkdown, NodeStyle, PopoverPlacement, ScrollAxes, ScrollView,
-    SemanticColorRole, Stack, StatusTone, Text, TextArea, TextChanged, TextCompletion,
-    TextCompletionAccepted, TextCompletionEdit, TextInput, TextSelection, TextSubmitted,
-    ToggleChanged, WhiteSpaceSpec,
+    ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Checkbox, Chip, ControlSize,
+    FormField, Icon, IconButton, IconGlyph, InteractionRequestCard, JustifySpec, LengthSpec,
+    MenuItemMark, NativeMarkdown, NodeStyle, PopoverPlacement, PositionSpec, RichTextEvent,
+    ScrollAxes, ScrollView, SemanticColorRole, Spinner, Stack, StatusTone, Text, TextArea,
+    TextChanged, TextCompletion, TextCompletionAccepted, TextCompletionEdit, TextInput,
+    TextSelection, TextSubmitted, ToggleChanged, UserScroll, WhiteSpaceSpec,
 };
 use nana_ui::theme::{
-    HAIRLINE, RadiusTier, SpacingStep, TextWeight, ThemeToken, TypeRole,
+    HAIRLINE, RadiusTier, SpacingStep, TextWeight, ThemeToken, TypeRole, type_scale,
 };
 use nana_ui::{ButtonKind, CardKind};
 
 use crate::actions::action_id_for_mode;
 use crate::composer::{
-    active_mention_query, format_attachment_size, match_workspace_mentions,
-    matching_slash_commands,
+    active_mention_query, format_attachment_size, match_workspace_mentions, matching_slash_commands,
 };
 use crate::messages::{ConversationMsg, SettingsMsg, ShellMsg};
 use crate::panels::{
@@ -33,15 +32,19 @@ use crate::panels::{
 use crate::store::{
     ApprovalRowStoreFields, AskUserCardRowStoreFields, AskUserOptionRowStoreFields,
     AskUserQuestionRowStoreFields, ComposerAttachmentRowStoreFields, ComposerSkillRow,
-    ConversationStoreStoreFields, PlanReviewCardRowStoreFields, SettingsSection,
-    SettingsStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkbenchTab, WorkspaceFileEntryRow, has_blocking_interaction,
-    mode_label_zh,
+    ConversationStoreStoreFields, PlanReviewCardRowStoreFields, QueuedPromptItemStoreFields,
+    SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields,
+    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, WorkspaceFileEntryRow,
+    has_blocking_interaction, mode_label_zh, permission_mode_label_zh,
 };
 use crate::target_ids::{self, bind_target};
 
 const STREAMING_REPLY_MAX_HEIGHT_PX: f32 = 340.0;
+const STREAMING_REASONING_MAX_HEIGHT_PX: f32 = 140.0;
 const PLAN_PREVIEW_MAX_HEIGHT_PX: f32 = 220.0;
+const ASK_USER_BODY_MAX_HEIGHT_PX: f32 = 280.0;
+const APPROVAL_DETAIL_MAX_HEIGHT_PX: f32 = 120.0;
+const ATTACHMENT_CHIP_LABEL_MAX_WIDTH_PX: f32 = 240.0;
 
 pub fn build_center_stage(store: Store<WorkbenchStore>) -> impl IntoView {
     dynamic(
@@ -62,7 +65,8 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
     let top_stage = dynamic(
         move || {
-            let active_generating = conv.is_generating().get()
+            let active_generating = (conv.is_generating().get()
+                || conv.streaming_handing_off().get())
                 && conv.generating_task_id().get() == shell.active_task_id().get();
             conv.timeline_entries().is_empty() && !active_generating
         },
@@ -125,7 +129,9 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
 }
 
 fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoView {
+    let shell = store.shell();
     let conv = store.conversation();
+    let settings = store.settings();
     let welcome_state = empty_state(move || {
         if let Some(project) = active_project_name(store) {
             Arc::<str>::from(format!("在 {project} 中开始新任务"))
@@ -140,19 +146,75 @@ fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoView {
         } else {
             format!("配置 {active_profile}")
         };
-        Some(format!("{mode} · 输入 @ 引用文件，输入 / 使用命令").into())
+        if shell.providers_initialized().get() && !settings.provider_ready().get() {
+            Some(Arc::<str>::from(format!(
+                "{mode} · 请先配置模型服务后即可开始对话"
+            )))
+        } else {
+            Some(format!("{mode} · 输入 @ 引用文件，输入 / 使用命令").into())
+        }
     });
+
+    let onboarding_cta = when(
+        move || shell.providers_initialized().get() && !settings.provider_ready().get(),
+        move || {
+            bind_target(
+                widget(
+                    Button::new("配置模型服务")
+                        .kind(ButtonKind::Primary)
+                        .size(ControlSize::Small)
+                        .icon(tabler::KEY),
+                )
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SelectSettingsSection(SettingsSection::Providers),
+                    ));
+                }),
+                target_ids::WELCOME_CONFIGURE_PROVIDER,
+            )
+        },
+    );
 
     bind_target(
         widget(
             Stack::column(0.0)
+                .gap_step(SpacingStep::Md)
                 .align(AlignSpec::Center)
                 .width(LengthSpec::Percent(100.0))
                 .min_width(LengthSpec::Px(0.0)),
         ),
         target_ids::TIMELINE,
     )
-    .children(welcome_state)
+    .children((welcome_state, onboarding_cta))
+}
+
+fn dispatch_markdown_event(
+    ev: &RichTextEvent,
+    cx: &mut nana_ui::runtime::ViewContext<'_, NativeMarkdown>,
+) {
+    match ev {
+        RichTextEvent::LinkActivated(url) => {
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                ConversationMsg::ActivateMarkdownLink(url.to_string()),
+            ));
+        }
+        RichTextEvent::ImageActivated(image) => {
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                ConversationMsg::OpenMarkdownImage {
+                    source: image.source.clone(),
+                    alt: image.alt.clone(),
+                },
+            ));
+        }
+        RichTextEvent::DiagramActivated(diagram) => {
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                ConversationMsg::OpenMarkdownDiagram {
+                    source: diagram.source.to_string(),
+                },
+            ));
+        }
+        RichTextEvent::SelectionChanged(_) => {}
+    }
 }
 
 fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -160,10 +222,13 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
     when(
         move || {
-            conv.is_generating().get()
+            (conv.is_generating().get() || conv.streaming_handing_off().get())
                 && conv.generating_task_id().get() == shell.active_task_id().get()
         },
         move || {
+            let reasoning_expanded = signal(false);
+            let stream_at_bottom = signal(true);
+
             let icon_disc = widget(timeline_icon_disc()).children(widget(
                 IconGlyph::new(tabler::SPARKLES)
                     .size_role(TypeRole::Meta)
@@ -183,48 +248,86 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
 
             let status_line = when(
                 move || {
-                    conv.streaming_reply_text().get().trim().is_empty()
+                    conv.is_generating().get()
                         && !conv.streaming_status_label().get().trim().is_empty()
                 },
                 move || {
-                    text(move || conv.streaming_status_label().get())
-                        .foreground(Some(SemanticColorRole::Muted))
+                    widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        widget(
+                            Spinner::new("正在执行")
+                                .label_visible(false)
+                                .size(type_scale::HINT),
+                        ),
+                        text(move || conv.streaming_status_label().get())
+                            .foreground(Some(SemanticColorRole::Muted)),
+                    ))
                 },
             );
 
             let reasoning_block = when(
                 move || !conv.streaming_reasoning_text().get().trim().is_empty(),
                 move || {
+                    let toggle = disclosure_toggle(
+                        move || {
+                            let chars = conv.streaming_reasoning_text().get().chars().count();
+                            Arc::<str>::from(format!("思考过程（{chars} 字）"))
+                        },
+                        move || reasoning_expanded.get(),
+                    )
+                    .on_toggle(move |next| {
+                        reasoning_expanded.set_if_changed(next);
+                    });
+
+                    let reasoning_body = when(
+                        move || reasoning_expanded.get(),
+                        move || {
+                            widget(
+                                ScrollView::new(ScrollAxes::Vertical)
+                                    .label("实时思考过程")
+                                    .follow_end(true)
+                                    .with_layout(|layout| {
+                                        layout.width = Some(LengthSpec::Fill);
+                                        layout.min_width = Some(LengthSpec::Px(0.0));
+                                        layout.min_height = Some(LengthSpec::Px(0.0));
+                                        layout.max_height =
+                                            Some(LengthSpec::Px(STREAMING_REASONING_MAX_HEIGHT_PX));
+                                        layout.allow_shrink = true;
+                                    }),
+                            )
+                            .children(
+                                widget({
+                                    let mut t = Text::new("")
+                                        .role(TypeRole::Hint)
+                                        .color(SemanticColorRole::Muted);
+                                    {
+                                        let layout = t.style.layout_mut();
+                                        layout.width = Some(LengthSpec::Fill);
+                                        layout.white_space = WhiteSpaceSpec::Normal;
+                                    }
+                                    t
+                                })
+                                .value(move || conv.streaming_reasoning_text().get()),
+                            )
+                        },
+                    );
+
                     widget(
                         Stack::column(0.0)
-                            .gap_step(SpacingStep::Xxs)
-                            .padding_step(SpacingStep::Lg, SpacingStep::Md)
+                            .gap_step(SpacingStep::Xs)
+                            .padding_step(SpacingStep::Md, SpacingStep::Sm)
                             .surface(SemanticColorRole::Subtle)
                             .border(SemanticColorRole::BorderSoft, HAIRLINE)
                             .radius(RadiusTier::Sm)
                             .width(LengthSpec::Fill)
                             .min_width(LengthSpec::Px(0.0)),
                     )
-                    .children((
-                        widget(
-                            Text::new("思考过程")
-                                .role(TypeRole::Hint)
-                                .weight(TextWeight::Semibold)
-                                .color(SemanticColorRole::Muted),
-                        ),
-                        widget({
-                            let mut t = Text::new("")
-                                .role(TypeRole::Hint)
-                                .color(SemanticColorRole::Muted);
-                            {
-                                let layout = t.style.layout_mut();
-                                layout.width = Some(LengthSpec::Fill);
-                                layout.white_space = WhiteSpaceSpec::Normal;
-                            }
-                            t
-                        })
-                        .value(move || conv.streaming_reasoning_text().get()),
-                    ))
+                    .children((toggle, reasoning_body))
                 },
             );
 
@@ -239,13 +342,15 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
                     }
                     let initial = conv.streaming_reply_text().get_untracked();
                     let mut last_source = initial.clone();
-                    widget(NativeMarkdown::parse(&initial).style(style)).bind(move |md| {
-                        let next = conv.streaming_reply_text().get();
-                        if next != last_source {
-                            *md = NativeMarkdown::parse(&next).style(md.style.clone());
-                            last_source = next;
-                        }
-                    })
+                    widget(NativeMarkdown::parse(&initial).style(style))
+                        .bind(move |md| {
+                            let next = conv.streaming_reply_text().get();
+                            if next != last_source {
+                                *md = NativeMarkdown::parse(&next).style(md.style.clone());
+                                last_source = next;
+                            }
+                        })
+                        .on_cx(|_, ev: &RichTextEvent, cx| dispatch_markdown_event(ev, cx))
                 },
             );
 
@@ -280,6 +385,12 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
                             layout.allow_shrink = true;
                         }),
                 )
+                .bind(move |sv| {
+                    sv.follow_end = stream_at_bottom.get();
+                })
+                .on(move |ev: &UserScroll| {
+                    stream_at_bottom.set_if_changed(ev.at_end);
+                })
                 .children(stream_inner),
             );
 
@@ -305,6 +416,14 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
 }
 
 fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoView {
+    let shell = store.shell();
+    let at_bottom = signal(true);
+    let scroll_ref = entity_ref::<ScrollView>();
+    let _reset_scroll_on_task = watch_effect(move || {
+        let _ = shell.active_task_id().get();
+        at_bottom.set_if_changed(true);
+    });
+
     let list = store
         .conversation()
         .timeline_entries()
@@ -312,19 +431,60 @@ fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoView {
         .each_virtual(64.0, build_timeline_row)
         .measured()
         .gap(0.0)
-        .scroll_view(vertical_fill_scroll_gutter("对话时间线").follow_end(true))
-        .grow();
+        .within(scroll_ref.node_ref());
+
+    let scroller = widget(vertical_fill_scroll_gutter("对话时间线").follow_end(true))
+        .entity_ref(scroll_ref)
+        .bind(move |sv| {
+            sv.follow_end = at_bottom.get();
+        })
+        .on(move |ev: &UserScroll| {
+            at_bottom.set_if_changed(ev.at_end);
+        })
+        .children(list);
+
+    let jump_bottom = when(
+        move || !at_bottom.get(),
+        move || {
+            let mut btn = Button::new("回到底部")
+                .kind(ButtonKind::Subtle)
+                .size(ControlSize::Small)
+                .icon(tabler::ARROW_DOWN);
+            btn.style = btn
+                .style
+                .clone()
+                .surface(SemanticColorRole::Surface)
+                .border(SemanticColorRole::Border, HAIRLINE)
+                .radius(RadiusTier::Full);
+            widget(Stack::row(0.0).with_layout(|layout| {
+                layout.position = PositionSpec::Absolute;
+                layout.theme.offset_bottom = Some(ThemeToken::Space(SpacingStep::Md).into());
+                layout.theme.offset_right = Some(ThemeToken::Space(SpacingStep::Lg).into());
+                layout.z_index = Some(10);
+            }))
+            .children(bind_target(
+                widget(btn).on(move |_: &Activate| {
+                    at_bottom.set(true);
+                }),
+                target_ids::TIMELINE_JUMP_BOTTOM,
+            ))
+        },
+    );
+
     bind_target(
         widget(
             Stack::fill_column(0.0)
                 .grow(1.0)
                 .shrink(1.0)
                 .min_width(LengthSpec::Px(0.0))
-                .min_height(LengthSpec::Px(0.0)),
+                .min_height(LengthSpec::Px(0.0))
+                .with_layout(|layout| {
+                    layout.position = PositionSpec::Relative;
+                }),
         ),
         target_ids::TIMELINE,
     )
-    .children(list)
+    .children((scroller, jump_bottom))
 }
 
 fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -357,42 +517,128 @@ fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                 .min_width(LengthSpec::Px(0.0)),
                         )
                         .children((
-                            text(item.summary()).foreground(Some(SemanticColorRole::Muted)),
+                            widget(
+                                Text::new("请确认是否允许执行此工具操作")
+                                    .role(TypeRole::Hint)
+                                    .color(SemanticColorRole::Muted),
+                            ),
                             widget(Stack::spacer()),
                             status_badge("等待批准")
                                 .tone(StatusTone::Warning)
                                 .compact(true),
                         ));
 
-                        let deny_btn = bind_target(
-                            button("拒绝").kind(ButtonKind::Subtle).on_cx(
-                                move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::ResolveApproval {
-                                            session_id: item.session_id().get_untracked(),
-                                            turn_id: item.turn_id().get_untracked(),
-                                            action_id: item.action_id().get_untracked(),
-                                            version: item.version().get_untracked(),
-                                            approved: false,
-                                        }));
-                                },
+                        let detail_body = widget(
+                            Stack::column(0.0)
+                                .padding_step(SpacingStep::Md, SpacingStep::Sm)
+                                .surface(SemanticColorRole::Subtle)
+                                .border(SemanticColorRole::BorderSoft, HAIRLINE)
+                                .radius(RadiusTier::Sm)
+                                .width(LengthSpec::Fill)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .children(
+                            widget(
+                                ScrollView::new(ScrollAxes::Vertical)
+                                    .label("审批详情")
+                                    .with_layout(|layout| {
+                                        layout.width = Some(LengthSpec::Fill);
+                                        layout.min_width = Some(LengthSpec::Px(0.0));
+                                        layout.min_height = Some(LengthSpec::Px(0.0));
+                                        layout.max_height =
+                                            Some(LengthSpec::Px(APPROVAL_DETAIL_MAX_HEIGHT_PX));
+                                        layout.allow_shrink = true;
+                                    }),
+                            )
+                            .children(
+                                widget({
+                                    let mut t = Text::new("")
+                                        .role(TypeRole::Hint)
+                                        .color(SemanticColorRole::Text);
+                                    {
+                                        let layout = t.style.layout_mut();
+                                        layout.width = Some(LengthSpec::Fill);
+                                        layout.white_space = WhiteSpaceSpec::Normal;
+                                    }
+                                    t
+                                })
+                                .value(item.summary()),
                             ),
+                        );
+
+                        let deny_btn = bind_target(
+                            widget(
+                                Button::new("拒绝")
+                                    .kind(ButtonKind::Subtle)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ConversationMsg::ResolveApproval {
+                                        session_id: item.session_id().get_untracked(),
+                                        turn_id: item.turn_id().get_untracked(),
+                                        action_id: item.action_id().get_untracked(),
+                                        version: item.version().get_untracked(),
+                                        approved: false,
+                                    },
+                                ));
+                            }),
                             target_ids::approval_deny_target_id(&action_id),
                         );
 
+                        let allow_session_btn = bind_target(
+                            widget(
+                                Button::new("本会话允许")
+                                    .kind(ButtonKind::Subtle)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ConversationMsg::AllowToolForSession {
+                                        session_id: item.session_id().get_untracked(),
+                                        turn_id: item.turn_id().get_untracked(),
+                                        action_id: item.action_id().get_untracked(),
+                                        version: item.version().get_untracked(),
+                                        tool: item.tool().get_untracked(),
+                                    },
+                                ));
+                            }),
+                            target_ids::approval_allow_session_target_id(&action_id),
+                        );
+
                         let approve_btn = bind_target(
-                            button("批准").kind(ButtonKind::Primary).on_cx(
-                                move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::ResolveApproval {
-                                            session_id: item.session_id().get_untracked(),
-                                            turn_id: item.turn_id().get_untracked(),
-                                            action_id: item.action_id().get_untracked(),
-                                            version: item.version().get_untracked(),
-                                            approved: true,
-                                        }));
-                                },
-                            ),
+                            widget(
+                                Button::new("批准")
+                                    .kind(ButtonKind::Primary)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ConversationMsg::ResolveApproval {
+                                        session_id: item.session_id().get_untracked(),
+                                        turn_id: item.turn_id().get_untracked(),
+                                        action_id: item.action_id().get_untracked(),
+                                        version: item.version().get_untracked(),
+                                        approved: true,
+                                    },
+                                ));
+                            }),
                             target_ids::approval_approve_target_id(&action_id),
                         );
+
+                        let actions_bar = widget(
+                            Stack::bar(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .align(AlignSpec::Center)
+                                .justify(JustifySpec::End)
+                                .wrap(true)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .children((
+                            deny_btn,
+                            allow_session_btn,
+                            approve_btn,
+                        ));
 
                         widget(
                             InteractionRequestCard::new(format!("需要审批 · {initial_tool}"))
@@ -405,11 +651,8 @@ fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
                             }
                         })
                         .slot(prompt_view, |card, id| card.prompt(id))
-                        .slot(deny_btn, |mut card, id| {
-                            card.actions.push(id);
-                            card
-                        })
-                        .slot(approve_btn, |mut card, id| {
+                        .slot(detail_body, |card, id| card.body(id))
+                        .slot(actions_bar, |mut card, id| {
                             card.actions.push(id);
                             card
                         })
@@ -522,6 +765,9 @@ fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                                     .style(md.style.clone());
                                                 last_md = next;
                                             }
+                                        })
+                                        .on_cx(|_, ev: &RichTextEvent, cx| {
+                                            dispatch_markdown_event(ev, cx)
                                         }),
                                 ),
                             )
@@ -566,8 +812,10 @@ fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl IntoView {
                         },
                     );
 
+                    let feedback_submit_id = interaction_id.clone();
                     let feedback_input = widget(
-                        FormField::new("计划修改意见").hint("如需调整计划，请输入修改意见"),
+                        FormField::new("计划修改意见")
+                            .hint("如需调整计划，请输入修改意见后按回车提交"),
                     )
                     .control(bind_target(
                         text_input()
@@ -581,52 +829,93 @@ fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                     .unwrap_or_default()
                             })
                             .on_cx(move |_, ev: &TextChanged, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::SetPlanRevisionFeedback {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ConversationMsg::SetPlanRevisionFeedback {
                                         interaction_id: feedback_set_id.clone(),
                                         value: ev.value.to_string(),
-                                    }));
+                                    },
+                                ));
+                            })
+                            .on_cx(move |_, _: &TextSubmitted, cx| {
+                                let has_feedback = conv
+                                    .plan_revision_feedbacks()
+                                    .get_untracked()
+                                    .get(&feedback_submit_id)
+                                    .is_some_and(|value| !value.trim().is_empty());
+                                if has_feedback {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ConversationMsg::RevisePlan {
+                                            interaction_id: feedback_submit_id.clone(),
+                                        },
+                                    ));
+                                }
                             }),
                         target_ids::plan_feedback_target_id(&interaction_id),
                     ));
 
                     let cancel_btn = bind_target(
-                        button("取消").kind(ButtonKind::Text).on_cx(
-                            move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::CancelInteraction {
-                                        interaction_id: cancel_id.clone(),
-                                    }));
-                            },
-                        ),
+                        widget(
+                            Button::new("取消")
+                                .kind(ButtonKind::Text)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ConversationMsg::CancelInteraction {
+                                    interaction_id: cancel_id.clone(),
+                                },
+                            ));
+                        }),
                         target_ids::plan_cancel_target_id(&interaction_id),
                     );
 
                     let revise_btn = bind_target(
-                        button("提交修改意见")
-                            .kind(ButtonKind::Subtle)
-                            .disabled(move || {
-                                conv.plan_revision_feedbacks()
-                                    .get()
-                                    .get(&feedback_disabled_id)
-                                    .is_none_or(|value| value.trim().is_empty())
-                            })
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::RevisePlan {
-                                        interaction_id: revise_id.clone(),
-                                    }));
-                            }),
+                        widget(
+                            Button::new("提交修改意见")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small),
+                        )
+                        .disabled(move || {
+                            conv.plan_revision_feedbacks()
+                                .get()
+                                .get(&feedback_disabled_id)
+                                .is_none_or(|value| value.trim().is_empty())
+                        })
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ConversationMsg::RevisePlan {
+                                    interaction_id: revise_id.clone(),
+                                },
+                            ));
+                        }),
                         target_ids::plan_revise_target_id(&interaction_id),
                     );
 
                     let approve_btn = bind_target(
-                        button("批准并执行").kind(ButtonKind::Primary).on_cx(
-                            move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::ApprovePlan {
-                                        interaction_id: approve_id.clone(),
-                                    }));
-                            },
-                        ),
+                        widget(
+                            Button::new("批准并执行")
+                                .kind(ButtonKind::Primary)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ConversationMsg::ApprovePlan {
+                                    interaction_id: approve_id.clone(),
+                                },
+                            ));
+                        }),
                         target_ids::plan_approve_target_id(&interaction_id),
                     );
+
+                    let actions_bar = widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .align(AlignSpec::Center)
+                            .justify(JustifySpec::End)
+                            .wrap(true)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((cancel_btn, revise_btn, approve_btn));
 
                     let prompt_view = widget(
                         Stack::bar(0.0)
@@ -661,36 +950,31 @@ fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl IntoView {
                             .gap_step(SpacingStep::Sm)
                             .min_width(LengthSpec::Px(0.0)),
                     )
-                    .children((steps_view, plan_md_view, risks_view, feedback_input));
+                    .children((
+                        steps_view,
+                        plan_md_view,
+                        risks_view,
+                        feedback_input,
+                    ));
 
-                    widget(
-                        InteractionRequestCard::new(initial_card_title).kind(CardKind::Outlined),
-                    )
-                    .bind(move |card| {
-                        let next_title = plan.title().get();
-                        let card_title = if next_title.trim().is_empty() {
-                            String::from("待确认计划")
-                        } else {
-                            format!("待确认计划 · {next_title}")
-                        };
-                        if card.title.as_ref() != card_title {
-                            card.title = Arc::from(card_title);
-                        }
-                    })
-                    .slot(prompt_view, |card, id| card.prompt(id))
-                    .slot(body_view, |card, id| card.body(id))
-                    .slot(cancel_btn, |mut card, id| {
-                        card.actions.push(id);
-                        card
-                    })
-                    .slot(revise_btn, |mut card, id| {
-                        card.actions.push(id);
-                        card
-                    })
-                    .slot(approve_btn, |mut card, id| {
-                        card.actions.push(id);
-                        card
-                    })
+                    widget(InteractionRequestCard::new(initial_card_title).kind(CardKind::Outlined))
+                        .bind(move |card| {
+                            let next_title = plan.title().get();
+                            let card_title = if next_title.trim().is_empty() {
+                                String::from("待确认计划")
+                            } else {
+                                format!("待确认计划 · {next_title}")
+                            };
+                            if card.title.as_ref() != card_title {
+                                card.title = Arc::from(card_title);
+                            }
+                        })
+                        .slot(prompt_view, |card, id| card.prompt(id))
+                        .slot(body_view, |card, id| card.body(id))
+                        .slot(actions_bar, |mut card, id| {
+                            card.actions.push(id);
+                            card
+                        })
                 })
                 .container(widget(
                     Stack::column(0.0)
@@ -841,17 +1125,19 @@ fn build_ask_user_section(store: Store<WorkbenchStore>) -> impl IntoView {
                             );
 
                             let free_text_key = format!("{questions_interaction_id}::{q_id}");
+                            let free_text_submit_inter_id = questions_interaction_id.clone();
                             let q_free_input = when(
                                 move || q.allow_free_text().get(),
                                 move || {
                                     let value_key = free_text_key.clone();
                                     let change_key = free_text_key.clone();
+                                    let submit_inter_id = free_text_submit_inter_id.clone();
                                     bind_target(
                                         widget(
                                             TextInput::new("")
                                                 .accessible_name("补充说明或自定义回答"),
                                         )
-                                        .placeholder("输入补充说明或自定义回答...")
+                                        .placeholder("输入补充说明或自定义回答（回车提交）...")
                                         .value(move || {
                                             conv.ask_user_free_texts()
                                                 .get()
@@ -864,6 +1150,15 @@ fn build_ask_user_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                                     key: change_key.clone(),
                                                     value: ev.value.to_string(),
                                                 }));
+                                        })
+                                        .on_cx(move |_, _: &TextSubmitted, cx| {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    ConversationMsg::SubmitAskUser {
+                                                        interaction_id: submit_inter_id.clone(),
+                                                    },
+                                                ),
+                                            );
                                         }),
                                         target_ids::ask_user_free_text_target_id(&free_text_key),
                                     )
@@ -885,41 +1180,78 @@ fn build_ask_user_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                 .min_width(LengthSpec::Px(0.0)),
                         ));
 
+                    let questions_scroll = widget(
+                        ScrollView::new(ScrollAxes::Vertical)
+                            .label("问题列表")
+                            .with_layout(|layout| {
+                                layout.width = Some(LengthSpec::Fill);
+                                layout.min_width = Some(LengthSpec::Px(0.0));
+                                layout.min_height = Some(LengthSpec::Px(0.0));
+                                layout.max_height = Some(LengthSpec::Px(ASK_USER_BODY_MAX_HEIGHT_PX));
+                                layout.allow_shrink = true;
+                            }),
+                    )
+                    .children(questions_col);
+
                     let cancel_btn = bind_target(
-                        button("取消").kind(ButtonKind::Text).on_cx(
-                            move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::CancelInteraction {
-                                        interaction_id: cancel_id.clone(),
-                                    }));
-                            },
-                        ),
+                        widget(
+                            Button::new("取消")
+                                .kind(ButtonKind::Text)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ConversationMsg::CancelInteraction {
+                                    interaction_id: cancel_id.clone(),
+                                },
+                            ));
+                        }),
                         target_ids::ask_user_cancel_target_id(&interaction_id),
                     );
 
                     let submit_btn = bind_target(
-                        button("提交回答")
-                            .kind(ButtonKind::Primary)
-                            .disabled(move || {
-                                let prefix = format!("{submit_disabled_id}::");
-                                let has_selected = conv
-                                    .ask_user_selected()
-                                    .get()
-                                    .iter()
-                                    .any(|s| s.starts_with(&prefix));
-                                let has_free_text = conv
-                                    .ask_user_free_texts()
-                                    .get()
-                                    .iter()
-                                    .any(|(k, v)| k.starts_with(&prefix) && !v.trim().is_empty());
-                                !has_selected && !has_free_text
+                        widget(
+                            Button::new("提交回答")
+                                .kind(ButtonKind::Primary)
+                                .size(ControlSize::Small),
+                        )
+                        .disabled(move || {
+                            let questions = form.questions().get();
+                            if questions.is_empty() {
+                                return true;
+                            }
+                            let selected = conv.ask_user_selected().get();
+                            let free_texts = conv.ask_user_free_texts().get();
+                            !questions.iter().all(|q| {
+                                let opt_prefix = format!("{submit_disabled_id}::{}::", q.id);
+                                let has_opt = selected.iter().any(|s| s.starts_with(&opt_prefix));
+                                let free_key = format!("{submit_disabled_id}::{}", q.id);
+                                let has_free = q.allow_free_text
+                                    && free_texts
+                                        .get(&free_key)
+                                        .is_some_and(|v| !v.trim().is_empty());
+                                has_opt || has_free
                             })
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::SubmitAskUser {
-                                        interaction_id: submit_id.clone(),
-                                    }));
-                            }),
+                        })
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ConversationMsg::SubmitAskUser {
+                                    interaction_id: submit_id.clone(),
+                                },
+                            ));
+                        }),
                         target_ids::ask_user_submit_target_id(&interaction_id),
                     );
+
+                    let actions_bar = widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .align(AlignSpec::Center)
+                            .justify(JustifySpec::End)
+                            .wrap(true)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((cancel_btn, submit_btn));
 
                     widget(InteractionRequestCard::new(prompt_title).kind(CardKind::Outlined))
                         .bind(move |card| {
@@ -934,12 +1266,8 @@ fn build_ask_user_section(store: Store<WorkbenchStore>) -> impl IntoView {
                             }
                         })
                         .slot(prompt_view, |card, id| card.prompt(id))
-                        .slot(questions_col, |card, id| card.body(id))
-                        .slot(cancel_btn, |mut card, id| {
-                            card.actions.push(id);
-                            card
-                        })
-                        .slot(submit_btn, |mut card, id| {
+                        .slot(questions_scroll, |card, id| card.body(id))
+                        .slot(actions_bar, |mut card, id| {
                             card.actions.push(id);
                             card
                         })
@@ -1011,31 +1339,43 @@ fn build_quick_action_menu() -> impl IntoView {
         )
         .children((
             bind_target(
-                widget(ActionMenuItem::new("添加文件或图片附件").leading(tabler::PAPERCLIP))
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::PickComposerAttachments));
-                    }),
+                widget(ActionMenuItem::new("添加文件或图片附件").leading(tabler::PAPERCLIP)).on_cx(
+                    |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ConversationMsg::PickComposerAttachments,
+                        ));
+                    },
+                ),
                 target_ids::COMPOSER_ATTACH_FILES,
             ),
             bind_target(
-                widget(ActionMenuItem::new("粘贴剪贴板图片").leading(tabler::CLIPBOARD))
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::PasteClipboardAttachments));
-                    }),
+                widget(ActionMenuItem::new("粘贴剪贴板图片").leading(tabler::CLIPBOARD)).on_cx(
+                    |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ConversationMsg::PasteClipboardAttachments,
+                        ));
+                    },
+                ),
                 target_ids::COMPOSER_PASTE_IMAGE,
             ),
             bind_target(
-                widget(ActionMenuItem::new("压缩上下文").leading(tabler::PACKAGE))
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::CompactActiveSession));
-                    }),
+                widget(ActionMenuItem::new("压缩上下文").leading(tabler::PACKAGE)).on_cx(
+                    |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ConversationMsg::CompactActiveSession,
+                        ));
+                    },
+                ),
                 target_ids::COMPOSER_COMPACT,
             ),
             bind_target(
-                widget(ActionMenuItem::new("分叉会话").leading(tabler::GIT_BRANCH))
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::ForkActiveSession));
-                    }),
+                widget(ActionMenuItem::new("分叉会话").leading(tabler::GIT_BRANCH)).on_cx(
+                    |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ConversationMsg::ForkActiveSession,
+                        ));
+                    },
+                ),
                 target_ids::COMPOSER_FORK,
             ),
         )),
@@ -1108,24 +1448,24 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                         let action_id = ActionId::new(action_id_for_mode(mode));
                         let mode_id = mode.as_str();
                         let label = mode_label_zh(mode_id);
-                        menu.add(
-                            bind_target(
-                                widget(
-                                    ActionMenuItem::new(label)
-                                        .leading(mode_icon(mode))
-                                        .hint(mode_hint_zh(mode)),
-                                )
-                                .bind(move |item| {
-                                    let is_selected = conv.active_profile_name().get().is_empty()
-                                        && conv.active_mode().get() == mode_id;
-                                    item.mark = MenuItemMark::Radio(is_selected);
-                                })
-                                .on_cx(move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::DispatchAction(action_id.clone())));
-                                }),
-                                target_ids::mode_target_id(mode),
-                            ),
-                        );
+                        menu.add(bind_target(
+                            widget(
+                                ActionMenuItem::new(label)
+                                    .leading(mode_icon(mode))
+                                    .hint(mode_hint_zh(mode)),
+                            )
+                            .bind(move |item| {
+                                let is_selected = conv.active_profile_name().get().is_empty()
+                                    && conv.active_mode().get() == mode_id;
+                                item.mark = MenuItemMark::Radio(is_selected);
+                            })
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::DispatchAction(action_id.clone()),
+                                ));
+                            }),
+                            target_ids::mode_target_id(mode),
+                        ));
                     }
 
                     for profile in &profiles {
@@ -1138,30 +1478,32 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                         } else {
                             format!("基于{base_label} · {}", profile.instruction_preview)
                         };
-                        menu.add(
-                            bind_target(
-                                widget(
-                                    ActionMenuItem::new(profile_name.clone())
-                                        .leading(tabler::ADJUSTMENTS)
-                                        .hint(hint),
-                                )
-                                .bind(move |item| {
-                                    item.mark = MenuItemMark::Radio(
-                                        conv.active_profile_name().get() == profile_name,
-                                    );
-                                })
-                                .on_cx(move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ActivateCustomProfile(activate_name.clone())));
-                                }),
-                                profile_target,
-                            ),
-                        );
+                        menu.add(bind_target(
+                            widget(
+                                ActionMenuItem::new(profile_name.clone())
+                                    .leading(tabler::ADJUSTMENTS)
+                                    .hint(hint),
+                            )
+                            .bind(move |item| {
+                                item.mark = MenuItemMark::Radio(
+                                    conv.active_profile_name().get() == profile_name,
+                                );
+                            })
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::ActivateCustomProfile(activate_name.clone()),
+                                ));
+                            }),
+                            profile_target,
+                        ));
                     }
 
                     menu.add(bind_target(
                         widget(ActionMenuItem::new("管理自定义配置...").leading(tabler::SETTINGS))
                             .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SelectSettingsSection(SettingsSection::Profiles)));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::SelectSettingsSection(SettingsSection::Profiles),
+                                ));
                             }),
                         target_ids::COMPOSER_MODE_MANAGE,
                     ));
@@ -1172,12 +1514,144 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
     )
 }
 
+fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
+    let conv = store.conversation();
+    let mut trigger_text = Text::new("")
+        .role(TypeRole::Hint)
+        .color(SemanticColorRole::Muted)
+        .truncating();
+    {
+        let layout = trigger_text.style.layout_mut();
+        layout.flex_shrink = Some(1.0);
+        layout.min_width = Some(LengthSpec::Px(0.0));
+    }
+    let trigger_view = widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xxs)
+            .align(AlignSpec::Center)
+            .shrink(1.0)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            IconGlyph::new(tabler::SHIELD_CHECK)
+                .size_role(TypeRole::Hint)
+                .role(SemanticColorRole::Muted)
+                .decorative(),
+        )
+        .icon(move || {
+            if conv.plan_mode_enabled().get() {
+                tabler::EYE
+            } else {
+                match conv.permission_mode().get().as_str() {
+                    "full" => tabler::SHIELD_BOLT,
+                    "read_only" => tabler::EYE,
+                    _ => tabler::SHIELD_CHECK,
+                }
+            }
+        }),
+        widget(trigger_text).value(move || {
+            if conv.plan_mode_enabled().get() {
+                String::from("只读（计划）")
+            } else {
+                permission_mode_label_zh(&conv.permission_mode().get()).to_owned()
+            }
+        }),
+        widget(
+            IconGlyph::new(tabler::CHEVRON_DOWN)
+                .size_role(TypeRole::Hint)
+                .role(SemanticColorRole::Muted)
+                .decorative(),
+        ),
+    ));
+
+    let mut trigger_style = NodeStyle::default();
+    {
+        let layout = trigger_style.layout_mut();
+        layout.min_width = Some(LengthSpec::Px(0.0));
+        layout.flex_shrink = Some(1.0);
+    }
+
+    const PERMISSION_OPTIONS: [(&str, &str, Icon, &str); 3] = [
+        (
+            "ask",
+            "询问",
+            tabler::SHIELD_CHECK,
+            "修改文件与执行命令前请求确认",
+        ),
+        (
+            "full",
+            "自动编辑",
+            tabler::SHIELD_BOLT,
+            "自动批准工作区编辑与命令执行",
+        ),
+        (
+            "read_only",
+            "只读",
+            tabler::EYE,
+            "仅允许读取分析，禁止修改与执行写入",
+        ),
+    ];
+
+    bind_target(
+        widget(
+            ActionMenu::new()
+                .bare_trigger(true)
+                .placement(PopoverPlacement::Top)
+                .trigger_style(trigger_style),
+        )
+        .label(move || {
+            if conv.plan_mode_enabled().get() {
+                Arc::<str>::from("权限模式：只读（计划）")
+            } else {
+                Arc::<str>::from(format!(
+                    "权限模式：{}",
+                    permission_mode_label_zh(&conv.permission_mode().get())
+                ))
+            }
+        })
+        .trigger(trigger_view)
+        .with(move |menu| {
+            for (key, label, icon, hint) in PERMISSION_OPTIONS {
+                let target = target_ids::composer_permission_target_id(key);
+                menu.add(bind_target(
+                    widget(ActionMenuItem::new(label).leading(icon).hint(hint))
+                        .bind(move |item| {
+                            item.mark = MenuItemMark::Radio(conv.permission_mode().get() == key);
+                        })
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ConversationMsg::SetTaskPermissionMode(key.to_owned()),
+                            ));
+                        }),
+                    target,
+                ));
+            }
+        }),
+        target_ids::COMPOSER_PERMISSION_MENU,
+    )
+}
+
 fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
+    let shell = store.shell();
     let settings = store.settings();
     dynamic(
-        move || settings.providers().get(),
-        move |providers| {
+        move || {
+            (
+                shell.providers_initialized().get(),
+                settings.providers().get(),
+            )
+        },
+        move |(initialized, providers)| {
             if providers.is_empty() {
+                if !initialized {
+                    return widget(
+                        Text::new("加载模型...")
+                            .role(TypeRole::Hint)
+                            .color(SemanticColorRole::Muted),
+                    )
+                    .into_any();
+                }
                 bind_target(
                     widget(
                         Button::new("配置模型")
@@ -1186,7 +1660,9 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                             .icon(tabler::KEY),
                     )
                     .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SelectSettingsSection(SettingsSection::Providers)));
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            SettingsMsg::SelectSettingsSection(SettingsSection::Providers),
+                        ));
                     }),
                     target_ids::COMPOSER_MODEL_CONFIGURE,
                 )
@@ -1239,27 +1715,29 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                             let label = format!("{} · {}", provider.label, provider.model);
                             let hint = provider.endpoint.clone();
                             let is_default = provider.is_default;
-                            menu.add(
-                                bind_target(
-                                    widget(
-                                        ActionMenuItem::new(label).leading(tabler::CPU).hint(hint),
-                                    )
+                            menu.add(bind_target(
+                                widget(ActionMenuItem::new(label).leading(tabler::CPU).hint(hint))
                                     .bind(move |item| {
                                         item.mark = MenuItemMark::Radio(is_default);
                                     })
                                     .on_cx(move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDefaultProvider(id.clone())));
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                SettingsMsg::SetDefaultProvider(id.clone()),
+                                            ),
+                                        );
                                     }),
-                                    item_target,
-                                ),
-                            );
+                                item_target,
+                            ));
                         }
                         menu.add(bind_target(
                             widget(
                                 ActionMenuItem::new("管理模型服务...").leading(tabler::SETTINGS),
                             )
                             .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SelectSettingsSection(SettingsSection::Providers)));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::SelectSettingsSection(SettingsSection::Providers),
+                                ));
                             }),
                             target_ids::COMPOSER_MODEL_MANAGE,
                         ));
@@ -1270,6 +1748,25 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
             }
         },
     )
+}
+
+fn attachment_icon(filename: &str, mime_type: &str, is_image: bool) -> (Icon, SemanticColorRole) {
+    if is_image || mime_type.starts_with("image/") {
+        return (tabler::PHOTO, SemanticColorRole::Accent);
+    }
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "cpp" | "h" | "java" | "kt"
+        | "json" | "toml" | "yaml" | "yml" | "xml" | "html" | "css" | "sh" | "ps1" | "sql" => {
+            (tabler::FILE_CODE, SemanticColorRole::Muted)
+        }
+        "md" | "txt" | "csv" | "log" | "pdf" => (tabler::FILE_TEXT, SemanticColorRole::Muted),
+        _ => (tabler::FILE, SemanticColorRole::Muted),
+    }
 }
 
 fn build_composer_attachments_row(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -1292,23 +1789,57 @@ fn build_composer_attachments_row(store: Store<WorkbenchStore>) -> impl IntoView
                         let remove_id = item.id().get_untracked();
                         let remove_target =
                             target_ids::composer_attachment_remove_target_id(&remove_id);
-                        let label_text = format!(
-                            "{} · {}",
-                            item.filename().get_untracked(),
-                            format_attachment_size(item.size_bytes().get_untracked())
-                        );
-                        bind_target(
+                        let filename = item.filename().get_untracked();
+                        let mime_type = item.mime_type().get_untracked();
+                        let is_image = item.is_image().get_untracked();
+                        let size_text = format_attachment_size(item.size_bytes().get_untracked());
+                        let (icon, icon_color) = attachment_icon(&filename, &mime_type, is_image);
+                        let dims =
+                            match (item.width().get_untracked(), item.height().get_untracked()) {
+                                (Some(w), Some(h)) if is_image => format!(" · {w}×{h}"),
+                                _ => String::new(),
+                            };
+                        let label_text = format!("{filename}{dims} · {size_text}");
+                        let mut text_widget = Text::new(label_text)
+                            .role(TypeRole::Hint)
+                            .color(SemanticColorRole::Text)
+                            .truncating();
+                        text_widget.style.layout_mut().max_width =
+                            Some(LengthSpec::Px(ATTACHMENT_CHIP_LABEL_MAX_WIDTH_PX));
+
+                        let remove_btn = bind_target(
                             widget(
-                                Chip::new(label_text)
-                                    .dismissible(true)
-                                    .close_label("移除附件")
+                                IconButton::tool(tabler::X, "移除附件")
+                                    .kind(ButtonKind::Text)
                                     .size(ControlSize::Small),
                             )
-                            .on_cx(move |_, _: &ChipDismissed, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::RemoveComposerAttachment(remove_id.clone())));
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ConversationMsg::RemoveComposerAttachment(remove_id.clone()),
+                                ));
                             }),
                             remove_target,
+                        );
+
+                        widget(
+                            Stack::row(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .align(AlignSpec::Center)
+                                .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
+                                .surface(SemanticColorRole::Subtle)
+                                .border(SemanticColorRole::BorderSoft, HAIRLINE)
+                                .radius(RadiusTier::Full),
                         )
+                        .children((
+                            widget(
+                                IconGlyph::new(icon)
+                                    .size_role(TypeRole::Hint)
+                                    .role(icon_color)
+                                    .decorative(),
+                            ),
+                            widget(text_widget),
+                            remove_btn,
+                        ))
                     }),
             )
         },
@@ -1334,13 +1865,19 @@ fn build_composer_completions(
         let items: Vec<TextCompletion> = slash_matches
             .into_iter()
             .map(|cmd| {
+                let is_skill = cmd.category == "技能";
+                let insert_text = if is_skill {
+                    format!("{} ", cmd.command)
+                } else {
+                    cmd.command.clone()
+                };
                 let edit = TextCompletionEdit {
                     snippet: None,
                     variables: Default::default(),
                     source: Arc::clone(source),
                     caret,
                     range: 0..caret,
-                    text: cmd.command.clone(),
+                    text: insert_text,
                     additional: Vec::new(),
                     stops: Vec::new(),
                 };
@@ -1386,13 +1923,141 @@ fn build_composer_completions(
     Arc::from([])
 }
 
+fn build_queued_prompts_strip(store: Store<WorkbenchStore>) -> impl IntoView {
+    let conv = store.conversation();
+    when(
+        move || !conv.queued_prompts().is_empty(),
+        move || {
+            bind_target(
+                widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Xxs)
+                        .padding_step(SpacingStep::Md, SpacingStep::Sm)
+                        .surface(SemanticColorRole::Subtle)
+                        .border(SemanticColorRole::BorderSoft, HAIRLINE)
+                        .radius(RadiusTier::Md)
+                        .width(LengthSpec::Percent(100.0))
+                        .min_width(LengthSpec::Px(0.0)),
+                ),
+                target_ids::COMPOSER_QUEUE_STRIP,
+            )
+            .children(conv.queued_prompts().keyed(|item| item.id.clone()).each(
+                |item| {
+                    let item_id = item.id().get_untracked();
+                    let edit_id = item_id.clone();
+                    let cancel_id = item_id.clone();
+                    let edit_target = target_ids::composer_queue_edit_target_id(&item_id);
+                    let cancel_target = target_ids::composer_queue_cancel_target_id(&item_id);
+
+                    let mut preview_text = Text::new("")
+                        .role(TypeRole::Hint)
+                        .color(SemanticColorRole::Text)
+                        .truncating();
+                    {
+                        let layout = preview_text.style.layout_mut();
+                        layout.flex_grow = Some(1.0);
+                        layout.flex_shrink = Some(1.0);
+                        layout.min_width = Some(LengthSpec::Px(0.0));
+                    }
+
+                    let preview = widget(preview_text).value(move || {
+                        let prompt = item.prompt().get();
+                        let first_line = prompt
+                            .lines()
+                            .map(str::trim)
+                            .find(|line| !line.is_empty())
+                            .unwrap_or("");
+                        let att_count = item.attachments().len();
+                        match (first_line.is_empty(), att_count) {
+                            (true, 0) => String::from("空消息"),
+                            (true, n) => format!("{n} 个附件"),
+                            (false, 0) => first_line.to_owned(),
+                            (false, n) => format!("{first_line} · {n} 个附件"),
+                        }
+                    });
+
+                    let leading = widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingStep::Xxs)
+                            .align(AlignSpec::Center)
+                            .shrink(0.0),
+                    )
+                    .children((
+                        widget(
+                            IconGlyph::new(tabler::CLOCK)
+                                .size_role(TypeRole::Hint)
+                                .role(SemanticColorRole::Muted)
+                                .decorative(),
+                        ),
+                        widget(
+                            Text::new("待发送")
+                                .role(TypeRole::Hint)
+                                .color(SemanticColorRole::Muted),
+                        ),
+                    ));
+
+                    let edit_btn = bind_target(
+                        widget(
+                            Button::new("编辑")
+                                .kind(ButtonKind::Text)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ConversationMsg::EditQueuedPrompt(edit_id.clone()),
+                            ));
+                        }),
+                        edit_target,
+                    );
+
+                    let cancel_btn = bind_target(
+                        widget(
+                            Button::new("取消")
+                                .kind(ButtonKind::Text)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ConversationMsg::CancelQueuedPrompt(cancel_id.clone()),
+                            ));
+                        }),
+                        cancel_target,
+                    );
+
+                    let actions = widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingStep::Xxs)
+                            .align(AlignSpec::Center)
+                            .shrink(0.0),
+                    )
+                    .children((edit_btn, cancel_btn));
+
+                    widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Sm)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((leading, preview, actions))
+                },
+            ))
+        },
+    )
+}
+
 fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let conv = store.conversation();
     let tools = store.tools();
     let drop_banner = when(
         move || conv.file_drag_hovering().get(),
-        move || callout(tabler::UPLOAD, StatusTone::Info, "松开鼠标以添加文件或图片附件"),
+        move || {
+            callout(
+                tabler::UPLOAD,
+                StatusTone::Info,
+                "松开鼠标以添加文件或图片附件",
+            )
+        },
     );
 
     let edit_banner = when(
@@ -1410,7 +2075,9 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
                         .size(ControlSize::Small),
                 )
                 .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::CancelEditUserMessage));
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        ConversationMsg::CancelEditUserMessage,
+                    ));
                 }),
                 target_ids::COMPOSER_EDIT_CANCEL,
             ))
@@ -1425,6 +2092,37 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
                 StatusTone::Warning,
                 "请先处理上方待确认项后再发送新消息",
             )
+        },
+    );
+
+    let background_running_banner = when(
+        move || {
+            conv.is_generating().get()
+                && !conv.generating_task_id().get().is_empty()
+                && conv.generating_task_id().get() != shell.active_task_id().get()
+        },
+        move || {
+            callout(
+                tabler::LOADER_2,
+                StatusTone::Info,
+                "另一会话正在后台生成回复，完成后将自动通知",
+            )
+            .trailing(bind_target(
+                widget(
+                    Button::new("查看运行中会话")
+                        .kind(ButtonKind::Text)
+                        .size(ControlSize::Small),
+                )
+                .on_cx(move |_, _: &Activate, cx| {
+                    let target_task = conv.generating_task_id().get_untracked();
+                    if !target_task.is_empty() {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ShellMsg::SelectTask(target_task),
+                        ));
+                    }
+                }),
+                target_ids::COMPOSER_JUMP_RUNNING_TASK,
+            ))
         },
     );
 
@@ -1453,14 +2151,22 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
         ta.completions = build_composer_completions(&source, selection, &skills, &files);
     })
     .model(conv.draft_prompt())
-    .on_cx(|_, ev: &TextCompletionAccepted, cx| {
-        if ev.item.label.starts_with('/') {
-            cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::ExecuteSlashCommand(ev.item.label.clone())));
+    .on_cx(move |_, ev: &TextCompletionAccepted, cx| {
+        if crate::store::has_blocking_interaction_untracked(store) {
+            return;
+        }
+        // Skills insert `/<name> ` so the user can supply arguments before submitting.
+        if ev.item.label.starts_with('/') && ev.item.kind_label != "技能" {
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                ConversationMsg::ExecuteSlashCommand(ev.item.label.clone()),
+            ));
         }
     })
     .on_cx(move |_, _: &TextSubmitted, cx| {
         if !crate::store::has_blocking_interaction_untracked(store) {
-            cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::SubmitPrompt));
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                ConversationMsg::SubmitPrompt,
+            ));
         }
     });
 
@@ -1486,7 +2192,9 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
             }
         })
         .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::TogglePlanMode));
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                ConversationMsg::TogglePlanMode,
+            ));
         }),
         target_ids::COMPOSER_PLAN_TOGGLE,
     );
@@ -1501,6 +2209,7 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     .children((
         build_quick_action_menu(),
         build_mode_picker_menu(store),
+        build_permission_mode_menu(store),
         plan_toggle_btn,
     ));
 
@@ -1513,7 +2222,7 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
         },
         move |generating| {
             if *generating {
-                bind_target(
+                let stop_btn = bind_target(
                     widget(
                         Button::new("停止")
                             .kind(ButtonKind::Danger)
@@ -1524,21 +2233,71 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
                     target_ids::COMPOSER_STOP,
                 )
                 .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::StopGeneration));
-                })
-                .into_any()
-            } else {
-                bind_target(
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        ConversationMsg::StopGeneration,
+                    ));
+                });
+
+                let enqueue_btn = bind_target(
                     widget(composer_send_button()).flex_shrink(0.0),
                     target_ids::COMPOSER_SEND,
                 )
+                .tooltip(move || {
+                    Some(Arc::<str>::from(if has_blocking_interaction(store) {
+                        "请先处理上方待确认项"
+                    } else {
+                        "加入待发送队列（当前回复完成后自动发送）"
+                    }))
+                })
                 .disabled(move || {
                     has_blocking_interaction(store)
                         || (conv.draft_prompt().get().trim().is_empty()
                             && conv.composer_attachments().is_empty())
                 })
                 .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::SubmitPrompt));
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        ConversationMsg::SubmitPrompt,
+                    ));
+                });
+
+                widget(
+                    Stack::row(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .align(AlignSpec::Center)
+                        .shrink(0.0),
+                )
+                .children((stop_btn, enqueue_btn))
+                .into_any()
+            } else {
+                bind_target(
+                    widget(composer_send_button()).flex_shrink(0.0),
+                    target_ids::COMPOSER_SEND,
+                )
+                .tooltip(move || {
+                    let other_running = conv.is_generating().get()
+                        && !conv.generating_task_id().get().is_empty()
+                        && conv.generating_task_id().get() != shell.active_task_id().get();
+                    Some(Arc::<str>::from(if other_running {
+                        "另一会话正在生成回复，请等待完成或切换至该会话停止"
+                    } else if has_blocking_interaction(store) {
+                        "请先处理上方待确认项"
+                    } else {
+                        "发送"
+                    }))
+                })
+                .disabled(move || {
+                    let other_running = conv.is_generating().get()
+                        && !conv.generating_task_id().get().is_empty()
+                        && conv.generating_task_id().get() != shell.active_task_id().get();
+                    other_running
+                        || has_blocking_interaction(store)
+                        || (conv.draft_prompt().get().trim().is_empty()
+                            && conv.composer_attachments().is_empty())
+                })
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        ConversationMsg::SubmitPrompt,
+                    ));
                 })
                 .into_any()
             }
@@ -1576,10 +2335,13 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
             drop_banner,
             edit_banner,
             blocking_banner,
+            background_running_banner,
             attachments_row,
             prompt_area,
             toolbar,
         ));
+
+    let queued_strip = build_queued_prompts_strip(store);
 
     widget(
         Stack::column(0.0)
@@ -1588,5 +2350,5 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
             .min_width(LengthSpec::Px(0.0))
             .shrink(0.0),
     )
-    .children((card, build_composer_status_bar(store)))
+    .children((queued_strip, card, build_composer_status_bar(store)))
 }

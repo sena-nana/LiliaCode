@@ -222,7 +222,7 @@ pub async fn evaluate_script(
     let script_source = program.script.clone();
     let active_hook = options.hook.as_deref().or(config.hook.as_deref());
 
-    let (cmd_tx, cmd_rx) = mpsc::channel::<BridgeCommand>();
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<BridgeCommand>();
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
     let worker_cancelled = Arc::clone(&cancelled);
@@ -243,6 +243,7 @@ pub async fn evaluate_script(
     let mut tool_calls_executed = 0usize;
     let mut parallel_batches = 0usize;
     let mut first_fatal_error: Option<PtcError> = None;
+    let in_tokio_runtime = tokio::runtime::Handle::try_current().is_ok();
 
     let script_result: Result<Value, PtcError> = loop {
         let now = Instant::now();
@@ -251,7 +252,16 @@ pub async fn evaluate_script(
             break Err(PtcError::ExecutionTimeout { timeout_ms });
         }
         let remaining = deadline.saturating_duration_since(now);
-        match cmd_rx.recv_timeout(remaining) {
+        let next_cmd = if in_tokio_runtime {
+            match tokio::time::timeout(remaining, cmd_rx.recv()).await {
+                Ok(Some(cmd)) => Ok(cmd),
+                Ok(None) => Err(mpsc::RecvTimeoutError::Disconnected),
+                Err(_) => Err(mpsc::RecvTimeoutError::Timeout),
+            }
+        } else {
+            recv_command_non_tokio(&mut cmd_rx, deadline)
+        };
+        match next_cmd {
             Ok(BridgeCommand::CallSingle { tool, input, reply }) => {
                 if tool_calls_executed + 1 > max_steps {
                     let err = PtcError::StepLimitExceeded {
@@ -401,7 +411,14 @@ pub async fn evaluate_script(
     };
 
     cancelled.store(true, Ordering::Release);
-    let _ = worker.join();
+    if in_tokio_runtime {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = worker.join();
+        })
+        .await;
+    } else {
+        let _ = worker.join();
+    }
 
     let raw_output = script_result?;
     let (final_output, artifact_path, artifact_ref, truncated) =
@@ -480,6 +497,31 @@ async fn execute_validated_parallel(
     Ok(out)
 }
 
+fn recv_command_non_tokio(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<BridgeCommand>,
+    deadline: Instant,
+) -> Result<BridgeCommand, mpsc::RecvTimeoutError> {
+    loop {
+        match rx.try_recv() {
+            Ok(cmd) => return Ok(cmd),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                return Err(mpsc::RecvTimeoutError::Disconnected);
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(mpsc::RecvTimeoutError::Timeout);
+                }
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(2)),
+                );
+            }
+        }
+    }
+}
+
 fn run_quickjs_worker(
     script_source: &str,
     max_memory_bytes: usize,
@@ -487,7 +529,7 @@ fn run_quickjs_worker(
     timeout_ms: u64,
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
-    cmd_tx: mpsc::Sender<BridgeCommand>,
+    cmd_tx: tokio::sync::mpsc::UnboundedSender<BridgeCommand>,
 ) -> Result<Value, PtcError> {
     let rt = Runtime::new()
         .map_err(|err| PtcError::ScriptError(format!("failed to create QuickJS runtime: {err}")))?;

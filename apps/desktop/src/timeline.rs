@@ -266,6 +266,9 @@ pub struct TimelineEntryRow {
     pub can_branch: bool,
     pub key_node: bool,
     pub user_turn_index: Option<usize>,
+    pub turn_id: Option<String>,
+    pub checkpoint_turn_id: Option<String>,
+    pub checkpoint_file_count: usize,
 }
 
 impl TimelineEntryRow {
@@ -291,6 +294,13 @@ impl TimelineEntryRow {
         self.role() == TimelineRole::User && self.user_turn_index.is_some()
     }
 
+    pub fn can_restore_checkpoint(&self) -> bool {
+        self.checkpoint_turn_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty())
+            && self.checkpoint_file_count > 0
+    }
+
     pub fn inspect_target_tab(&self) -> Option<crate::store::WorkbenchTab> {
         match self.role() {
             TimelineRole::Step(StepKind::Edit | StepKind::FileChange) => {
@@ -307,12 +317,18 @@ impl TimelineEntryRow {
         !self.markdown.trim().is_empty() && (self.expanded || !self.can_expand)
     }
 
+    pub fn can_retry_error(&self) -> bool {
+        self.can_retry && self.role() == TimelineRole::Step(StepKind::Error)
+    }
+
     pub fn has_actions(&self) -> bool {
         self.can_copy
             || self.can_branch
             || (self.can_retry && !self.is_step())
+            || self.can_retry_error()
             || self.can_regenerate()
             || self.can_edit()
+            || self.can_restore_checkpoint()
     }
 
     pub fn copy_text(&self) -> String {
@@ -347,6 +363,9 @@ impl TimelineEntryRow {
             can_branch: false,
             key_node: true,
             user_turn_index: None,
+            turn_id: None,
+            checkpoint_turn_id: None,
+            checkpoint_file_count: 0,
         }
     }
 
@@ -368,6 +387,9 @@ impl TimelineEntryRow {
             can_branch: false,
             key_node: true,
             user_turn_index: None,
+            turn_id: None,
+            checkpoint_turn_id: None,
+            checkpoint_file_count: 0,
         }
     }
 
@@ -394,11 +416,14 @@ impl TimelineEntryRow {
             markdown,
             expanded: if can_expand { expanded } else { has_body },
             can_expand,
-            can_retry: false,
+            can_retry: kind == StepKind::Error,
             can_copy: has_body,
             can_branch: false,
             key_node: false,
             user_turn_index: None,
+            turn_id: None,
+            checkpoint_turn_id: None,
+            checkpoint_file_count: 0,
         }
     }
 }
@@ -407,11 +432,51 @@ pub fn timeline_entries_from_projection_events(
     events: &[TimelineProjectionEvent],
     expanded_ids: &HashSet<String>,
 ) -> Vec<TimelineEntryRow> {
-    let raw_entries: Vec<TimelineEntryRow> = events
+    let mut raw_entries: Vec<TimelineEntryRow> = events
         .iter()
         .map(|event| timeline_entry_from_projection_event(event, expanded_ids))
         .collect();
+    // If a user row originated from fallback messages without a turn_id, inherit the turn_id
+    // from the first subsequent entry belonging to that turn.
+    let len = raw_entries.len();
+    for idx in 0..len {
+        if raw_entries[idx].role() == TimelineRole::User && raw_entries[idx].turn_id.is_none() {
+            for next in &raw_entries[(idx + 1)..len] {
+                if next.role() == TimelineRole::User {
+                    break;
+                }
+                if let Some(tid) = next.turn_id.as_ref().filter(|s| !s.is_empty()) {
+                    raw_entries[idx].turn_id = Some(tid.clone());
+                    break;
+                }
+            }
+        }
+    }
     fold_consecutive_steps(raw_entries, expanded_ids)
+}
+
+pub fn attach_checkpoints_to_timeline(
+    entries: &mut [TimelineEntryRow],
+    checkpoints: &[(String, usize)],
+) {
+    if checkpoints.is_empty() {
+        return;
+    }
+    for entry in entries.iter_mut() {
+        if entry.role() != TimelineRole::User {
+            continue;
+        }
+        let Some(turn_id) = entry.turn_id.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if let Some((_, file_count)) = checkpoints
+            .iter()
+            .find(|(cp_turn, count)| cp_turn == turn_id && *count > 0)
+        {
+            entry.checkpoint_turn_id = Some(turn_id.to_owned());
+            entry.checkpoint_file_count = *file_count;
+        }
+    }
 }
 
 pub fn timeline_entries_for_task(
@@ -421,7 +486,8 @@ pub fn timeline_entries_for_task(
     trajectory: Option<&LiliaTrajectoryView>,
     expanded_ids: &HashSet<String>,
 ) -> Vec<TimelineEntryRow> {
-    let events = project_trajectory_to_timeline_events(task_id, agent_session, messages, trajectory);
+    let events =
+        project_trajectory_to_timeline_events(task_id, agent_session, messages, trajectory);
     timeline_entries_from_projection_events(&events, expanded_ids)
 }
 
@@ -457,7 +523,8 @@ fn timeline_entry_from_projection_event(
         _ => "step",
     });
     let step_kind = payload_str("stepKind").unwrap_or("");
-    let tone = payload_str("tone").unwrap_or_else(|| TimelineTone::from_status(&event.status).as_str());
+    let tone =
+        payload_str("tone").unwrap_or_else(|| TimelineTone::from_status(&event.status).as_str());
     let detail = payload_str("detail")
         .map(str::to_owned)
         .unwrap_or_else(|| event.summary.clone().unwrap_or_default());
@@ -470,6 +537,8 @@ fn timeline_entry_from_projection_event(
         has_body
     };
 
+    let is_error_step = role_kind == "step" && StepKind::from_key(step_kind) == StepKind::Error;
+
     TimelineEntryRow {
         id,
         role_kind: role_kind.to_owned(),
@@ -480,7 +549,7 @@ fn timeline_entry_from_projection_event(
         markdown,
         expanded,
         can_expand,
-        can_retry: payload_bool("canRetry").unwrap_or(false),
+        can_retry: payload_bool("canRetry").unwrap_or(false) || is_error_step,
         can_copy: payload_bool("canCopy").unwrap_or(has_body),
         can_branch: payload_bool("canBranch").unwrap_or(false),
         key_node: payload_bool("keyNode").unwrap_or(matches!(role_kind, "user" | "reply")),
@@ -488,6 +557,9 @@ fn timeline_entry_from_projection_event(
             .and_then(|map| map.get("userTurnIndex"))
             .and_then(|val| val.as_u64())
             .map(|idx| idx as usize),
+        turn_id: event.turn_id.clone(),
+        checkpoint_turn_id: None,
+        checkpoint_file_count: 0,
     }
 }
 
@@ -507,7 +579,12 @@ fn fold_consecutive_steps(
             return;
         }
         let steps = std::mem::take(pending);
-        dest.push(build_group_row(steps, expanded_ids));
+        let group_row = build_group_row(&steps, expanded_ids);
+        let is_expanded = group_row.expanded;
+        dest.push(group_row);
+        if is_expanded {
+            dest.extend(steps);
+        }
     };
 
     for entry in entries {
@@ -526,14 +603,12 @@ fn fold_consecutive_steps(
     out
 }
 
-fn build_group_row(
-    steps: Vec<TimelineEntryRow>,
-    expanded_ids: &HashSet<String>,
-) -> TimelineEntryRow {
+fn build_group_row(steps: &[TimelineEntryRow], expanded_ids: &HashSet<String>) -> TimelineEntryRow {
     let first_id = steps.first().map(|s| s.id.as_str()).unwrap_or("start");
     let last_id = steps.last().map(|s| s.id.as_str()).unwrap_or("end");
     let group_id = format!("group:{first_id}..{last_id}");
     let count = steps.len();
+    let expanded = expanded_ids.contains(&group_id);
 
     let tone = if steps.iter().any(|s| s.tone() == TimelineTone::Running) {
         TimelineTone::Running
@@ -560,33 +635,48 @@ fn build_group_row(
     }
     let detail = single_line_summary(&detail, 88);
 
-    let markdown = steps
-        .iter()
-        .map(|step| {
-            if step.detail.trim().is_empty() {
-                format!("- **{}**", step.title)
-            } else {
-                format!("- **{}** {}", step.title, step.detail)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    // When expanded, the individual child step rows are emitted right after this
+    // header with their full bodies and inspect actions intact. Keep the combined
+    // markdown only while collapsed so copying a collapsed group retains details.
+    let markdown = if expanded {
+        String::new()
+    } else {
+        steps
+            .iter()
+            .map(|step| {
+                let header = if step.detail.trim().is_empty() {
+                    format!("- **{}**", step.title)
+                } else {
+                    format!("- **{}** {}", step.title, step.detail)
+                };
+                if step.markdown.trim().is_empty() {
+                    header
+                } else {
+                    format!("{header}\n\n{}", step.markdown.trim())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
 
     TimelineEntryRow {
-        id: group_id.clone(),
+        id: group_id,
         role_kind: TimelineRole::Group.as_str().to_owned(),
         step_kind: String::new(),
         tone: tone.as_str().to_owned(),
         title: format!("已完成 {count} 个步骤"),
         detail,
         markdown,
-        expanded: expanded_ids.contains(&group_id),
+        expanded,
         can_expand: true,
         can_retry: false,
-        can_copy: true,
+        can_copy: !expanded,
         can_branch: false,
         key_node: false,
         user_turn_index: None,
+        turn_id: None,
+        checkpoint_turn_id: None,
+        checkpoint_file_count: 0,
     }
 }
 

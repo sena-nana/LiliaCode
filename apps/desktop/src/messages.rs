@@ -12,23 +12,40 @@ pub enum PendingConfirmAction {
     DeleteProject(String),
     DeleteTask(String),
     GitDiscardFile(String),
-    GitRevertHunk { path: String, hunk_index: usize },
+    GitRevertHunk {
+        path: String,
+        hunk_index: usize,
+    },
     DeleteWorkspaceFile(String),
+    DeleteWorkspaceDir(String),
+    RestoreCodeCheckpoint {
+        turn_id: String,
+        file_summary: String,
+    },
     DeleteProviderProfile(String),
-    DeleteMcpServer { name: String, scope: String },
-    DeleteHookRule { id: String, scope: String },
+    DeleteMcpServer {
+        name: String,
+        scope: String,
+    },
+    DeleteHookRule {
+        id: String,
+        scope: String,
+    },
     DeleteGlobalSkill(String),
     DeleteMemory(String),
     DeleteAutomation(String),
     DeleteCustomProfile(String),
     UninstallPlugin(String),
     RemoteRevokeDevice(String),
+    DiscardUnsavedFileAndSelect(String),
+    ConfirmCloseWindow(nana_ui_platform::WindowId),
 }
 
 #[derive(Debug)]
 pub struct GitRefreshPayload {
     pub is_repo: bool,
     pub branch: String,
+    pub branches: Vec<String>,
     pub summary: String,
     pub truncated: bool,
     pub entries: Vec<crate::store::GitStatusEntryRow>,
@@ -37,17 +54,26 @@ pub struct GitRefreshPayload {
     pub staged_files: Vec<crate::store::DiffFileRow>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskCheckpointInfo {
+    pub turn_id: String,
+    pub files: Vec<String>,
+}
+
 #[derive(Debug)]
 pub struct TaskSelectionPayload {
+    pub request_seq: u64,
     pub projects: Vec<lilia_harness::Project>,
     pub tasks: Vec<lilia_harness::ProductTask>,
     pub project_id: String,
     pub task_id: String,
     pub plan_mode: bool,
+    pub permission_mode: String,
     pub messages: Vec<lilia_harness::AgentMessage>,
     pub trajectory: Option<lilia_harness::LiliaTrajectoryView>,
     pub subagents: Vec<lilia_harness::SubagentNode>,
     pub interactions: Vec<lilia_harness::InteractionRequest>,
+    pub checkpoints: Vec<TaskCheckpointInfo>,
 }
 
 #[derive(Debug)]
@@ -91,6 +117,12 @@ pub enum ShellMsg {
     FileDialogFailed,
     NewTaskInProject(String),
     ToggleProjectCollapse(String),
+    TogglePinTask(String),
+    ToggleArchiveTask(String),
+    ToggleTaskSortMode,
+    ToggleArchivedSection,
+    SetCloseToTray(bool),
+    ToggleCloseToTray,
     SetSidebarSearch(String),
     ToggleDiffLayout,
     DismissToast,
@@ -112,8 +144,13 @@ pub enum ShellMsg {
     TrayActivated,
     ProjectFolderOpened {
         result: Result<String, String>,
+        pending_new_task_title: Option<String>,
     },
     TaskSelectionLoaded(Box<TaskSelectionPayload>),
+    ViewportResized {
+        width: f32,
+        height: f32,
+    },
 }
 
 #[derive(Debug)]
@@ -125,6 +162,8 @@ pub enum ConversationMsg {
     SelectMentionFile(String),
     ExecuteSlashCommand(String),
     SubmitPrompt,
+    EditQueuedPrompt(String),
+    CancelQueuedPrompt(String),
     StreamReasoningDelta {
         task_id: String,
         delta: String,
@@ -142,6 +181,7 @@ pub enum ConversationMsg {
         status_note: Option<String>,
         error: Option<String>,
         cancelled: bool,
+        completed_cleanly: bool,
     },
     StopGeneration,
     TogglePlanMode,
@@ -156,6 +196,12 @@ pub enum ConversationMsg {
     TimelineFork(String),
     TimelineStartEdit(String),
     CancelEditUserMessage,
+    RequestRestoreCodeCheckpoint(String),
+    CodeCheckpointRestored {
+        task_id: String,
+        turn_id: String,
+        result: Result<(usize, usize), String>,
+    },
     ToggleAskUserOption {
         interaction_id: String,
         question_id: String,
@@ -189,6 +235,24 @@ pub enum ConversationMsg {
         version: u64,
         approved: bool,
     },
+    AllowToolForSession {
+        session_id: String,
+        turn_id: String,
+        action_id: String,
+        version: u64,
+        tool: String,
+    },
+    SetTaskPermissionMode(String),
+    ActivateMarkdownLink(String),
+    OpenMarkdownImage {
+        source: String,
+        alt: String,
+    },
+    OpenMarkdownDiagram {
+        source: String,
+    },
+    CloseMarkdownLightbox,
+    MarkMarkdownLightboxClosed,
     UseSkillInComposer(String),
     SkillPromptLoaded {
         skill_name: String,
@@ -222,6 +286,61 @@ pub enum CodingMsg {
         hunk_index: usize,
     },
     GitCommitChanges,
+    GitStageAll,
+    GitUnstageAll,
+    GitCheckoutBranch(String),
+    ToggleNewBranchForm,
+    GitCreateBranch,
+    SelectWorkspaceDir(String),
+    ToggleNewDirForm,
+    CreateWorkspaceDir,
+    WorkspaceDirCreated {
+        project_id: String,
+        rel_path: String,
+        files: Vec<crate::store::WorkspaceFileEntryRow>,
+        result: Result<(), String>,
+    },
+    StartRenameWorkspacePath(String),
+    CancelRenameWorkspacePath,
+    CommitRenameWorkspacePath,
+    WorkspacePathRenamed {
+        project_id: String,
+        from_rel: String,
+        to_rel: String,
+        is_dir: bool,
+        files: Vec<crate::store::WorkspaceFileEntryRow>,
+        result: Result<(), String>,
+    },
+    WorkspaceDirDeleted {
+        project_id: String,
+        rel_path: String,
+        files: Vec<crate::store::WorkspaceFileEntryRow>,
+        result: Result<(), String>,
+    },
+    LoadUntrackedDiffPreview(String),
+    UntrackedDiffPreviewLoaded {
+        project_id: String,
+        rel_path: String,
+        lines: Vec<String>,
+        is_binary: bool,
+        truncated: bool,
+    },
+    GitCommitCompleted {
+        project_id: String,
+        committed: bool,
+        toast_tone: &'static str,
+        toast_msg: String,
+        git: Result<Box<GitRefreshPayload>, String>,
+    },
+    WorkspaceFileAutoReloaded {
+        project_id: String,
+        rel_path: String,
+        content: String,
+        truncated: bool,
+        readonly: bool,
+        language: String,
+        diagnostics: Option<Vec<crate::store::LspDiagnosticRow>>,
+    },
     LspDiagnosticsUpdated {
         project_id: String,
         diagnostics: Vec<crate::store::LspDiagnosticRow>,
@@ -321,6 +440,31 @@ pub enum TerminalBrowserMsg {
     BrowserHostClick,
     BrowserHostType,
     BrowserHostScroll(i32, i32),
+    BrowserSurfacePointer {
+        u: f32,
+        v: f32,
+        button: lilia_harness::BrowserMouseButton,
+        kind: lilia_harness::BrowserPointerEventKind,
+        click_count: u8,
+    },
+    BrowserSurfaceWheel {
+        u: f32,
+        v: f32,
+        delta_x: f32,
+        delta_y: f32,
+    },
+    BrowserSurfaceKey {
+        key: String,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        meta: bool,
+    },
+    BrowserSurfaceText(String),
+    BrowserSurfaceInputFinished {
+        scope: BrowserScope,
+        result: Result<lilia_harness::BrowserState, String>,
+    },
     SetBrowserClickTarget(String),
     SetBrowserTypeTarget(String),
     BrowserHostResult {
@@ -356,6 +500,10 @@ pub enum TerminalBrowserMsg {
     OpenBrowserImagePreview,
     CloseBrowserImagePreview,
     MarkBrowserImagePreviewClosed,
+    BrowserSetVisibleWindow(bool),
+    BrowserVisibleWindowChanged {
+        result: Result<bool, String>,
+    },
 }
 
 #[derive(Debug)]
@@ -377,6 +525,10 @@ pub enum SettingsMsg {
     },
     ImportEnvProvider(String),
     ResetProviderForm,
+    FetchProviderModels,
+    ProviderModelsLoaded {
+        result: Result<Vec<String>, String>,
+    },
     SetDraftMcpTransport(&'static str),
     SaveMcpServer,
     EditMcpServer {
@@ -389,6 +541,13 @@ pub enum SettingsMsg {
         scope: String,
         enabled: bool,
     },
+    ReconnectMcpServer(String),
+    PreviewSkill {
+        name: String,
+        source: String,
+    },
+    CloseSkillPreview,
+    CopyRemotePairingUri,
     SetDraftHookEvent(&'static str),
     SaveHookRule,
     EditHookRule {
@@ -485,6 +644,13 @@ pub enum SettingsMsg {
         toast: Option<(&'static str, String)>,
         error: Option<String>,
     },
+    RemoteToggleRequireHmac,
+    RemoteRequireHmacSynced {
+        require_hmac: Option<bool>,
+        toast: Option<(&'static str, String)>,
+        error: Option<String>,
+    },
+    OpenLiliaHomeDir,
 }
 
 #[derive(Debug)]

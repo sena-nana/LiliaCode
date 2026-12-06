@@ -17,17 +17,19 @@ use crate::protocol::{
 };
 use crate::store::{
     PersistedRemoteState, RemoteStore, RevokedDeviceRecord, compute_hmac_sha256_hex,
-    constant_time_eq, hash_sha256_hex,
+    constant_time_eq, decode_hex, hash_sha256_hex,
 };
 
 const MAX_RECENT_EVENTS: usize = 256;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const REVOCATION_CHANNEL_CAPACITY: usize = 64;
+const LAST_SEEN_PERSIST_INTERVAL_MS: u64 = 30_000;
 
 struct RuntimeState {
     persisted: PersistedRemoteState,
     active_pairing: Option<PairingTicket>,
     ephemeral_device_secrets: HashMap<String, String>,
+    last_seen_persisted_at: HashMap<String, u64>,
     replay_cache: HashMap<String, u64>,
     recent_events: VecDeque<RemoteBridgeEvent>,
     keep_awake_active: bool,
@@ -69,6 +71,11 @@ impl RemoteControlManager {
     pub fn open_in_dir(dir: impl Into<PathBuf>) -> Result<Self, RemoteError> {
         let store = RemoteStore::new(dir);
         let persisted = store.load_or_init()?;
+        let last_seen_persisted_at = persisted
+            .paired_devices
+            .iter()
+            .map(|dev| (dev.device_id.clone(), dev.last_seen_unix_ms))
+            .collect();
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (revocation_tx, _) = broadcast::channel(REVOCATION_CHANNEL_CAPACITY);
         Ok(Self {
@@ -77,6 +84,7 @@ impl RemoteControlManager {
                 persisted,
                 active_pairing: None,
                 ephemeral_device_secrets: HashMap::new(),
+                last_seen_persisted_at,
                 replay_cache: HashMap::new(),
                 recent_events: VecDeque::with_capacity(MAX_RECENT_EVENTS),
                 keep_awake_active: false,
@@ -98,6 +106,41 @@ impl RemoteControlManager {
     pub fn set_replay_window_ms(&self, window_ms: u64) {
         self.replay_window_ms
             .store(window_ms.max(1_000), Ordering::Relaxed);
+    }
+
+    /// Returns `true` when requests to `/dispatch` and `/events` must include a valid
+    /// `X-Lilia-Signature` HMAC-SHA256 signature (defaults to `false`).
+    pub fn require_hmac(&self) -> bool {
+        self.state
+            .lock()
+            .map(|guard| guard.persisted.require_hmac)
+            .unwrap_or(false)
+    }
+
+    /// Persists whether HMAC-SHA256 request signing is mandatory for remote bridge calls.
+    pub fn set_require_hmac(&self, require: bool) -> Result<RemoteControlStatus, RemoteError> {
+        let status = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| RemoteError::internal("remote control state lock poisoned"))?;
+            guard.persisted.require_hmac = require;
+            self.store.save(&guard.persisted)?;
+            expire_stale_pairing(&mut guard, now_unix_ms());
+            build_status(&guard)
+        };
+        self.publish_event(
+            "host.status",
+            None,
+            None,
+            json!({
+                "hostEnabled": status.host_enabled,
+                "state": status.state,
+                "keepAwakeEnabled": status.keep_awake_enabled,
+                "requireHmac": status.require_hmac,
+            }),
+        );
+        Ok(status)
     }
 
     /// Installs or clears the OS keep-awake backend, immediately reconciling the active
@@ -422,13 +465,16 @@ impl RemoteControlManager {
 
             guard.active_pairing = None;
 
-            // 256-bit OS-CSPRNG device token (only its SHA-256 hash is persisted to disk).
+            // 256-bit OS-CSPRNG device token (73 bytes > 64-byte SHA-256 block size).
+            // Only its SHA-256 digest hex is persisted; per RFC 2104 the raw 32-byte digest
+            // is mathematically identical as the HMAC-SHA256 key so standalone HMAC survives restarts.
             let auth_token = format!(
                 "lilia_rt_{}{}",
                 Uuid::new_v4().simple(),
                 Uuid::new_v4().simple()
             );
             let token_hash_sha256 = hash_sha256_hex(&auth_token);
+            let hmac_key_hex = token_hash_sha256.clone();
 
             let record = PairedDeviceRecord {
                 device_id: device_id.clone(),
@@ -437,6 +483,7 @@ impl RemoteControlManager {
                 last_seen_unix_ms: now,
                 challenge_hash_sha256: actual_challenge_hash,
                 token_hash_sha256,
+                hmac_key_hex,
             };
             let summary = record.summary();
 
@@ -453,6 +500,7 @@ impl RemoteControlManager {
             guard
                 .ephemeral_device_secrets
                 .insert(device_id.clone(), auth_token.clone());
+            guard.last_seen_persisted_at.insert(device_id, now);
 
             self.store.save(&guard.persisted)?;
             PairedDeviceGrant {
@@ -503,6 +551,7 @@ impl RemoteControlManager {
 
             let removed = guard.persisted.paired_devices.remove(pos);
             guard.ephemeral_device_secrets.remove(target);
+            guard.last_seen_persisted_at.remove(target);
             guard.persisted.revoked_devices.push(RevokedDeviceRecord {
                 device_id: removed.device_id,
                 token_hash_sha256: removed.token_hash_sha256,
@@ -572,7 +621,10 @@ impl RemoteControlManager {
             ));
         }
 
-        let (authenticated_device_id, signing_secret) = if let Some(token) = bearer {
+        let (authenticated_device_id, signing_secret_bytes): (String, Vec<u8>) = if let Some(
+            token,
+        ) = bearer
+        {
             let token_hash = hash_sha256_hex(token);
             let matched = guard
                 .persisted
@@ -592,7 +644,7 @@ impl RemoteControlManager {
                         "authentication token does not match deviceId",
                     ));
                 }
-                (dev_id, token.to_string())
+                (dev_id, token.as_bytes().to_vec())
             } else {
                 let token_is_revoked = guard.persisted.revoked_devices.iter().any(|rev| {
                     !rev.token_hash_sha256.is_empty()
@@ -616,18 +668,20 @@ impl RemoteControlManager {
                 return Err(RemoteError::unauthorized("invalid authentication token"));
             }
         } else {
-            // Standalone HMAC-SHA256 authentication using device_id + in-memory device secret.
+            // Standalone HMAC-SHA256 authentication using device_id + in-memory secret or
+            // persisted per-device HMAC signing key (survives host restarts).
             let Some(dev_id) = claimed_device else {
                 return Err(RemoteError::unauthorized(
                     "HMAC signature authentication requires X-Lilia-Device-Id or envelope deviceId",
                 ));
             };
-            let is_active = guard
+            let active_dev = guard
                 .persisted
                 .paired_devices
                 .iter()
-                .any(|dev| dev.device_id == dev_id);
-            if !is_active {
+                .find(|dev| dev.device_id == dev_id)
+                .cloned();
+            let Some(dev) = active_dev else {
                 let is_revoked = guard
                     .persisted
                     .revoked_devices
@@ -637,14 +691,27 @@ impl RemoteControlManager {
                     return Err(RemoteError::forbidden("remote device has been revoked"));
                 }
                 return Err(RemoteError::unauthorized("unknown remote device"));
-            }
-            let Some(secret) = guard.ephemeral_device_secrets.get(dev_id).cloned() else {
-                return Err(RemoteError::unauthorized(
-                    "Bearer authentication required after host restart",
-                ));
             };
-            (dev_id.to_string(), secret)
+            let secret_bytes = if let Some(secret) = guard.ephemeral_device_secrets.get(dev_id) {
+                secret.as_bytes().to_vec()
+            } else {
+                let persisted_key_hex = if !dev.hmac_key_hex.is_empty() {
+                    dev.hmac_key_hex.as_str()
+                } else {
+                    dev.token_hash_sha256.as_str()
+                };
+                decode_hex(persisted_key_hex).ok_or_else(|| {
+                    RemoteError::unauthorized("Bearer authentication required after host restart")
+                })?
+            };
+            (dev_id.to_string(), secret_bytes)
         };
+
+        if guard.persisted.require_hmac && signature.is_none() {
+            return Err(RemoteError::unauthorized(
+                "HMAC signature (X-Lilia-Signature and X-Lilia-Timestamp) is required",
+            ));
+        }
 
         if let Some(sig_header) = signature {
             let raw_ts = auth
@@ -677,7 +744,7 @@ impl RemoteControlManager {
             let mut signing_input = Vec::with_capacity(prefix.len() + raw_body.len());
             signing_input.extend_from_slice(prefix.as_bytes());
             signing_input.extend_from_slice(raw_body);
-            let expected_hex = compute_hmac_sha256_hex(signing_secret.as_bytes(), &signing_input);
+            let expected_hex = compute_hmac_sha256_hex(&signing_secret_bytes, &signing_input);
 
             if !constant_time_eq(&expected_hex, &provided_hex) {
                 return Err(RemoteError::unauthorized("invalid X-Lilia-Signature"));
@@ -696,15 +763,7 @@ impl RemoteControlManager {
             guard.replay_cache.insert(replay_key, ts_ms);
         }
 
-        if let Some(dev) = guard
-            .persisted
-            .paired_devices
-            .iter_mut()
-            .find(|dev| dev.device_id == authenticated_device_id)
-        {
-            dev.last_seen_unix_ms = now;
-            self.store.save(&guard.persisted)?;
-        }
+        self.record_device_last_seen_locked(&mut guard, &authenticated_device_id, now)?;
 
         Ok(authenticated_device_id)
     }
@@ -743,14 +802,13 @@ impl RemoteControlManager {
                 return Err(RemoteError::unavailable("remote control host is disabled"));
             }
 
-            if let Some(device) = guard
+            if guard
                 .persisted
                 .paired_devices
-                .iter_mut()
-                .find(|dev| dev.device_id == device_id)
+                .iter()
+                .any(|dev| dev.device_id == device_id)
             {
-                device.last_seen_unix_ms = now;
-                self.store.save(&guard.persisted)?;
+                self.record_device_last_seen_locked(&mut guard, &device_id, now)?;
             } else if guard
                 .persisted
                 .revoked_devices
@@ -766,6 +824,34 @@ impl RemoteControlManager {
         }
 
         handler.handle(&device_id, envelope.request)
+    }
+
+    fn record_device_last_seen_locked(
+        &self,
+        guard: &mut RuntimeState,
+        device_id: &str,
+        now: u64,
+    ) -> Result<(), RemoteError> {
+        let Some(dev) = guard
+            .persisted
+            .paired_devices
+            .iter_mut()
+            .find(|dev| dev.device_id == device_id)
+        else {
+            return Ok(());
+        };
+        dev.last_seen_unix_ms = now;
+        let should_persist = match guard.last_seen_persisted_at.get(device_id).copied() {
+            Some(prev) => now.saturating_sub(prev) >= LAST_SEEN_PERSIST_INTERVAL_MS,
+            None => true,
+        };
+        if should_persist {
+            self.store.save(&guard.persisted)?;
+            guard
+                .last_seen_persisted_at
+                .insert(device_id.to_owned(), now);
+        }
+        Ok(())
     }
 
     fn reconcile_keep_awake_locked(&self, guard: &mut RuntimeState) -> Result<(), RemoteError> {
@@ -847,6 +933,7 @@ fn build_status(state: &RuntimeState) -> RemoteControlStatus {
         state: status_state.to_string(),
         pc_name: state.persisted.pc_name.clone(),
         keep_awake_enabled: state.persisted.keep_awake_enabled,
+        require_hmac: state.persisted.require_hmac,
         endpoint_id: state.persisted.endpoint_id.clone(),
         paired_devices: state
             .persisted

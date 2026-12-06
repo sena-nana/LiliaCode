@@ -43,7 +43,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
     vec![
         routed_tool(
             "workspace.read_file",
-            "Read a UTF-8 text file inside the workspace sandbox with bounded bytes",
+            "Read a UTF-8 text file inside the workspace sandbox with optional line-range pagination and bounded bytes",
             ToolSideEffect::WorkspaceRead,
             false,
             json!({
@@ -51,7 +51,11 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                 "required": ["path"],
                 "properties": {
                     "path": { "type": "string" },
-                    "max_bytes": { "type": "integer", "minimum": 1 }
+                    "max_bytes": { "type": "integer", "minimum": 1 },
+                    "start_line": { "type": "integer", "minimum": 1 },
+                    "end_line": { "type": "integer", "minimum": 1 },
+                    "offset_lines": { "type": "integer", "minimum": 0 },
+                    "limit_lines": { "type": "integer", "minimum": 1 }
                 },
                 "additionalProperties": false
             }),
@@ -71,8 +75,24 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
             }),
         ),
         routed_tool(
+            "workspace.glob",
+            "Find files matching a glob pattern inside the workspace sandbox",
+            ToolSideEffect::WorkspaceRead,
+            false,
+            json!({
+                "type": "object",
+                "required": ["pattern"],
+                "properties": {
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string" },
+                    "max_results": { "type": "integer", "minimum": 1 }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        routed_tool(
             "workspace.search_text",
-            "Search for matching text lines across files inside the workspace sandbox",
+            "Search for matching text or regex lines across files inside the workspace sandbox",
             ToolSideEffect::WorkspaceRead,
             false,
             json!({
@@ -82,6 +102,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                     "query": { "type": "string" },
                     "path": { "type": "string" },
                     "case_sensitive": { "type": "boolean" },
+                    "regex": { "type": "boolean" },
                     "max_matches": { "type": "integer", "minimum": 1 }
                 },
                 "additionalProperties": false
@@ -219,10 +240,37 @@ pub fn execute_tool_request(
         "workspace.read_file" => {
             let path = required_non_empty_string(input, "path")?;
             let max_bytes = optional_positive_usize(input, "max_bytes")?;
-            let read = sandbox
-                .read_text_bounded(&path, max_bytes)
-                .map_err(workspace_to_agent_error)?;
-            serialize_tool_output(read)
+            let start_line = optional_positive_usize(input, "start_line")?;
+            let end_line = optional_positive_usize(input, "end_line")?;
+            let offset_lines = optional_non_negative_usize(input, "offset_lines")?;
+            let limit_lines = optional_positive_usize(input, "limit_lines")?;
+            if start_line.is_some()
+                || end_line.is_some()
+                || offset_lines.is_some()
+                || limit_lines.is_some()
+            {
+                let effective_start =
+                    start_line.unwrap_or_else(|| offset_lines.unwrap_or(0).saturating_add(1));
+                let effective_end = match (end_line, limit_lines) {
+                    (Some(end), Some(limit)) => {
+                        Some(end.min(effective_start.saturating_add(limit.saturating_sub(1))))
+                    }
+                    (Some(end), None) => Some(end),
+                    (None, Some(limit)) => {
+                        Some(effective_start.saturating_add(limit.saturating_sub(1)))
+                    }
+                    (None, None) => None,
+                };
+                let read = sandbox
+                    .read_text_lines_bounded(&path, effective_start, effective_end, max_bytes)
+                    .map_err(workspace_to_agent_error)?;
+                serialize_tool_output(read)
+            } else {
+                let read = sandbox
+                    .read_text_bounded(&path, max_bytes)
+                    .map_err(workspace_to_agent_error)?;
+                serialize_tool_output(read)
+            }
         }
         "workspace.list_dir" => {
             let path = optional_string(input, "path")?.unwrap_or_else(|| ".".to_owned());
@@ -234,18 +282,31 @@ pub fn execute_tool_request(
                 .map_err(workspace_to_agent_error)?;
             serialize_tool_output(listed)
         }
+        "workspace.glob" => {
+            let pattern = required_non_empty_string(input, "pattern")?;
+            let path = optional_string(input, "path")?;
+            let max_results = optional_positive_usize(input, "max_results")?
+                .unwrap_or(config.max_list_entries)
+                .min(config.max_list_entries);
+            let result = sandbox
+                .glob(path.as_deref(), &pattern, max_results)
+                .map_err(workspace_to_agent_error)?;
+            serialize_tool_output(result)
+        }
         "workspace.search_text" => {
             let query = required_non_empty_string(input, "query")?;
             let path = optional_string(input, "path")?;
             let case_sensitive = optional_bool(input, "case_sensitive")?.unwrap_or(true);
+            let use_regex = optional_bool(input, "regex")?.unwrap_or(false);
             let max_matches = optional_positive_usize(input, "max_matches")?
                 .unwrap_or(config.max_search_matches)
                 .min(config.max_search_matches);
             let result = sandbox
-                .search_text(
+                .search_text_with_options(
                     path.as_deref(),
                     &query,
                     case_sensitive,
+                    use_regex,
                     max_matches,
                     config.max_search_file_bytes,
                 )
@@ -378,6 +439,29 @@ fn optional_bool(input: &Map<String, Value>, field: &str) -> AgentResult<Option<
         Some(Value::Null) | None => Ok(None),
         Some(_) => Err(AgentError::invalid_input(format!(
             "tool input `{field}` must be a boolean"
+        ))),
+    }
+}
+
+fn optional_non_negative_usize(
+    input: &Map<String, Value>,
+    field: &str,
+) -> AgentResult<Option<usize>> {
+    match input.get(field) {
+        Some(Value::Number(value)) => {
+            let parsed = value.as_u64().ok_or_else(|| {
+                AgentError::invalid_input(format!(
+                    "tool input `{field}` must be a non-negative integer"
+                ))
+            })?;
+            let clamped = usize::try_from(parsed).map_err(|_| {
+                AgentError::invalid_input(format!("tool input `{field}` exceeds platform usize"))
+            })?;
+            Ok(Some(clamped))
+        }
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err(AgentError::invalid_input(format!(
+            "tool input `{field}` must be an integer"
         ))),
     }
 }

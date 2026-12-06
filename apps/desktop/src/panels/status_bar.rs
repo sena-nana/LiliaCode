@@ -2,9 +2,7 @@ use std::sync::Arc;
 
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
-use nana_ui::runtime::view::{
-    IntoView, Store, StorePath, dynamic, status_badge, when, widget,
-};
+use nana_ui::runtime::view::{IntoView, Store, StorePath, dynamic, status_badge, when, widget};
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, IconGlyph, LengthSpec,
     MenuItemMark, NodeStyle, PopoverPlacement, SemanticColorRole, Stack, StatusBar, StatusTone,
@@ -15,7 +13,7 @@ use nana_ui::theme::{SpacingStep, TypeRole};
 use crate::messages::ShellMsg;
 use crate::store::{
     SettingsStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields,
+    WorkbenchStoreStoreFields, WorkbenchTab,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -35,7 +33,9 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
                             .icon(tabler::FOLDER_PLUS),
                     )
                     .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::PickProjectFolder));
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ShellMsg::PickProjectFolder,
+                        ));
                     }),
                     target_ids::STATUS_PROJECT_OPEN,
                 )
@@ -45,18 +45,11 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
             let label_projects = projects.clone();
             let compute_label = move || {
                 let active_id = shell.active_project_id().get();
-                let git_is_repo = tools.git_is_repo().get();
-                let git_branch = tools.git_branch().get();
-                let current_name = label_projects
+                label_projects
                     .iter()
                     .find(|project| project.id == active_id)
                     .map(|project| project.name.clone())
-                    .unwrap_or_else(|| String::from("选择本地项目"));
-                if !active_id.is_empty() && git_is_repo && !git_branch.trim().is_empty() {
-                    format!("{current_name} · {}", git_branch.trim())
-                } else {
-                    current_name
-                }
+                    .unwrap_or_else(|| String::from("选择本地项目"))
             };
             let trigger_label_for_text = compute_label.clone();
 
@@ -101,7 +94,7 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
                         .placement(PopoverPlacement::Top)
                         .trigger_style(trigger_style),
                 )
-                .label(move || Arc::<str>::from(compute_label()))
+                .label(move || Arc::<str>::from(format!("切换项目：{}", compute_label())))
                 .trigger(trigger_view)
                 .with(|menu| {
                     for project in projects {
@@ -121,18 +114,21 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
                                 );
                             })
                             .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::SelectProject(id.clone())));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::SelectProject(id.clone()),
+                                ));
                             }),
                             item_target,
                         ));
                     }
                     menu.add(bind_target(
                         widget(
-                            ActionMenuItem::new("打开本地项目目录...")
-                                .leading(tabler::FOLDER_PLUS),
+                            ActionMenuItem::new("打开本地项目目录...").leading(tabler::FOLDER_PLUS),
                         )
                         .on_cx(|_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::PickProjectFolder));
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ShellMsg::PickProjectFolder,
+                            ));
                         }),
                         target_ids::STATUS_PROJECT_OPEN,
                     ));
@@ -176,6 +172,32 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
         },
     );
 
+    let branch_button = when(
+        move || {
+            !shell.active_project_id().get().is_empty()
+                && tools.git_is_repo().get()
+                && !tools.git_branch().get().trim().is_empty()
+        },
+        move || {
+            bind_target(
+                widget(
+                    Button::new("")
+                        .kind(ButtonKind::Text)
+                        .size(ControlSize::Small)
+                        .icon(tabler::GIT_BRANCH),
+                )
+                .flex_shrink(0.0)
+                .label(move || tools.git_branch().get().trim().to_owned())
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        ShellMsg::SelectTab(WorkbenchTab::Diff),
+                    ));
+                }),
+                target_ids::STATUS_BRANCH_BUTTON,
+            )
+        },
+    );
+
     let left_group = widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Xs)
@@ -183,7 +205,7 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
             .shrink(1.0)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((project_control, remote_indicator));
+    .children((project_control, branch_button, remote_indicator));
 
     let telemetry_readout = widget(
         Text::new("")
@@ -201,10 +223,9 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
         )
     });
 
-    widget(
-        StatusBar::new()
-            .label("工作区上下文状态")
-            .chrome(false),
-    )
-    .children((left_group, widget(Stack::spacer()), telemetry_readout))
+    widget(StatusBar::new().label("工作区上下文状态").chrome(false)).children((
+        left_group,
+        widget(Stack::spacer()),
+        telemetry_readout,
+    ))
 }

@@ -1,6 +1,7 @@
 use mutsuki_agent_contracts::{
-    AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentError, CONTEXT_SOURCE_PROVIDER, ContextItemRef,
-    ContextPriority, ContextProvenance, ContextProviderRequest, ContextProviderResult,
+    AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentError, CONTEXT_SOURCE_PROVIDER,
+    ContextInjectionPlacement, ContextItemRef, ContextPriority, ContextProvenance,
+    ContextProviderRequest, ContextProviderResult,
 };
 use mutsuki_agent_sdk::{
     AgentContextProviderCollectProtocol, orchestration_runner, runtime_failure, task_payload,
@@ -74,30 +75,36 @@ pub fn collect_context_items(
         source_version,
     ));
 
-    let agents_limit = config
+    let rules_limit = config
         .max_agents_excerpt_bytes
         .min(MAX_INLINE_SUMMARY_BYTES);
-    match sandbox.read_text_bounded("AGENTS.md", Some(agents_limit)) {
-        Ok(read) => {
-            let trimmed = read.content.trim();
-            if !trimmed.is_empty() {
-                let summary = if read.truncated {
-                    format!("AGENTS.md excerpt (truncated):\n{trimmed}")
-                } else {
-                    format!("AGENTS.md excerpt:\n{trimmed}")
-                };
-                items.push(build_item(
-                    "workspace:agents_md",
-                    "workspace_rules",
-                    summary,
-                    ContextPriority::High,
-                    "AGENTS.md",
-                    source_version,
-                ));
+    for (rel_path, item_id) in [
+        ("AGENTS.md", "workspace:agents_md"),
+        ("CLAUDE.md", "workspace:claude_md"),
+        (".lilia/rules.md", "workspace:lilia_rules_md"),
+    ] {
+        match sandbox.read_text_bounded(rel_path, Some(rules_limit)) {
+            Ok(read) => {
+                let trimmed = read.content.trim();
+                if !trimmed.is_empty() {
+                    let summary = if read.truncated {
+                        format!("{rel_path} excerpt (truncated):\n{trimmed}")
+                    } else {
+                        format!("{rel_path} excerpt:\n{trimmed}")
+                    };
+                    items.push(build_item(
+                        item_id,
+                        "workspace_rules",
+                        summary,
+                        ContextPriority::High,
+                        rel_path,
+                        source_version,
+                    ));
+                }
             }
+            Err(WorkspaceError::NotFound { .. } | WorkspaceError::NotAFile { .. }) => {}
+            Err(err) => return Err(err),
         }
-        Err(WorkspaceError::NotFound { .. } | WorkspaceError::NotAFile { .. }) => {}
-        Err(err) => return Err(err),
     }
 
     Ok(items)
@@ -128,6 +135,7 @@ fn build_item(
             source_version,
         ),
         required: false,
+        placement: ContextInjectionPlacement::Prefix,
     }
 }
 
@@ -194,6 +202,7 @@ impl WorkspaceContextRunner {
                     details: None,
                     priority: 0,
                     required: false,
+                    placement: ContextInjectionPlacement::Prefix,
                 };
                 let output_value = serde_json::to_value(&output).map_err(|err| {
                     runtime_failure(
@@ -251,6 +260,7 @@ impl WorkspaceContextRunner {
             estimated_bytes,
             priority: 0,
             required,
+            placement: ContextInjectionPlacement::Prefix,
         };
         let output_value = serde_json::to_value(&output).map_err(|err| {
             runtime_failure(

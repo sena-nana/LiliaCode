@@ -11,14 +11,12 @@ use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui_platform::WindowId;
 
-use crate::app::{
-    DesktopError, LiliaDesktopApp, compute_next_automation_wakeup_from_specs,
-};
+use crate::app::{DesktopError, LiliaDesktopApp, compute_next_automation_wakeup_from_specs};
 use crate::messages::{DesktopMessage, M10SettingsPayload, SettingsMsg};
 use crate::store::{
     AutomationItemRow, AutomationRunRow, ConversationStoreStoreFields, CustomProfileRow,
-    MemoryItemRow, SettingsStoreStoreFields, ShellStoreStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields,
+    MemoryItemRow, SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields,
 };
 
 use super::migration_run_row_from_record;
@@ -101,7 +99,7 @@ impl LiliaDesktopApp {
                 let preserved_task_id = existing.as_ref().and_then(|rec| rec.task_id.clone());
                 let preserved_source = existing
                     .as_ref()
-                    .map(|rec| rec.source.clone())
+                    .map(|rec| rec.source)
                     .unwrap_or(MemorySource::Manual);
                 let outcome = guard.save_memory(SaveMemoryInput {
                     id: is_editing.then_some(editing_trimmed),
@@ -149,7 +147,10 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let existing = if is_editing {
-            self.harness_read().get_memory(&editing_trimmed).ok().flatten()
+            self.harness_read()
+                .get_memory(&editing_trimmed)
+                .ok()
+                .flatten()
         } else {
             None
         };
@@ -169,7 +170,7 @@ impl LiliaDesktopApp {
         let preserved_task_id = existing.as_ref().and_then(|rec| rec.task_id.clone());
         let preserved_source = existing
             .as_ref()
-            .map(|rec| rec.source.clone())
+            .map(|rec| rec.source)
             .unwrap_or(MemorySource::Manual);
 
         let saved = self.harness_read().save_memory(SaveMemoryInput {
@@ -328,14 +329,11 @@ impl LiliaDesktopApp {
             ))));
         }
         let interval_raw = settings.draft_automation_interval_secs().get_untracked();
-        let interval_secs = interval_raw
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| {
-                DesktopError::Harness(HarnessError::Agent(String::from(
-                    "执行间隔必须为不少于 60 秒的整数",
-                )))
-            })?;
+        let interval_secs = interval_raw.trim().parse::<u64>().map_err(|_| {
+            DesktopError::Harness(HarnessError::Agent(String::from(
+                "执行间隔必须为不少于 60 秒的整数",
+            )))
+        })?;
         if interval_secs < 60 {
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
                 "执行间隔不能少于 60 秒",
@@ -657,7 +655,11 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let clear_draft = store.settings().draft_editing_automation_id().get_untracked() == id;
+        let clear_draft = store
+            .settings()
+            .draft_editing_automation_id()
+            .get_untracked()
+            == id;
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             let harness = self.harness_arc();
             let id_owned = id.to_owned();
@@ -836,23 +838,51 @@ pub(in crate::app) fn automation_row_from_spec(spec: &AutomationSpec) -> Automat
     }
 }
 
+fn format_run_timestamp_label(started_at_ms: u64, finished_at_ms: Option<u64>) -> String {
+    let rel = format_relative_ms(started_at_ms);
+    if let Some(finished) = finished_at_ms
+        && finished >= started_at_ms
+    {
+        let dur_ms = finished - started_at_ms;
+        let dur_text = if dur_ms < 1_000 {
+            format!("{dur_ms} ms")
+        } else if dur_ms < 60_000 {
+            format!("{:.1} 秒", dur_ms as f64 / 1_000.0)
+        } else {
+            let secs = dur_ms / 1_000;
+            format!("{} 分 {} 秒", secs / 60, secs % 60)
+        };
+        format!("{rel} · 耗时 {dur_text}")
+    } else {
+        rel
+    }
+}
+
 pub(in crate::app) fn automation_run_row_from_record(
     run: &AutomationRunRecord,
 ) -> AutomationRunRow {
+    let error = run.error.clone().unwrap_or_default();
     let status = match run.status {
         lilia_harness::ProductWorkflowRunStatus::Running => String::from("运行中"),
         lilia_harness::ProductWorkflowRunStatus::Completed => String::from("已完成"),
-        lilia_harness::ProductWorkflowRunStatus::Failed => String::from("失败"),
+        lilia_harness::ProductWorkflowRunStatus::Failed => {
+            if error.contains("审批") {
+                String::from("等待审批")
+            } else {
+                String::from("失败")
+            }
+        }
         lilia_harness::ProductWorkflowRunStatus::Cancelled => String::from("已取消"),
         lilia_harness::ProductWorkflowRunStatus::Queued => String::from("排队中"),
-        lilia_harness::ProductWorkflowRunStatus::Waiting => String::from("等待中"),
+        lilia_harness::ProductWorkflowRunStatus::Waiting => String::from("等待审批"),
     };
     AutomationRunRow {
         run_id: run.run_id.clone(),
         automation_id: run.automation_id.clone(),
         status,
+        started_at_label: format_run_timestamp_label(run.started_at_ms, run.finished_at_ms),
         summary: run.summary.clone(),
-        error: run.error.clone().unwrap_or_default(),
+        error,
     }
 }
 

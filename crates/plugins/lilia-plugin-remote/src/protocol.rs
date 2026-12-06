@@ -85,6 +85,11 @@ impl RemoteError {
         Self::new("unavailable", message, false)
     }
 
+    /// Creates a retryable `rateLimited` error (HTTP 429 Too Many Requests).
+    pub fn rate_limited(message: impl Into<String>) -> Self {
+        Self::new("rateLimited", message, true)
+    }
+
     /// Creates a `notFound` error.
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new("notFound", message, false)
@@ -181,7 +186,8 @@ impl Default for RemoteCapabilities {
     }
 }
 
-/// Persisted record for a trusted paired Android device (stores SHA-256 hashes only).
+/// Persisted record for a trusted paired Android device (stores SHA-256 hashes and derived
+/// 32-byte HMAC signing key hex only; never plaintext device tokens).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedDeviceRecord {
     pub device_id: String,
@@ -191,6 +197,8 @@ pub struct PairedDeviceRecord {
     pub challenge_hash_sha256: String,
     #[serde(default)]
     pub token_hash_sha256: String,
+    #[serde(default)]
+    pub hmac_key_hex: String,
 }
 
 impl PairedDeviceRecord {
@@ -214,6 +222,7 @@ impl fmt::Debug for PairedDeviceRecord {
             .field("last_seen_unix_ms", &self.last_seen_unix_ms)
             .field("challenge_hash_sha256", &"<redacted>")
             .field("token_hash_sha256", &"<redacted>")
+            .field("hmac_key_hex", &"<redacted>")
             .finish()
     }
 }
@@ -325,6 +334,8 @@ pub struct RemoteControlStatus {
     pub state: String,
     pub pc_name: String,
     pub keep_awake_enabled: bool,
+    #[serde(default)]
+    pub require_hmac: bool,
     pub endpoint_id: String,
     pub paired_devices: Vec<PairedDeviceSummary>,
     pub active_pairing: Option<ActivePairingView>,

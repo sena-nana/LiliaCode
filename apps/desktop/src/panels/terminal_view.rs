@@ -5,12 +5,13 @@ use lilia_contracts::{
 };
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
+use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
     IntoView, Signal, Store, StoreList, StorePath, callout, divider, dynamic, empty_state,
     segmented, segmented_option, signal, status_badge, text, theme_signal, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, FileTab, FileTabEvent, LengthSpec,
+    Activate, AlignSpec, Button, ControlSize, FileTab, FileTabEvent, LengthSpec, PathText,
     SegmentedOptionChosen, SemanticColorRole, Stack, StatusTone, TerminalCell, TerminalCursor,
     TerminalCursorShape, TerminalEvent, TerminalPosition, TerminalScreen, TerminalView, Text,
     Toolbar, WhiteSpaceSpec,
@@ -185,7 +186,9 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 segmented_option("交互终端")
                     .selected(move || tools.terminal_subtab().get() != "agent")
                     .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::SetTerminalSubtab("interactive")));
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            TerminalBrowserMsg::SetTerminalSubtab("interactive"),
+                        ));
                     }),
                 target_ids::TERMINAL_SUBTAB_INTERACTIVE,
             ),
@@ -193,14 +196,18 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 segmented_option("代理命令记录")
                     .selected(move || tools.terminal_subtab().get() == "agent")
                     .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::SetTerminalSubtab("agent")));
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            TerminalBrowserMsg::SetTerminalSubtab("agent"),
+                        ));
                     }),
                 target_ids::TERMINAL_SUBTAB_AGENT,
             ),
         )),
         widget(Stack::spacer()),
         when(
-            move || tools.terminal_subtab().get() != "agent" && !tools.active_pty_id().get().is_empty(),
+            move || {
+                tools.terminal_subtab().get() != "agent" && !tools.active_pty_id().get().is_empty()
+            },
             move || {
                 widget(
                     Stack::row(0.0)
@@ -252,7 +259,9 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             .icon(tabler::PLUS),
                     )
                     .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::PtySpawnTab));
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            TerminalBrowserMsg::PtySpawnTab,
+                        ));
                     }),
                     target_ids::TERMINAL_NEW_TAB,
                 )
@@ -279,7 +288,9 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                         .icon(tabler::PLAYER_STOP),
                                 )
                                 .on_cx(|_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::CancelActiveAgentTerminal));
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        TerminalBrowserMsg::CancelActiveAgentTerminal,
+                                    ));
                                 }),
                                 target_ids::TERMINAL_STOP_AGENT,
                             )
@@ -348,21 +359,32 @@ fn build_interactive_pty_track(
                         )
                         .bind(move |ft| {
                             let title = tab.title().get();
+                            let cwd = tab.cwd().get();
                             let alive = tab.alive().get();
-                            let display_title = if alive {
+                            let cwd_short = short_cwd_basename(&cwd);
+                            let base_label = if cwd_short.is_empty() {
                                 title
                             } else {
-                                format!("{title} (已退出)")
+                                format!("{title} · {cwd_short}")
+                            };
+                            let display_title = if alive {
+                                base_label
+                            } else {
+                                format!("{base_label} (已退出)")
                             };
                             ft.label = Arc::from(display_title);
                             ft.selected = tools.active_pty_id().get() == active_check_id;
                         })
                         .on_cx(move |_, event: &FileTabEvent, cx| match event {
                             FileTabEvent::Activate => {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::PtySelectTab(select_id.clone())));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    TerminalBrowserMsg::PtySelectTab(select_id.clone()),
+                                ));
                             }
                             FileTabEvent::Close => {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::PtyCloseTab(close_id.clone())));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    TerminalBrowserMsg::PtyCloseTab(close_id.clone()),
+                                ));
                             }
                         }),
                         target_ids::terminal_pty_tab_target_id(&target_sid),
@@ -459,6 +481,86 @@ fn build_interactive_pty_track(
                 target_ids::TERMINAL_PTY_VIEW,
             );
 
+            let status_session_id = active_id.clone();
+            let pty_status_bar = widget(
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .align(AlignSpec::Center)
+                    .padding_step(SpacingStep::Md, SpacingStep::Xs)
+                    .surface(SemanticColorRole::Subtle)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                widget(PathText::new(""))
+                    .value(move || {
+                        let cwd = tools
+                            .pty_tabs()
+                            .get()
+                            .into_iter()
+                            .find(|t| t.session_id == status_session_id)
+                            .map(|t| t.cwd)
+                            .unwrap_or_default();
+                        if cwd.trim().is_empty() {
+                            Arc::<str>::from("当前目录")
+                        } else {
+                            Arc::<str>::from(display_path(&cwd, false))
+                        }
+                    })
+                    .flex_shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0)),
+                widget(Stack::spacer()),
+                {
+                    let shell_sid = active_id.clone();
+                    status_badge(move || {
+                        let shell = tools
+                            .pty_tabs()
+                            .get()
+                            .into_iter()
+                            .find(|t| t.session_id == shell_sid)
+                            .map(|t| t.shell)
+                            .unwrap_or_default();
+                        if shell.trim().is_empty() {
+                            Arc::<str>::from("Shell")
+                        } else {
+                            Arc::<str>::from(short_cwd_basename(&shell))
+                        }
+                    })
+                    .tone(StatusTone::Neutral)
+                    .compact(true)
+                },
+                {
+                    let alive_sid = active_id.clone();
+                    let alive_sid_tone = active_id.clone();
+                    status_badge(move || {
+                        let alive = tools
+                            .pty_tabs()
+                            .get()
+                            .into_iter()
+                            .find(|t| t.session_id == alive_sid)
+                            .is_some_and(|t| t.alive);
+                        if alive {
+                            Arc::<str>::from("运行中")
+                        } else {
+                            Arc::<str>::from("已退出")
+                        }
+                    })
+                    .tone(move || {
+                        let alive = tools
+                            .pty_tabs()
+                            .get()
+                            .into_iter()
+                            .find(|t| t.session_id == alive_sid_tone)
+                            .is_some_and(|t| t.alive);
+                        if alive {
+                            StatusTone::Success
+                        } else {
+                            StatusTone::Neutral
+                        }
+                    })
+                    .compact(true)
+                },
+            ));
+
             widget(
                 Stack::fill_column(0.0)
                     .padding_step(SpacingStep::Md, SpacingStep::Md)
@@ -474,7 +576,7 @@ fn build_interactive_pty_track(
                         .min_width(LengthSpec::Px(0.0))
                         .min_height(LengthSpec::Px(0.0)),
                 )
-                .children(terminal_widget),
+                .children((pty_status_bar, divider(), terminal_widget)),
             )
             .into_any()
         },
@@ -492,25 +594,21 @@ fn build_interactive_pty_track(
 fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let tools = store.tools();
-    let focus_banner = callout(
-        tabler::FILTER,
-        StatusTone::Info,
-        move || {
-            let focus = shell.activity_focus_id().get();
-            if focus.is_empty() {
-                String::new()
-            } else {
-                let summary = tools
-                    .terminal_records()
-                    .get()
-                    .into_iter()
-                    .find(|r| r.id == focus)
-                    .map(|r| localize_command_summary(&r.call_summary))
-                    .unwrap_or_else(|| String::from("已筛选命令记录"));
-                format!("仅看命令：{summary}")
-            }
-        },
-    )
+    let focus_banner = callout(tabler::FILTER, StatusTone::Info, move || {
+        let focus = shell.activity_focus_id().get();
+        if focus.is_empty() {
+            String::new()
+        } else {
+            let summary = tools
+                .terminal_records()
+                .get()
+                .into_iter()
+                .find(|r| r.id == focus)
+                .map(|r| localize_command_summary(&r.call_summary))
+                .unwrap_or_else(|| String::from("已筛选命令记录"));
+            format!("仅看命令：{summary}")
+        }
+    })
     .trailing(bind_target(
         widget(
             Button::new("查看全部")
@@ -518,10 +616,12 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                 .size(ControlSize::Small),
         )
         .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::OpenActivityDetail {
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                ShellMsg::OpenActivityDetail {
                     tab: WorkbenchTab::Terminal,
                     focus_id: None,
-                }));
+                },
+            ));
         }),
         target_ids::TERMINAL_FOCUS_CLEAR,
     ));
@@ -533,8 +633,7 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                 || !tools.live_terminal_stderr().get().is_empty()
         },
         move || {
-            widget(outlined_item_card(SpacingStep::Sm))
-            .children((
+            widget(outlined_item_card(SpacingStep::Sm)).children((
                 widget(
                     Stack::bar(0.0)
                         .gap_step(SpacingStep::Xs)
@@ -660,10 +759,12 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                                 .size(ControlSize::Small),
                         )
                         .on_cx(|_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::OpenActivityDetail {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ShellMsg::OpenActivityDetail {
                                     tab: WorkbenchTab::Terminal,
                                     focus_id: None,
-                                }));
+                                },
+                            ));
                         }),
                     )
                     .into_any()
@@ -678,33 +779,35 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
             .each(move |row| {
                 let row_id = row.id().get_untracked();
                 widget(outlined_item_card(SpacingStep::Sm))
-                .visible(move || {
-                    let focus = shell.activity_focus_id().get();
-                    focus.is_empty() || focus == row_id
-                })
-                .children((
-                    widget(
-                        Stack::bar(0.0)
-                            .gap_step(SpacingStep::Xs)
-                            .wrap(true)
-                            .align(AlignSpec::Center)
-                            .min_width(LengthSpec::Px(0.0)),
-                    )
+                    .visible(move || {
+                        let focus = shell.activity_focus_id().get();
+                        focus.is_empty() || focus == row_id
+                    })
                     .children((
                         widget(
-                            Text::new("")
-                                .weight(TextWeight::Medium)
-                                .color(SemanticColorRole::Text)
-                                .truncating(),
+                            Stack::bar(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .wrap(true)
+                                .align(AlignSpec::Center)
+                                .min_width(LengthSpec::Px(0.0)),
                         )
-                        .flex_shrink(1.0)
-                        .min_width(LengthSpec::Px(0.0))
-                        .value(move || localize_command_summary(&row.call_summary().get())),
-                        widget(Stack::spacer()),
-                        text(move || localize_duration_label(&row.duration_label().get()))
-                            .foreground(Some(SemanticColorRole::Muted))
-                            .visible(move || !row.duration_label().get().is_empty()),
-                        status_badge(move || Arc::<str>::from(localize_exit_label(&row.exit_label().get())))
+                        .children((
+                            widget(
+                                Text::new("")
+                                    .weight(TextWeight::Medium)
+                                    .color(SemanticColorRole::Text)
+                                    .truncating(),
+                            )
+                            .flex_shrink(1.0)
+                            .min_width(LengthSpec::Px(0.0))
+                            .value(move || localize_command_summary(&row.call_summary().get())),
+                            widget(Stack::spacer()),
+                            text(move || localize_duration_label(&row.duration_label().get()))
+                                .foreground(Some(SemanticColorRole::Muted))
+                                .visible(move || !row.duration_label().get().is_empty()),
+                            status_badge(move || {
+                                Arc::<str>::from(localize_exit_label(&row.exit_label().get()))
+                            })
                             .tone(move || {
                                 if row.is_error().get() {
                                     StatusTone::Danger
@@ -713,50 +816,50 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
                                 }
                             })
                             .compact(true),
-                    )),
-                    when(
-                        move || !row.stdout().get().is_empty(),
-                        move || {
-                            widget(
-                                Stack::column(0.0)
-                                    .gap_step(SpacingStep::Xs)
-                                    .min_width(LengthSpec::Px(0.0)),
-                            )
-                            .children((
-                                divider(),
+                        )),
+                        when(
+                            move || !row.stdout().get().is_empty(),
+                            move || {
                                 widget(
-                                    Text::new("标准输出")
-                                        .role(TypeRole::Hint)
-                                        .weight(TextWeight::Semibold)
-                                        .color(SemanticColorRole::Muted),
-                                ),
-                                widget(terminal_output_text(SemanticColorRole::Text))
-                                    .value(row.stdout()),
-                            ))
-                        },
-                    ),
-                    when(
-                        move || !row.stderr().get().is_empty(),
-                        move || {
-                            widget(
-                                Stack::column(0.0)
-                                    .gap_step(SpacingStep::Xs)
-                                    .min_width(LengthSpec::Px(0.0)),
-                            )
-                            .children((
-                                divider(),
+                                    Stack::column(0.0)
+                                        .gap_step(SpacingStep::Xs)
+                                        .min_width(LengthSpec::Px(0.0)),
+                                )
+                                .children((
+                                    divider(),
+                                    widget(
+                                        Text::new("标准输出")
+                                            .role(TypeRole::Hint)
+                                            .weight(TextWeight::Semibold)
+                                            .color(SemanticColorRole::Muted),
+                                    ),
+                                    widget(terminal_output_text(SemanticColorRole::Text))
+                                        .value(row.stdout()),
+                                ))
+                            },
+                        ),
+                        when(
+                            move || !row.stderr().get().is_empty(),
+                            move || {
                                 widget(
-                                    Text::new("标准错误")
-                                        .role(TypeRole::Hint)
-                                        .weight(TextWeight::Semibold)
-                                        .color(SemanticColorRole::Danger),
-                                ),
-                                widget(terminal_output_text(SemanticColorRole::Danger))
-                                    .value(row.stderr()),
-                            ))
-                        },
-                    ),
-                ))
+                                    Stack::column(0.0)
+                                        .gap_step(SpacingStep::Xs)
+                                        .min_width(LengthSpec::Px(0.0)),
+                                )
+                                .children((
+                                    divider(),
+                                    widget(
+                                        Text::new("标准错误")
+                                            .role(TypeRole::Hint)
+                                            .weight(TextWeight::Semibold)
+                                            .color(SemanticColorRole::Danger),
+                                    ),
+                                    widget(terminal_output_text(SemanticColorRole::Danger))
+                                        .value(row.stderr()),
+                                ))
+                            },
+                        ),
+                    ))
             })
             .container(widget(
                 Stack::column(0.0)
@@ -769,6 +872,19 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
         focus_banner,
         widget(vertical_fill_scroll("代理终端记录")).children(list_body),
     ))
+}
+
+fn short_cwd_basename(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(trimmed)
+        .to_owned()
 }
 
 fn localize_command_summary(summary: &str) -> String {

@@ -20,6 +20,7 @@ pub const DEFAULT_LSP_TIMEOUT_MS: u64 = 15_000;
 const SHUTDOWN_GRACE_MS: u64 = 300;
 const STDERR_BUFFER_LIMIT: usize = 16 * 1024;
 const DIAGNOSTICS_SETTLE_WAIT_MS: u64 = 1200;
+const INITIAL_DIAGNOSTICS_SETTLE_WAIT_MS: u64 = 4000;
 const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LSP_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
 
@@ -364,6 +365,7 @@ type PendingLspMap = HashMap<u64, mpsc::Sender<Result<Value, CodingError>>>;
 
 struct DiagnosticsStore {
     by_uri: BTreeMap<String, Vec<LspDiagnostic>>,
+    uri_generations: BTreeMap<String, u64>,
     generation: u64,
 }
 
@@ -395,7 +397,8 @@ impl LspClient {
                 config.language_id
             )));
         }
-        let mut cmd = build_lsp_command(&config.command, &config.args);
+        let (resolved_cmd, resolved_args) = resolve_lsp_command_with_fallbacks(config);
+        let mut cmd = build_lsp_command(&resolved_cmd, &resolved_args);
         ProcessTreeGuard::configure_command(&mut cmd, true);
         cmd.current_dir(workspace_root)
             .env_clear()
@@ -406,8 +409,8 @@ impl LspClient {
 
         let mut child = cmd.spawn().map_err(|err| {
             CodingError::Lsp(format!(
-                "failed to spawn LSP server `{}` for `{}`: {err}",
-                config.command, config.language_id
+                "failed to spawn LSP server `{resolved_cmd}` for `{}`: {err}",
+                config.language_id
             ))
         })?;
         let tree_guard = ProcessTreeGuard::attach(&child);
@@ -426,6 +429,7 @@ impl LspClient {
         let diagnostics = Arc::new((
             Mutex::new(DiagnosticsStore {
                 by_uri: BTreeMap::new(),
+                uri_generations: BTreeMap::new(),
                 generation: 0,
             }),
             Condvar::new(),
@@ -651,9 +655,33 @@ impl LspClient {
         }
     }
 
+    /// Waits briefly for a `publishDiagnostics` notification specifically targeting `uri`.
+    pub fn wait_for_uri_diagnostics_update(
+        &self,
+        uri: &str,
+        previous_generation: u64,
+        timeout: Duration,
+    ) {
+        let key = normalize_uri_key(uri);
+        let (lock, cvar) = &*self.diagnostics;
+        if let Ok(guard) = lock.lock() {
+            let _ = cvar.wait_timeout_while(guard, timeout, |store| {
+                store.uri_generations.get(&key).copied().unwrap_or(0) <= previous_generation
+            });
+        }
+    }
+
     pub fn diagnostics_generation(&self) -> u64 {
         let (lock, _) = &*self.diagnostics;
         lock.lock().map(|s| s.generation).unwrap_or(0)
+    }
+
+    pub fn diagnostics_generation_for_uri(&self, uri: &str) -> u64 {
+        let key = normalize_uri_key(uri);
+        let (lock, _) = &*self.diagnostics;
+        lock.lock()
+            .map(|s| s.uri_generations.get(&key).copied().unwrap_or(0))
+            .unwrap_or(0)
     }
 
     /// Returns collected diagnostics for `path` (or all tracked files when `path` is `None`).
@@ -917,13 +945,21 @@ impl LspManager {
         if let Some(raw_path) = path {
             let resolved = sandbox.resolve_existing(raw_path)?;
             let content = read_lsp_document(sandbox, raw_path)?;
-            let (client, lang_id) = self.client_for_file(sandbox.root(), &resolved)?;
-            let gen_before = client.diagnostics_generation();
+            let (client, lang_id, just_started) =
+                self.client_for_file_with_status(sandbox.root(), &resolved)?;
+            let target_uri = path_to_file_uri(&resolved)?;
+            let uri_gen_before = client.diagnostics_generation_for_uri(&target_uri);
             let synced = client.ensure_document_synced(&resolved, &lang_id, &content)?;
-            if synced {
-                client.wait_for_diagnostics_update(
-                    gen_before,
-                    Duration::from_millis(DIAGNOSTICS_SETTLE_WAIT_MS),
+            if synced || just_started {
+                let wait_ms = if just_started {
+                    INITIAL_DIAGNOSTICS_SETTLE_WAIT_MS
+                } else {
+                    DIAGNOSTICS_SETTLE_WAIT_MS
+                };
+                client.wait_for_uri_diagnostics_update(
+                    &target_uri,
+                    uri_gen_before,
+                    Duration::from_millis(wait_ms),
                 );
             }
             let mut diags = client.diagnostics(Some(&resolved))?;
@@ -1009,6 +1045,24 @@ impl LspManager {
         client.did_save(&resolved, Some(&content))
     }
 
+    pub fn has_active_client_for_path(&self, sandbox: &WorkspaceSandbox, path: &str) -> bool {
+        let Ok(resolved) = sandbox.resolve_existing(path) else {
+            return false;
+        };
+        let Some(cfg) = self.config_for_path(&resolved) else {
+            return false;
+        };
+        let key = (
+            sandbox.root().to_path_buf(),
+            cfg.language_id.to_ascii_lowercase(),
+        );
+        self.clients
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&key).map(|client| !client.is_closed()))
+            .unwrap_or(false)
+    }
+
     pub fn shutdown_all(&self) {
         if let Ok(mut guard) = self.clients.lock() {
             for (_, client) in std::mem::take(&mut *guard) {
@@ -1022,6 +1076,15 @@ impl LspManager {
         workspace_root: &Path,
         file_path: &Path,
     ) -> Result<(Arc<LspClient>, String), CodingError> {
+        let (client, lang_id, _) = self.client_for_file_with_status(workspace_root, file_path)?;
+        Ok((client, lang_id))
+    }
+
+    fn client_for_file_with_status(
+        &self,
+        workspace_root: &Path,
+        file_path: &Path,
+    ) -> Result<(Arc<LspClient>, String, bool), CodingError> {
         let cfg = self.config_for_path(file_path).ok_or_else(|| {
             CodingError::Lsp(format!(
                 "no enabled LSP server configured for `{}`",
@@ -1039,7 +1102,7 @@ impl LspManager {
                 .map_err(|_| CodingError::Lsp("LSP clients mutex poisoned".into()))?;
             if let Some(existing) = guard.get(&key) {
                 if !existing.is_closed() {
-                    return Ok((Arc::clone(existing), cfg.language_id));
+                    return Ok((Arc::clone(existing), cfg.language_id, false));
                 }
                 guard.remove(&key);
             }
@@ -1056,7 +1119,7 @@ impl LspManager {
                 .map_err(|_| CodingError::Lsp("LSP clients mutex poisoned".into()))?;
             if let Some(existing) = guard.get(&key) {
                 if !existing.is_closed() {
-                    return Ok((Arc::clone(existing), cfg.language_id));
+                    return Ok((Arc::clone(existing), cfg.language_id, false));
                 }
                 guard.remove(&key);
             }
@@ -1068,7 +1131,7 @@ impl LspManager {
             .lock()
             .map_err(|_| CodingError::Lsp("LSP clients mutex poisoned".into()))?;
         let entry = guard.entry(key).or_insert_with(|| Arc::clone(&started));
-        Ok((Arc::clone(entry), cfg.language_id))
+        Ok((Arc::clone(entry), cfg.language_id, true))
     }
 }
 
@@ -1086,6 +1149,82 @@ fn read_lsp_document(sandbox: &WorkspaceSandbox, path: &str) -> Result<String, C
         )));
     }
     Ok(read.content)
+}
+
+fn resolve_lsp_command_with_fallbacks(config: &LspServerConfig) -> (String, Vec<String>) {
+    if is_command_available(&config.command) {
+        return (config.command.clone(), config.args.clone());
+    }
+    match config.command.as_str() {
+        "rust-analyzer" => {
+            if let Some(resolved) = rustup_which_rust_analyzer() {
+                return (resolved, config.args.clone());
+            }
+        }
+        "pyright-langserver" if is_command_available("basedpyright-langserver") => {
+            let args = if config.args.is_empty() {
+                vec!["--stdio".to_owned()]
+            } else {
+                config.args.clone()
+            };
+            return ("basedpyright-langserver".to_owned(), args);
+        }
+        "typescript-language-server" if is_command_available("vtsls") => {
+            let args = if config.args.is_empty() {
+                vec!["--stdio".to_owned()]
+            } else {
+                config.args.clone()
+            };
+            return ("vtsls".to_owned(), args);
+        }
+        _ => {}
+    }
+    (config.command.clone(), config.args.clone())
+}
+
+fn is_command_available(command: &str) -> bool {
+    let cmd_path = Path::new(command);
+    if cmd_path.components().count() > 1 || cmd_path.is_absolute() {
+        return cmd_path.is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if dir.join(command).is_file() {
+            return true;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if cmd_path.extension().is_none() {
+                for ext in ["exe", "com", "cmd", "bat"] {
+                    if dir.join(format!("{command}.{ext}")).is_file() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn rustup_which_rust_analyzer() -> Option<String> {
+    let mut cmd = Command::new("rustup");
+    cmd.args(["which", "rust-analyzer"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    ProcessTreeGuard::configure_command(&mut cmd, true);
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let candidate = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !candidate.is_empty() && Path::new(&candidate).is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
 }
 
 fn build_lsp_command(command: &str, args: &[String]) -> Command {
@@ -1193,8 +1332,10 @@ fn handle_incoming_lsp_message(
                 .unwrap_or_default();
             let (lock, cvar) = &**diagnostics;
             if let Ok(mut store) = lock.lock() {
-                store.by_uri.insert(uri_key, parsed_diags);
+                store.by_uri.insert(uri_key.clone(), parsed_diags);
                 store.generation = store.generation.wrapping_add(1);
+                let uri_gen = store.uri_generations.entry(uri_key).or_insert(0);
+                *uri_gen = uri_gen.wrapping_add(1);
                 cvar.notify_all();
             }
         }

@@ -346,6 +346,7 @@ fn m10_subagent_agent_as_tool_parallel_delegation_scope_and_abort() {
                         max_total_tokens: Some(4_000),
                         read_only: true,
                         inherit_conversation: false,
+                        isolate_worktree: false,
                     },
                     SubagentTaskSpec {
                         prompt: "CHILD_PARALLEL_B".into(),
@@ -355,6 +356,7 @@ fn m10_subagent_agent_as_tool_parallel_delegation_scope_and_abort() {
                         max_total_tokens: Some(4_000),
                         read_only: true,
                         inherit_conversation: false,
+                        isolate_worktree: false,
                     },
                 ],
                 allowed_tools: Vec::new(),
@@ -362,6 +364,7 @@ fn m10_subagent_agent_as_tool_parallel_delegation_scope_and_abort() {
                 max_total_tokens: None,
                 read_only: true,
                 inherit_conversation: false,
+                isolate_worktree: false,
             },
         )
         .expect("parallel spawn");
@@ -402,6 +405,7 @@ fn m10_subagent_agent_as_tool_parallel_delegation_scope_and_abort() {
                 max_total_tokens: None,
                 read_only: true,
                 inherit_conversation: false,
+                isolate_worktree: false,
             },
         )
     });
@@ -733,8 +737,8 @@ fn m10_legacy_import_custom_profiles_and_creator_live_reload_profile_sync() {
             .expect("delete custom profile")
     );
 
-    // 3. Verifier #61 fix: Creator live-reloaded user plugin tools MUST appear in
-    //    `tools_for_profile("lilia.profile.creator")` (and NOT in `standard`).
+    // 3. Creator live-reloaded user plugin tools appear in Creator, Standard, and Code
+    //    profiles (so installed plugins work in daily modes), while Minimal stays isolated.
     let scaffold_req =
         ScaffoldPluginRequest::new("live-echo", "Live Echo", "Runnable test process plugin")
             .with_tool_name("live.echo")
@@ -748,25 +752,31 @@ fn m10_legacy_import_custom_profiles_and_creator_live_reload_profile_sync() {
     assert_eq!(receipt.generation, 1);
     assert!(receipt.live_process_attached);
 
-    let creator_tools: Vec<String> = runtime
+    for profile_id in [
+        "lilia.profile.creator",
+        "lilia.profile.standard",
+        "lilia.profile.code",
+    ] {
+        let profile_tools: Vec<String> = runtime
+            .engine()
+            .tools_for_profile(profile_id)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(
+            profile_tools.iter().any(|t| t == "live.echo"),
+            "Profile `{profile_id}` must expose live-reloaded user plugin tool `live.echo`, got: {profile_tools:?}"
+        );
+    }
+    let minimal_tools: Vec<String> = runtime
         .engine()
-        .tools_for_profile("lilia.profile.creator")
+        .tools_for_profile("lilia.profile.minimal")
         .into_iter()
         .map(|t| t.name)
         .collect();
     assert!(
-        creator_tools.iter().any(|t| t == "live.echo"),
-        "Creator profile must expose live-reloaded user plugin tool `live.echo`, got: {creator_tools:?}"
-    );
-    let standard_tools: Vec<String> = runtime
-        .engine()
-        .tools_for_profile("lilia.profile.standard")
-        .into_iter()
-        .map(|t| t.name)
-        .collect();
-    assert!(
-        !standard_tools.iter().any(|t| t == "live.echo"),
-        "Standard profile must NOT expose Creator user plugin tools"
+        !minimal_tools.iter().any(|t| t == "live.echo"),
+        "Minimal profile must NOT expose Creator user plugin tools"
     );
 
     // 4. Production default browser uses native_or_unavailable (reports "chromium-cdp" or "unavailable", never panics).

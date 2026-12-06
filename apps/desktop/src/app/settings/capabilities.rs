@@ -67,7 +67,7 @@ impl LiliaDesktopApp {
         settings.draft_plugin_id().set(String::new());
         settings.draft_plugin_name().set(String::new());
         settings.draft_plugin_description().set(String::new());
-        settings.draft_plugin_kind().set(String::from("process"));
+        settings.draft_plugin_kind().set(String::from("rust_crate"));
 
         self.sync_runtime_introspection(store)?;
         self.show_toast(
@@ -405,11 +405,8 @@ impl LiliaDesktopApp {
                 cfg.enabled = preserved_enabled;
                 cfg.requires_approval = requires_approval;
                 cfg.scope = target_scope;
-                let res = guard.upsert_mcp_server_with_auth(
-                    target_scope,
-                    cfg,
-                    token_owned.as_deref(),
-                );
+                let res =
+                    guard.upsert_mcp_server_with_auth(target_scope, cfg, token_owned.as_deref());
                 if res.is_ok() && is_editing && editing_trimmed_owned != trimmed_name_owned {
                     let _ = guard.remove_mcp_server(target_scope, &editing_trimmed_owned);
                 }
@@ -437,13 +434,10 @@ impl LiliaDesktopApp {
 
         let guard = self.harness_read();
         guard.set_active_workspace_root(workspace);
-        let existing = guard
-            .list_mcp_server_configs()
-            .ok()
-            .and_then(|list| {
-                list.into_iter()
-                    .find(|s| s.scope == target_scope && s.name == lookup_name)
-            });
+        let existing = guard.list_mcp_server_configs().ok().and_then(|list| {
+            list.into_iter()
+                .find(|s| s.scope == target_scope && s.name == lookup_name)
+        });
 
         let args: Vec<String> = args_text.split_whitespace().map(str::to_owned).collect();
         let mut cfg = build_mcp_server_config(
@@ -662,9 +656,7 @@ impl LiliaDesktopApp {
         settings.draft_hook_scope().set(String::from("global"));
         settings.draft_hook_enabled().set(true);
         settings.draft_hook_id().set(String::new());
-        settings
-            .draft_hook_event()
-            .set(String::from("PreToolUse"));
+        settings.draft_hook_event().set(String::from("PreToolUse"));
         settings.draft_hook_matcher().set(String::from("*"));
         settings.draft_hook_command().set(String::new());
         settings.draft_hook_args().set(String::new());
@@ -725,7 +717,11 @@ impl LiliaDesktopApp {
         } else {
             true
         };
-        let lookup_id = if is_editing { editing_trimmed } else { trimmed_id };
+        let lookup_id = if is_editing {
+            editing_trimmed
+        } else {
+            trimmed_id
+        };
         let existing = self.harness_read().list_hooks().ok().and_then(|list| {
             list.into_iter()
                 .find(|r| r.scope == target_scope && r.id == lookup_id)
@@ -742,7 +738,7 @@ impl LiliaDesktopApp {
             matcher: matcher_opt,
             matcher_kind: existing
                 .as_ref()
-                .map(|r| r.matcher_kind.clone())
+                .map(|r| r.matcher_kind)
                 .unwrap_or(HookMatcherKind::Glob),
             command: command.trim().to_owned(),
             args,
@@ -757,16 +753,14 @@ impl LiliaDesktopApp {
         };
         self.harness_read().upsert_hook(target_scope, rule)?;
         if is_editing && editing_trimmed != trimmed_id {
-            let _ = self.harness_read().remove_hook(target_scope, editing_trimmed);
+            let _ = self
+                .harness_read()
+                .remove_hook(target_scope, editing_trimmed);
         }
 
         Self::reset_hook_form(store);
         self.sync_extensions_config(store)?;
-        self.show_toast(
-            store,
-            "success",
-            format!("已保存钩子规则 `{trimmed_id}`"),
-        );
+        self.show_toast(store, "success", format!("已保存钩子规则 `{trimmed_id}`"));
         cx.flush_reactive()?;
         Ok(())
     }
@@ -858,7 +852,8 @@ impl LiliaDesktopApp {
         let settings = store.settings();
         let workspace = self.active_workspace_root(store)?;
         self.harness_read().set_active_workspace_root(workspace);
-        self.harness_read().remove_hook(parse_hook_scope(scope), id)?;
+        self.harness_read()
+            .remove_hook(parse_hook_scope(scope), id)?;
         if settings.draft_editing_hook_id().get_untracked() == id
             && settings.draft_hook_scope().get_untracked() == scope
         {
@@ -936,9 +931,7 @@ impl LiliaDesktopApp {
                 "仅支持编辑全局技能，未找到可编辑的全局技能 `/{name}`"
             ))));
         };
-        settings
-            .draft_editing_skill_name()
-            .set(skill.name.clone());
+        settings.draft_editing_skill_name().set(skill.name.clone());
         settings.draft_skill_name().set(skill.name);
         settings.draft_skill_description().set(skill.description);
         settings.draft_skill_body().set(skill.body);
@@ -955,6 +948,161 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         Self::reset_skill_form(session.store);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn preview_skill_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        name: &str,
+        source: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let workspace = self.active_workspace_root(store)?;
+        let guard = self.harness_read();
+        guard.set_active_workspace_root(workspace);
+        let skills = guard.list_skills()?;
+        drop(guard);
+
+        let want_scope = match source.trim() {
+            "全局" => Some(SkillScope::Global),
+            "工作区" | "项目" => Some(SkillScope::Workspace),
+            _ => None,
+        };
+        let found = skills
+            .iter()
+            .find(|s| s.name == name && want_scope.is_none_or(|scope| s.scope == scope))
+            .or_else(|| skills.iter().find(|s| s.name == name));
+        let Some(skill) = found else {
+            self.show_toast(store, "warning", format!("未找到技能 `/{name}` 的内容"));
+            cx.flush_reactive()?;
+            return Ok(());
+        };
+        let source_label = match skill.scope {
+            SkillScope::Global => "全局",
+            SkillScope::Workspace => "工作区",
+        };
+        let settings = store.settings();
+        settings.preview_skill_name().set(skill.name.clone());
+        settings.preview_skill_source().set(source_label.to_owned());
+        settings
+            .preview_skill_description()
+            .set(skill.description.clone());
+        settings.preview_skill_body().set(skill.body.clone());
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn close_skill_preview_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let settings = session.store.settings();
+        settings.preview_skill_name().set(String::new());
+        settings.preview_skill_source().set(String::new());
+        settings.preview_skill_description().set(String::new());
+        settings.preview_skill_body().set(String::new());
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn reconnect_mcp_server(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        name: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let name_trimmed = name.trim().to_owned();
+        if name_trimmed.is_empty() {
+            return Ok(());
+        }
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
+            let workspace = self.active_workspace_root(store)?;
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                guard.set_active_workspace_root(workspace);
+                let outcome = guard.connect_mcp_server(&name_trimmed);
+                let rows = collect_mcp_server_rows(&guard);
+                drop(guard);
+                let toast = match outcome {
+                    Ok(status) if status.connected => Some((
+                        "success",
+                        format!(
+                            "已连接 MCP 服务 `{name_trimmed}`（{} 个工具）",
+                            status.tool_names.len()
+                        ),
+                    )),
+                    Ok(status) => Some((
+                        "warning",
+                        status
+                            .last_error
+                            .unwrap_or_else(|| format!("MCP 服务 `{name_trimmed}` 尚未建立连接")),
+                    )),
+                    Err(err) => Some((
+                        "error",
+                        format!("连接 MCP 服务 `{name_trimmed}` 失败：{err}"),
+                    )),
+                };
+                dispatch_ctx.dispatch(
+                    SettingsMsg::McpRowsLoaded {
+                        rows,
+                        toast,
+                        clear_draft: false,
+                    }
+                    .into(),
+                );
+            });
+            return Ok(());
+        }
+        let workspace = self.active_workspace_root(store)?;
+        let guard = self.harness_read();
+        guard.set_active_workspace_root(workspace);
+        let outcome = guard.connect_mcp_server(&name_trimmed);
+        let rows = collect_mcp_server_rows(&guard);
+        drop(guard);
+        store.settings().mcp_servers().set(rows);
+        match outcome {
+            Ok(status) if status.connected => {
+                self.show_toast(
+                    store,
+                    "success",
+                    format!(
+                        "已连接 MCP 服务 `{name_trimmed}`（{} 个工具）",
+                        status.tool_names.len()
+                    ),
+                );
+            }
+            Ok(status) => {
+                self.show_toast(
+                    store,
+                    "warning",
+                    status
+                        .last_error
+                        .unwrap_or_else(|| format!("MCP 服务 `{name_trimmed}` 尚未建立连接")),
+                );
+            }
+            Err(err) => {
+                self.show_toast(
+                    store,
+                    "error",
+                    format!("连接 MCP 服务 `{name_trimmed}` 失败：{err}"),
+                );
+            }
+        }
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1002,9 +1150,19 @@ impl LiliaDesktopApp {
     }
 }
 
-pub(in crate::app) fn collect_mcp_server_rows(
-    harness: &LiliaHarnessRuntime,
-) -> Vec<McpServerRow> {
+pub(in crate::app) fn collect_mcp_server_rows(harness: &LiliaHarnessRuntime) -> Vec<McpServerRow> {
+    let live_statuses = harness.list_mcp_servers().unwrap_or_default();
+    let mut status_by_scope_name = std::collections::HashMap::new();
+    let mut status_by_name = std::collections::HashMap::new();
+    for status in &live_statuses {
+        let scope = match status.scope {
+            McpConfigScope::Global => "global",
+            McpConfigScope::Project => "project",
+        };
+        status_by_scope_name.insert((scope, status.name.as_str()), status);
+        status_by_name.insert(status.name.as_str(), status);
+    }
+
     let Ok(configs) = harness.list_mcp_server_configs() else {
         return Vec::new();
     };
@@ -1015,6 +1173,13 @@ pub(in crate::app) fn collect_mcp_server_rows(
                 McpConfigScope::Global => "global",
                 McpConfigScope::Project => "project",
             };
+            let live = status_by_scope_name
+                .get(&(scope, cfg.name.as_str()))
+                .or_else(|| status_by_name.get(cfg.name.as_str()))
+                .copied();
+            let connected = live.is_some_and(|s| s.connected);
+            let tool_names = live.map(|s| s.tool_names.clone()).unwrap_or_default();
+            let last_error = live.and_then(|s| s.last_error.clone()).unwrap_or_default();
             match cfg.transport {
                 McpTransportConfig::Stdio { command, args, .. } => {
                     let args_text = args.join(" ");
@@ -1034,6 +1199,9 @@ pub(in crate::app) fn collect_mcp_server_rows(
                         requires_approval: cfg.requires_approval,
                         scope: scope.to_owned(),
                         has_auth_token: false,
+                        connected,
+                        tool_names,
+                        last_error,
                     }
                 }
                 McpTransportConfig::Http {
@@ -1053,6 +1221,9 @@ pub(in crate::app) fn collect_mcp_server_rows(
                     has_auth_token: auth_credential_key
                         .as_deref()
                         .is_some_and(|key| harness.has_mcp_auth_token(key)),
+                    connected,
+                    tool_names,
+                    last_error,
                 },
             }
         })
@@ -1078,8 +1249,7 @@ fn uninstall_plugin_blocking(harness: &LiliaHarnessRuntime, trimmed: &str) -> Re
         if target_canon == sandbox.root() {
             return Err(String::from("扩展目录路径超出允许范围"));
         }
-        std::fs::remove_dir_all(&target_canon)
-            .map_err(|err| format!("删除扩展目录失败：{err}"))?;
+        std::fs::remove_dir_all(&target_canon).map_err(|err| format!("删除扩展目录失败：{err}"))?;
     }
     Ok(())
 }

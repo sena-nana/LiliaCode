@@ -92,6 +92,74 @@ pub fn redact_url(value: &str) -> String {
     )
 }
 
+/// Pointer action kind forwarded from a host interactive surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserPointerEventKind {
+    Down,
+    Up,
+    Move,
+}
+
+/// Mouse button forwarded from a host interactive surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserMouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+/// Normalized pointer input targeting a rendered browser surface (`u, v` in `[0.0, 1.0]`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrowserSurfacePointerInput {
+    pub u: f32,
+    pub v: f32,
+    pub button: BrowserMouseButton,
+    pub kind: BrowserPointerEventKind,
+    pub click_count: u8,
+}
+
+/// Normalized wheel/scroll input targeting a rendered browser surface (`u, v` in `[0.0, 1.0]`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrowserSurfaceWheelInput {
+    pub u: f32,
+    pub v: f32,
+    pub delta_x: f32,
+    pub delta_y: f32,
+}
+
+/// Keyboard key input forwarded from a host interactive surface.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserSurfaceKeyInput {
+    pub key: String,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+/// Maps normalized surface UV coordinates to viewport pixel coordinates, rejecting non-finite
+/// values and clamping `u`/`v` safely into `[0.0, 1.0]`.
+pub fn map_surface_uv_to_viewport(
+    u: f32,
+    v: f32,
+    viewport_width: u32,
+    viewport_height: u32,
+) -> Result<(f64, f64), BrowserError> {
+    if !u.is_finite() || !v.is_finite() {
+        return Err(BrowserError::InvalidInput(
+            "browser surface UV coordinates must be finite".to_owned(),
+        ));
+    }
+    let clamped_u = f64::from(u.clamp(0.0, 1.0));
+    let clamped_v = f64::from(v.clamp(0.0, 1.0));
+    Ok((
+        f64::from(viewport_width) * clamped_u,
+        f64::from(viewport_height) * clamped_v,
+    ))
+}
+
 /// Result returned by a [`BrowserBackend`] after executing an operation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserBackendOutcome {
@@ -147,6 +215,50 @@ pub trait BrowserBackend: Send + Sync {
         ))
     }
 
+    /// Dispatches a pointer event (down/up/move) mapped from normalized surface coordinates `(u, v)`.
+    fn dispatch_surface_pointer(
+        &self,
+        _scope: &BrowserScope,
+        _input: &BrowserSurfacePointerInput,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        Err(BrowserError::InvalidInput(
+            "surface pointer input is not supported by this browser backend".to_owned(),
+        ))
+    }
+
+    /// Dispatches a mouse wheel event mapped from normalized surface coordinates `(u, v)`.
+    fn dispatch_surface_wheel(
+        &self,
+        _scope: &BrowserScope,
+        _input: &BrowserSurfaceWheelInput,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        Err(BrowserError::InvalidInput(
+            "surface wheel input is not supported by this browser backend".to_owned(),
+        ))
+    }
+
+    /// Dispatches a keyboard key event with modifiers to the active element in `scope`.
+    fn dispatch_surface_key(
+        &self,
+        _scope: &BrowserScope,
+        _input: &BrowserSurfaceKeyInput,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        Err(BrowserError::InvalidInput(
+            "surface key input is not supported by this browser backend".to_owned(),
+        ))
+    }
+
+    /// Inserts UTF-8 text into the currently focused element in `scope`.
+    fn dispatch_surface_text(
+        &self,
+        _scope: &BrowserScope,
+        _text: &str,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        Err(BrowserError::InvalidInput(
+            "surface text input is not supported by this browser backend".to_owned(),
+        ))
+    }
+
     /// Returns the latest plain-text body excerpt observed in `scope`, if captured by the backend.
     fn page_text_excerpt(&self, _scope: &BrowserScope) -> Option<String> {
         None
@@ -164,6 +276,17 @@ pub trait BrowserBackend: Send + Sync {
     }
 
     fn close_scope(&self, scope: &BrowserScope) -> Result<(), BrowserError>;
+
+    /// Switches between headless (`true`) and visible window (`false`) browser modes.
+    /// Returns the resulting headless state (`true` = headless, `false` = visible window).
+    fn set_headless(&self, _headless: bool) -> Result<bool, BrowserError> {
+        Ok(true)
+    }
+
+    /// Returns `true` when the browser backend is configured to run headless.
+    fn is_headless(&self) -> bool {
+        true
+    }
 
     /// Shuts down any underlying browser process managed by this backend.
     fn shutdown(&self) {}
@@ -204,6 +327,38 @@ impl BrowserBackend for UnavailableBrowserBackend {
         &self,
         _scope: &BrowserScope,
         _key: &str,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        Err(Self::unavailable_error())
+    }
+
+    fn dispatch_surface_pointer(
+        &self,
+        _scope: &BrowserScope,
+        _input: &BrowserSurfacePointerInput,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        Err(Self::unavailable_error())
+    }
+
+    fn dispatch_surface_wheel(
+        &self,
+        _scope: &BrowserScope,
+        _input: &BrowserSurfaceWheelInput,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        Err(Self::unavailable_error())
+    }
+
+    fn dispatch_surface_key(
+        &self,
+        _scope: &BrowserScope,
+        _input: &BrowserSurfaceKeyInput,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        Err(Self::unavailable_error())
+    }
+
+    fn dispatch_surface_text(
+        &self,
+        _scope: &BrowserScope,
+        _text: &str,
     ) -> Result<BrowserBackendOutcome, BrowserError> {
         Err(Self::unavailable_error())
     }

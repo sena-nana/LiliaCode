@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
     IntoView, Store, StoreList, StorePath, callout, dynamic, group_row_on_line, segmented,
@@ -7,11 +8,10 @@ use nana_ui::runtime::view::{
     text_input, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, Button, ControlSize, SegmentedOptionChosen, SelectChanged, SelectOption,
+    Activate, Button, ControlSize, LengthSpec, SegmentedOptionChosen, SelectChanged, SelectOption,
     SemanticColorRole, Stack, StatusTone, TextArea, TextInput,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep};
-use nana_ui::ButtonKind;
 
 use crate::messages::{ConversationMsg, PendingConfirmAction, SettingsMsg, ShellMsg};
 use crate::panels::outlined_item_card;
@@ -56,6 +56,7 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                 let scope_val = row.scope().get_untracked();
                 let toggle_name = name_val.clone();
                 let toggle_scope = scope_val.clone();
+                let reconnect_name = name_val.clone();
                 let edit_name = name_val.clone();
                 let edit_scope = scope_val.clone();
                 let delete_name = name_val.clone();
@@ -63,8 +64,8 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
 
                 let toggle_target =
                     format!("{}{}", target_ids::SETTINGS_MCP_TOGGLE_PREFIX, name_val);
-                let edit_target =
-                    format!("{}{}", target_ids::SETTINGS_MCP_EDIT_PREFIX, name_val);
+                let reconnect_target = format!("lilia.settings.mcp.reconnect.{name_val}");
+                let edit_target = format!("{}{}", target_ids::SETTINGS_MCP_EDIT_PREFIX, name_val);
                 let delete_target =
                     format!("{}{}", target_ids::SETTINGS_MCP_DELETE_PREFIX, name_val);
 
@@ -82,24 +83,112 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                         reactive_tag(move || scope_label_zh(&row.scope().get()).to_owned()),
                         when(move || row.has_auth_token().get(), || tag("已配令牌")),
                         when(move || row.requires_approval().get(), || tag("需确认")),
+                        when(
+                            move || !row.tool_names().get().is_empty(),
+                            move || {
+                                status_badge(move || {
+                                    Arc::<str>::from(format!(
+                                        "{} 个工具",
+                                        row.tool_names().get().len()
+                                    ))
+                                })
+                                .tone(StatusTone::Info)
+                                .compact(true)
+                            },
+                        ),
                         status_badge(move || {
-                            if row.enabled().get() {
-                                Arc::from("已启用")
-                            } else {
+                            if !row.enabled().get() {
                                 Arc::from("已停用")
+                            } else if row.connected().get() {
+                                Arc::from("已连接")
+                            } else if !row.last_error().get().trim().is_empty() {
+                                Arc::from("连接失败")
+                            } else {
+                                Arc::from("未连接")
                             }
                         })
                         .tone(move || {
-                            if row.enabled().get() {
-                                StatusTone::Success
-                            } else {
+                            if !row.enabled().get() {
                                 StatusTone::Neutral
+                            } else if row.connected().get() {
+                                StatusTone::Success
+                            } else if !row.last_error().get().trim().is_empty() {
+                                StatusTone::Danger
+                            } else {
+                                StatusTone::Warning
                             }
                         })
                         .compact(true),
                     )),
                     text(row.target_summary()).foreground(Some(SemanticColorRole::Muted)),
+                    when(
+                        move || row.enabled().get() && !row.last_error().get().trim().is_empty(),
+                        move || {
+                            callout(tabler::ALERT_TRIANGLE, StatusTone::Warning, move || {
+                                row.last_error().get()
+                            })
+                            .quiet()
+                        },
+                    ),
+                    dynamic(
+                        move || row.tool_names().get(),
+                        |tools| {
+                            if tools.is_empty() {
+                                return ().into_any();
+                            }
+                            let display_tools: Vec<String> =
+                                tools.iter().take(12).cloned().collect();
+                            let overflow = tools.len().saturating_sub(display_tools.len());
+                            widget(
+                                Stack::row(0.0)
+                                    .gap_step(SpacingStep::Xs)
+                                    .wrap(true)
+                                    .min_width(LengthSpec::Px(0.0)),
+                            )
+                            .with(move |container| {
+                                for name in display_tools {
+                                    container.add(tag(name));
+                                }
+                                if overflow > 0 {
+                                    container.add(tag(format!("+{overflow} 个工具")));
+                                }
+                            })
+                            .into_any()
+                        },
+                    ),
                     widget(settings_row_actions_bar()).children((
+                        when(
+                            move || row.enabled().get(),
+                            move || {
+                                let reconnect_name = reconnect_name.clone();
+                                bind_target_dynamic(
+                                    widget(
+                                        Button::new("")
+                                            .kind(ButtonKind::Subtle)
+                                            .size(ControlSize::Small),
+                                    )
+                                    .label(move || {
+                                        if row.connected().get() {
+                                            String::from("重连")
+                                        } else {
+                                            String::from("连接")
+                                        }
+                                    }),
+                                    reconnect_target.clone(),
+                                )
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                SettingsMsg::ReconnectMcpServer(
+                                                    reconnect_name.clone(),
+                                                ),
+                                            ),
+                                        );
+                                    },
+                                )
+                            },
+                        ),
                         bind_target_dynamic(
                             widget(
                                 Button::new("")
@@ -116,28 +205,34 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                             toggle_target,
                         )
                         .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ToggleMcpServer {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::ToggleMcpServer {
                                     name: toggle_name.clone(),
                                     scope: toggle_scope.clone(),
                                     enabled: !row.enabled().get_untracked(),
-                                }));
+                                },
+                            ));
                         }),
                         bind_target_dynamic(subtle_small_button("编辑"), edit_target).on_cx(
                             move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::EditMcpServer {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::EditMcpServer {
                                         name: edit_name.clone(),
                                         scope: edit_scope.clone(),
-                                    }));
+                                    },
+                                ));
                             },
                         ),
                         bind_target_dynamic(danger_small_button("删除"), delete_target).on_cx(
                             move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::RequestConfirm(
                                         PendingConfirmAction::DeleteMcpServer {
                                             name: delete_name.clone(),
                                             scope: delete_scope.clone(),
                                         },
-                                    )));
+                                    ),
+                                ));
                             },
                         ),
                     )),
@@ -154,12 +249,16 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                     segmented_option("本地命令")
                         .selected(move || settings.draft_mcp_transport().get() != "http")
                         .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftMcpTransport("stdio")));
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetDraftMcpTransport("stdio"),
+                            ));
                         }),
                     segmented_option("远程 HTTP")
                         .selected(move || settings.draft_mcp_transport().get() == "http")
                         .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftMcpTransport("http")));
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetDraftMcpTransport("http"),
+                            ));
                         }),
                 )),
                 target_ids::SETTINGS_MCP_TRANSPORT,
@@ -194,13 +293,13 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                         settings_row("命令参数（可选）")
                             .stacked(true)
                             .control(bind_target(
-                                text_input()
-                                    .placeholder(
-                                        "空格分隔参数，如 -y @modelcontextprotocol/server-filesystem .",
-                                    )
-                                    .model(settings.draft_mcp_args()),
-                                target_ids::SETTINGS_MCP_ARGS,
-                            )),
+                            text_input()
+                                .placeholder(
+                                    "空格分隔参数，如 -y @modelcontextprotocol/server-filesystem .",
+                                )
+                                .model(settings.draft_mcp_args()),
+                            target_ids::SETTINGS_MCP_ARGS,
+                        )),
                     )
                     .visible(move || settings.draft_mcp_transport().get() != "http"),
                     group_row_on_line(
@@ -235,12 +334,10 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                             )),
                     )
                     .visible(move || settings.draft_mcp_transport().get() == "http"),
-                    group_row_on_line(
-                        settings_row("调用前需用户确认").control(bind_target(
-                            switch("").model(settings.draft_mcp_requires_approval()),
-                            target_ids::SETTINGS_MCP_REQUIRES_APPROVAL,
-                        )),
-                    ),
+                    group_row_on_line(settings_row("调用前需用户确认").control(bind_target(
+                        switch("").model(settings.draft_mcp_requires_approval()),
+                        target_ids::SETTINGS_MCP_REQUIRES_APPROVAL,
+                    ))),
                 ],
             )
             .footer(settings_form_footer(
@@ -282,14 +379,16 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
             .keyed(|skill| format!("{}::{}", skill.source, skill.name))
             .each(|skill| {
                 let name_val = skill.name().get_untracked();
+                let source_val = skill.source().get_untracked();
                 let use_name = name_val.clone();
+                let preview_name = name_val.clone();
+                let preview_source = source_val.clone();
                 let edit_name = name_val.clone();
                 let delete_name = name_val.clone();
 
-                let use_target =
-                    format!("{}{}", target_ids::SETTINGS_SKILL_USE_PREFIX, name_val);
-                let edit_target =
-                    format!("{}{}", target_ids::SETTINGS_SKILL_EDIT_PREFIX, name_val);
+                let use_target = format!("{}{}", target_ids::SETTINGS_SKILL_USE_PREFIX, name_val);
+                let preview_target = format!("lilia.settings.skill.preview.{name_val}");
+                let edit_target = format!("{}{}", target_ids::SETTINGS_SKILL_EDIT_PREFIX, name_val);
                 let delete_target =
                     format!("{}{}", target_ids::SETTINGS_SKILL_DELETE_PREFIX, name_val);
 
@@ -307,40 +406,76 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
                         },
                     ),
                     widget(settings_row_actions_bar()).children((
-                        bind_target_dynamic(subtle_small_button("在对话中使用"), use_target)
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::UseSkillInComposer(use_name.clone())));
-                            }),
+                        bind_target_dynamic(subtle_small_button("在对话中使用"), use_target).on_cx(
+                            move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ConversationMsg::UseSkillInComposer(use_name.clone()),
+                                ));
+                            },
+                        ),
+                        when(
+                            move || skill.source().get() != "全局",
+                            move || {
+                                let preview_name = preview_name.clone();
+                                let preview_source = preview_source.clone();
+                                bind_target_dynamic(
+                                    subtle_small_button("查看内容"),
+                                    preview_target.clone(),
+                                )
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                SettingsMsg::PreviewSkill {
+                                                    name: preview_name.clone(),
+                                                    source: preview_source.clone(),
+                                                },
+                                            ),
+                                        );
+                                    },
+                                )
+                            },
+                        ),
                         when(
                             move || skill.source().get() == "全局",
                             move || {
                                 let edit_name = edit_name.clone();
                                 let delete_name = delete_name.clone();
-                                widget(
-                                    Stack::row(0.0)
-                                        .gap_step(SpacingRole::Buttons)
-                                        .wrap(true),
-                                )
-                                .children((
-                                    bind_target_dynamic(
-                                        subtle_small_button("编辑"),
-                                        edit_target.clone(),
-                                    )
-                                    .on_cx(move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::EditGlobalSkill(edit_name.clone())));
-                                    }),
-                                    bind_target_dynamic(
-                                        danger_small_button("删除"),
-                                        delete_target.clone(),
-                                    )
-                                    .on_cx(move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(
-                                                PendingConfirmAction::DeleteGlobalSkill(
-                                                    delete_name.clone(),
-                                                ),
-                                            )));
-                                    }),
-                                ))
+                                widget(Stack::row(0.0).gap_step(SpacingRole::Buttons).wrap(true))
+                                    .children((
+                                        bind_target_dynamic(
+                                            subtle_small_button("编辑"),
+                                            edit_target.clone(),
+                                        )
+                                        .on_cx(
+                                            move |_, _: &Activate, cx| {
+                                                cx.dispatch_program_all(
+                                                    crate::messages::DesktopMessage::from(
+                                                        SettingsMsg::EditGlobalSkill(
+                                                            edit_name.clone(),
+                                                        ),
+                                                    ),
+                                                );
+                                            },
+                                        ),
+                                        bind_target_dynamic(
+                                            danger_small_button("删除"),
+                                            delete_target.clone(),
+                                        )
+                                        .on_cx(
+                                            move |_, _: &Activate, cx| {
+                                                cx.dispatch_program_all(
+                                                    crate::messages::DesktopMessage::from(
+                                                        ShellMsg::RequestConfirm(
+                                                            PendingConfirmAction::DeleteGlobalSkill(
+                                                                delete_name.clone(),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                );
+                                            },
+                                        ),
+                                    ))
                             },
                         ),
                     )),
@@ -387,12 +522,14 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
                         )),
                     ),
                     group_row_on_line(
-                        settings_row("技能提示词正文").stacked(true).control(bind_target(
-                            widget(TextArea::new("").auto_grow(3, 6))
-                                .placeholder("输入触发该技能时注入的指令正文")
-                                .model(settings.draft_skill_body()),
-                            target_ids::SETTINGS_SKILL_BODY,
-                        )),
+                        settings_row("技能提示词正文")
+                            .stacked(true)
+                            .control(bind_target(
+                                widget(TextArea::new("").auto_grow(3, 6))
+                                    .placeholder("输入触发该技能时注入的指令正文")
+                                    .model(settings.draft_skill_body()),
+                                target_ids::SETTINGS_SKILL_BODY,
+                            )),
                     ),
                 ],
             )
@@ -416,7 +553,56 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
         },
     );
 
-    widget(settings_section_column()).children((list_section, form_card))
+    let preview_card = when(
+        move || !settings.preview_skill_name().get().trim().is_empty(),
+        move || {
+            widget(outlined_item_card(SpacingStep::Sm)).children((
+                widget(settings_item_header()).children((
+                    text(move || format!("技能内容预览：/{}", settings.preview_skill_name().get()))
+                        .foreground(Some(SemanticColorRole::Text)),
+                    widget(Stack::spacer()),
+                    reactive_tag(move || {
+                        format!("{}技能（只读）", settings.preview_skill_source().get())
+                    }),
+                )),
+                when(
+                    move || !settings.preview_skill_description().get().trim().is_empty(),
+                    move || {
+                        text(settings.preview_skill_description())
+                            .foreground(Some(SemanticColorRole::Muted))
+                    },
+                ),
+                widget(
+                    TextArea::new("")
+                        .read_only(true)
+                        .auto_grow(4, 10)
+                        .accessible_name("技能提示词只读预览"),
+                )
+                .value(settings.preview_skill_body()),
+                widget(settings_footer_bar()).children((
+                    subtle_small_button("在对话中使用").on_cx(move |_, _: &Activate, cx| {
+                        let name = settings.preview_skill_name().get_untracked();
+                        if !name.trim().is_empty() {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ConversationMsg::UseSkillInComposer(name),
+                            ));
+                        }
+                    }),
+                    bind_target_dynamic(
+                        subtle_small_button("关闭预览"),
+                        String::from("lilia.settings.skill.preview-close"),
+                    )
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            SettingsMsg::CloseSkillPreview,
+                        ));
+                    }),
+                )),
+            ))
+        },
+    );
+
+    widget(settings_section_column()).children((list_section, preview_card, form_card))
 }
 
 pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -443,8 +629,7 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
 
                 let toggle_target =
                     format!("{}{}", target_ids::SETTINGS_HOOK_TOGGLE_PREFIX, id_val);
-                let edit_target =
-                    format!("{}{}", target_ids::SETTINGS_HOOK_EDIT_PREFIX, id_val);
+                let edit_target = format!("{}{}", target_ids::SETTINGS_HOOK_EDIT_PREFIX, id_val);
                 let delete_target =
                     format!("{}{}", target_ids::SETTINGS_HOOK_DELETE_PREFIX, id_val);
 
@@ -505,28 +690,34 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
                             toggle_target,
                         )
                         .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ToggleHookRule {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::ToggleHookRule {
                                     id: toggle_id.clone(),
                                     scope: toggle_scope.clone(),
                                     enabled: !rule.enabled().get_untracked(),
-                                }));
+                                },
+                            ));
                         }),
                         bind_target_dynamic(subtle_small_button("编辑"), edit_target).on_cx(
                             move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::EditHookRule {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::EditHookRule {
                                         id: edit_id.clone(),
                                         scope: edit_scope.clone(),
-                                    }));
+                                    },
+                                ));
                             },
                         ),
                         bind_target_dynamic(danger_small_button("删除"), delete_target).on_cx(
                             move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::RequestConfirm(
                                         PendingConfirmAction::DeleteHookRule {
                                             id: delete_id.clone(),
                                             scope: delete_scope.clone(),
                                         },
-                                    )));
+                                    ),
+                                ));
                             },
                         ),
                     )),
@@ -555,7 +746,9 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
                             "TurnEnd" => "TurnEnd",
                             _ => "PreToolUse",
                         };
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftHookEvent(static_ev)));
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            SettingsMsg::SetDraftHookEvent(static_ev),
+                        ));
                     }),
                 target_ids::SETTINGS_HOOK_EVENT,
             );
@@ -577,12 +770,14 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
                     ),
                     group_row_on_line(settings_row("触发事件").control(event_select)),
                     group_row_on_line(
-                        settings_row("工具匹配规则").stacked(true).control(bind_target(
-                            text_input()
-                                .placeholder("如 terminal.* 或 *")
-                                .model(settings.draft_hook_matcher()),
-                            target_ids::SETTINGS_HOOK_MATCHER,
-                        )),
+                        settings_row("工具匹配规则")
+                            .stacked(true)
+                            .control(bind_target(
+                                text_input()
+                                    .placeholder("如 terminal.* 或 *")
+                                    .model(settings.draft_hook_matcher()),
+                                target_ids::SETTINGS_HOOK_MATCHER,
+                            )),
                     ),
                     group_row_on_line(
                         settings_row("执行命令").stacked(true).control(bind_target(
@@ -629,12 +824,16 @@ pub(super) fn build_extensions_management_view(store: Store<WorkbenchStore>) -> 
             segmented_option("独立进程")
                 .selected(move || settings.draft_plugin_kind().get() != "rust_crate")
                 .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftPluginKind("process")));
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftPluginKind("process"),
+                    ));
                 }),
             segmented_option("原生模块")
                 .selected(move || settings.draft_plugin_kind().get() == "rust_crate")
                 .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftPluginKind("rust_crate")));
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftPluginKind("rust_crate"),
+                    ));
                 }),
         )),
         target_ids::PLUGINS_KIND,
@@ -650,9 +849,8 @@ pub(super) fn build_extensions_management_view(store: Store<WorkbenchStore>) -> 
                     .error(move || {
                         let raw = settings.draft_plugin_id().get();
                         let trimmed = raw.trim();
-                        (!trimmed.is_empty() && !is_valid_plugin_id(trimmed)).then(|| {
-                            Arc::from("扩展标识需为 2~48 位小写字母、数字、- 或 _")
-                        })
+                        (!trimmed.is_empty() && !is_valid_plugin_id(trimmed))
+                            .then(|| Arc::from("扩展标识需为 2~48 位小写字母、数字、- 或 _"))
                     })
                     .control(bind_target(
                         text_input()
@@ -693,7 +891,9 @@ pub(super) fn build_extensions_management_view(store: Store<WorkbenchStore>) -> 
                     || settings.draft_plugin_name().get().trim().is_empty()
             })
             .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ScaffoldPlugin));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::ScaffoldPlugin,
+                ));
             }),
         ),
     );
@@ -714,10 +914,8 @@ pub(super) fn build_extensions_management_view(store: Store<WorkbenchStore>) -> 
                 let reload_id = id_val.clone();
                 let uninstall_id = id_val.clone();
 
-                let validate_target =
-                    format!("{}{}", target_ids::PLUGINS_VALIDATE_PREFIX, id_val);
-                let reload_target =
-                    format!("{}{}", target_ids::PLUGINS_RELOAD_PREFIX, id_val);
+                let validate_target = format!("{}{}", target_ids::PLUGINS_VALIDATE_PREFIX, id_val);
+                let reload_target = format!("{}{}", target_ids::PLUGINS_RELOAD_PREFIX, id_val);
                 let uninstall_target =
                     format!("{}{}", target_ids::PLUGINS_UNINSTALL_PREFIX, id_val);
 
@@ -742,37 +940,39 @@ pub(super) fn build_extensions_management_view(store: Store<WorkbenchStore>) -> 
                         })
                         .compact(true),
                     )),
-                    text(move || nana_ui::path::display_path(&plugin.path().get(), false))
+                    text(move || nana_ui::path::display_path(plugin.path().get(), false))
                         .foreground(Some(SemanticColorRole::Muted)),
                     when(
                         move || !plugin.errors_summary().get().trim().is_empty(),
                         move || {
-                            callout(
-                                tabler::ALERT_TRIANGLE,
-                                StatusTone::Warning,
-                                move || plugin.errors_summary().get(),
-                            )
+                            callout(tabler::ALERT_TRIANGLE, StatusTone::Warning, move || {
+                                plugin.errors_summary().get()
+                            })
                             .quiet()
                         },
                     ),
                     widget(settings_row_actions_bar()).children((
                         bind_target_dynamic(subtle_small_button("校验"), validate_target).on_cx(
                             move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ValidatePlugin(validate_id.clone())));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::ValidatePlugin(validate_id.clone()),
+                                ));
                             },
                         ),
                         bind_target_dynamic(subtle_small_button("热重载"), reload_target).on_cx(
                             move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ReloadPlugin(reload_id.clone())));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::ReloadPlugin(reload_id.clone()),
+                                ));
                             },
                         ),
                         bind_target_dynamic(danger_small_button("卸载"), uninstall_target).on_cx(
                             move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(
-                                        PendingConfirmAction::UninstallPlugin(
-                                            uninstall_id.clone(),
-                                        ),
-                                    )));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::RequestConfirm(
+                                        PendingConfirmAction::UninstallPlugin(uninstall_id.clone()),
+                                    ),
+                                ));
                             },
                         ),
                     )),

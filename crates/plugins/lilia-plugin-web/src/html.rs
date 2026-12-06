@@ -8,8 +8,8 @@ pub struct ExtractedHtml {
 }
 
 const SKIP_TAGS: &[&str] = &[
-    "script", "style", "noscript", "template", "svg", "nav", "footer", "header", "aside", "iframe",
-    "canvas", "object", "embed",
+    "script", "style", "noscript", "template", "svg", "nav", "footer", "aside", "iframe", "canvas",
+    "object", "embed",
 ];
 
 const BLOCK_TAGS: &[&str] = &[
@@ -36,9 +36,12 @@ pub fn html_to_markdown(html: &str, base_url: Option<&Url>) -> ExtractedHtml {
     let mut title = String::new();
     let mut in_title = false;
     let mut skip_stack: Vec<String> = Vec::new();
+    let mut content_depth: usize = 0;
     let mut in_pre = false;
     let mut list_stack: Vec<ListKind> = Vec::new();
     let mut active_link: Option<LinkState> = None;
+    let mut table_row_count: usize = 0;
+    let mut current_row_cells: usize = 0;
 
     let bytes = html.as_bytes();
     let mut i = 0;
@@ -80,6 +83,31 @@ pub fn html_to_markdown(html: &str, base_url: Option<&Url>) -> ExtractedHtml {
 
                 if tag_name == "title" {
                     in_title = !is_closing;
+                    continue;
+                }
+
+                if tag_name == "article" || tag_name == "main" {
+                    if !is_closing && !is_self_closing {
+                        content_depth = content_depth.saturating_add(1);
+                    } else if is_closing {
+                        content_depth = content_depth.saturating_sub(1);
+                    }
+                }
+
+                if tag_name == "header" {
+                    if !is_closing && !is_self_closing {
+                        if content_depth == 0 {
+                            skip_stack.push(tag_name);
+                        } else if skip_stack.is_empty() {
+                            ensure_blank_line(&mut out);
+                        }
+                    } else if is_closing {
+                        if let Some(pos) = skip_stack.iter().rposition(|t| t == "header") {
+                            skip_stack.truncate(pos);
+                        } else if skip_stack.is_empty() {
+                            ensure_blank_line(&mut out);
+                        }
+                    }
                     continue;
                 }
 
@@ -213,17 +241,79 @@ pub fn html_to_markdown(html: &str, base_url: Option<&Url>) -> ExtractedHtml {
                             }
                         }
                     }
+                    "img" => {
+                        if !is_closing && let Some(alt_raw) = extract_attr(attrs_raw, "alt") {
+                            let alt = collapse_inline_whitespace(&decode_html_entities(&alt_raw));
+                            if !alt.is_empty() {
+                                if let Some(link) = active_link.as_mut() {
+                                    if !link.text.is_empty() && !link.text.ends_with(' ') {
+                                        link.text.push(' ');
+                                    }
+                                    link.text.push_str(&alt);
+                                } else {
+                                    let src = extract_attr(attrs_raw, "src")
+                                        .map(|s| decode_html_entities(&s))
+                                        .and_then(|s| resolve_link_href(&s, base_url));
+                                    if let Some(url) = src {
+                                        out.push_str("![");
+                                        out.push_str(&alt);
+                                        out.push_str("](");
+                                        out.push_str(&url);
+                                        out.push(')');
+                                    } else {
+                                        out.push('[');
+                                        out.push_str(&alt);
+                                        out.push(']');
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "table" => {
+                        if !is_closing {
+                            table_row_count = 0;
+                            current_row_cells = 0;
+                        }
+                        ensure_blank_line(&mut out);
+                    }
+                    "tr" => {
+                        if !is_closing {
+                            current_row_cells = 0;
+                            ensure_newline(&mut out);
+                        } else if current_row_cells > 0 {
+                            while out.ends_with(' ') {
+                                out.pop();
+                            }
+                            if !out.ends_with('|') {
+                                out.push_str(" |");
+                            }
+                            out.push('\n');
+                            table_row_count += 1;
+                            if table_row_count == 1 {
+                                out.push('|');
+                                for _ in 0..current_row_cells {
+                                    out.push_str(" --- |");
+                                }
+                                out.push('\n');
+                            }
+                            current_row_cells = 0;
+                        }
+                    }
                     "td" | "th" => {
-                        if is_closing {
+                        if !is_closing {
+                            if current_row_cells == 0 {
+                                out.push_str("| ");
+                            }
+                            current_row_cells += 1;
+                        } else {
+                            while out.ends_with(' ') {
+                                out.pop();
+                            }
                             out.push_str(" | ");
                         }
                     }
                     tag if BLOCK_TAGS.contains(&tag) => {
-                        if tag == "tr" {
-                            ensure_newline(&mut out);
-                        } else {
-                            ensure_blank_line(&mut out);
-                        }
+                        ensure_blank_line(&mut out);
                     }
                     _ => {}
                 }
@@ -520,7 +610,11 @@ fn normalize_markdown(raw: &str) -> String {
             lines.push(line.to_owned());
             continue;
         }
-        let cleaned = trimmed_end.trim_end_matches(" |").trim_end();
+        let cleaned = if trimmed_end.starts_with('|') {
+            trimmed_end
+        } else {
+            trimmed_end.trim_end_matches(" |").trim_end()
+        };
         if cleaned.is_empty() {
             blank_run += 1;
             if blank_run <= 1 && !lines.is_empty() {
@@ -551,5 +645,35 @@ mod tests {
         let trailing_lt = html_to_markdown("<title>Hi</title><p>x <", None);
         assert_eq!(trailing_lt.title.as_deref(), Some("Hi"));
         assert!(trailing_lt.markdown.contains("x <"));
+    }
+
+    #[test]
+    fn html_to_markdown_keeps_article_header_table_separator_and_img_alt() {
+        let html = r#"
+<html><body>
+  <header><nav><a href="/nav">Site Nav</a></nav></header>
+  <main>
+    <article>
+      <header><h1>Article Title</h1></header>
+      <p>Diagram: <img src="https://example.com/a.png" alt="Architecture Flow" /></p>
+      <table>
+        <tr><th>Name</th><th>Role</th></tr>
+        <tr><td>Alice</td><td>Admin</td></tr>
+      </table>
+    </article>
+  </main>
+</body></html>
+"#;
+        let extracted = html_to_markdown(html, None);
+        assert!(!extracted.markdown.contains("Site Nav"));
+        assert!(extracted.markdown.contains("# Article Title"));
+        assert!(
+            extracted
+                .markdown
+                .contains("![Architecture Flow](https://example.com/a.png)")
+        );
+        assert!(extracted.markdown.contains("| Name | Role |"));
+        assert!(extracted.markdown.contains("| --- | --- |"));
+        assert!(extracted.markdown.contains("| Alice | Admin |"));
     }
 }

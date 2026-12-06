@@ -77,6 +77,12 @@ impl LiliaDesktopApp {
             SettingsMsg::ProviderConnectionTested { label, result } => {
                 self.handle_provider_connection_tested(window_id, cx, &label, result)
             }
+            SettingsMsg::FetchProviderModels => {
+                self.start_fetch_provider_models(window_id, cx, context)
+            }
+            SettingsMsg::ProviderModelsLoaded { result } => {
+                self.handle_provider_models_loaded(window_id, cx, result)
+            }
             SettingsMsg::ImportEnvProvider(env_var) => {
                 self.import_env_provider(window_id, cx, &env_var)
             }
@@ -102,6 +108,9 @@ impl LiliaDesktopApp {
                 scope,
                 enabled,
             } => self.toggle_mcp_server(window_id, cx, &name, &scope, enabled),
+            SettingsMsg::ReconnectMcpServer(name) => {
+                self.reconnect_mcp_server(window_id, cx, &name)
+            }
             SettingsMsg::SetDraftHookEvent(event) => {
                 if let Some(session) = self.windows.get(&window_id) {
                     session
@@ -125,7 +134,13 @@ impl LiliaDesktopApp {
             SettingsMsg::EditGlobalSkill(name) => {
                 self.edit_global_skill_action(window_id, cx, &name)
             }
-            SettingsMsg::CancelEditGlobalSkill => self.cancel_edit_global_skill_action(window_id, cx),
+            SettingsMsg::CancelEditGlobalSkill => {
+                self.cancel_edit_global_skill_action(window_id, cx)
+            }
+            SettingsMsg::PreviewSkill { name, source } => {
+                self.preview_skill_action(window_id, cx, &name, &source)
+            }
+            SettingsMsg::CloseSkillPreview => self.close_skill_preview_action(window_id, cx),
             SettingsMsg::SelectWebSearchProvider(provider) => {
                 self.select_web_search_provider(window_id, cx, &provider)
             }
@@ -354,7 +369,7 @@ impl LiliaDesktopApp {
                         settings.draft_plugin_id().set(String::new());
                         settings.draft_plugin_name().set(String::new());
                         settings.draft_plugin_description().set(String::new());
-                        settings.draft_plugin_kind().set(String::from("process"));
+                        settings.draft_plugin_kind().set(String::from("rust_crate"));
                         if !toast_msg.is_empty() {
                             self.show_toast(store, "success", toast_msg);
                         }
@@ -420,6 +435,29 @@ impl LiliaDesktopApp {
                 }
                 Ok(())
             }
+            SettingsMsg::CopyRemotePairingUri => self.copy_remote_pairing_uri(window_id, cx),
+            SettingsMsg::RemoteToggleRequireHmac => self.remote_toggle_require_hmac(window_id, cx),
+            SettingsMsg::RemoteRequireHmacSynced {
+                require_hmac,
+                toast,
+                error,
+            } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    if let Some(val) = require_hmac {
+                        store.settings().remote_require_hmac().set(val);
+                    }
+                    if let Some(err) = error {
+                        self.show_toast(store, "error", err);
+                    } else if let Some((tone, msg)) = toast {
+                        self.show_toast(store, tone, msg);
+                    }
+                    let _ = cx.flush_reactive();
+                    let _ = self.sync_window_toast(window_id, cx);
+                }
+                Ok(())
+            }
+            SettingsMsg::OpenLiliaHomeDir => self.open_lilia_home_dir(window_id, cx),
         }
     }
 
@@ -623,9 +661,7 @@ impl LiliaDesktopApp {
         let context_providers: Vec<ContextProviderRow> =
             context_provider_rows_from_introspection(introspection);
         if settings.runtime_context_providers().get_untracked() != context_providers {
-            settings
-                .runtime_context_providers()
-                .set(context_providers);
+            settings.runtime_context_providers().set(context_providers);
         }
         let user_plugins: Vec<UserPluginRow> =
             user_plugin_rows_from_summaries(&introspection.user_plugins);

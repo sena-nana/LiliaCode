@@ -359,6 +359,9 @@ fn run_cargo_build_check(
     let subcmd = if build_binary { "build" } else { "check" };
     let mut cmd = Command::new("cargo");
     cmd.arg(subcmd)
+        .arg("--target-dir")
+        .arg(plugin_dir.join("target"))
+        .env_remove("CARGO_TARGET_DIR")
         .current_dir(plugin_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

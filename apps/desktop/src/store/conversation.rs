@@ -65,6 +65,13 @@ impl ComposerAttachmentRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct QueuedPromptItem {
+    pub id: String,
+    pub prompt: String,
+    pub attachments: Vec<ComposerAttachmentRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct ComposerSkillRow {
     pub name: String,
     pub description: String,
@@ -154,6 +161,7 @@ pub struct ConversationStore {
     pub custom_profiles: Vec<CustomProfileRow>,
     pub draft_prompt: String,
     pub composer_attachments: Vec<ComposerAttachmentRow>,
+    pub queued_prompts: Vec<QueuedPromptItem>,
     pub file_drag_hovering: bool,
     pub discovered_skills: Vec<ComposerSkillRow>,
     pub plan_mode_enabled: bool,
@@ -167,11 +175,18 @@ pub struct ConversationStore {
     pub approvals: Vec<ApprovalRow>,
     pub pending_approval_count: usize,
     pub is_generating: bool,
+    pub streaming_handing_off: bool,
     pub generating_task_id: String,
     pub streaming_reply_text: String,
     pub streaming_reasoning_text: String,
     pub streaming_status_label: String,
     pub editing_user_turn_index: Option<usize>,
+    pub permission_mode: String,
+    pub markdown_lightbox_open: bool,
+    pub markdown_lightbox_title: String,
+    pub markdown_lightbox_slot: String,
+    pub markdown_lightbox_size: Option<(u32, u32)>,
+    pub markdown_lightbox_mermaid: String,
 }
 
 impl ConversationStore {
@@ -182,6 +197,7 @@ impl ConversationStore {
             custom_profiles: Vec::new(),
             draft_prompt: String::new(),
             composer_attachments: Vec::new(),
+            queued_prompts: Vec::new(),
             file_drag_hovering: false,
             discovered_skills: Vec::new(),
             plan_mode_enabled: false,
@@ -195,11 +211,18 @@ impl ConversationStore {
             approvals: Vec::new(),
             pending_approval_count: 0,
             is_generating: false,
+            streaming_handing_off: false,
             generating_task_id: String::new(),
             streaming_reply_text: String::new(),
             streaming_reasoning_text: String::new(),
             streaming_status_label: String::new(),
             editing_user_turn_index: None,
+            permission_mode: String::from("ask"),
+            markdown_lightbox_open: false,
+            markdown_lightbox_title: String::new(),
+            markdown_lightbox_slot: String::new(),
+            markdown_lightbox_size: None,
+            markdown_lightbox_mermaid: String::new(),
         }
     }
 }

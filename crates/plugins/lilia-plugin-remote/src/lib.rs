@@ -4,7 +4,9 @@ pub mod protocol;
 pub mod store;
 
 pub use bridge::{
-    MAX_BODY_BYTES, RemoteBridgeConfig, RemoteBridgeHandle, start_bridge, start_bridge_with_config,
+    DEFAULT_DISPATCH_RATE_LIMIT_PER_MIN, DEFAULT_PAIR_RATE_LIMIT_PER_MIN,
+    DEFAULT_RATE_LIMIT_WINDOW, MAX_BODY_BYTES, RemoteBridgeConfig, RemoteBridgeHandle,
+    start_bridge, start_bridge_with_config,
 };
 pub use manager::RemoteControlManager;
 pub use protocol::{
@@ -322,6 +324,7 @@ mod tests {
             handler,
             RemoteBridgeConfig {
                 sse_heartbeat_interval: Duration::from_millis(80),
+                ..RemoteBridgeConfig::default()
             },
         )
         .await
@@ -716,5 +719,236 @@ mod tests {
         assert_eq!(cmds["revokeDevice"], CMD_REVOKE_DEVICE);
         assert_eq!(cmds["pairDevice"], CMD_PAIR_DEVICE);
         assert_eq!(cmds["dispatchRequest"], CMD_DISPATCH_REQUEST);
+    }
+
+    #[test]
+    fn standalone_hmac_and_require_hmac_persist_across_manager_reload() {
+        let dir = tempdir().expect("tempdir");
+        let remote_dir = dir.path().join("remote");
+
+        let manager = RemoteControlManager::open_in_dir(&remote_dir).expect("open");
+        assert!(!manager.require_hmac());
+        manager.set_host_enabled(true).expect("enable host");
+
+        let ticket = manager
+            .start_pairing("http://127.0.0.1:41478")
+            .expect("start pairing");
+        let grant = manager
+            .pair_device_with_token(PairDeviceInput {
+                ticket_id: ticket.ticket_id,
+                challenge: ticket.challenge,
+                device_name: "Pixel 9 Pro".to_string(),
+                protocol_version: PROTOCOL_VERSION,
+                android_endpoint: AndroidEndpoint {
+                    endpoint_id: "android-hmac-persist".to_string(),
+                    relay_url: None,
+                    direct_addresses: Vec::new(),
+                },
+            })
+            .expect("pair device");
+
+        let updated = manager.set_require_hmac(true).expect("enable require_hmac");
+        assert!(updated.require_hmac);
+        assert!(manager.require_hmac());
+
+        // Plaintext auth_token must still never be written to state.json.
+        let persisted_raw = fs::read_to_string(manager.state_path()).expect("read state.json");
+        assert!(!persisted_raw.contains(&grant.auth_token));
+
+        // Reload manager from disk (simulating a full PC restart with empty ephemeral memory).
+        drop(manager);
+        let reloaded = RemoteControlManager::open_in_dir(&remote_dir).expect("reopen");
+        assert!(reloaded.require_hmac());
+        assert!(reloaded.status().expect("status").require_hmac);
+
+        let body = br#"{"type":"tasks.list"}"#;
+
+        // 1. Bearer-only request is rejected when require_hmac == true.
+        let bearer_only = RemoteAuthHeaders {
+            bearer_token: Some(grant.auth_token.clone()),
+            timestamp_ms: None,
+            signature: None,
+            device_id: Some("android-hmac-persist".to_string()),
+        };
+        let err = reloaded
+            .authenticate_request(&bearer_only, body, Some("android-hmac-persist"))
+            .expect_err("Bearer-only must fail when require_hmac is true");
+        assert_eq!(err.code, "unauthorized");
+
+        // 2. Standalone HMAC (WITHOUT Bearer header) succeeds across PC restart!
+        let ts = now_ms();
+        let standalone_hmac = RemoteAuthHeaders {
+            bearer_token: None,
+            timestamp_ms: Some(ts.to_string()),
+            signature: Some(sign_remote_request(&grant.auth_token, ts, body)),
+            device_id: Some("android-hmac-persist".to_string()),
+        };
+        let verified = reloaded
+            .authenticate_request(&standalone_hmac, body, Some("android-hmac-persist"))
+            .expect("standalone HMAC must survive restart via persisted signing key");
+        assert_eq!(verified, "android-hmac-persist");
+
+        // 3. Bearer + HMAC also succeeds across restart.
+        let ts2 = ts + 1;
+        let bearer_hmac = RemoteAuthHeaders {
+            bearer_token: Some(grant.auth_token.clone()),
+            timestamp_ms: Some(ts2.to_string()),
+            signature: Some(sign_remote_request(&grant.auth_token, ts2, body)),
+            device_id: Some("android-hmac-persist".to_string()),
+        };
+        let verified2 = reloaded
+            .authenticate_request(&bearer_hmac, body, Some("android-hmac-persist"))
+            .expect("Bearer + HMAC must succeed");
+        assert_eq!(verified2, "android-hmac-persist");
+
+        // 4. Disabling require_hmac allows Bearer-only again.
+        reloaded
+            .set_require_hmac(false)
+            .expect("disable require_hmac");
+        assert!(!reloaded.require_hmac());
+        let verified3 = reloaded
+            .authenticate_request(&bearer_only, body, Some("android-hmac-persist"))
+            .expect("Bearer-only allowed when require_hmac is false");
+        assert_eq!(verified3, "android-hmac-persist");
+    }
+
+    #[tokio::test]
+    async fn bridge_enforces_sliding_window_rate_limits_and_require_hmac() {
+        let dir = tempdir().expect("tempdir");
+        let manager =
+            Arc::new(RemoteControlManager::open_in_dir(dir.path().join("remote")).expect("open"));
+        manager.set_host_enabled(true).expect("enable host");
+
+        let handler: Arc<dyn RemoteCommandHandler> = Arc::new(EchoHandler);
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let handle = start_bridge_with_config(
+            bind_addr,
+            Arc::clone(&manager),
+            handler,
+            RemoteBridgeConfig {
+                sse_heartbeat_interval: Duration::from_millis(200),
+                pair_rate_limit_per_window: 2,
+                dispatch_rate_limit_per_window: 3,
+                rate_limit_window: Duration::from_secs(60),
+            },
+        )
+        .await
+        .expect("start bridge");
+        let base_url = handle.bridge_url();
+        let client = reqwest::Client::new();
+
+        // Pair once (consumes 1/2 /pair slots).
+        let ticket = manager.start_pairing(&base_url).expect("start pairing");
+        let pair_resp = client
+            .post(format!("{base_url}/pair"))
+            .json(&json!({
+                "ticketId": ticket.ticket_id,
+                "challenge": ticket.challenge,
+                "deviceName": "Pixel 9",
+                "protocolVersion": 1,
+                "androidEndpoint": {
+                    "endpointId": "android-rl-1",
+                    "relayUrl": null,
+                    "directAddresses": []
+                }
+            }))
+            .send()
+            .await
+            .expect("pair 1");
+        assert_eq!(pair_resp.status().as_u16(), 200);
+        let pair_json: Value = pair_resp.json().await.expect("pair json");
+        let auth_token = pair_json["authToken"].as_str().unwrap().to_string();
+
+        // Second /pair attempt consumes 2/2 slots (400 no active pairing).
+        let pair2 = client
+            .post(format!("{base_url}/pair"))
+            .json(&json!({
+                "ticketId": "t",
+                "challenge": "c",
+                "deviceName": "Pixel",
+                "protocolVersion": 1,
+                "androidEndpoint": { "endpointId": "a" }
+            }))
+            .send()
+            .await
+            .expect("pair 2");
+        assert_eq!(pair2.status().as_u16(), 400);
+
+        // Third /pair attempt hits sliding-window rate limit -> HTTP 429 Too Many Requests!
+        let pair3 = client
+            .post(format!("{base_url}/pair"))
+            .json(&json!({
+                "ticketId": "t",
+                "challenge": "c",
+                "deviceName": "Pixel",
+                "protocolVersion": 1,
+                "androidEndpoint": { "endpointId": "a" }
+            }))
+            .send()
+            .await
+            .expect("pair 3");
+        assert_eq!(pair3.status().as_u16(), 429);
+        let pair3_json: Value = pair3.json().await.expect("pair3 json");
+        assert_eq!(pair3_json["error"]["code"], json!("rateLimited"));
+        assert_eq!(pair3_json["error"]["retryable"], json!(true));
+
+        // Enforce require_hmac over HTTP /dispatch and test /dispatch rate limit (limit=3).
+        manager.set_require_hmac(true).expect("require_hmac true");
+        let dispatch_body = serde_json::to_vec(&json!({
+            "id": "req-rl",
+            "protocolVersion": 1,
+            "sentAt": 1710000000000u64,
+            "deviceId": "android-rl-1",
+            "request": { "type": "tasks.list" }
+        }))
+        .unwrap();
+
+        // Dispatch #1: Bearer-only rejected with 401 when require_hmac == true.
+        let d1 = client
+            .post(format!("{base_url}/dispatch"))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {auth_token}"))
+            .body(dispatch_body.clone())
+            .send()
+            .await
+            .expect("dispatch 1");
+        assert_eq!(d1.status().as_u16(), 401);
+
+        // Dispatch #2 and #3: HMAC-signed succeed with 200.
+        let base_ts = now_ms();
+        for offset in 0..2u64 {
+            let ts = base_ts + offset;
+            let sig = sign_remote_request(&auth_token, ts, &dispatch_body);
+            let resp = client
+                .post(format!("{base_url}/dispatch"))
+                .header("Content-Type", "application/json")
+                .header("X-Lilia-Device-Id", "android-rl-1")
+                .header("X-Lilia-Timestamp", ts.to_string())
+                .header("X-Lilia-Signature", sig)
+                .body(dispatch_body.clone())
+                .send()
+                .await
+                .expect("signed dispatch");
+            assert_eq!(resp.status().as_u16(), 200);
+        }
+
+        // Dispatch #4: exceeds 3/window -> HTTP 429 Too Many Requests!
+        let ts4 = base_ts + 10;
+        let sig4 = sign_remote_request(&auth_token, ts4, &dispatch_body);
+        let d4 = client
+            .post(format!("{base_url}/dispatch"))
+            .header("Content-Type", "application/json")
+            .header("X-Lilia-Device-Id", "android-rl-1")
+            .header("X-Lilia-Timestamp", ts4.to_string())
+            .header("X-Lilia-Signature", sig4)
+            .body(dispatch_body)
+            .send()
+            .await
+            .expect("dispatch 4");
+        assert_eq!(d4.status().as_u16(), 429);
+        let d4_json: Value = d4.json().await.expect("d4 json");
+        assert_eq!(d4_json["error"]["code"], json!("rateLimited"));
+
+        handle.shutdown().await;
     }
 }

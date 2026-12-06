@@ -1,8 +1,9 @@
 use mutsuki_agent_contracts::{
     AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentError, AgentPermissionMode, AgentResult,
-    AgentToolDescriptor, AgentToolExecuteRequest, CONTEXT_SOURCE_PROVIDER, ContextItemRef,
-    ContextPriority, ContextProvenance, ContextProviderRequest, ContextProviderResult,
-    PermissionDecisionKind, ToolSideEffect, ToolTargetPayloadMode,
+    AgentToolDescriptor, AgentToolExecuteRequest, CONTEXT_SOURCE_PROVIDER,
+    ContextInjectionPlacement, ContextItemRef, ContextPriority, ContextProvenance,
+    ContextProviderRequest, ContextProviderResult, PermissionDecisionKind, ToolSideEffect,
+    ToolTargetPayloadMode,
 };
 use mutsuki_agent_sdk::{
     AgentContextProviderCollectProtocol, ToolBuilder, orchestration_runner, result_event,
@@ -250,7 +251,7 @@ pub fn execute_tool_request(
             validate_write_approval(request)?;
             let plugin_id = required_non_empty_string(input, "plugin_id")?;
             let options = ReloadOptions {
-                run_build_check: optional_bool(input, "run_build_check")?.unwrap_or(false),
+                run_build_check: optional_bool(input, "run_build_check")?.unwrap_or(true),
                 run_conformance_check: optional_bool(input, "run_conformance_check")?
                     .unwrap_or(true),
             };
@@ -300,6 +301,7 @@ pub fn collect_context_items(
             source_version,
         ),
         required: false,
+        placement: ContextInjectionPlacement::Prefix,
     }])
 }
 
@@ -414,6 +416,7 @@ impl CreatorContextRunner {
             estimated_bytes,
             priority: 0,
             required,
+            placement: ContextInjectionPlacement::Prefix,
         };
         let output_value = serde_json::to_value(&output).map_err(|err| {
             runtime_failure(

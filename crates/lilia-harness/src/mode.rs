@@ -2,14 +2,17 @@ use mutsuki_agent_contracts::{
     AgentContextPolicy, AgentError, AgentPermissionMode, AgentPermissionPolicy,
     AgentPersistenceDistributionPolicy, AgentProfilePlugin, AgentProtocolAdapterSelection,
     AgentProviderInstance, AgentRuntimeMode, AgentRuntimePolicy, AgentRuntimeProfile,
-    ContextCachePolicy, ToolSideEffect,
+    ApprovalDenialPolicy, ContextCachePolicy, ToolSideEffect,
 };
 use mutsuki_agent_services::AgentRuntimeProfileBuilder;
 use serde::{Deserialize, Serialize};
 
 use crate::ask_user::ASK_USER_TOOL_NAME;
 use crate::context_cache::{ContextSegment, ContextSegmentTier, LiliaContextPrefixOrder};
-use crate::memory_service::MEMORY_CONTEXT_PROVIDER_ID;
+use crate::memory_service::{
+    MEMORY_CONTEXT_PROVIDER_ID, MEMORY_SAVE_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME,
+    MEMORY_TOOLS_PLUGIN_ID,
+};
 use crate::plan_mode::{PLAN_MODE_SYSTEM_RULE, SUBMIT_PLAN_TOOL_NAME, plan_profile_id_for};
 use crate::subagent::{
     SUBAGENT_CANCEL_TOOL_NAME, SUBAGENT_LIST_TOOL_NAME, SUBAGENT_PLUGIN_ID,
@@ -17,7 +20,7 @@ use crate::subagent::{
 };
 use lilia_plugin_creator::USER_PLUGINS_HOST_PLUGIN_ID;
 use lilia_plugin_extensions::{SKILL_LOAD_TOOL_NAME, SKILLS_CONTEXT_PROVIDER_ID, SKILLS_PLUGIN_ID};
-use lilia_plugin_mcp::PLUGIN_ID as MCP_PLUGIN_ID;
+use lilia_plugin_mcp::{PLUGIN_ID as MCP_PLUGIN_ID, TOOL_GET_PROMPT, TOOL_READ_RESOURCE};
 use lilia_plugin_web::{PLUGIN_ID as WEB_PLUGIN_ID, WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME};
 
 /// DeepSeek-Harness-aligned operational presets for LiliaCode.
@@ -142,28 +145,31 @@ pub struct LiliaProfileSpec {
 
 impl LiliaProfileSpec {
     pub fn default_for_mode(mode: LiliaMode) -> Self {
+        // Order context providers from most static -> most dynamic so prompt prefix caching
+        // keeps SystemPersona + StaticWorkspaceRules + workspace/skills/plugins byte-stable
+        // ahead of per-turn volatile providers (memory, git/LSP coding state, browser state).
         let context_providers = match mode {
             LiliaMode::Minimal => Vec::new(),
             LiliaMode::Standard => vec![
                 "lilia.context.workspace".to_owned(),
-                "lilia.context.browser".to_owned(),
                 SKILLS_CONTEXT_PROVIDER_ID.to_owned(),
                 MEMORY_CONTEXT_PROVIDER_ID.to_owned(),
+                "lilia.context.browser".to_owned(),
             ],
             LiliaMode::Code => vec![
                 "lilia.context.workspace".to_owned(),
-                "lilia.context.coding".to_owned(),
-                "lilia.context.browser".to_owned(),
                 SKILLS_CONTEXT_PROVIDER_ID.to_owned(),
                 MEMORY_CONTEXT_PROVIDER_ID.to_owned(),
+                "lilia.context.coding".to_owned(),
+                "lilia.context.browser".to_owned(),
             ],
             LiliaMode::Creator => vec![
                 "lilia.context.workspace".to_owned(),
-                "lilia.context.coding".to_owned(),
-                "lilia.context.plugins".to_owned(),
-                "lilia.context.browser".to_owned(),
                 SKILLS_CONTEXT_PROVIDER_ID.to_owned(),
+                "lilia.context.plugins".to_owned(),
                 MEMORY_CONTEXT_PROVIDER_ID.to_owned(),
+                "lilia.context.coding".to_owned(),
+                "lilia.context.browser".to_owned(),
             ],
         };
         Self {
@@ -303,6 +309,7 @@ impl LiliaProfileSpec {
                 ],
                 allowed_permissions: Vec::new(),
             })
+            .approval_denial_policy(ApprovalDenialPolicy::ContinueWithToolError)
             .persistence_distribution(AgentPersistenceDistributionPolicy {
                 durable_sessions: true,
                 session_store_service: Some("lilia.service.session_store".to_owned()),
@@ -338,11 +345,13 @@ impl LiliaProfileSpec {
                 "workspace.read_file".to_owned(),
             ],
             (_, true) => vec![
+                "workspace.glob".to_owned(),
                 "workspace.list_dir".to_owned(),
                 "workspace.read_file".to_owned(),
                 "workspace.search_text".to_owned(),
             ],
             (_, false) => vec![
+                "workspace.glob".to_owned(),
                 "workspace.list_dir".to_owned(),
                 "workspace.read_file".to_owned(),
                 "workspace.search_text".to_owned(),
@@ -468,15 +477,20 @@ impl LiliaProfileSpec {
                 services: vec!["lilia.service.web".to_owned()],
             });
         }
-        if !plan_mode && caps.enable_mcp && !mcp_tools.is_empty() {
+        if caps.enable_mcp {
+            let mut effective_mcp_tools =
+                vec![TOOL_READ_RESOURCE.to_owned(), TOOL_GET_PROMPT.to_owned()];
+            if !plan_mode {
+                effective_mcp_tools.extend(mcp_tools.iter().cloned());
+            }
             plugins.push(AgentProfilePlugin {
                 plugin_id: MCP_PLUGIN_ID.to_owned(),
                 generation: 1,
-                tools: sort_tool_ids(mcp_tools.to_vec()),
+                tools: sort_tool_ids(effective_mcp_tools),
                 services: vec!["lilia.service.mcp".to_owned()],
             });
         }
-        if !plan_mode && caps.enable_creator && !user_plugin_tools.is_empty() {
+        if !plan_mode && self.mode != LiliaMode::Minimal && !user_plugin_tools.is_empty() {
             plugins.push(AgentProfilePlugin {
                 plugin_id: USER_PLUGINS_HOST_PLUGIN_ID.to_owned(),
                 generation: 1,
@@ -485,6 +499,20 @@ impl LiliaProfileSpec {
             });
         }
         if self.mode != LiliaMode::Minimal {
+            let memory_tools = if plan_mode {
+                vec![MEMORY_SEARCH_TOOL_NAME.to_owned()]
+            } else {
+                vec![
+                    MEMORY_SAVE_TOOL_NAME.to_owned(),
+                    MEMORY_SEARCH_TOOL_NAME.to_owned(),
+                ]
+            };
+            plugins.push(AgentProfilePlugin {
+                plugin_id: MEMORY_TOOLS_PLUGIN_ID.to_owned(),
+                generation: 1,
+                tools: sort_tool_ids(memory_tools),
+                services: vec!["lilia.service.memory".to_owned()],
+            });
             plugins.push(AgentProfilePlugin {
                 plugin_id: SKILLS_PLUGIN_ID.to_owned(),
                 generation: 1,

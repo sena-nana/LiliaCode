@@ -28,8 +28,10 @@ pub use tools::{
     tools_plugin,
 };
 
-/// Default per-command wall-clock timeout (30 seconds).
-pub const DEFAULT_MAX_TIMEOUT_MS: u64 = 30_000;
+/// Default per-command wall-clock timeout ceiling (10 minutes).
+pub const DEFAULT_MAX_TIMEOUT_MS: u64 = 600_000;
+/// Default per-command wall-clock timeout when a request omits `timeout_ms` (2 minutes).
+pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// Default combined stdout/stderr capture limit (128 KiB).
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 128 * 1024;
 
@@ -954,5 +956,40 @@ mod tests {
             !is_pid_alive(shell_pid),
             "PTY shell process {shell_pid} must terminate cleanly on close_session"
         );
+    }
+
+    #[test]
+    fn default_timeouts_support_long_builds_and_windows_cmd_shim_runs() {
+        let root = tempdir().expect("workspace tempdir");
+        let config = TerminalPluginConfig::new(root.path());
+        assert_eq!(config.max_timeout_ms, 600_000);
+        assert_eq!(DEFAULT_TIMEOUT_MS, 120_000);
+
+        #[cfg(windows)]
+        {
+            let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+            let shim_path = root.path().join("hello_shim.cmd");
+            fs::write(&shim_path, "@echo off\r\necho SHIM_OK_%1\r\n").expect("write cmd shim");
+            let req = TerminalExecRequest {
+                program: "hello_shim".into(),
+                args: vec!["42".into()],
+                cwd: None,
+                timeout_ms: Some(10_000),
+                max_output_bytes: None,
+            };
+            // Relative path without extension resolves `.cmd` shim in cwd.
+            let rel_req = TerminalExecRequest {
+                program: "./hello_shim".into(),
+                ..req
+            };
+            let out = run_sandboxed_command(&sandbox, &config, &rel_req)
+                .expect("windows .cmd shim executes cleanly");
+            assert_eq!(out.exit_code, Some(0));
+            assert!(
+                out.stdout.contains("SHIM_OK_42"),
+                "expected SHIM_OK_42 in stdout, got: {:?}",
+                out.stdout
+            );
+        }
     }
 }

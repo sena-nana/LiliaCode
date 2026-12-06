@@ -2,12 +2,19 @@ use std::collections::BTreeMap;
 
 use mutsuki_agent_contracts::{
     AgentMessage, AgentMessageContextInjection, AgentPromptFragment, AgentRole,
-    AgentToolDescriptor, CONTEXT_SOURCE_PERSONA, CONTEXT_SOURCE_PROMPT,
+    AgentToolDescriptor, CONTEXT_SOURCE_PERSONA, CONTEXT_SOURCE_PROMPT, ContextInjectionPlacement,
 };
 use serde::{Deserialize, Serialize};
 
 /// Monotonic cache stability tiers: static prefixes precede dynamic suffixes
 /// so LLM prompt-prefix caching achieves maximal hit rates across turns.
+///
+/// Upstream Mutsuki `ContextBuilder` / `AgentContext::model_messages()` respects
+/// [`ContextInjectionPlacement`]: static `Prefix` providers (`workspace`, `skills`, `plugins`)
+/// and `SystemPersona` / `StaticWorkspaceRules` injections are prepended ahead of the
+/// `SessionTranscript`, while volatile per-turn `DynamicTurnContext` providers (`memory`,
+/// `coding`, `browser`) emit [`ContextInjectionPlacement::Trailing`] and are placed after prior
+/// transcript history so the static prompt prefix remains byte-identical across turns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextSegmentTier {
@@ -169,6 +176,7 @@ impl LiliaContextPrefixOrder {
                 },
                 text: seg.content,
                 source_id: seg.segment_id,
+                placement: ContextInjectionPlacement::Prefix,
             })
             .collect()
     }
@@ -192,5 +200,92 @@ impl LiliaContextPrefixOrder {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mutsuki_agent_contracts::{
+        AgentContext, ContextInjection, ContextProvenance, is_trailing_context_message,
+    };
+
+    use super::*;
+
+    #[test]
+    fn prefix_and_trailing_context_injections_preserve_prefix_cache_order() {
+        let mut order = LiliaContextPrefixOrder::new();
+        order.push_segment(ContextSegment::new(
+            "persona.000",
+            ContextSegmentTier::SystemPersona,
+            "You are LiliaCode.",
+        ));
+        order.push_segment(ContextSegment::new(
+            "rules.workspace",
+            ContextSegmentTier::StaticWorkspaceRules,
+            "Cargo-first workspace.",
+        ));
+        let static_injections = order.to_message_context_injections();
+        assert_eq!(static_injections.len(), 2);
+        assert!(
+            static_injections
+                .iter()
+                .all(|inj| inj.placement == ContextInjectionPlacement::Prefix)
+        );
+
+        let context = AgentContext {
+            profile_id: "lilia.profile.code".into(),
+            messages: vec![
+                AgentMessage::user("Turn 1 question"),
+                AgentMessage::assistant("Turn 1 answer"),
+                AgentMessage::user("Turn 2 question"),
+            ],
+            tools: Vec::new(),
+            memories: Vec::new(),
+            rendered_prompt: None,
+            injections: vec![
+                ContextInjection::new(
+                    "Workspace rules",
+                    ContextProvenance::new(
+                        "lilia.context.workspace",
+                        "provider",
+                        "workspace:agents_md",
+                        "1",
+                    ),
+                ),
+                ContextInjection::trailing(
+                    "Git status: 2 modified",
+                    ContextProvenance::new(
+                        "lilia.context.coding",
+                        "provider",
+                        "coding:git_status",
+                        "1",
+                    ),
+                ),
+                ContextInjection::trailing(
+                    "Relevant saved memories: use NanaUI",
+                    ContextProvenance::new("lilia.context.memory", "memory", "mem-1", "1"),
+                ),
+            ],
+            context_plan: None,
+            preparation_usage: Default::default(),
+            preparation_cost_microunits: 0,
+        };
+
+        let model_messages = context.model_messages();
+        let contents: Vec<&str> = model_messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec![
+                "Workspace rules",
+                "Turn 1 question",
+                "Turn 1 answer",
+                "Git status: 2 modified",
+                "Relevant saved memories: use NanaUI",
+                "Turn 2 question",
+            ]
+        );
+        assert!(!is_trailing_context_message(&model_messages[0]));
+        assert!(is_trailing_context_message(&model_messages[3]));
+        assert!(is_trailing_context_message(&model_messages[4]));
     }
 }

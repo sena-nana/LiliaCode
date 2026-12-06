@@ -1,16 +1,20 @@
 use std::sync::Arc;
 
-use lilia_harness::{BrowserScope, ProjectId, TaskId};
+use lilia_harness::{BrowserMouseButton, BrowserPointerEventKind, BrowserScope, ProjectId, TaskId};
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, callout, chip, divider, dynamic, empty_state,
-    status_badge, text, text_input, when, widget,
+    IntoView, Signal, Store, StoreList, StorePath, callout, chip, divider, dynamic, empty_state,
+    host_surface, signal, status_badge, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ContentFit, ControlSize, IconButton, LengthSpec, SemanticColorRole,
-    Stack, StatusTone, Text, TextSubmitted, Thumbnail, ThumbnailPick, Toolbar, WhiteSpaceSpec,
+    AccessibilityRole, Activate, AlignSpec, Button, ContentFit, ControlSize, HostSurfaceEvent,
+    IconButton, InputModifiers, LengthSpec, OverflowSpec, PointerButton, ScrollAxes, ScrollView,
+    SemanticColorRole, Stack, StatusTone, Text, TextSubmitted, TextureSlotName, Toolbar,
+    WhiteSpaceSpec,
 };
-use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole};
+use nana_ui::theme::{
+    HAIRLINE, RadiusTier, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
+};
 use nana_ui::{ButtonKind, CardKind};
 
 use crate::messages::{ShellMsg, TerminalBrowserMsg};
@@ -19,9 +23,143 @@ use crate::store::{
     BrowserHostRequestRowStoreFields, BrowserTabRowStoreFields, ShellStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
 };
-use crate::target_ids::{self, bind_target};
+use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
-const SNAPSHOT_FRAME_HEIGHT_PX: f32 = 220.0;
+const BROWSER_SURFACE_HEIGHT_PX: f32 = 260.0;
+
+pub(crate) fn should_forward_browser_surface_key(key: &str, modifiers: InputModifiers) -> bool {
+    if key.is_empty()
+        || matches!(
+            key,
+            "Control"
+                | "Shift"
+                | "Alt"
+                | "Meta"
+                | "Super"
+                | "AltGraph"
+                | "CapsLock"
+                | "NumLock"
+                | "ScrollLock"
+        )
+    {
+        return false;
+    }
+    if modifiers.control || modifiers.meta || modifiers.alt {
+        return true;
+    }
+    matches!(
+        key,
+        "Enter"
+            | "Return"
+            | "Backspace"
+            | "Tab"
+            | "Escape"
+            | "Delete"
+            | "ArrowUp"
+            | "ArrowDown"
+            | "ArrowLeft"
+            | "ArrowRight"
+            | "Home"
+            | "End"
+            | "PageUp"
+            | "PageDown"
+            | "Insert"
+            | "F1"
+            | "F2"
+            | "F3"
+            | "F4"
+            | "F5"
+            | "F6"
+            | "F7"
+            | "F8"
+            | "F9"
+            | "F10"
+            | "F11"
+            | "F12"
+    )
+}
+
+fn map_pointer_button(button: PointerButton) -> Option<BrowserMouseButton> {
+    match button {
+        PointerButton::Primary => Some(BrowserMouseButton::Left),
+        PointerButton::Middle => Some(BrowserMouseButton::Middle),
+        PointerButton::Secondary => Some(BrowserMouseButton::Right),
+        PointerButton::Back | PointerButton::Forward | PointerButton::Other(_) => None,
+    }
+}
+
+pub(crate) fn map_host_surface_event_to_browser_msg(
+    event: &HostSurfaceEvent,
+) -> Option<TerminalBrowserMsg> {
+    match event {
+        HostSurfaceEvent::PointerDown {
+            uv: Some([u, v]),
+            button,
+            click_count,
+            ..
+        } if u.is_finite() && v.is_finite() => {
+            let button = map_pointer_button(*button)?;
+            Some(TerminalBrowserMsg::BrowserSurfacePointer {
+                u: u.clamp(0.0, 1.0),
+                v: v.clamp(0.0, 1.0),
+                button,
+                kind: BrowserPointerEventKind::Down,
+                click_count: (*click_count).max(1),
+            })
+        }
+        HostSurfaceEvent::PointerUp {
+            uv: Some([u, v]),
+            button,
+            ..
+        } if u.is_finite() && v.is_finite() => {
+            let button = map_pointer_button(*button)?;
+            Some(TerminalBrowserMsg::BrowserSurfacePointer {
+                u: u.clamp(0.0, 1.0),
+                v: v.clamp(0.0, 1.0),
+                button,
+                kind: BrowserPointerEventKind::Up,
+                click_count: 1,
+            })
+        }
+        HostSurfaceEvent::Wheel {
+            uv: Some([u, v]),
+            delta_x,
+            delta_y,
+            ..
+        } if u.is_finite()
+            && v.is_finite()
+            && delta_x.is_finite()
+            && delta_y.is_finite()
+            && (delta_x.abs() > f32::EPSILON || delta_y.abs() > f32::EPSILON) =>
+        {
+            // NanaUI wheel deltas follow winit orientation (negative Y scrolls down),
+            // while CDP mouseWheel follows DOM WheelEvent orientation (positive Y scrolls down).
+            let dx = if *delta_x == 0.0 { 0.0 } else { -*delta_x };
+            let dy = if *delta_y == 0.0 { 0.0 } else { -*delta_y };
+            Some(TerminalBrowserMsg::BrowserSurfaceWheel {
+                u: u.clamp(0.0, 1.0),
+                v: v.clamp(0.0, 1.0),
+                delta_x: dx,
+                delta_y: dy,
+            })
+        }
+        HostSurfaceEvent::KeyDown { key, modifiers, .. }
+            if should_forward_browser_surface_key(&key.0, *modifiers) =>
+        {
+            Some(TerminalBrowserMsg::BrowserSurfaceKey {
+                key: key.0.to_string(),
+                shift: modifiers.shift,
+                ctrl: modifiers.control,
+                alt: modifiers.alt,
+                meta: modifiers.meta,
+            })
+        }
+        HostSurfaceEvent::TextInput { text } if !text.is_empty() => {
+            Some(TerminalBrowserMsg::BrowserSurfaceText(text.clone()))
+        }
+        _ => None,
+    }
+}
 
 pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
@@ -60,7 +198,9 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
             .disabled(move || active_browser_scope(store).is_none())
             .on_cx(move |_, _: &Activate, cx| {
                 if let Some(scope) = active_browser_scope(store) {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserHostBack(scope)));
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        TerminalBrowserMsg::BrowserHostBack(scope),
+                    ));
                 }
             }),
             target_ids::BROWSER_BACK,
@@ -75,7 +215,9 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
             .disabled(move || active_browser_scope(store).is_none())
             .on_cx(move |_, _: &Activate, cx| {
                 if let Some(scope) = active_browser_scope(store) {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserHostForward(scope)));
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        TerminalBrowserMsg::BrowserHostForward(scope),
+                    ));
                 }
             }),
             target_ids::BROWSER_FORWARD,
@@ -90,7 +232,9 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
             .disabled(move || active_browser_scope(store).is_none())
             .on_cx(move |_, _: &Activate, cx| {
                 if let Some(scope) = active_browser_scope(store) {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserHostReload(scope)));
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        TerminalBrowserMsg::BrowserHostReload(scope),
+                    ));
                 }
             }),
             target_ids::BROWSER_RELOAD,
@@ -111,7 +255,9 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 .placeholder("输入网页地址（https://...）按 Enter 访问")
                 .model(tools.browser_address_input())
                 .on_cx(|_, _: &TextSubmitted, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserHostNavigate));
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        TerminalBrowserMsg::BrowserHostNavigate,
+                    ));
                 }),
             target_ids::BROWSER_ADDRESS_INPUT,
         )),
@@ -126,7 +272,9 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     || tools.browser_address_input().get().trim().is_empty()
             })
             .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserHostNavigate));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    TerminalBrowserMsg::BrowserHostNavigate,
+                ));
             }),
             target_ids::BROWSER_NAVIGATE,
         ),
@@ -140,7 +288,9 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
             .disabled(move || active_browser_scope(store).is_none())
             .on_cx(move |_, _: &Activate, cx| {
                 if let Some(scope) = active_browser_scope(store) {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserHostScreenshot(scope)));
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        TerminalBrowserMsg::BrowserHostScreenshot(scope),
+                    ));
                 }
             }),
             target_ids::BROWSER_SCREENSHOT,
@@ -154,7 +304,9 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
             )
             .disabled(move || !tools.browser_available().get())
             .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserNewTab));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    TerminalBrowserMsg::BrowserNewTab,
+                ));
             }),
             target_ids::BROWSER_NEW_TAB,
         ),
@@ -192,8 +344,15 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .placeholder("输入要点击的按钮文字或页面目标")
                     .model(tools.browser_click_target())
                     .on_cx(move |_, _: &TextSubmitted, cx| {
-                        if !tools.browser_click_target().get_untracked().trim().is_empty() {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserHostClick));
+                        if !tools
+                            .browser_click_target()
+                            .get_untracked()
+                            .trim()
+                            .is_empty()
+                        {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                TerminalBrowserMsg::BrowserHostClick,
+                            ));
                         }
                     }),
                 target_ids::BROWSER_CLICK_INPUT,
@@ -206,7 +365,9 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
                 .disabled(move || tools.browser_click_target().get().trim().is_empty())
                 .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserHostClick));
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        TerminalBrowserMsg::BrowserHostClick,
+                    ));
                 }),
                 target_ids::BROWSER_CLICK_BTN,
             ),
@@ -217,7 +378,9 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         .size(ControlSize::Small),
                 )
                 .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserHostScroll(0, -400)));
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        TerminalBrowserMsg::BrowserHostScroll(0, -400),
+                    ));
                 }),
                 target_ids::BROWSER_SCROLL_UP,
             ),
@@ -228,7 +391,9 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         .size(ControlSize::Small),
                 )
                 .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserHostScroll(0, 400)));
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        TerminalBrowserMsg::BrowserHostScroll(0, 400),
+                    ));
                 }),
                 target_ids::BROWSER_SCROLL_DOWN,
             ),
@@ -256,8 +421,15 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .placeholder("输入要填写的输入框名称或目标")
                     .model(tools.browser_type_target())
                     .on_cx(move |_, _: &TextSubmitted, cx| {
-                        if !tools.browser_type_target().get_untracked().trim().is_empty() {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserHostType));
+                        if !tools
+                            .browser_type_target()
+                            .get_untracked()
+                            .trim()
+                            .is_empty()
+                        {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                TerminalBrowserMsg::BrowserHostType,
+                            ));
                         }
                     }),
                 target_ids::BROWSER_TYPE_TARGET_INPUT,
@@ -278,8 +450,15 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .placeholder("输入要填入的内容")
                     .model(tools.browser_type_text())
                     .on_cx(move |_, _: &TextSubmitted, cx| {
-                        if !tools.browser_type_target().get_untracked().trim().is_empty() {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserHostType));
+                        if !tools
+                            .browser_type_target()
+                            .get_untracked()
+                            .trim()
+                            .is_empty()
+                        {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                TerminalBrowserMsg::BrowserHostType,
+                            ));
                         }
                     }),
                 target_ids::BROWSER_TYPE_TEXT_INPUT,
@@ -292,40 +471,38 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
                 .disabled(move || tools.browser_type_target().get().trim().is_empty())
                 .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserHostType));
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        TerminalBrowserMsg::BrowserHostType,
+                    ));
                 }),
                 target_ids::BROWSER_TYPE_BTN,
             ),
         )),
     ));
 
-    let focus_banner = callout(
-        tabler::FILTER,
-        StatusTone::Info,
-        move || {
-            let focus = shell.activity_focus_id().get();
-            if focus.is_empty() {
-                String::new()
-            } else {
-                let label = tools
-                    .browser_tabs()
-                    .get()
-                    .into_iter()
-                    .find(|t| t.tab_id == focus)
-                    .map(|t| {
-                        if !t.title.trim().is_empty() {
-                            t.title
-                        } else if !t.safe_url.trim().is_empty() {
-                            t.safe_url
-                        } else {
-                            String::from("网页标签页")
-                        }
-                    })
-                    .unwrap_or_else(|| String::from("已筛选标签页"));
-                format!("仅看标签页：{label}")
-            }
-        },
-    )
+    let focus_banner = callout(tabler::FILTER, StatusTone::Info, move || {
+        let focus = shell.activity_focus_id().get();
+        if focus.is_empty() {
+            String::new()
+        } else {
+            let label = tools
+                .browser_tabs()
+                .get()
+                .into_iter()
+                .find(|t| t.tab_id == focus)
+                .map(|t| {
+                    if !t.title.trim().is_empty() {
+                        t.title
+                    } else if !t.safe_url.trim().is_empty() {
+                        t.safe_url
+                    } else {
+                        String::from("网页标签页")
+                    }
+                })
+                .unwrap_or_else(|| String::from("已筛选标签页"));
+            format!("仅看标签页：{label}")
+        }
+    })
     .trailing(bind_target(
         widget(
             Button::new("显示全部")
@@ -333,10 +510,12 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 .size(ControlSize::Small),
         )
         .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::OpenActivityDetail {
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                ShellMsg::OpenActivityDetail {
                     tab: WorkbenchTab::Browser,
                     focus_id: None,
-                }));
+                },
+            ));
         }),
         target_ids::BROWSER_FOCUS_CLEAR,
     ));
@@ -356,9 +535,86 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         build_tabs_section(store),
     ));
 
+    let window_mode_bar = when(
+        move || tools.browser_available().get(),
+        move || {
+            widget(
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .wrap(true)
+                    .align(AlignSpec::Center)
+                    .padding_step(SpacingStep::Xxxl, SpacingStep::Xs)
+                    .surface(SemanticColorRole::Subtle)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                status_badge(move || {
+                    if tools.browser_visible_window().get() {
+                        Arc::from("可见窗口模式")
+                    } else {
+                        Arc::from("后台无头模式")
+                    }
+                })
+                .tone(move || {
+                    if tools.browser_visible_window().get() {
+                        StatusTone::Info
+                    } else {
+                        StatusTone::Neutral
+                    }
+                })
+                .compact(true),
+                widget(
+                    Text::new("")
+                        .role(TypeRole::Hint)
+                        .color(SemanticColorRole::Muted)
+                        .truncating(),
+                )
+                .flex_shrink(1.0)
+                .min_width(LengthSpec::Px(0.0))
+                .value(move || {
+                    if tools.browser_visible_window().get() {
+                        String::from("可在可见浏览器窗口中完成登录或人机验证")
+                    } else {
+                        String::from("需人工登录或验证时可切换为可见窗口")
+                    }
+                }),
+                widget(Stack::spacer()),
+                bind_target_dynamic(
+                    widget(
+                        Button::new("打开可见窗口")
+                            .kind(ButtonKind::Subtle)
+                            .size(ControlSize::Small)
+                            .icon(tabler::APP_WINDOW),
+                    )
+                    .label(move || {
+                        if tools.browser_visible_window_busy().get() {
+                            String::from("切换中...")
+                        } else if tools.browser_visible_window().get() {
+                            String::from("切回无头模式")
+                        } else {
+                            String::from("打开可见窗口")
+                        }
+                    })
+                    .disabled(move || {
+                        !tools.browser_available().get()
+                            || tools.browser_visible_window_busy().get()
+                    })
+                    .on_cx(move |_, _: &Activate, cx| {
+                        let next_visible = !tools.browser_visible_window().get_untracked();
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            TerminalBrowserMsg::BrowserSetVisibleWindow(next_visible),
+                        ));
+                    }),
+                    String::from("lilia.browser.visible-window-toggle"),
+                ),
+            ))
+        },
+    );
+
     widget(Stack::fill_column(0.0).min_width(LengthSpec::Px(0.0))).children((
         offline_banner,
         nav_bar,
+        window_mode_bar,
         action_bar,
         focus_banner,
         divider(),
@@ -366,91 +622,277 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
     ))
 }
 
+fn active_browser_tab_row(store: Store<WorkbenchStore>) -> Option<crate::store::BrowserTabRow> {
+    let tools = store.tools();
+    let tabs = tools.browser_tabs().get();
+    let active_key = tools.active_browser_tab_key().get();
+    tabs.iter()
+        .find(|t| t.key == active_key)
+        .or_else(|| tabs.first())
+        .cloned()
+}
+
 fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView {
     let tools = store.tools();
+    let excerpt_expanded = signal(false);
     when(
         move || !tools.browser_tabs().is_empty(),
         move || {
-            dynamic(
-                move || {
-                    (
-                        tools.active_browser_tab_key().get(),
-                        tools.browser_tabs().get(),
-                        tools.browser_page_excerpt().get(),
-                        tools.browser_viewport_slot().get(),
-                        tools.browser_viewport_size().get(),
-                    )
-                },
-                move |(active_key, tabs, excerpt, viewport_slot, viewport_size)| {
-                    let active = tabs
-                        .iter()
-                        .find(|t| t.key == *active_key)
-                        .or_else(|| tabs.first());
-                    let Some(tab) = active else {
-                        return ().into_any();
-                    };
-
-                    let has_snapshot = !viewport_slot.is_empty();
-
-                    let display_url = if tab.safe_url.trim().is_empty() {
-                        String::from("空白页")
-                    } else {
-                        tab.safe_url.clone()
-                    };
-
-                    let mut excerpt_text = Text::new(if excerpt.trim().is_empty() {
-                        String::from("页面已就绪，可通过上方地址栏导航、刷新或点击截屏查看页面预览。")
-                    } else {
-                        excerpt.clone()
-                    })
-                    .role(TypeRole::Hint)
-                    .color(SemanticColorRole::Muted);
-                    {
-                        excerpt_text.style.layout_mut().white_space = WhiteSpaceSpec::PreWrap;
-                    }
-
-                    let snapshot_frame = has_snapshot.then(|| {
-                        let mut thumb = Thumbnail::new(viewport_slot.as_str())
-                            .fit(ContentFit::Contain)
-                            .label("网页截图预览，点击放大查看")
-                            .pickable();
-                        if let Some((w, h)) = viewport_size {
-                            thumb = thumb.intrinsic_size(*w, *h);
-                        }
-                        {
-                            let layout = thumb.style.layout_mut();
-                            layout.width = Some(LengthSpec::Fill);
-                            layout.height = Some(LengthSpec::Px(SNAPSHOT_FRAME_HEIGHT_PX));
-                            layout.min_width = Some(LengthSpec::Px(0.0));
-                        }
-                        let thumb_view = bind_target(
-                            widget(thumb).on_cx(|_, pick: &ThumbnailPick, cx| {
-                                if matches!(pick, ThumbnailPick::Press { .. }) {
+            let header_bar = widget(
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .align(AlignSpec::Center)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                widget(
+                    Text::new("")
+                        .role(TypeRole::Body)
+                        .weight(TextWeight::Semibold)
+                        .color(SemanticColorRole::Text)
+                        .truncating(),
+                )
+                .flex_shrink(1.0)
+                .min_width(LengthSpec::Px(0.0))
+                .value(move || {
+                    active_browser_tab_row(store)
+                        .map(|tab| {
+                            if tab.title.trim().is_empty() {
+                                String::from("当前页面")
+                            } else {
+                                tab.title
+                            }
+                        })
+                        .unwrap_or_else(|| String::from("当前页面"))
+                }),
+                widget(Stack::spacer()),
+                when(
+                    move || !tools.browser_viewport_slot().get().is_empty(),
+                    move || {
+                        widget(
+                            Stack::row(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .align(AlignSpec::Center)
+                                .shrink(0.0),
+                        )
+                        .children((
+                            status_badge(Arc::<str>::from("实时视口"))
+                                .tone(StatusTone::Success)
+                                .compact(true),
+                            bind_target(
+                                widget(
+                                    IconButton::new(tabler::ZOOM_IN, "放大预览")
+                                        .kind(ButtonKind::Text)
+                                        .size(ControlSize::Small)
+                                        .with_tooltip("放大预览"),
+                                )
+                                .on_cx(|_, _: &Activate, cx| {
                                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                         TerminalBrowserMsg::OpenBrowserImagePreview,
                                     ));
+                                }),
+                                target_ids::BROWSER_IMAGE_ZOOM,
+                            ),
+                        ))
+                    },
+                ),
+                status_badge(move || {
+                    let count = active_browser_tab_row(store)
+                        .map(|tab| tab.target_count)
+                        .unwrap_or(0);
+                    Arc::<str>::from(format!("{count} 个交互元素"))
+                })
+                .tone(StatusTone::Info)
+                .compact(true),
+            ));
+
+            let url_line = widget(
+                Text::new("")
+                    .role(TypeRole::Hint)
+                    .color(SemanticColorRole::Muted)
+                    .truncating(),
+            )
+            .value(move || {
+                active_browser_tab_row(store)
+                    .map(|tab| {
+                        if tab.safe_url.trim().is_empty() {
+                            String::from("空白页")
+                        } else {
+                            tab.safe_url
+                        }
+                    })
+                    .unwrap_or_else(|| String::from("空白页"))
+            });
+
+            let takeover_banner = dynamic(
+                move || {
+                    active_browser_tab_row(store).and_then(|tab| {
+                        tab.is_human_control
+                            .then_some((tab.project_id, tab.task_id, tab.tab_id))
+                    })
+                },
+                move |control_target| {
+                    let Some((project_id, task_id, tab_id)) = control_target else {
+                        return ().into_any();
+                    };
+                    let resume_scope = parse_scope(project_id, task_id, tab_id);
+                    callout(
+                        tabler::HAND_STOP,
+                        StatusTone::Info,
+                        "当前处于人工接管模式：代理操作已暂停，可直接在下方视口交互或打开可见窗口，完成后点击“恢复代理”。",
+                    )
+                    .quiet()
+                    .trailing(
+                        widget(
+                            Stack::row(0.0)
+                                .gap_step(SpacingRole::Buttons)
+                                .align(AlignSpec::Center)
+                                .shrink(0.0),
+                        )
+                        .children((
+                            bind_target_dynamic(
+                                widget(
+                                    Button::new("打开可见窗口")
+                                        .kind(ButtonKind::Subtle)
+                                        .size(ControlSize::Small),
+                                )
+                                .label(move || {
+                                    if tools.browser_visible_window_busy().get() {
+                                        String::from("切换中...")
+                                    } else if tools.browser_visible_window().get() {
+                                        String::from("切回无头模式")
+                                    } else {
+                                        String::from("打开可见窗口")
+                                    }
+                                })
+                                .disabled(move || {
+                                    !tools.browser_available().get()
+                                        || tools.browser_visible_window_busy().get()
+                                })
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    let next_visible =
+                                        !tools.browser_visible_window().get_untracked();
+                                    cx.dispatch_program_all(
+                                        crate::messages::DesktopMessage::from(
+                                            TerminalBrowserMsg::BrowserSetVisibleWindow(
+                                                next_visible,
+                                            ),
+                                        ),
+                                    );
+                                }),
+                                String::from("lilia.browser.takeover.visible-window"),
+                            ),
+                            widget(
+                                Button::new("恢复代理")
+                                    .kind(ButtonKind::Subtle)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                if let Some(scope) = resume_scope.clone() {
+                                    cx.dispatch_program_all(
+                                        crate::messages::DesktopMessage::from(
+                                            TerminalBrowserMsg::BrowserResumeAgent(scope),
+                                        ),
+                                    );
                                 }
                             }),
-                            target_ids::BROWSER_SNAPSHOT_THUMB,
-                        );
-                        let mut frame = outlined_item_card(SpacingStep::Xxs).padding(0.0);
-                        {
-                            let layout = frame.style.layout_mut();
-                            layout.width = Some(LengthSpec::Fill);
-                            layout.height = Some(LengthSpec::Px(SNAPSHOT_FRAME_HEIGHT_PX));
-                            layout.min_width = Some(LengthSpec::Px(0.0));
-                        }
-                        widget(frame).children(thumb_view)
-                    });
+                        )),
+                    )
+                    .into_any()
+                },
+            );
 
-                    let excerpt_block = if has_snapshot {
-                        (!excerpt.trim().is_empty()).then(|| widget(excerpt_text))
+            // Keep HostSurface mounted stably inside `when(has_snapshot)` so
+            // screenshot/page_version refreshes update texture_size/resource
+            // in-place without unmounting or losing keyboard focus.
+            let interactive_surface_block = when(
+                move || !tools.browser_viewport_slot().get().is_empty(),
+                move || {
+                    let surface_view = bind_target(
+                        host_surface(move || {
+                            TextureSlotName::from(tools.browser_viewport_slot().get())
+                        })
+                        .fit(ContentFit::Contain)
+                        .interactive(true)
+                        .capture_wheel(true)
+                        .accepts_text_input(true)
+                        .texture_size(move || tools.browser_viewport_size().get())
+                        .accessibility_role(AccessibilityRole::Region)
+                        .label(Some(Arc::from("交互式网页视口")))
+                        .width(LengthSpec::Fill)
+                        .height(LengthSpec::Fill)
+                        .min_width(LengthSpec::Px(0.0))
+                        .min_height(LengthSpec::Px(0.0))
+                        .on_event_cx(|_, ev: &HostSurfaceEvent, cx| {
+                            if let Some(msg) = map_host_surface_event_to_browser_msg(ev) {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(msg));
+                            }
+                        }),
+                        target_ids::BROWSER_VIEWPORT_SURFACE,
+                    );
+
+                    let frame = Stack::column(0.0)
+                        .surface(SemanticColorRole::Subtle)
+                        .border(SemanticColorRole::Border, HAIRLINE)
+                        .radius(RadiusTier::Md)
+                        .width(LengthSpec::Fill)
+                        .height(LengthSpec::Px(BROWSER_SURFACE_HEIGHT_PX))
+                        .min_width(LengthSpec::Px(0.0))
+                        .with_layout(|layout| {
+                            layout.overflow_x = OverflowSpec::Hidden;
+                            layout.overflow_y = OverflowSpec::Hidden;
+                        });
+
+                    widget(
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Xxs)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        widget(frame).children(surface_view),
+                        widget(
+                            Text::new("直接点击、滚轮滚动或输入即可交互")
+                                .role(TypeRole::Hint)
+                                .color(SemanticColorRole::Muted),
+                        ),
+                    ))
+                },
+            );
+
+            let details_block = dynamic(
+                move || {
+                    let targets = active_browser_tab_row(store)
+                        .map(|tab| tab.targets)
+                        .unwrap_or_default();
+                    let excerpt = tools.browser_page_excerpt().get();
+                    let has_snapshot = !tools.browser_viewport_slot().get().is_empty();
+                    (targets, excerpt, has_snapshot)
+                },
+                move |(targets, excerpt, has_snapshot)| {
+                    let trimmed_excerpt = excerpt.trim();
+                    let excerpt_block = if trimmed_excerpt.is_empty() {
+                        (!*has_snapshot).then(|| {
+                            widget(
+                                Text::new(
+                                    "页面已就绪，可通过上方地址栏导航、刷新或点击截屏查看页面预览。",
+                                )
+                                .role(TypeRole::Hint)
+                                .color(SemanticColorRole::Muted),
+                            )
+                            .into_any()
+                        })
                     } else {
-                        Some(widget(excerpt_text))
+                        Some(
+                            build_collapsible_excerpt_block(
+                                trimmed_excerpt.to_owned(),
+                                excerpt_expanded,
+                            )
+                            .into_any(),
+                        )
                     };
 
-                    let target_chips = (!tab.targets.is_empty()).then(|| {
-                        let targets = tab.targets.clone();
+                    let target_chips = (!targets.is_empty()).then(|| {
+                        let targets = targets.clone();
                         widget(
                             Stack::row(0.0)
                                 .gap_step(SpacingStep::Xs)
@@ -481,13 +923,21 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
                                         })
                                         .on_cx(move |_, _: &Activate, cx| {
                                             if is_input {
-                                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::SetBrowserTypeTarget(
-                                                        target_id.clone(),
-                                                    )));
+                                                cx.dispatch_program_all(
+                                                    crate::messages::DesktopMessage::from(
+                                                        TerminalBrowserMsg::SetBrowserTypeTarget(
+                                                            target_id.clone(),
+                                                        ),
+                                                    ),
+                                                );
                                             } else {
-                                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::SetBrowserClickTarget(
-                                                        target_id.clone(),
-                                                    )));
+                                                cx.dispatch_program_all(
+                                                    crate::messages::DesktopMessage::from(
+                                                        TerminalBrowserMsg::SetBrowserClickTarget(
+                                                            target_id.clone(),
+                                                        ),
+                                                    ),
+                                                );
                                             }
                                         }),
                                     target_ids::browser_target_chip_id(&chip_target_id),
@@ -496,78 +946,108 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
                         })
                     });
 
-                    widget(outlined_item_card(SpacingStep::Sm))
-                    .children((
-                        widget(
-                            Stack::bar(0.0)
-                                .gap_step(SpacingStep::Xs)
-                                .align(AlignSpec::Center)
-                                .min_width(LengthSpec::Px(0.0)),
-                        )
-                        .children((
-                            widget(
-                                Text::new(if tab.title.trim().is_empty() {
-                                    String::from("当前页面")
-                                } else {
-                                    tab.title.clone()
-                                })
-                                .role(TypeRole::Body)
-                                .weight(TextWeight::Semibold)
-                                .color(SemanticColorRole::Text)
-                                .truncating(),
-                            ),
-                            widget(Stack::spacer()),
-                            has_snapshot.then(|| {
-                                widget(
-                                    Stack::row(0.0)
-                                        .gap_step(SpacingStep::Xs)
-                                        .align(AlignSpec::Center)
-                                        .shrink(0.0),
-                                )
-                                .children((
-                                    status_badge(Arc::<str>::from("实时快照"))
-                                        .tone(StatusTone::Success)
-                                        .compact(true),
-                                    bind_target(
-                                        widget(
-                                            IconButton::new(tabler::ZOOM_IN, "放大查看")
-                                                .kind(ButtonKind::Text)
-                                                .size(ControlSize::Small)
-                                                .with_tooltip("放大查看"),
-                                        )
-                                        .on_cx(|_, _: &Activate, cx| {
-                                            cx.dispatch_program_all(
-                                                crate::messages::DesktopMessage::from(
-                                                    TerminalBrowserMsg::OpenBrowserImagePreview,
-                                                ),
-                                            );
-                                        }),
-                                        target_ids::BROWSER_IMAGE_ZOOM,
-                                    ),
-                                ))
-                            }),
-                            status_badge(Arc::<str>::from(format!(
-                                "{} 个交互元素",
-                                tab.target_count
-                            )))
-                            .tone(StatusTone::Info)
-                            .compact(true),
-                        )),
-                        widget(
-                            Text::new(display_url)
-                                .role(TypeRole::Hint)
-                                .color(SemanticColorRole::Muted)
-                                .truncating(),
-                        ),
-                        snapshot_frame,
-                        target_chips,
-                        excerpt_block,
-                    ))
-                    .into_any()
+                    widget(
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Sm)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((target_chips, excerpt_block))
                 },
-            )
+            );
+
+            widget(outlined_item_card(SpacingStep::Sm)).children((
+                header_bar,
+                url_line,
+                takeover_banner,
+                interactive_surface_block,
+                details_block,
+            ))
         },
     )
+}
+
+fn build_collapsible_excerpt_block(full_text: String, expanded: Signal<bool>) -> impl IntoView {
+    const PREVIEW_CHARS: usize = 220;
+    let is_long = full_text.chars().count() > PREVIEW_CHARS || full_text.lines().count() > 3;
+    let preview_text: String = if is_long {
+        let mut snippet: String = full_text.chars().take(PREVIEW_CHARS).collect();
+        snippet.push('…');
+        snippet
+    } else {
+        full_text.clone()
+    };
+
+    let header = widget(
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Xs)
+            .align(AlignSpec::Center)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            Text::new("页面文本摘录")
+                .role(TypeRole::Hint)
+                .weight(TextWeight::Semibold)
+                .color(SemanticColorRole::Muted),
+        ),
+        widget(Stack::spacer()),
+        is_long.then(|| {
+            widget(
+                Button::new("展开全文")
+                    .kind(ButtonKind::Text)
+                    .size(ControlSize::Small),
+            )
+            .label(move || {
+                if expanded.get() {
+                    String::from("收起")
+                } else {
+                    String::from("展开全文")
+                }
+            })
+            .on_cx(move |_, _: &Activate, _| {
+                expanded.update(|v| *v = !*v);
+            })
+        }),
+    ));
+
+    let body = dynamic(
+        move || is_long && expanded.get(),
+        move |show_full| {
+            let mut text_node = Text::new(if *show_full {
+                full_text.clone()
+            } else {
+                preview_text.clone()
+            })
+            .role(TypeRole::Hint)
+            .color(SemanticColorRole::Muted);
+            text_node.style.layout_mut().white_space = WhiteSpaceSpec::PreWrap;
+            if *show_full {
+                let scroll = ScrollView::new(ScrollAxes::Vertical)
+                    .label("页面文本摘录")
+                    .with_layout(|layout| {
+                        layout.width = Some(LengthSpec::Fill);
+                        layout.min_width = Some(LengthSpec::Px(0.0));
+                        layout.theme.max_height = Some(
+                            ThemeExpr::from(ThemeToken::Control(ControlSize::Large)).scaled(5.5),
+                        );
+                    });
+                widget(scroll).children(widget(text_node)).into_any()
+            } else {
+                widget(text_node).into_any()
+            }
+        },
+    );
+
+    widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xxs)
+            .padding_step(SpacingStep::Sm, SpacingStep::Xs)
+            .surface(SemanticColorRole::Subtle)
+            .border(SemanticColorRole::BorderSoft, HAIRLINE)
+            .radius(RadiusTier::Sm)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((header, body))
 }
 
 fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -578,11 +1058,7 @@ fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView {
         if focus.is_empty() {
             !tools.browser_tabs().is_empty()
         } else {
-            tools
-                .browser_tabs()
-                .get()
-                .iter()
-                .any(|t| t.tab_id == focus)
+            tools.browser_tabs().get().iter().any(|t| t.tab_id == focus)
         }
     };
 
@@ -636,10 +1112,12 @@ fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                 .size(ControlSize::Small),
                         )
                         .on_cx(|_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::OpenActivityDetail {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ShellMsg::OpenActivityDetail {
                                     tab: WorkbenchTab::Browser,
                                     focus_id: None,
-                                }));
+                                },
+                            ));
                         }),
                     )
                     .into_any()
@@ -678,128 +1156,154 @@ fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView {
 
                 let is_active_tab_card = is_active_tab.clone();
                 widget(outlined_item_card(SpacingStep::Sm))
-                .bind(move |card| {
-                    card.kind = if is_active_tab_card() {
-                        CardKind::Selected
-                    } else {
-                        CardKind::Outlined
-                    };
-                })
-                .visible(move || {
-                    let focus = shell.activity_focus_id().get();
-                    focus.is_empty() || focus == visible_tab_id
-                })
-                .children((
-                    widget(
-                        Stack::bar(0.0)
-                            .gap_step(SpacingStep::Xs)
-                            .wrap(true)
-                            .align(AlignSpec::Center)
-                            .min_width(LengthSpec::Px(0.0)),
-                    )
+                    .bind(move |card| {
+                        card.kind = if is_active_tab_card() {
+                            CardKind::Selected
+                        } else {
+                            CardKind::Outlined
+                        };
+                    })
+                    .visible(move || {
+                        let focus = shell.activity_focus_id().get();
+                        focus.is_empty() || focus == visible_tab_id
+                    })
                     .children((
-                        bind_target(
-                            widget(
-                                Button::new(tab.title().get_untracked())
-                                    .kind(ButtonKind::Text)
-                                    .size(ControlSize::Small),
-                            )
-                            .label(tab.title())
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserSelectTab(select_key.clone())));
-                            }),
-                            target_ids::browser_tab_select_target_id(&target_tab_id),
-                        ),
-                        widget(Stack::spacer()),
-                        when(is_active_tab, || {
-                            status_badge(Arc::<str>::from("当前"))
-                                .tone(StatusTone::Info)
-                                .compact(true)
-                        }),
-                        when(
-                            move || !tab.screenshot_artifact().get().is_empty(),
-                            || {
-                                status_badge(Arc::<str>::from("已捕获快照"))
-                                    .tone(StatusTone::Success)
+                        widget(
+                            Stack::bar(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .wrap(true)
+                                .align(AlignSpec::Center)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .children((
+                            bind_target(
+                                widget(
+                                    Button::new(tab.title().get_untracked())
+                                        .kind(ButtonKind::Text)
+                                        .size(ControlSize::Small),
+                                )
+                                .label(tab.title())
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                TerminalBrowserMsg::BrowserSelectTab(
+                                                    select_key.clone(),
+                                                ),
+                                            ),
+                                        );
+                                    },
+                                ),
+                                target_ids::browser_tab_select_target_id(&target_tab_id),
+                            ),
+                            widget(Stack::spacer()),
+                            when(is_active_tab, || {
+                                status_badge(Arc::<str>::from("当前"))
+                                    .tone(StatusTone::Info)
                                     .compact(true)
+                            }),
+                            when(
+                                move || !tab.screenshot_artifact().get().is_empty(),
+                                || {
+                                    status_badge(Arc::<str>::from("已捕获快照"))
+                                        .tone(StatusTone::Success)
+                                        .compact(true)
+                                },
+                            ),
+                            status_badge(move || {
+                                if tab.is_human_control().get() {
+                                    Arc::from("人工接管")
+                                } else {
+                                    Arc::from("代理控制")
+                                }
+                            })
+                            .tone(move || {
+                                if tab.is_human_control().get() {
+                                    StatusTone::Warning
+                                } else {
+                                    StatusTone::Info
+                                }
+                            })
+                            .compact(true),
+                        )),
+                        widget(Text::new("").color(SemanticColorRole::Muted).truncating()).value(
+                            move || {
+                                let url = tab.safe_url().get();
+                                if url.is_empty() {
+                                    String::from("空白页")
+                                } else {
+                                    url
+                                }
                             },
                         ),
-                        status_badge(move || {
-                            if tab.is_human_control().get() {
-                                Arc::from("人工接管")
-                            } else {
-                                Arc::from("代理控制")
-                            }
-                        })
-                        .tone(move || {
-                            if tab.is_human_control().get() {
-                                StatusTone::Warning
-                            } else {
-                                StatusTone::Info
-                            }
-                        })
-                        .compact(true),
-                    )),
-                    widget(Text::new("").color(SemanticColorRole::Muted).truncating()).value(
-                        move || {
-                            let url = tab.safe_url().get();
-                            if url.is_empty() {
-                                String::from("空白页")
-                            } else {
-                                url
-                            }
-                        },
-                    ),
-                    widget(
-                        Stack::row(0.0)
-                            .gap_step(SpacingRole::Buttons)
-                            .wrap(true)
-                            .min_width(LengthSpec::Px(0.0)),
-                    )
-                    .children((
-                        bind_target(
-                            widget(
-                                Button::new("接管控制")
-                                    .kind(ButtonKind::Primary)
-                                    .size(ControlSize::Small),
-                            )
-                            .disabled(move || tab.is_human_control().get())
-                            .on_cx(move |_, _: &Activate, cx| {
-                                if let Some(scope) = takeover_scope.clone() {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserTakeOver(scope)));
-                                }
-                            }),
-                            target_ids::browser_takeover_target_id(&target_tab_id),
-                        ),
-                        bind_target(
-                            widget(
-                                Button::new("恢复代理")
-                                    .kind(ButtonKind::Subtle)
-                                    .size(ControlSize::Small),
-                            )
-                            .disabled(move || !tab.is_human_control().get())
-                            .on_cx(move |_, _: &Activate, cx| {
-                                if let Some(scope) = resume_scope.clone() {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserResumeAgent(scope)));
-                                }
-                            }),
-                            target_ids::browser_resume_target_id(&target_tab_id),
-                        ),
-                        bind_target(
-                            widget(
-                                Button::new("关闭标签页")
-                                    .kind(ButtonKind::Subtle)
-                                    .size(ControlSize::Small),
-                            )
-                            .on_cx(move |_, _: &Activate, cx| {
-                                if let Some(scope) = close_scope.clone() {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserCloseTab(scope)));
-                                }
-                            }),
-                            target_ids::browser_close_target_id(&target_tab_id),
-                        ),
-                    )),
-                ))
+                        widget(
+                            Stack::row(0.0)
+                                .gap_step(SpacingRole::Buttons)
+                                .wrap(true)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .children((
+                            bind_target(
+                                widget(
+                                    Button::new("接管控制")
+                                        .kind(ButtonKind::Primary)
+                                        .size(ControlSize::Small),
+                                )
+                                .disabled(move || tab.is_human_control().get())
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        if let Some(scope) = takeover_scope.clone() {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    TerminalBrowserMsg::BrowserTakeOver(scope),
+                                                ),
+                                            );
+                                        }
+                                    },
+                                ),
+                                target_ids::browser_takeover_target_id(&target_tab_id),
+                            ),
+                            bind_target(
+                                widget(
+                                    Button::new("恢复代理")
+                                        .kind(ButtonKind::Subtle)
+                                        .size(ControlSize::Small),
+                                )
+                                .disabled(move || !tab.is_human_control().get())
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        if let Some(scope) = resume_scope.clone() {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    TerminalBrowserMsg::BrowserResumeAgent(scope),
+                                                ),
+                                            );
+                                        }
+                                    },
+                                ),
+                                target_ids::browser_resume_target_id(&target_tab_id),
+                            ),
+                            bind_target(
+                                widget(
+                                    Button::new("关闭标签页")
+                                        .kind(ButtonKind::Subtle)
+                                        .size(ControlSize::Small),
+                                )
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        if let Some(scope) = close_scope.clone() {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    TerminalBrowserMsg::BrowserCloseTab(scope),
+                                                ),
+                                            );
+                                        }
+                                    },
+                                ),
+                                target_ids::browser_close_target_id(&target_tab_id),
+                            ),
+                        )),
+                    ))
             })
             .container(widget(
                 Stack::column(0.0)
@@ -838,13 +1342,17 @@ fn build_host_requests_section(store: Store<WorkbenchStore>) -> impl IntoView {
             .tone(StatusTone::Warning)
             .compact(true),
         )),
+        widget(
+            Text::new("代理操作触发了以下需要宿主确认的请求，请核对后批准或拒绝。")
+                .role(TypeRole::Hint)
+                .color(SemanticColorRole::Muted),
+        ),
         tools
             .browser_host_requests()
             .keyed(|req| req.id)
             .each(move |req| {
                 let req_id = req.id().get_untracked();
-                widget(outlined_item_card(SpacingStep::Sm))
-                .children((
+                widget(outlined_item_card(SpacingStep::Sm)).children((
                     widget(
                         Stack::bar(0.0)
                             .gap_step(SpacingStep::Xs)
@@ -893,7 +1401,9 @@ fn build_host_requests_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                     .size(ControlSize::Small),
                             )
                             .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserApproveHostRequest(req_id)));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    TerminalBrowserMsg::BrowserApproveHostRequest(req_id),
+                                ));
                             }),
                             target_ids::browser_host_approve_target_id(&req_id.to_string()),
                         ),
@@ -904,7 +1414,9 @@ fn build_host_requests_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                     .size(ControlSize::Small),
                             )
                             .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(TerminalBrowserMsg::BrowserRejectHostRequest(req_id)));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    TerminalBrowserMsg::BrowserRejectHostRequest(req_id),
+                                ));
                             }),
                             target_ids::browser_host_reject_target_id(&req_id.to_string()),
                         ),

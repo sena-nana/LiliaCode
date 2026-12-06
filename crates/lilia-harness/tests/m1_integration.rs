@@ -236,7 +236,7 @@ fn m1_standard_and_minimal_turns_emit_context_and_reconstruct_trajectory() {
 }
 
 #[test]
-fn m1_non_blocking_approval_writes_only_when_approved_and_cancels_when_rejected() {
+fn m1_non_blocking_approval_writes_only_when_approved_and_continues_on_rejection() {
     let temp = tempfile::tempdir().expect("tempdir");
     let home = temp.path().join("home");
     let workspace = temp.path().join("workspace");
@@ -288,6 +288,14 @@ fn m1_non_blocking_approval_writes_only_when_approved_and_cancels_when_rejected(
                 "finish_reason": "tool_calls"
             }],
             "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+        }),
+        // Turn 2 resumed after rejection (ContinueWithToolError): model pivots cleanly
+        json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "Understood, skipping file write as requested."},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 28, "completion_tokens": 9, "total_tokens": 37}
         }),
     ]);
 
@@ -384,7 +392,7 @@ fn m1_non_blocking_approval_writes_only_when_approved_and_cancels_when_rejected(
             }],
         )
         .expect("submit rejection");
-    assert_eq!(rejected.status, AgentRunStatus::Cancelled);
+    assert_eq!(rejected.status, AgentRunStatus::Completed);
     assert!(!workspace.join("notes/rejected.txt").exists());
     assert_eq!(
         runtime
@@ -395,7 +403,12 @@ fn m1_non_blocking_approval_writes_only_when_approved_and_cancels_when_rejected(
     );
 
     let requests = server.join().expect("server thread");
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
+    let fourth_payload = requests[3]["messages"].to_string();
+    assert!(
+        fourth_payload.contains("agent.approval.denied"),
+        "expected denied tool error fed back to model, got: {fourth_payload}"
+    );
 }
 
 #[test]

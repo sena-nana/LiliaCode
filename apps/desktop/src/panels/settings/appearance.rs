@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use nana_ui::runtime::view::{
     IntoView, Store, StorePath, group_row_on_line, node_ref, on_cleanup, on_mount, segmented,
-    segmented_option, settings_group, settings_row, switch, use_context, widget,
+    segmented_option, settings_group, settings_row, switch, tag, use_context, widget,
 };
 use nana_ui::runtime::{
     AppearanceSection, Entity, SegmentedOptionChosen, StableNodeId, ToggleChanged,
@@ -12,7 +12,7 @@ use nana_ui::theme::{ThemeAppearance, ThemeId};
 
 use crate::messages::ShellMsg;
 use crate::store::{ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields};
-use crate::target_ids::{self, TargetRegistry, bind_target};
+use crate::target_ids::{self, TargetRegistry, bind_target, bind_target_dynamic};
 
 use super::settings_section_column;
 
@@ -33,10 +33,11 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
         on_mount(move |cx| {
             if let Some(sec_id) = section_ref.get_untracked() {
                 let mut items = vec![(target_ids::SETTINGS_APPEARANCE_SECTION, sec_id)];
-                if let Ok(Some(asm)) = cx.read(
-                    Entity::<AppearanceSection>::from_stable_id(sec_id),
-                    |sec| sec.assembly.clone(),
-                ) {
+                if let Ok(Some(asm)) = cx
+                    .read(Entity::<AppearanceSection>::from_stable_id(sec_id), |sec| {
+                        sec.assembly.clone()
+                    })
+                {
                     if let Some(id) = asm.theme_control {
                         items.push((target_ids::SETTINGS_APPEARANCE_THEME, id));
                     }
@@ -110,7 +111,9 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
                             .checked(move || shell.sidebar_visible().get())
                             .on_cx(move |_, event: &ToggleChanged, cx| {
                                 if event.checked != shell.sidebar_visible().get_untracked() {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::ToggleSidebar));
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ShellMsg::ToggleSidebar,
+                                    ));
                                 }
                             }),
                         target_ids::SETTINGS_LAYOUT_SIDEBAR,
@@ -124,7 +127,9 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
                             .checked(move || shell.inspector_visible().get())
                             .on_cx(move |_, event: &ToggleChanged, cx| {
                                 if event.checked != shell.inspector_visible().get_untracked() {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::ToggleInspector));
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ShellMsg::ToggleInspector,
+                                    ));
                                 }
                             }),
                         target_ids::SETTINGS_LAYOUT_INSPECTOR,
@@ -139,22 +144,66 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
                                 .selected(move || !shell.diff_split_layout().get())
                                 .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
                                     if shell.diff_split_layout().get_untracked() {
-                                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::ToggleDiffLayout));
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                ShellMsg::ToggleDiffLayout,
+                                            ),
+                                        );
                                     }
                                 }),
                             segmented_option("分栏")
                                 .selected(move || shell.diff_split_layout().get())
                                 .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
                                     if !shell.diff_split_layout().get_untracked() {
-                                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::ToggleDiffLayout));
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                ShellMsg::ToggleDiffLayout,
+                                            ),
+                                        );
                                     }
                                 }),
                         )),
                         target_ids::SETTINGS_LAYOUT_DIFF_SPLIT,
                     )),
             ),
+            group_row_on_line(
+                settings_row("关闭窗口时最小化到系统托盘")
+                    .hint("点击窗口关闭按钮时隐藏到系统托盘，保持后台任务与远程控制在线")
+                    .control(bind_target_dynamic(
+                        switch("")
+                            .checked(move || shell.close_to_tray().get())
+                            .on_cx(move |_, event: &ToggleChanged, cx| {
+                                if event.checked != shell.close_to_tray().get_untracked() {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ShellMsg::SetCloseToTray(event.checked),
+                                    ));
+                                }
+                            }),
+                        String::from("lilia.settings.layout.close-to-tray"),
+                    )),
+            ),
         ],
     );
 
-    widget(settings_section_column()).children((appearance_section, layout_card))
+    const SHORTCUT_ITEMS: &[(&str, &str)] = &[
+        ("打开命令面板", "Ctrl+K"),
+        ("新建会话", "Ctrl+N"),
+        ("打开本地项目", "Ctrl+O"),
+        ("切换左侧会话栏", "Ctrl+B"),
+        ("切换右侧工作台面板", "Ctrl+\\"),
+        ("切换终端面板", "Ctrl+J"),
+        ("打开设置", "Ctrl+,"),
+        ("保存当前编辑的文件", "Ctrl+S"),
+        ("发送消息 / 换行", "Enter / Shift+Enter"),
+        ("停止当前生成 / 关闭浮层", "Escape"),
+    ];
+    let shortcuts_card = settings_group(
+        Some(String::from("快捷键一览")),
+        SHORTCUT_ITEMS
+            .iter()
+            .map(|&(action, keys)| group_row_on_line(settings_row(action).control(tag(keys))))
+            .collect(),
+    );
+
+    widget(settings_section_column()).children((appearance_section, layout_card, shortcuts_card))
 }

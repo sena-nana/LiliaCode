@@ -1,29 +1,48 @@
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lilia_storage::SqliteProductStore;
+use mutsuki_agent_bundle::SessionStore;
 use mutsuki_agent_contracts::{
-    AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentError, ContextItemRef, ContextPriority,
-    ContextProvenance, ContextProviderRequest, ContextProviderResult,
+    AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentError, AgentRole, AgentSessionGetRequest,
+    AgentToolDescriptor, AgentToolExecuteRequest, AgentToolExecuteResult,
+    ContextInjectionPlacement, ContextItemRef, ContextPriority, ContextProvenance,
+    ContextProviderRequest, ContextProviderResult, ToolSideEffect, ToolTargetPayloadMode,
 };
 use mutsuki_agent_sdk::{
-    AgentContextProviderCollectProtocol, orchestration_runner, runtime_failure, task_payload,
-    unsupported_protocol,
+    AgentContextProviderCollectProtocol, ToolBuilder, orchestration_runner, result_event,
+    runtime_failure, task_payload, unsupported_protocol,
 };
 use mutsuki_runtime_contracts::{
     CompletionBatch, DomainEvent, RunnerContext, RunnerDescriptor, RunnerResult, Task, WorkBatch,
 };
-use mutsuki_runtime_sdk::{PluginBuilder, Runner, RuntimeResult, map_work_batch_entries};
+use mutsuki_runtime_sdk::{
+    PluginBuilder, ProtocolSpec, Runner, RuntimeResult, SdkProtocol, map_work_batch_entries,
+};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::HarnessError;
 
 pub const MEMORY_CONTEXT_PLUGIN_ID: &str = "lilia.plugin.memory.context";
 pub const MEMORY_CONTEXT_PROVIDER_ID: &str = "lilia.context.memory";
+pub const MEMORY_TOOLS_PLUGIN_ID: &str = "lilia.plugin.memory";
+pub const MEMORY_TOOLS_RUNNER_ID: &str = "lilia.plugin.memory.tools.runner";
+pub const MEMORY_TOOL_PROTOCOL: &str = "lilia.memory.tool/execute@1";
+pub const MEMORY_SAVE_TOOL_NAME: &str = "memory.save";
+pub const MEMORY_SEARCH_TOOL_NAME: &str = "memory.search";
+
+#[derive(Clone, Debug)]
+pub struct MemoryToolProtocol;
+
+impl SdkProtocol for MemoryToolProtocol {
+    const PROTOCOL_ID: &'static str = MEMORY_TOOL_PROTOCOL;
+}
+
+impl ProtocolSpec for MemoryToolProtocol {}
 
 const MAX_INJECTED_MEMORIES: usize = 8;
 const MAX_AUTO_EXTRACTED_PER_TURN: usize = 3;
@@ -495,6 +514,10 @@ fn match_memory_directive<'a>(original: &'a str, lower: &str) -> Option<(&'stati
         ("our stack uses ", "architecture"),
         ("this project uses ", "architecture"),
         ("project uses ", "architecture"),
+        ("note that ", "preference"),
+        ("keep in mind ", "preference"),
+        ("my preference is ", "preference"),
+        ("our convention is ", "convention"),
     ];
     for (prefix, tag) in EN_EXPLICIT {
         if let Some(pos) = lower.find(prefix) {
@@ -503,6 +526,8 @@ fn match_memory_directive<'a>(original: &'a str, lower: &str) -> Option<(&'stati
                 || *prefix == "remember: "
                 || *prefix == "please remember: "
                 || *prefix == "remember "
+                || *prefix == "note that "
+                || *prefix == "keep in mind "
             {
                 &original[pos + prefix.len()..]
             } else {
@@ -521,6 +546,12 @@ fn match_memory_directive<'a>(original: &'a str, lower: &str) -> Option<(&'stati
         ("记住", "preference"),
         ("以后都", "convention"),
         ("默认使用", "convention"),
+        ("习惯使用", "preference"),
+        ("请使用", "convention"),
+        ("偏好：", "preference"),
+        ("偏好:", "preference"),
+        ("约定：", "convention"),
+        ("约定:", "convention"),
         ("本项目使用", "architecture"),
         ("不要使用", "constraint"),
         ("禁止使用", "constraint"),
@@ -596,6 +627,207 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Returns the Mutsuki tool descriptors exposed for agent-driven memory management.
+pub fn memory_tool_descriptors() -> Vec<AgentToolDescriptor> {
+    let mut save = ToolBuilder::for_protocol::<MemoryToolProtocol>(
+        MEMORY_SAVE_TOOL_NAME,
+        "Save or update a durable memory (user preference, project convention, or architecture note) for future turns.",
+    )
+    .input_schema(json!({
+        "type": "object",
+        "required": ["title", "content"],
+        "properties": {
+            "title": { "type": "string", "description": "Short descriptive title for the memory." },
+            "content": { "type": "string", "description": "Concise durable fact, preference, or convention to remember." },
+            "scope": { "type": "string", "enum": ["global", "project", "task"] },
+            "tags": { "type": "array", "items": { "type": "string" } }
+        },
+        "additionalProperties": false
+    }))
+    .side_effect(ToolSideEffect::None)
+    .requires_approval(false)
+    .build();
+    save.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
+
+    let mut search = ToolBuilder::for_protocol::<MemoryToolProtocol>(
+        MEMORY_SEARCH_TOOL_NAME,
+        "Search saved global and project memories relevant to a query.",
+    )
+    .input_schema(json!({
+        "type": "object",
+        "required": ["query"],
+        "properties": {
+            "query": { "type": "string", "description": "Keywords or topic to search in saved memories." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
+        },
+        "additionalProperties": false
+    }))
+    .side_effect(ToolSideEffect::None)
+    .requires_approval(false)
+    .build();
+    search.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
+
+    vec![save, search]
+}
+
+/// Builds the Mutsuki tools plugin exposing `memory.save` and `memory.search`.
+pub fn memory_tools_plugin(
+    service: Arc<MemoryService>,
+    product_store: Arc<SqliteProductStore>,
+) -> PluginBuilder {
+    PluginBuilder::new(MEMORY_TOOLS_PLUGIN_ID)
+        .protocol::<MemoryToolProtocol>()
+        .runner(Box::new(MemoryToolsRunner::new(service, product_store)))
+}
+
+struct MemoryToolsRunner {
+    descriptor: RunnerDescriptor,
+    service: Arc<MemoryService>,
+    product_store: Arc<SqliteProductStore>,
+}
+
+impl MemoryToolsRunner {
+    fn new(service: Arc<MemoryService>, product_store: Arc<SqliteProductStore>) -> Self {
+        let descriptor = orchestration_runner(MEMORY_TOOLS_RUNNER_ID, MEMORY_TOOLS_PLUGIN_ID)
+            .accepts::<MemoryToolProtocol>()
+            .build();
+        Self {
+            descriptor,
+            service,
+            product_store,
+        }
+    }
+
+    fn resolve_session_scope(&self, session_id: Option<&str>) -> (Option<String>, Option<String>) {
+        let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return (None, None);
+        };
+        let Ok(Some(task_id)) = self.product_store.find_task_id_by_session(sid) else {
+            return (None, None);
+        };
+        let project_id = self
+            .product_store
+            .get_task(&task_id)
+            .ok()
+            .and_then(|task| task.project_id.map(|pid| pid.as_str().to_owned()));
+        (project_id, Some(task_id.as_str().to_owned()))
+    }
+
+    fn run_task(&self, task: &Task) -> RuntimeResult<RunnerResult> {
+        if task.protocol_id != MEMORY_TOOL_PROTOCOL {
+            return Err(unsupported_protocol(MEMORY_TOOLS_PLUGIN_ID, task));
+        }
+        let req: AgentToolExecuteRequest = task_payload(MEMORY_TOOLS_PLUGIN_ID, task)?;
+        let (project_id, task_id) = self.resolve_session_scope(req.session_id.as_deref());
+        let outcome = match req.name.as_str() {
+            MEMORY_SAVE_TOOL_NAME => {
+                let title = req
+                    .input
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let content = req
+                    .input
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let scope = req
+                    .input
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .map(MemoryScope::parse)
+                    .unwrap_or_else(|| {
+                        if project_id.is_some() {
+                            MemoryScope::Project
+                        } else {
+                            MemoryScope::Global
+                        }
+                    });
+                let tags = req
+                    .input
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.service
+                    .save_memory(SaveMemoryInput {
+                        id: None,
+                        scope,
+                        project_id,
+                        task_id,
+                        title,
+                        content,
+                        tags,
+                        source: MemorySource::Manual,
+                    })
+                    .map(|saved| json!({ "saved": saved }))
+            }
+            MEMORY_SEARCH_TOOL_NAME => {
+                let query = req.input.get("query").and_then(Value::as_str).unwrap_or("");
+                let limit = req
+                    .input
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map_or(MAX_INJECTED_MEMORIES, |n| (n as usize).clamp(1, 20));
+                self.service
+                    .search_relevant_memories(project_id.as_deref(), query, limit)
+                    .map(|memories| json!({ "memories": memories, "count": memories.len() }))
+            }
+            other => Err(HarnessError::Agent(format!(
+                "unsupported memory tool `{other}`"
+            ))),
+        };
+
+        let exec_result = match outcome {
+            Ok(output) => AgentToolExecuteResult {
+                call_id: req.call_id,
+                name: req.name,
+                output: Some(output),
+                output_ref: None,
+                error: None,
+                approved: true,
+            },
+            Err(err) => AgentToolExecuteResult {
+                call_id: req.call_id,
+                name: req.name,
+                output: None,
+                output_ref: None,
+                error: Some(AgentError::new("memory.tool_failed", err.to_string())),
+                approved: true,
+            },
+        };
+        result_event(
+            task.task_id.clone(),
+            "lilia.memory.tool.executed",
+            exec_result,
+        )
+    }
+}
+
+impl Runner for MemoryToolsRunner {
+    fn descriptor(&self) -> &RunnerDescriptor {
+        &self.descriptor
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn run_batch(
+        &mut self,
+        _ctx: RunnerContext,
+        batch: WorkBatch,
+    ) -> RuntimeResult<CompletionBatch> {
+        map_work_batch_entries(&batch, |task| {
+            self.run_task(task).map_err(|failure| *failure.0)
+        })
+    }
+}
+
 /// Builds the Mutsuki context provider plugin `lilia.context.memory`.
 pub fn memory_context_plugin(
     service: Arc<MemoryService>,
@@ -606,10 +838,29 @@ pub fn memory_context_plugin(
         .runner(Box::new(MemoryContextRunner::new(service, product_store)))
 }
 
+/// Builds the Mutsuki context provider plugin `lilia.context.memory` wired to live turn prompts
+/// and durable [`SessionStore`] so relevance ranking always receives the active user query.
+pub fn memory_context_plugin_with_queries(
+    service: Arc<MemoryService>,
+    product_store: Arc<SqliteProductStore>,
+    sessions: SessionStore,
+    active_turn_prompts: Arc<Mutex<BTreeMap<String, String>>>,
+) -> PluginBuilder {
+    PluginBuilder::new(MEMORY_CONTEXT_PLUGIN_ID)
+        .protocol::<AgentContextProviderCollectProtocol>()
+        .runner(Box::new(
+            MemoryContextRunner::new(service, product_store)
+                .with_session_store(sessions)
+                .with_active_turn_prompts(active_turn_prompts),
+        ))
+}
+
 pub struct MemoryContextRunner {
     descriptor: RunnerDescriptor,
     service: Arc<MemoryService>,
     product_store: Arc<SqliteProductStore>,
+    sessions: Option<SessionStore>,
+    active_turn_prompts: Option<Arc<Mutex<BTreeMap<String, String>>>>,
 }
 
 impl MemoryContextRunner {
@@ -621,7 +872,22 @@ impl MemoryContextRunner {
             descriptor,
             service,
             product_store,
+            sessions: None,
+            active_turn_prompts: None,
         }
+    }
+
+    pub fn with_session_store(mut self, sessions: SessionStore) -> Self {
+        self.sessions = Some(sessions);
+        self
+    }
+
+    pub fn with_active_turn_prompts(
+        mut self,
+        active_turn_prompts: Arc<Mutex<BTreeMap<String, String>>>,
+    ) -> Self {
+        self.active_turn_prompts = Some(active_turn_prompts);
+        self
     }
 
     fn resolve_project_id_for_session(&self, session_id: &str) -> Option<String> {
@@ -631,6 +897,50 @@ impl MemoryContextRunner {
             .ok()??;
         let task = self.product_store.get_task(&task_id).ok()?;
         task.project_id.map(|pid| pid.as_str().to_owned())
+    }
+
+    fn resolve_query(&self, request: &ContextProviderRequest) -> String {
+        if let Some(native_query) = request
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return native_query.to_owned();
+        }
+        if let Some(explicit) = request
+            .input
+            .get("query")
+            .or_else(|| request.input.get("prompt"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return explicit.to_owned();
+        }
+        if let Some(prompts) = &self.active_turn_prompts
+            && let Ok(guard) = prompts.lock()
+            && let Some(active) = guard
+                .get(&request.session_id)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return active.to_owned();
+        }
+        if let Some(sessions) = &self.sessions
+            && let Ok(session) = sessions.get(AgentSessionGetRequest {
+                session_id: request.session_id.clone(),
+            })
+            && let Some(latest_user) = session
+                .messages
+                .iter()
+                .rev()
+                .find(|msg| msg.role == AgentRole::User && !msg.content.trim().is_empty())
+        {
+            return latest_user.content.trim().to_owned();
+        }
+        String::new()
     }
 
     fn run_task(&self, task: &Task) -> RuntimeResult<RunnerResult> {
@@ -650,12 +960,7 @@ impl MemoryContextRunner {
         }
 
         let project_id = self.resolve_project_id_for_session(&request.session_id);
-        let query = request
-            .input
-            .get("query")
-            .or_else(|| request.input.get("prompt"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let query = self.resolve_query(&request);
         let source_version = request
             .input
             .get("source_version")
@@ -665,7 +970,7 @@ impl MemoryContextRunner {
 
         let memories = self
             .service
-            .search_relevant_memories(project_id.as_deref(), query, MAX_INJECTED_MEMORIES)
+            .search_relevant_memories(project_id.as_deref(), &query, MAX_INJECTED_MEMORIES)
             .map_err(|err| {
                 runtime_failure(
                     MEMORY_CONTEXT_PLUGIN_ID,
@@ -698,6 +1003,7 @@ impl MemoryContextRunner {
                     estimated_bytes: est_bytes,
                     priority: ContextPriority::Normal,
                     required: false,
+                    placement: ContextInjectionPlacement::Trailing,
                 });
                 lines.push(line);
             }
@@ -720,6 +1026,7 @@ impl MemoryContextRunner {
             estimated_bytes,
             priority: 5,
             required,
+            placement: ContextInjectionPlacement::Trailing,
         };
         let output_value = serde_json::to_value(&output).map_err(|err| {
             runtime_failure(
@@ -847,5 +1154,79 @@ mod tests {
         assert!(svc.delete_memory(&m1.id).expect("delete"));
         assert!(!svc.delete_memory(&m1.id).expect("delete again"));
         assert!(svc.get_memory(&m1.id).expect("get deleted").is_none());
+    }
+
+    #[test]
+    fn memory_context_runner_prefers_native_request_query_and_emits_trailing_placement() {
+        let store = Arc::new(SqliteProductStore::open_in_memory().expect("open store"));
+        let svc = Arc::new(MemoryService::new(Arc::clone(&store)).expect("init memory service"));
+        svc.save_memory(SaveMemoryInput {
+            id: None,
+            scope: MemoryScope::Global,
+            project_id: None,
+            task_id: None,
+            title: "WGPU renderer".into(),
+            content: "NanaUI renders retained trees using WGPU shaders".into(),
+            tags: vec!["wgpu".into(), "nanaui".into()],
+            source: MemorySource::Manual,
+        })
+        .expect("save wgpu memory");
+        svc.save_memory(SaveMemoryInput {
+            id: None,
+            scope: MemoryScope::Global,
+            project_id: None,
+            task_id: None,
+            title: "SQLite config".into(),
+            content: "Enable WAL mode for SQLite product storage".into(),
+            tags: vec!["sqlite".into(), "wal".into()],
+            source: MemorySource::Manual,
+        })
+        .expect("save sqlite memory");
+
+        let active_prompts = Arc::new(Mutex::new(BTreeMap::from([(
+            "sess-1".to_owned(),
+            "sqlite wal storage".to_owned(),
+        )])));
+        let runner = MemoryContextRunner::new(svc, store).with_active_turn_prompts(active_prompts);
+
+        let request = ContextProviderRequest {
+            session_id: "sess-1".into(),
+            turn_id: "turn-1".into(),
+            provider_id: MEMORY_CONTEXT_PROVIDER_ID.into(),
+            input: json!({ "query": "sqlite wal" }),
+            query: Some("nanaui wgpu shaders".into()),
+        };
+        assert_eq!(runner.resolve_query(&request), "nanaui wgpu shaders");
+
+        let task = Task::new(
+            "mem-task-1",
+            AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL,
+            serde_json::to_value(&request).expect("encode request"),
+        );
+        let result = runner.run_task(&task).expect("run memory context task");
+        let output: ContextProviderResult =
+            serde_json::from_value(result.output.expect("provider output")).expect("decode result");
+        assert_eq!(output.placement, ContextInjectionPlacement::Trailing);
+        let wgpu_pos = output.summary.find("WGPU renderer").expect("wgpu memory");
+        let sqlite_pos = output.summary.find("SQLite config").expect("sqlite memory");
+        assert!(
+            wgpu_pos < sqlite_pos,
+            "native request.query must rank WGPU memory first: {}",
+            output.summary
+        );
+
+        let items_event = result
+            .events
+            .iter()
+            .find(|ev| ev.kind == "lilia.context.memory.items")
+            .expect("items event");
+        let items: Vec<ContextItemRef> =
+            serde_json::from_value(items_event.payload["items"].clone()).expect("decode items");
+        assert!(!items.is_empty());
+        assert!(
+            items
+                .iter()
+                .all(|item| item.placement == ContextInjectionPlacement::Trailing)
+        );
     }
 }

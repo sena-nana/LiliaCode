@@ -1,7 +1,7 @@
-use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,19 +20,122 @@ use crate::protocol::{
 
 /// Maximum HTTP request body size accepted by the local bridge (1 MiB).
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Default overall socket read timeout for incoming HTTP requests (prevents Slowloris hangs).
+pub const DEFAULT_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default sliding-window rate limit for `POST /pair` (requests per minute).
+pub const DEFAULT_PAIR_RATE_LIMIT_PER_MIN: usize = 10;
+/// Default sliding-window rate limit for `POST /dispatch` (requests per minute).
+pub const DEFAULT_DISPATCH_RATE_LIMIT_PER_MIN: usize = 120;
+/// Default sliding-window duration for bridge rate limiting (60 seconds).
+pub const DEFAULT_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 /// Configuration options for the local remote-control HTTP/SSE bridge.
 #[derive(Clone, Debug)]
 pub struct RemoteBridgeConfig {
     pub sse_heartbeat_interval: Duration,
+    pub pair_rate_limit_per_window: usize,
+    pub dispatch_rate_limit_per_window: usize,
+    pub rate_limit_window: Duration,
 }
 
 impl Default for RemoteBridgeConfig {
     fn default() -> Self {
         Self {
             sse_heartbeat_interval: Duration::from_millis(DEFAULT_SSE_HEARTBEAT_MS),
+            pair_rate_limit_per_window: DEFAULT_PAIR_RATE_LIMIT_PER_MIN,
+            dispatch_rate_limit_per_window: DEFAULT_DISPATCH_RATE_LIMIT_PER_MIN,
+            rate_limit_window: DEFAULT_RATE_LIMIT_WINDOW,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RateLimitBucket {
+    Pair,
+    Dispatch,
+}
+
+#[derive(Default)]
+struct RateLimiterState {
+    per_ip: HashMap<(IpAddr, RateLimitBucket), VecDeque<Instant>>,
+    global: HashMap<RateLimitBucket, VecDeque<Instant>>,
+}
+
+struct SlidingWindowRateLimiter {
+    window: Duration,
+    pair_limit: usize,
+    dispatch_limit: usize,
+    state: Mutex<RateLimiterState>,
+}
+
+impl SlidingWindowRateLimiter {
+    fn new(config: &RemoteBridgeConfig) -> Self {
+        Self {
+            window: config.rate_limit_window.max(Duration::from_millis(50)),
+            pair_limit: config.pair_rate_limit_per_window,
+            dispatch_limit: config.dispatch_rate_limit_per_window,
+            state: Mutex::new(RateLimiterState::default()),
+        }
+    }
+
+    fn allow(&self, peer_ip: IpAddr, bucket: RateLimitBucket) -> bool {
+        let per_ip_limit = match bucket {
+            RateLimitBucket::Pair => self.pair_limit,
+            RateLimitBucket::Dispatch => self.dispatch_limit,
+        };
+        if per_ip_limit == 0 {
+            return true;
+        }
+        let global_limit = per_ip_limit.saturating_mul(4).max(per_ip_limit);
+        let now = Instant::now();
+        let cutoff = now.checked_sub(self.window);
+
+        let Ok(mut state) = self.state.lock() else {
+            return true;
+        };
+
+        if state.per_ip.len() > 256 {
+            state.per_ip.retain(|_, queue| {
+                if let Some(c) = cutoff {
+                    while queue.front().is_some_and(|&ts| ts < c) {
+                        queue.pop_front();
+                    }
+                }
+                !queue.is_empty()
+            });
+        }
+
+        let ip_len = {
+            let queue = state.per_ip.entry((peer_ip, bucket)).or_default();
+            if let Some(c) = cutoff {
+                while queue.front().is_some_and(|&ts| ts < c) {
+                    queue.pop_front();
+                }
+            }
+            queue.len()
+        };
+        let global_len = {
+            let queue = state.global.entry(bucket).or_default();
+            if let Some(c) = cutoff {
+                while queue.front().is_some_and(|&ts| ts < c) {
+                    queue.pop_front();
+                }
+            }
+            queue.len()
+        };
+
+        if ip_len >= per_ip_limit || global_len >= global_limit {
+            return false;
+        }
+
+        state
+            .per_ip
+            .entry((peer_ip, bucket))
+            .or_default()
+            .push_back(now);
+        state.global.entry(bucket).or_default().push_back(now);
+        true
     }
 }
 
@@ -97,6 +200,7 @@ pub async fn start_bridge_with_config(
         .local_addr()
         .map_err(|err| RemoteError::internal(format!("failed to read bridge local_addr: {err}")))?;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let rate_limiter = Arc::new(SlidingWindowRateLimiter::new(&config));
 
     let task = tokio::spawn(async move {
         loop {
@@ -108,17 +212,20 @@ pub async fn start_bridge_with_config(
                 }
                 accepted = listener.accept() => {
                     match accepted {
-                        Ok((stream, _peer)) => {
+                        Ok((stream, peer)) => {
                             let mgr = Arc::clone(&manager);
                             let cmd_handler = Arc::clone(&handler);
                             let conn_shutdown = shutdown_rx.clone();
                             let conn_config = config.clone();
+                            let conn_limiter = Arc::clone(&rate_limiter);
                             tokio::spawn(async move {
                                 handle_connection(
                                     stream,
+                                    peer.ip(),
                                     mgr,
                                     cmd_handler,
                                     conn_config,
+                                    conn_limiter,
                                     conn_shutdown,
                                 )
                                 .await;
@@ -144,9 +251,11 @@ pub async fn start_bridge_with_config(
 
 async fn handle_connection(
     mut stream: TcpStream,
+    peer_ip: IpAddr,
     manager: Arc<RemoteControlManager>,
     handler: Arc<dyn RemoteCommandHandler>,
     config: RemoteBridgeConfig,
+    rate_limiter: Arc<SlidingWindowRateLimiter>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
     let req = match read_http_request(&mut stream).await {
@@ -162,7 +271,7 @@ async fn handle_connection(
         return;
     }
 
-    let (status, reason, body) = route_request(req, manager, handler).await;
+    let (status, reason, body) = route_request(req, peer_ip, manager, handler, rate_limiter).await;
     let _ = write_json_response(&mut stream, status, reason, &body).await;
 }
 
@@ -216,6 +325,14 @@ fn parse_bearer_token(header_value: &str) -> Option<String> {
 async fn read_http_request(
     stream: &mut TcpStream,
 ) -> Result<ParsedHttpRequest, (u16, &'static str, RemoteError)> {
+    read_http_request_with_timeout(stream, DEFAULT_REQUEST_READ_TIMEOUT).await
+}
+
+async fn read_http_request_with_timeout(
+    stream: &mut TcpStream,
+    timeout: Duration,
+) -> Result<ParsedHttpRequest, (u16, &'static str, RemoteError)> {
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     let header_end;
@@ -232,13 +349,22 @@ async fn read_http_request(
                 RemoteError::invalid_request("HTTP headers exceed maximum size"),
             ));
         }
-        let read = stream.read(&mut chunk).await.map_err(|err| {
-            (
-                400,
-                "Bad Request",
-                RemoteError::invalid_request(format!("failed to read HTTP request: {err}")),
-            )
-        })?;
+        let read = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
+            .await
+            .map_err(|_| {
+                (
+                    408,
+                    "Request Timeout",
+                    RemoteError::invalid_request("HTTP request header read timed out"),
+                )
+            })?
+            .map_err(|err| {
+                (
+                    400,
+                    "Bad Request",
+                    RemoteError::invalid_request(format!("failed to read HTTP request: {err}")),
+                )
+            })?;
         if read == 0 {
             return Err((
                 400,
@@ -355,13 +481,22 @@ async fn read_http_request(
     let remaining = content_length - already_read;
     if remaining > 0 {
         let mut tail = vec![0u8; remaining];
-        stream.read_exact(&mut tail).await.map_err(|err| {
-            (
-                400,
-                "Bad Request",
-                RemoteError::invalid_request(format!("incomplete HTTP request body: {err}")),
-            )
-        })?;
+        tokio::time::timeout_at(deadline, stream.read_exact(&mut tail))
+            .await
+            .map_err(|_| {
+                (
+                    408,
+                    "Request Timeout",
+                    RemoteError::invalid_request("HTTP request body read timed out"),
+                )
+            })?
+            .map_err(|err| {
+                (
+                    400,
+                    "Bad Request",
+                    RemoteError::invalid_request(format!("incomplete HTTP request body: {err}")),
+                )
+            })?;
         body.extend_from_slice(&tail);
     }
 
@@ -552,8 +687,10 @@ fn format_sse_event_frame(event: &RemoteBridgeEvent) -> String {
 
 async fn route_request(
     req: ParsedHttpRequest,
+    peer_ip: IpAddr,
     manager: Arc<RemoteControlManager>,
     handler: Arc<dyn RemoteCommandHandler>,
+    rate_limiter: Arc<SlidingWindowRateLimiter>,
 ) -> (u16, &'static str, serde_json::Value) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/status") => {
@@ -574,6 +711,11 @@ async fn route_request(
             }
         }
         ("POST", "/pair") => {
+            if !rate_limiter.allow(peer_ip, RateLimitBucket::Pair) {
+                return error_response(RemoteError::rate_limited(
+                    "too many pairing requests; please retry shortly",
+                ));
+            }
             let input: PairDeviceInput = match serde_json::from_slice(&req.body) {
                 Ok(parsed) => parsed,
                 Err(err) => {
@@ -627,6 +769,11 @@ async fn route_request(
             }
         }
         ("POST", "/dispatch") => {
+            if !rate_limiter.allow(peer_ip, RateLimitBucket::Dispatch) {
+                return error_response(RemoteError::rate_limited(
+                    "too many dispatch requests; please retry shortly",
+                ));
+            }
             let auth = req.auth_headers();
             let raw_body = req.body;
             let envelope: RemoteDispatchEnvelope = match serde_json::from_slice(&raw_body) {
@@ -674,6 +821,7 @@ fn error_response(err: RemoteError) -> (u16, &'static str, serde_json::Value) {
         "unauthorized" => (401, "Unauthorized"),
         "forbidden" => (403, "Forbidden"),
         "notFound" => (404, "Not Found"),
+        "rateLimited" => (429, "Too Many Requests"),
         "unavailable" => (503, "Service Unavailable"),
         _ => (500, "Internal Server Error"),
     };
@@ -700,4 +848,32 @@ async fn write_json_response(
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn slowloris_stalled_request_times_out_with_408() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client_task = tokio::spawn(async move {
+            let mut client = TcpStream::connect(addr).await.expect("connect");
+            let _ = client
+                .write_all(b"GET /status HTTP/1.1\r\nHost: localhost")
+                .await;
+            // Intentionally stall without sending `\r\n\r\n`
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        });
+
+        let (mut server_stream, _) = listener.accept().await.expect("accept");
+        let err = read_http_request_with_timeout(&mut server_stream, Duration::from_millis(80))
+            .await
+            .err()
+            .expect("stalled request must time out");
+        assert_eq!(err.0, 408);
+        assert_eq!(err.1, "Request Timeout");
+        let _ = client_task.await;
+    }
 }

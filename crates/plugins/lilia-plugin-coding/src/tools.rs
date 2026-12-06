@@ -1,3 +1,5 @@
+use std::fs::{self, File};
+use std::io::Read;
 use std::sync::Arc;
 
 use lilia_plugin_workspace::{
@@ -5,9 +7,10 @@ use lilia_plugin_workspace::{
 };
 use mutsuki_agent_contracts::{
     AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentError, AgentPermissionMode, AgentResult,
-    AgentToolDescriptor, AgentToolExecuteRequest, CONTEXT_SOURCE_PROVIDER, ContextItemRef,
-    ContextPriority, ContextProvenance, ContextProviderRequest, ContextProviderResult,
-    PermissionDecisionKind, ToolSideEffect, ToolTargetPayloadMode,
+    AgentToolDescriptor, AgentToolExecuteRequest, CONTEXT_SOURCE_PROVIDER,
+    ContextInjectionPlacement, ContextItemRef, ContextPriority, ContextProvenance,
+    ContextProviderRequest, ContextProviderResult, PermissionDecisionKind, ToolSideEffect,
+    ToolTargetPayloadMode,
 };
 use mutsuki_agent_sdk::{
     AgentContextProviderCollectProtocol, ToolBuilder, orchestration_runner, result_event,
@@ -38,6 +41,8 @@ pub const CONTEXT_PLUGIN_ID: &str = "lilia.plugin.coding.context";
 pub const CONTEXT_PROVIDER_ID: &str = "lilia.context.coding";
 
 const MAX_CONTEXT_PATHS_PER_BUCKET: usize = 15;
+/// Maximum file size allowed for `coding.apply_patch` (2 MiB).
+pub const MAX_PATCH_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Protocol marker for executing coding/git/patch tools.
 #[derive(Clone, Debug)]
@@ -401,6 +406,10 @@ pub fn execute_tool_request(
             let edits = parse_patch_edits(input)?;
             let applied =
                 apply_patch_edits(sandbox, &path, &edits).map_err(coding_to_agent_error)?;
+            let lsp_manager = config.lsp_manager();
+            if lsp_manager.has_active_client_for_path(sandbox, &applied.path) {
+                let _ = lsp_manager.notify_document_saved(sandbox, &applied.path);
+            }
             serialize_tool_output(applied)
         }
         other => Err(AgentError::not_found(format!(
@@ -422,32 +431,50 @@ pub fn apply_patch_edits(
         });
     }
 
-    let read = sandbox.read_text_bounded(path, None)?;
-    if read.truncated {
+    let max_patch_bytes = sandbox.max_read_bytes().max(MAX_PATCH_FILE_BYTES);
+    let resolved = sandbox.resolve_existing(path)?;
+    let metadata = fs::metadata(&resolved)?;
+    if !metadata.is_file() {
+        return Err(WorkspaceError::NotAFile {
+            path: path.to_owned(),
+        }
+        .into());
+    }
+    let rel_path = sandbox.relative_path(&resolved)?;
+    let mut raw_bytes = Vec::with_capacity(
+        max_patch_bytes.min(usize::try_from(metadata.len()).unwrap_or(max_patch_bytes)),
+    );
+    File::open(&resolved)?
+        .take((max_patch_bytes as u64).saturating_add(1))
+        .read_to_end(&mut raw_bytes)?;
+    if raw_bytes.len() > max_patch_bytes {
         return Err(CodingError::InvalidPatch {
-            path: read.path,
-            reason: "file exceeds sandbox max_read_bytes; refusing partial patch".into(),
+            path: rel_path,
+            reason: format!(
+                "file exceeds maximum patch size ({max_patch_bytes} bytes); refusing partial patch"
+            ),
         });
     }
-
-    let mut content = read.content;
+    let mut content = String::from_utf8(raw_bytes).map_err(|_| {
+        WorkspaceError::InvalidInput(format!("file `{rel_path}` is not valid UTF-8 text"))
+    })?;
     for (idx, edit) in edits.iter().enumerate() {
         if edit.search.is_empty() {
             return Err(CodingError::InvalidPatch {
-                path: read.path,
+                path: rel_path,
                 reason: format!("edit #{idx} search string must not be empty"),
             });
         }
         let mut matches = content.match_indices(&edit.search);
         let Some((start, matched)) = matches.next() else {
             return Err(CodingError::InvalidPatch {
-                path: read.path,
+                path: rel_path,
                 reason: format!("edit #{idx} search text not found"),
             });
         };
         if matches.next().is_some() {
             return Err(CodingError::InvalidPatch {
-                path: read.path,
+                path: rel_path,
                 reason: format!(
                     "edit #{idx} search text matched multiple locations; provide more context"
                 ),
@@ -457,7 +484,7 @@ pub fn apply_patch_edits(
         content.replace_range(start..end, &edit.replace);
     }
 
-    let written = sandbox.write_atomic(&read.path, content.as_bytes())?;
+    let written = sandbox.write_atomic(&rel_path, content.as_bytes())?;
     Ok(PatchApplyResult {
         path: written.path,
         edits_applied: edits.len(),
@@ -506,6 +533,7 @@ pub fn collect_context_items(
             source_version,
         ),
         required: false,
+        placement: ContextInjectionPlacement::Trailing,
     }])
 }
 
@@ -587,6 +615,7 @@ impl CodingContextRunner {
                     details: None,
                     priority: 0,
                     required: false,
+                    placement: ContextInjectionPlacement::Trailing,
                 };
                 let output_value = serde_json::to_value(&output).map_err(|err| {
                     runtime_failure(
@@ -647,6 +676,7 @@ impl CodingContextRunner {
             estimated_bytes,
             priority: 0,
             required,
+            placement: ContextInjectionPlacement::Trailing,
         };
         let output_value = serde_json::to_value(&output).map_err(|err| {
             runtime_failure(

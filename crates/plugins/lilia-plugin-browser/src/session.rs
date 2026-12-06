@@ -10,7 +10,10 @@ use lilia_contracts::{
 };
 
 use crate::artifacts::BrowserArtifactStore;
-use crate::backend::{BrowserBackend, BrowserError, UnavailableBrowserBackend, redact_url};
+use crate::backend::{
+    BrowserBackend, BrowserBackendOutcome, BrowserError, BrowserSurfaceKeyInput,
+    BrowserSurfacePointerInput, BrowserSurfaceWheelInput, UnavailableBrowserBackend, redact_url,
+};
 use crate::cdp_backend::CdpBrowserBackend;
 
 /// Receipt returned to the trusted host UI after deciding a pending [`BrowserHostRequest`].
@@ -118,7 +121,16 @@ impl BrowserSessionManager {
     /// Creates a session manager using auto-detected local Chromium/Edge CDP when available,
     /// falling back to [`UnavailableBrowserBackend`] if no browser binary is installed.
     pub fn native_or_unavailable(artifacts_root: impl Into<PathBuf>) -> Self {
-        match CdpBrowserBackend::auto_detect() {
+        Self::native_or_unavailable_with_profile(artifacts_root, None)
+    }
+
+    /// Creates a session manager using auto-detected local Chromium/Edge CDP with an optional
+    /// persistent `user_data_dir` profile directory, falling back to [`UnavailableBrowserBackend`].
+    pub fn native_or_unavailable_with_profile(
+        artifacts_root: impl Into<PathBuf>,
+        user_data_dir: Option<PathBuf>,
+    ) -> Self {
+        match CdpBrowserBackend::auto_detect_with_user_data_dir(user_data_dir) {
             Some(backend) => Self::with_artifacts_root(Arc::new(backend), artifacts_root),
             None => Self::unavailable_in_dir(artifacts_root),
         }
@@ -145,6 +157,20 @@ impl BrowserSessionManager {
     /// Explicitly shuts down the managed browser backend process (if any).
     pub fn shutdown(&self) {
         self.backend.shutdown();
+    }
+
+    /// Switches between visible browser window takeover (`visible == true`) and headless mode
+    /// (`visible == false`). Returns `Ok(true)` when a visible window is active, or `Ok(false)`
+    /// when running headless.
+    pub fn set_visible_window(&self, visible: bool) -> Result<bool, BrowserError> {
+        let _reg = self.inner.lock().expect("browser session mutex poisoned");
+        let resulting_headless = self.backend.set_headless(!visible)?;
+        Ok(!resulting_headless)
+    }
+
+    /// Returns `true` when the browser backend is configured for visible window takeover.
+    pub fn is_visible_window(&self) -> bool {
+        !self.backend.is_headless()
     }
 
     /// Returns the latest plain-text body excerpt captured for `scope`, if available.
@@ -557,6 +583,125 @@ impl BrowserSessionManager {
 
     pub fn host_screenshot(&self, scope: &BrowserScope) -> Result<BrowserState, BrowserError> {
         self.host_execute(scope, BrowserOperation::Screenshot)
+    }
+
+    /// Trusted host interactive surface pointer event (works in both Human and Agent control modes).
+    pub fn host_surface_pointer(
+        &self,
+        scope: &BrowserScope,
+        mut input: BrowserSurfacePointerInput,
+    ) -> Result<BrowserState, BrowserError> {
+        if !input.u.is_finite() || !input.v.is_finite() {
+            return Err(BrowserError::InvalidInput(
+                "browser surface UV coordinates must be finite".to_owned(),
+            ));
+        }
+        input.u = input.u.clamp(0.0, 1.0);
+        input.v = input.v.clamp(0.0, 1.0);
+        self.execute_host_surface(scope, |backend| {
+            backend.dispatch_surface_pointer(scope, &input)
+        })
+    }
+
+    /// Trusted host interactive surface wheel event (works in both Human and Agent control modes).
+    pub fn host_surface_wheel(
+        &self,
+        scope: &BrowserScope,
+        mut input: BrowserSurfaceWheelInput,
+    ) -> Result<BrowserState, BrowserError> {
+        if !input.u.is_finite() || !input.v.is_finite() {
+            return Err(BrowserError::InvalidInput(
+                "browser surface UV coordinates must be finite".to_owned(),
+            ));
+        }
+        if !input.delta_x.is_finite() || !input.delta_y.is_finite() {
+            return Err(BrowserError::InvalidInput(
+                "browser surface wheel deltas must be finite".to_owned(),
+            ));
+        }
+        input.u = input.u.clamp(0.0, 1.0);
+        input.v = input.v.clamp(0.0, 1.0);
+        self.execute_host_surface(scope, |backend| {
+            backend.dispatch_surface_wheel(scope, &input)
+        })
+    }
+
+    /// Trusted host interactive surface keyboard key event (works in both Human and Agent control modes).
+    pub fn host_surface_key(
+        &self,
+        scope: &BrowserScope,
+        mut input: BrowserSurfaceKeyInput,
+    ) -> Result<BrowserState, BrowserError> {
+        let trimmed = input.key.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(BrowserError::InvalidInput(
+                "browser surface key must not be empty".to_owned(),
+            ));
+        }
+        input.key = trimmed;
+        self.execute_host_surface(scope, |backend| backend.dispatch_surface_key(scope, &input))
+    }
+
+    /// Trusted host interactive surface UTF-8 text insertion (works in both Human and Agent control modes).
+    pub fn host_surface_text(
+        &self,
+        scope: &BrowserScope,
+        text: &str,
+    ) -> Result<BrowserState, BrowserError> {
+        if text.is_empty() {
+            return Err(BrowserError::InvalidInput(
+                "browser surface text must not be empty".to_owned(),
+            ));
+        }
+        self.execute_host_surface(scope, |backend| backend.dispatch_surface_text(scope, text))
+    }
+
+    fn execute_host_surface<F>(
+        &self,
+        scope: &BrowserScope,
+        dispatch: F,
+    ) -> Result<BrowserState, BrowserError>
+    where
+        F: FnOnce(&dyn BrowserBackend) -> Result<BrowserBackendOutcome, BrowserError>,
+    {
+        validate_scope(scope)?;
+        let mut reg = self.inner.lock().expect("browser session mutex poisoned");
+        if !reg.states.contains_key(scope) {
+            let mut page = self.backend.open_scope(scope)?;
+            self.artifacts.materialize_page(&mut page)?;
+            let lifecycle = reg
+                .last_lifecycle
+                .get(scope)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            reg.last_lifecycle.insert(scope.clone(), lifecycle);
+            reg.states.insert(
+                scope.clone(),
+                BrowserState {
+                    scope: scope.clone(),
+                    lifecycle,
+                    page_version: 1,
+                    control: BrowserControl::Agent,
+                    page,
+                },
+            );
+        }
+
+        let mut outcome = dispatch(self.backend.as_ref())?;
+        self.artifacts.materialize_page(&mut outcome.page)?;
+
+        let updated = {
+            let state = reg.states.get_mut(scope).expect("scope ensured above");
+            state.page_version = state.page_version.saturating_add(1);
+            if state.control == BrowserControl::Human {
+                outcome.page.targets.clear();
+            }
+            state.page = outcome.page;
+            state.clone()
+        };
+        enqueue_host_requests(&mut reg, &updated, outcome.host_requests);
+        Ok(updated)
     }
 
     /// Switches `scope` to [`BrowserControl::Human`], bumps `lifecycle`, and clears pending

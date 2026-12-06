@@ -964,8 +964,14 @@ impl HarnessRemoteCommandHandler {
         let compiled = spec
             .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_tools)
             .map_err(|err| RemoteError::internal(err.message))?;
+        let compiled_plan = spec
+            .compile_plan_agent_profile()
+            .map_err(|err| RemoteError::internal(err.message))?;
         self.engine
             .configure_profile(&compiled)
+            .map_err(harness_to_remote_error)?;
+        self.engine
+            .configure_profile(&compiled_plan)
             .map_err(harness_to_remote_error)?;
 
         {
@@ -1278,6 +1284,7 @@ fn project_remote_timeline_events(events: &[AgentEventEnvelope]) -> Vec<RemoteTi
                 turn_id,
                 text,
                 provenance,
+                ..
             } => Some((
                 "context",
                 "Context",

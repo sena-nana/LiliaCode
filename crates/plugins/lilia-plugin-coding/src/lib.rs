@@ -18,10 +18,12 @@ pub use diff::{
     render_single_hunk_patch,
 };
 pub use git::{
-    DEFAULT_MAX_DIFF_BYTES, DEFAULT_MAX_GIT_OUTPUT_BYTES, GitCommitResult, GitDiffResult,
-    GitStatusSnapshot, WorktreeInfo, git_commit, git_diff, git_diff_bounded, git_diff_staged,
-    git_diff_unstaged, git_discard_file, git_revert_hunk, git_stage_file, git_stage_hunk,
-    git_status, git_unstage_file, git_unstage_hunk, git_worktree_list,
+    DEFAULT_MAX_DIFF_BYTES, DEFAULT_MAX_GIT_OUTPUT_BYTES, GitBranchInfo, GitCommitResult,
+    GitDiffResult, GitStatusSnapshot, GitWorktreeCreated, WorktreeInfo, git_checkout_branch,
+    git_commit, git_diff, git_diff_bounded, git_diff_staged, git_diff_unstaged, git_discard_file,
+    git_list_branches, git_revert_hunk, git_stage_all, git_stage_file, git_stage_hunk, git_status,
+    git_unstage_all, git_unstage_file, git_unstage_hunk, git_worktree_add, git_worktree_list,
+    git_worktree_remove,
 };
 pub use index::{
     CodeIndexResult, DEFAULT_MAX_INDEX_FILE_BYTES, DEFAULT_MAX_INDEX_RESULTS, SymbolEntry,
@@ -35,9 +37,9 @@ pub use lsp::{
 };
 pub use tools::{
     CODING_TOOL_PROTOCOL, CONTEXT_PLUGIN_ID, CONTEXT_PROVIDER_ID, CodingContextRunner,
-    CodingToolProtocol, CodingToolRunner, PLUGIN_ID, PatchApplyResult, PatchEdit, TOOLS_RUNNER_ID,
-    apply_patch_edits, collect_context_items, context_plugin, execute_tool_request,
-    tool_descriptors, tools_plugin,
+    CodingToolProtocol, CodingToolRunner, MAX_PATCH_FILE_BYTES, PLUGIN_ID, PatchApplyResult,
+    PatchEdit, TOOLS_RUNNER_ID, apply_patch_edits, collect_context_items, context_plugin,
+    execute_tool_request, tool_descriptors, tools_plugin,
 };
 
 /// Structured errors produced by coding, git, diff, indexing, LSP, and patch operations.
@@ -409,6 +411,86 @@ new file mode 100644
         assert_eq!(worktrees.len(), 1);
         assert!(worktrees[0].head.is_some());
         assert!(worktrees[0].branch.is_some());
+    }
+
+    #[test]
+    fn git_worktree_add_isolates_edits_and_removes_cleanly() {
+        let repo = tempdir().expect("git tempdir");
+        init_temp_git_repo(repo.path());
+        let sandbox = WorkspaceSandbox::new(repo.path()).expect("sandbox");
+        let original_lib = fs::read_to_string(repo.path().join("src/lib.rs")).expect("read main");
+
+        let wt_parent = tempdir().expect("worktree parent tempdir");
+
+        // 1. Detached HEAD worktree
+        let detached_dir = wt_parent.path().join("wt-detached");
+        let created = git_worktree_add(&sandbox, &detached_dir, None).expect("add detached wt");
+        assert_eq!(created.path, detached_dir);
+        assert!(created.branch.is_none());
+        assert!(!created.head_commit.is_empty());
+        assert!(detached_dir.join("src/lib.rs").is_file());
+
+        // Edit inside the detached worktree; main repo must remain completely untouched.
+        fs::write(
+            detached_dir.join("src/lib.rs"),
+            "pub fn greet() -> &'static str { \"isolated\" }\n",
+        )
+        .expect("edit worktree file");
+        fs::write(detached_dir.join("worktree-only.txt"), "temp\n").expect("add untracked");
+
+        assert_eq!(
+            fs::read_to_string(repo.path().join("src/lib.rs")).expect("read main again"),
+            original_lib
+        );
+        assert!(!repo.path().join("worktree-only.txt").exists());
+        let main_status = git_status(&sandbox).expect("main status");
+        assert!(main_status.unstaged.is_empty());
+        assert!(main_status.untracked.is_empty());
+
+        let wt_sandbox = WorkspaceSandbox::new(&detached_dir).expect("wt sandbox");
+        let wt_status = git_status(&wt_sandbox).expect("wt status");
+        assert_eq!(wt_status.unstaged, vec!["src/lib.rs"]);
+        assert_eq!(wt_status.untracked, vec!["worktree-only.txt"]);
+        assert_eq!(git_worktree_list(&sandbox).expect("list 2").len(), 2);
+
+        // Removing dirty worktree without force fails; force removes it cleanly.
+        assert!(git_worktree_remove(&sandbox, &detached_dir, false).is_err());
+        git_worktree_remove(&sandbox, &detached_dir, true).expect("force remove detached wt");
+        assert!(!detached_dir.exists());
+        assert_eq!(git_worktree_list(&sandbox).expect("list 1").len(), 1);
+
+        // 2. Named-branch worktree (clean remove with force = false)
+        let branch_dir = wt_parent.path().join("wt-branch");
+        let created_branch = git_worktree_add(&sandbox, &branch_dir, Some("feat/subagent-iso"))
+            .expect("add branch wt");
+        assert_eq!(created_branch.branch.as_deref(), Some("feat/subagent-iso"));
+        assert_eq!(created_branch.head_commit, created.head_commit);
+        assert_eq!(git_worktree_list(&sandbox).expect("list 2b").len(), 2);
+
+        git_worktree_remove(&sandbox, &branch_dir, false).expect("clean remove branch wt");
+        assert!(!branch_dir.exists());
+        assert_eq!(git_worktree_list(&sandbox).expect("list 1b").len(), 1);
+
+        // Refuses removing the main workspace itself (absolute or relative `.`) and flag-like paths.
+        let remove_main_err = git_worktree_remove(&sandbox, repo.path(), true).unwrap_err();
+        assert!(matches!(remove_main_err, CodingError::InvalidInput(_)));
+        let remove_dot_err = git_worktree_remove(&sandbox, Path::new("."), true).unwrap_err();
+        assert!(matches!(remove_dot_err, CodingError::InvalidInput(_)));
+        let remove_flag_err =
+            git_worktree_remove(&sandbox, Path::new("--force"), true).unwrap_err();
+        assert!(matches!(remove_flag_err, CodingError::InvalidInput(_)));
+        let add_dot_err = git_worktree_add(&sandbox, Path::new("."), None).unwrap_err();
+        assert!(matches!(add_dot_err, CodingError::InvalidInput(_)));
+        let add_flag_err = git_worktree_add(&sandbox, Path::new("--force"), None).unwrap_err();
+        assert!(matches!(add_flag_err, CodingError::InvalidInput(_)));
+
+        // 3. Relative worktree path resolves against sandbox.root() (not process CWD) consistently.
+        let rel_wt = Path::new(".lilia-rel-wt");
+        let created_rel = git_worktree_add(&sandbox, rel_wt, None).expect("add relative wt");
+        assert!(created_rel.path.is_absolute());
+        assert!(created_rel.path.join("src/lib.rs").is_file());
+        git_worktree_remove(&sandbox, rel_wt, false).expect("remove relative wt");
+        assert!(!created_rel.path.exists());
     }
 
     #[test]
@@ -787,6 +869,7 @@ pub async fn start_engine() {}
             turn_id: "turn-0".into(),
             provider_id: CONTEXT_PROVIDER_ID.into(),
             input: Value::Null,
+            query: None,
         };
         let non_git_res = run_single_task(
             &mut non_git_runner,
@@ -819,6 +902,7 @@ pub async fn start_engine() {}
             turn_id: "turn-1".into(),
             provider_id: CONTEXT_PROVIDER_ID.into(),
             input: Value::Null,
+            query: None,
         };
         let res = run_single_task(
             &mut runner,
@@ -937,6 +1021,37 @@ pub async fn start_engine() {}
             escape,
             CodingError::Workspace(WorkspaceError::PathEscape { .. })
         ));
+
+        // 5. Bulk stage/unstage + branch list/checkout helpers
+        fs::write(repo.path().join("bulk_a.txt"), "a\n").expect("write bulk_a");
+        fs::write(repo.path().join("bulk_b.txt"), "b\n").expect("write bulk_b");
+        let st = git_stage_all(&sandbox).expect("stage all");
+        assert!(st.staged.contains(&"bulk_a.txt".to_owned()));
+        assert!(st.staged.contains(&"bulk_b.txt".to_owned()));
+        let st = git_unstage_all(&sandbox).expect("unstage all");
+        assert!(st.staged.is_empty());
+        assert!(st.untracked.contains(&"bulk_a.txt".to_owned()));
+        assert!(st.untracked.contains(&"bulk_b.txt".to_owned()));
+        git_discard_file(&sandbox, "bulk_a.txt").expect("clean a");
+        git_discard_file(&sandbox, "bulk_b.txt").expect("clean b");
+
+        let branches_before = git_list_branches(&sandbox).expect("list branches");
+        assert_eq!(branches_before.len(), 1);
+        assert!(branches_before[0].is_current);
+        let original_branch = branches_before[0].name.clone();
+
+        let st = git_checkout_branch(&sandbox, "feature/test-branch", true)
+            .expect("checkout new branch");
+        assert_eq!(st.branch.as_deref(), Some("feature/test-branch"));
+        let branches_after = git_list_branches(&sandbox).expect("list branches after create");
+        assert!(
+            branches_after
+                .iter()
+                .any(|b| b.name == "feature/test-branch" && b.is_current)
+        );
+        let st = git_checkout_branch(&sandbox, &original_branch, false)
+            .expect("checkout original branch");
+        assert_eq!(st.branch.as_deref(), Some(original_branch.as_str()));
     }
 
     #[test]
@@ -1168,13 +1283,54 @@ pub async fn start_engine() {}
             "```rust\nfn helper() -> i32\n```"
         );
 
-        // 5. Modify file + didSave lifecycle + clean shutdown
-        let sandbox = WorkspaceSandbox::new(workspace.path()).expect("sandbox");
-        fs::write(
-            workspace.path().join("src/main.rs"),
-            "fn helper() -> i32 { 99 }\nfn main() { let _ = helper(); }\n",
+        // 5. Apply patch via coding.apply_patch notifies active LSP server and supports files > 256 KiB
+        let patch_req = AgentToolExecuteRequest {
+            call_id: Some("lsp-patch-1".into()),
+            name: "coding.apply_patch".into(),
+            input: json!({
+                "path": "src/main.rs",
+                "edits": [{ "search": "42", "replace": "99" }]
+            }),
+            session_id: Some("sess-lsp".into()),
+            approval: Some(approval_for_patch(
+                "sess-lsp",
+                "turn-1",
+                "lsp-patch-1",
+                1,
+                PermissionDecisionKind::Approved,
+            )),
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        run_single_task(
+            &mut runner,
+            Task::new(
+                "task-lsp-patch",
+                CODING_TOOL_PROTOCOL,
+                serde_json::to_value(patch_req).unwrap(),
+            ),
         )
-        .unwrap();
+        .expect("apply_patch with active LSP succeeds");
+
+        let sandbox = WorkspaceSandbox::new(workspace.path()).expect("sandbox");
+        let large_text = format!("{}TARGET_NEEDLE\n", "a".repeat(300 * 1024));
+        fs::write(workspace.path().join("large.txt"), &large_text).unwrap();
+        let patched = apply_patch_edits(
+            &sandbox,
+            "large.txt",
+            &[PatchEdit {
+                search: "TARGET_NEEDLE".into(),
+                replace: "PATCHED_NEEDLE".into(),
+            }],
+        )
+        .expect("patch succeeds on >256KiB file");
+        assert_eq!(patched.edits_applied, 1);
+        assert!(
+            fs::read_to_string(workspace.path().join("large.txt"))
+                .unwrap()
+                .ends_with("PATCHED_NEEDLE\n")
+        );
+
         lsp_manager
             .notify_document_saved(&sandbox, "src/main.rs")
             .expect("didSave succeeds");

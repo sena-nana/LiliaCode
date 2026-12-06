@@ -1,5 +1,6 @@
+use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -9,7 +10,10 @@ use lilia_plugin_workspace::{WorkspaceError, WorkspaceSandbox};
 use serde::{Deserialize, Serialize};
 
 use crate::env::filtered_environment;
-use crate::{TerminalError, TerminalExecOutput, TerminalExecRequest, TerminalPluginConfig};
+use crate::{
+    DEFAULT_TIMEOUT_MS, TerminalError, TerminalExecOutput, TerminalExecRequest,
+    TerminalPluginConfig,
+};
 
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const TERMINATED_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
@@ -85,7 +89,7 @@ where
 
     let timeout_ms = request
         .timeout_ms
-        .unwrap_or(config.max_timeout_ms)
+        .unwrap_or_else(|| DEFAULT_TIMEOUT_MS.min(config.max_timeout_ms))
         .min(config.max_timeout_ms);
     let max_output_bytes = request
         .max_output_bytes
@@ -108,9 +112,8 @@ where
     let env = filtered_environment();
     let deadline = start + Duration::from_millis(timeout_ms);
 
-    let mut command = Command::new(&request.program);
+    let mut command = build_exec_command(&request.program, &request.args, &resolved_cwd, &env);
     command
-        .args(&request.args)
         .current_dir(&resolved_cwd)
         .env_clear()
         .envs(env)
@@ -317,7 +320,7 @@ where
     }
 }
 
-fn drain_valid_utf8(buf: &mut Vec<u8>) -> String {
+pub(crate) fn drain_valid_utf8(buf: &mut Vec<u8>) -> String {
     match std::str::from_utf8(buf) {
         Ok(valid) => {
             let out = valid.to_owned();
@@ -390,6 +393,105 @@ fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
             break;
         }
     }
+}
+
+fn build_exec_command(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Command {
+    #[cfg(windows)]
+    {
+        if let Some(shim_target) = resolve_windows_cmd_shim(program, cwd, env) {
+            let comspec = env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("COMSPEC"))
+                .map(|(_, v)| v.as_str())
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or("cmd.exe");
+            let mut cmd = Command::new(comspec);
+            cmd.arg("/C").arg(shim_target).args(args);
+            return cmd;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (cwd, env);
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    cmd
+}
+
+#[cfg(windows)]
+fn clean_windows_cmd_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    stripped.replace('/', "\\")
+}
+
+#[cfg(windows)]
+fn resolve_windows_cmd_shim(
+    program: &str,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Option<String> {
+    let prog_path = Path::new(program);
+    if prog_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+    {
+        return Some(clean_windows_cmd_path(prog_path));
+    }
+    if prog_path.extension().is_some() {
+        return None;
+    }
+    if prog_path.components().count() > 1 {
+        let base = if prog_path.is_absolute() {
+            prog_path.to_path_buf()
+        } else {
+            cwd.join(prog_path)
+        };
+        for ext in ["exe", "com", "cmd", "bat"] {
+            let mut candidate = base.as_os_str().to_os_string();
+            candidate.push(".");
+            candidate.push(ext);
+            let candidate_path = PathBuf::from(candidate);
+            if candidate_path.is_file() {
+                if ext == "cmd" || ext == "bat" {
+                    return Some(clean_windows_cmd_path(&candidate_path));
+                }
+                return None;
+            }
+        }
+        return None;
+    }
+
+    let path_os = env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| std::ffi::OsString::from(v))
+        .or_else(|| std::env::var_os("PATH"))?;
+    for dir in std::env::split_paths(&path_os) {
+        for ext in ["exe", "com", "cmd", "bat"] {
+            let candidate = dir.join(format!("{program}.{ext}"));
+            if candidate.is_file() {
+                if ext == "cmd" || ext == "bat" {
+                    return Some(clean_windows_cmd_path(&candidate));
+                }
+                return None;
+            }
+        }
+    }
+    None
 }
 
 #[cfg(windows)]

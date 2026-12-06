@@ -12,8 +12,9 @@ pub use context::{
     context_plugin,
 };
 pub use sandbox::{
-    BoundedRead, BoundedTextRead, DEFAULT_MAX_READ_BYTES, StaticWorkspaceResolver, WorkspaceEntry,
-    WorkspaceEntryKind, WorkspaceError, WorkspaceListResult, WorkspaceResolver, WorkspaceSandbox,
+    BoundedLineRangeRead, BoundedRead, BoundedTextRead, DEFAULT_MAX_READ_BYTES,
+    StaticWorkspaceResolver, WorkspaceEntry, WorkspaceEntryKind, WorkspaceError,
+    WorkspaceGlobResult, WorkspaceListResult, WorkspaceResolver, WorkspaceSandbox,
     WorkspaceSearchMatch, WorkspaceSearchResult, WorkspaceWriteResult,
 };
 pub use tools::{
@@ -74,7 +75,7 @@ impl WorkspacePluginConfig {
             max_search_matches: 100,
             max_search_file_bytes: 512 * 1024,
             max_context_entries: 64,
-            max_agents_excerpt_bytes: 4 * 1024,
+            max_agents_excerpt_bytes: 12 * 1024,
             resolver: None,
         }
     }
@@ -358,7 +359,7 @@ mod tests {
     #[test]
     fn tool_descriptors_declare_side_effects_and_approval_requirements() {
         let descriptors = tool_descriptors();
-        assert_eq!(descriptors.len(), 4);
+        assert_eq!(descriptors.len(), 5);
         let by_name: std::collections::BTreeMap<_, _> = descriptors
             .into_iter()
             .map(|tool| (tool.name.clone(), tool))
@@ -367,6 +368,7 @@ mod tests {
         for read_tool in [
             "workspace.read_file",
             "workspace.list_dir",
+            "workspace.glob",
             "workspace.search_text",
         ] {
             let tool = by_name.get(read_tool).expect("read tool registered");
@@ -622,6 +624,7 @@ mod tests {
             turn_id: "turn-1".into(),
             provider_id: CONTEXT_PROVIDER_ID.into(),
             input: Value::Null,
+            query: None,
         };
 
         let first = run_single_task(
@@ -679,5 +682,290 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].item_id, "workspace:tree");
         assert_eq!(items[0].provenance.source_version, "7");
+    }
+
+    #[test]
+    fn read_file_line_pagination_reads_past_max_read_bytes() {
+        let root = tempdir().expect("workspace tempdir");
+        let mut lines = String::new();
+        for idx in 1..=200 {
+            lines.push_str(&format!("line-{idx:03}: 0123456789abcdef\n"));
+        }
+        fs::write(root.path().join("big.txt"), &lines).expect("write big file");
+
+        let config = WorkspacePluginConfig::new(root.path()).with_max_read_bytes(256);
+        let sandbox = WorkspaceSandbox::with_max_read_bytes(root.path(), 256).expect("sandbox");
+        let req = AgentToolExecuteRequest {
+            call_id: Some("call-page".into()),
+            name: "workspace.read_file".into(),
+            input: json!({
+                "path": "big.txt",
+                "start_line": 195,
+                "end_line": 198
+            }),
+            session_id: Some("sess-1".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let out = execute_tool_request(&sandbox, &config, &req).expect("paginated read succeeds");
+        assert_eq!(out["start_line"], 195);
+        assert_eq!(out["end_line"], 198);
+        assert_eq!(out["lines_read"], 4);
+        assert_eq!(out["truncated"], false);
+        assert_eq!(out["has_more"], true);
+        let content = out["content"].as_str().expect("content string");
+        assert!(content.contains("line-195:"));
+        assert!(content.contains("line-198:"));
+        assert!(!content.contains("line-194:"));
+    }
+
+    #[test]
+    fn glob_and_regex_search_respect_noise_dirs_and_gitignore() {
+        let root = tempdir().expect("workspace tempdir");
+        fs::create_dir_all(root.path().join("src/nested")).expect("create src");
+        fs::create_dir_all(root.path().join("node_modules/pkg")).expect("create node_modules");
+        fs::create_dir_all(root.path().join("dist")).expect("create dist");
+        fs::write(root.path().join(".gitignore"), "*.log\nignored_dir/\n")
+            .expect("write gitignore");
+        fs::create_dir_all(root.path().join("ignored_dir")).expect("create ignored_dir");
+        fs::write(root.path().join("src/lib.rs"), "pub fn alpha_123() {}\n").expect("write lib");
+        fs::write(
+            root.path().join("src/nested/mod.rs"),
+            "pub fn beta_456() {}\n",
+        )
+        .expect("write mod");
+        fs::write(root.path().join("app.log"), "alpha_999\n").expect("write log");
+        fs::write(root.path().join("ignored_dir/x.rs"), "alpha_888\n").expect("write ignored");
+        fs::write(root.path().join("node_modules/pkg/index.js"), "alpha_777\n")
+            .expect("write node_modules");
+        fs::write(root.path().join("dist/bundle.js"), "alpha_666\n").expect("write dist");
+
+        let config = WorkspacePluginConfig::new(root.path());
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+
+        let glob_req = AgentToolExecuteRequest {
+            call_id: Some("call-glob".into()),
+            name: "workspace.glob".into(),
+            input: json!({ "pattern": "**/*.rs" }),
+            session_id: Some("sess-1".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let glob_out = execute_tool_request(&sandbox, &config, &glob_req).expect("glob succeeds");
+        let glob_matches: Vec<&str> = glob_out["matches"]
+            .as_array()
+            .expect("matches")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(glob_matches, vec!["src/lib.rs", "src/nested/mod.rs"]);
+
+        let search_req = AgentToolExecuteRequest {
+            call_id: Some("call-regex".into()),
+            name: "workspace.search_text".into(),
+            input: json!({ "query": "(alpha|beta)_\\d+", "regex": true }),
+            session_id: Some("sess-1".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let search_out =
+            execute_tool_request(&sandbox, &config, &search_req).expect("regex search succeeds");
+        let search_matches = search_out["matches"].as_array().expect("matches");
+        assert_eq!(search_matches.len(), 2);
+        assert_eq!(search_matches[0]["path"], "src/lib.rs");
+        assert_eq!(search_matches[1]["path"], "src/nested/mod.rs");
+    }
+
+    #[test]
+    fn context_plugin_collects_claude_md_and_lilia_rules_with_12k_default() {
+        let root = tempdir().expect("workspace tempdir");
+        fs::create_dir_all(root.path().join(".lilia")).expect("create .lilia");
+        fs::write(
+            root.path().join("CLAUDE.md"),
+            "# Claude Rules\nBe concise.\n",
+        )
+        .expect("write CLAUDE.md");
+        fs::write(
+            root.path().join(".lilia/rules.md"),
+            "# Lilia Rules\nVerify builds.\n",
+        )
+        .expect("write rules.md");
+
+        let config = WorkspacePluginConfig::new(root.path());
+        assert_eq!(config.max_agents_excerpt_bytes, 12 * 1024);
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+        let items = collect_context_items(&sandbox, &config, "1").expect("collect items");
+        let ids: Vec<&str> = items.iter().map(|i| i.item_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "workspace:tree",
+                "workspace:claude_md",
+                "workspace:lilia_rules_md"
+            ]
+        );
+    }
+
+    #[test]
+    fn sandbox_jailed_create_dir_rename_and_delete_dir() {
+        let root = tempdir().expect("workspace tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let outside_dir = outside.path().join("ext_dir");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        fs::write(outside_dir.join("keep.txt"), "do not touch").expect("write outside");
+
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+
+        // 1. create_dir happy path & idempotence
+        let created = sandbox.create_dir("src/nested/mod").expect("create_dir");
+        assert!(created.is_dir());
+        assert_eq!(sandbox.relative_path(&created).unwrap(), "src/nested/mod");
+        let created_again = sandbox
+            .create_dir("src/nested/mod")
+            .expect("create_dir idempotent");
+        assert_eq!(created, created_again);
+
+        // create_dir refuses root, traversal, out-of-root, and existing regular file
+        assert!(matches!(
+            sandbox.create_dir(".").unwrap_err(),
+            WorkspaceError::InvalidPath { .. }
+        ));
+        assert!(matches!(
+            sandbox.create_dir("../escape").unwrap_err(),
+            WorkspaceError::PathEscape { .. }
+        ));
+        assert!(matches!(
+            sandbox
+                .create_dir(&outside.path().join("new_dir").to_string_lossy())
+                .unwrap_err(),
+            WorkspaceError::PathEscape { .. }
+        ));
+        fs::write(root.path().join("plain.txt"), "hello").expect("write plain");
+        assert!(matches!(
+            sandbox.create_dir("plain.txt").unwrap_err(),
+            WorkspaceError::NotADirectory { .. }
+        ));
+
+        // 2. rename_path happy paths (file and directory, auto-creating destination parent)
+        let renamed_file = sandbox
+            .rename_path("plain.txt", "docs/renamed.txt")
+            .expect("rename file");
+        assert!(!root.path().join("plain.txt").exists());
+        assert_eq!(fs::read_to_string(&renamed_file).unwrap(), "hello");
+        assert_eq!(
+            sandbox.relative_path(&renamed_file).unwrap(),
+            "docs/renamed.txt"
+        );
+
+        let renamed_dir = sandbox
+            .rename_path("src/nested", "src/moved")
+            .expect("rename dir");
+        assert!(!root.path().join("src/nested").exists());
+        assert!(renamed_dir.join("mod").is_dir());
+
+        // rename_path refuses root, traversal, out-of-root, missing source, and dir self-nesting
+        assert!(matches!(
+            sandbox.rename_path(".", "other").unwrap_err(),
+            WorkspaceError::InvalidPath { .. }
+        ));
+        assert!(matches!(
+            sandbox.rename_path("docs/renamed.txt", ".").unwrap_err(),
+            WorkspaceError::InvalidPath { .. }
+        ));
+        assert!(matches!(
+            sandbox
+                .rename_path("docs/renamed.txt", "../escaped.txt")
+                .unwrap_err(),
+            WorkspaceError::PathEscape { .. }
+        ));
+        assert!(matches!(
+            sandbox
+                .rename_path(
+                    &outside_dir.join("keep.txt").to_string_lossy(),
+                    "stolen.txt"
+                )
+                .unwrap_err(),
+            WorkspaceError::PathEscape { .. }
+        ));
+        assert!(matches!(
+            sandbox
+                .rename_path("does_not_exist.txt", "x.txt")
+                .unwrap_err(),
+            WorkspaceError::NotFound { .. }
+        ));
+        assert!(matches!(
+            sandbox.rename_path("src", "src/inside_self").unwrap_err(),
+            WorkspaceError::InvalidPath { .. }
+        ));
+
+        // 3. delete_dir non-recursive vs recursive
+        assert!(sandbox.delete_dir("src", false).is_err());
+        assert!(root.path().join("src").is_dir());
+
+        sandbox
+            .delete_dir("src/moved/mod", false)
+            .expect("delete empty dir");
+        assert!(!root.path().join("src/moved/mod").exists());
+
+        fs::write(root.path().join("src/moved/child.txt"), "bye").expect("write child");
+        sandbox.delete_dir("src", true).expect("delete recursive");
+        assert!(!root.path().join("src").exists());
+
+        // delete_dir refuses workspace root, files, traversal, out-of-root, and missing paths
+        assert!(matches!(
+            sandbox.delete_dir(".", true).unwrap_err(),
+            WorkspaceError::InvalidPath { .. }
+        ));
+        assert!(matches!(
+            sandbox
+                .delete_dir(&root.path().to_string_lossy(), true)
+                .unwrap_err(),
+            WorkspaceError::InvalidPath { .. }
+        ));
+        assert!(matches!(
+            sandbox.delete_dir("docs/renamed.txt", true).unwrap_err(),
+            WorkspaceError::NotADirectory { .. }
+        ));
+        assert!(matches!(
+            sandbox.delete_dir("../outside", true).unwrap_err(),
+            WorkspaceError::PathEscape { .. }
+        ));
+        assert!(matches!(
+            sandbox
+                .delete_dir(&outside_dir.to_string_lossy(), true)
+                .unwrap_err(),
+            WorkspaceError::PathEscape { .. }
+        ));
+        assert!(matches!(
+            sandbox.delete_dir("no_such_dir", true).unwrap_err(),
+            WorkspaceError::NotFound { .. }
+        ));
+
+        // 4. Symlink escape guards (when host OS allows creating symlinks)
+        let escape_link = root.path().join("escape_link");
+        if try_create_symlink(&outside_dir, &escape_link, true) {
+            assert!(matches!(
+                sandbox.create_dir("escape_link/sub").unwrap_err(),
+                WorkspaceError::PathEscape { .. }
+            ));
+            assert!(matches!(
+                sandbox.rename_path("escape_link", "local_dir").unwrap_err(),
+                WorkspaceError::PathEscape { .. }
+            ));
+            assert!(matches!(
+                sandbox
+                    .rename_path("docs/renamed.txt", "escape_link/moved.txt")
+                    .unwrap_err(),
+                WorkspaceError::PathEscape { .. }
+            ));
+            assert!(matches!(
+                sandbox.delete_dir("escape_link", true).unwrap_err(),
+                WorkspaceError::PathEscape { .. }
+            ));
+            assert!(outside_dir.join("keep.txt").exists());
+        }
     }
 }

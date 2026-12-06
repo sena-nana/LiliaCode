@@ -160,7 +160,60 @@ pub fn validate_and_resolve_parsed_url(
     Ok(resolved)
 }
 
-/// Executes an HTTP request with per-hop SSRF validation, DNS pinning, and proxy bypass disabled.
+/// Optional explicit proxy env var (`LILIA_HTTP_PROXY`) for corporate/LAN environments.
+/// Defaults to `.no_proxy()` when unset so implicit OS/env proxies cannot bypass SSRF checks.
+pub const OPT_IN_PROXY_ENV_VAR: &str = "LILIA_HTTP_PROXY";
+
+pub(crate) fn build_ssrf_http_client(
+    timeout: Duration,
+    target_url: &Url,
+    resolved_addrs: &[SocketAddr],
+) -> Result<reqwest::blocking::Client, WebError> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .redirect(Policy::none());
+
+    if let Some(proxy_raw) = std::env::var(OPT_IN_PROXY_ENV_VAR)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        let proxy_url = Url::parse(&proxy_raw).map_err(|err| {
+            WebError::InvalidUrl(format!(
+                "invalid `{OPT_IN_PROXY_ENV_VAR}` proxy URL `{proxy_raw}`: {err}"
+            ))
+        })?;
+        if !matches!(proxy_url.scheme(), "http" | "https") {
+            return Err(WebError::InvalidUrl(format!(
+                "`{OPT_IN_PROXY_ENV_VAR}` must use http or https scheme"
+            )));
+        }
+        let proxy = reqwest::Proxy::all(proxy_url.as_str()).map_err(|err| WebError::Http {
+            status: None,
+            message: format!("failed configuring `{OPT_IN_PROXY_ENV_VAR}` proxy: {err}"),
+        })?;
+        builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
+        if let Some(host) = target_url.host_str()
+            && !resolved_addrs.is_empty()
+            && host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+                .is_err()
+        {
+            builder = builder.resolve_to_addrs(host, resolved_addrs);
+        }
+    }
+
+    builder.build().map_err(|err| WebError::Http {
+        status: None,
+        message: format!("failed to build HTTP client: {err}"),
+    })
+}
+
+/// Executes an HTTP request with per-hop SSRF validation, DNS pinning, and opt-in proxy support.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_with_ssrf_redirects(
     provider: &str,
@@ -180,24 +233,7 @@ pub(crate) fn send_with_ssrf_redirects(
     let mut redirects_followed = 0usize;
 
     loop {
-        let mut builder = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .timeout(timeout)
-            .redirect(Policy::none());
-        if let Some(host) = current_url.host_str()
-            && !current_addrs.is_empty()
-            && host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<IpAddr>()
-                .is_err()
-        {
-            builder = builder.resolve_to_addrs(host, &current_addrs);
-        }
-        let client = builder.build().map_err(|err| WebError::Http {
-            status: None,
-            message: format!("failed to build HTTP client: {err}"),
-        })?;
+        let client = build_ssrf_http_client(timeout, &current_url, &current_addrs)?;
 
         let mut req = client.request(current_method.clone(), current_url.clone());
         for (name, value) in headers {

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use mutsuki_agent_contracts::AgentToolDescriptor;
+use mutsuki_agent_contracts::{AgentToolDescriptor, ToolSideEffect};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -16,7 +16,10 @@ use crate::protocol::{
     McpImplementation, McpInitializeResult, McpPromptDefinition, McpResourceDefinition,
     McpToolCallResult, McpToolDefinition,
 };
-use crate::tools::{descriptor_for_mcp_tool, parse_mcp_tool_name};
+use crate::tools::{
+    TOOL_GET_PROMPT, TOOL_READ_RESOURCE, builtin_tool_descriptors, descriptor_for_mcp_tool,
+    parse_mcp_tool_name, tool_side_effect,
+};
 
 struct ConnectedMcpServer {
     config: McpServerConfig,
@@ -291,11 +294,16 @@ impl McpManager {
     }
 
     /// Returns Mutsuki [`AgentToolDescriptor`] entries for every tool on every connected MCP server,
-    /// namespaced as `mcp.<server>.<tool>` in deterministic sorted order.
+    /// namespaced as `mcp.<server>.<tool>` in deterministic sorted order, plus the built-in
+    /// read-only `mcp.read_resource` and `mcp.get_prompt` meta-tools when at least one server is
+    /// connected.
     pub fn tool_descriptors(&self) -> Vec<AgentToolDescriptor> {
         let Ok(conns) = self.connections.lock() else {
             return Vec::new();
         };
+        if conns.is_empty() {
+            return Vec::new();
+        }
         let mut descriptors = Vec::new();
         for (server_name, entry) in conns.iter() {
             let mut tools = entry.tools.clone();
@@ -308,12 +316,16 @@ impl McpManager {
                 ));
             }
         }
+        descriptors.extend(builtin_tool_descriptors());
         descriptors
     }
 
     /// Returns whether the server hosting `namespaced_name` requires explicit user approval.
     pub fn tool_requires_approval(&self, namespaced_name: &str) -> Result<bool, McpError> {
-        let (server_name, _) = parse_mcp_tool_name(namespaced_name).ok_or_else(|| {
+        if matches!(namespaced_name, TOOL_READ_RESOURCE | TOOL_GET_PROMPT) {
+            return Ok(false);
+        }
+        let (server_name, tool_name) = parse_mcp_tool_name(namespaced_name).ok_or_else(|| {
             McpError::Protocol(format!(
                 "invalid MCP tool name `{namespaced_name}`, expected `mcp.<server>.<tool>`"
             ))
@@ -325,10 +337,42 @@ impl McpManager {
         let entry = conns
             .get(server_name)
             .ok_or_else(|| McpError::ServerNotConnected(server_name.to_owned()))?;
-        Ok(entry.config.requires_approval)
+        let is_read_only = entry
+            .tools
+            .iter()
+            .find(|t| t.name == tool_name)
+            .is_some_and(|t| tool_side_effect(t) == ToolSideEffect::ExternalRead);
+        Ok(entry.config.requires_approval && !is_read_only)
     }
 
-    /// Executes an MCP tool identified by `mcp.<server>.<tool>`.
+    /// Returns the classified [`ToolSideEffect`] for `namespaced_name` (respecting MCP
+    /// `annotations.readOnlyHint == true` as [`ToolSideEffect::ExternalRead`]).
+    pub fn tool_side_effect(&self, namespaced_name: &str) -> Result<ToolSideEffect, McpError> {
+        if matches!(namespaced_name, TOOL_READ_RESOURCE | TOOL_GET_PROMPT) {
+            return Ok(ToolSideEffect::ExternalRead);
+        }
+        let (server_name, tool_name) = parse_mcp_tool_name(namespaced_name).ok_or_else(|| {
+            McpError::Protocol(format!(
+                "invalid MCP tool name `{namespaced_name}`, expected `mcp.<server>.<tool>`"
+            ))
+        })?;
+        let conns = self
+            .connections
+            .lock()
+            .map_err(|_| McpError::Transport("MCP connections mutex poisoned".into()))?;
+        let entry = conns
+            .get(server_name)
+            .ok_or_else(|| McpError::ServerNotConnected(server_name.to_owned()))?;
+        Ok(entry
+            .tools
+            .iter()
+            .find(|t| t.name == tool_name)
+            .map(tool_side_effect)
+            .unwrap_or(ToolSideEffect::ExternalWrite))
+    }
+
+    /// Executes an MCP tool identified by `mcp.<server>.<tool>`, automatically reconnecting once
+    /// if a stdio server process exited or closed before/during the call.
     pub fn call_namespaced_tool(
         &self,
         namespaced_name: &str,
@@ -339,8 +383,9 @@ impl McpManager {
                 "invalid MCP tool name `{namespaced_name}`, expected `mcp.<server>.<tool>`"
             ))
         })?;
-        let client = self.connected_client(server_name)?;
-        client.call_tool(tool_name, arguments)
+        self.call_with_reconnect(server_name, |client| {
+            client.call_tool(tool_name, arguments.clone())
+        })
     }
 
     /// Lists live resources from a connected MCP server.
@@ -356,6 +401,64 @@ impl McpManager {
     pub fn list_prompts(&self, server_name: &str) -> Result<Vec<McpPromptDefinition>, McpError> {
         let client = self.connected_client(server_name)?;
         client.list_prompts()
+    }
+
+    /// Reads an MCP resource (`resources/read`) from a connected server.
+    pub fn read_resource(&self, server_name: &str, uri: &str) -> Result<Value, McpError> {
+        self.call_with_reconnect(server_name, |client| client.read_resource(uri))
+    }
+
+    /// Fetches a rendered MCP prompt (`prompts/get`) from a connected server.
+    pub fn get_prompt(
+        &self,
+        server_name: &str,
+        name: &str,
+        arguments: Option<Value>,
+    ) -> Result<Value, McpError> {
+        self.call_with_reconnect(server_name, |client| {
+            client.get_prompt(name, arguments.clone())
+        })
+    }
+
+    fn call_with_reconnect<T, F>(&self, server_name: &str, mut op: F) -> Result<T, McpError>
+    where
+        F: FnMut(&McpClient) -> Result<T, McpError>,
+    {
+        let is_stdio = self
+            .connections
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.get(server_name).map(|entry| {
+                    matches!(
+                        entry.config.transport,
+                        crate::config::McpTransportConfig::Stdio { .. }
+                    )
+                })
+            })
+            .unwrap_or(false);
+        let client = match self.connected_client(server_name) {
+            Ok(client) if !client.is_closed() => client,
+            Ok(_) => {
+                self.connect_server(server_name)?;
+                self.connected_client(server_name)?
+            }
+            Err(err) => return Err(err),
+        };
+        match op(&client) {
+            Ok(res) => Ok(res),
+            Err(McpError::ProcessExited { .. }) => {
+                self.connect_server(server_name)?;
+                let fresh = self.connected_client(server_name)?;
+                op(&fresh)
+            }
+            Err(McpError::Transport(_)) if is_stdio || client.is_closed() => {
+                self.connect_server(server_name)?;
+                let fresh = self.connected_client(server_name)?;
+                op(&fresh)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn connected_client(&self, server_name: &str) -> Result<Arc<McpClient>, McpError> {

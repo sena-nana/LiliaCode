@@ -22,6 +22,7 @@ pub const MODE_MINIMAL: &str = "lilia.workbench.mode.minimal";
 pub const MODE_CREATOR: &str = "lilia.workbench.mode.creator";
 
 pub const MORE_PANELS_MENU: &str = "lilia.workbench.more-panels";
+pub const TITLEBAR_SETTINGS: &str = "lilia.workbench.titlebar.settings";
 pub const THEME_LIGHT: &str = "lilia.workbench.theme.light";
 pub const THEME_DARK: &str = "lilia.workbench.theme.dark";
 pub const THEME_TOGGLE: &str = "lilia.workbench.theme.toggle";
@@ -29,6 +30,8 @@ pub const THEME_TOGGLE: &str = "lilia.workbench.theme.toggle";
 pub const NEW_TASK: &str = "lilia.workbench.new-task";
 pub const PROJECT_OPEN: &str = "lilia.workbench.open-project";
 pub const SIDEBAR_SEARCH: &str = "lilia.workbench.sidebar.search";
+pub const SIDEBAR_SORT_TOGGLE: &str = "lilia.workbench.sidebar.sort-toggle";
+pub const SIDEBAR_ARCHIVED_TOGGLE: &str = "lilia.workbench.sidebar.archived-toggle";
 pub const PROJECT_PREFIX: &str = "lilia.project.";
 pub const PROJECT_COLLAPSE_PREFIX: &str = "lilia.project.collapse.";
 pub const PROJECT_NEW_TASK_PREFIX: &str = "lilia.project.new-task.";
@@ -37,12 +40,15 @@ pub const PROJECT_RENAME_PREFIX: &str = "lilia.project.rename.";
 pub const PROJECT_DELETE_PREFIX: &str = "lilia.project.delete.";
 pub const TASK_PREFIX: &str = "lilia.task.";
 pub const TASK_MENU_PREFIX: &str = "lilia.task.menu.";
+pub const TASK_PIN_PREFIX: &str = "lilia.task.pin.";
+pub const TASK_ARCHIVE_PREFIX: &str = "lilia.task.archive.";
 pub const TASK_RENAME_PREFIX: &str = "lilia.task.rename.";
 pub const TASK_DELETE_PREFIX: &str = "lilia.task.delete.";
 
 pub const STATUS_PROJECT_PICKER: &str = "lilia.status-bar.project-picker";
 pub const STATUS_PROJECT_ITEM_PREFIX: &str = "lilia.status-bar.project.";
 pub const STATUS_PROJECT_OPEN: &str = "lilia.status-bar.project-open";
+pub const STATUS_BRANCH_BUTTON: &str = "lilia.status-bar.branch";
 
 pub const COMPOSER_INPUT: &str = "lilia.task-session.composer.input";
 pub const COMPOSER_SEND: &str = "lilia.task-session.composer.send";
@@ -60,9 +66,18 @@ pub const COMPOSER_MODEL_CONFIGURE: &str = "lilia.task-session.composer.model-co
 pub const COMPOSER_MODEL_ITEM_PREFIX: &str = "lilia.task-session.composer.model.";
 pub const COMPOSER_MODEL_MANAGE: &str = "lilia.task-session.composer.model-manage";
 pub const COMPOSER_PLAN_TOGGLE: &str = "lilia.task-session.composer.plan-toggle";
+pub const COMPOSER_PERMISSION_MENU: &str = "lilia.task-session.composer.permission-menu";
+pub const COMPOSER_PERMISSION_PREFIX: &str = "lilia.task-session.composer.permission.";
 pub const COMPOSER_EDIT_CANCEL: &str = "lilia.task-session.composer.edit-cancel";
-pub const COMPOSER_ATTACHMENT_REMOVE_PREFIX: &str = "lilia.task-session.composer.attachment-remove.";
+pub const COMPOSER_JUMP_RUNNING_TASK: &str = "lilia.task-session.composer.jump-running-task";
+pub const COMPOSER_ATTACHMENT_REMOVE_PREFIX: &str =
+    "lilia.task-session.composer.attachment-remove.";
+pub const COMPOSER_QUEUE_STRIP: &str = "lilia.task-session.composer.queue-strip";
+pub const COMPOSER_QUEUE_EDIT_PREFIX: &str = "lilia.task-session.composer.queue-edit.";
+pub const COMPOSER_QUEUE_CANCEL_PREFIX: &str = "lilia.task-session.composer.queue-cancel.";
 pub const TIMELINE: &str = "lilia.task-session.timeline";
+pub const TIMELINE_JUMP_BOTTOM: &str = "lilia.task-session.timeline.jump-bottom";
+pub const WELCOME_CONFIGURE_PROVIDER: &str = "lilia.welcome.configure-provider";
 pub const STREAMING_REPLY_ROW: &str = "lilia.task-session.streaming-reply";
 pub const TIMELINE_EXPAND_PREFIX: &str = "lilia.timeline.expand.";
 pub const TIMELINE_INSPECT_PREFIX: &str = "lilia.timeline.inspect.";
@@ -72,6 +87,7 @@ pub const TIMELINE_EDIT_PREFIX: &str = "lilia.timeline.edit.";
 pub const TIMELINE_RETRY_PREFIX: &str = "lilia.timeline.retry.";
 pub const TIMELINE_REGENERATE_PREFIX: &str = "lilia.timeline.regenerate.";
 pub const TIMELINE_FORK_PREFIX: &str = "lilia.timeline.fork.";
+pub const TIMELINE_RESTORE_CHECKPOINT_PREFIX: &str = "lilia.timeline.restore-checkpoint.";
 pub const PLAN_FEEDBACK_PREFIX: &str = "lilia.plan.feedback.";
 pub const PLAN_CANCEL_PREFIX: &str = "lilia.plan.cancel.";
 pub const PLAN_REVISE_PREFIX: &str = "lilia.plan.revise.";
@@ -145,7 +161,8 @@ pub const SETTINGS_APPEARANCE_MATERIAL: &str = "lilia.settings.appearance.materi
 pub const SETTINGS_APPEARANCE_TARGET: &str = "lilia.settings.appearance.target";
 pub const SETTINGS_APPEARANCE_TITLEBAR_FOLLOWS: &str = "lilia.settings.appearance.titlebar-follows";
 pub const SETTINGS_APPEARANCE_OPACITY: &str = "lilia.settings.appearance.opacity";
-pub const SETTINGS_APPEARANCE_WORKSPACE_CORNERS: &str = "lilia.settings.appearance.workspace-corners";
+pub const SETTINGS_APPEARANCE_WORKSPACE_CORNERS: &str =
+    "lilia.settings.appearance.workspace-corners";
 pub const SETTINGS_APPEARANCE_RADIUS: &str = "lilia.settings.appearance.radius";
 pub const SETTINGS_APPEARANCE_RESET: &str = "lilia.settings.appearance.reset";
 pub const SETTINGS_LAYOUT_SIDEBAR: &str = "lilia.settings.layout.sidebar";
@@ -258,6 +275,7 @@ pub const BROWSER_NAVIGATE: &str = "lilia.browser.nav.go";
 pub const BROWSER_SCREENSHOT: &str = "lilia.browser.nav.screenshot";
 pub const BROWSER_NEW_TAB: &str = "lilia.browser.nav.new-tab";
 pub const BROWSER_SNAPSHOT_THUMB: &str = "lilia.browser.snapshot.thumb";
+pub const BROWSER_VIEWPORT_SURFACE: &str = "lilia.browser.viewport.surface";
 pub const BROWSER_IMAGE_ZOOM: &str = "lilia.browser.snapshot.zoom";
 pub const BROWSER_IMAGE_VIEWER: &str = "lilia.browser.image-viewer";
 pub const BROWSER_CLICK_INPUT: &str = "lilia.browser.action.click-input";
@@ -277,7 +295,10 @@ pub const BROWSER_RESUME_PREFIX: &str = "lilia.browser.resume.";
 pub const BROWSER_CLOSE_PREFIX: &str = "lilia.browser.close.";
 
 pub const APPROVAL_APPROVE_PREFIX: &str = "lilia.approval.approve.";
+pub const APPROVAL_ALLOW_SESSION_PREFIX: &str = "lilia.approval.allow-session.";
 pub const APPROVAL_DENY_PREFIX: &str = "lilia.approval.deny.";
+pub const MARKDOWN_IMAGE_VIEWER: &str = "lilia.markdown.image-viewer";
+pub const MARKDOWN_DIAGRAM_DIALOG: &str = "lilia.markdown.diagram-dialog";
 
 pub const CONFIRM_DIALOG_CONFIRM: &str = "lilia.confirm.confirm";
 pub const CONFIRM_DIALOG_CANCEL: &str = "lilia.confirm.cancel";
@@ -323,7 +344,8 @@ impl TargetRegistry {
         };
         guard
             .iter()
-            .filter_map(|(id, &node)| is_node_visible_in_world(world, node).then(|| id.clone()))
+            .filter(|&(_, &node)| is_node_visible_in_world(world, node))
+            .map(|(id, _)| id.clone())
             .collect()
     }
 
@@ -333,10 +355,8 @@ impl TargetRegistry {
         };
         let mut entries: Vec<(String, StableNodeId, bool)> = guard
             .iter()
-            .filter_map(|(id, &node)| {
-                is_node_visible_in_world(world, node)
-                    .then(|| (id.clone(), node, !world.is_disabled_in_chain(node)))
-            })
+            .filter(|&(_, &node)| is_node_visible_in_world(world, node))
+            .map(|(id, &node)| (id.clone(), node, !world.is_disabled_in_chain(node)))
             .collect();
         entries.sort_by(|left, right| left.0.cmp(&right.0));
         entries
@@ -523,8 +543,16 @@ pub fn approval_approve_target_id(action_id: &str) -> String {
     format!("{APPROVAL_APPROVE_PREFIX}{action_id}")
 }
 
+pub fn approval_allow_session_target_id(action_id: &str) -> String {
+    format!("{APPROVAL_ALLOW_SESSION_PREFIX}{action_id}")
+}
+
 pub fn approval_deny_target_id(action_id: &str) -> String {
     format!("{APPROVAL_DENY_PREFIX}{action_id}")
+}
+
+pub fn composer_permission_target_id(mode: &str) -> String {
+    format!("{COMPOSER_PERMISSION_PREFIX}{mode}")
 }
 
 pub fn project_collapse_target_id(project_id: &str) -> String {
@@ -551,6 +579,14 @@ pub fn task_menu_target_id(task_id: &str) -> String {
     format!("{TASK_MENU_PREFIX}{task_id}")
 }
 
+pub fn task_pin_target_id(task_id: &str) -> String {
+    format!("{TASK_PIN_PREFIX}{task_id}")
+}
+
+pub fn task_archive_target_id(task_id: &str) -> String {
+    format!("{TASK_ARCHIVE_PREFIX}{task_id}")
+}
+
 pub fn task_rename_target_id(task_id: &str) -> String {
     format!("{TASK_RENAME_PREFIX}{task_id}")
 }
@@ -573,6 +609,14 @@ pub fn composer_model_item_target_id(model_id: &str) -> String {
 
 pub fn composer_attachment_remove_target_id(key: &str) -> String {
     format!("{COMPOSER_ATTACHMENT_REMOVE_PREFIX}{key}")
+}
+
+pub fn composer_queue_edit_target_id(item_id: &str) -> String {
+    format!("{COMPOSER_QUEUE_EDIT_PREFIX}{item_id}")
+}
+
+pub fn composer_queue_cancel_target_id(item_id: &str) -> String {
+    format!("{COMPOSER_QUEUE_CANCEL_PREFIX}{item_id}")
 }
 
 pub fn timeline_expand_target_id(row_id: &str) -> String {
@@ -605,6 +649,10 @@ pub fn timeline_regenerate_target_id(row_id: &str) -> String {
 
 pub fn timeline_fork_target_id(row_id: &str) -> String {
     format!("{TIMELINE_FORK_PREFIX}{row_id}")
+}
+
+pub fn timeline_restore_checkpoint_target_id(row_id: &str) -> String {
+    format!("{TIMELINE_RESTORE_CHECKPOINT_PREFIX}{row_id}")
 }
 
 pub fn plan_feedback_target_id(interaction_id: &str) -> String {

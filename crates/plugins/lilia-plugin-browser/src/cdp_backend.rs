@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -14,7 +14,11 @@ use lilia_contracts::{
 };
 use serde_json::{Value, json};
 
-use crate::backend::{BrowserBackend, BrowserBackendOutcome, BrowserError, redact_url};
+use crate::backend::{
+    BrowserBackend, BrowserBackendOutcome, BrowserError, BrowserMouseButton,
+    BrowserPointerEventKind, BrowserSurfaceKeyInput, BrowserSurfacePointerInput,
+    BrowserSurfaceWheelInput, map_surface_uv_to_viewport, redact_url,
+};
 use crate::cdp_ws::CdpConnection;
 
 /// Default viewport width (CSS pixels) for headless Chromium/Edge sessions.
@@ -225,22 +229,39 @@ struct BackendState {
 /// The browser process is lazily started on first `open_scope` and cleanly shut down on `Drop`.
 pub struct CdpBrowserBackend {
     config: CdpBrowserConfig,
+    headless: AtomicBool,
     state: Mutex<BackendState>,
 }
 
 impl CdpBrowserBackend {
     pub fn new(config: CdpBrowserConfig) -> Self {
+        let headless = AtomicBool::new(config.headless);
         Self {
             config,
+            headless,
             state: Mutex::new(BackendState::default()),
         }
     }
 
     /// Creates a [`CdpBrowserBackend`] if a local Edge/Chrome/Chromium executable is found.
     pub fn auto_detect() -> Option<Self> {
-        let config = CdpBrowserConfig::default();
+        Self::auto_detect_with_user_data_dir(None)
+    }
+
+    /// Creates a [`CdpBrowserBackend`] with an optional persistent `user_data_dir` profile if a
+    /// local Edge/Chrome/Chromium executable is found (always defaulting to `headless: true`).
+    pub fn auto_detect_with_user_data_dir(user_data_dir: Option<PathBuf>) -> Option<Self> {
+        let mut config = CdpBrowserConfig::default();
         config.executable_path.as_ref()?;
+        config.user_data_dir = user_data_dir;
         Some(Self::new(config))
+    }
+
+    /// Returns a snapshot of this backend's effective configuration (including live headless state).
+    pub fn config(&self) -> CdpBrowserConfig {
+        let mut cfg = self.config.clone();
+        cfg.headless = self.headless.load(Ordering::Acquire);
+        cfg
     }
 
     /// Explicitly shuts down the managed headless browser process and all open CDP tabs.
@@ -310,7 +331,8 @@ impl CdpBrowserBackend {
             }
             guard.tabs.clear();
             let exe = self.resolved_executable()?;
-            let running = spawn_cdp_browser(&exe, &self.config)?;
+            let effective_config = self.config();
+            let running = spawn_cdp_browser(&exe, &effective_config)?;
             guard.browser = Some(running);
         }
         Ok(guard.browser.as_mut().expect("browser initialized above"))
@@ -464,22 +486,74 @@ impl BrowserBackend for CdpBrowserBackend {
                 "browser key name must not be empty".to_owned(),
             ));
         }
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
-        let res = self.press_key_locked(&mut guard, scope, trimmed);
-        if let Err(BrowserError::BackendFailure(_)) = &res {
-            Self::reset_browser_after_failure_locked(&mut guard);
-            if guard.last_urls.contains_key(scope) {
-                let retry = self.press_key_locked(&mut guard, scope, trimmed);
-                if let Err(BrowserError::BackendFailure(_)) = &retry {
-                    Self::reset_browser_after_failure_locked(&mut guard);
-                }
-                return retry;
-            }
+        self.run_with_recovery(scope, |guard| self.press_key_locked(guard, scope, trimmed))
+    }
+
+    fn dispatch_surface_pointer(
+        &self,
+        scope: &BrowserScope,
+        input: &BrowserSurfacePointerInput,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        let _ = map_surface_uv_to_viewport(
+            input.u,
+            input.v,
+            self.config.viewport_width,
+            self.config.viewport_height,
+        )?;
+        self.run_with_recovery(scope, |guard| {
+            self.dispatch_surface_pointer_locked(guard, scope, input)
+        })
+    }
+
+    fn dispatch_surface_wheel(
+        &self,
+        scope: &BrowserScope,
+        input: &BrowserSurfaceWheelInput,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        let _ = map_surface_uv_to_viewport(
+            input.u,
+            input.v,
+            self.config.viewport_width,
+            self.config.viewport_height,
+        )?;
+        if !input.delta_x.is_finite() || !input.delta_y.is_finite() {
+            return Err(BrowserError::InvalidInput(
+                "browser surface wheel deltas must be finite".to_owned(),
+            ));
         }
-        res
+        self.run_with_recovery(scope, |guard| {
+            self.dispatch_surface_wheel_locked(guard, scope, input)
+        })
+    }
+
+    fn dispatch_surface_key(
+        &self,
+        scope: &BrowserScope,
+        input: &BrowserSurfaceKeyInput,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        if input.key.trim().is_empty() {
+            return Err(BrowserError::InvalidInput(
+                "browser surface key must not be empty".to_owned(),
+            ));
+        }
+        self.run_with_recovery(scope, |guard| {
+            self.dispatch_surface_key_locked(guard, scope, input)
+        })
+    }
+
+    fn dispatch_surface_text(
+        &self,
+        scope: &BrowserScope,
+        text: &str,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        if text.is_empty() {
+            return Err(BrowserError::InvalidInput(
+                "browser surface text must not be empty".to_owned(),
+            ));
+        }
+        self.run_with_recovery(scope, |guard| {
+            self.dispatch_surface_text_locked(guard, scope, text)
+        })
     }
 
     fn page_text_excerpt(&self, scope: &BrowserScope) -> Option<String> {
@@ -578,12 +652,274 @@ impl BrowserBackend for CdpBrowserBackend {
         Ok(())
     }
 
+    fn set_headless(&self, headless: bool) -> Result<bool, BrowserError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
+        let prev = self.headless.load(Ordering::Acquire);
+        if prev == headless {
+            return Ok(prev);
+        }
+        self.headless.store(headless, Ordering::Release);
+
+        if guard.browser.is_some() {
+            let reopen: Vec<(BrowserScope, String)> = guard
+                .tabs
+                .keys()
+                .map(|scope| {
+                    let url = guard
+                        .last_urls
+                        .get(scope)
+                        .cloned()
+                        .unwrap_or_else(|| "about:blank".to_owned());
+                    (scope.clone(), url)
+                })
+                .collect();
+            if let Some(mut old) = guard.browser.take() {
+                old.shutdown();
+            }
+            guard.tabs.clear();
+
+            for (scope, url) in reopen {
+                if let Err(err) = self.open_tab_locked(&mut guard, &scope, &url) {
+                    self.headless.store(prev, Ordering::Release);
+                    Self::reset_browser_after_failure_locked(&mut guard);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(headless)
+    }
+
+    fn is_headless(&self) -> bool {
+        self.headless.load(Ordering::Acquire)
+    }
+
     fn shutdown(&self) {
         CdpBrowserBackend::shutdown(self);
     }
 }
 
 impl CdpBrowserBackend {
+    fn run_with_recovery<F>(
+        &self,
+        scope: &BrowserScope,
+        mut op: F,
+    ) -> Result<BrowserBackendOutcome, BrowserError>
+    where
+        F: FnMut(&mut BackendState) -> Result<BrowserBackendOutcome, BrowserError>,
+    {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
+        let res = op(&mut guard);
+        if let Err(BrowserError::BackendFailure(_)) = &res {
+            Self::reset_browser_after_failure_locked(&mut guard);
+            if guard.last_urls.contains_key(scope) {
+                let retry = op(&mut guard);
+                if let Err(BrowserError::BackendFailure(_)) = &retry {
+                    Self::reset_browser_after_failure_locked(&mut guard);
+                }
+                return retry;
+            }
+        }
+        res
+    }
+
+    fn refresh_surface_outcome_locked(
+        &self,
+        guard: &mut BackendState,
+        scope: &BrowserScope,
+        session_id: &str,
+        timeout: Duration,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        let (mut page, excerpt, screenshot_bytes) = {
+            let browser = self.ensure_browser_locked(guard)?;
+            let conn = &mut browser.conn;
+            let (page, excerpt) = inspect_page(conn, session_id, timeout)?;
+            let screenshot_bytes = capture_surface_screenshot(conn, session_id, timeout)?;
+            (page, excerpt, screenshot_bytes)
+        };
+        page.screenshot_bytes = Some(screenshot_bytes);
+        if !page.url.trim().is_empty() {
+            guard.last_urls.insert(scope.clone(), page.url.clone());
+        }
+        if let Some(tab) = guard.tabs.get_mut(scope) {
+            tab.text_excerpt = excerpt;
+        }
+        Ok(BrowserBackendOutcome::new(page))
+    }
+
+    fn dispatch_surface_pointer_locked(
+        &self,
+        guard: &mut BackendState,
+        scope: &BrowserScope,
+        input: &BrowserSurfacePointerInput,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        let timeout = self.config.command_timeout;
+        let session_id = self.ensure_tab_session_locked(guard, scope)?;
+        let (x, y) = map_surface_uv_to_viewport(
+            input.u,
+            input.v,
+            self.config.viewport_width,
+            self.config.viewport_height,
+        )?;
+        let button_str = match input.button {
+            BrowserMouseButton::Left => "left",
+            BrowserMouseButton::Middle => "middle",
+            BrowserMouseButton::Right => "right",
+        };
+        let click_count = input.click_count.max(1);
+        {
+            let browser = self.ensure_browser_locked(guard)?;
+            let conn = &mut browser.conn;
+            match input.kind {
+                BrowserPointerEventKind::Move => {
+                    conn.send_command(
+                        Some(&session_id),
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mouseMoved", "x": x, "y": y }),
+                        timeout,
+                    )?;
+                }
+                BrowserPointerEventKind::Down => {
+                    conn.send_command(
+                        Some(&session_id),
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mouseMoved", "x": x, "y": y }),
+                        timeout,
+                    )?;
+                    conn.send_command(
+                        Some(&session_id),
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mousePressed",
+                            "x": x,
+                            "y": y,
+                            "button": button_str,
+                            "clickCount": click_count,
+                        }),
+                        timeout,
+                    )?;
+                }
+                BrowserPointerEventKind::Up => {
+                    let _ = conn.drain_events();
+                    let prev_url = eval_json(conn, &session_id, "location.href", timeout)?
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    conn.send_command(
+                        Some(&session_id),
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mouseReleased",
+                            "x": x,
+                            "y": y,
+                            "button": button_str,
+                            "clickCount": click_count,
+                        }),
+                        timeout,
+                    )?;
+                    let _ = conn.wait_for_event(
+                        &session_id,
+                        "Page.loadEventFired",
+                        Duration::from_millis(250),
+                    );
+                    let cur_url = eval_json(conn, &session_id, "location.href", timeout)?
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    if cur_url != prev_url {
+                        wait_for_page_ready(conn, &session_id, timeout)?;
+                    }
+                }
+            }
+        }
+        self.refresh_surface_outcome_locked(guard, scope, &session_id, timeout)
+    }
+
+    fn dispatch_surface_wheel_locked(
+        &self,
+        guard: &mut BackendState,
+        scope: &BrowserScope,
+        input: &BrowserSurfaceWheelInput,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        let timeout = self.config.command_timeout;
+        let session_id = self.ensure_tab_session_locked(guard, scope)?;
+        let (x, y) = map_surface_uv_to_viewport(
+            input.u,
+            input.v,
+            self.config.viewport_width,
+            self.config.viewport_height,
+        )?;
+        {
+            let browser = self.ensure_browser_locked(guard)?;
+            let conn = &mut browser.conn;
+            conn.send_command(
+                Some(&session_id),
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseWheel",
+                    "x": x,
+                    "y": y,
+                    "deltaX": f64::from(input.delta_x),
+                    "deltaY": f64::from(input.delta_y),
+                }),
+                timeout,
+            )?;
+        }
+        self.refresh_surface_outcome_locked(guard, scope, &session_id, timeout)
+    }
+
+    fn dispatch_surface_key_locked(
+        &self,
+        guard: &mut BackendState,
+        scope: &BrowserScope,
+        input: &BrowserSurfaceKeyInput,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        let timeout = self.config.command_timeout;
+        let session_id = self.ensure_tab_session_locked(guard, scope)?;
+        let key = input.key.trim();
+        let modifiers = cdp_key_modifiers(input.alt, input.ctrl, input.meta, input.shift);
+        {
+            let browser = self.ensure_browser_locked(guard)?;
+            let conn = &mut browser.conn;
+            let _ = conn.drain_events();
+            dispatch_key_press_with_modifiers(conn, &session_id, key, modifiers, timeout)?;
+            if key == "Enter" {
+                let _ = conn.wait_for_event(
+                    &session_id,
+                    "Page.loadEventFired",
+                    Duration::from_millis(250),
+                );
+            }
+        }
+        self.refresh_surface_outcome_locked(guard, scope, &session_id, timeout)
+    }
+
+    fn dispatch_surface_text_locked(
+        &self,
+        guard: &mut BackendState,
+        scope: &BrowserScope,
+        text: &str,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        let timeout = self.config.command_timeout;
+        let session_id = self.ensure_tab_session_locked(guard, scope)?;
+        {
+            let browser = self.ensure_browser_locked(guard)?;
+            let conn = &mut browser.conn;
+            conn.send_command(
+                Some(&session_id),
+                "Input.insertText",
+                json!({ "text": text }),
+                timeout,
+            )?;
+        }
+        self.refresh_surface_outcome_locked(guard, scope, &session_id, timeout)
+    }
+
     fn press_key_locked(
         &self,
         guard: &mut BackendState,
@@ -726,23 +1062,8 @@ impl CdpBrowserBackend {
                     let _ = eval_json(conn, &session_id, &expr, timeout)?;
                 }
                 BrowserOperation::Screenshot => {
-                    let shot = conn.send_command(
-                        Some(&session_id),
-                        "Page.captureScreenshot",
-                        json!({ "format": "png", "fromSurface": true }),
-                        timeout,
-                    )?;
-                    let data_b64 = shot.get("data").and_then(Value::as_str).ok_or_else(|| {
-                        BrowserError::BackendFailure(
-                            "Page.captureScreenshot response omitted `data`".into(),
-                        )
-                    })?;
-                    let bytes = BASE64.decode(data_b64).map_err(|err| {
-                        BrowserError::BackendFailure(format!(
-                            "failed decoding CDP screenshot base64: {err}"
-                        ))
-                    })?;
-                    screenshot_bytes = Some(bytes);
+                    screenshot_bytes =
+                        Some(capture_surface_screenshot(conn, &session_id, timeout)?);
                 }
             }
         }
@@ -794,6 +1115,11 @@ fn spawn_cdp_browser(
     let mut cmd = Command::new(exe);
     if config.headless {
         cmd.arg("--headless=new");
+    } else {
+        cmd.arg(format!(
+            "--window-size={},{}",
+            config.viewport_width, config.viewport_height
+        ));
     }
     cmd.arg("--remote-debugging-port=0")
         .arg("--remote-debugging-address=127.0.0.1")
@@ -806,15 +1132,17 @@ fn spawn_cdp_browser(
         .arg("--disable-sync")
         .arg("--disable-component-update")
         .arg("--metrics-recording-only")
-        .arg("--mute-audio")
-        .arg("--disable-dev-shm-usage")
-        .arg("about:blank")
+        .arg("--disable-dev-shm-usage");
+    if config.headless {
+        cmd.arg("--mute-audio");
+    }
+    cmd.arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
     #[cfg(target_os = "windows")]
-    {
+    if config.headless {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -1413,10 +1741,46 @@ fn focus_target_for_typing(
     Ok(val.as_bool().unwrap_or(false))
 }
 
+fn capture_surface_screenshot(
+    conn: &mut CdpConnection,
+    session_id: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, BrowserError> {
+    let shot = conn.send_command(
+        Some(session_id),
+        "Page.captureScreenshot",
+        json!({ "format": "png", "fromSurface": true }),
+        timeout,
+    )?;
+    let data_b64 = shot.get("data").and_then(Value::as_str).ok_or_else(|| {
+        BrowserError::BackendFailure("Page.captureScreenshot response omitted `data`".into())
+    })?;
+    BASE64.decode(data_b64).map_err(|err| {
+        BrowserError::BackendFailure(format!("failed decoding CDP screenshot base64: {err}"))
+    })
+}
+
+fn cdp_key_modifiers(alt: bool, ctrl: bool, meta: bool, shift: bool) -> u8 {
+    (if alt { 1 } else { 0 })
+        | (if ctrl { 2 } else { 0 })
+        | (if meta { 4 } else { 0 })
+        | (if shift { 8 } else { 0 })
+}
+
 fn dispatch_key_press(
     conn: &mut CdpConnection,
     session_id: &str,
     key: &str,
+    timeout: Duration,
+) -> Result<(), BrowserError> {
+    dispatch_key_press_with_modifiers(conn, session_id, key, 0, timeout)
+}
+
+fn dispatch_key_press_with_modifiers(
+    conn: &mut CdpConnection,
+    session_id: &str,
+    key: &str,
+    modifiers: u8,
     timeout: Duration,
 ) -> Result<(), BrowserError> {
     let (key_name, code, vk, text) = match key {
@@ -1429,6 +1793,10 @@ fn dispatch_key_press(
         "ArrowDown" => ("ArrowDown", "ArrowDown", 40, None),
         "ArrowLeft" => ("ArrowLeft", "ArrowLeft", 37, None),
         "ArrowRight" => ("ArrowRight", "ArrowRight", 39, None),
+        "Home" => ("Home", "Home", 36, None),
+        "End" => ("End", "End", 35, None),
+        "PageUp" => ("PageUp", "PageUp", 33, None),
+        "PageDown" => ("PageDown", "PageDown", 34, None),
         "Space" | " " => (" ", "Space", 32, Some(" ")),
         other => {
             let vk = other
@@ -1441,19 +1809,23 @@ fn dispatch_key_press(
         }
     };
 
+    let has_shortcut_modifier = (modifiers & (1 | 2 | 4)) != 0;
+    let effective_text = if has_shortcut_modifier { None } else { text };
+
     let mut down = json!({
         "type": "rawKeyDown",
         "key": key_name,
         "code": code,
+        "modifiers": modifiers,
         "windowsVirtualKeyCode": vk,
         "nativeVirtualKeyCode": vk,
     });
-    if let Some(t) = text {
+    if let Some(t) = effective_text {
         down["text"] = Value::String(t.to_owned());
         down["unmodifiedText"] = Value::String(t.to_owned());
     }
     conn.send_command(Some(session_id), "Input.dispatchKeyEvent", down, timeout)?;
-    if let Some(t) = text {
+    if let Some(t) = effective_text {
         conn.send_command(
             Some(session_id),
             "Input.dispatchKeyEvent",
@@ -1463,6 +1835,7 @@ fn dispatch_key_press(
                 "unmodifiedText": t,
                 "key": key_name,
                 "code": code,
+                "modifiers": modifiers,
                 "windowsVirtualKeyCode": vk,
             }),
             timeout,
@@ -1475,6 +1848,7 @@ fn dispatch_key_press(
             "type": "keyUp",
             "key": key_name,
             "code": code,
+            "modifiers": modifiers,
             "windowsVirtualKeyCode": vk,
             "nativeVirtualKeyCode": vk,
         }),

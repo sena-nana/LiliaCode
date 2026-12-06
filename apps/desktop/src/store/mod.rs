@@ -218,6 +218,30 @@ pub fn mode_label_zh(mode_id: &str) -> &'static str {
     }
 }
 
+pub fn permission_mode_key(mode: lilia_harness::AgentPermissionMode) -> &'static str {
+    match mode {
+        lilia_harness::AgentPermissionMode::Ask => "ask",
+        lilia_harness::AgentPermissionMode::Full => "full",
+        lilia_harness::AgentPermissionMode::ReadOnly => "read_only",
+    }
+}
+
+pub fn parse_permission_mode(key: &str) -> lilia_harness::AgentPermissionMode {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "full" | "auto" | "auto_edit" => lilia_harness::AgentPermissionMode::Full,
+        "read_only" | "readonly" => lilia_harness::AgentPermissionMode::ReadOnly,
+        _ => lilia_harness::AgentPermissionMode::Ask,
+    }
+}
+
+pub fn permission_mode_label_zh(key: &str) -> &'static str {
+    match key {
+        "full" => "自动编辑",
+        "read_only" => "只读",
+        _ => "询问",
+    }
+}
+
 pub const fn normalize_right_panel(tab: WorkbenchTab) -> WorkbenchTab {
     if tab.is_inspector_detail() {
         tab

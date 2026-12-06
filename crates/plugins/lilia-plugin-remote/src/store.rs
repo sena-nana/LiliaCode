@@ -40,6 +40,8 @@ pub struct PersistedRemoteState {
     pub host_enabled: bool,
     pub pc_name: String,
     pub keep_awake_enabled: bool,
+    #[serde(default)]
+    pub require_hmac: bool,
     pub endpoint_id: String,
     #[serde(default)]
     pub paired_devices: Vec<PairedDeviceRecord>,
@@ -54,6 +56,7 @@ impl PersistedRemoteState {
             host_enabled: false,
             pc_name: default_pc_name(),
             keep_awake_enabled: false,
+            require_hmac: false,
             endpoint_id: format!("pc-{}", Uuid::new_v4()),
             paired_devices: Vec::new(),
             revoked_devices: Vec::new(),
@@ -237,6 +240,34 @@ fn encode_hex(bytes: &[u8]) -> String {
         out.push(hex_nibble(byte & 0x0f));
     }
     out
+}
+
+pub(crate) fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    let trimmed = hex.trim();
+    if trimmed.is_empty() || !trimmed.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(chunks.len());
+    for &[hi_byte, lo_byte] in chunks {
+        let hi = decode_hex_nibble(hi_byte)?;
+        let lo = decode_hex_nibble(lo_byte)?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn hex_nibble(n: u8) -> char {

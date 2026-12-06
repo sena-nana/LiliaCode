@@ -1,19 +1,19 @@
 use std::sync::Arc;
 
+use nana_ui::ButtonKind;
+use nana_ui::Icon;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
     El, IntoView, Signal, StorePath, disclosure_toggle, dynamic, signal, use_context, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, ControlSize, FocusWithinChanged, IconButton, IconGlyph, JustifySpec,
-    LengthSpec, NativeMarkdown, NodeStyle, PointerHoverChanged, PositionSpec, SemanticColorRole,
-    Stack, Text,
+    Activate, AlignSpec, Button, ControlSize, FocusWithinChanged, IconButton, IconGlyph,
+    JustifySpec, LengthSpec, NativeMarkdown, NodeStyle, PointerHoverChanged, PositionSpec,
+    RichTextEvent, SemanticColorRole, Stack, Text,
 };
 use nana_ui::theme::{
-    BorderWidth, RadiusTier, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken,
-    TypeRole,
+    BorderWidth, RadiusTier, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
 };
-use nana_ui::Icon;
 
 use crate::messages::ConversationMsg;
 use crate::panels::timeline_icon_disc;
@@ -116,13 +116,37 @@ where
 {
     let initial = row.markdown().get_untracked();
     let mut last_source = initial.clone();
-    widget(NativeMarkdown::parse(&initial).style(timeline_markdown_style(role))).bind(move |md| {
-        let next = row.markdown().get();
-        if next != last_source {
-            *md = NativeMarkdown::parse(&next).style(md.style.clone());
-            last_source = next;
-        }
-    })
+    widget(NativeMarkdown::parse(&initial).style(timeline_markdown_style(role)))
+        .bind(move |md| {
+            let next = row.markdown().get();
+            if next != last_source {
+                *md = NativeMarkdown::parse(&next).style(md.style.clone());
+                last_source = next;
+            }
+        })
+        .on_cx(|_, ev: &RichTextEvent, cx| match ev {
+            RichTextEvent::LinkActivated(url) => {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ConversationMsg::ActivateMarkdownLink(url.to_string()),
+                ));
+            }
+            RichTextEvent::ImageActivated(image) => {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ConversationMsg::OpenMarkdownImage {
+                        source: image.source.clone(),
+                        alt: image.alt.clone(),
+                    },
+                ));
+            }
+            RichTextEvent::DiagramActivated(diagram) => {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ConversationMsg::OpenMarkdownDiagram {
+                        source: diagram.source.to_string(),
+                    },
+                ));
+            }
+            RichTextEvent::SelectionChanged(_) => {}
+        })
 }
 
 fn inspect_target_tab(role: TimelineRole) -> Option<WorkbenchTab> {
@@ -166,7 +190,11 @@ where
     let actions = actions_row(row, reveal, true);
 
     reveal
-        .listen(widget(entry_frame(SpacingStep::Xs).align(AlignSpec::End).hittable()))
+        .listen(widget(
+            entry_frame(SpacingStep::Xs)
+                .align(AlignSpec::End)
+                .hittable(),
+        ))
         .children((
             widget(Stack::bar(0.0).justify(JustifySpec::End))
                 .children(widget(bubble).children(body)),
@@ -220,7 +248,8 @@ where
                     ThemeExpr::token(ThemeToken::Control(ControlSize::Small))
                         .scaled(0.5)
                         .plus(
-                            ThemeExpr::token(ThemeToken::Border(BorderWidth::Hairline)).scaled(-0.5),
+                            ThemeExpr::token(ThemeToken::Border(BorderWidth::Hairline))
+                                .scaled(-0.5),
                         ),
                 );
                 layout.theme.width = Some(ThemeToken::Border(BorderWidth::Hairline).into());
@@ -288,6 +317,8 @@ where
     let inspect_target = target_ids::timeline_inspect_target_id(&inspect_id);
     let copy_id = expand_id.clone();
     let copy_target = target_ids::timeline_copy_target_id(&copy_id);
+    let retry_id = expand_id.clone();
+    let retry_target = target_ids::timeline_retry_target_id(&retry_id);
 
     let make_preview = move || {
         let mut preview_text = Text::new("")
@@ -316,12 +347,8 @@ where
                     move || row.expanded().get(),
                 )
                 .trailing(
-                    widget(
-                        Stack::row(0.0)
-                            .shrink(1.0)
-                            .min_width(LengthSpec::Px(0.0)),
-                    )
-                    .children(make_preview()),
+                    widget(Stack::row(0.0).shrink(1.0).min_width(LengthSpec::Px(0.0)))
+                        .children(make_preview()),
                 )
                 .on_toggle(move |_| {
                     if let Some(dispatcher) = toggle_dispatcher.as_ref() {
@@ -343,23 +370,24 @@ where
                 )
                 .into_any()
             } else {
-                let mut title_text = Text::new("")
-                    .role(TypeRole::Body)
-                    .truncating();
+                let mut title_text = Text::new("").role(TypeRole::Body).truncating();
                 {
                     let layout = title_text.style.layout_mut();
                     layout.flex_shrink = Some(1.0);
                     layout.min_width = Some(LengthSpec::Px(0.0));
                 }
-                let title_view = widget(title_text)
-                    .value(move || row.title().get())
-                    .bind(move |text| {
-                        let role =
-                            TimelineRole::from_parts(&row.role_kind().get(), &row.step_kind().get());
-                        let tone = TimelineTone::from_key(&row.tone().get());
-                        text.style = text.style.clone().type_weight(title_weight(role));
-                        text.style.foreground = Some(tone.title_role());
-                    });
+                let title_view =
+                    widget(title_text)
+                        .value(move || row.title().get())
+                        .bind(move |text| {
+                            let role = TimelineRole::from_parts(
+                                &row.role_kind().get(),
+                                &row.step_kind().get(),
+                            );
+                            let tone = TimelineTone::from_key(&row.tone().get());
+                            text.style = text.style.clone().type_weight(title_weight(role));
+                            text.style.foreground = Some(tone.title_role());
+                        });
                 widget(
                     Stack::row(0.0)
                         .gap_step(SpacingStep::Md)
@@ -395,7 +423,9 @@ where
                 button.style.layout_mut().opacity = Some(opacity);
             })
             .on_cx(move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::TimelineInspect(inspect_id.clone())));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ConversationMsg::TimelineInspect(inspect_id.clone()),
+                ));
             }),
         inspect_target,
     );
@@ -408,9 +438,25 @@ where
                 button.style.layout_mut().opacity = Some(opacity);
             })
             .on_cx(move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::TimelineCopy(copy_id.clone())));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ConversationMsg::TimelineCopy(copy_id.clone()),
+                ));
             }),
         copy_target,
+    );
+
+    let retry = bind_target(
+        widget(row_action(tabler::REFRESH, "重试"))
+            .visible(move || {
+                let role = TimelineRole::from_parts(&row.role_kind().get(), &row.step_kind().get());
+                role == TimelineRole::Step(StepKind::Error) && row.can_retry().get()
+            })
+            .on_cx(move |_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ConversationMsg::TimelineRetry(retry_id.clone()),
+                ));
+            }),
+        retry_target,
     );
 
     let head = widget(
@@ -423,7 +469,7 @@ where
                 layout.theme.min_height = Some(ThemeToken::Control(ControlSize::Small).into());
             }),
     )
-    .children((title_and_preview, inspect, copy));
+    .children((title_and_preview, retry, inspect, copy));
 
     let detail = widget(
         Stack::column(0.0)
@@ -464,6 +510,7 @@ where
     let retry_id = quote_id.clone();
     let regen_id = quote_id.clone();
     let fork_id = quote_id.clone();
+    let restore_target = target_ids::timeline_restore_checkpoint_target_id(&quote_id);
     let quote_target = target_ids::timeline_quote_target_id(&quote_id);
     let copy_target = target_ids::timeline_copy_target_id(&copy_id);
     let edit_target = target_ids::timeline_edit_target_id(&edit_id);
@@ -472,6 +519,13 @@ where
     let fork_target = target_ids::timeline_fork_target_id(&fork_id);
 
     let can_edit = move || row.role_kind().get() == "user" && row.user_turn_index().get().is_some();
+    let can_restore_checkpoint = move || {
+        row.checkpoint_turn_id()
+            .get()
+            .as_deref()
+            .is_some_and(|id| !id.is_empty())
+            && row.checkpoint_file_count().get() > 0
+    };
     let can_retry = move || {
         let role = TimelineRole::from_parts(&row.role_kind().get(), &row.step_kind().get());
         row.can_retry().get() && !matches!(role, TimelineRole::Step(_) | TimelineRole::Group)
@@ -486,7 +540,9 @@ where
         widget(row_action(tabler::QUOTE, "引用"))
             .visible(move || row.can_copy().get())
             .on_cx(move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::TimelineQuote(quote_id.clone())));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ConversationMsg::TimelineQuote(quote_id.clone()),
+                ));
             }),
         quote_target,
     );
@@ -494,7 +550,9 @@ where
         widget(row_action(tabler::COPY, "复制"))
             .visible(move || row.can_copy().get())
             .on_cx(move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::TimelineCopy(copy_id.clone())));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ConversationMsg::TimelineCopy(copy_id.clone()),
+                ));
             }),
         copy_target,
     );
@@ -502,7 +560,9 @@ where
         widget(row_action(tabler::PENCIL, "编辑并重发"))
             .visible(can_edit)
             .on_cx(move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::TimelineStartEdit(edit_id.clone())));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ConversationMsg::TimelineStartEdit(edit_id.clone()),
+                ));
             }),
         edit_target,
     );
@@ -510,7 +570,9 @@ where
         widget(row_action(tabler::REFRESH, "重试"))
             .visible(can_retry)
             .on_cx(move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::TimelineRetry(retry_id.clone())));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ConversationMsg::TimelineRetry(retry_id.clone()),
+                ));
             }),
         retry_target,
     );
@@ -518,7 +580,9 @@ where
         widget(row_action(tabler::REFRESH, "重新生成"))
             .visible(can_regenerate)
             .on_cx(move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::TimelineRegenerate(regen_id.clone())));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ConversationMsg::TimelineRegenerate(regen_id.clone()),
+                ));
             }),
         regen_target,
     );
@@ -526,9 +590,30 @@ where
         widget(row_action(tabler::GIT_FORK, "从此处分叉会话"))
             .visible(move || row.can_branch().get())
             .on_cx(move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ConversationMsg::TimelineFork(fork_id.clone())));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ConversationMsg::TimelineFork(fork_id.clone()),
+                ));
             }),
         fork_target,
+    );
+    let restore_checkpoint = bind_target(
+        widget(
+            Button::new("恢复代码")
+                .kind(ButtonKind::Text)
+                .size(ControlSize::Small)
+                .icon(tabler::HISTORY),
+        )
+        .visible(can_restore_checkpoint)
+        .on_cx(move |_, _: &Activate, cx| {
+            if let Some(turn_id) = row.checkpoint_turn_id().get_untracked()
+                && !turn_id.is_empty()
+            {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ConversationMsg::RequestRestoreCodeCheckpoint(turn_id),
+                ));
+            }
+        }),
+        restore_target,
     );
 
     let mut bar = Stack::row(0.0)
@@ -544,10 +629,19 @@ where
                 || can_retry()
                 || can_regenerate()
                 || can_edit()
+                || can_restore_checkpoint()
         })
         .bind(move |bar| {
             let opacity = if reveal.shown() { 1.0 } else { 0.0 };
             bar.layout_mut().opacity = Some(opacity);
         })
-        .children((quote, copy, edit, retry, regenerate, fork))
+        .children((
+            quote,
+            copy,
+            edit,
+            retry,
+            regenerate,
+            fork,
+            restore_checkpoint,
+        ))
 }

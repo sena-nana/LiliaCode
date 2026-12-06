@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
+use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
+use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
     IntoView, Store, StoreList, StorePath, callout, dynamic, group_row_on_line, settings_group,
     settings_row, status_badge, switch, text, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, BrowseRequested, LengthSpec, PathField, QrCode, SemanticColorRole, Stack,
-    StatusTone, TextChanged, ToggleChanged,
+    Activate, AlignSpec, BrowseRequested, Button, ControlSize, LengthSpec, PathField, PathText,
+    QrCode, SemanticColorRole, Stack, StatusTone, TextChanged, ToggleChanged,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep};
 
@@ -36,8 +38,32 @@ fn remote_state_label_zh(state: &str) -> &'static str {
     }
 }
 
+fn format_unix_ms_relative(ts_ms: u64) -> String {
+    if ts_ms == 0 {
+        return String::from("未记录");
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if now_ms < ts_ms {
+        return String::from("刚刚");
+    }
+    let secs = (now_ms - ts_ms) / 1_000;
+    if secs < 60 {
+        String::from("刚刚")
+    } else if secs < 3_600 {
+        format!("{} 分钟前", secs / 60)
+    } else if secs < 86_400 {
+        format!("{} 小时前", secs / 3_600)
+    } else {
+        format!("{} 天前", secs / 86_400)
+    }
+}
+
 pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
+    let settings = store.settings();
     let host_card = settings_group(
         Some(String::from("远程主机控制")),
         vec![
@@ -70,10 +96,13 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                                 switch("")
                                     .checked(move || shell.remote_host_enabled().get())
                                     .on_cx(move |_, ev: &ToggleChanged, cx| {
-                                        if ev.checked
-                                            != shell.remote_host_enabled().get_untracked()
+                                        if ev.checked != shell.remote_host_enabled().get_untracked()
                                         {
-                                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RemoteToggleHost));
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    ShellMsg::RemoteToggleHost,
+                                                ),
+                                            );
                                         }
                                     }),
                                 target_ids::SETTINGS_REMOTE_TOGGLE,
@@ -89,10 +118,28 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                             .checked(move || shell.remote_keep_awake().get())
                             .on_cx(move |_, ev: &ToggleChanged, cx| {
                                 if ev.checked != shell.remote_keep_awake().get_untracked() {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RemoteToggleKeepAwake));
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ShellMsg::RemoteToggleKeepAwake,
+                                    ));
                                 }
                             }),
                         target_ids::SETTINGS_REMOTE_KEEP_AWAKE,
+                    )),
+            ),
+            group_row_on_line(
+                settings_row("强制远控 HMAC 防重放签名")
+                    .hint("要求已配对移动端请求携带有效 HMAC 签名与时间戳，拒绝未签名或重放请求")
+                    .control(bind_target_dynamic(
+                        switch("")
+                            .checked(move || settings.remote_require_hmac().get())
+                            .on_cx(move |_, ev: &ToggleChanged, cx| {
+                                if ev.checked != settings.remote_require_hmac().get_untracked() {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        SettingsMsg::RemoteToggleRequireHmac,
+                                    ));
+                                }
+                            }),
+                        String::from("lilia.settings.remote.require-hmac"),
                     )),
             ),
             group_row_on_line(
@@ -171,7 +218,9 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                                     || !shell.remote_pairing_uri().get().is_empty()
                             })
                             .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RemoteStartPairing));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::RemoteStartPairing,
+                                ));
                             }),
                             bind_target(
                                 subtle_small_button("取消配对"),
@@ -179,7 +228,19 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                             )
                             .disabled(move || shell.remote_pairing_uri().get().is_empty())
                             .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RemoteCancelPairing));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::RemoteCancelPairing,
+                                ));
+                            }),
+                            bind_target_dynamic(
+                                subtle_small_button("复制配对链接"),
+                                String::from("lilia.settings.remote.copy-pairing-uri"),
+                            )
+                            .disabled(move || shell.remote_pairing_uri().get().is_empty())
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::CopyRemotePairingUri,
+                                ));
                             }),
                         )),
                         pairing_qr,
@@ -213,13 +274,36 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                             .min_width(LengthSpec::Px(0.0)),
                     )
                     .children((
-                        text(device.device_name()).foreground(Some(SemanticColorRole::Text)),
+                        widget(
+                            Stack::column(0.0)
+                                .gap_step(SpacingStep::Xxs)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .children((
+                            text(device.device_name()).foreground(Some(SemanticColorRole::Text)),
+                            text(move || {
+                                let paired =
+                                    format_unix_ms_relative(device.paired_at_unix_ms().get());
+                                let seen_ms = device.last_seen_unix_ms().get();
+                                if seen_ms == 0 {
+                                    format!("配对于 {paired} · 尚无活动记录")
+                                } else {
+                                    format!(
+                                        "配对于 {paired} · 最近活跃 {}",
+                                        format_unix_ms_relative(seen_ms)
+                                    )
+                                }
+                            })
+                            .foreground(Some(SemanticColorRole::Muted)),
+                        )),
                         widget(Stack::spacer()),
                         bind_target_dynamic(danger_small_button("撤销"), revoke_target).on_cx(
                             move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::RequestConfirm(
                                         PendingConfirmAction::RemoteRevokeDevice(revoke_id.clone()),
-                                    )));
+                                    ),
+                                ));
                             },
                         ),
                     )),
@@ -357,7 +441,7 @@ pub(super) fn build_legacy_import_card(store: Store<WorkbenchStore>) -> impl Int
             .each(|run| {
                 widget(outlined_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
-                        text(move || nana_ui::path::display_path(&run.source_path().get(), false))
+                        text(move || nana_ui::path::display_path(run.source_path().get(), false))
                             .foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
                         status_badge(move || Arc::<str>::from(run.status().get()))
@@ -509,49 +593,99 @@ pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoVie
         Some(String::from("已注册工具与上下文来源")),
         vec![
             group_row_on_line(
-                settings_row("工具列表")
-                    .stacked(true)
+                settings_row("工具列表").stacked(true).control(
+                    widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .wrap(true)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        when(
+                            move || settings.runtime_tools().is_empty(),
+                            || text("暂无已注册工具").foreground(Some(SemanticColorRole::Muted)),
+                        ),
+                        settings
+                            .runtime_tools()
+                            .keyed(|tool| tool.name.clone())
+                            .each(|tool| reactive_tag(move || tool.name().get())),
+                    )),
+                ),
+            ),
+            group_row_on_line(
+                settings_row("上下文提供方").stacked(true).control(
+                    widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .wrap(true)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        when(
+                            move || settings.runtime_context_providers().is_empty(),
+                            || text("暂无上下文提供方").foreground(Some(SemanticColorRole::Muted)),
+                        ),
+                        settings
+                            .runtime_context_providers()
+                            .keyed(|ctx| ctx.id.clone())
+                            .each(|ctx| reactive_tag(move || ctx.id().get())),
+                    )),
+                ),
+            ),
+        ],
+    );
+
+    let about_card = settings_group(
+        Some(String::from("关于与诊断目录")),
+        vec![
+            group_row_on_line(
+                settings_row("应用版本")
+                    .hint("当前安装的 LiliaCode 桌面端版本")
                     .control(
-                        widget(
-                            Stack::row(0.0)
-                                .gap_step(SpacingStep::Xs)
-                                .wrap(true)
-                                .min_width(LengthSpec::Px(0.0)),
-                        )
-                        .children((
-                            when(
-                                move || settings.runtime_tools().is_empty(),
-                                || text("暂无已注册工具").foreground(Some(SemanticColorRole::Muted)),
-                            ),
-                            settings
-                                .runtime_tools()
-                                .keyed(|tool| tool.name.clone())
-                                .each(|tool| reactive_tag(move || tool.name().get())),
-                        )),
+                        status_badge(Arc::<str>::from(format!("v{}", env!("CARGO_PKG_VERSION"))))
+                            .tone(StatusTone::Neutral)
+                            .compact(true),
                     ),
             ),
             group_row_on_line(
-                settings_row("上下文提供方")
+                settings_row("数据与诊断目录")
+                    .hint("包含本地会话数据、扩展配置与运行日志")
                     .stacked(true)
                     .control(
                         widget(
-                            Stack::row(0.0)
-                                .gap_step(SpacingStep::Xs)
+                            Stack::bar(0.0)
+                                .gap_step(SpacingRole::Buttons)
                                 .wrap(true)
+                                .align(AlignSpec::Center)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
                         .children((
-                            when(
-                                move || settings.runtime_context_providers().is_empty(),
-                                || {
-                                    text("暂无上下文提供方")
-                                        .foreground(Some(SemanticColorRole::Muted))
-                                },
+                            widget(PathText::new(""))
+                                .value(move || {
+                                    let raw = settings.lilia_home_path().get();
+                                    if raw.trim().is_empty() {
+                                        Arc::<str>::from("默认数据目录")
+                                    } else {
+                                        Arc::<str>::from(display_path(&raw, false))
+                                    }
+                                })
+                                .flex_shrink(1.0)
+                                .min_width(LengthSpec::Px(0.0)),
+                            widget(Stack::spacer()),
+                            bind_target_dynamic(
+                                widget(
+                                    Button::new("打开数据目录")
+                                        .kind(ButtonKind::Subtle)
+                                        .size(ControlSize::Small)
+                                        .icon(tabler::FOLDER_OPEN),
+                                )
+                                .on_cx(|_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        SettingsMsg::OpenLiliaHomeDir,
+                                    ));
+                                }),
+                                String::from("lilia.settings.about.open-home"),
                             ),
-                            settings
-                                .runtime_context_providers()
-                                .keyed(|ctx| ctx.id.clone())
-                                .each(|ctx| reactive_tag(move || ctx.id().get())),
                         )),
                     ),
             ),
@@ -559,6 +693,7 @@ pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoVie
     );
 
     widget(settings_section_column()).children((
+        about_card,
         cache_card,
         runtime_card,
         scopes_section,

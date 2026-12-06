@@ -14,6 +14,7 @@ pub const ACTION_NEW_TASK: &str = "task.new";
 pub const ACTION_OPEN_PROJECT: &str = "project.open";
 pub const ACTION_TOGGLE_SIDEBAR: &str = "view.toggle_sidebar";
 pub const ACTION_TOGGLE_INSPECTOR: &str = "view.toggle_inspector";
+pub const ACTION_TOGGLE_TERMINAL: &str = "view.toggle_terminal";
 pub const ACTION_TOGGLE_THEME: &str = "view.toggle_theme";
 pub const ACTION_STOP_GENERATION: &str = "task.stop";
 pub const ACTION_TOGGLE_PLAN_MODE: &str = "task.plan_mode";
@@ -78,8 +79,11 @@ pub fn build_action_keymap() -> Keymap {
     let primary = KeyModifiers::primary();
     Keymap::new([
         KeyBinding::new(ACTION_NEW_TASK, CapturedStroke::new("n", primary)),
+        KeyBinding::new(ACTION_OPEN_PROJECT, CapturedStroke::new("o", primary)),
         KeyBinding::new(ACTION_TOGGLE_SIDEBAR, CapturedStroke::new("b", primary)),
         KeyBinding::new(ACTION_TOGGLE_INSPECTOR, CapturedStroke::new("\\", primary)),
+        KeyBinding::new(ACTION_TOGGLE_TERMINAL, CapturedStroke::new("j", primary)),
+        KeyBinding::new(ACTION_TAB_SETTINGS, CapturedStroke::new(",", primary)),
         KeyBinding::new(
             ACTION_STOP_GENERATION,
             CapturedStroke::new("Escape", KeyModifiers::empty()),
@@ -142,6 +146,14 @@ pub fn build_action_registry() -> ActionRegistry {
                 .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
         )
         .expect("unique inspector toggle action id");
+    registry
+        .register(
+            ActionDescriptor::labeled(ACTION_TOGGLE_TERMINAL, "切换终端面板")
+                .category("视图")
+                .keywords(["terminal", "shell", "pty", "终端"])
+                .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
+        )
+        .expect("unique terminal toggle action id");
     registry
         .register(
             ActionDescriptor::labeled(ACTION_TOGGLE_THEME, "切换浅色/深色外观")

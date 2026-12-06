@@ -13,9 +13,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::HarnessError;
 
-pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_INLINE_TEXT_ATTACHMENT_BYTES: usize = 128 * 1024;
 pub const ATTACHMENT_HEADER_SNIFF_BYTES: usize = 64;
 const ATTACHMENTS_SUBDIR: &str = "artifacts/attachments";
+const TEXT_TRUNCATION_MARKER: &str = "\n\n[... 已截断：原文本附件超过 128 KB，如需查看完整内容请使用 workspace.read_file 分段读取 ...]";
 
 /// Product-backed composer attachment holding [`lilia_contracts::ChatAttachment`]
 /// plus optional image dimensions extracted from header metadata.
@@ -53,7 +55,9 @@ pub fn attachments_dir(home: &Path) -> PathBuf {
 /// Validates, copies, and inspects a file attachment under `home/artifacts/attachments`.
 ///
 /// Only the first [`ATTACHMENT_HEADER_SNIFF_BYTES`] (64 bytes) are read for MIME magic-byte
-/// sniffing and image dimensions so files up to 25 MiB are never loaded into memory.
+/// sniffing and image dimensions so binary/image files up to 20 MiB are never loaded into memory.
+/// Text files larger than [`MAX_INLINE_TEXT_ATTACHMENT_BYTES`] (128 KiB) have their stored copy
+/// safely truncated on a UTF-8 boundary with a notice so model requests stay within inline limits.
 pub fn prepare_file_attachment(
     home: &Path,
     source_path: &Path,
@@ -70,7 +74,7 @@ pub fn prepare_file_attachment(
     let size_bytes = metadata.len();
     if size_bytes > MAX_ATTACHMENT_BYTES {
         return Err(HarnessError::Agent(format!(
-            "附件 {} 超过 25 MB 大小限制",
+            "附件 {} 超过 20 MB 大小限制",
             source_path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -90,10 +94,18 @@ pub fn prepare_file_attachment(
     let dir = attachments_dir(home);
     fs::create_dir_all(&dir)?;
     let stored_path = dir.join(format!("{id}-{safe_name}"));
-    fs::copy(source_path, &stored_path)?;
 
-    let header = read_header_magic_bytes(&stored_path)?;
+    let header = read_header_magic_bytes(source_path)?;
     let mime_type = detect_mime_type_from_header(source_path, &header).to_owned();
+    let stored_size_bytes = if is_text_attachment_mime(&mime_type)
+        && size_bytes > MAX_INLINE_TEXT_ATTACHMENT_BYTES as u64
+    {
+        write_truncated_text_attachment(source_path, &stored_path)?
+    } else {
+        fs::copy(source_path, &stored_path)?;
+        size_bytes
+    };
+
     let is_image = mime_type.starts_with("image/");
     let (width, height) = if is_image {
         detect_image_dimensions_from_header(&header)
@@ -108,7 +120,7 @@ pub fn prepare_file_attachment(
             name: original_name,
             path: stored_path.to_string_lossy().into_owned(),
             kind: ChatAttachmentKind::File,
-            size: Some(size_bytes),
+            size: Some(stored_size_bytes),
             exists: true,
             mime: Some(mime_type),
             directory: None,
@@ -129,7 +141,7 @@ pub fn prepare_clipboard_image_attachment(
     let size_bytes = png_bytes.len() as u64;
     if size_bytes > MAX_ATTACHMENT_BYTES {
         return Err(HarnessError::Agent(String::from(
-            "剪贴板图片超过 25 MB 大小限制",
+            "剪贴板图片超过 20 MB 大小限制",
         )));
     }
 
@@ -246,15 +258,55 @@ pub fn format_prompt_with_attachments(
     for item in attachments {
         let att = &item.attachment;
         let kind = if item.is_image() { "image" } else { "file" };
-        lines.push(format!(
-            "- [{kind}] {} ({}, {}) -> {}",
-            att.name,
-            item.mime_type(),
+        let mut details = vec![
+            item.mime_type().to_owned(),
             format_attachment_size(item.size_bytes()),
-            att.path
-        ));
+        ];
+        if let (Some(w), Some(h)) = (item.width, item.height) {
+            details.push(format!("{w}x{h}"));
+        }
+        lines.push(format!("- [{kind}] {} ({})", att.name, details.join(", ")));
     }
     lines.join("\n")
+}
+
+fn is_text_attachment_mime(mime: &str) -> bool {
+    mime.starts_with("text/") || mime == "application/json" || mime == "image/svg+xml"
+}
+
+fn write_truncated_text_attachment(
+    source_path: &Path,
+    dest_path: &Path,
+) -> Result<u64, HarnessError> {
+    let budget = MAX_INLINE_TEXT_ATTACHMENT_BYTES.saturating_sub(TEXT_TRUNCATION_MARKER.len());
+    let mut file = fs::File::open(source_path)?;
+    let mut buf = vec![0u8; budget];
+    let mut total = 0usize;
+    while total < budget {
+        let n = file.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    buf.truncate(total);
+    let prefix = match std::str::from_utf8(&buf) {
+        Ok(valid) => valid.to_owned(),
+        Err(err) => {
+            let valid_up_to = err.valid_up_to();
+            if valid_up_to > 0 {
+                String::from_utf8_lossy(&buf[..valid_up_to]).into_owned()
+            } else {
+                String::from_utf8_lossy(&buf).into_owned()
+            }
+        }
+    };
+    let mut out = String::with_capacity(prefix.len() + TEXT_TRUNCATION_MARKER.len());
+    out.push_str(&prefix);
+    out.push_str(TEXT_TRUNCATION_MARKER);
+    let bytes = out.as_bytes();
+    fs::write(dest_path, bytes)?;
+    Ok(bytes.len() as u64)
 }
 
 /// Reads at most [`ATTACHMENT_HEADER_SNIFF_BYTES`] (64 bytes) from `path`.
@@ -405,10 +457,34 @@ mod tests {
         assert!(prepare_clipboard_image_attachment(temp.path(), b"not a png").is_err());
         assert!(prepare_clipboard_image_attachment(temp.path(), &png_header(0, 2)).is_err());
 
-        let parts = attachments_to_content_parts(&[prepared.clone()]);
+        let parts = attachments_to_content_parts(std::slice::from_ref(&prepared));
         assert_eq!(parts.len(), 1);
-        let prompt = format_prompt_with_attachments("describe", &[prepared]);
+        let prompt = format_prompt_with_attachments("describe", std::slice::from_ref(&prepared));
         assert!(prompt.contains("Attached files:"));
         assert!(prompt.contains("image/png"));
+        assert!(!prompt.contains("artifacts"));
+    }
+
+    #[test]
+    fn large_text_attachment_truncates_safely_at_128_kib_and_20_mib_limit_enforced() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let big_text = temp.path().join("notes.md");
+        // Multi-byte UTF-8 content exceeding 128 KiB to verify char-boundary safety.
+        let chunk = "中文测试内容与代码说明\n";
+        let repeated = chunk.repeat((MAX_INLINE_TEXT_ATTACHMENT_BYTES / chunk.len()) + 500);
+        fs::write(&big_text, &repeated).expect("write big text");
+
+        let prepared = prepare_file_attachment(temp.path(), &big_text).expect("prepare big text");
+        let stored = fs::read_to_string(&prepared.attachment.path).expect("valid utf8 stored");
+        assert!(stored.len() <= MAX_INLINE_TEXT_ATTACHMENT_BYTES);
+        assert!(stored.contains("已截断"));
+        // Original source file must remain untouched.
+        assert_eq!(fs::read_to_string(&big_text).unwrap().len(), repeated.len());
+
+        let too_large = temp.path().join("huge.bin");
+        let f = fs::File::create(&too_large).expect("create huge");
+        f.set_len(MAX_ATTACHMENT_BYTES + 1)
+            .expect("set len > 20MiB");
+        assert!(prepare_file_attachment(temp.path(), &too_large).is_err());
     }
 }

@@ -1,6 +1,7 @@
 use lilia_harness::{
-    DetectedEnvProvider, LiliaMode, LiliaProviderProfile, LiliaTrajectoryView, RuntimeIntrospection,
-    RuntimeScopeSummary, UserPluginSummary, has_provider_credential, is_local_keyless_endpoint,
+    DetectedEnvProvider, LiliaMode, LiliaProviderProfile, LiliaTrajectoryView,
+    RuntimeIntrospection, RuntimeScopeSummary, UserPluginSummary, has_provider_credential,
+    is_local_keyless_endpoint,
 };
 use nana_ui::runtime::view::Store;
 
@@ -18,6 +19,9 @@ pub struct McpServerRow {
     pub requires_approval: bool,
     pub scope: String,
     pub has_auth_token: bool,
+    pub connected: bool,
+    pub tool_names: Vec<String>,
+    pub last_error: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -64,6 +68,7 @@ pub struct AutomationRunRow {
     pub run_id: String,
     pub automation_id: String,
     pub status: String,
+    pub started_at_label: String,
     pub summary: String,
     pub error: String,
 }
@@ -321,6 +326,9 @@ pub struct SettingsStore {
     pub draft_api_key: String,
     pub editing_provider_id: String,
     pub provider_test_state: ProviderTestStatus,
+    pub provider_models_loading: bool,
+    pub discovered_provider_models: Vec<String>,
+    pub provider_models_error: String,
     pub draft_provider_is_default: bool,
     pub draft_editing_profile_name: String,
     pub draft_profile_name: String,
@@ -356,6 +364,10 @@ pub struct SettingsStore {
     pub draft_skill_name: String,
     pub draft_skill_description: String,
     pub draft_skill_body: String,
+    pub preview_skill_name: String,
+    pub preview_skill_source: String,
+    pub preview_skill_description: String,
+    pub preview_skill_body: String,
     pub runtime_active_mode: String,
     pub runtime_scopes: Vec<RuntimeScopeRow>,
     pub runtime_tools: Vec<RuntimeToolRow>,
@@ -387,6 +399,8 @@ pub struct SettingsStore {
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
     pub cache_hit_label: String,
+    pub remote_require_hmac: bool,
+    pub lilia_home_path: String,
 }
 
 impl SettingsStore {
@@ -403,6 +417,9 @@ impl SettingsStore {
             draft_api_key: String::new(),
             editing_provider_id: String::new(),
             provider_test_state: ProviderTestStatus::Idle,
+            provider_models_loading: false,
+            discovered_provider_models: Vec::new(),
+            provider_models_error: String::new(),
             draft_provider_is_default: true,
             draft_editing_profile_name: String::new(),
             draft_profile_name: String::new(),
@@ -438,6 +455,10 @@ impl SettingsStore {
             draft_skill_name: String::new(),
             draft_skill_description: String::new(),
             draft_skill_body: String::new(),
+            preview_skill_name: String::new(),
+            preview_skill_source: String::new(),
+            preview_skill_description: String::new(),
+            preview_skill_body: String::new(),
             runtime_active_mode: mode.as_str().to_owned(),
             runtime_scopes: Vec::new(),
             runtime_tools: Vec::new(),
@@ -469,6 +490,27 @@ impl SettingsStore {
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
             cache_hit_label: String::from("--"),
+            remote_require_hmac: false,
+            lilia_home_path: default_lilia_home_display(),
         }
     }
+}
+
+fn default_lilia_home_display() -> String {
+    if let Ok(home) = std::env::var("LILIA_HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let trimmed = profile.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed)
+                .join(".lilia")
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    String::from("~/.lilia")
 }

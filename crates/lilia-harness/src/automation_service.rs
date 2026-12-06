@@ -83,6 +83,15 @@ pub struct AutomationExecutionOutput {
     pub summary: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutomationExecutionOutcome {
+    pub status: ProductWorkflowRunStatus,
+    pub task_id: Option<TaskId>,
+    pub session_id: Option<String>,
+    pub summary: String,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct WorkflowDefinitionPayload {
     #[serde(default)]
@@ -350,6 +359,29 @@ impl AutomationService {
     where
         F: FnOnce(&AutomationSpec) -> Result<AutomationExecutionOutput, HarnessError>,
     {
+        self.run_automation_now_with_outcome_executor(id, now_ms, |spec| {
+            let output = execute(spec)?;
+            Ok(AutomationExecutionOutcome {
+                status: ProductWorkflowRunStatus::Completed,
+                task_id: output.task_id,
+                session_id: output.session_id,
+                summary: output.summary,
+                error: None,
+            })
+        })
+    }
+
+    /// Executes a single automation immediately with explicit status/error reporting (so e.g.
+    /// `WaitingApproval` is recorded as `Failed` with preserved `task_id` rather than `Completed`).
+    pub fn run_automation_now_with_outcome_executor<F>(
+        &self,
+        id: &str,
+        now_ms: u64,
+        execute: F,
+    ) -> Result<AutomationRunRecord, HarnessError>
+    where
+        F: FnOnce(&AutomationSpec) -> Result<AutomationExecutionOutcome, HarnessError>,
+    {
         let target = id.trim();
         let ProductEntity::Workflow(mut wf) = self
             .product_store
@@ -385,12 +417,12 @@ impl AutomationService {
         let finished_at_ms = now_unix_ms().max(started_at_ms);
 
         let (final_status, final_task_id, summary, error_text, session_ref) = match exec_result {
-            Ok(output) => (
-                ProductWorkflowRunStatus::Completed,
-                output.task_id.or(initial_task_id),
-                output.summary,
-                None,
-                output
+            Ok(outcome) => (
+                outcome.status,
+                outcome.task_id.or(initial_task_id),
+                outcome.summary,
+                outcome.error,
+                outcome
                     .session_id
                     .and_then(|sid| AgentSessionRef::new(sid).ok()),
             ),
@@ -453,6 +485,26 @@ impl AutomationService {
     where
         F: FnMut(&AutomationSpec) -> Result<AutomationExecutionOutput, HarnessError>,
     {
+        self.tick_due_automations_with_outcome_executor(now_ms, |spec| {
+            let output = execute(spec)?;
+            Ok(AutomationExecutionOutcome {
+                status: ProductWorkflowRunStatus::Completed,
+                task_id: output.task_id,
+                session_id: output.session_id,
+                summary: output.summary,
+                error: None,
+            })
+        })
+    }
+
+    pub fn tick_due_automations_with_outcome_executor<F>(
+        &self,
+        now_ms: u64,
+        mut execute: F,
+    ) -> Result<Vec<AutomationRunRecord>, HarnessError>
+    where
+        F: FnMut(&AutomationSpec) -> Result<AutomationExecutionOutcome, HarnessError>,
+    {
         let automations = self.list_automations()?;
         let mut executed = Vec::new();
         for auto in automations {
@@ -473,7 +525,9 @@ impl AutomationService {
                 continue;
             }
             let record =
-                self.run_automation_now_with_executor(&auto.id, now_ms, |spec| execute(spec))?;
+                self.run_automation_now_with_outcome_executor(&auto.id, now_ms, |spec| {
+                    execute(spec)
+                })?;
             executed.push(record);
         }
         Ok(executed)

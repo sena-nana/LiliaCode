@@ -25,6 +25,10 @@ pub const PLUGIN_ID: &str = "lilia.plugin.mcp";
 pub const TOOLS_RUNNER_ID: &str = "lilia.plugin.mcp.tools.runner";
 /// Mutsuki task protocol handled by the MCP tools runner.
 pub const MCP_TOOL_PROTOCOL: &str = "lilia.mcp.tool/execute@1";
+/// Built-in read-only MCP meta-tool name for `resources/read`.
+pub const TOOL_READ_RESOURCE: &str = "mcp.read_resource";
+/// Built-in read-only MCP meta-tool name for `prompts/get`.
+pub const TOOL_GET_PROMPT: &str = "mcp.get_prompt";
 
 /// Protocol marker for executing MCP tools through Mutsuki.
 #[derive(Clone, Debug)]
@@ -51,6 +55,21 @@ pub fn parse_mcp_tool_name(namespaced: &str) -> Option<(&str, &str)> {
     Some((server, tool))
 }
 
+/// Classifies an MCP tool's side effect, respecting MCP `annotations.readOnlyHint == true`.
+pub fn tool_side_effect(tool: &McpToolDefinition) -> ToolSideEffect {
+    if tool
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get("readOnlyHint"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        ToolSideEffect::ExternalRead
+    } else {
+        ToolSideEffect::ExternalWrite
+    }
+}
+
 /// Builds a Mutsuki [`AgentToolDescriptor`] for a discovered MCP tool.
 pub fn descriptor_for_mcp_tool(
     server_name: &str,
@@ -74,13 +93,72 @@ pub fn descriptor_for_mcp_tool(
     } else {
         json!({ "type": "object", "properties": {} })
     };
+    let side_effect = tool_side_effect(tool);
+    let effective_requires_approval =
+        requires_approval && side_effect != ToolSideEffect::ExternalRead;
     let mut descriptor = ToolBuilder::for_protocol::<McpToolProtocol>(&full_name, &description)
         .input_schema(schema)
-        .side_effect(ToolSideEffect::ExternalWrite)
-        .requires_approval(requires_approval)
+        .side_effect(side_effect)
+        .requires_approval(effective_requires_approval)
         .build();
     descriptor.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
     descriptor
+}
+
+/// Returns Mutsuki descriptors for the built-in read-only MCP meta-tools
+/// (`mcp.read_resource` and `mcp.get_prompt`).
+pub fn builtin_tool_descriptors() -> Vec<AgentToolDescriptor> {
+    let mut read_resource = ToolBuilder::for_protocol::<McpToolProtocol>(
+        TOOL_READ_RESOURCE,
+        "Read an MCP resource (`resources/read`) from a connected MCP server by server name and URI.",
+    )
+    .input_schema(json!({
+        "type": "object",
+        "required": ["server", "uri"],
+        "properties": {
+            "server": {
+                "type": "string",
+                "description": "Connected MCP server name."
+            },
+            "uri": {
+                "type": "string",
+                "description": "Resource URI to read from the MCP server."
+            }
+        }
+    }))
+    .side_effect(ToolSideEffect::ExternalRead)
+    .requires_approval(false)
+    .build();
+    read_resource.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
+
+    let mut get_prompt = ToolBuilder::for_protocol::<McpToolProtocol>(
+        TOOL_GET_PROMPT,
+        "Fetch a rendered MCP prompt (`prompts/get`) from a connected MCP server by name and optional arguments.",
+    )
+    .input_schema(json!({
+        "type": "object",
+        "required": ["server", "name"],
+        "properties": {
+            "server": {
+                "type": "string",
+                "description": "Connected MCP server name."
+            },
+            "name": {
+                "type": "string",
+                "description": "Prompt name to retrieve from the MCP server."
+            },
+            "arguments": {
+                "type": "object",
+                "description": "Optional arguments passed to the MCP prompt template."
+            }
+        }
+    }))
+    .side_effect(ToolSideEffect::ExternalRead)
+    .requires_approval(false)
+    .build();
+    get_prompt.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
+
+    vec![read_resource, get_prompt]
 }
 
 /// Returns Mutsuki tool descriptors for all currently connected MCP servers in `manager`.
@@ -140,11 +218,19 @@ impl Runner for McpToolRunner {
     }
 }
 
-/// Executes a single Mutsuki [`AgentToolExecuteRequest`] for `mcp.<server>.<tool>`.
+/// Executes a single Mutsuki [`AgentToolExecuteRequest`] for `mcp.<server>.<tool>`
+/// or the built-in read-only meta-tools `mcp.read_resource` / `mcp.get_prompt`.
 pub fn execute_tool_request(
     manager: &McpManager,
     request: &AgentToolExecuteRequest,
 ) -> AgentResult<Value> {
+    if request.name == TOOL_READ_RESOURCE {
+        return execute_read_resource(manager, &request.input);
+    }
+    if request.name == TOOL_GET_PROMPT {
+        return execute_get_prompt(manager, &request.input);
+    }
+
     let (server, tool) = parse_mcp_tool_name(&request.name).ok_or_else(|| {
         AgentError::not_found(format!(
             "unknown MCP tool `{}` (expected `mcp.<server>.<tool>`)",
@@ -152,7 +238,13 @@ pub fn execute_tool_request(
         ))
     })?;
 
-    if request.permission_mode == AgentPermissionMode::ReadOnly {
+    let side_effect = manager
+        .tool_side_effect(&request.name)
+        .map_err(|err| AgentError::new(err.code(), err.to_string()))?;
+
+    if request.permission_mode == AgentPermissionMode::ReadOnly
+        && side_effect != ToolSideEffect::ExternalRead
+    {
         return Err(AgentError::new(
             "agent.permission.read_only",
             format!("MCP tool `{}` is blocked by read-only policy", request.name),
@@ -163,7 +255,7 @@ pub fn execute_tool_request(
         .tool_requires_approval(&request.name)
         .map_err(|err| AgentError::new(err.code(), err.to_string()))?;
     if requires_approval {
-        validate_external_write_approval(request)?;
+        validate_mcp_approval(request, side_effect)?;
     }
 
     let arguments = if request.input.is_null() {
@@ -191,7 +283,91 @@ pub fn execute_tool_request(
     }))
 }
 
-fn validate_external_write_approval(execution: &AgentToolExecuteRequest) -> AgentResult<()> {
+fn execute_read_resource(manager: &McpManager, input: &Value) -> AgentResult<Value> {
+    let obj = input.as_object().ok_or_else(|| {
+        AgentError::invalid_input("mcp.read_resource input must be a JSON object")
+    })?;
+    let server = obj
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AgentError::invalid_input("mcp.read_resource requires a non-empty `server` string")
+        })?;
+    let uri = obj
+        .get("uri")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AgentError::invalid_input("mcp.read_resource requires a non-empty `uri` string")
+        })?;
+    let result = manager
+        .read_resource(server, uri)
+        .map_err(|err| AgentError::new(err.code(), err.to_string()))?;
+    let contents = result
+        .get("contents")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    Ok(json!({
+        "server": server,
+        "uri": uri,
+        "contents": contents,
+        "result": result,
+    }))
+}
+
+fn execute_get_prompt(manager: &McpManager, input: &Value) -> AgentResult<Value> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| AgentError::invalid_input("mcp.get_prompt input must be a JSON object"))?;
+    let server = obj
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AgentError::invalid_input("mcp.get_prompt requires a non-empty `server` string")
+        })?;
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AgentError::invalid_input("mcp.get_prompt requires a non-empty `name` string")
+        })?;
+    let arguments = match obj.get("arguments") {
+        None | Some(Value::Null) => None,
+        Some(val) if val.is_object() => Some(val.clone()),
+        Some(_) => {
+            return Err(AgentError::invalid_input(
+                "mcp.get_prompt `arguments` must be a JSON object",
+            ));
+        }
+    };
+    let result = manager
+        .get_prompt(server, name, arguments)
+        .map_err(|err| AgentError::new(err.code(), err.to_string()))?;
+    let description = result.get("description").cloned().unwrap_or(Value::Null);
+    let messages = result
+        .get("messages")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    Ok(json!({
+        "server": server,
+        "name": name,
+        "description": description,
+        "messages": messages,
+        "result": result,
+    }))
+}
+
+fn validate_mcp_approval(
+    execution: &AgentToolExecuteRequest,
+    expected_side_effect: ToolSideEffect,
+) -> AgentResult<()> {
     let approval = execution.approval.as_ref().ok_or_else(|| {
         AgentError::new(
             "agent.approval_required",
@@ -215,11 +391,11 @@ fn validate_external_write_approval(execution: &AgentToolExecuteRequest) -> Agen
             "approval request must specify non-empty session_id and action_id",
         ));
     }
-    if req.tool != execution.name || req.side_effect != ToolSideEffect::ExternalWrite {
+    if req.tool != execution.name || req.side_effect != expected_side_effect {
         return Err(AgentError::new(
             "agent.approval.invalid_binding",
             format!(
-                "approval request does not match MCP tool `{}` (ExternalWrite)",
+                "approval request does not match MCP tool `{}` ({expected_side_effect:?})",
                 execution.name
             ),
         ));

@@ -1,12 +1,14 @@
 pub mod ask_user;
 pub mod attachments;
 pub mod automation_service;
+pub mod checkpoint;
 pub mod compact;
 pub mod context_cache;
 pub mod domain_views;
 pub mod engine;
 pub mod memory_service;
 pub mod mode;
+pub mod permission_mode;
 pub mod plan_mode;
 pub mod profile_store;
 pub mod provider_config;
@@ -25,14 +27,19 @@ pub use ask_user::{
     cancel_interaction_resolution, parse_ask_user_form, pending_interactions_from_events,
 };
 pub use attachments::{
-    ATTACHMENT_HEADER_SNIFF_BYTES, MAX_ATTACHMENT_BYTES, PreparedChatAttachment,
-    attachments_dir, attachments_to_content_parts, detect_image_dimensions_from_header,
-    detect_mime_type_from_header, format_attachment_size, format_prompt_with_attachments,
-    prepare_clipboard_image_attachment, prepare_file_attachment, read_header_magic_bytes,
+    ATTACHMENT_HEADER_SNIFF_BYTES, MAX_ATTACHMENT_BYTES, MAX_INLINE_TEXT_ATTACHMENT_BYTES,
+    PreparedChatAttachment, attachments_dir, attachments_to_content_parts,
+    detect_image_dimensions_from_header, detect_mime_type_from_header, format_attachment_size,
+    format_prompt_with_attachments, prepare_clipboard_image_attachment, prepare_file_attachment,
+    read_header_magic_bytes,
 };
 pub use automation_service::{
-    AutomationExecutionOutput, AutomationRunRecord, AutomationService, AutomationSpec,
-    SaveAutomationInput,
+    AutomationExecutionOutcome, AutomationExecutionOutput, AutomationRunRecord, AutomationService,
+    AutomationSpec, SaveAutomationInput,
+};
+pub use checkpoint::{
+    CHECKPOINTS_DIR_NAME, CheckpointRestoreResult, PreTurnFileState, WorkspaceCheckpointStore,
+    WorkspaceCheckpointSummary,
 };
 pub use compact::{
     COMPACTION_MESSAGE_NAME, COMPACTION_PROVIDER_ID, ContextCompactionOptions,
@@ -44,8 +51,9 @@ pub use domain_views::{
     DomainItemSummary, DomainSummary, read_domain_summary, read_domain_summary_with_memories,
 };
 pub use engine::{
-    DEFAULT_MAX_WORKSPACE_READ_BYTES, LiliaAgentEngine, LiliaAgentEngineConfig,
-    LiliaProviderConfig, LiveTerminalChunk, SessionStreamHandle, TerminalStreamSubscription,
+    DEFAULT_MAX_WORKSPACE_READ_BYTES, DEFAULT_TURN_TIMEOUT_SECS, LiliaAgentEngine,
+    LiliaAgentEngineConfig, LiliaProviderConfig, LiveTerminalChunk, SessionStreamHandle,
+    TerminalStreamSubscription,
 };
 pub use lilia_contracts::{
     BrowserControl, BrowserHostDecision, BrowserHostRequest, BrowserHostRequestKind,
@@ -55,13 +63,15 @@ pub use lilia_contracts::{
 };
 pub use lilia_plugin_browser::{
     BrowserArtifactStore, BrowserBackend, BrowserBackendOutcome, BrowserError,
-    BrowserHostDecisionReceipt, BrowserSessionManager, CdpBrowserBackend, CdpBrowserConfig,
-    UnavailableBrowserBackend, discover_chromium_executable, redact_url,
+    BrowserHostDecisionReceipt, BrowserMouseButton, BrowserPointerEventKind, BrowserSessionManager,
+    BrowserSurfaceKeyInput, BrowserSurfacePointerInput, BrowserSurfaceWheelInput,
+    CdpBrowserBackend, CdpBrowserConfig, UnavailableBrowserBackend, discover_chromium_executable,
+    map_surface_uv_to_viewport, redact_url,
 };
 pub use lilia_plugin_coding::{
-    DiffFile, DiffHunk, DiffLine, GitCommitResult, GitDiffResult, GitStatusSnapshot, LspDiagnostic,
-    LspFileDiagnostics, LspHoverResult, LspLocation, LspManager, LspPosition, LspRange,
-    LspServerConfig, SymbolEntry, SymbolKind, WorktreeInfo,
+    DiffFile, DiffHunk, DiffLine, GitBranchInfo, GitCommitResult, GitDiffResult, GitStatusSnapshot,
+    GitWorktreeCreated, LspDiagnostic, LspFileDiagnostics, LspHoverResult, LspLocation, LspManager,
+    LspPosition, LspRange, LspServerConfig, SymbolEntry, SymbolKind, WorktreeInfo,
 };
 pub use lilia_plugin_creator::{
     CreatorPluginRuntime, LoadedPluginSnapshot, PluginReloadReceipt, PluginValidationReport,
@@ -77,8 +87,8 @@ pub use lilia_plugin_extensions::{
 };
 pub use lilia_plugin_mcp::{
     McpConfigScope, McpConfigStore, McpCredentialResolver, McpError, McpManager, McpServerConfig,
-    McpServerStatus, McpTransportConfig, delete_server_auth_token, read_server_auth_token,
-    store_server_auth_token,
+    McpServerStatus, McpTransportConfig, TOOL_GET_PROMPT, TOOL_READ_RESOURCE,
+    delete_server_auth_token, read_server_auth_token, store_server_auth_token,
 };
 pub use lilia_plugin_ptc::{
     PtcCallSpec, PtcExecutionInput, PtcExecutionResult, PtcHookDecision, PtcProgram,
@@ -105,22 +115,26 @@ pub use lilia_storage::{
     LegacyImportCounts, LegacyImportPreview, LegacyImportReport, MigrationRunRecord,
 };
 pub use memory_service::{
-    ExtractedMemoryCandidate, MEMORY_CONTEXT_PLUGIN_ID, MEMORY_CONTEXT_PROVIDER_ID, MemoryRecord,
+    ExtractedMemoryCandidate, MEMORY_CONTEXT_PLUGIN_ID, MEMORY_CONTEXT_PROVIDER_ID,
+    MEMORY_SAVE_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME, MEMORY_TOOLS_PLUGIN_ID, MemoryRecord,
     MemoryScope, MemoryService, MemorySource, SaveMemoryInput, extract_memories_from_turn,
+    memory_tool_descriptors, memory_tools_plugin,
 };
 pub use mode::{LiliaMode, LiliaModeCapabilities, LiliaProfileSpec};
 pub use mutsuki_agent_bundle::{
     LiveModelStreamEvent, ModelStreamSubscription, SessionEventSubscription,
 };
 pub use mutsuki_agent_contracts::{
-    AgentContentPart, AgentEvent, AgentEventEnvelope, AgentMessage, AgentRole, AgentRunResult,
-    AgentRunStatus, AgentSession, DelegationBudget, DelegationScope, InteractionKind,
-    InteractionRequest, InteractionResolution, ModelStreamEvent, PermissionDecision,
-    PermissionDecisionKind, PermissionRequest, ResourceRef, SubAgentRunStatus, TrajectoryMetrics,
+    AgentContentPart, AgentEvent, AgentEventEnvelope, AgentMessage, AgentPermissionMode, AgentRole,
+    AgentRunResult, AgentRunStatus, AgentSession, ApprovalDenialPolicy, ContextInjectionPlacement,
+    DelegationBudget, DelegationScope, InteractionKind, InteractionRequest, InteractionResolution,
+    ModelStreamEvent, PermissionDecision, PermissionDecisionKind, PermissionRequest, ResourceRef,
+    SubAgentRunStatus, TrajectoryMetrics,
 };
 pub use mutsuki_runtime_contracts::{
     ResourceAccess, ResourceId, ResourceLifetime, ResourceSealState, ResourceSemantic,
 };
+pub use permission_mode::PermissionModeRegistry;
 pub use plan_mode::{
     PLAN_MODE_SYSTEM_RULE, PLAN_PROFILE_SUFFIX, PlanModeRegistry, PlanSubmission,
     PlanSubmissionStep, SUBMIT_PLAN_TOOL_NAME, approve_plan_resolution, base_profile_id_for,
@@ -136,9 +150,10 @@ pub use provider_config::{
     CREDENTIAL_SERVICE, DetectedEnvProvider, KeychainCredentialBroker, LiliaProviderProfile,
     PROVIDERS_FILE_NAME, ProviderConnectionTestResult, default_credential_key_for_provider,
     delete_provider_profile, delete_provider_secret, detect_env_providers, has_provider_credential,
-    is_local_keyless_endpoint, load_provider_profiles, profile_to_provider_config,
-    providers_file_path, resolve_provider_credential, save_provider_profile,
-    set_default_provider_profile, store_provider_secret, test_provider_connection,
+    is_local_keyless_endpoint, list_provider_models, load_provider_profiles,
+    parse_models_response_json, profile_to_provider_config, providers_file_path,
+    resolve_provider_credential, save_provider_profile, set_default_provider_profile,
+    store_provider_secret, test_provider_connection,
 };
 pub use remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer};
 pub use runtime::{
@@ -147,16 +162,16 @@ pub use runtime::{
 pub use session_store::SqliteSessionPersistence;
 pub use subagent::{
     SUBAGENT_CANCEL_TOOL_NAME, SUBAGENT_LIST_TOOL_NAME, SUBAGENT_PLUGIN_ID,
-    SUBAGENT_SPAWN_TOOL_NAME, SUBAGENT_TOOL_PROTOCOL, SubagentExecutionMode,
-    SubagentExecutionResult, SubagentManager, SubagentNode, SubagentRecord, SubagentRunOutcome,
-    SubagentSpawnRequest, SubagentTaskSpec, SubagentTranscriptEntry, intersect_delegation_policy,
-    project_subagent_tree,
+    SUBAGENT_SPAWN_TOOL_NAME, SUBAGENT_TOOL_PROTOCOL, SessionWorkspaceOverrides,
+    SubagentExecutionMode, SubagentExecutionResult, SubagentManager, SubagentNode, SubagentRecord,
+    SubagentRunOutcome, SubagentSpawnRequest, SubagentTaskSpec, SubagentTranscriptEntry,
+    intersect_delegation_policy, project_subagent_tree,
 };
 pub use task_bridge::{LiliaTaskBridge, PreparedTaskTurn};
 pub use terminal::{
     DEFAULT_TERMINAL_SCROLLBACK_ROWS, LiliaPtyTerminalService, TerminalEmulator,
-    TerminalWakeupEvent, TerminalWakeupSink, TerminalWakeupSubscription,
-    clamp_terminal_dimensions, parse_ansi_to_grid_snapshot,
+    TerminalWakeupEvent, TerminalWakeupSink, TerminalWakeupSubscription, clamp_terminal_dimensions,
+    parse_ansi_to_grid_snapshot,
 };
 pub use timeline_projection::{TimelineStepKind, project_trajectory_to_timeline_events};
 pub use trajectory::{LiliaTrajectoryView, pending_approvals_from_events};
@@ -164,7 +179,8 @@ pub use trajectory::{LiliaTrajectoryView, pending_approvals_from_events};
 #[cfg(test)]
 mod tests {
     use mutsuki_agent_contracts::{
-        AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentMessage, AgentUsage, ContextProvenance,
+        AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentMessage, AgentUsage,
+        ContextInjectionPlacement, ContextProvenance,
     };
 
     use super::*;
@@ -282,6 +298,7 @@ mod tests {
                         "AGENTS.md",
                         "1",
                     ),
+                    placement: ContextInjectionPlacement::Prefix,
                 },
             },
             AgentEventEnvelope {

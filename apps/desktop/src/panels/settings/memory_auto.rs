@@ -25,10 +25,22 @@ use super::{
     settings_section_column, subtle_small_button,
 };
 
+fn automation_run_status_display(raw: &str) -> (&'static str, StatusTone) {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "已完成" | "succeeded" | "completed" => ("已完成", StatusTone::Success),
+        "失败" | "failed" => ("失败", StatusTone::Danger),
+        "等待审批" | "等待中" | "waiting" => ("等待审批", StatusTone::Warning),
+        "已取消" | "cancelled" | "canceled" => ("已取消", StatusTone::Warning),
+        "运行中" | "running" => ("运行中", StatusTone::Info),
+        "排队中" | "queued" => ("排队中", StatusTone::Neutral),
+        _ => ("已记录", StatusTone::Neutral),
+    }
+}
+
 fn memory_source_label_zh(source: &str) -> &'static str {
     match source {
         "manual" => "手动添加",
-        "auto_extract" => "自动提取",
+        "auto_extracted" | "auto_extract" => "自动提取",
         "imported" => "旧版导入",
         _ => "系统记录",
     }
@@ -46,6 +58,40 @@ fn format_interval_zh(secs: u64) -> String {
     }
 }
 
+fn format_interval_preview_zh(raw: &str) -> String {
+    let Ok(secs) = raw.trim().parse::<u64>() else {
+        return String::from("最小间隔为 60 秒");
+    };
+    if secs < 60 {
+        return String::from("最小间隔为 60 秒");
+    }
+    if secs >= 86_400 {
+        let days = secs / 86_400;
+        let rem_hours = (secs % 86_400) / 3_600;
+        if rem_hours > 0 {
+            format!("{secs} 秒（约 {days} 天 {rem_hours} 小时）")
+        } else {
+            format!("{secs} 秒（{days} 天）")
+        }
+    } else if secs >= 3_600 {
+        let hours = secs / 3_600;
+        let rem_mins = (secs % 3_600) / 60;
+        if rem_mins > 0 {
+            format!("{secs} 秒（约 {hours} 小时 {rem_mins} 分钟）")
+        } else {
+            format!("{secs} 秒（{hours} 小时）")
+        }
+    } else {
+        let mins = secs / 60;
+        let rem_secs = secs % 60;
+        if rem_secs > 0 {
+            format!("{secs} 秒（约 {mins} 分 {rem_secs} 秒）")
+        } else {
+            format!("{secs} 秒（{mins} 分钟）")
+        }
+    }
+}
+
 pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let settings = store.settings();
@@ -58,13 +104,17 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
                     segmented_option("全局")
                         .selected(move || settings.draft_memory_scope().get() != "project")
                         .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftMemoryScope("global")));
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetDraftMemoryScope("global"),
+                            ));
                         }),
                     segmented_option("当前项目")
                         .disabled(move || shell.active_project_id().get().is_empty())
                         .selected(move || settings.draft_memory_scope().get() == "project")
                         .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftMemoryScope("project")));
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetDraftMemoryScope("project"),
+                            ));
                         }),
                 )),
                 target_ids::SETTINGS_MEMORY_SCOPE,
@@ -132,49 +182,48 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
             "暂无长期记忆",
             "在上方添加后，智能代理将在相关对话中自动检索这些背景信息。",
         ),
-        settings
-            .memories()
-            .keyed(|row| row.id.clone())
-            .each(|row| {
-                let id_val = row.id().get_untracked();
-                let edit_id = id_val.clone();
-                let delete_id = id_val.clone();
-                let edit_target =
-                    format!("{}{}", target_ids::SETTINGS_MEMORY_EDIT_PREFIX, id_val);
-                let delete_target =
-                    format!("{}{}", target_ids::SETTINGS_MEMORY_DELETE_PREFIX, id_val);
+        settings.memories().keyed(|row| row.id.clone()).each(|row| {
+            let id_val = row.id().get_untracked();
+            let edit_id = id_val.clone();
+            let delete_id = id_val.clone();
+            let edit_target = format!("{}{}", target_ids::SETTINGS_MEMORY_EDIT_PREFIX, id_val);
+            let delete_target = format!("{}{}", target_ids::SETTINGS_MEMORY_DELETE_PREFIX, id_val);
 
-                widget(outlined_item_card(SpacingStep::Xs)).children((
-                    widget(settings_item_header()).children((
-                        text(row.title()).foreground(Some(SemanticColorRole::Text)),
-                        widget(Stack::spacer()),
-                        reactive_tag(move || scope_label_zh(&row.scope().get()).to_owned()),
-                        reactive_tag(move || memory_source_label_zh(&row.source().get()).to_owned()),
-                    )),
-                    text(row.content()).foreground(Some(SemanticColorRole::Muted)),
-                    when(
-                        move || !row.tags_text().get().is_empty(),
-                        move || {
-                            text(move || format!("标签：{}", row.tags_text().get()))
-                                .foreground(Some(SemanticColorRole::Muted))
+            widget(outlined_item_card(SpacingStep::Xs)).children((
+                widget(settings_item_header()).children((
+                    text(row.title()).foreground(Some(SemanticColorRole::Text)),
+                    widget(Stack::spacer()),
+                    reactive_tag(move || scope_label_zh(&row.scope().get()).to_owned()),
+                    reactive_tag(move || memory_source_label_zh(&row.source().get()).to_owned()),
+                )),
+                text(row.content()).foreground(Some(SemanticColorRole::Muted)),
+                when(
+                    move || !row.tags_text().get().is_empty(),
+                    move || {
+                        text(move || format!("标签：{}", row.tags_text().get()))
+                            .foreground(Some(SemanticColorRole::Muted))
+                    },
+                ),
+                widget(settings_row_actions_bar()).children((
+                    bind_target_dynamic(subtle_small_button("编辑"), edit_target).on_cx(
+                        move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::EditMemory(edit_id.clone()),
+                            ));
                         },
                     ),
-                    widget(settings_row_actions_bar()).children((
-                        bind_target_dynamic(subtle_small_button("编辑"), edit_target).on_cx(
-                            move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::EditMemory(edit_id.clone())));
-                            },
-                        ),
-                        bind_target_dynamic(danger_small_button("删除"), delete_target).on_cx(
-                            move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(PendingConfirmAction::DeleteMemory(
-                                        delete_id.clone(),
-                                    ))));
-                            },
-                        ),
-                    )),
-                ))
-            }),
+                    bind_target_dynamic(danger_small_button("删除"), delete_target).on_cx(
+                        move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ShellMsg::RequestConfirm(PendingConfirmAction::DeleteMemory(
+                                    delete_id.clone(),
+                                )),
+                            ));
+                        },
+                    ),
+                )),
+            ))
+        }),
     ));
 
     widget(settings_section_column()).children((form_card, list_section))
@@ -183,7 +232,13 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
 pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoView {
     let settings = store.settings();
     let form_card = dynamic(
-        move || !settings.draft_editing_automation_id().get().trim().is_empty(),
+        move || {
+            !settings
+                .draft_editing_automation_id()
+                .get()
+                .trim()
+                .is_empty()
+        },
         move |is_editing| {
             let is_editing = *is_editing;
             settings_group(
@@ -211,7 +266,6 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                     ),
                     group_row_on_line(
                         settings_row("执行间隔（秒）")
-                            .hint("最小间隔为 60 秒")
                             .stacked(true)
                             .error(move || {
                                 let raw = settings.draft_automation_interval_secs().get();
@@ -224,12 +278,27 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                                     _ => Some(Arc::from("执行间隔必须为不少于 60 的整数秒")),
                                 }
                             })
-                            .control(bind_target(
-                                text_input()
-                                    .placeholder("如 3600")
-                                    .model(settings.draft_automation_interval_secs()),
-                                target_ids::SETTINGS_AUTOMATION_INTERVAL,
-                            )),
+                            .control(
+                                widget(
+                                    Stack::column(0.0)
+                                        .gap_step(SpacingStep::Xxs)
+                                        .min_width(nana_ui::runtime::LengthSpec::Px(0.0)),
+                                )
+                                .children((
+                                    bind_target(
+                                        text_input()
+                                            .placeholder("如 300（5 分钟）或 3600（1 小时）")
+                                            .model(settings.draft_automation_interval_secs()),
+                                        target_ids::SETTINGS_AUTOMATION_INTERVAL,
+                                    ),
+                                    text(move || {
+                                        format_interval_preview_zh(
+                                            &settings.draft_automation_interval_secs().get(),
+                                        )
+                                    })
+                                    .foreground(Some(SemanticColorRole::Muted)),
+                                )),
+                            ),
                     ),
                 ],
             )
@@ -273,14 +342,20 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                 let edit_id = id_val.clone();
                 let delete_id = id_val.clone();
 
-                let toggle_target =
-                    format!("{}{}", target_ids::SETTINGS_AUTOMATION_TOGGLE_PREFIX, id_val);
+                let toggle_target = format!(
+                    "{}{}",
+                    target_ids::SETTINGS_AUTOMATION_TOGGLE_PREFIX,
+                    id_val
+                );
                 let run_target =
                     format!("{}{}", target_ids::SETTINGS_AUTOMATION_RUN_PREFIX, id_val);
                 let edit_target =
                     format!("{}{}", target_ids::SETTINGS_AUTOMATION_EDIT_PREFIX, id_val);
-                let delete_target =
-                    format!("{}{}", target_ids::SETTINGS_AUTOMATION_DELETE_PREFIX, id_val);
+                let delete_target = format!(
+                    "{}{}",
+                    target_ids::SETTINGS_AUTOMATION_DELETE_PREFIX,
+                    id_val
+                );
 
                 widget(outlined_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
@@ -327,28 +402,36 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                             toggle_target,
                         )
                         .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ToggleAutomation {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::ToggleAutomation {
                                     id: toggle_id.clone(),
                                     enabled: !row.enabled().get_untracked(),
-                                }));
+                                },
+                            ));
                         }),
                         bind_target_dynamic(subtle_small_button("立即运行"), run_target)
                             .disabled(move || {
                                 settings.running_automation_id().get() == run_check_id
                             })
                             .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::RunAutomationNow(run_id.clone())));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::RunAutomationNow(run_id.clone()),
+                                ));
                             }),
                         bind_target_dynamic(subtle_small_button("编辑"), edit_target).on_cx(
                             move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::EditAutomation(edit_id.clone())));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::EditAutomation(edit_id.clone()),
+                                ));
                             },
                         ),
                         bind_target_dynamic(danger_small_button("删除"), delete_target).on_cx(
                             move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::RequestConfirm(
                                         PendingConfirmAction::DeleteAutomation(delete_id.clone()),
-                                    )));
+                                    ),
+                                ));
                             },
                         ),
                     )),
@@ -379,14 +462,20 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                                 })
                                 .foreground(Some(SemanticColorRole::Text)),
                                 widget(Stack::spacer()),
-                                status_badge(move || Arc::<str>::from(run.status().get()))
-                                    .tone(move || match run.status().get().as_str() {
-                                        "已完成" => StatusTone::Success,
-                                        "失败" => StatusTone::Danger,
-                                        "运行中" => StatusTone::Info,
-                                        _ => StatusTone::Neutral,
-                                    })
-                                    .compact(true),
+                                when(
+                                    move || !run.started_at_label().get().is_empty(),
+                                    move || {
+                                        text(run.started_at_label())
+                                            .foreground(Some(SemanticColorRole::Muted))
+                                    },
+                                ),
+                                status_badge(move || {
+                                    let raw = run.status().get();
+                                    let (label, _) = automation_run_status_display(&raw);
+                                    Arc::<str>::from(label)
+                                })
+                                .tone(move || automation_run_status_display(&run.status().get()).1)
+                                .compact(true),
                             )),
                             text(move || {
                                 let err = run.error().get();

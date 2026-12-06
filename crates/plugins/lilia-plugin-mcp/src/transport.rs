@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use lilia_platform::process_tree::ProcessTreeGuard;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 
@@ -37,6 +38,10 @@ pub trait McpTransport: Send + Sync {
     ) -> Result<Value, McpError>;
 
     fn send_notification(&self, method: &str, params: Option<Value>) -> Result<(), McpError>;
+
+    fn is_closed(&self) -> bool {
+        false
+    }
 
     fn shutdown(&self) -> Result<(), McpError>;
 }
@@ -73,6 +78,7 @@ pub struct StdioTransport {
     next_id: AtomicU64,
     stdin: Mutex<Option<ChildStdin>>,
     child: Mutex<Option<Child>>,
+    tree_guard: Mutex<Option<ProcessTreeGuard>>,
     pending: Arc<Mutex<PendingMap>>,
     stderr_buf: Arc<Mutex<String>>,
     closed: Arc<AtomicBool>,
@@ -85,10 +91,11 @@ impl StdioTransport {
         env_overrides: &BTreeMap<String, String>,
         cwd: Option<&Path>,
     ) -> Result<Self, McpError> {
-        let mut cmd = Command::new(command);
-        cmd.args(args)
-            .env_clear()
-            .envs(filtered_stdio_environment(env_overrides))
+        let env = filtered_stdio_environment(env_overrides);
+        let mut cmd = build_stdio_command(command, args, cwd, &env);
+        ProcessTreeGuard::configure_command(&mut cmd, true);
+        cmd.env_clear()
+            .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -99,6 +106,7 @@ impl StdioTransport {
         let mut child = cmd.spawn().map_err(|err| {
             McpError::Transport(format!("failed to spawn MCP command `{command}`: {err}"))
         })?;
+        let tree_guard = ProcessTreeGuard::attach(&child);
         let stdin = child
             .stdin
             .take()
@@ -191,6 +199,7 @@ impl StdioTransport {
             next_id: AtomicU64::new(1),
             stdin: Mutex::new(Some(stdin)),
             child: Mutex::new(Some(child)),
+            tree_guard: Mutex::new(Some(tree_guard)),
             pending,
             stderr_buf,
             closed,
@@ -205,14 +214,34 @@ impl StdioTransport {
             .lock()
             .map_err(|_| McpError::Transport("MCP stdin mutex poisoned".into()))?;
         let Some(stdin) = guard.as_mut() else {
-            return Err(McpError::Transport("MCP stdio transport is closed".into()));
+            self.closed.store(true, Ordering::Release);
+            return Err(McpError::ProcessExited {
+                code: None,
+                stderr: self.stderr_snapshot(),
+            });
         };
-        stdin.write_all(encoded.as_bytes()).map_err(|err| {
-            McpError::Transport(format!("failed writing JSON-RPC to MCP stdin: {err}"))
-        })?;
-        stdin
-            .flush()
-            .map_err(|err| McpError::Transport(format!("failed flushing MCP stdin: {err}")))?;
+        if let Err(err) = stdin
+            .write_all(encoded.as_bytes())
+            .and_then(|()| stdin.flush())
+        {
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::NotConnected
+            ) || self.closed.load(Ordering::Acquire)
+            {
+                self.closed.store(true, Ordering::Release);
+                return Err(McpError::ProcessExited {
+                    code: None,
+                    stderr: self.stderr_snapshot(),
+                });
+            }
+            return Err(McpError::Transport(format!(
+                "failed writing JSON-RPC to MCP stdin: {err}"
+            )));
+        }
         Ok(())
     }
 
@@ -279,6 +308,10 @@ impl McpTransport for StdioTransport {
         self.write_message(&rpc)
     }
 
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     fn shutdown(&self) -> Result<(), McpError> {
         self.closed.store(true, Ordering::Release);
         if let Ok(mut stdin_guard) = self.stdin.lock() {
@@ -302,8 +335,113 @@ impl McpTransport for StdioTransport {
                 }
             }
         }
+        if let Ok(mut guard) = self.tree_guard.lock()
+            && let Some(mut tree_guard) = guard.take()
+        {
+            tree_guard.terminate();
+        }
         Ok(())
     }
+}
+
+fn build_stdio_command(
+    command: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: &BTreeMap<String, String>,
+) -> Command {
+    #[cfg(windows)]
+    {
+        if let Some(shim) = resolve_windows_cmd_shim(command, cwd, env) {
+            let comspec = env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("COMSPEC"))
+                .map(|(_, v)| v.as_str())
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or("cmd.exe");
+            let mut cmd = Command::new(comspec);
+            cmd.arg("/C").arg(shim).args(args);
+            return cmd;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (cwd, env);
+    }
+    let mut cmd = Command::new(command);
+    cmd.args(args);
+    cmd
+}
+
+#[cfg(windows)]
+fn clean_windows_cmd_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    stripped.replace('/', "\\")
+}
+
+#[cfg(windows)]
+fn resolve_windows_cmd_shim(
+    command: &str,
+    cwd: Option<&Path>,
+    env: &BTreeMap<String, String>,
+) -> Option<String> {
+    let cmd_path = Path::new(command);
+    if cmd_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+    {
+        return Some(clean_windows_cmd_path(cmd_path));
+    }
+    if cmd_path.extension().is_some() {
+        return None;
+    }
+    if cmd_path.components().count() > 1 {
+        let base = if cmd_path.is_absolute() {
+            cmd_path.to_path_buf()
+        } else if let Some(dir) = cwd {
+            dir.join(cmd_path)
+        } else {
+            cmd_path.to_path_buf()
+        };
+        for ext in ["exe", "com", "cmd", "bat"] {
+            let mut candidate = base.as_os_str().to_os_string();
+            candidate.push(".");
+            candidate.push(ext);
+            let candidate_path = PathBuf::from(candidate);
+            if candidate_path.is_file() {
+                if ext == "cmd" || ext == "bat" {
+                    return Some(clean_windows_cmd_path(&candidate_path));
+                }
+                return None;
+            }
+        }
+        return None;
+    }
+    let path_os = env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| std::ffi::OsString::from(v))
+        .or_else(|| std::env::var_os("PATH"))?;
+    for dir in std::env::split_paths(&path_os) {
+        for ext in ["exe", "com", "cmd", "bat"] {
+            let candidate = dir.join(format!("{command}.{ext}"));
+            if candidate.is_file() {
+                if ext == "cmd" || ext == "bat" {
+                    return Some(clean_windows_cmd_path(&candidate));
+                }
+                return None;
+            }
+        }
+    }
+    None
 }
 
 impl Drop for StdioTransport {

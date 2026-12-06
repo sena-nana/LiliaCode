@@ -6,9 +6,9 @@ use std::sync::Arc;
 use lilia_plugin_workspace::WorkspaceResolver;
 use mutsuki_agent_contracts::{
     AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentError, AgentToolDescriptor,
-    AgentToolExecuteRequest, CONTEXT_SOURCE_PROVIDER, ContextItemRef, ContextPriority,
-    ContextProvenance, ContextProviderRequest, ContextProviderResult, ToolSideEffect,
-    ToolTargetPayloadMode,
+    AgentToolExecuteRequest, CONTEXT_SOURCE_PROVIDER, ContextInjectionPlacement, ContextItemRef,
+    ContextPriority, ContextProvenance, ContextProviderRequest, ContextProviderResult,
+    ToolSideEffect, ToolTargetPayloadMode,
 };
 use mutsuki_agent_sdk::{
     AgentContextProviderCollectProtocol, ToolBuilder, orchestration_runner, result_event,
@@ -77,7 +77,8 @@ pub struct SkillRegistry {
 }
 
 impl SkillRegistry {
-    /// Auto-discovers `SKILL.md` files under `$LILIA_HOME/skills/` and `<workspace>/.agents/skills/`.
+    /// Auto-discovers `SKILL.md` files under `$LILIA_HOME/skills/`, `<workspace>/.claude/skills/`,
+    /// `<workspace>/.lilia/skills/`, and `<workspace>/.agents/skills/`.
     ///
     /// Workspace skills override global skills with the same `name` (case-insensitive).
     pub fn discover(
@@ -93,9 +94,14 @@ impl SkillRegistry {
             }
         }
         if let Some(workspace) = workspace_root {
-            let workspace_skills_root = workspace.join(".agents").join("skills");
-            for skill in discover_under_root(&workspace_skills_root, SkillScope::Workspace)? {
-                by_name.insert(skill.name.to_ascii_lowercase(), skill);
+            for rel_dir in [
+                workspace.join(".claude").join("skills"),
+                workspace.join(".lilia").join("skills"),
+                workspace.join(".agents").join("skills"),
+            ] {
+                for skill in discover_under_root(&rel_dir, SkillScope::Workspace)? {
+                    by_name.insert(skill.name.to_ascii_lowercase(), skill);
+                }
             }
         }
 
@@ -779,6 +785,7 @@ impl SkillsContextRunner {
             estimated_bytes,
             priority: 0,
             required,
+            placement: ContextInjectionPlacement::Prefix,
         };
         let output_value = serde_json::to_value(&output).map_err(|err| {
             runtime_failure(
@@ -911,6 +918,7 @@ fn build_context_item(
             source_version,
         ),
         required: false,
+        placement: ContextInjectionPlacement::Prefix,
     }
 }
 

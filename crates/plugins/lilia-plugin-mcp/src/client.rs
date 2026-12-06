@@ -187,6 +187,53 @@ impl McpClient {
         Ok(all)
     }
 
+    /// Calls `resources/read` on the MCP server for `uri`.
+    pub fn read_resource(&self, uri: &str) -> Result<Value, McpError> {
+        let trimmed = uri.trim();
+        if trimmed.is_empty() {
+            return Err(McpError::Protocol(
+                "MCP `resources/read` uri must not be empty".to_owned(),
+            ));
+        }
+        self.transport.send_request(
+            "resources/read",
+            Some(json!({ "uri": trimmed })),
+            self.default_timeout,
+        )
+    }
+
+    /// Calls `prompts/get` on the MCP server for `name` and optional JSON object `arguments`.
+    pub fn get_prompt(&self, name: &str, arguments: Option<Value>) -> Result<Value, McpError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(McpError::Protocol(
+                "MCP `prompts/get` name must not be empty".to_owned(),
+            ));
+        }
+        let mut params = serde_json::Map::new();
+        params.insert("name".to_owned(), Value::String(trimmed.to_owned()));
+        if let Some(args) = arguments
+            && !args.is_null()
+        {
+            if !args.is_object() {
+                return Err(McpError::Protocol(
+                    "MCP `prompts/get` arguments must be a JSON object".to_owned(),
+                ));
+            }
+            params.insert("arguments".to_owned(), args);
+        }
+        self.transport.send_request(
+            "prompts/get",
+            Some(Value::Object(params)),
+            self.default_timeout,
+        )
+    }
+
+    /// Returns `true` when the underlying transport (e.g. stdio child process) has closed/exited.
+    pub fn is_closed(&self) -> bool {
+        self.transport.is_closed()
+    }
+
     /// Gracefully shuts down the underlying MCP transport.
     pub fn shutdown(&self) -> Result<(), McpError> {
         self.transport.shutdown()

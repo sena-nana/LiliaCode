@@ -478,7 +478,10 @@ impl LiliaPtyTerminalService {
         }
     }
 
-    fn lookup_emulator(&self, session_id: &str) -> Result<Arc<Mutex<TerminalEmulator>>, TerminalError> {
+    fn lookup_emulator(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<Mutex<TerminalEmulator>>, TerminalError> {
         let guard = self
             .emulators
             .lock()
@@ -590,8 +593,15 @@ mod tests {
         assert_eq!(snap.cells.len(), 80 * 24);
 
         let lines: Vec<String> = (0..24).map(|r| snapshot_row_text(&snap, r)).collect();
-        assert!(lines.iter().any(|l| l.contains("line-450") && l.contains("col2")));
-        let tail_row = lines.iter().position(|l| l.contains("中文TAIL")).expect("tail row");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("line-450") && l.contains("col2"))
+        );
+        let tail_row = lines
+            .iter()
+            .position(|l| l.contains("中文TAIL"))
+            .expect("tail row");
         let row_cells = snap.row_cells(tail_row as u16).expect("row");
         assert_eq!(row_cells[0].text, "中");
         assert_eq!(row_cells[0].width, 2);
@@ -634,8 +644,13 @@ mod tests {
                 break;
             }
         }
-        assert!(saw_marker, "expected event-driven wakeup to render LILIA_WAKEUP_OK");
+        assert!(
+            saw_marker,
+            "expected event-driven wakeup to render LILIA_WAKEUP_OK"
+        );
 
-        service.close_session(&info.session_id).expect("close session");
+        service
+            .close_session(&info.session_id)
+            .expect("close session");
     }
 }

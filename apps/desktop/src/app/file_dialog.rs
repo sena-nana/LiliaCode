@@ -140,12 +140,10 @@ impl LiliaDesktopApp {
             }
             WindowEvent::FileDialogRejected {
                 request_id, error, ..
-            } => {
-                if !matches!(error, FileDialogError::DuplicateRequest)
-                    && self.file_dialogs.purposes.remove(request_id).is_some()
-                {
-                    context.dispatch(ShellMsg::FileDialogFailed.into());
-                }
+            } if !matches!(error, FileDialogError::DuplicateRequest)
+                && self.file_dialogs.purposes.remove(request_id).is_some() =>
+            {
+                context.dispatch(ShellMsg::FileDialogFailed.into());
             }
             _ => {}
         }

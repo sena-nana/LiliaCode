@@ -5,13 +5,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use lilia_contracts::{
-    BrowserHostDecision, BrowserHostRequest, BrowserScope, BrowserState, ProductTask, Project,
-    ProjectId, TaskId, TimelineProjectionEvent,
+    BrowserHostDecision, BrowserHostRequest, BrowserScope, BrowserState, ProductTask,
+    ProductWorkflowRunStatus, Project, ProjectId, TaskId, TimelineProjectionEvent,
 };
 use lilia_plugin_browser::{BrowserBackend, BrowserHostDecisionReceipt, BrowserSessionManager};
 use lilia_plugin_coding::{
-    DEFAULT_MAX_DIFF_BYTES, GitCommitResult, GitDiffResult, GitStatusSnapshot, LspFileDiagnostics,
-    LspManager,
+    DEFAULT_MAX_DIFF_BYTES, GitBranchInfo, GitCommitResult, GitDiffResult, GitStatusSnapshot,
+    LspFileDiagnostics, LspManager,
 };
 use lilia_plugin_creator::{
     CreatorPluginConfig, CreatorPluginRuntime, PluginReloadReceipt, PluginValidationReport,
@@ -50,8 +50,9 @@ use lilia_storage::{
     list_migration_runs as query_migration_runs, preview_legacy_import as inspect_legacy_import,
 };
 use mutsuki_agent_contracts::{
-    AgentContentPart, AgentMessage, AgentRole, AgentRunResult, AgentRuntimeProfile, AgentSession,
-    InteractionRequest, InteractionResolution, PermissionDecision, PermissionRequest,
+    AgentContentPart, AgentMessage, AgentPermissionMode, AgentRole, AgentRunResult, AgentRunStatus,
+    AgentRuntimeProfile, AgentSession, InteractionRequest, InteractionResolution,
+    PermissionDecision, PermissionRequest,
 };
 use mutsuki_runtime_host::{PluginLifetime, PluginScopeManager, ScopeId, ScopeSnapshot};
 use serde::{Deserialize, Serialize};
@@ -61,14 +62,15 @@ use crate::attachments::{
     PreparedChatAttachment, prepare_clipboard_image_attachment, prepare_file_attachment,
 };
 use crate::automation_service::{
-    AutomationExecutionOutput, AutomationRunRecord, AutomationService, AutomationSpec,
+    AutomationExecutionOutcome, AutomationRunRecord, AutomationService, AutomationSpec,
     SaveAutomationInput, now_unix_ms as automation_now_unix_ms,
 };
+use crate::checkpoint::{CheckpointRestoreResult, WorkspaceCheckpointSummary};
 use crate::compact::{ContextCompactionOptions, ContextCompactionReport};
 use crate::domain_views::{DomainSummary, read_domain_summary_with_memories};
 use crate::engine::{
-    DEFAULT_MAX_WORKSPACE_READ_BYTES, LiliaAgentEngine, LiliaAgentEngineConfig,
-    LiliaProviderConfig, SessionStreamHandle, TerminalStreamSubscription,
+    DEFAULT_MAX_WORKSPACE_READ_BYTES, DEFAULT_TURN_TIMEOUT_SECS, LiliaAgentEngine,
+    LiliaAgentEngineConfig, LiliaProviderConfig, SessionStreamHandle, TerminalStreamSubscription,
 };
 use crate::memory_service::{MemoryRecord, MemoryScope, MemoryService, SaveMemoryInput};
 use crate::mode::{LiliaMode, LiliaModeCapabilities, LiliaProfileSpec};
@@ -82,14 +84,16 @@ use crate::provider_config::{
     DetectedEnvProvider, LiliaProviderProfile, ProviderConnectionTestResult,
     default_credential_key_for_provider, delete_provider_profile as remove_provider_profile,
     delete_provider_secret, detect_env_providers as scan_env_providers, env_provider_template,
-    load_provider_profiles, profile_to_provider_config,
-    save_provider_profile as persist_provider_profile,
+    list_provider_models as fetch_provider_models, load_provider_profiles,
+    profile_to_provider_config, save_provider_profile as persist_provider_profile,
     set_default_provider_profile as update_default_provider_profile, store_provider_secret,
     test_provider_connection as probe_provider_connection,
 };
 use crate::remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer, SharedHarnessMode};
 use crate::session_store::SqliteSessionPersistence;
-use crate::subagent::{SubagentExecutionResult, SubagentNode, SubagentSpawnRequest};
+use crate::subagent::{
+    SessionWorkspaceOverrides, SubagentExecutionResult, SubagentNode, SubagentSpawnRequest,
+};
 use crate::task_bridge::{LiliaTaskBridge, PreparedTaskTurn};
 use crate::terminal::LiliaPtyTerminalService;
 use crate::trajectory::LiliaTrajectoryView;
@@ -153,6 +157,7 @@ pub struct LiliaHarnessOptions {
     pub default_provider_id: Option<String>,
     pub max_read_bytes: usize,
     pub browser_backend: Option<Arc<dyn BrowserBackend>>,
+    pub browser_user_data_dir: Option<PathBuf>,
     pub web_plugin_config: Option<WebPluginConfig>,
     pub mcp_manager: Option<Arc<McpManager>>,
     pub terminal_stream_listener: Option<TerminalStreamListener>,
@@ -166,6 +171,7 @@ impl Default for LiliaHarnessOptions {
             default_provider_id: None,
             max_read_bytes: DEFAULT_MAX_WORKSPACE_READ_BYTES,
             browser_backend: None,
+            browser_user_data_dir: None,
             web_plugin_config: None,
             mcp_manager: None,
             terminal_stream_listener: None,
@@ -184,6 +190,7 @@ pub struct LiliaHarnessRuntime {
     active_profile: AgentRuntimeProfile,
     shared_mode: Arc<Mutex<SharedHarnessMode>>,
     active_workspace_fallback: Arc<Mutex<Option<PathBuf>>>,
+    workspace_resolver: Arc<TaskWorkspaceResolver>,
     engine: Arc<LiliaAgentEngine>,
     memory_service: Arc<MemoryService>,
     automation_service: Arc<AutomationService>,
@@ -194,11 +201,20 @@ struct TaskWorkspaceResolver {
     product_store: Arc<SqliteProductStore>,
     active_workspace_fallback: Arc<Mutex<Option<PathBuf>>>,
     subagent_parent_sessions: Arc<RwLock<HashMap<String, String>>>,
+    session_workspace_overrides: SessionWorkspaceOverrides,
     static_fallback: Option<PathBuf>,
     max_read_bytes: usize,
 }
 
 impl TaskWorkspaceResolver {
+    fn register_session_workspace_override(&self, session_id: impl Into<String>, path: PathBuf) {
+        self.session_workspace_overrides.register(session_id, path);
+    }
+
+    fn unregister_session_workspace_override(&self, session_id: &str) {
+        self.session_workspace_overrides.unregister(session_id);
+    }
+
     fn resolve_bound_task_session(&self, session_id: &str) -> Option<lilia_contracts::TaskId> {
         let mut current = session_id.trim().to_owned();
         let mut visited = HashSet::new();
@@ -228,21 +244,40 @@ impl WorkspaceResolver for TaskWorkspaceResolver {
         &self,
         session_id: Option<&str>,
     ) -> Result<WorkspaceSandbox, WorkspaceError> {
-        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty())
-            && let Some(task_id) = self.resolve_bound_task_session(sid)
-            && let Ok(task) = self.product_store.get_task(&task_id)
-            && let Some(project_id) = task.project_id.as_ref()
-            && let Ok(project) = self.product_store.get_project(project_id)
-        {
-            let bound = project
-                .git_workspace
-                .as_ref()
-                .and_then(|git| git.worktree_path.as_deref().or(git.repository.as_deref()))
-                .or(project.workspace_path.as_deref())
-                .map(str::trim)
-                .filter(|p| !p.is_empty());
-            if let Some(path) = bound {
-                return WorkspaceSandbox::with_max_read_bytes(path, self.max_read_bytes);
+        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(override_path) = self.session_workspace_overrides.resolve(sid) {
+                return WorkspaceSandbox::with_max_read_bytes(&override_path, self.max_read_bytes);
+            }
+            if let Some(task_id) = self.resolve_bound_task_session(sid)
+                && let Ok(task) = self.product_store.get_task(&task_id)
+            {
+                if let Some(project_id) = task.project_id.as_ref() {
+                    if let Ok(project) = self.product_store.get_project(project_id) {
+                        let bound = project
+                            .git_workspace
+                            .as_ref()
+                            .and_then(|git| {
+                                git.worktree_path.as_deref().or(git.repository.as_deref())
+                            })
+                            .or(project.workspace_path.as_deref())
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty());
+                        if let Some(path) = bound {
+                            return WorkspaceSandbox::with_max_read_bytes(
+                                path,
+                                self.max_read_bytes,
+                            );
+                        }
+                    }
+                    return Err(WorkspaceError::Unbound);
+                }
+                // Task explicitly has `project_id: None` — never leak another project's
+                // `active_workspace_fallback` into an unbound task; only honor an explicit
+                // static single-workspace root if one was configured at runtime boot.
+                if let Some(path) = self.static_fallback.as_ref() {
+                    return WorkspaceSandbox::with_max_read_bytes(path, self.max_read_bytes);
+                }
+                return Err(WorkspaceError::Unbound);
             }
         }
         if let Ok(guard) = self.active_workspace_fallback.lock()
@@ -261,7 +296,15 @@ impl LiliaHarnessRuntime {
     /// Opens `LILIA_HOME`, initializes `product.db`, boots [`LiliaAgentEngine`] with `sessions.sqlite3`,
     /// and activates the initial Mutsuki plugin scope.
     pub fn open(paths: LiliaDataPaths, initial_mode: LiliaMode) -> Result<Self, HarnessError> {
-        Self::open_with_options(paths, initial_mode, LiliaHarnessOptions::default())
+        let browser_user_data_dir = Some(paths.home().join("browser-profile"));
+        Self::open_with_options(
+            paths,
+            initial_mode,
+            LiliaHarnessOptions {
+                browser_user_data_dir,
+                ..LiliaHarnessOptions::default()
+            },
+        )
     }
 
     pub fn open_with_options(
@@ -335,13 +378,17 @@ impl LiliaHarnessRuntime {
 
         let active_workspace_fallback = Arc::new(Mutex::new(options.workspace_root.clone()));
         let subagent_parent_sessions = Arc::new(RwLock::new(HashMap::new()));
-        let workspace_resolver: Arc<dyn WorkspaceResolver> = Arc::new(TaskWorkspaceResolver {
+        let session_workspace_overrides = SessionWorkspaceOverrides::new();
+        let task_workspace_resolver = Arc::new(TaskWorkspaceResolver {
             product_store: Arc::clone(&product_store),
             active_workspace_fallback: Arc::clone(&active_workspace_fallback),
             subagent_parent_sessions: Arc::clone(&subagent_parent_sessions),
+            session_workspace_overrides: session_workspace_overrides.clone(),
             static_fallback: options.workspace_root.clone(),
             max_read_bytes: options.max_read_bytes,
         });
+        let workspace_resolver: Arc<dyn WorkspaceResolver> =
+            Arc::clone(&task_workspace_resolver) as Arc<dyn WorkspaceResolver>;
 
         let memory_service = Arc::new(MemoryService::new(Arc::clone(&product_store))?);
         let automation_service = Arc::new(AutomationService::new(Arc::clone(&product_store))?);
@@ -362,6 +409,7 @@ impl LiliaHarnessRuntime {
         engine_cfg.plugins_root = Some(plugins_dir);
         engine_cfg.ptc_artifacts_dir = Some(ptc_artifacts_dir);
         engine_cfg.browser_artifacts_dir = Some(browser_artifacts_dir);
+        engine_cfg.browser_user_data_dir = options.browser_user_data_dir;
         engine_cfg.browser_backend = options.browser_backend;
         engine_cfg.web_plugin_config = options.web_plugin_config;
         engine_cfg.mcp_manager = options.mcp_manager;
@@ -369,6 +417,7 @@ impl LiliaHarnessRuntime {
         engine_cfg.memory_service = Some(Arc::clone(&memory_service));
         engine_cfg.terminal_stream_listener = options.terminal_stream_listener;
         engine_cfg.subagent_parent_sessions = Some(subagent_parent_sessions);
+        engine_cfg.session_workspace_overrides = Some(session_workspace_overrides);
         engine_cfg.active_mode = initial_mode;
         engine_cfg.active_mode_resolver = Some(Arc::new(move || {
             mode_resolver_shared
@@ -383,7 +432,7 @@ impl LiliaHarnessRuntime {
         engine_cfg.default_model = Some(active_spec.model_id.clone());
         engine_cfg.providers = providers;
         engine_cfg.default_provider_id = options.default_provider_id;
-        engine_cfg.turn_timeout = Duration::from_secs(120);
+        engine_cfg.turn_timeout = Duration::from_secs(DEFAULT_TURN_TIMEOUT_SECS);
         let engine = Arc::new(LiliaAgentEngine::boot(engine_cfg)?);
 
         let runtime = Self {
@@ -396,6 +445,7 @@ impl LiliaHarnessRuntime {
             active_profile,
             shared_mode,
             active_workspace_fallback,
+            workspace_resolver: task_workspace_resolver,
             engine,
             memory_service,
             automation_service,
@@ -435,8 +485,26 @@ impl LiliaHarnessRuntime {
         let _ = self.sync_mcp_tools_into_profiles();
     }
 
+    pub fn register_session_workspace_override(
+        &self,
+        session_id: impl Into<String>,
+        path: PathBuf,
+    ) {
+        self.workspace_resolver
+            .register_session_workspace_override(session_id, path);
+    }
+
+    pub fn unregister_session_workspace_override(&self, session_id: &str) {
+        self.workspace_resolver
+            .unregister_session_workspace_override(session_id);
+    }
+
     pub fn open_in_dir(home: &Path, initial_mode: LiliaMode) -> Result<Self, HarnessError> {
-        Self::open(LiliaDataPaths::from_home(home), initial_mode)
+        Self::open_with_options(
+            LiliaDataPaths::from_home(home),
+            initial_mode,
+            LiliaHarnessOptions::default(),
+        )
     }
 
     pub fn paths(&self) -> &LiliaDataPaths {
@@ -1018,6 +1086,35 @@ impl LiliaHarnessRuntime {
         self.task_bridge().set_task_plan_mode(task_id, enabled)
     }
 
+    pub fn task_permission_mode(&self, task_id: &TaskId) -> AgentPermissionMode {
+        self.task_bridge().task_permission_mode(task_id)
+    }
+
+    pub fn set_task_permission_mode(
+        &self,
+        task_id: &TaskId,
+        mode: AgentPermissionMode,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge().set_task_permission_mode(task_id, mode)
+    }
+
+    pub fn allow_tool_for_session(
+        &self,
+        task_id: &TaskId,
+        tool_name: &str,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge()
+            .allow_tool_for_session(task_id, tool_name)
+    }
+
+    pub fn session_allowed_tools(&self, task_id: &TaskId) -> Vec<String> {
+        self.task_bridge().session_allowed_tools(task_id)
+    }
+
+    pub fn clear_session_allowed_tools(&self, task_id: &TaskId) -> Result<(), HarnessError> {
+        self.task_bridge().clear_session_allowed_tools(task_id)
+    }
+
     pub fn task_trajectory(&self, task_id: &TaskId) -> Result<LiliaTrajectoryView, HarnessError> {
         self.task_bridge().task_trajectory(task_id)
     }
@@ -1296,6 +1393,14 @@ impl LiliaHarnessRuntime {
         probe_provider_connection(profile, secret_override)
     }
 
+    pub fn list_provider_models(
+        &self,
+        profile: &LiliaProviderProfile,
+        secret_override: Option<&str>,
+    ) -> Result<Vec<String>, HarnessError> {
+        fetch_provider_models(profile, secret_override)
+    }
+
     fn sync_provider_into_engine(
         &self,
         profile: &LiliaProviderProfile,
@@ -1423,6 +1528,94 @@ impl LiliaHarnessRuntime {
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
+    pub fn workspace_git_stage_all(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<GitStatusSnapshot, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_stage_all(&sandbox)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_unstage_all(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<GitStatusSnapshot, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_unstage_all(&sandbox)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_list_branches(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Vec<GitBranchInfo>, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_list_branches(&sandbox)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_checkout_branch(
+        &self,
+        project_id: &ProjectId,
+        branch: &str,
+        create: bool,
+    ) -> Result<GitStatusSnapshot, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_checkout_branch(&sandbox, branch, create)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_create_dir(
+        &self,
+        project_id: &ProjectId,
+        rel_path: &str,
+    ) -> Result<PathBuf, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        sandbox
+            .create_dir(rel_path)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_rename_path(
+        &self,
+        project_id: &ProjectId,
+        from_rel: &str,
+        to_rel: &str,
+    ) -> Result<PathBuf, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        sandbox
+            .rename_path(from_rel, to_rel)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_delete_dir(
+        &self,
+        project_id: &ProjectId,
+        rel_path: &str,
+        recursive: bool,
+    ) -> Result<(), HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        sandbox
+            .delete_dir(rel_path, recursive)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn list_task_checkpoints(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<WorkspaceCheckpointSummary>, HarnessError> {
+        self.task_bridge().list_task_checkpoints(task_id)
+    }
+
+    pub fn restore_task_checkpoint(
+        &self,
+        task_id: &TaskId,
+        turn_id: &str,
+    ) -> Result<CheckpointRestoreResult, HarnessError> {
+        self.task_bridge().restore_task_checkpoint(task_id, turn_id)
+    }
+
     pub fn lsp_manager(&self) -> Arc<LspManager> {
         self.engine.lsp_manager()
     }
@@ -1540,16 +1733,15 @@ impl LiliaHarnessRuntime {
     }
 
     pub fn run_automation_now(&self, id: &str) -> Result<AutomationRunRecord, HarnessError> {
-        self.automation_service.run_automation_now_with_executor(
-            id,
-            automation_now_unix_ms(),
-            |spec| self.execute_automation_spec(spec),
-        )
+        self.automation_service
+            .run_automation_now_with_outcome_executor(id, automation_now_unix_ms(), |spec| {
+                self.execute_automation_spec(spec)
+            })
     }
 
     pub fn tick_due_automations(&self) -> Result<Vec<AutomationRunRecord>, HarnessError> {
         self.automation_service
-            .tick_due_automations_with_executor(automation_now_unix_ms(), |spec| {
+            .tick_due_automations_with_outcome_executor(automation_now_unix_ms(), |spec| {
                 self.execute_automation_spec(spec)
             })
     }
@@ -1557,7 +1749,7 @@ impl LiliaHarnessRuntime {
     fn execute_automation_spec(
         &self,
         spec: &AutomationSpec,
-    ) -> Result<AutomationExecutionOutput, HarnessError> {
+    ) -> Result<AutomationExecutionOutcome, HarnessError> {
         let bridge = self.task_bridge();
         execute_automation_spec_with_bridge(self.product_store.as_ref(), &bridge, spec)
     }
@@ -1689,6 +1881,50 @@ impl LiliaHarnessRuntime {
             .host_execute(scope, operation)?)
     }
 
+    pub fn browser_host_pointer(
+        &self,
+        scope: &BrowserScope,
+        input: crate::BrowserSurfacePointerInput,
+    ) -> Result<BrowserState, HarnessError> {
+        Ok(self
+            .engine
+            .browser_sessions()
+            .host_surface_pointer(scope, input)?)
+    }
+
+    pub fn browser_host_wheel(
+        &self,
+        scope: &BrowserScope,
+        input: crate::BrowserSurfaceWheelInput,
+    ) -> Result<BrowserState, HarnessError> {
+        Ok(self
+            .engine
+            .browser_sessions()
+            .host_surface_wheel(scope, input)?)
+    }
+
+    pub fn browser_host_key(
+        &self,
+        scope: &BrowserScope,
+        input: crate::BrowserSurfaceKeyInput,
+    ) -> Result<BrowserState, HarnessError> {
+        Ok(self
+            .engine
+            .browser_sessions()
+            .host_surface_key(scope, input)?)
+    }
+
+    pub fn browser_host_text(
+        &self,
+        scope: &BrowserScope,
+        text: &str,
+    ) -> Result<BrowserState, HarnessError> {
+        Ok(self
+            .engine
+            .browser_sessions()
+            .host_surface_text(scope, text)?)
+    }
+
     pub fn browser_page_text_excerpt(&self, scope: &BrowserScope) -> Option<String> {
         self.engine.browser_sessions().page_text_excerpt(scope)
     }
@@ -1702,6 +1938,14 @@ impl LiliaHarnessRuntime {
 
     pub fn shutdown_browser(&self) {
         self.engine.shutdown_browser();
+    }
+
+    pub fn browser_set_visible_window(&self, visible: bool) -> Result<bool, HarnessError> {
+        Ok(self.engine.browser_sessions().set_visible_window(visible)?)
+    }
+
+    pub fn browser_is_visible_window(&self) -> bool {
+        self.engine.browser_sessions().is_visible_window()
     }
 
     pub fn subagent_transcript(
@@ -1745,6 +1989,15 @@ impl LiliaHarnessRuntime {
         enabled: bool,
     ) -> Result<RemoteControlStatus, HarnessError> {
         Ok(self.remote_manager.set_keep_awake_enabled(enabled)?)
+    }
+
+    pub fn remote_require_hmac(&self) -> bool {
+        self.remote_manager.require_hmac()
+    }
+
+    pub fn remote_set_require_hmac(&self, require: bool) -> Result<(), HarnessError> {
+        let _ = self.remote_manager.set_require_hmac(require)?;
+        Ok(())
     }
 
     pub fn remote_start_pairing(
@@ -1914,27 +2167,7 @@ impl LiliaHarnessRuntime {
         &self,
         project_id: &ProjectId,
     ) -> Result<WorkspaceSandbox, HarnessError> {
-        let project = self.product_store.get_project(project_id)?;
-        let workspace_path = project
-            .workspace_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-            .or_else(|| {
-                project
-                    .git_workspace
-                    .as_ref()
-                    .and_then(|git| git.worktree_path.as_deref())
-                    .map(str::trim)
-                    .filter(|path| !path.is_empty())
-            })
-            .ok_or_else(|| {
-                HarnessError::Agent(format!(
-                    "project `{}` does not define a workspace_path",
-                    project.id.as_str()
-                ))
-            })?;
-        WorkspaceSandbox::new(workspace_path).map_err(|err| HarnessError::Agent(err.to_string()))
+        project_workspace_sandbox_for_store(self.product_store.as_ref(), project_id)
     }
 
     pub fn scope_snapshots(&self) -> Vec<ScopeSnapshot> {
@@ -1965,7 +2198,7 @@ fn execute_automation_spec_with_bridge(
     product_store: &SqliteProductStore,
     bridge: &LiliaTaskBridge<'_>,
     spec: &AutomationSpec,
-) -> Result<AutomationExecutionOutput, HarnessError> {
+) -> Result<AutomationExecutionOutcome, HarnessError> {
     let project_id = spec
         .project_id
         .as_deref()
@@ -1987,17 +2220,47 @@ fn execute_automation_spec_with_bridge(
         .list_bindings_for_task(&task_id)?
         .first()
         .map(|b| b.agent_session.as_str().to_owned());
-    let summary = run
+    let assistant_summary = run
         .messages
         .iter()
         .rev()
         .find(|m| m.role == AgentRole::Assistant && !m.content.trim().is_empty())
-        .map(|m| m.content.trim().to_owned())
-        .unwrap_or_else(|| format!("Completed automation `{}`", spec.name));
-    Ok(AutomationExecutionOutput {
+        .map(|m| m.content.trim().to_owned());
+
+    let (status, summary, error) = match run.status {
+        AgentRunStatus::Completed => (
+            ProductWorkflowRunStatus::Completed,
+            assistant_summary.unwrap_or_else(|| format!("Completed automation `{}`", spec.name)),
+            None,
+        ),
+        AgentRunStatus::WaitingApproval | AgentRunStatus::WaitingInteraction => (
+            ProductWorkflowRunStatus::Failed,
+            assistant_summary.unwrap_or_default(),
+            Some("需要人工审批，后台自动化已暂停".to_owned()),
+        ),
+        AgentRunStatus::Cancelled => (
+            ProductWorkflowRunStatus::Cancelled,
+            assistant_summary.unwrap_or_default(),
+            Some("后台自动化已取消".to_owned()),
+        ),
+        AgentRunStatus::BudgetExceeded => (
+            ProductWorkflowRunStatus::Failed,
+            assistant_summary.unwrap_or_default(),
+            Some("后台自动化超出步数或令牌预算".to_owned()),
+        ),
+        AgentRunStatus::Failed => (
+            ProductWorkflowRunStatus::Failed,
+            assistant_summary.unwrap_or_default(),
+            Some("后台自动化执行失败".to_owned()),
+        ),
+    };
+
+    Ok(AutomationExecutionOutcome {
+        status,
         task_id: Some(task_id),
         session_id,
         summary,
+        error,
     })
 }
 
@@ -2113,6 +2376,43 @@ impl LiliaTurnExecutor {
 
     pub fn set_task_plan_mode(&self, task_id: &TaskId, enabled: bool) -> Result<(), HarnessError> {
         self.task_bridge().set_task_plan_mode(task_id, enabled)
+    }
+
+    pub fn task_permission_mode(&self, task_id: &TaskId) -> AgentPermissionMode {
+        self.task_bridge().task_permission_mode(task_id)
+    }
+
+    pub fn set_task_permission_mode(
+        &self,
+        task_id: &TaskId,
+        mode: AgentPermissionMode,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge().set_task_permission_mode(task_id, mode)
+    }
+
+    pub fn allow_tool_for_session(
+        &self,
+        task_id: &TaskId,
+        tool_name: &str,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge()
+            .allow_tool_for_session(task_id, tool_name)
+    }
+
+    pub fn session_allowed_tools(&self, task_id: &TaskId) -> Vec<String> {
+        self.task_bridge().session_allowed_tools(task_id)
+    }
+
+    pub fn clear_session_allowed_tools(&self, task_id: &TaskId) -> Result<(), HarnessError> {
+        self.task_bridge().clear_session_allowed_tools(task_id)
+    }
+
+    pub fn list_provider_models(
+        &self,
+        profile: &LiliaProviderProfile,
+        secret_override: Option<&str>,
+    ) -> Result<Vec<String>, HarnessError> {
+        fetch_provider_models(profile, secret_override)
     }
 
     pub fn interrupt_task(&self, task_id: &TaskId) -> Result<bool, HarnessError> {
@@ -2254,18 +2554,17 @@ impl LiliaTurnExecutor {
     pub fn tick_due_automations(&self) -> Result<Vec<AutomationRunRecord>, HarnessError> {
         let bridge = self.task_bridge();
         self.automation_service
-            .tick_due_automations_with_executor(automation_now_unix_ms(), |spec| {
+            .tick_due_automations_with_outcome_executor(automation_now_unix_ms(), |spec| {
                 execute_automation_spec_with_bridge(self.product_store.as_ref(), &bridge, spec)
             })
     }
 
     pub fn run_automation_now(&self, id: &str) -> Result<AutomationRunRecord, HarnessError> {
         let bridge = self.task_bridge();
-        self.automation_service.run_automation_now_with_executor(
-            id,
-            automation_now_unix_ms(),
-            |spec| execute_automation_spec_with_bridge(self.product_store.as_ref(), &bridge, spec),
-        )
+        self.automation_service
+            .run_automation_now_with_outcome_executor(id, automation_now_unix_ms(), |spec| {
+                execute_automation_spec_with_bridge(self.product_store.as_ref(), &bridge, spec)
+            })
     }
 
     pub fn list_automation_runs(
@@ -2273,5 +2572,187 @@ impl LiliaTurnExecutor {
         automation_id: Option<&str>,
     ) -> Result<Vec<AutomationRunRecord>, HarnessError> {
         self.automation_service.list_automation_runs(automation_id)
+    }
+
+    pub fn list_task_checkpoints(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<WorkspaceCheckpointSummary>, HarnessError> {
+        self.task_bridge().list_task_checkpoints(task_id)
+    }
+
+    pub fn restore_task_checkpoint(
+        &self,
+        task_id: &TaskId,
+        turn_id: &str,
+    ) -> Result<CheckpointRestoreResult, HarnessError> {
+        self.task_bridge().restore_task_checkpoint(task_id, turn_id)
+    }
+
+    pub fn workspace_create_dir(
+        &self,
+        project_id: &ProjectId,
+        rel_path: &str,
+    ) -> Result<PathBuf, HarnessError> {
+        let sandbox = project_workspace_sandbox_for_store(self.product_store.as_ref(), project_id)?;
+        sandbox
+            .create_dir(rel_path)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_rename_path(
+        &self,
+        project_id: &ProjectId,
+        from_rel: &str,
+        to_rel: &str,
+    ) -> Result<PathBuf, HarnessError> {
+        let sandbox = project_workspace_sandbox_for_store(self.product_store.as_ref(), project_id)?;
+        sandbox
+            .rename_path(from_rel, to_rel)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_delete_dir(
+        &self,
+        project_id: &ProjectId,
+        rel_path: &str,
+        recursive: bool,
+    ) -> Result<(), HarnessError> {
+        let sandbox = project_workspace_sandbox_for_store(self.product_store.as_ref(), project_id)?;
+        sandbox
+            .delete_dir(rel_path, recursive)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn browser_set_visible_window(&self, visible: bool) -> Result<bool, HarnessError> {
+        Ok(self.engine.browser_sessions().set_visible_window(visible)?)
+    }
+
+    pub fn browser_is_visible_window(&self) -> bool {
+        self.engine.browser_sessions().is_visible_window()
+    }
+
+    pub fn browser_host_pointer(
+        &self,
+        scope: &BrowserScope,
+        input: crate::BrowserSurfacePointerInput,
+    ) -> Result<BrowserState, HarnessError> {
+        Ok(self
+            .engine
+            .browser_sessions()
+            .host_surface_pointer(scope, input)?)
+    }
+
+    pub fn browser_host_wheel(
+        &self,
+        scope: &BrowserScope,
+        input: crate::BrowserSurfaceWheelInput,
+    ) -> Result<BrowserState, HarnessError> {
+        Ok(self
+            .engine
+            .browser_sessions()
+            .host_surface_wheel(scope, input)?)
+    }
+
+    pub fn browser_host_key(
+        &self,
+        scope: &BrowserScope,
+        input: crate::BrowserSurfaceKeyInput,
+    ) -> Result<BrowserState, HarnessError> {
+        Ok(self
+            .engine
+            .browser_sessions()
+            .host_surface_key(scope, input)?)
+    }
+
+    pub fn browser_host_text(
+        &self,
+        scope: &BrowserScope,
+        text: &str,
+    ) -> Result<BrowserState, HarnessError> {
+        Ok(self
+            .engine
+            .browser_sessions()
+            .host_surface_text(scope, text)?)
+    }
+}
+
+fn project_workspace_sandbox_for_store(
+    product_store: &SqliteProductStore,
+    project_id: &ProjectId,
+) -> Result<WorkspaceSandbox, HarnessError> {
+    let project = product_store.get_project(project_id)?;
+    let workspace_path = project
+        .workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .or_else(|| {
+            project
+                .git_workspace
+                .as_ref()
+                .and_then(|git| git.worktree_path.as_deref())
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+        })
+        .ok_or_else(|| {
+            HarnessError::Agent(format!(
+                "project `{}` does not define a workspace_path",
+                project.id.as_str()
+            ))
+        })?;
+    WorkspaceSandbox::new(workspace_path).map_err(|err| HarnessError::Agent(err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_workspace_resolver_honors_and_clears_session_overrides() {
+        let home = tempfile::tempdir().expect("temp home");
+        let main_ws = tempfile::tempdir().expect("main ws");
+        let worktree_ws = tempfile::tempdir().expect("worktree ws");
+        let paths = LiliaDataPaths::from_home(home.path());
+        paths.ensure_layout().expect("layout");
+        let store = Arc::new(SqliteProductStore::open(paths.product_db()).expect("open db"));
+
+        let resolver = TaskWorkspaceResolver {
+            product_store: store,
+            active_workspace_fallback: Arc::new(Mutex::new(Some(main_ws.path().to_path_buf()))),
+            subagent_parent_sessions: Arc::new(RwLock::new(HashMap::new())),
+            session_workspace_overrides: SessionWorkspaceOverrides::new(),
+            static_fallback: None,
+            max_read_bytes: DEFAULT_MAX_WORKSPACE_READ_BYTES,
+        };
+
+        let resolved_before = resolver
+            .resolve_workspace(Some("sess-subagent-1"))
+            .expect("resolve main");
+        assert_eq!(
+            resolved_before.root(),
+            std::fs::canonicalize(main_ws.path()).expect("canon main")
+        );
+
+        resolver.register_session_workspace_override(
+            "sess-subagent-1",
+            worktree_ws.path().to_path_buf(),
+        );
+        let resolved_override = resolver
+            .resolve_workspace(Some("sess-subagent-1"))
+            .expect("resolve override");
+        assert_eq!(
+            resolved_override.root(),
+            std::fs::canonicalize(worktree_ws.path()).expect("canon worktree")
+        );
+
+        resolver.unregister_session_workspace_override("sess-subagent-1");
+        let resolved_after = resolver
+            .resolve_workspace(Some("sess-subagent-1"))
+            .expect("resolve restored");
+        assert_eq!(
+            resolved_after.root(),
+            std::fs::canonicalize(main_ws.path()).expect("canon main")
+        );
     }
 }

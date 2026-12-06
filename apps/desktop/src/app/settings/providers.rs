@@ -1,7 +1,8 @@
 use lilia_harness::{
     HarnessError, LiliaHarnessRuntime, LiliaMode, LiliaProfileSpec, LiliaProviderProfile,
     NamedCustomProfile, ProviderConnectionTestResult, WebSearchConfig, WebSearchProviderKind,
-    default_credential_key_for_provider, delete_search_api_key, test_provider_connection,
+    default_credential_key_for_provider, delete_search_api_key, list_provider_models,
+    test_provider_connection,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -61,20 +62,21 @@ impl LiliaDesktopApp {
             let harness = self.harness_arc();
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                let mut credential_key = if !editing_trimmed.is_empty() && trimmed_id == editing_trimmed {
-                    guard
-                        .list_provider_profiles()
-                        .ok()
-                        .and_then(|existing| {
-                            existing
-                                .into_iter()
-                                .find(|p| p.id == editing_trimmed)
-                                .map(|p| p.credential_key)
-                        })
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
+                let mut credential_key =
+                    if !editing_trimmed.is_empty() && trimmed_id == editing_trimmed {
+                        guard
+                            .list_provider_profiles()
+                            .ok()
+                            .and_then(|existing| {
+                                existing
+                                    .into_iter()
+                                    .find(|p| p.id == editing_trimmed)
+                                    .map(|p| p.credential_key)
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                 if credential_key.is_empty() && !api_key_owned.is_empty() {
                     credential_key = default_credential_key_for_provider(&trimmed_id);
                 }
@@ -162,6 +164,7 @@ impl LiliaDesktopApp {
 
     pub(in crate::app) fn clear_provider_draft_fields(store: Store<WorkbenchStore>) {
         let settings = store.settings();
+        let default_if_first = settings.providers().get_untracked().is_empty();
         settings.draft_api_key().set(String::new());
         settings.editing_provider_id().set(String::new());
         settings.draft_provider_id().set(String::new());
@@ -170,10 +173,11 @@ impl LiliaDesktopApp {
             .set(String::from("openai.chat-completions"));
         settings.draft_endpoint().set(String::new());
         settings.draft_model().set(String::new());
-        settings.draft_provider_is_default().set(false);
-        settings
-            .provider_test_state()
-            .set(ProviderTestStatus::Idle);
+        settings.draft_provider_is_default().set(default_if_first);
+        settings.provider_test_state().set(ProviderTestStatus::Idle);
+        settings.provider_models_loading().set(false);
+        settings.discovered_provider_models().set(Vec::new());
+        settings.provider_models_error().set(String::new());
     }
 
     pub fn edit_provider_profile(
@@ -199,12 +203,11 @@ impl LiliaDesktopApp {
         settings.draft_endpoint().set(profile.endpoint);
         settings.draft_model().set(profile.model);
         settings.draft_api_key().set(String::new());
-        settings
-            .draft_provider_is_default()
-            .set(profile.is_default);
-        settings
-            .provider_test_state()
-            .set(ProviderTestStatus::Idle);
+        settings.draft_provider_is_default().set(profile.is_default);
+        settings.provider_test_state().set(ProviderTestStatus::Idle);
+        settings.provider_models_loading().set(false);
+        settings.discovered_provider_models().set(Vec::new());
+        settings.provider_models_error().set(String::new());
         cx.flush_reactive()?;
         Ok(())
     }
@@ -361,10 +364,7 @@ impl LiliaDesktopApp {
                 let msg = match res {
                     Ok(_) => SettingsMsg::ProvidersSynced {
                         payload: Box::new(payload),
-                        toast: Some((
-                            "success",
-                            format!("已从 {env_owned} 导入凭据到钥匙串"),
-                        )),
+                        toast: Some(("success", format!("已从 {env_owned} 导入凭据到钥匙串"))),
                         reset_form: false,
                         error: None,
                     },
@@ -422,17 +422,28 @@ impl LiliaDesktopApp {
                 "http://127.0.0.1:11434/v1",
                 "qwen2.5-coder:7b",
             ),
+            "lmstudio" => (
+                "lmstudio-local",
+                "openai.chat-completions",
+                "http://127.0.0.1:1234/v1",
+                "local-model",
+            ),
             _ => ("custom-provider", "openai.chat-completions", "", ""),
         };
+        let default_if_first = settings.providers().get_untracked().is_empty();
         settings.editing_provider_id().set(String::new());
         settings.draft_provider_id().set(id.to_owned());
         settings.draft_protocol_family().set(protocol.to_owned());
         settings.draft_endpoint().set(endpoint.to_owned());
         settings.draft_model().set(model.to_owned());
         settings.draft_api_key().set(String::new());
-        settings
-            .provider_test_state()
-            .set(ProviderTestStatus::Idle);
+        if default_if_first {
+            settings.draft_provider_is_default().set(true);
+        }
+        settings.provider_test_state().set(ProviderTestStatus::Idle);
+        settings.provider_models_loading().set(false);
+        settings.discovered_provider_models().set(Vec::new());
+        settings.provider_models_error().set(String::new());
         cx.flush_reactive()?;
         Ok(())
     }
@@ -459,6 +470,70 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
+    fn build_draft_provider_profile(
+        &self,
+        store: Store<WorkbenchStore>,
+    ) -> (LiliaProviderProfile, Option<String>, String) {
+        let settings = store.settings();
+        let id = settings
+            .draft_provider_id()
+            .get_untracked()
+            .trim()
+            .to_owned();
+        let protocol_family = settings
+            .draft_protocol_family()
+            .get_untracked()
+            .trim()
+            .to_owned();
+        let endpoint = settings.draft_endpoint().get_untracked().trim().to_owned();
+        let model = settings.draft_model().get_untracked().trim().to_owned();
+        let editing_id = settings.editing_provider_id().get_untracked();
+        let editing_trimmed = editing_id.trim();
+        let credential_key = if !editing_trimmed.is_empty() && id == editing_trimmed {
+            self.harness_read()
+                .list_provider_profiles()
+                .ok()
+                .and_then(|existing| {
+                    existing
+                        .into_iter()
+                        .find(|p| p.id == editing_trimmed)
+                        .map(|p| p.credential_key)
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let api_key = settings.draft_api_key().get_untracked();
+        let secret_override = (!api_key.trim().is_empty()).then(|| api_key.trim().to_owned());
+        let label = if id.is_empty() {
+            String::from("当前配置")
+        } else {
+            id.clone()
+        };
+        let profile = LiliaProviderProfile {
+            id: if id.is_empty() {
+                String::from("draft")
+            } else {
+                id
+            },
+            label: label.clone(),
+            protocol_family: if protocol_family.is_empty() {
+                String::from("openai.chat-completions")
+            } else {
+                protocol_family
+            },
+            endpoint,
+            model: if model.is_empty() {
+                String::from("default")
+            } else {
+                model
+            },
+            credential_key,
+            is_default: false,
+        };
+        (profile, secret_override, label)
+    }
+
     pub(in crate::app) fn start_test_provider_connection(
         &mut self,
         window_id: WindowId,
@@ -481,64 +556,14 @@ impl LiliaDesktopApp {
             let label = found.label.clone();
             (found, None, label)
         } else {
-            let id = settings.draft_provider_id().get_untracked().trim().to_owned();
-            let protocol_family = settings
-                .draft_protocol_family()
-                .get_untracked()
-                .trim()
-                .to_owned();
-            let endpoint = settings.draft_endpoint().get_untracked().trim().to_owned();
-            let model = settings.draft_model().get_untracked().trim().to_owned();
-            let editing_id = settings.editing_provider_id().get_untracked();
-            let editing_trimmed = editing_id.trim();
-            let credential_key = if !editing_trimmed.is_empty() && id == editing_trimmed {
-                self.harness_read()
-                    .list_provider_profiles()
-                    .ok()
-                    .and_then(|existing| {
-                        existing
-                            .into_iter()
-                            .find(|p| p.id == editing_trimmed)
-                            .map(|p| p.credential_key)
-                    })
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let api_key = settings.draft_api_key().get_untracked();
-            let secret_override = (!api_key.trim().is_empty()).then(|| api_key.trim().to_owned());
-            let label = if id.is_empty() {
-                String::from("当前配置")
-            } else {
-                id.clone()
-            };
-            let profile = LiliaProviderProfile {
-                id: if id.is_empty() {
-                    String::from("draft")
-                } else {
-                    id
-                },
-                label: label.clone(),
-                protocol_family: if protocol_family.is_empty() {
-                    String::from("openai.chat-completions")
-                } else {
-                    protocol_family
-                },
-                endpoint,
-                model: if model.is_empty() {
-                    String::from("default")
-                } else {
-                    model
-                },
-                credential_key,
-                is_default: false,
-            };
-            (profile, secret_override, label)
+            self.build_draft_provider_profile(store)
         };
 
         settings
             .provider_test_state()
-            .set(ProviderTestStatus::Testing(format!("正在测试 `{label}` 连接...")));
+            .set(ProviderTestStatus::Testing(format!(
+                "正在测试 `{label}` 连接..."
+            )));
         cx.flush_reactive()?;
 
         let dispatch_ctx = context.clone();
@@ -554,6 +579,83 @@ impl LiliaDesktopApp {
             };
             dispatch_ctx.dispatch(SettingsMsg::ProviderConnectionTested { label, result }.into());
         });
+        Ok(())
+    }
+
+    pub(in crate::app) fn start_fetch_provider_models(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let settings = store.settings();
+        let endpoint = settings.draft_endpoint().get_untracked();
+        let trimmed_endpoint = endpoint.trim();
+        if !(trimmed_endpoint.starts_with("http://") || trimmed_endpoint.starts_with("https://")) {
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "请先填写以 http:// 或 https:// 开头的接口地址",
+            ))));
+        }
+        let (profile, secret_override, _label) = self.build_draft_provider_profile(store);
+        settings.provider_models_loading().set(true);
+        settings.provider_models_error().set(String::new());
+        cx.flush_reactive()?;
+
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            std::thread::spawn(move || {
+                let result = list_provider_models(&profile, secret_override.as_deref())
+                    .map_err(|err| err.to_string());
+                dispatch_ctx.dispatch(SettingsMsg::ProviderModelsLoaded { result }.into());
+            });
+            return Ok(());
+        }
+        let result = list_provider_models(&profile, secret_override.as_deref())
+            .map_err(|err| err.to_string());
+        self.handle_provider_models_loaded(window_id, cx, result)
+    }
+
+    pub(in crate::app) fn handle_provider_models_loaded(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        result: Result<Vec<String>, String>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let settings = store.settings();
+        settings.provider_models_loading().set(false);
+        match result {
+            Ok(models) if models.is_empty() => {
+                settings.discovered_provider_models().set(Vec::new());
+                settings
+                    .provider_models_error()
+                    .set(String::from("服务端未返回可用模型列表，请手动输入模型名称"));
+                self.show_toast(store, "warning", "未发现可用模型，请手动输入模型名称");
+            }
+            Ok(models) => {
+                let count = models.len();
+                if settings.draft_model().get_untracked().trim().is_empty()
+                    && let Some(first) = models.first()
+                {
+                    settings.draft_model().set(first.clone());
+                }
+                settings.discovered_provider_models().set(models);
+                settings.provider_models_error().set(String::new());
+                self.show_toast(store, "success", format!("已获取 {count} 个可用模型"));
+            }
+            Err(err) => {
+                settings.discovered_provider_models().set(Vec::new());
+                settings.provider_models_error().set(err.clone());
+                self.show_toast(store, "warning", format!("获取模型列表失败：{err}"));
+            }
+        }
+        cx.flush_reactive()?;
         Ok(())
     }
 
@@ -667,7 +769,8 @@ impl LiliaDesktopApp {
         })?;
         let trimmed_endpoint = endpoint.trim();
         if !trimmed_endpoint.is_empty()
-            && !(trimmed_endpoint.starts_with("http://") || trimmed_endpoint.starts_with("https://"))
+            && !(trimmed_endpoint.starts_with("http://")
+                || trimmed_endpoint.starts_with("https://"))
         {
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
                 "自定义搜索地址必须以 http:// 或 https:// 开头",
@@ -917,8 +1020,7 @@ impl LiliaDesktopApp {
             let activated = self
                 .harness_write()
                 .activate_custom_profile(&trimmed_name)?;
-            conv.active_mode()
-                .set(activated.mode.as_str().to_owned());
+            conv.active_mode().set(activated.mode.as_str().to_owned());
             let _ = self.sync_runtime_introspection(store);
         }
 

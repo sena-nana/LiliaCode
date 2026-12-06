@@ -8,15 +8,16 @@ use nana_ui::runtime::view::{
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AppContext, Breadcrumb, BreadcrumbItem, BreadcrumbTone,
     CommandPalette, CommandPaletteEvent, CommandPaletteItem, ConfirmDialog, ConfirmIntent,
-    ControlSize, DesktopShell, DialogToggled, DocumentId, Entity, FrameworkError, Icon, IconButton,
-    ImageViewer, ImageViewerContent, ImageViewerEvent, LanguageTag, LayoutBox, LengthSpec,
-    MenuItemMark, MountedView, NodeStyle, OverlayChanged, OverlayClosing, OverlayHost, PanelInsets,
-    PopoverAlignment, PopoverPlacement, PositionSpec, Stack, TITLE_BAR_HEIGHT, ToastStack,
-    ToastTone, WorkspaceModel, WorkspaceMutation,
+    ControlSize, DesktopShell, Dialog, DialogToggled, DocumentId, Entity, FrameworkError, Icon,
+    IconButton, ImageViewer, ImageViewerContent, ImageViewerEvent, LanguageTag, LayoutBox,
+    LengthSpec, MarkdownBlock, MenuItemMark, MountedView, NativeMarkdown, NodeStyle,
+    OverlayChanged, OverlayClosing, OverlayHost, PanelInsets, PopoverAlignment, PopoverPlacement,
+    PositionSpec, ScrollAxes, ScrollView, Stack, TITLE_BAR_HEIGHT, ToastStack, ToastTone,
+    WorkspaceModel, WorkspaceMutation,
 };
 use nana_ui::theme::{ThemeAppearance, space};
 use nana_ui::{
-    ButtonKind, Icon as BuiltinIcon, RegionId, RegionRole, RegionState, WorkspaceLayout,
+    ButtonKind, DialogSize, Icon as BuiltinIcon, RegionId, RegionRole, RegionState, WorkspaceLayout,
 };
 
 pub use crate::messages::{
@@ -25,8 +26,9 @@ pub use crate::messages::{
 };
 use crate::panels::{build_center_stage, build_left_rail};
 use crate::store::{
-    SettingsStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkbenchTab, effective_right_panel,
+    ConversationStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
+    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    effective_right_panel,
 };
 
 const TITLE_BREADCRUMB_WIDTH: f32 = 420.0;
@@ -35,6 +37,8 @@ const TOAST_MAX_HEIGHT: f32 = 360.0;
 const TOAST_STACK_Z_INDEX: i32 = 100;
 const DEFAULT_TOAST_VIEWPORT: (f32, f32) = (1280.0, 800.0);
 const SIDEBAR_WIDTH_PX: f32 = 240.0;
+const DIAGRAM_DIALOG_MAX_HEIGHT_PX: f32 = 560.0;
+const DIAGRAM_DIALOG_MIN_HEIGHT_PX: f32 = 160.0;
 pub(crate) const INSPECTOR_MIN_WIDTH_PX: f32 = 300.0;
 pub(crate) const INSPECTOR_MAX_WIDTH_PX: f32 = 820.0;
 
@@ -97,6 +101,8 @@ pub struct MountedWorkbenchHandles {
     pub confirm_dialog: Entity<ConfirmDialog>,
     pub command_palette: Entity<CommandPalette>,
     pub image_viewer: Entity<ImageViewer>,
+    pub markdown_image_viewer: Entity<ImageViewer>,
+    pub markdown_diagram_dialog: Entity<Dialog>,
     pub targets: crate::target_ids::TargetRegistry,
     pub dispatcher: DesktopDispatcher,
 }
@@ -232,168 +238,204 @@ pub fn mount_workbench_view_with_handles(
     let dispatcher = DesktopDispatcher::new();
     let provide_dispatcher = dispatcher.clone();
 
-    let (mounted, (breadcrumb, shell, toast_stack, confirm_dialog, (command_palette, image_viewer))) =
-        cx.mount_view_root(document, || {
-            provide(provide_targets);
-            provide(provide_dispatcher);
-            let store = store(initial_state);
-            store_slot.set(Some(store));
-            let shell_store = store.shell();
-            let tools_store = store.tools();
+    let (
+        mounted,
+        (
+            breadcrumb,
+            shell,
+            toast_stack,
+            confirm_dialog,
+            (command_palette, image_viewer, markdown_image_viewer, markdown_diagram_dialog),
+        ),
+    ) = cx.mount_view_root(document, || {
+        provide(provide_targets);
+        provide(provide_dispatcher);
+        let store = store(initial_state);
+        store_slot.set(Some(store));
+        let shell_store = store.shell();
+        let conv_store = store.conversation();
+        let tools_store = store.tools();
 
-            let breadcrumb_ref = entity_ref::<Breadcrumb>();
-            let shell_ref = entity_ref::<DesktopShell>();
-            let toast_stack_ref = entity_ref::<ToastStack>();
-            let confirm_ref = entity_ref::<ConfirmDialog>();
-            let palette_ref = entity_ref::<CommandPalette>();
-            let image_viewer_ref = entity_ref::<ImageViewer>();
+        let breadcrumb_ref = entity_ref::<Breadcrumb>();
+        let shell_ref = entity_ref::<DesktopShell>();
+        let toast_stack_ref = entity_ref::<ToastStack>();
+        let confirm_ref = entity_ref::<ConfirmDialog>();
+        let palette_ref = entity_ref::<CommandPalette>();
+        let image_viewer_ref = entity_ref::<ImageViewer>();
+        let markdown_image_viewer_ref = entity_ref::<ImageViewer>();
+        let markdown_diagram_dialog_ref = entity_ref::<Dialog>();
 
-            let sidebar_toggle = widget(
-                IconButton::new(BuiltinIcon::Sidebar, "")
+        let sidebar_toggle = widget(
+            IconButton::new(BuiltinIcon::Sidebar, "")
+                .kind(ButtonKind::Text)
+                .size(ControlSize::Small),
+        )
+        .label(move || {
+            if shell_store.sidebar_visible().get() {
+                Arc::<str>::from("隐藏会话栏")
+            } else {
+                Arc::<str>::from("显示会话栏")
+            }
+        })
+        .tooltip(move || {
+            if shell_store.sidebar_visible().get() {
+                Some(Arc::<str>::from("隐藏会话栏"))
+            } else {
+                Some(Arc::<str>::from("显示会话栏"))
+            }
+        })
+        .on_cx(|_, _: &Activate, cx| {
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                ShellMsg::ToggleSidebar,
+            ));
+        });
+
+        let titlebar_settings = crate::target_ids::bind_target(
+            widget(
+                IconButton::new(tabler::SETTINGS, "设置")
                     .kind(ButtonKind::Text)
-                    .size(ControlSize::Small),
+                    .size(ControlSize::Small)
+                    .with_tooltip("设置 (Ctrl+,)"),
             )
-            .label(move || {
-                if shell_store.sidebar_visible().get() {
-                    Arc::<str>::from("隐藏会话栏")
-                } else {
-                    Arc::<str>::from("显示会话栏")
-                }
-            })
-            .tooltip(move || {
-                if shell_store.sidebar_visible().get() {
-                    Some(Arc::<str>::from("隐藏会话栏"))
-                } else {
-                    Some(Arc::<str>::from("显示会话栏"))
-                }
+            .visible(move || {
+                !shell_store.sidebar_visible().get()
+                    && shell_store.active_tab().get() != WorkbenchTab::Settings
             })
             .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::ToggleSidebar));
-            });
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ShellMsg::SelectTab(WorkbenchTab::Settings),
+                ));
+            }),
+            crate::target_ids::TITLEBAR_SETTINGS,
+        );
 
-            let title_leading = widget(Stack::row(space::XS)).children(sidebar_toggle);
-            let title_center = widget(Breadcrumb::new()).entity_ref(breadcrumb_ref);
+        let title_leading =
+            widget(Stack::row(space::XS)).children((sidebar_toggle, titlebar_settings));
+        let title_center = widget(Breadcrumb::new()).entity_ref(breadcrumb_ref);
 
-            let is_panel_open = move |panel: WorkbenchTab| {
-                shell_store.inspector_visible().get()
-                    && !shell_store.active_tab().get().is_full_page()
-                    && effective_right_panel(store) == panel
-            };
+        let is_panel_open = move |panel: WorkbenchTab| {
+            shell_store.inspector_visible().get()
+                && !shell_store.active_tab().get().is_full_page()
+                && effective_right_panel(store) == panel
+        };
 
-            let diff_toggle = crate::target_ids::bind_target(
+        let diff_toggle = crate::target_ids::bind_target(
+            widget(
+                IconButton::new(tabler::FILE_DIFF, "代码变更")
+                    .kind(ButtonKind::Text)
+                    .size(ControlSize::Small)
+                    .with_tooltip("代码变更"),
+            )
+            .bind(move |button| {
+                button.kind = if is_panel_open(WorkbenchTab::Diff) {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Text
+                };
+            })
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ShellMsg::ToggleRightPanel(WorkbenchTab::Diff),
+                ));
+            }),
+            crate::target_ids::TAB_DIFF,
+        );
+
+        let terminal_toggle = crate::target_ids::bind_target(
+            widget(
+                IconButton::new(tabler::TERMINAL_2, "终端")
+                    .kind(ButtonKind::Text)
+                    .size(ControlSize::Small)
+                    .with_tooltip("终端"),
+            )
+            .bind(move |button| {
+                button.kind = if is_panel_open(WorkbenchTab::Terminal) {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Text
+                };
+            })
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ShellMsg::ToggleRightPanel(WorkbenchTab::Terminal),
+                ));
+            }),
+            crate::target_ids::TAB_TERMINAL,
+        );
+
+        let more_menu = {
+            const MORE_PANELS: [(WorkbenchTab, Icon, &str); 3] = [
+                (WorkbenchTab::Files, tabler::FILES, "工作区文件"),
+                (WorkbenchTab::Subagents, tabler::CPU, "子代理与轨迹"),
+                (WorkbenchTab::Browser, tabler::WORLD, "浏览器"),
+            ];
+            crate::target_ids::bind_target(
                 widget(
-                    IconButton::new(tabler::FILE_DIFF, "代码变更")
-                        .kind(ButtonKind::Text)
-                        .size(ControlSize::Small)
-                        .with_tooltip("代码变更"),
+                    ActionMenu::new()
+                        .trigger_icon(tabler::DOTS, "更多工具")
+                        .bare_trigger(true)
+                        .compact_trigger(true)
+                        .placement(PopoverPlacement::Bottom),
                 )
-                .bind(move |button| {
-                    button.kind = if is_panel_open(WorkbenchTab::Diff) {
-                        ButtonKind::Selected
-                    } else {
-                        ButtonKind::Text
-                    };
-                })
-                .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::ToggleRightPanel(WorkbenchTab::Diff)));
-                }),
-                crate::target_ids::TAB_DIFF,
-            );
-
-            let terminal_toggle = crate::target_ids::bind_target(
-                widget(
-                    IconButton::new(tabler::TERMINAL_2, "终端")
-                        .kind(ButtonKind::Text)
-                        .size(ControlSize::Small)
-                        .with_tooltip("终端"),
-                )
-                .bind(move |button| {
-                    button.kind = if is_panel_open(WorkbenchTab::Terminal) {
-                        ButtonKind::Selected
-                    } else {
-                        ButtonKind::Text
-                    };
-                })
-                .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::ToggleRightPanel(WorkbenchTab::Terminal)));
-                }),
-                crate::target_ids::TAB_TERMINAL,
-            );
-
-            let more_menu = {
-                const MORE_PANELS: [(WorkbenchTab, Icon, &str); 3] = [
-                    (WorkbenchTab::Files, tabler::FILES, "工作区文件"),
-                    (WorkbenchTab::Subagents, tabler::CPU, "子代理与轨迹"),
-                    (WorkbenchTab::Browser, tabler::WORLD, "浏览器"),
-                ];
-                crate::target_ids::bind_target(
-                    widget(
-                        ActionMenu::new()
-                            .trigger_icon(tabler::DOTS, "更多工具")
-                            .bare_trigger(true)
-                            .compact_trigger(true)
-                            .placement(PopoverPlacement::Bottom),
-                    )
-                    .with(|menu| {
-                        for (panel, icon, label) in MORE_PANELS {
-                            menu.add(crate::target_ids::bind_target(
-                                widget(ActionMenuItem::new(label).leading(icon))
-                                    .bind(move |item| {
-                                        item.mark = MenuItemMark::Check(is_panel_open(panel));
-                                    })
-                                    .on_cx(move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::ToggleRightPanel(panel)));
-                                    }),
-                                crate::target_ids::tab_target_id(panel),
-                            ));
-                        }
+                .with(|menu| {
+                    for (panel, icon, label) in MORE_PANELS {
                         menu.add(crate::target_ids::bind_target(
-                            widget(ActionMenuItem::new("切换外观").leading(tabler::SUN))
+                            widget(ActionMenuItem::new(label).leading(icon))
                                 .bind(move |item| {
-                                    let is_dark = shell_store.theme_name().get() == "dark";
-                                    item.label = Arc::from(if is_dark {
-                                        "切换浅色外观"
-                                    } else {
-                                        "切换深色外观"
-                                    });
-                                    item.leading =
-                                        Some(if is_dark { tabler::SUN } else { tabler::MOON });
+                                    item.mark = MenuItemMark::Check(is_panel_open(panel));
                                 })
                                 .on_cx(move |_, _: &Activate, cx| {
-                                    let next = if shell_store.theme_name().get_untracked() == "dark"
-                                    {
-                                        ThemeAppearance::Light
-                                    } else {
-                                        ThemeAppearance::Dark
-                                    };
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::SetTheme(next)));
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ShellMsg::ToggleRightPanel(panel),
+                                    ));
                                 }),
-                            crate::target_ids::THEME_TOGGLE,
+                            crate::target_ids::tab_target_id(panel),
                         ));
-                    }),
-                    crate::target_ids::MORE_PANELS_MENU,
-                )
-            };
-
-            let title_trailing =
-                widget(Stack::row(space::XS).align(nana_ui::runtime::AlignSpec::Center))
-                    .visible(move || !shell_store.active_tab().get().is_full_page())
-                    .children((diff_toggle, terminal_toggle, more_menu));
-
-            let left_rail = build_left_rail(store);
-            let center_stage = build_center_stage(store);
-            let right_rail = crate::panels::build_right_rail(store);
-
-            let mut initial_toast_stack = ToastStack::new().max_visible(3).label("通知");
-            initial_toast_stack.style.layout_mut().z_index = Some(TOAST_STACK_Z_INDEX);
-            place_toast_stack(&mut initial_toast_stack, DEFAULT_TOAST_VIEWPORT);
-            let toast_stack = widget(initial_toast_stack).entity_ref(toast_stack_ref);
-
-            let confirm_dialog = widget(
-                ConfirmDialog::new("", "")
-                    .danger(true)
-                    .cancel_label("取消"),
+                    }
+                    menu.add(crate::target_ids::bind_target(
+                        widget(ActionMenuItem::new("切换外观").leading(tabler::SUN))
+                            .bind(move |item| {
+                                let is_dark = shell_store.theme_name().get() == "dark";
+                                item.label = Arc::from(if is_dark {
+                                    "切换浅色外观"
+                                } else {
+                                    "切换深色外观"
+                                });
+                                item.leading =
+                                    Some(if is_dark { tabler::SUN } else { tabler::MOON });
+                            })
+                            .on_cx(move |_, _: &Activate, cx| {
+                                let next = if shell_store.theme_name().get_untracked() == "dark" {
+                                    ThemeAppearance::Light
+                                } else {
+                                    ThemeAppearance::Dark
+                                };
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::SetTheme(next),
+                                ));
+                            }),
+                        crate::target_ids::THEME_TOGGLE,
+                    ));
+                }),
+                crate::target_ids::MORE_PANELS_MENU,
             )
+        };
+
+        let title_trailing =
+            widget(Stack::row(space::XS).align(nana_ui::runtime::AlignSpec::Center))
+                .visible(move || !shell_store.active_tab().get().is_full_page())
+                .children((diff_toggle, terminal_toggle, more_menu));
+
+        let left_rail = build_left_rail(store);
+        let center_stage = build_center_stage(store);
+        let right_rail = crate::panels::build_right_rail(store);
+
+        let mut initial_toast_stack = ToastStack::new().max_visible(3).label("通知");
+        initial_toast_stack.style.layout_mut().z_index = Some(TOAST_STACK_Z_INDEX);
+        place_toast_stack(&mut initial_toast_stack, DEFAULT_TOAST_VIEWPORT);
+        let toast_stack = widget(initial_toast_stack).entity_ref(toast_stack_ref);
+
+        let confirm_dialog = widget(ConfirmDialog::new("", "").danger(true).cancel_label("取消"))
             .entity_ref(confirm_ref)
             .open(move || shell_store.confirm_open().get())
             .bind(move |dialog| {
@@ -418,181 +460,290 @@ pub fn mount_workbench_view_with_handles(
             ))
             .on_cx(|_, intent: &ConfirmIntent, cx| match intent {
                 ConfirmIntent::Confirm { .. } => {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::ConfirmPendingAction));
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        ShellMsg::ConfirmPendingAction,
+                    ));
                 }
                 ConfirmIntent::Cancel | ConfirmIntent::Secondary => {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::CancelPendingAction));
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        ShellMsg::CancelPendingAction,
+                    ));
                 }
             })
             .on_cx(move |_, toggled: &DialogToggled, cx| {
                 if !toggled.open && shell_store.confirm_open().get_untracked() {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::CancelPendingAction));
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        ShellMsg::CancelPendingAction,
+                    ));
                 }
             });
 
-            let command_palette = crate::target_ids::bind_target(
-                widget(
-                    CommandPalette::new("命令面板", Vec::<CommandPaletteItem>::new())
-                        .placeholder("搜索命令、视图或操作")
-                        .empty_label("没有匹配的命令")
-                        .filtered_items(true),
-                )
-                .entity_ref(palette_ref)
-                .on_cx(|_, ev: &CommandPaletteEvent, cx| match ev {
-                    CommandPaletteEvent::Search(query) => {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::CommandPaletteSearch(query.clone())));
-                    }
-                    CommandPaletteEvent::Select(action) => {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::CommandPaletteSelect(action.clone())));
-                    }
-                    CommandPaletteEvent::Dismiss => {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::CloseCommandPalette));
-                    }
-                    CommandPaletteEvent::Navigate(_) => {}
-                }),
-                crate::target_ids::COMMAND_PALETTE,
-            );
+        let command_palette = crate::target_ids::bind_target(
+            widget(
+                CommandPalette::new("命令面板", Vec::<CommandPaletteItem>::new())
+                    .placeholder("搜索命令、项目、任务、模型或配置")
+                    .empty_label("没有匹配的命令")
+                    .filtered_items(true),
+            )
+            .entity_ref(palette_ref)
+            .on_cx(|_, ev: &CommandPaletteEvent, cx| match ev {
+                CommandPaletteEvent::Search(query) => {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        ShellMsg::CommandPaletteSearch(query.clone()),
+                    ));
+                }
+                CommandPaletteEvent::Select(action) => {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        ShellMsg::CommandPaletteSelect(action.clone()),
+                    ));
+                }
+                CommandPaletteEvent::Dismiss => {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        ShellMsg::CloseCommandPalette,
+                    ));
+                }
+                CommandPaletteEvent::Navigate(_) => {}
+            }),
+            crate::target_ids::COMMAND_PALETTE,
+        );
 
-            let mut shell_style = NodeStyle::default();
+        let mut shell_style = NodeStyle::default();
+        {
+            let layout = shell_style.layout_mut();
+            layout.flex_grow = Some(1.0);
+            layout.flex_shrink = Some(1.0);
+            layout.min_height = Some(LengthSpec::Px(0.0));
+            layout.min_width = Some(LengthSpec::Px(0.0));
+        }
+
+        let image_viewer = crate::target_ids::bind_target(
+            widget(ImageViewer::new(ImageViewerContent::None).close_label("关闭预览"))
+                .entity_ref(image_viewer_ref)
+                .bind(move |viewer| {
+                    let slot = tools_store.browser_viewport_slot().get();
+                    let size = tools_store.browser_viewport_size().get();
+                    let tabs = tools_store.browser_tabs().get();
+                    let active_key = tools_store.active_browser_tab_key().get();
+                    let active = tabs
+                        .iter()
+                        .find(|t| t.key == active_key)
+                        .or_else(|| tabs.first());
+                    viewer.content = if slot.is_empty() {
+                        ImageViewerContent::None
+                    } else {
+                        ImageViewerContent::host_texture(slot.as_str())
+                    };
+                    viewer.intrinsic_size = size.map(|[w, h]| (w, h));
+                    viewer.name = active.map(|t| {
+                        Arc::from(if t.title.trim().is_empty() {
+                            "网页截图"
+                        } else {
+                            t.title.as_str()
+                        })
+                    });
+                    viewer.metadata = active.and_then(|t| {
+                        (!t.safe_url.trim().is_empty()).then(|| Arc::from(t.safe_url.as_str()))
+                    });
+                })
+                .on_cx(|_, ev: &ImageViewerEvent, cx| match ev {
+                    ImageViewerEvent::Close | ImageViewerEvent::Outside => {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            TerminalBrowserMsg::CloseBrowserImagePreview,
+                        ));
+                    }
+                    ImageViewerEvent::Interaction
+                    | ImageViewerEvent::Previous
+                    | ImageViewerEvent::Next => {}
+                }),
+            crate::target_ids::BROWSER_IMAGE_VIEWER,
+        );
+
+        let markdown_image_viewer = crate::target_ids::bind_target(
+            widget(ImageViewer::new(ImageViewerContent::None).close_label("关闭预览"))
+                .entity_ref(markdown_image_viewer_ref)
+                .bind(move |viewer| {
+                    let slot = conv_store.markdown_lightbox_slot().get();
+                    let size = conv_store.markdown_lightbox_size().get();
+                    let title = conv_store.markdown_lightbox_title().get();
+                    viewer.content = if slot.is_empty() {
+                        ImageViewerContent::None
+                    } else {
+                        ImageViewerContent::host_texture(slot.as_str())
+                    };
+                    viewer.intrinsic_size = size;
+                    viewer.name = Some(Arc::from(if title.trim().is_empty() {
+                        "图片预览"
+                    } else {
+                        title.as_str()
+                    }));
+                    viewer.metadata = None;
+                })
+                .on_cx(|_, ev: &ImageViewerEvent, cx| match ev {
+                    ImageViewerEvent::Close | ImageViewerEvent::Outside => {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ConversationMsg::CloseMarkdownLightbox,
+                        ));
+                    }
+                    ImageViewerEvent::Interaction
+                    | ImageViewerEvent::Previous
+                    | ImageViewerEvent::Next => {}
+                }),
+            crate::target_ids::MARKDOWN_IMAGE_VIEWER,
+        );
+
+        let markdown_diagram_body = {
+            let mut md_style = NodeStyle::default();
             {
-                let layout = shell_style.layout_mut();
-                layout.flex_grow = Some(1.0);
-                layout.flex_shrink = Some(1.0);
-                layout.min_height = Some(LengthSpec::Px(0.0));
+                let layout = md_style.layout_mut();
+                layout.width = Some(LengthSpec::Fill);
                 layout.min_width = Some(LengthSpec::Px(0.0));
             }
-
-            let image_viewer = crate::target_ids::bind_target(
-                widget(ImageViewer::new(ImageViewerContent::None).close_label("关闭预览"))
-                    .entity_ref(image_viewer_ref)
-                    .bind(move |viewer| {
-                        let slot = tools_store.browser_viewport_slot().get();
-                        let size = tools_store.browser_viewport_size().get();
-                        let tabs = tools_store.browser_tabs().get();
-                        let active_key = tools_store.active_browser_tab_key().get();
-                        let active = tabs
-                            .iter()
-                            .find(|t| t.key == active_key)
-                            .or_else(|| tabs.first());
-                        viewer.content = if slot.is_empty() {
-                            ImageViewerContent::None
-                        } else {
-                            ImageViewerContent::host_texture(slot.as_str())
-                        };
-                        viewer.intrinsic_size = size;
-                        viewer.name = active.map(|t| {
-                            Arc::from(if t.title.trim().is_empty() {
-                                "网页截图"
-                            } else {
-                                t.title.as_str()
-                            })
-                        });
-                        viewer.metadata = active.and_then(|t| {
-                            (!t.safe_url.trim().is_empty())
-                                .then(|| Arc::from(t.safe_url.as_str()))
-                        });
-                    })
-                    .on_cx(|_, ev: &ImageViewerEvent, cx| match ev {
-                        ImageViewerEvent::Close | ImageViewerEvent::Outside => {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                TerminalBrowserMsg::CloseBrowserImagePreview,
-                            ));
-                        }
-                        ImageViewerEvent::Interaction
-                        | ImageViewerEvent::Previous
-                        | ImageViewerEvent::Next => {}
+            let mut last_mermaid = String::new();
+            widget(
+                ScrollView::new(ScrollAxes::Both)
+                    .label("图表预览")
+                    .with_layout(|layout| {
+                        layout.width = Some(LengthSpec::Fill);
+                        layout.max_height = Some(LengthSpec::Px(DIAGRAM_DIALOG_MAX_HEIGHT_PX));
+                        layout.min_width = Some(LengthSpec::Px(0.0));
+                        layout.min_height = Some(LengthSpec::Px(DIAGRAM_DIALOG_MIN_HEIGHT_PX));
                     }),
-                crate::target_ids::BROWSER_IMAGE_VIEWER,
-            );
-
-            let shell = widget(
-                DesktopShell::from_model(initial_model)
-                    .title("LiliaCode")
-                    .title_center_width(TITLE_BREADCRUMB_WIDTH)
-                    .title_window_controls(false)
-                    .workspace_corners(initial_workspace_corners)
-                    .style(shell_style),
             )
-            .entity_ref(shell_ref)
-            .bind(move |shell| {
-                let sidebar_visible = shell_store.sidebar_visible().get();
-                let inspector_visible = shell_store.inspector_visible().get()
-                    && !shell_store.active_tab().get().is_full_page();
-                let inspector_width = (shell_store.inspector_width_px().get() as f32)
-                    .clamp(INSPECTOR_MIN_WIDTH_PX, INSPECTOR_MAX_WIDTH_PX);
-                shell.workspace_corners = shell_store
-                    .appearance_settings()
-                    .get()
-                    .workspace_corners_enabled();
-
-                let current_sidebar_visible = shell
-                    .model
-                    .layout()
-                    .region(&RegionId::Resources)
-                    .is_some_and(|r| !r.hidden_value());
-                if current_sidebar_visible != sidebar_visible {
-                    shell.model.update(
-                        WorkspaceMutation::SetRegionVisible(RegionId::Resources, sidebar_visible),
-                        Duration::ZERO,
-                    );
-                }
-
-                let current_inspector_visible = shell
-                    .model
-                    .layout()
-                    .region(&RegionId::Inspector)
-                    .is_some_and(|r| !r.hidden_value());
-                if current_inspector_visible != inspector_visible {
-                    shell.model.update(
-                        WorkspaceMutation::SetRegionVisible(
-                            RegionId::Inspector,
-                            inspector_visible,
-                        ),
-                        Duration::ZERO,
-                    );
-                }
-
-                let current_inspector_width = shell
-                    .model
-                    .layout()
-                    .region(&RegionId::Inspector)
-                    .and_then(|r| r.size_value())
-                    .unwrap_or(inspector_width);
-                if (current_inspector_width - inspector_width).abs() > 0.5 {
-                    shell.model.update(
-                        WorkspaceMutation::SetRegionSize(RegionId::Inspector, inspector_width),
-                        Duration::ZERO,
-                    );
-                }
-            })
-            .title_leading(title_leading)
-            .title_center(title_center)
-            .title_trailing(title_trailing)
-            .navigation(left_rail)
-            .primary(center_stage)
-            .inspector(right_rail)
-            .overlay(confirm_dialog)
-            .overlay(command_palette)
-            .overlay(image_viewer);
-
-            let root = widget(
-                Stack::fill_column(0.0).with_layout(|layout| {
-                    layout.position = PositionSpec::Relative;
+            .children(
+                widget(NativeMarkdown::new().style(md_style)).bind(move |md| {
+                    let next = conv_store.markdown_lightbox_mermaid().get();
+                    if next != last_mermaid {
+                        *md = if next.trim().is_empty() {
+                            NativeMarkdown::new().style(md.style.clone())
+                        } else {
+                            NativeMarkdown::from_blocks([MarkdownBlock::Mermaid(next.clone())])
+                                .style(md.style.clone())
+                        };
+                        last_mermaid = next;
+                    }
                 }),
             )
-            .children((shell, toast_stack));
+        };
 
-            with_refs(
-                root,
+        let markdown_diagram_dialog = crate::target_ids::bind_target(
+            widget(Dialog::new("图表预览").size(DialogSize::Wide))
+                .entity_ref(markdown_diagram_dialog_ref)
+                .open(move || {
+                    conv_store.markdown_lightbox_open().get()
+                        && !conv_store.markdown_lightbox_mermaid().get().is_empty()
+                })
+                .body(markdown_diagram_body)
+                .footer(
+                    widget(Stack::row(space::XS)).children(
+                        button("关闭")
+                            .kind(ButtonKind::Subtle)
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ConversationMsg::CloseMarkdownLightbox,
+                                ));
+                            }),
+                    ),
+                )
+                .on_cx(move |_, toggled: &DialogToggled, cx| {
+                    if !toggled.open && conv_store.markdown_lightbox_open().get_untracked() {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ConversationMsg::MarkMarkdownLightboxClosed,
+                        ));
+                    }
+                }),
+            crate::target_ids::MARKDOWN_DIAGRAM_DIALOG,
+        );
+
+        let shell = widget(
+            DesktopShell::from_model(initial_model)
+                .title("LiliaCode")
+                .title_center_width(TITLE_BREADCRUMB_WIDTH)
+                .title_window_controls(false)
+                .workspace_corners(initial_workspace_corners)
+                .style(shell_style),
+        )
+        .entity_ref(shell_ref)
+        .bind(move |shell| {
+            let sidebar_visible = shell_store.sidebar_visible().get();
+            let inspector_visible = shell_store.inspector_visible().get()
+                && !shell_store.active_tab().get().is_full_page();
+            let inspector_width = (shell_store.inspector_width_px().get() as f32)
+                .clamp(INSPECTOR_MIN_WIDTH_PX, INSPECTOR_MAX_WIDTH_PX);
+            shell.workspace_corners = shell_store
+                .appearance_settings()
+                .get()
+                .workspace_corners_enabled();
+
+            let current_sidebar_visible = shell
+                .model
+                .layout()
+                .region(&RegionId::Resources)
+                .is_some_and(|r| !r.hidden_value());
+            if current_sidebar_visible != sidebar_visible {
+                shell.model.update(
+                    WorkspaceMutation::SetRegionVisible(RegionId::Resources, sidebar_visible),
+                    Duration::ZERO,
+                );
+            }
+
+            let current_inspector_visible = shell
+                .model
+                .layout()
+                .region(&RegionId::Inspector)
+                .is_some_and(|r| !r.hidden_value());
+            if current_inspector_visible != inspector_visible {
+                shell.model.update(
+                    WorkspaceMutation::SetRegionVisible(RegionId::Inspector, inspector_visible),
+                    Duration::ZERO,
+                );
+            }
+
+            let current_inspector_width = shell
+                .model
+                .layout()
+                .region(&RegionId::Inspector)
+                .and_then(|r| r.size_value())
+                .unwrap_or(inspector_width);
+            if (current_inspector_width - inspector_width).abs() > 0.5 {
+                shell.model.update(
+                    WorkspaceMutation::SetRegionSize(RegionId::Inspector, inspector_width),
+                    Duration::ZERO,
+                );
+            }
+        })
+        .title_leading(title_leading)
+        .title_center(title_center)
+        .title_trailing(title_trailing)
+        .navigation(left_rail)
+        .primary(center_stage)
+        .inspector(right_rail)
+        .overlay(confirm_dialog)
+        .overlay(command_palette)
+        .overlay(image_viewer)
+        .overlay(markdown_image_viewer)
+        .overlay(markdown_diagram_dialog);
+
+        let root = widget(Stack::fill_column(0.0).with_layout(|layout| {
+            layout.position = PositionSpec::Relative;
+        }))
+        .children((shell, toast_stack));
+
+        with_refs(
+            root,
+            (
+                breadcrumb_ref,
+                shell_ref,
+                toast_stack_ref,
+                confirm_ref,
                 (
-                    breadcrumb_ref,
-                    shell_ref,
-                    toast_stack_ref,
-                    confirm_ref,
-                    (palette_ref, image_viewer_ref),
+                    palette_ref,
+                    image_viewer_ref,
+                    markdown_image_viewer_ref,
+                    markdown_diagram_dialog_ref,
                 ),
-            )
-        })?;
+            ),
+        )
+    })?;
 
     let store = store_slot.get().expect("workbench store initialized");
     cx.flush_reactive()?;
@@ -600,9 +751,12 @@ pub fn mount_workbench_view_with_handles(
         let overlay_host = Entity::<OverlayHost>::from_stable_id(overlay_id);
         let palette_id = command_palette.stable_id();
         let image_viewer_id = image_viewer.stable_id();
+        let markdown_image_viewer_id = markdown_image_viewer.stable_id();
         cx.on(overlay_host, move |_, closing: &OverlayClosing, view_cx| {
             if closing.root == palette_id && store.shell().command_palette_open().get_untracked() {
-                view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::MarkCommandPaletteClosed));
+                view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ShellMsg::MarkCommandPaletteClosed,
+                ));
             }
             if closing.root == image_viewer_id
                 && store.tools().browser_image_preview_open().get_untracked()
@@ -611,18 +765,45 @@ pub fn mount_workbench_view_with_handles(
                     TerminalBrowserMsg::MarkBrowserImagePreviewClosed,
                 ));
             }
+            if closing.root == markdown_image_viewer_id
+                && store
+                    .conversation()
+                    .markdown_lightbox_open()
+                    .get_untracked()
+            {
+                view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ConversationMsg::MarkMarkdownLightboxClosed,
+                ));
+            }
         })?;
         cx.on(overlay_host, move |_, changed: &OverlayChanged, view_cx| {
             if changed.active != Some(palette_id)
                 && store.shell().command_palette_open().get_untracked()
             {
-                view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::MarkCommandPaletteClosed));
+                view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ShellMsg::MarkCommandPaletteClosed,
+                ));
             }
             if changed.active != Some(image_viewer_id)
                 && store.tools().browser_image_preview_open().get_untracked()
             {
                 view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                     TerminalBrowserMsg::MarkBrowserImagePreviewClosed,
+                ));
+            }
+            if changed.active != Some(markdown_image_viewer_id)
+                && store
+                    .conversation()
+                    .markdown_lightbox_open()
+                    .get_untracked()
+                && store
+                    .conversation()
+                    .markdown_lightbox_mermaid()
+                    .get_untracked()
+                    .is_empty()
+            {
+                view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ConversationMsg::MarkMarkdownLightboxClosed,
                 ));
             }
         })?;
@@ -638,6 +819,8 @@ pub fn mount_workbench_view_with_handles(
         confirm_dialog,
         command_palette,
         image_viewer,
+        markdown_image_viewer,
+        markdown_diagram_dialog,
         targets,
         dispatcher,
     })

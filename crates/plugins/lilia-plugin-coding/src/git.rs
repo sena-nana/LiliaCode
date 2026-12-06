@@ -1,5 +1,6 @@
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 use lilia_plugin_workspace::{WorkspaceError, WorkspaceSandbox};
@@ -44,11 +45,27 @@ pub struct WorktreeInfo {
     pub is_prunable: bool,
 }
 
+/// Result of creating an isolated git worktree via [`git_worktree_add`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitWorktreeCreated {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    pub head_commit: String,
+}
+
 /// Result of creating a git commit inside a workspace repository.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitCommitResult {
     pub commit_hash: String,
     pub summary: String,
+}
+
+/// Summary of a local git branch returned by [`git_list_branches`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchInfo {
+    pub name: String,
+    pub is_current: bool,
+    pub upstream: Option<String>,
 }
 
 struct BoundedProcessOutput {
@@ -216,6 +233,105 @@ pub fn git_worktree_list(sandbox: &WorkspaceSandbox) -> Result<Vec<WorktreeInfo>
 
     let text = String::from_utf8_lossy(&output.stdout);
     Ok(parse_worktree_porcelain(&text))
+}
+
+/// Creates a new isolated git worktree at `worktree_path` from `HEAD`.
+///
+/// When `branch_name` is `Some(name)`, creates and checks out a new branch (`git worktree add -b`).
+/// When `branch_name` is `None`, creates a detached `HEAD` worktree (`git worktree add --detach`).
+pub fn git_worktree_add(
+    sandbox: &WorkspaceSandbox,
+    worktree_path: &Path,
+    branch_name: Option<&str>,
+) -> Result<GitWorktreeCreated, CodingError> {
+    ensure_git_repo(sandbox)?;
+    let clean_path = resolve_worktree_path(sandbox, worktree_path)?;
+    if let Ok(canon) = std::fs::canonicalize(&clean_path)
+        && canon == sandbox.root()
+    {
+        return Err(CodingError::InvalidInput(
+            "worktree path cannot be the main workspace root".into(),
+        ));
+    }
+    let validated_branch = match branch_name {
+        Some(raw) => Some(validate_branch_name(raw)?),
+        None => None,
+    };
+
+    if let Some(parent) = clean_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut args: Vec<OsString> = vec![OsString::from("worktree"), OsString::from("add")];
+    let cmd_label = if let Some(ref branch) = validated_branch {
+        args.push(OsString::from("-b"));
+        args.push(OsString::from(branch));
+        args.push(clean_path.as_os_str().to_os_string());
+        args.push(OsString::from("HEAD"));
+        format!("git worktree add -b {branch} {}", clean_path.display())
+    } else {
+        args.push(OsString::from("--detach"));
+        args.push(clean_path.as_os_str().to_os_string());
+        args.push(OsString::from("HEAD"));
+        format!("git worktree add --detach {}", clean_path.display())
+    };
+
+    let output = run_git_bounded_os(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+    check_git_success(&output, &cmd_label)?;
+
+    let wt_sandbox = WorkspaceSandbox::new(&clean_path)?;
+    let head = run_git_bounded(&wt_sandbox, &["rev-parse", "HEAD"], 1024)?;
+    check_git_success(&head, "git rev-parse HEAD")?;
+    let head_commit = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+
+    Ok(GitWorktreeCreated {
+        path: clean_path,
+        branch: validated_branch,
+        head_commit,
+    })
+}
+
+/// Removes a linked git worktree at `worktree_path` and runs `git worktree prune` safely.
+pub fn git_worktree_remove(
+    sandbox: &WorkspaceSandbox,
+    worktree_path: &Path,
+    force: bool,
+) -> Result<(), CodingError> {
+    ensure_git_repo(sandbox)?;
+    let clean_path = resolve_worktree_path(sandbox, worktree_path)?;
+
+    if let Ok(canon) = std::fs::canonicalize(&clean_path)
+        && canon == sandbox.root()
+    {
+        return Err(CodingError::InvalidInput(
+            "cannot remove the main workspace worktree".into(),
+        ));
+    }
+
+    let mut args: Vec<OsString> = vec![OsString::from("worktree"), OsString::from("remove")];
+    if force {
+        args.push(OsString::from("--force"));
+    }
+    args.push(clean_path.as_os_str().to_os_string());
+
+    let cmd_label = if force {
+        format!("git worktree remove --force {}", clean_path.display())
+    } else {
+        format!("git worktree remove {}", clean_path.display())
+    };
+
+    let output = run_git_bounded_os(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+    check_git_success(&output, &cmd_label)?;
+
+    // Prune any stale worktree administrative metadata without failing removal.
+    let _ = run_git_bounded(
+        sandbox,
+        &["worktree", "prune"],
+        DEFAULT_MAX_GIT_OUTPUT_BYTES,
+    );
+    Ok(())
 }
 
 /// Collects a bounded unified diff for staged (index vs `HEAD`) changes.
@@ -404,6 +520,178 @@ pub fn git_commit(
     })
 }
 
+/// Stages all working-tree changes (modified, deleted, and untracked) inside `sandbox` (`git add -A`).
+pub fn git_stage_all(sandbox: &WorkspaceSandbox) -> Result<GitStatusSnapshot, CodingError> {
+    ensure_git_repo(sandbox)?;
+    let output = run_git_bounded(sandbox, &["add", "-A"], DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+    check_git_success(&output, "git add -A")?;
+    git_status(sandbox)
+}
+
+/// Unstages all staged changes inside `sandbox` (`git reset HEAD`, or `git rm -r --cached .` on unborn HEAD).
+pub fn git_unstage_all(sandbox: &WorkspaceSandbox) -> Result<GitStatusSnapshot, CodingError> {
+    ensure_git_repo(sandbox)?;
+    let has_head = run_git_bounded(sandbox, &["rev-parse", "--verify", "--quiet", "HEAD"], 4096)?
+        .status
+        .success();
+    if has_head {
+        let output = run_git_bounded(sandbox, &["reset", "HEAD"], DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+        check_git_success(&output, "git reset HEAD")?;
+    } else {
+        let status = git_status(sandbox)?;
+        if !status.staged.is_empty() {
+            let output = run_git_bounded(
+                sandbox,
+                &["rm", "-r", "--cached", "--", "."],
+                DEFAULT_MAX_GIT_OUTPUT_BYTES,
+            )?;
+            check_git_success(&output, "git rm -r --cached -- .")?;
+        }
+    }
+    git_status(sandbox)
+}
+
+/// Lists local git branches in `sandbox` with current-branch and upstream tracking metadata.
+pub fn git_list_branches(sandbox: &WorkspaceSandbox) -> Result<Vec<GitBranchInfo>, CodingError> {
+    if !is_inside_work_tree(sandbox)? {
+        return Ok(Vec::new());
+    }
+    let output = run_git_bounded(
+        sandbox,
+        &[
+            "for-each-ref",
+            "--format=%(HEAD)\t%(refname:short)\t%(upstream:short)",
+            "refs/heads",
+        ],
+        DEFAULT_MAX_GIT_OUTPUT_BYTES,
+    )?;
+    check_git_success(&output, "git for-each-ref refs/heads")?;
+    if output.stdout_truncated {
+        return Err(CodingError::OutputTooLarge {
+            limit: DEFAULT_MAX_GIT_OUTPUT_BYTES,
+        });
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut branches = Vec::new();
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, '\t');
+        let head = parts.next().unwrap_or_default().trim();
+        let name = parts.next().unwrap_or_default().trim();
+        let upstream = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if !name.is_empty() {
+            branches.push(GitBranchInfo {
+                name: name.to_owned(),
+                is_current: head == "*",
+                upstream,
+            });
+        }
+    }
+    Ok(branches)
+}
+
+/// Checks out an existing local branch (`create == false`) or creates and switches to a new branch
+/// (`create == true`) inside `sandbox`.
+pub fn git_checkout_branch(
+    sandbox: &WorkspaceSandbox,
+    branch: &str,
+    create: bool,
+) -> Result<GitStatusSnapshot, CodingError> {
+    ensure_git_repo(sandbox)?;
+    let trimmed = validate_branch_name(branch)?;
+    let (args, label): (Vec<&str>, String) = if create {
+        (
+            vec!["checkout", "-b", trimmed.as_str()],
+            format!("git checkout -b {trimmed}"),
+        )
+    } else {
+        (
+            vec!["checkout", trimmed.as_str()],
+            format!("git checkout {trimmed}"),
+        )
+    };
+    let output = run_git_bounded(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+    check_git_success(&output, &label)?;
+    git_status(sandbox)
+}
+
+fn validate_branch_name(branch: &str) -> Result<String, CodingError> {
+    let trimmed = branch.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(CodingError::InvalidInput(format!(
+            "invalid git branch name `{branch}`"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn resolve_worktree_path(
+    sandbox: &WorkspaceSandbox,
+    worktree_path: &Path,
+) -> Result<PathBuf, CodingError> {
+    let raw = worktree_path.as_os_str();
+    if raw.is_empty() {
+        return Err(CodingError::InvalidInput(
+            "worktree path must not be empty".into(),
+        ));
+    }
+    if let Some(raw_str) = worktree_path.to_str() {
+        let trimmed = raw_str.trim();
+        if trimmed.is_empty() || raw_str.contains('\0') {
+            return Err(CodingError::InvalidInput(
+                "worktree path must be non-empty without null bytes".into(),
+            ));
+        }
+        if trimmed.starts_with('-') {
+            return Err(CodingError::InvalidInput(format!(
+                "worktree path must not start with `-`: `{raw_str}`"
+            )));
+        }
+    }
+    let resolved = if worktree_path.is_relative() {
+        sandbox.root().join(worktree_path)
+    } else {
+        worktree_path.to_path_buf()
+    };
+    let clean = strip_windows_verbatim_prefix(&resolved);
+    if clean
+        .to_str()
+        .is_some_and(|s| s.trim_start().starts_with('-'))
+    {
+        return Err(CodingError::InvalidInput(format!(
+            "worktree path must not start with `-`: `{}`",
+            clean.display()
+        )));
+    }
+    Ok(clean)
+}
+
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = path.to_str() {
+            if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 fn git_diff_with_args(
     sandbox: &WorkspaceSandbox,
     args: &[&str],
@@ -541,7 +829,11 @@ fn normalize_sandbox_git_path(
     Ok(rel.to_owned())
 }
 
-fn git_command(sandbox: &WorkspaceSandbox, args: &[&str]) -> Command {
+fn git_command<I, S>(sandbox: &WorkspaceSandbox, args: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let mut command = Command::new("git");
     command
         .current_dir(sandbox.root())
@@ -633,6 +925,18 @@ fn run_git_bounded(
     args: &[&str],
     max_stdout_bytes: usize,
 ) -> Result<BoundedProcessOutput, CodingError> {
+    run_git_bounded_os(sandbox, args, max_stdout_bytes)
+}
+
+fn run_git_bounded_os<I, S>(
+    sandbox: &WorkspaceSandbox,
+    args: I,
+    max_stdout_bytes: usize,
+) -> Result<BoundedProcessOutput, CodingError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     const MAX_STDERR_BYTES: usize = 64 * 1024;
 
     let mut command = git_command(sandbox, args);

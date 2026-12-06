@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::WorkbenchTab;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceLayoutPrefs {
     #[serde(default = "default_true")]
     pub sidebar_visible: bool,
@@ -15,10 +15,34 @@ pub struct WorkspaceLayoutPrefs {
     pub inspector_visible: bool,
     #[serde(default)]
     pub diff_split_layout: bool,
+    #[serde(default)]
+    pub active_project_id: String,
+    #[serde(default)]
+    pub active_task_id: String,
+    #[serde(default)]
+    pub active_right_panel: String,
+    #[serde(default)]
+    pub inspector_width_px: Option<u32>,
+    #[serde(default)]
+    pub active_mode: String,
+    #[serde(default)]
+    pub collapsed_project_ids: Vec<String>,
+    #[serde(default)]
+    pub pinned_task_ids: Vec<String>,
+    #[serde(default)]
+    pub archived_task_ids: Vec<String>,
+    #[serde(default = "default_task_sort_mode")]
+    pub task_sort_mode: String,
+    #[serde(default)]
+    pub close_to_tray: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_task_sort_mode() -> String {
+    String::from("recent")
 }
 
 impl Default for WorkspaceLayoutPrefs {
@@ -27,6 +51,16 @@ impl Default for WorkspaceLayoutPrefs {
             sidebar_visible: true,
             inspector_visible: false,
             diff_split_layout: false,
+            active_project_id: String::new(),
+            active_task_id: String::new(),
+            active_right_panel: String::new(),
+            inspector_width_px: None,
+            active_mode: String::new(),
+            collapsed_project_ids: Vec::new(),
+            pinned_task_ids: Vec::new(),
+            archived_task_ids: Vec::new(),
+            task_sort_mode: default_task_sort_mode(),
+            close_to_tray: false,
         }
     }
 }
@@ -59,6 +93,7 @@ pub struct TaskRow {
     pub project_id: String,
     pub title: String,
     pub status: String,
+    pub updated_at_ms: i64,
 }
 
 impl TaskRow {
@@ -72,6 +107,7 @@ impl TaskRow {
                 .unwrap_or_default(),
             title: task.title.clone(),
             status: task_status_label(task.status).to_owned(),
+            updated_at_ms: task.updated_at.max(task.created_at),
         }
     }
 }
@@ -122,6 +158,11 @@ pub struct ShellStore {
     pub sidebar_visible: bool,
     pub sidebar_search: String,
     pub collapsed_project_ids: Vec<String>,
+    pub pinned_task_ids: Vec<String>,
+    pub archived_task_ids: Vec<String>,
+    pub archived_section_expanded: bool,
+    pub task_sort_mode: String,
+    pub close_to_tray: bool,
     pub diff_split_layout: bool,
     pub inspector_visible: bool,
     pub active_right_panel: WorkbenchTab,
@@ -150,6 +191,7 @@ pub struct ShellStore {
     pub remote_pc_name: String,
     pub remote_pairing_uri: String,
     pub remote_devices: Vec<RemoteDeviceRow>,
+    pub providers_initialized: bool,
 }
 
 impl ShellStore {
@@ -161,6 +203,11 @@ impl ShellStore {
             sidebar_visible: true,
             sidebar_search: String::new(),
             collapsed_project_ids: Vec::new(),
+            pinned_task_ids: Vec::new(),
+            archived_task_ids: Vec::new(),
+            archived_section_expanded: false,
+            task_sort_mode: default_task_sort_mode(),
+            close_to_tray: false,
             diff_split_layout: false,
             inspector_visible: false,
             active_right_panel: WorkbenchTab::Diff,
@@ -189,6 +236,7 @@ impl ShellStore {
             remote_pc_name: String::from("Lilia PC"),
             remote_pairing_uri: String::new(),
             remote_devices: Vec::new(),
+            providers_initialized: false,
         }
     }
 }

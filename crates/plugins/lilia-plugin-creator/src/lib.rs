@@ -647,6 +647,7 @@ mod tests {
             turn_id: "turn-1".into(),
             provider_id: CONTEXT_PROVIDER_ID.to_owned(),
             input: Value::Null,
+            query: None,
         };
         let ctx_res = run_single_task(
             &mut ctx_runner,
@@ -661,6 +662,10 @@ mod tests {
             serde_json::from_value(ctx_res.output.expect("ctx output"))
                 .expect("decode ContextProviderResult");
         assert_eq!(provider_res.provider_id, CONTEXT_PROVIDER_ID);
+        assert_eq!(
+            provider_res.placement,
+            mutsuki_agent_contracts::ContextInjectionPlacement::Prefix
+        );
         assert!(provider_res.summary.contains("lilia.harness.root"));
         assert!(provider_res.summary.contains("runner-plugin"));
 
@@ -674,6 +679,10 @@ mod tests {
                 .expect("decode items");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].provenance.source_kind, CONTEXT_SOURCE_PROVIDER);
+        assert_eq!(
+            items[0].placement,
+            mutsuki_agent_contracts::ContextInjectionPlacement::Prefix
+        );
     }
 
     #[test]

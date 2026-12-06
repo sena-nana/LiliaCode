@@ -835,6 +835,12 @@ fn search_duckduckgo(
             message: format!("HTTP {}", status.as_u16()),
         });
     }
+    if status.as_u16() == 202 || html.contains("anomaly-modal") || html.contains("challenge-form") {
+        return Err(WebError::ProviderError {
+            provider: "duckduckgo".into(),
+            message: "DuckDuckGo returned a bot-check interstitial page".into(),
+        });
+    }
     let results = parse_duckduckgo_html(&html, max_results);
     Ok(WebSearchResponse {
         query: query.to_owned(),
@@ -843,19 +849,33 @@ fn search_duckduckgo(
     })
 }
 
-/// Parses DuckDuckGo HTML search result blocks (`result__a` and `result__snippet`).
+/// Parses DuckDuckGo HTML search result blocks (`result__a` / `result__snippet`, with
+/// fallback support for DuckDuckGo Lite `result-link` / `result-snippet`).
 pub fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<WebSearchHit> {
+    let primary = parse_ddg_marker_blocks(html, max_results, "result__a", "result__snippet");
+    if !primary.is_empty() {
+        return primary;
+    }
+    parse_ddg_marker_blocks(html, max_results, "result-link", "result-snippet")
+}
+
+fn parse_ddg_marker_blocks(
+    html: &str,
+    max_results: usize,
+    anchor_marker: &str,
+    snippet_marker: &str,
+) -> Vec<WebSearchHit> {
     let mut results = Vec::new();
     let mut cursor = 0usize;
 
     while results.len() < max_results && cursor < html.len() {
-        let Some(rel_anchor) = html[cursor..].find("result__a") else {
+        let Some(rel_anchor) = html[cursor..].find(anchor_marker) else {
             break;
         };
         let marker_pos = cursor + rel_anchor;
         // Walk backwards to find `<a` opening tag
         let Some(tag_start) = html[..marker_pos].rfind("<a") else {
-            cursor = marker_pos + "result__a".len();
+            cursor = marker_pos + anchor_marker.len();
             continue;
         };
         let Some(open_end_rel) = html[tag_start..].find('>') else {
@@ -882,13 +902,13 @@ pub fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<WebSearchHit
             continue;
         }
 
-        // Look ahead (bounded to next result__a) for `result__snippet`
+        // Look ahead (bounded to next result anchor) for snippet
         let next_boundary = html[cursor..]
-            .find("result__a")
+            .find(anchor_marker)
             .map(|r| cursor + r)
             .unwrap_or(html.len());
         let region = &html[cursor..next_boundary];
-        let snippet = extract_ddg_snippet(region).unwrap_or_default();
+        let snippet = extract_ddg_snippet(region, snippet_marker).unwrap_or_default();
 
         results.push(WebSearchHit {
             title,
@@ -902,13 +922,14 @@ pub fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<WebSearchHit
     results
 }
 
-fn extract_ddg_snippet(region: &str) -> Option<String> {
-    let pos = region.find("result__snippet")?;
+fn extract_ddg_snippet(region: &str, snippet_marker: &str) -> Option<String> {
+    let pos = region.find(snippet_marker)?;
     let after_marker = &region[pos..];
     let gt = after_marker.find('>')?;
     let body = &after_marker[gt + 1..];
     let end = body
         .find("</a>")
+        .or_else(|| body.find("</td>"))
         .or_else(|| body.find("</div>"))
         .or_else(|| body.find("</span>"))
         .unwrap_or(body.len());
@@ -1008,8 +1029,7 @@ fn search_wikipedia(
                 .take(max_results)
                 .filter_map(|item| {
                     let title = item.get("title")?.as_str()?.trim().to_owned();
-                    let slug = title.replace(' ', "_");
-                    let page_url = format!("https://en.wikipedia.org/wiki/{slug}");
+                    let page_url = build_wikipedia_article_url(&title);
                     let snippet = item
                         .get("snippet")
                         .and_then(Value::as_str)
@@ -1094,4 +1114,48 @@ const fn default_max_results() -> usize {
 
 const fn default_search_timeout_ms() -> u64 {
     DEFAULT_SEARCH_TIMEOUT_MS
+}
+
+fn build_wikipedia_article_url(title: &str) -> String {
+    let slug = title.replace(' ', "_");
+    let mut encoded = String::with_capacity(slug.len());
+    for byte in slug.as_bytes() {
+        match *byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'~'
+            | b'('
+            | b')'
+            | b':' => encoded.push(*byte as char),
+            other => {
+                encoded.push_str(&format!("%{other:02X}"));
+            }
+        }
+    }
+    format!("https://en.wikipedia.org/wiki/{encoded}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_wikipedia_article_url;
+
+    #[test]
+    fn wikipedia_url_percent_encodes_special_chars_while_preserving_standard_slugs() {
+        assert_eq!(
+            build_wikipedia_article_url("Rust (programming language)"),
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+        assert_eq!(
+            build_wikipedia_article_url("C++"),
+            "https://en.wikipedia.org/wiki/C%2B%2B"
+        );
+        assert_eq!(
+            build_wikipedia_article_url("What? 100% #1 / AT&T"),
+            "https://en.wikipedia.org/wiki/What%3F_100%25_%231_%2F_AT%26T"
+        );
+    }
 }

@@ -6,9 +6,9 @@ use lilia_contracts::{
 use mutsuki_agent_contracts::{
     AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentError, AgentKitPluginDescriptor,
     AgentPermissionMode, AgentResult, AgentToolDescriptor, AgentToolExecuteRequest,
-    CONTEXT_SOURCE_PROVIDER, ContextItemRef, ContextPriority, ContextProvenance,
-    ContextProviderRequest, ContextProviderResult, PermissionDecisionKind, ToolSideEffect,
-    ToolTargetPayloadMode,
+    CONTEXT_SOURCE_PROVIDER, ContextInjectionPlacement, ContextItemRef, ContextPriority,
+    ContextProvenance, ContextProviderRequest, ContextProviderResult, PermissionDecisionKind,
+    ToolSideEffect, ToolTargetPayloadMode,
 };
 use mutsuki_agent_sdk::{
     AgentContextProviderCollectProtocol, ToolBuilder, orchestration_runner, result_event,
@@ -35,6 +35,9 @@ pub const BROWSER_TOOL_PROTOCOL: &str = "lilia.browser.tool/execute@1";
 pub const CONTEXT_PLUGIN_ID: &str = "lilia.plugin.browser.context";
 /// Mutsuki context provider ID for browser capability and tab state.
 pub const CONTEXT_PROVIDER_ID: &str = "lilia.context.browser";
+
+const MAX_OBSERVE_TEXT_EXCERPT_CHARS: usize = 4_000;
+const MAX_CONTEXT_TAB_EXCERPT_CHARS: usize = 1_200;
 
 /// Protocol marker for executing LiliaCode browser tools.
 #[derive(Clone, Debug)]
@@ -273,7 +276,16 @@ pub fn execute_tool_request(
                     .observe(&scope)
                     .map_err(browser_to_agent_error)?,
             };
-            serialize_tool_output(state)
+            let mut out = serialize_tool_output(state)?;
+            if let Some(excerpt) = session_manager
+                .page_text_excerpt(&scope)
+                .map(|raw| truncate_excerpt(&raw, MAX_OBSERVE_TEXT_EXCERPT_CHARS))
+                .filter(|s| !s.is_empty())
+                && let Some(obj) = out.as_object_mut()
+            {
+                obj.insert("text_excerpt".to_owned(), Value::String(excerpt));
+            }
+            Ok(out)
         }
         "browser.navigate" => {
             validate_external_write_approval(request)?;
@@ -366,6 +378,13 @@ pub fn collect_context_items(
             state.page_version,
             redact_url(&state.page.url)
         ));
+        if let Some(excerpt) = session_manager
+            .page_text_excerpt(&state.scope)
+            .map(|raw| truncate_excerpt(&raw, MAX_CONTEXT_TAB_EXCERPT_CHARS))
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("  text_excerpt: {excerpt}"));
+        }
     }
 
     let summary = lines.join("\n");
@@ -386,6 +405,7 @@ pub fn collect_context_items(
             source_version,
         ),
         required: false,
+        placement: ContextInjectionPlacement::Trailing,
     };
     (summary, vec![item])
 }
@@ -452,6 +472,7 @@ impl BrowserContextRunner {
             estimated_bytes,
             priority: 0,
             required,
+            placement: ContextInjectionPlacement::Trailing,
         };
         let output_value = serde_json::to_value(&output).map_err(|err| {
             runtime_failure(
@@ -698,6 +719,20 @@ fn browser_to_agent_error(error: BrowserError) -> AgentError {
 
 fn serialize_tool_output(value: impl serde::Serialize) -> AgentResult<Value> {
     serde_json::to_value(value).map_err(|err| AgentError::invalid_input(err.to_string()))
+}
+
+fn truncate_excerpt(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}...")
+    } else {
+        collected
+    }
 }
 
 fn required_non_empty_string(input: &Map<String, Value>, field: &str) -> AgentResult<String> {

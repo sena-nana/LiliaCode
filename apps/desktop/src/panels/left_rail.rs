@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use nana_ui::ButtonKind;
 use nana_ui::Icon as BuiltinIcon;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
@@ -8,18 +9,17 @@ use nana_ui::runtime::view::{
     when, widget,
 };
 use nana_ui::runtime::{
-    ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, ControlSize, Entity, LengthSpec,
-    NodeStyle, PopoverPlacement, RowToolsRest, SettingsBack, SettingsSidebar, SettingsTabSelected,
-    SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState, SidebarRowTone, SidebarSection,
-    Spinner, StableNodeId, Stack, sidebar_row_tool_button, sidebar_section_tool_button,
+    ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, Entity,
+    LengthSpec, NodeStyle, PopoverPlacement, RowToolsRest, SemanticColorRole, SettingsBack,
+    SettingsSidebar, SettingsTabSelected, SidebarFrame, SidebarRow, SidebarRowIcon,
+    SidebarRowState, SidebarRowTone, SidebarSection, Spinner, StableNodeId, Stack, Text,
+    sidebar_row_tool_button, sidebar_section_tool_button,
 };
-use nana_ui::theme::{SpacingRole, SpacingStep, type_scale};
+use nana_ui::theme::{SpacingRole, SpacingStep, TypeRole, type_scale};
 
 use crate::actions::ACTION_NEW_TASK;
 use crate::messages::{PendingConfirmAction, SettingsMsg, ShellMsg};
-use crate::panels::settings::{
-    settings_model, settings_section_from_tab_id, settings_state_for,
-};
+use crate::panels::settings::{settings_model, settings_section_from_tab_id, settings_state_for};
 use crate::store::{
     ConversationStoreStoreFields, ProjectRow, ProjectRowStoreFields, SettingsStoreStoreFields,
     ShellStoreStoreFields, TaskRow, TaskRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
@@ -34,6 +34,53 @@ fn matches_search(haystack: &str, query: &str) -> bool {
         return true;
     }
     haystack.to_lowercase().contains(&trimmed.to_lowercase())
+}
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn format_relative_time_compact(updated_at_ms: i64, now_ms: i64) -> String {
+    if updated_at_ms <= 0 {
+        return String::new();
+    }
+    let elapsed_secs = now_ms.saturating_sub(updated_at_ms).max(0) / 1000;
+    if elapsed_secs < 60 {
+        String::from("刚刚")
+    } else if elapsed_secs < 3600 {
+        format!("{}m", elapsed_secs / 60)
+    } else if elapsed_secs < 86_400 {
+        format!("{}h", elapsed_secs / 3600)
+    } else if elapsed_secs < 86_400 * 30 {
+        format!("{}d", elapsed_secs / 86_400)
+    } else {
+        format!("{}mo", elapsed_secs / (86_400 * 30))
+    }
+}
+
+pub(crate) fn sort_sidebar_tasks(tasks: &mut [TaskRow], pinned_ids: &[String], sort_mode: &str) {
+    tasks.sort_by(|a, b| {
+        let a_pinned = pinned_ids.iter().any(|id| id == &a.id);
+        let b_pinned = pinned_ids.iter().any(|id| id == &b.id);
+        b_pinned
+            .cmp(&a_pinned)
+            .then_with(|| {
+                if sort_mode == "title" {
+                    a.title
+                        .to_lowercase()
+                        .cmp(&b.title.to_lowercase())
+                        .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                } else {
+                    b.updated_at_ms
+                        .cmp(&a.updated_at_ms)
+                        .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                }
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 pub fn build_left_rail(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -117,11 +164,15 @@ fn build_settings_sidebar(store: Store<WorkbenchStore>) -> impl IntoView {
         sidebar.state = settings_state_for(store.settings().active_settings_section().get());
     })
     .on_cx(|_, _: &SettingsBack, cx| {
-        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::SelectTab(WorkbenchTab::Conversation)));
+        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::SelectTab(
+            WorkbenchTab::Conversation,
+        )));
     })
     .on_cx(|_, event: &SettingsTabSelected, cx| {
         if let Some(section) = settings_section_from_tab_id(&event.tab) {
-            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SelectSettingsSection(section)));
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                SettingsMsg::SelectSettingsSection(section),
+            ));
         }
     })
 }
@@ -134,7 +185,9 @@ fn build_workspace_top(store: Store<WorkbenchStore>) -> impl IntoView {
     )
     .leading(widget(SidebarRowIcon::new(BuiltinIcon::MessageSquarePlus)))
     .on_cx(|_, _: &Activate, cx| {
-        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::DispatchAction(ActionId::new(ACTION_NEW_TASK))));
+        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+            ShellMsg::DispatchAction(ActionId::new(ACTION_NEW_TASK)),
+        ));
     });
 
     let query_sig = signal(shell.sidebar_search().get_untracked());
@@ -177,12 +230,53 @@ fn build_workspace_top(store: Store<WorkbenchStore>) -> impl IntoView {
             }
         });
 
+    let search_wrap = widget(
+        Stack::row(0.0)
+            .grow(1.0)
+            .shrink(1.0)
+            .width(LengthSpec::Px(0.0))
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children(search);
+
+    let sort_toggle = bind_target(
+        widget(
+            Button::new("最近")
+                .kind(ButtonKind::Text)
+                .size(ControlSize::Small)
+                .icon(tabler::ARROWS_SORT),
+        )
+        .flex_shrink(0.0)
+        .label(move || {
+            if shell.task_sort_mode().get() == "title" {
+                String::from("标题")
+            } else {
+                String::from("最近")
+            }
+        })
+        .on_cx(|_, _: &Activate, cx| {
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                ShellMsg::ToggleTaskSortMode,
+            ));
+        }),
+        target_ids::SIDEBAR_SORT_TOGGLE,
+    );
+
+    let search_and_sort = widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xxs)
+            .align(AlignSpec::Center)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((search_wrap, sort_toggle));
+
     widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Xs)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((new_chat, search))
+    .children((new_chat, search_and_sort))
 }
 
 fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -190,6 +284,7 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
     let filtered_projects = computed(move || {
         let query = shell.sidebar_search().get();
         let tasks = shell.tasks().get();
+        let archived_ids = shell.archived_task_ids().get();
         shell
             .projects()
             .get()
@@ -197,7 +292,9 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
             .filter(|project| {
                 matches_search(&project.name, &query)
                     || tasks.iter().any(|task| {
-                        task.project_id == project.id && matches_search(&task.title, &query)
+                        task.project_id == project.id
+                            && !archived_ids.iter().any(|id| id == &task.id)
+                            && matches_search(&task.title, &query)
                     })
             })
             .collect::<Vec<ProjectRow>>()
@@ -219,17 +316,20 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
                         target_ids::PROJECT_OPEN,
                     )
                     .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::PickProjectFolder));
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ShellMsg::PickProjectFolder,
+                        ));
                     }),
                 )
                 .bind(move |section| {
                     section.count = Some(shell.projects().len());
-                    section.empty_text =
-                        Some(Arc::from(if shell.sidebar_search().get().trim().is_empty() {
+                    section.empty_text = Some(Arc::from(
+                        if shell.sidebar_search().get().trim().is_empty() {
                             "打开项目或新建对话以开始"
                         } else {
                             "未找到匹配的项目"
-                        }));
+                        },
+                    ));
                 })
                 .children(each(
                     filtered_projects,
@@ -241,23 +341,25 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
 
     let temp_tasks = computed(move || {
         let query = shell.sidebar_search().get();
-        shell
+        let pinned_ids = shell.pinned_task_ids().get();
+        let archived_ids = shell.archived_task_ids().get();
+        let sort_mode = shell.task_sort_mode().get();
+        let mut rows: Vec<TaskRow> = shell
             .tasks()
             .get()
             .into_iter()
-            .filter(|task| task.project_id.is_empty() && matches_search(&task.title, &query))
-            .collect::<Vec<TaskRow>>()
+            .filter(|task| {
+                task.project_id.is_empty()
+                    && !archived_ids.iter().any(|id| id == &task.id)
+                    && matches_search(&task.title, &query)
+            })
+            .collect();
+        sort_sidebar_tasks(&mut rows, &pinned_ids, &sort_mode);
+        rows
     });
 
     let temp_section = when(
-        move || {
-            let query = shell.sidebar_search().get();
-            shell
-                .tasks()
-                .get()
-                .iter()
-                .any(|task| task.project_id.is_empty() && matches_search(&task.title, &query))
-        },
+        move || !temp_tasks.get().is_empty(),
         move || {
             widget(SidebarSection::new("临时对话")).children(each(
                 temp_tasks,
@@ -267,23 +369,87 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
         },
     );
 
+    let archived_tasks = computed(move || {
+        let query = shell.sidebar_search().get();
+        let pinned_ids = shell.pinned_task_ids().get();
+        let archived_ids = shell.archived_task_ids().get();
+        let sort_mode = shell.task_sort_mode().get();
+        let mut rows: Vec<TaskRow> = shell
+            .tasks()
+            .get()
+            .into_iter()
+            .filter(|task| {
+                archived_ids.iter().any(|id| id == &task.id) && matches_search(&task.title, &query)
+            })
+            .collect();
+        sort_sidebar_tasks(&mut rows, &pinned_ids, &sort_mode);
+        rows
+    });
+
+    let archived_section = when(
+        move || !archived_tasks.get().is_empty(),
+        move || {
+            let toggle_row = bind_target(
+                widget(SidebarRow::new("已归档").size(ControlSize::Small))
+                    .leading(widget(SidebarRowIcon::new(tabler::CHEVRON_RIGHT)).bind(
+                        move |glyph| {
+                            let expanded = !shell.sidebar_search().get().trim().is_empty()
+                                || shell.archived_section_expanded().get();
+                            glyph.icon = if expanded {
+                                tabler::CHEVRON_DOWN
+                            } else {
+                                tabler::CHEVRON_RIGHT
+                            };
+                        },
+                    ))
+                    .bind(move |row| {
+                        let count = archived_tasks.get().len();
+                        let label = format!("已归档 ({count})");
+                        if row.label.as_ref() != label {
+                            row.label = Arc::from(label);
+                        }
+                    })
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ShellMsg::ToggleArchivedSection,
+                        ));
+                    }),
+                target_ids::SIDEBAR_ARCHIVED_TOGGLE,
+            );
+
+            let archived_list = widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Xxs)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .visible(move || {
+                !shell.sidebar_search().get().trim().is_empty()
+                    || shell.archived_section_expanded().get()
+            })
+            .children(each(
+                archived_tasks,
+                |task| task.id.clone(),
+                move |task| build_task_row(store, task, 1),
+            ));
+
+            widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Xxs)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((divider(), toggle_row, archived_list))
+        },
+    );
+
     let search_empty = when(
         move || {
             let query = shell.sidebar_search().get();
             if query.trim().is_empty() {
                 return false;
             }
-            let tasks = shell.tasks().get();
-            let any_project = shell.projects().get().iter().any(|project| {
-                matches_search(&project.name, &query)
-                    || tasks.iter().any(|task| {
-                        task.project_id == project.id && matches_search(&task.title, &query)
-                    })
-            });
-            let any_temp = tasks
-                .iter()
-                .any(|task| task.project_id.is_empty() && matches_search(&task.title, &query));
-            !any_project && !any_temp
+            filtered_projects.get().is_empty()
+                && temp_tasks.get().is_empty()
+                && archived_tasks.get().is_empty()
         },
         || {
             empty_state("未找到匹配会话")
@@ -297,7 +463,12 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
             .gap_step(SpacingStep::Md)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((projects_section, temp_section, search_empty))
+    .children((
+        projects_section,
+        temp_section,
+        archived_section,
+        search_empty,
+    ))
 }
 
 fn build_inline_rename(
@@ -418,7 +589,9 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                         }
                     })
                     .on_cx(move |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::ToggleProjectCollapse(collapse_id.clone())));
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ShellMsg::ToggleProjectCollapse(collapse_id.clone()),
+                        ));
                     }),
                     collapse_target,
                 );
@@ -447,13 +620,13 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                 let row_target = target_ids::project_target_id(&project.id);
 
                 let new_task_button = bind_target(
-                    widget(sidebar_row_tool_button(
-                        tabler::PLUS,
-                        "在此项目中新建会话",
-                    ))
-                    .on_cx(move |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::NewTaskInProject(new_task_id.clone())));
-                    }),
+                    widget(sidebar_row_tool_button(tabler::PLUS, "在此项目中新建会话")).on_cx(
+                        move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ShellMsg::NewTaskInProject(new_task_id.clone()),
+                            ));
+                        },
+                    ),
                     new_task_target,
                 );
 
@@ -469,7 +642,9 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                         bind_target(
                             widget(ActionMenuItem::new("重命名").leading(tabler::PENCIL)).on_cx(
                                 move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::StartRenameProject(menu_rename_id.clone())));
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ShellMsg::StartRenameProject(menu_rename_id.clone()),
+                                    ));
                                 },
                             ),
                             menu_rename_target,
@@ -477,11 +652,13 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                         bind_target(
                             widget(ActionMenuItem::new("删除项目").leading(tabler::TRASH)).on_cx(
                                 move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ShellMsg::RequestConfirm(
                                             PendingConfirmAction::DeleteProject(
                                                 menu_delete_id.clone(),
                                             ),
-                                        )));
+                                        ),
+                                    ));
                                 },
                             ),
                             menu_delete_target,
@@ -499,39 +676,39 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                 .children((new_task_button, project_menu));
 
                 bind_target(
-                    widget(
-                        SidebarRow::new(display_name.clone()).tools_rest(RowToolsRest::Reserve),
-                    )
-                    .leading(leading)
-                    .tools(tools)
-                    .bind(move |row| {
-                        let next_name = project_item.name().get();
-                        if !next_name.is_empty() && row.label.as_ref() != next_name {
-                            row.label = Arc::from(next_name);
-                        }
-                        let is_collapsed = shell
-                            .collapsed_project_ids()
-                            .get()
-                            .iter()
-                            .any(|id| id == &disclosure_check_id);
-                        row.disclosure = Some(!is_collapsed);
-                        let active_project = shell.active_project_id().get();
-                        let active_task = shell.active_task_id().get();
-                        let task_belongs_to_project = !active_task.is_empty()
-                            && shell.tasks().get().iter().any(|task| {
-                                task.id == active_task && task.project_id == active_check_id
-                            });
-                        row.state = if task_belongs_to_project {
-                            SidebarRowState::AncestorActive
-                        } else if active_project == active_check_id && active_task.is_empty() {
-                            SidebarRowState::Active
-                        } else {
-                            SidebarRowState::Idle
-                        };
-                    })
-                    .on_cx(move |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::SelectProject(select_id.clone())));
-                    }),
+                    widget(SidebarRow::new(display_name.clone()).tools_rest(RowToolsRest::Reserve))
+                        .leading(leading)
+                        .tools(tools)
+                        .bind(move |row| {
+                            let next_name = project_item.name().get();
+                            if !next_name.is_empty() && row.label.as_ref() != next_name {
+                                row.label = Arc::from(next_name);
+                            }
+                            let is_collapsed = shell
+                                .collapsed_project_ids()
+                                .get()
+                                .iter()
+                                .any(|id| id == &disclosure_check_id);
+                            row.disclosure = Some(!is_collapsed);
+                            let active_project = shell.active_project_id().get();
+                            let active_task = shell.active_task_id().get();
+                            let task_belongs_to_project = !active_task.is_empty()
+                                && shell.tasks().get().iter().any(|task| {
+                                    task.id == active_task && task.project_id == active_check_id
+                                });
+                            row.state = if task_belongs_to_project {
+                                SidebarRowState::AncestorActive
+                            } else if active_project == active_check_id && active_task.is_empty() {
+                                SidebarRowState::Active
+                            } else {
+                                SidebarRowState::Idle
+                            };
+                        })
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ShellMsg::SelectProject(select_id.clone()),
+                            ));
+                        }),
                     row_target,
                 )
                 .into_any()
@@ -550,16 +727,22 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
         if is_collapsed && !searching {
             return Vec::new();
         }
+        let pinned_ids = shell.pinned_task_ids().get();
+        let archived_ids = shell.archived_task_ids().get();
+        let sort_mode = shell.task_sort_mode().get();
         let project_matches = matches_search(&project_item.name().get(), &query);
-        shell
+        let mut rows: Vec<TaskRow> = shell
             .tasks()
             .get()
             .into_iter()
             .filter(|task| {
                 task.project_id == tasks_project_id
+                    && !archived_ids.iter().any(|id| id == &task.id)
                     && (project_matches || matches_search(&task.title, &query))
             })
-            .collect::<Vec<TaskRow>>()
+            .collect();
+        sort_sidebar_tasks(&mut rows, &pinned_ids, &sort_mode);
+        rows
     });
 
     let children_col = widget(
@@ -623,12 +806,19 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                 let active_id = active_id.clone();
                 let running_id = task_id.clone();
                 let attention_id = task_id.clone();
+                let pinned_leading_id = task_id.clone();
                 let tone_attention_id = task_id.clone();
+                let pin_id = task_id.clone();
+                let pin_check_id = task_id.clone();
+                let archive_id = task_id.clone();
+                let archive_check_id = task_id.clone();
                 let rename_id = rename_id.clone();
                 let delete_id = delete_id.clone();
 
                 let row_target = target_ids::task_target_id(&task_id);
                 let menu_target = target_ids::task_menu_target_id(&task_id);
+                let pin_target = target_ids::task_pin_target_id(&task_id);
+                let archive_target = target_ids::task_archive_target_id(&task_id);
                 let rename_target = target_ids::task_rename_target_id(&task_id);
                 let delete_target = target_ids::task_delete_target_id(&task_id);
 
@@ -642,9 +832,63 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                     )
                     .children((
                         bind_target(
+                            widget(ActionMenuItem::new("置顶会话").leading(tabler::PIN))
+                                .bind(move |item| {
+                                    let is_pinned = shell
+                                        .pinned_task_ids()
+                                        .get()
+                                        .iter()
+                                        .any(|id| id == &pin_check_id);
+                                    item.label = Arc::from(if is_pinned {
+                                        "取消置顶"
+                                    } else {
+                                        "置顶会话"
+                                    });
+                                    item.leading = Some(if is_pinned {
+                                        tabler::PINNED_OFF
+                                    } else {
+                                        tabler::PIN
+                                    });
+                                })
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ShellMsg::TogglePinTask(pin_id.clone()),
+                                    ));
+                                }),
+                            pin_target,
+                        ),
+                        bind_target(
+                            widget(ActionMenuItem::new("归档会话").leading(tabler::ARCHIVE))
+                                .bind(move |item| {
+                                    let is_archived = shell
+                                        .archived_task_ids()
+                                        .get()
+                                        .iter()
+                                        .any(|id| id == &archive_check_id);
+                                    item.label = Arc::from(if is_archived {
+                                        "取消归档"
+                                    } else {
+                                        "归档会话"
+                                    });
+                                    item.leading = Some(if is_archived {
+                                        tabler::ARCHIVE_OFF
+                                    } else {
+                                        tabler::ARCHIVE
+                                    });
+                                })
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ShellMsg::ToggleArchiveTask(archive_id.clone()),
+                                    ));
+                                }),
+                            archive_target,
+                        ),
+                        bind_target(
                             widget(ActionMenuItem::new("重命名").leading(tabler::PENCIL)).on_cx(
                                 move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::StartRenameTask(rename_id.clone())));
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ShellMsg::StartRenameTask(rename_id.clone()),
+                                    ));
                                 },
                             ),
                             rename_target,
@@ -652,9 +896,11 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                         bind_target(
                             widget(ActionMenuItem::new("删除会话").leading(tabler::TRASH)).on_cx(
                                 move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(PendingConfirmAction::DeleteTask(
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ShellMsg::RequestConfirm(PendingConfirmAction::DeleteTask(
                                             delete_id.clone(),
-                                        ))));
+                                        )),
+                                    ));
                                 },
                             ),
                             delete_target,
@@ -673,10 +919,17 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                                 || !conv.pending_ask_users().is_empty()
                                 || !conv.pending_plan_reviews().is_empty()))
                             || task_item.status().get() == "Waiting";
+                        let is_pinned = shell
+                            .pinned_task_ids()
+                            .get()
+                            .iter()
+                            .any(|id| id == &pinned_leading_id);
                         if is_running {
                             1u8
                         } else if needs_attention {
                             2u8
+                        } else if is_pinned {
+                            3u8
                         } else {
                             0u8
                         }
@@ -689,24 +942,32 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                         )
                         .into_any(),
                         2 => widget(SidebarRowIcon::new(tabler::ALERT_CIRCLE)).into_any(),
+                        3 => widget(SidebarRowIcon::new(tabler::PIN)).into_any(),
                         _ => widget(SidebarRowIcon::new(tabler::MESSAGE)).into_any(),
                     },
                 );
 
-                let leading_slot = widget(
-                    Stack::row(0.0)
-                        .align(AlignSpec::Center)
-                        .shrink(0.0),
-                )
-                .children(leading);
+                let leading_slot =
+                    widget(Stack::row(0.0).align(AlignSpec::Center).shrink(0.0)).children(leading);
+
+                let mut time_text = Text::new("")
+                    .role(TypeRole::Hint)
+                    .color(SemanticColorRole::Faint);
+                time_text.style.layout_mut().flex_shrink = Some(0.0);
+                let trailing_time = widget(time_text)
+                    .visible(move || task_item.updated_at_ms().get() > 0)
+                    .value(move || {
+                        format_relative_time_compact(task_item.updated_at_ms().get(), now_unix_ms())
+                    });
 
                 bind_target(
                     widget(
                         SidebarRow::new(title.clone())
                             .depth(depth)
-                            .tools_rest(RowToolsRest::Reserve),
+                            .tools_rest(RowToolsRest::Yield),
                     )
                     .leading(leading_slot)
+                    .trailing(trailing_time)
                     .tools(menu)
                     .bind(move |row| {
                         let next_title = task_item.title().get();
@@ -730,7 +991,9 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                         };
                     })
                     .on_cx(move |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::SelectTask(select_id.clone())));
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ShellMsg::SelectTask(select_id.clone()),
+                        ));
                     }),
                     row_target,
                 )
@@ -753,7 +1016,9 @@ fn build_sidebar_footer(store: Store<WorkbenchStore>) -> impl IntoView {
                 };
             })
             .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::SelectTab(WorkbenchTab::Settings)));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ShellMsg::SelectTab(WorkbenchTab::Settings),
+                ));
             }),
         target_ids::TAB_SETTINGS,
     );

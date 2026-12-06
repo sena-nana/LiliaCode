@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use lilia_plugin_mcp::{
     InMemoryCredentialResolver, MCP_TOOL_PROTOCOL, McpConfigScope, McpConfigStore, McpError,
-    McpManager, McpServerConfig, McpTransportConfig, PLUGIN_ID, parse_sse_jsonrpc_response,
-    tool_descriptors, tools_plugin,
+    McpManager, McpServerConfig, McpTransportConfig, PLUGIN_ID, TOOL_GET_PROMPT,
+    TOOL_READ_RESOURCE, parse_sse_jsonrpc_response, tool_descriptors, tools_plugin,
 };
 use mutsuki_agent_contracts::{
     AgentPermissionMode, AgentToolApproval, AgentToolExecuteRequest, PermissionDecision,
@@ -354,6 +354,27 @@ fn loopback_http_sse_mcp_server_end_to_end_and_mutsuki_approval_gating() {
                                 );
                                 let _ = stream.write_all(resp.as_bytes());
                             }
+                            "resources/read" => {
+                                let uri = req["params"]["uri"].as_str().unwrap_or("");
+                                let payload = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id_val,
+                                    "result": {
+                                        "contents": [{
+                                            "uri": uri,
+                                            "mimeType": "text/markdown",
+                                            "text": format!("# Resource {uri}\nhello from resource")
+                                        }]
+                                    }
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    payload.len(),
+                                    payload
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                            }
                             "prompts/list" => {
                                 let result = json!({
                                     "jsonrpc": "2.0",
@@ -371,6 +392,33 @@ fn loopback_http_sse_mcp_server_end_to_end_and_mutsuki_approval_gating() {
                                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                                     sse.len(),
                                     sse
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                            }
+                            "prompts/get" => {
+                                let name = req["params"]["name"].as_str().unwrap_or("");
+                                let topic = req["params"]["arguments"]["topic"]
+                                    .as_str()
+                                    .unwrap_or("default");
+                                let payload = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id_val,
+                                    "result": {
+                                        "description": format!("Prompt {name}"),
+                                        "messages": [{
+                                            "role": "user",
+                                            "content": {
+                                                "type": "text",
+                                                "text": format!("Please summarize {topic}")
+                                            }
+                                        }]
+                                    }
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    payload.len(),
+                                    payload
                                 );
                                 let _ = stream.write_all(resp.as_bytes());
                             }
@@ -438,20 +486,37 @@ fn loopback_http_sse_mcp_server_end_to_end_and_mutsuki_approval_gating() {
         Some("loopback-sse-mcp")
     );
 
-    // Check resources/list and prompts/list directly
+    // Check resources/list, resources/read, prompts/list, and prompts/get directly
     let resources = manager
         .list_resources("remote-sse")
         .expect("list_resources");
     assert_eq!(resources.len(), 1);
     assert_eq!(resources[0].uri, "mem://guide");
 
+    let resource_read = manager
+        .read_resource("remote-sse", "mem://guide")
+        .expect("read_resource");
+    assert_eq!(
+        resource_read["contents"][0]["text"],
+        "# Resource mem://guide\nhello from resource"
+    );
+
     let prompts = manager.list_prompts("remote-sse").expect("list_prompts");
     assert_eq!(prompts.len(), 1);
     assert_eq!(prompts[0].name, "summarize");
 
-    // Check Mutsuki descriptor properties
+    let prompt_get = manager
+        .get_prompt("remote-sse", "summarize", Some(json!({ "topic": "rust" })))
+        .expect("get_prompt");
+    assert_eq!(prompt_get["description"], "Prompt summarize");
+    assert_eq!(
+        prompt_get["messages"][0]["content"]["text"],
+        "Please summarize rust"
+    );
+
+    // Check Mutsuki descriptor properties (server tool + built-in read_resource & get_prompt)
     let descriptors = tool_descriptors(&manager);
-    assert_eq!(descriptors.len(), 1);
+    assert_eq!(descriptors.len(), 3);
     assert_eq!(descriptors[0].name, "mcp.remote-sse.add_numbers");
     assert_eq!(descriptors[0].side_effect, ToolSideEffect::ExternalWrite);
     assert!(descriptors[0].requires_approval);
@@ -460,6 +525,12 @@ fn loopback_http_sse_mcp_server_end_to_end_and_mutsuki_approval_gating() {
         ToolTargetPayloadMode::ExecutionRequest
     );
     assert_eq!(descriptors[0].target_protocol_id, MCP_TOOL_PROTOCOL);
+    assert_eq!(descriptors[1].name, TOOL_READ_RESOURCE);
+    assert_eq!(descriptors[1].side_effect, ToolSideEffect::ExternalRead);
+    assert!(!descriptors[1].requires_approval);
+    assert_eq!(descriptors[2].name, TOOL_GET_PROMPT);
+    assert_eq!(descriptors[2].side_effect, ToolSideEffect::ExternalRead);
+    assert!(!descriptors[2].requires_approval);
 
     // Execute via Mutsuki Runner plugin bridge
     let mut loaded = tools_plugin(Arc::clone(&manager)).build();
@@ -547,6 +618,63 @@ fn loopback_http_sse_mcp_server_end_to_end_and_mutsuki_approval_gating() {
     assert_eq!(out["is_error"], false);
     assert_eq!(out["text"], "sum=42");
     assert_eq!(out["structured_content"]["sum"], 42);
+
+    // 4. Built-in read-only mcp.read_resource & mcp.get_prompt succeed in ReadOnly without approval
+    let read_res_req = AgentToolExecuteRequest {
+        call_id: Some("call-read-res".into()),
+        name: TOOL_READ_RESOURCE.into(),
+        input: json!({ "server": "remote-sse", "uri": "mem://guide" }),
+        session_id: Some("sess-1".into()),
+        approval: None,
+        context: None,
+        permission_mode: AgentPermissionMode::ReadOnly,
+    };
+    let read_res = run_single_task(
+        &mut runner,
+        Task::new(
+            "t-read-res",
+            MCP_TOOL_PROTOCOL,
+            serde_json::to_value(read_res_req).unwrap(),
+        ),
+    )
+    .expect("mcp.read_resource succeeds without approval in ReadOnly");
+    let read_out = read_res.output.expect("read_resource output");
+    assert_eq!(read_out["server"], "remote-sse");
+    assert_eq!(read_out["uri"], "mem://guide");
+    assert_eq!(
+        read_out["contents"][0]["text"],
+        "# Resource mem://guide\nhello from resource"
+    );
+
+    let get_prompt_req = AgentToolExecuteRequest {
+        call_id: Some("call-get-prompt".into()),
+        name: TOOL_GET_PROMPT.into(),
+        input: json!({
+            "server": "remote-sse",
+            "name": "summarize",
+            "arguments": { "topic": "mcp" }
+        }),
+        session_id: Some("sess-1".into()),
+        approval: None,
+        context: None,
+        permission_mode: AgentPermissionMode::ReadOnly,
+    };
+    let prompt_res = run_single_task(
+        &mut runner,
+        Task::new(
+            "t-get-prompt",
+            MCP_TOOL_PROTOCOL,
+            serde_json::to_value(get_prompt_req).unwrap(),
+        ),
+    )
+    .expect("mcp.get_prompt succeeds without approval in ReadOnly");
+    let prompt_out = prompt_res.output.expect("get_prompt output");
+    assert_eq!(prompt_out["server"], "remote-sse");
+    assert_eq!(prompt_out["name"], "summarize");
+    assert_eq!(
+        prompt_out["messages"][0]["content"]["text"],
+        "Please summarize mcp"
+    );
 
     // Shutdown sends HTTP DELETE with Mcp-Session-Id
     manager.disconnect_server("remote-sse").expect("disconnect");
@@ -666,13 +794,25 @@ fn real_stdio_child_process_mcp_server_end_to_end() {
                 && !k.to_ascii_uppercase().starts_with("OPENAI_"))
     );
 
-    // Verify resources/list and prompts/list over stdio
+    // Verify resources/list, resources/read, prompts/list, and prompts/get over stdio
     let resources = manager
         .list_resources("local-stdio")
         .expect("stdio resources");
     assert_eq!(resources[0].uri, "file:///fixture.txt");
+    let stdio_resource = manager
+        .read_resource("local-stdio", "file:///fixture.txt")
+        .expect("stdio read_resource");
+    assert_eq!(stdio_resource["contents"][0]["text"], "fixture-body");
+
     let prompts = manager.list_prompts("local-stdio").expect("stdio prompts");
     assert_eq!(prompts[0].name, "greet");
+    let stdio_prompt = manager
+        .get_prompt("local-stdio", "greet", None)
+        .expect("stdio get_prompt");
+    assert_eq!(
+        stdio_prompt["messages"][0]["content"]["text"],
+        "hello-prompt"
+    );
 
     // Verify timeout enforcement on slow tool (set short timeout server)
     let short_cfg = McpServerConfig {
@@ -754,9 +894,18 @@ fn main() {
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"resources\":[{{\"uri\":\"file:///fixture.txt\",\"name\":\"fixture\",\"mimeType\":\"text/plain\"}}]}}}}"
             )
+        } else if trimmed.contains("\"method\":\"resources/read\"") {
+            let uri = extract_str_field(trimmed, "uri").unwrap_or_default();
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"contents\":[{{\"uri\":\"{uri}\",\"mimeType\":\"text/plain\",\"text\":\"fixture-body\"}}]}}}}"
+            )
         } else if trimmed.contains("\"method\":\"prompts/list\"") {
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"prompts\":[{{\"name\":\"greet\",\"description\":\"Greeting prompt\",\"arguments\":[]}}]}}}}"
+            )
+        } else if trimmed.contains("\"method\":\"prompts/get\"") {
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"description\":\"Greeting prompt\",\"messages\":[{{\"role\":\"user\",\"content\":{{\"type\":\"text\",\"text\":\"hello-prompt\"}}}}]}}}}"
             )
         } else if trimmed.contains("\"method\":\"tools/call\"") {
             if trimmed.contains("\"name\":\"slow\"") {
@@ -828,4 +977,29 @@ fn read_http_request(
     }
     let body = String::from_utf8_lossy(&body_bytes).into_owned();
     Some((method, headers, body))
+}
+
+#[test]
+fn read_only_hint_annotation_classifies_mcp_tool_as_external_read() {
+    use lilia_plugin_mcp::{McpToolDefinition, descriptor_for_mcp_tool};
+
+    let read_tool = McpToolDefinition {
+        name: "search_docs".into(),
+        description: Some("Read-only doc search".into()),
+        input_schema: json!({ "type": "object", "properties": {} }),
+        annotations: Some(json!({ "readOnlyHint": true })),
+    };
+    let read_desc = descriptor_for_mcp_tool("docs", &read_tool, true);
+    assert_eq!(read_desc.side_effect, ToolSideEffect::ExternalRead);
+    assert!(!read_desc.requires_approval);
+
+    let write_tool = McpToolDefinition {
+        name: "create_issue".into(),
+        description: Some("Mutating issue creation".into()),
+        input_schema: json!({ "type": "object", "properties": {} }),
+        annotations: Some(json!({ "readOnlyHint": false })),
+    };
+    let write_desc = descriptor_for_mcp_tool("docs", &write_tool, true);
+    assert_eq!(write_desc.side_effect, ToolSideEffect::ExternalWrite);
+    assert!(write_desc.requires_approval);
 }

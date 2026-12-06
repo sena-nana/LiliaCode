@@ -7,7 +7,9 @@ pub mod tools;
 
 pub use artifacts::BrowserArtifactStore;
 pub use backend::{
-    BrowserBackend, BrowserBackendOutcome, BrowserError, UnavailableBrowserBackend, redact_url,
+    BrowserBackend, BrowserBackendOutcome, BrowserError, BrowserMouseButton,
+    BrowserPointerEventKind, BrowserSurfaceKeyInput, BrowserSurfacePointerInput,
+    BrowserSurfaceWheelInput, UnavailableBrowserBackend, map_surface_uv_to_viewport, redact_url,
 };
 pub use cdp_backend::{
     CdpBrowserBackend, CdpBrowserConfig, DEFAULT_COMMAND_TIMEOUT_MS, DEFAULT_VIEWPORT_HEIGHT,
@@ -50,6 +52,7 @@ mod tests {
     struct MockBrowserBackend {
         pages: Mutex<BTreeMap<BrowserScope, BrowserPage>>,
         history: Mutex<Vec<(BrowserScope, BrowserOperation)>>,
+        surface_events: Mutex<Vec<String>>,
         next_host_requests: Mutex<Vec<BrowserHostRequestKind>>,
         next_screenshot_bytes: Mutex<Option<Vec<u8>>>,
         override_raw_artifact: Mutex<Option<String>>,
@@ -60,10 +63,18 @@ mod tests {
             Self {
                 pages: Mutex::new(BTreeMap::new()),
                 history: Mutex::new(Vec::new()),
+                surface_events: Mutex::new(Vec::new()),
                 next_host_requests: Mutex::new(Vec::new()),
                 next_screenshot_bytes: Mutex::new(None),
                 override_raw_artifact: Mutex::new(None),
             }
+        }
+
+        fn recorded_surface_events(&self) -> Vec<String> {
+            self.surface_events
+                .lock()
+                .expect("surface events mutex")
+                .clone()
         }
 
         fn queue_host_request(&self, kind: BrowserHostRequestKind) {
@@ -212,6 +223,107 @@ mod tests {
                 page.clone(),
                 host_requests,
             ))
+        }
+
+        fn dispatch_surface_pointer(
+            &self,
+            scope: &BrowserScope,
+            input: &BrowserSurfacePointerInput,
+        ) -> Result<BrowserBackendOutcome, BrowserError> {
+            self.surface_events
+                .lock()
+                .expect("surface events mutex")
+                .push(format!(
+                    "pointer:{:?}:{:?}:{:.2},{:.2}:{}",
+                    input.kind, input.button, input.u, input.v, input.click_count
+                ));
+            let mut pages = self.pages.lock().expect("pages mutex");
+            let page = pages.entry(scope.clone()).or_insert_with(|| BrowserPage {
+                url: "about:blank".to_owned(),
+                title: "Blank".to_owned(),
+                targets: Vec::new(),
+                screenshot_artifact: None,
+                screenshot_bytes: None,
+            });
+            page.title = format!("Pointer {:.2},{:.2}", input.u, input.v);
+            page.screenshot_bytes = Some(b"\x89PNG\r\n\x1a\nPOINTERSHOT".to_vec());
+            Ok(BrowserBackendOutcome::new(page.clone()))
+        }
+
+        fn dispatch_surface_wheel(
+            &self,
+            scope: &BrowserScope,
+            input: &BrowserSurfaceWheelInput,
+        ) -> Result<BrowserBackendOutcome, BrowserError> {
+            self.surface_events
+                .lock()
+                .expect("surface events mutex")
+                .push(format!(
+                    "wheel:{:.2},{:.2}:{:.1},{:.1}",
+                    input.u, input.v, input.delta_x, input.delta_y
+                ));
+            let mut pages = self.pages.lock().expect("pages mutex");
+            let page = pages.entry(scope.clone()).or_insert_with(|| BrowserPage {
+                url: "about:blank".to_owned(),
+                title: "Blank".to_owned(),
+                targets: Vec::new(),
+                screenshot_artifact: None,
+                screenshot_bytes: None,
+            });
+            page.title = format!("Wheel {:.1},{:.1}", input.delta_x, input.delta_y);
+            page.screenshot_bytes = Some(b"\x89PNG\r\n\x1a\nWHEELSHOT".to_vec());
+            Ok(BrowserBackendOutcome::new(page.clone()))
+        }
+
+        fn dispatch_surface_key(
+            &self,
+            scope: &BrowserScope,
+            input: &BrowserSurfaceKeyInput,
+        ) -> Result<BrowserBackendOutcome, BrowserError> {
+            self.surface_events
+                .lock()
+                .expect("surface events mutex")
+                .push(format!(
+                    "key:{}:{}{}{}{}",
+                    input.key,
+                    u8::from(input.shift),
+                    u8::from(input.ctrl),
+                    u8::from(input.alt),
+                    u8::from(input.meta)
+                ));
+            let mut pages = self.pages.lock().expect("pages mutex");
+            let page = pages.entry(scope.clone()).or_insert_with(|| BrowserPage {
+                url: "about:blank".to_owned(),
+                title: "Blank".to_owned(),
+                targets: Vec::new(),
+                screenshot_artifact: None,
+                screenshot_bytes: None,
+            });
+            page.title = format!("Key {}", input.key);
+            page.screenshot_bytes = Some(b"\x89PNG\r\n\x1a\nKEYSHOT".to_vec());
+            Ok(BrowserBackendOutcome::new(page.clone()))
+        }
+
+        fn dispatch_surface_text(
+            &self,
+            scope: &BrowserScope,
+            text: &str,
+        ) -> Result<BrowserBackendOutcome, BrowserError> {
+            self.surface_events
+                .lock()
+                .expect("surface events mutex")
+                .push(format!("text:{text}"));
+            let mut pages = self.pages.lock().expect("pages mutex");
+            let page = pages.entry(scope.clone()).or_insert_with(|| BrowserPage {
+                url: "about:blank".to_owned(),
+                title: "Blank".to_owned(),
+                targets: Vec::new(),
+                screenshot_artifact: None,
+                screenshot_bytes: None,
+            });
+            page.title = format!("Text {text}");
+            page.screenshot_bytes = Some(b"\x89PNG\r\n\x1a\nTEXTSHOT".to_vec());
+            Ok(BrowserBackendOutcome::new(page.clone()))
         }
 
         fn close_scope(&self, scope: &BrowserScope) -> Result<(), BrowserError> {
@@ -406,6 +518,7 @@ mod tests {
             turn_id: "turn-1".into(),
             provider_id: CONTEXT_PROVIDER_ID.into(),
             input: Value::Null,
+            query: None,
         };
         let ctx_res = run_single_task(
             &mut ctx_runner,
@@ -1046,6 +1159,7 @@ mod tests {
             turn_id: "turn-1".into(),
             provider_id: CONTEXT_PROVIDER_ID.into(),
             input: Value::Null,
+            query: None,
         };
         let ctx_res = run_single_task(
             &mut ctx_runner,
@@ -1543,5 +1657,229 @@ mod tests {
         manager.close_scope(&popup_scope).expect("close popup");
         manager.close_scope(&scope).expect("close main");
         backend.shutdown();
+    }
+
+    #[test]
+    fn browser_profile_config_and_visible_window_state_transitions() {
+        let dir = tempdir().expect("tempdir");
+        let profile_dir = dir.path().join("browser-profile");
+
+        // 1. Default CdpBrowserConfig keeps headless=true and ephemeral user_data_dir=None.
+        let default_cfg = CdpBrowserConfig::default();
+        assert!(default_cfg.headless);
+        assert!(default_cfg.user_data_dir.is_none());
+
+        // 2. Persistent profile config stores user_data_dir and preserves headless=true by default.
+        let persistent_cfg = CdpBrowserConfig::new().with_user_data_dir(&profile_dir);
+        assert!(persistent_cfg.headless);
+        assert_eq!(
+            persistent_cfg.user_data_dir.as_deref(),
+            Some(profile_dir.as_path())
+        );
+
+        // 3. CdpBrowserBackend transitions headless <-> visible cleanly without spawning when idle.
+        let cdp_backend = Arc::new(CdpBrowserBackend::new(persistent_cfg));
+        assert!(cdp_backend.is_headless());
+        let cdp_manager =
+            BrowserSessionManager::with_artifacts_root(Arc::clone(&cdp_backend) as _, dir.path());
+        assert!(!cdp_manager.is_visible_window());
+
+        assert!(
+            cdp_manager
+                .set_visible_window(true)
+                .expect("switch to visible")
+        );
+        assert!(cdp_manager.is_visible_window());
+        assert!(!cdp_backend.is_headless());
+        assert!(!cdp_backend.config().headless);
+        assert_eq!(
+            cdp_backend.config().user_data_dir.as_deref(),
+            Some(profile_dir.as_path())
+        );
+
+        assert!(
+            !cdp_manager
+                .set_visible_window(false)
+                .expect("switch back to headless")
+        );
+        assert!(!cdp_manager.is_visible_window());
+        assert!(cdp_backend.is_headless());
+        assert!(cdp_backend.config().headless);
+
+        // 4. Mock and Unavailable backends default to headless no-op.
+        let mock_manager = BrowserSessionManager::with_artifacts_root(
+            Arc::new(MockBrowserBackend::new()),
+            dir.path(),
+        );
+        assert!(!mock_manager.is_visible_window());
+        assert!(!mock_manager.set_visible_window(true).expect("mock noop"));
+        assert!(!mock_manager.is_visible_window());
+
+        let unavailable_manager = BrowserSessionManager::unavailable_in_dir(dir.path());
+        assert!(!unavailable_manager.is_visible_window());
+        assert!(
+            !unavailable_manager
+                .set_visible_window(true)
+                .expect("unavailable noop")
+        );
+        assert!(!unavailable_manager.is_visible_window());
+    }
+
+    #[test]
+    fn surface_input_dispatch_clamps_uv_validates_inputs_and_honors_human_control() {
+        // 1. Direct UV-to-viewport coordinate mapping & validation.
+        assert_eq!(
+            map_surface_uv_to_viewport(0.5, 0.25, 1280, 800).expect("valid uv"),
+            (640.0, 200.0)
+        );
+        assert_eq!(
+            map_surface_uv_to_viewport(-0.5, 1.5, 1280, 800).expect("clamped uv"),
+            (0.0, 800.0)
+        );
+        assert!(matches!(
+            map_surface_uv_to_viewport(f32::NAN, 0.5, 1280, 800).unwrap_err(),
+            BrowserError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            map_surface_uv_to_viewport(0.5, f32::INFINITY, 1280, 800).unwrap_err(),
+            BrowserError::InvalidInput(_)
+        ));
+
+        // 2. Session manager dispatches pointer/wheel/key/text, clamps UV, bumps page_version,
+        // materializes screenshots, and honors Human control (clearing targets).
+        let dir = tempdir().expect("tempdir");
+        let backend = Arc::new(MockBrowserBackend::new());
+        let manager = BrowserSessionManager::with_artifacts_root(
+            Arc::clone(&backend) as Arc<dyn BrowserBackend>,
+            dir.path(),
+        );
+        let scope = test_scope("surface-tab");
+
+        let opened = manager.open_scope(&scope).expect("open scope");
+        assert_eq!(opened.page_version, 1);
+        assert!(!opened.page.targets.is_empty());
+
+        // Reject invalid inputs cleanly without mutating state.
+        assert!(matches!(
+            manager
+                .host_surface_pointer(
+                    &scope,
+                    BrowserSurfacePointerInput {
+                        u: f32::NAN,
+                        v: 0.5,
+                        button: BrowserMouseButton::Left,
+                        kind: BrowserPointerEventKind::Down,
+                        click_count: 1,
+                    },
+                )
+                .unwrap_err(),
+            BrowserError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            manager
+                .host_surface_wheel(
+                    &scope,
+                    BrowserSurfaceWheelInput {
+                        u: 0.5,
+                        v: 0.5,
+                        delta_x: 0.0,
+                        delta_y: f32::INFINITY,
+                    },
+                )
+                .unwrap_err(),
+            BrowserError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            manager
+                .host_surface_key(
+                    &scope,
+                    BrowserSurfaceKeyInput {
+                        key: "   ".into(),
+                        shift: false,
+                        ctrl: false,
+                        alt: false,
+                        meta: false,
+                    },
+                )
+                .unwrap_err(),
+            BrowserError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            manager.host_surface_text(&scope, "").unwrap_err(),
+            BrowserError::InvalidInput(_)
+        ));
+
+        // Pointer with out-of-range UV is clamped safely to [0.0, 1.0].
+        let s1 = manager
+            .host_surface_pointer(
+                &scope,
+                BrowserSurfacePointerInput {
+                    u: 1.4,
+                    v: -0.2,
+                    button: BrowserMouseButton::Left,
+                    kind: BrowserPointerEventKind::Down,
+                    click_count: 1,
+                },
+            )
+            .expect("pointer down");
+        assert_eq!(s1.page_version, 2);
+        assert!(
+            s1.page
+                .screenshot_artifact
+                .as_deref()
+                .is_some_and(is_opaque_browser_resource_ref)
+        );
+        assert!(s1.page.screenshot_bytes.is_none());
+
+        // Wheel event bumps page_version.
+        let s2 = manager
+            .host_surface_wheel(
+                &scope,
+                BrowserSurfaceWheelInput {
+                    u: 0.5,
+                    v: 0.5,
+                    delta_x: 0.0,
+                    delta_y: 120.0,
+                },
+            )
+            .expect("wheel");
+        assert_eq!(s2.page_version, 3);
+
+        // Switch to Human control: surface key and text continue working, targets stay cleared.
+        let taken = manager.human_takeover(&scope).expect("human takeover");
+        assert_eq!(taken.control, BrowserControl::Human);
+
+        let s3 = manager
+            .host_surface_key(
+                &scope,
+                BrowserSurfaceKeyInput {
+                    key: "Enter".into(),
+                    shift: false,
+                    ctrl: true,
+                    alt: false,
+                    meta: false,
+                },
+            )
+            .expect("key in human control");
+        assert_eq!(s3.control, BrowserControl::Human);
+        assert_eq!(s3.page_version, taken.page_version + 1);
+        assert!(s3.page.targets.is_empty());
+
+        let s4 = manager
+            .host_surface_text(&scope, "hello world")
+            .expect("text in human control");
+        assert_eq!(s4.control, BrowserControl::Human);
+        assert_eq!(s4.page_version, s3.page_version + 1);
+        assert!(s4.page.targets.is_empty());
+
+        assert_eq!(
+            backend.recorded_surface_events(),
+            vec![
+                "pointer:Down:Left:1.00,0.00:1",
+                "wheel:0.50,0.50:0.0,120.0",
+                "key:Enter:0100",
+                "text:hello world",
+            ]
+        );
     }
 }

@@ -1,5 +1,6 @@
 use std::env;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -10,6 +11,7 @@ use lilia_harness::{
     LiliaHarnessRuntime, LiliaMode, LiliaTrajectoryView, ProductWorkflowRunStatus, ProjectId,
     TaskId,
 };
+use lilia_platform::launcher::{INSTANCE_LOCK_FILE_NAME, INSTANCE_LOCK_REL_DIR};
 use lilia_platform::power::KeepAwakeGuard;
 use lilia_storage::{
     LiliaDataPaths, SqliteProductStore, execute_legacy_import, list_migration_runs,
@@ -19,6 +21,7 @@ use serde_json::{Value, json};
 
 const DEFAULT_SERVE_PORT: u16 = 41478;
 const DEFAULT_TICK_INTERVAL_MS: u64 = 5_000;
+const SERVICE_LOCK_FILE_NAME: &str = "service.json";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ServeOptions {
@@ -335,12 +338,112 @@ fn publish_automation_run_event(
     );
 }
 
+/// RAII lock file (`$LILIA_HOME/run/service.json`) preventing multiple `lilia-service --serve`
+/// daemons from sharing and clobbering the same `$LILIA_HOME`.
+struct ServiceInstanceGuard {
+    lock_path: PathBuf,
+    pid: u32,
+    bind_addr: String,
+}
+
+impl ServiceInstanceGuard {
+    fn acquire(
+        paths: &LiliaDataPaths,
+        bind_addr: SocketAddr,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let run_dir = paths.home().join(INSTANCE_LOCK_REL_DIR);
+        fs::create_dir_all(&run_dir)?;
+        let lock_path = run_dir.join(SERVICE_LOCK_FILE_NAME);
+        if let Ok(raw) = fs::read_to_string(&lock_path)
+            && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+            && let Some(existing_addr_str) = parsed.get("bind_addr").and_then(Value::as_str)
+            && let Ok(existing_addr) = existing_addr_str.parse::<SocketAddr>()
+            && TcpStream::connect_timeout(&existing_addr, Duration::from_millis(250)).is_ok()
+        {
+            let existing_pid = parsed.get("pid").and_then(Value::as_u64).unwrap_or(0);
+            return Err(format!(
+                "another lilia-service --serve instance (pid={existing_pid}, addr={existing_addr}) is already running for `{}`; refusing to start a duplicate daemon",
+                paths.home().display()
+            )
+            .into());
+        }
+        let pid = std::process::id();
+        let bind_addr_str = bind_addr.to_string();
+        let payload = json!({
+            "pid": pid,
+            "bind_addr": bind_addr_str,
+        });
+        fs::write(&lock_path, serde_json::to_string_pretty(&payload)?)?;
+        Ok(Self {
+            lock_path,
+            pid,
+            bind_addr: bind_addr_str,
+        })
+    }
+}
+
+impl Drop for ServiceInstanceGuard {
+    fn drop(&mut self) {
+        if let Ok(raw) = fs::read_to_string(&self.lock_path)
+            && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+            && parsed.get("pid").and_then(Value::as_u64) == Some(u64::from(self.pid))
+            && parsed.get("bind_addr").and_then(Value::as_str) == Some(self.bind_addr.as_str())
+        {
+            let _ = fs::remove_file(&self.lock_path);
+        }
+    }
+}
+
+/// Checks whether a live LiliaCode Desktop instance currently holds `$LILIA_HOME/run/instance.json`.
+fn detect_running_desktop_instance(paths: &LiliaDataPaths) -> Option<(u64, u16)> {
+    let lock_path = paths
+        .home()
+        .join(INSTANCE_LOCK_REL_DIR)
+        .join(INSTANCE_LOCK_FILE_NAME);
+    let raw = fs::read_to_string(&lock_path).ok()?;
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    let port = u16::try_from(parsed.get("port")?.as_u64()?).ok()?;
+    let pid = parsed.get("pid").and_then(Value::as_u64).unwrap_or(0);
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    TcpStream::connect_timeout(&addr, Duration::from_millis(250))
+        .ok()
+        .map(|_| (pid, port))
+}
+
 fn start_service_daemon(
     paths: LiliaDataPaths,
     mode: LiliaMode,
     options: ServeOptions,
     shutdown: Arc<AtomicBool>,
 ) -> Result<ServiceDaemonHandle, Box<dyn std::error::Error>> {
+    // Reject duplicate `--serve` instances before opening SQLite/runtime.
+    let pre_check_lock = paths
+        .home()
+        .join(INSTANCE_LOCK_REL_DIR)
+        .join(SERVICE_LOCK_FILE_NAME);
+    if let Ok(raw) = fs::read_to_string(&pre_check_lock)
+        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+        && let Some(existing_addr_str) = parsed.get("bind_addr").and_then(Value::as_str)
+        && let Ok(existing_addr) = existing_addr_str.parse::<SocketAddr>()
+        && TcpStream::connect_timeout(&existing_addr, Duration::from_millis(250)).is_ok()
+    {
+        let existing_pid = parsed.get("pid").and_then(Value::as_u64).unwrap_or(0);
+        return Err(format!(
+            "another lilia-service --serve instance (pid={existing_pid}, addr={existing_addr}) is already running for `{}`; refusing to start a duplicate daemon",
+            paths.home().display()
+        )
+        .into());
+    }
+
+    let desktop_warning = detect_running_desktop_instance(&paths).map(|(pid, _)| {
+        let msg = format!(
+            "warning: LiliaCode Desktop (pid={pid}) is already using `{}`; concurrent SQLite session write protection is active, avoid editing the same task simultaneously",
+            paths.home().display()
+        );
+        eprintln!("{msg}");
+        msg
+    });
+
     let runtime = LiliaHarnessRuntime::open(paths.clone(), mode)?;
     let remote_status = runtime.remote_status()?;
     let keep_awake_requested = options.keep_awake || remote_status.keep_awake_enabled;
@@ -352,8 +455,9 @@ fn start_service_daemon(
 
     let bridge = runtime.start_remote_bridge(options.bind_addr)?;
     let local_addr = bridge.local_addr();
+    let service_guard = ServiceInstanceGuard::acquire(&paths, local_addr)?;
     let bridge_url = bridge.bridge_url();
-    let startup_info = json!({
+    let mut startup_info = json!({
         "status": "serving",
         "bridge_url": bridge_url,
         "bind_addr": local_addr.to_string(),
@@ -362,7 +466,13 @@ fn start_service_daemon(
         "home_dir": paths.home().display().to_string(),
         "keep_awake": keep_awake_guard.is_some(),
         "tick_interval_ms": options.tick_interval_ms,
+        "desktop_instance_detected": desktop_warning.is_some(),
     });
+    if let Some(warning) = desktop_warning
+        && let Some(obj) = startup_info.as_object_mut()
+    {
+        obj.insert("warning".into(), Value::String(warning));
+    }
 
     let worker_shutdown = Arc::clone(&shutdown);
     let tick_interval = Duration::from_millis(options.tick_interval_ms.max(50));
@@ -371,6 +481,7 @@ fn start_service_daemon(
         .name("lilia-service-daemon".to_owned())
         .spawn(move || {
             let _keep_awake = keep_awake_guard;
+            let _service_guard = service_guard;
             let runtime = runtime;
             let bridge = bridge;
 
@@ -1300,5 +1411,67 @@ mod tests {
             lilia_platform::power::active_keep_awake_count(),
             baseline_awake
         );
+    }
+
+    #[test]
+    fn serve_rejects_duplicate_daemon_and_warns_when_desktop_instance_is_running() {
+        let home = tempfile::tempdir().expect("temp home");
+        let paths = LiliaDataPaths::from_home(home.path());
+
+        // Simulate a running Desktop instance lock (`run/instance.json` with reachable port).
+        let desktop_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock desktop ipc");
+        let desktop_port = desktop_listener.local_addr().unwrap().port();
+        let run_dir = paths.home().join(INSTANCE_LOCK_REL_DIR);
+        fs::create_dir_all(&run_dir).expect("create run dir");
+        fs::write(
+            run_dir.join(INSTANCE_LOCK_FILE_NAME),
+            json!({ "pid": 4242, "port": desktop_port, "token": "mock" }).to_string(),
+        )
+        .expect("write desktop instance lock");
+
+        let shutdown1 = Arc::new(AtomicBool::new(false));
+        let daemon1 = start_service_daemon(
+            paths.clone(),
+            LiliaMode::Standard,
+            ServeOptions {
+                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                keep_awake: false,
+                tick_interval_ms: 200,
+            },
+            Arc::clone(&shutdown1),
+        )
+        .expect("first daemon starts");
+        assert_eq!(daemon1.startup_info["desktop_instance_detected"], true);
+        assert!(
+            daemon1.startup_info["warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("4242")),
+            "expected warning referencing desktop pid, got: {}",
+            daemon1.startup_info
+        );
+
+        // Second `--serve` on the same LILIA_HOME must be rejected cleanly.
+        let shutdown2 = Arc::new(AtomicBool::new(false));
+        let dup_err = match start_service_daemon(
+            paths.clone(),
+            LiliaMode::Standard,
+            ServeOptions {
+                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                keep_awake: false,
+                tick_interval_ms: 200,
+            },
+            Arc::clone(&shutdown2),
+        ) {
+            Ok(_) => panic!("duplicate --serve daemon must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            dup_err.to_string().contains("already running"),
+            "unexpected duplicate error: {dup_err}"
+        );
+
+        daemon1.shutdown();
+        drop(desktop_listener);
     }
 }

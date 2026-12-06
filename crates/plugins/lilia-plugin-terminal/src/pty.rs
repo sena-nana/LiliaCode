@@ -65,6 +65,7 @@ struct SharedPtyState {
     info: PtySessionInfo,
     scrollback: VecDeque<u8>,
     max_scrollback_bytes: usize,
+    utf8_carry: Vec<u8>,
     next_seq: u64,
     subscribers: Vec<mpsc::Sender<PtyOutputChunk>>,
 }
@@ -88,17 +89,33 @@ impl SharedPtyState {
                 self.scrollback.extend(bytes.iter().copied());
             }
         }
+        self.utf8_carry.extend_from_slice(bytes);
+        let text = crate::runner::drain_valid_utf8(&mut self.utf8_carry);
         self.next_seq = self.next_seq.saturating_add(1);
         let chunk = PtyOutputChunk {
             session_id: self.info.session_id.clone(),
             seq: self.next_seq,
             data: bytes.to_vec(),
-            text: String::from_utf8_lossy(bytes).into_owned(),
+            text,
         };
         self.subscribers.retain(|tx| tx.send(chunk.clone()).is_ok());
     }
 
     fn mark_exited(&mut self, exit_code: Option<i32>) {
+        if !self.utf8_carry.is_empty() {
+            let text = String::from_utf8_lossy(&self.utf8_carry).into_owned();
+            self.utf8_carry.clear();
+            if !text.is_empty() {
+                self.next_seq = self.next_seq.saturating_add(1);
+                let chunk = PtyOutputChunk {
+                    session_id: self.info.session_id.clone(),
+                    seq: self.next_seq,
+                    data: Vec::new(),
+                    text,
+                };
+                self.subscribers.retain(|tx| tx.send(chunk.clone()).is_ok());
+            }
+        }
         self.info.alive = false;
         self.info.exit_code = exit_code;
         self.subscribers.clear();
@@ -212,6 +229,7 @@ impl PtySessionManager {
             info: info.clone(),
             scrollback: VecDeque::with_capacity(self.max_scrollback_bytes.min(64 * 1024)),
             max_scrollback_bytes: self.max_scrollback_bytes,
+            utf8_carry: Vec::new(),
             next_seq: 0,
             subscribers: Vec::new(),
         }));
@@ -291,7 +309,11 @@ impl PtySessionManager {
     /// Returns a UTF-8 snapshot of the bounded scrollback ring buffer for `session_id`.
     pub fn read_buffer(&self, session_id: &str) -> Result<String, TerminalError> {
         let bytes = self.read_buffer_bytes(session_id)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        let mut start = 0;
+        while start < bytes.len() && start < 3 && (bytes[start] & 0xC0) == 0x80 {
+            start += 1;
+        }
+        Ok(String::from_utf8_lossy(&bytes[start..]).into_owned())
     }
 
     /// Returns a raw byte snapshot of the bounded scrollback ring buffer for `session_id`.
@@ -631,6 +653,29 @@ mod platform {
         }
     }
 
+    fn format_windows_pty_command(shell: &str) -> String {
+        let trimmed = shell.trim();
+        let unquoted = trimmed.trim_matches('"');
+        let is_bare_cmd = Path::new(unquoted)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd")
+            })
+            && !trimmed.contains(" /")
+            && !trimmed.contains(" -");
+        let quoted = if trimmed.contains(' ') && !trimmed.starts_with('"') {
+            format!("\"{trimmed}\"")
+        } else {
+            trimmed.to_owned()
+        };
+        if is_bare_cmd {
+            format!("{quoted} /K chcp 65001>nul")
+        } else {
+            quoted
+        }
+    }
+
     impl PlatformPtyBackend {
         pub(super) fn spawn(
             cwd: &Path,
@@ -725,11 +770,7 @@ mod platform {
             si.startup_info.h_std_error = null_mut();
             si.lp_attribute_list = attr_list;
 
-            let formatted_shell = if shell.contains(' ') && !shell.starts_with('"') {
-                format!("\"{shell}\"")
-            } else {
-                shell.to_owned()
-            };
+            let formatted_shell = format_windows_pty_command(shell);
             let mut cmd_utf16: Vec<u16> = formatted_shell
                 .encode_utf16()
                 .chain(std::iter::once(0))
@@ -1167,3 +1208,45 @@ mod platform {
 }
 
 use platform::{PlatformPtyBackend, PlatformPtyReader};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_pty_state_preserves_split_multibyte_utf8_across_chunks() {
+        let (tx, rx) = mpsc::channel();
+        let mut state = SharedPtyState {
+            info: PtySessionInfo {
+                session_id: "pty-utf8".into(),
+                cwd: PathBuf::from("."),
+                shell: "sh".into(),
+                cols: 80,
+                rows: 24,
+                pid: 1,
+                alive: true,
+                exit_code: None,
+            },
+            scrollback: VecDeque::new(),
+            max_scrollback_bytes: 1024,
+            utf8_carry: Vec::new(),
+            next_seq: 0,
+            subscribers: vec![tx],
+        };
+
+        let sample = "你好世界🚀UTF8";
+        let raw = sample.as_bytes();
+        // Split right in the middle of 3-byte CJK and 4-byte emoji characters.
+        state.push_output(&raw[..4]);
+        state.push_output(&raw[4..10]);
+        state.push_output(&raw[10..14]);
+        state.push_output(&raw[14..]);
+
+        let mut combined = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            combined.push_str(&chunk.text);
+        }
+        assert_eq!(combined, sample);
+        assert!(!combined.contains('\u{FFFD}'));
+    }
+}

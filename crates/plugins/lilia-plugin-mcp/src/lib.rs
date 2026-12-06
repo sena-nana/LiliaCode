@@ -21,9 +21,10 @@ pub use protocol::{
     McpPromptDefinition, McpResourceDefinition, McpToolCallResult, McpToolDefinition,
 };
 pub use tools::{
-    MCP_TOOL_PROTOCOL, McpToolProtocol, McpToolRunner, PLUGIN_ID, TOOLS_RUNNER_ID,
-    descriptor_for_mcp_tool, execute_tool_request, format_mcp_tool_name, parse_mcp_tool_name,
-    tool_descriptors, tools_plugin,
+    MCP_TOOL_PROTOCOL, McpToolProtocol, McpToolRunner, PLUGIN_ID, TOOL_GET_PROMPT,
+    TOOL_READ_RESOURCE, TOOLS_RUNNER_ID, builtin_tool_descriptors, descriptor_for_mcp_tool,
+    execute_tool_request, format_mcp_tool_name, parse_mcp_tool_name, tool_descriptors,
+    tools_plugin,
 };
 pub use transport::{
     McpTransport, StdioTransport, StreamableHttpTransport, filtered_stdio_environment,

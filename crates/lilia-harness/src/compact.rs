@@ -1,7 +1,7 @@
 use lilia_contracts::TaskId;
 use mutsuki_agent_contracts::{
     AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentMessage, AgentRole, AgentSession,
-    ContextProvenance,
+    ContextInjectionPlacement, ContextProvenance,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -25,7 +25,7 @@ impl Default for ContextCompactionOptions {
         Self {
             keep_recent_turns: 2,
             max_summary_chars: 4_000,
-            use_model_summary: false,
+            use_model_summary: true,
         }
     }
 }
@@ -251,6 +251,7 @@ pub(crate) fn build_compacted_events(
                 source_session_id.to_owned(),
                 summarized_turns.to_string(),
             ),
+            placement: ContextInjectionPlacement::Prefix,
         },
     });
     for (offset, env) in recent_events.iter().enumerate() {

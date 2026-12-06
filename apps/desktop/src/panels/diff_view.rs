@@ -8,9 +8,10 @@ use nana_ui::runtime::view::{
 };
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, DiffEvent, DiffHunk,
-    DiffLayout, DiffLine, DiffReviewActions, DiffView, LengthSpec, ListItem, ListItemRole,
-    NodeStyle, PathText, PointerEventsSpec, PopoverPlacement, SegmentedOptionChosen,
-    SemanticColorRole, SplitPane, SplitPaneModel, Stack, StatusTone, Text, TextSubmitted, Toolbar,
+    DiffLayout, DiffLine, DiffReviewActions, DiffView, IconButton, LengthSpec, ListItem,
+    ListItemRole, NodeStyle, PathText, PointerEventsSpec, PopoverPlacement, SegmentedOptionChosen,
+    Select, SelectChanged, SelectOption, SemanticColorRole, SplitPane, SplitPaneModel, Stack,
+    StatusTone, Text, TextSubmitted, Toolbar,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 use nana_ui::{ButtonKind, SplitAxis};
@@ -21,36 +22,117 @@ use crate::store::{
     DiffFileRow, DiffHunkRow, GitStatusEntryRowStoreFields, ShellStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
 };
-use crate::target_ids::{self, bind_target};
+use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
 const WIDE_DIFF_THRESHOLD_PX: u32 = 580;
 const WIDE_DIFF_LIST_WIDTH_PX: f32 = 248.0;
 const COMPACT_DIFF_LIST_HEIGHT_PX: f32 = 176.0;
+const BRANCH_SELECT_MAX_WIDTH_PX: f32 = 148.0;
 
 pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let tools = store.tools();
-    let toolbar = widget(Toolbar::new().label("代码变更工具栏").chrome(false)).children((
-        status_badge(move || {
-            if tools.git_is_repo().get() {
-                let branch = tools.git_branch().get();
-                if branch.is_empty() {
-                    Arc::from("游离指针")
-                } else {
-                    Arc::from(branch)
+    let branch_control = dynamic(
+        move || {
+            (
+                tools.git_is_repo().get(),
+                tools.git_branch().get(),
+                tools.git_branches().get(),
+            )
+        },
+        move |(is_repo, current_branch, branches)| {
+            if !*is_repo {
+                return status_badge(Arc::<str>::from("未关联代码仓库"))
+                    .tone(StatusTone::Neutral)
+                    .compact(true)
+                    .into_any();
+            }
+
+            let mut branch_names = branches.clone();
+            if !current_branch.is_empty() && !branch_names.iter().any(|b| b == current_branch) {
+                branch_names.insert(0, current_branch.clone());
+            }
+            let options: Vec<SelectOption> = branch_names
+                .iter()
+                .map(|name| SelectOption::new(name.clone(), name.clone()))
+                .collect();
+            let active_branch = current_branch.clone();
+            let selected_opt =
+                (!current_branch.is_empty()).then(|| Arc::from(current_branch.as_str()));
+
+            let branch_select = if options.is_empty() {
+                status_badge(Arc::<str>::from("游离指针"))
+                    .tone(StatusTone::Info)
+                    .compact(true)
+                    .into_any()
+            } else {
+                let mut select_widget = Select::new(selected_opt)
+                    .label("切换分支")
+                    .placeholder("游离指针")
+                    .size(ControlSize::Small)
+                    .fit_options(true)
+                    .options(options);
+                {
+                    let layout = select_widget.style.layout_mut();
+                    layout.width = Some(LengthSpec::Shrink);
+                    layout.min_width = Some(LengthSpec::Px(0.0));
+                    layout.max_width = Some(LengthSpec::Px(BRANCH_SELECT_MAX_WIDTH_PX));
+                    layout.flex_shrink = Some(1.0);
+                    layout.allow_shrink = true;
                 }
-            } else {
-                Arc::from("未关联代码仓库")
-            }
-        })
-        .tone(move || {
-            if tools.git_is_repo().get() {
-                StatusTone::Info
-            } else {
-                StatusTone::Neutral
-            }
-        })
-        .compact(true),
+                bind_target_dynamic(
+                    widget(select_widget).on_cx(move |_, ev: &SelectChanged, cx| {
+                        let target = ev.value.to_string();
+                        if !target.trim().is_empty() && target != active_branch {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                CodingMsg::GitCheckoutBranch(target),
+                            ));
+                        }
+                    }),
+                    String::from("lilia.diff.branch-select"),
+                )
+                .into_any()
+            };
+
+            let new_branch_toggle = bind_target_dynamic(
+                widget(
+                    IconButton::new(tabler::GIT_BRANCH, "新建分支")
+                        .kind(ButtonKind::Subtle)
+                        .size(ControlSize::Small)
+                        .with_tooltip("新建分支"),
+                )
+                .flex_shrink(0.0)
+                .bind(move |btn| {
+                    btn.kind = if tools.new_branch_form_open().get() {
+                        ButtonKind::Selected
+                    } else {
+                        ButtonKind::Subtle
+                    };
+                })
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        CodingMsg::ToggleNewBranchForm,
+                    ));
+                }),
+                String::from("lilia.diff.new-branch-toggle"),
+            );
+
+            widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .align(AlignSpec::Center)
+                    .shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((branch_select, new_branch_toggle))
+            .into_any()
+        },
+    );
+
+    let mut diff_toolbar = Toolbar::new().label("代码变更工具栏").chrome(false);
+    diff_toolbar.style.layout_mut().min_width = Some(LengthSpec::Px(0.0));
+    let toolbar = widget(diff_toolbar).children((
+        branch_control,
         widget(Text::new("").color(SemanticColorRole::Muted).truncating())
             .flex_shrink(1.0)
             .min_width(LengthSpec::Px(0.0))
@@ -74,7 +156,9 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 segmented_option("未暂存")
                     .selected(move || !tools.diff_view_staged().get())
                     .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(CodingMsg::SetDiffViewStaged(false)));
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            CodingMsg::SetDiffViewStaged(false),
+                        ));
                     }),
                 target_ids::DIFF_VIEW_UNSTAGED,
             ),
@@ -82,12 +166,89 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 segmented_option("已暂存")
                     .selected(move || tools.diff_view_staged().get())
                     .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(CodingMsg::SetDiffViewStaged(true)));
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            CodingMsg::SetDiffViewStaged(true),
+                        ));
                     }),
                 target_ids::DIFF_VIEW_STAGED,
             ),
         )),
     ));
+
+    let new_branch_bar = when(
+        move || tools.git_is_repo().get() && tools.new_branch_form_open().get(),
+        move || {
+            widget(
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .align(AlignSpec::Center)
+                    .padding_step(SpacingStep::Xxl, SpacingStep::Sm)
+                    .surface(SemanticColorRole::Subtle)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                widget(
+                    Stack::row(0.0)
+                        .width(LengthSpec::Px(0.0))
+                        .grow(1.0)
+                        .shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0))
+                        .with_layout(|layout| {
+                            layout.allow_shrink = true;
+                        }),
+                )
+                .children(bind_target_dynamic(
+                    text_input()
+                        .label("新分支名称")
+                        .placeholder("输入新分支名称（如 feat/my-branch）")
+                        .model(tools.draft_new_branch_name())
+                        .on_cx(move |_, _: &TextSubmitted, cx| {
+                            if !tools
+                                .draft_new_branch_name()
+                                .get_untracked()
+                                .trim()
+                                .is_empty()
+                            {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    CodingMsg::GitCreateBranch,
+                                ));
+                            }
+                        }),
+                    String::from("lilia.diff.new-branch.input"),
+                )),
+                bind_target_dynamic(
+                    widget(
+                        Button::new("创建并切换")
+                            .kind(ButtonKind::Primary)
+                            .size(ControlSize::Small),
+                    )
+                    .flex_shrink(0.0)
+                    .disabled(move || tools.draft_new_branch_name().get().trim().is_empty())
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            CodingMsg::GitCreateBranch,
+                        ));
+                    }),
+                    String::from("lilia.diff.new-branch.create"),
+                ),
+                bind_target_dynamic(
+                    widget(
+                        IconButton::new(tabler::X, "取消新建分支")
+                            .kind(ButtonKind::Text)
+                            .size(ControlSize::Small)
+                            .with_tooltip("取消"),
+                    )
+                    .flex_shrink(0.0)
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            CodingMsg::ToggleNewBranchForm,
+                        ));
+                    }),
+                    String::from("lilia.diff.new-branch.cancel"),
+                ),
+            ))
+        },
+    );
 
     let has_staged_files = move || {
         tools
@@ -136,7 +297,9 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                 .iter()
                                 .any(|e| e.bucket == "Staged");
                             if has_msg && has_staged {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(CodingMsg::GitCommitChanges));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    CodingMsg::GitCommitChanges,
+                                ));
                             }
                         }),
                     target_ids::DIFF_COMMIT_INPUT,
@@ -152,7 +315,9 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         tools.draft_commit_message().get().trim().is_empty() || !has_staged_files()
                     })
                     .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(CodingMsg::GitCommitChanges));
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            CodingMsg::GitCommitChanges,
+                        ));
                     }),
                     target_ids::DIFF_COMMIT_SUBMIT,
                 ),
@@ -194,6 +359,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
 
     widget(Stack::fill_column(0.0).min_width(LengthSpec::Px(0.0))).children((
         toolbar,
+        new_branch_bar,
         commit_bar,
         divider(),
         main_split,
@@ -204,37 +370,108 @@ fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let tools = store.tools();
     let header = widget(
-        Stack::bar(0.0)
-            .gap_step(SpacingStep::Xs)
-            .align(AlignSpec::Center)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xxs)
             .padding_step(SpacingStep::Lg, SpacingStep::Xs)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
         widget(
-            Text::new("变更文件")
-                .role(TypeRole::Hint)
-                .weight(TextWeight::Semibold)
-                .color(SemanticColorRole::Muted),
-        ),
-        widget(Stack::spacer()),
-        when(
-            move || !shell.activity_focus_id().get().is_empty(),
-            || {
-                bind_target(
-                    widget(
-                        Button::new("全部")
-                            .kind(ButtonKind::Text)
-                            .size(ControlSize::Small),
+            Stack::bar(0.0)
+                .gap_step(SpacingStep::Xs)
+                .align(AlignSpec::Center)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((
+            widget(
+                Text::new("变更文件")
+                    .role(TypeRole::Hint)
+                    .weight(TextWeight::Semibold)
+                    .color(SemanticColorRole::Muted),
+            ),
+            widget(Stack::spacer()),
+            when(
+                move || !shell.activity_focus_id().get().is_empty(),
+                || {
+                    bind_target(
+                        widget(
+                            Button::new("全部")
+                                .kind(ButtonKind::Text)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ShellMsg::OpenActivityDetail {
+                                    tab: WorkbenchTab::Diff,
+                                    focus_id: None,
+                                },
+                            ));
+                        }),
+                        target_ids::DIFF_FOCUS_CLEAR,
                     )
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::OpenActivityDetail {
-                                tab: WorkbenchTab::Diff,
-                                focus_id: None,
-                            }));
-                    }),
-                    target_ids::DIFF_FOCUS_CLEAR,
+                },
+            ),
+        )),
+        when(
+            move || !tools.git_entries().is_empty(),
+            move || {
+                widget(
+                    Stack::bar(0.0)
+                        .gap_step(SpacingRole::Buttons)
+                        .wrap(true)
+                        .align(AlignSpec::Center)
+                        .min_width(LengthSpec::Px(0.0)),
                 )
+                .children((
+                    when(
+                        move || {
+                            tools
+                                .git_entries()
+                                .get()
+                                .iter()
+                                .any(|e| e.bucket != "Staged")
+                        },
+                        || {
+                            bind_target_dynamic(
+                                widget(
+                                    Button::new("全部暂存")
+                                        .kind(ButtonKind::Subtle)
+                                        .size(ControlSize::Small),
+                                )
+                                .on_cx(|_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        CodingMsg::GitStageAll,
+                                    ));
+                                }),
+                                String::from("lilia.diff.stage-all"),
+                            )
+                        },
+                    ),
+                    when(
+                        move || {
+                            tools
+                                .git_entries()
+                                .get()
+                                .iter()
+                                .any(|e| e.bucket == "Staged")
+                        },
+                        || {
+                            bind_target_dynamic(
+                                widget(
+                                    Button::new("全部取消暂存")
+                                        .kind(ButtonKind::Subtle)
+                                        .size(ControlSize::Small),
+                                )
+                                .on_cx(|_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        CodingMsg::GitUnstageAll,
+                                    ));
+                                }),
+                                String::from("lilia.diff.unstage-all"),
+                            )
+                        },
+                    ),
+                ))
             },
         ),
     ));
@@ -273,6 +510,7 @@ fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
                 let unstage_path = path.clone();
                 let discard_path = path.clone();
                 let is_staged = bucket == "Staged";
+                let is_untracked = bucket == "Untracked";
 
                 let status_mark = widget(
                     Text::new(match bucket.as_str() {
@@ -303,7 +541,9 @@ fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
                         .children(bind_target(
                             widget(ActionMenuItem::new("取消暂存").leading(tabler::ARROW_BACK_UP))
                                 .on_cx(move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(CodingMsg::GitUnstageFile(unstage_path.clone())));
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        CodingMsg::GitUnstageFile(unstage_path.clone()),
+                                    ));
                                 }),
                             target_ids::diff_file_unstage_target_id(&entry_id),
                         )),
@@ -323,7 +563,11 @@ fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
                             bind_target(
                                 widget(ActionMenuItem::new("暂存").leading(tabler::PLUS)).on_cx(
                                     move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(CodingMsg::GitStageFile(stage_path.clone())));
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                CodingMsg::GitStageFile(stage_path.clone()),
+                                            ),
+                                        );
                                     },
                                 ),
                                 target_ids::diff_file_stage_target_id(&entry_id),
@@ -331,11 +575,15 @@ fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
                             bind_target(
                                 widget(ActionMenuItem::new("放弃更改").leading(tabler::TRASH))
                                     .on_cx(move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(
-                                                PendingConfirmAction::GitDiscardFile(
-                                                    discard_path.clone(),
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                ShellMsg::RequestConfirm(
+                                                    PendingConfirmAction::GitDiscardFile(
+                                                        discard_path.clone(),
+                                                    ),
                                                 ),
-                                            )));
+                                            ),
+                                        );
                                     }),
                                 target_ids::diff_file_discard_target_id(&entry_id),
                             ),
@@ -367,12 +615,21 @@ fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
                     })
                     .on_cx(move |_, _: &Activate, cx| {
                         if tools.diff_view_staged().get_untracked() != is_staged {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(CodingMsg::SetDiffViewStaged(is_staged)));
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                CodingMsg::SetDiffViewStaged(is_staged),
+                            ));
                         }
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::OpenActivityDetail {
+                        if is_untracked {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                CodingMsg::LoadUntrackedDiffPreview(focus_path.clone()),
+                            ));
+                        }
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ShellMsg::OpenActivityDetail {
                                 tab: WorkbenchTab::Diff,
                                 focus_id: Some(focus_path.clone()),
-                            }));
+                            },
+                        ));
                     }),
                     target_ids::diff_file_target_id(&entry_id),
                 )
@@ -426,7 +683,7 @@ fn build_diff_detail_pane(store: Store<WorkbenchStore>) -> impl IntoView {
         },
         move |(focus, untracked_focus, diff_files, is_split, view_staged)| {
             if let Some(untracked_path) = untracked_focus {
-                return build_untracked_file_detail(untracked_path).into_any();
+                return build_untracked_file_detail(store, untracked_path, *is_split).into_any();
             }
 
             if diff_files.is_empty() {
@@ -479,7 +736,13 @@ fn build_diff_detail_pane(store: Store<WorkbenchStore>) -> impl IntoView {
                     tools.git_diff_truncated().get()
                 }
             },
-            || callout(tabler::ALERT_TRIANGLE, StatusTone::Warning, "变更内容较长，已截断显示"),
+            || {
+                callout(
+                    tabler::ALERT_TRIANGLE,
+                    StatusTone::Warning,
+                    "变更内容较长，已截断显示",
+                )
+            },
         ),
         files_detail_list,
     ))
@@ -564,55 +827,161 @@ fn build_diff_detail_header(
                 )
                 .flex_shrink(0.0)
                 .on_cx(move |_, _: &Activate, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(CodingMsg::GitUnstageFile(file_action_path.clone())));
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        CodingMsg::GitUnstageFile(file_action_path.clone()),
+                    ));
                 }),
                 target_ids::DIFF_DETAIL_UNSTAGE_FILE,
             )
             .into_any()
         } else {
-            widget(
-                Stack::row(0.0)
-                    .gap_step(SpacingRole::Buttons)
-                    .shrink(0.0),
-            )
-            .children((
-                bind_target(
-                    widget(
-                        Button::new("暂存文件")
-                            .kind(ButtonKind::Subtle)
-                            .size(ControlSize::Small),
-                    )
-                    .on_cx(move |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(CodingMsg::GitStageFile(file_action_path.clone())));
-                    }),
-                    target_ids::DIFF_DETAIL_STAGE_FILE,
-                ),
-                bind_target(
-                    widget(
-                        Button::new("放弃文件")
-                            .kind(ButtonKind::Subtle)
-                            .size(ControlSize::Small),
-                    )
-                    .on_cx(move |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(PendingConfirmAction::GitDiscardFile(
-                                file_discard_path.clone(),
-                            ))));
-                    }),
-                    target_ids::DIFF_DETAIL_DISCARD_FILE,
-                ),
-            ))
-            .into_any()
+            widget(Stack::row(0.0).gap_step(SpacingRole::Buttons).shrink(0.0))
+                .children((
+                    bind_target(
+                        widget(
+                            Button::new("暂存文件")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                CodingMsg::GitStageFile(file_action_path.clone()),
+                            ));
+                        }),
+                        target_ids::DIFF_DETAIL_STAGE_FILE,
+                    ),
+                    bind_target(
+                        widget(
+                            Button::new("放弃文件")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ShellMsg::RequestConfirm(PendingConfirmAction::GitDiscardFile(
+                                    file_discard_path.clone(),
+                                )),
+                            ));
+                        }),
+                        target_ids::DIFF_DETAIL_DISCARD_FILE,
+                    ),
+                ))
+                .into_any()
         },
     ))
 }
 
-fn build_untracked_file_detail(file_path: &str) -> impl IntoView {
+fn build_untracked_file_detail(
+    store: Store<WorkbenchStore>,
+    file_path: &str,
+    is_split: bool,
+) -> impl IntoView {
+    let tools = store.tools();
+    let target_path = file_path.to_owned();
+    let fallback_load_path = file_path.to_owned();
     let header = build_diff_detail_header(file_path, false, Arc::from("未跟踪文件"));
-    let body = empty_state("未跟踪的新增文件")
-        .message(Some(Arc::from(
-            "该文件尚未纳入 Git 跟踪。可点击“暂存文件”以查看已暂存内容或提交，或点击上方路径在工作区编辑器中查看。",
-        )))
-        .compact(true);
+
+    let body = dynamic(
+        move || {
+            let loaded = tools.untracked_preview_path().get() == target_path;
+            (
+                loaded,
+                tools.untracked_preview_binary().get(),
+                tools.untracked_preview_truncated().get(),
+                if loaded {
+                    tools.untracked_preview_lines().get()
+                } else {
+                    Vec::new()
+                },
+            )
+        },
+        move |(loaded, is_binary, truncated, lines)| {
+            if !*loaded {
+                let load_path = fallback_load_path.clone();
+                return empty_state("未跟踪的新增文件")
+                    .message(Some(Arc::from(
+                        "该文件尚未纳入 Git 跟踪。可加载文本预览、点击“暂存文件”纳入暂存区，或点击上方路径在编辑器中打开。",
+                    )))
+                    .compact(true)
+                    .action(
+                        widget(
+                            Button::new("加载文件内容预览")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            if !load_path.is_empty() {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    CodingMsg::LoadUntrackedDiffPreview(load_path.clone()),
+                                ));
+                            }
+                        }),
+                    )
+                    .into_any();
+            }
+            if *is_binary {
+                return empty_state("二进制文件不支持文本预览")
+                    .message(Some(Arc::from("可点击“暂存文件”直接将其纳入暂存区。")))
+                    .compact(true)
+                    .into_any();
+            }
+            if lines.is_empty() {
+                return empty_state("空文件")
+                    .message(Some(Arc::from("该未跟踪文件当前内容为空。")))
+                    .compact(true)
+                    .into_any();
+            }
+            let diff_lines: Vec<DiffLine> = lines
+                .iter()
+                .enumerate()
+                .map(|(idx, line)| DiffLine::added((idx + 1) as u32, line.as_str()))
+                .collect();
+            let hunk_header = format!("@@ -0,0 +1,{} @@ 新增文件预览", diff_lines.len());
+            let hunks: Arc<[DiffHunk]> = Arc::from(vec![DiffHunk::new(hunk_header, diff_lines)]);
+            let layout = if is_split {
+                DiffLayout::Split
+            } else {
+                DiffLayout::Unified
+            };
+            let mut diff_view = DiffView::new(hunks)
+                .review_actions(DiffReviewActions::None)
+                .layout(layout);
+            {
+                let style_layout = diff_view.style.layout_mut();
+                style_layout.flex_grow = Some(1.0);
+                style_layout.flex_shrink = Some(1.0);
+            }
+            let diff_widget = widget(diff_view).on_cx(move |_, event: &DiffEvent, cx| {
+                if let DiffEvent::LayoutChanged { layout } = event {
+                    let want_split = *layout == DiffLayout::Split;
+                    if store.shell().diff_split_layout().get_untracked() != want_split {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ShellMsg::ToggleDiffLayout,
+                        ));
+                    }
+                }
+            });
+            widget(
+                Stack::fill_column(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .min_width(LengthSpec::Px(0.0))
+                    .min_height(LengthSpec::Px(0.0)),
+            )
+            .children((
+                (*truncated).then(|| {
+                    callout(
+                        tabler::ALERT_TRIANGLE,
+                        StatusTone::Warning,
+                        "未跟踪文件内容较长，已截断预览前 200 行",
+                    )
+                    .quiet()
+                }),
+                diff_widget,
+            ))
+            .into_any()
+        },
+    )
+    .grow();
 
     widget(
         Stack::fill_column(0.0)
@@ -676,49 +1045,63 @@ fn build_diff_file_detail(
                 DiffEvent::LayoutChanged { layout } => {
                     let want_split = *layout == DiffLayout::Split;
                     if store.shell().diff_split_layout().get_untracked() != want_split {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::ToggleDiffLayout));
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ShellMsg::ToggleDiffLayout,
+                        ));
                     }
                 }
                 DiffEvent::HunkAccepted { hunk } => {
                     if !view_staged {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(CodingMsg::GitStageHunk {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            CodingMsg::GitStageHunk {
                                 path: diff_file_path.clone(),
                                 hunk_index: *hunk,
-                            }));
+                            },
+                        ));
                     }
                 }
                 DiffEvent::HunkRejected { hunk } => {
                     if view_staged {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(CodingMsg::GitUnstageHunk {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            CodingMsg::GitUnstageHunk {
                                 path: diff_file_path.clone(),
                                 hunk_index: *hunk,
-                            }));
+                            },
+                        ));
                     } else {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(PendingConfirmAction::GitRevertHunk {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ShellMsg::RequestConfirm(PendingConfirmAction::GitRevertHunk {
                                 path: diff_file_path.clone(),
                                 hunk_index: *hunk,
-                            })));
+                            }),
+                        ));
                     }
                 }
                 DiffEvent::LineAccepted { hunk, .. } => {
                     if !view_staged {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(CodingMsg::GitStageHunk {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            CodingMsg::GitStageHunk {
                                 path: diff_file_path.clone(),
                                 hunk_index: *hunk,
-                            }));
+                            },
+                        ));
                     }
                 }
                 DiffEvent::LineRejected { hunk, .. } => {
                     if view_staged {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(CodingMsg::GitUnstageHunk {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            CodingMsg::GitUnstageHunk {
                                 path: diff_file_path.clone(),
                                 hunk_index: *hunk,
-                            }));
+                            },
+                        ));
                     } else {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(PendingConfirmAction::GitRevertHunk {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ShellMsg::RequestConfirm(PendingConfirmAction::GitRevertHunk {
                                 path: diff_file_path.clone(),
                                 hunk_index: *hunk,
-                            })));
+                            }),
+                        ));
                     }
                 }
             }),

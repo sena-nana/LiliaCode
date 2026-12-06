@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::manifest::{
-    UserPluginManifest, UserPluginToolSpec, contain_plugin_dir, read_manifest_from_sandbox,
-    validate_plugin_id,
+    UserPluginKind, UserPluginManifest, UserPluginToolSpec, contain_plugin_dir,
+    read_manifest_from_sandbox, validate_plugin_id,
 };
 use crate::process_runtime::{
     LoadedUserPlugin, ProcessPluginClient, descriptor_for_user_tool, resolve_plugin_entrypoint,
@@ -23,7 +23,7 @@ const DEFAULT_SCOPE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Options controlling staged build, conformance, and activation during live plugin reload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReloadOptions {
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub run_build_check: bool,
     #[serde(default = "default_true")]
     pub run_conformance_check: bool,
@@ -32,7 +32,7 @@ pub struct ReloadOptions {
 impl Default for ReloadOptions {
     fn default() -> Self {
         Self {
-            run_build_check: false,
+            run_build_check: true,
             run_conformance_check: true,
         }
     }
@@ -109,10 +109,22 @@ pub fn reload_user_plugin_live(
 ) -> Result<PluginReloadReceipt, CreatorError> {
     validate_plugin_id(plugin_id)?;
 
-    // Stage 1: Static + optional build BEFORE touching active generation.
-    // Runnable plugins run live conformance once in Stage 2 and reuse that live client.
+    // Stage 1: Static + build check BEFORE touching active generation.
+    // Auto-build `rust_crate` binary plugins when their compiled binary is missing so newly
+    // scaffolded plugins never register unrunnable tools.
+    let mut effective_run_build_check = options.run_build_check;
+    if !effective_run_build_check
+        && let Ok((pre_sandbox, pre_dir)) = contain_plugin_dir(&config.plugins_root, plugin_id)
+        && let Ok(pre_manifest) = read_manifest_from_sandbox(&pre_sandbox, plugin_id)
+        && pre_manifest.kind == UserPluginKind::RustCrate
+        && pre_dir.join("src/main.rs").is_file()
+        && resolve_plugin_entrypoint(&pre_dir, &pre_manifest).is_none()
+    {
+        effective_run_build_check = true;
+    }
+
     let val_opts = ValidationOptions {
-        run_build_check: options.run_build_check,
+        run_build_check: effective_run_build_check,
         run_conformance_check: false,
         ..ValidationOptions::default()
     };
@@ -159,10 +171,32 @@ pub fn reload_user_plugin_live(
         }
     };
 
-    // Stage 4: Register candidate tools into ToolRegistry; rollback on failure.
+    // Stage 4: Pre-validate and register candidate tools into ToolRegistry; rollback cleanly on failure.
+    for descriptor in &descriptors {
+        if descriptor.name.trim().is_empty() || descriptor.target_protocol_id.trim().is_empty() {
+            if let Some(client) = candidate_client {
+                client.shutdown();
+            }
+            let _ = config
+                .scope_manager
+                .dispose_scope_blocking(&new_scope_id, DEFAULT_SCOPE_TIMEOUT);
+            return Err(CreatorError::Runtime(format!(
+                "invalid user plugin tool descriptor `{}` (rolled back gen {next_generation})",
+                descriptor.name
+            )));
+        }
+    }
+    let previous_descriptors: Vec<AgentToolDescriptor> = descriptors
+        .iter()
+        .filter_map(|d| config.tools.get(&d.name).ok())
+        .collect();
     for descriptor in &descriptors {
         if let Err(err) = config.tools.register(descriptor.clone()) {
-            // Automatic rollback: stop candidate process & dispose newly activated scope.
+            // Automatic rollback: restore any overwritten descriptors, stop candidate process,
+            // and dispose newly activated scope.
+            for prev_desc in &previous_descriptors {
+                let _ = config.tools.register(prev_desc.clone());
+            }
             if let Some(client) = candidate_client {
                 client.shutdown();
             }

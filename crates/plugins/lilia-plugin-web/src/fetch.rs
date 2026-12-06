@@ -1,14 +1,14 @@
 use std::io::Read;
-use std::net::IpAddr;
 use std::time::Duration;
 
 use reqwest::header::{ACCEPT, CONTENT_TYPE, LOCATION, USER_AGENT};
-use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 
 use crate::error::WebError;
 use crate::html::html_to_markdown;
-use crate::ssrf::{SsrfPolicy, validate_and_resolve_parsed_url, validate_and_resolve_url};
+use crate::ssrf::{
+    SsrfPolicy, build_ssrf_http_client, validate_and_resolve_parsed_url, validate_and_resolve_url,
+};
 
 pub const DEFAULT_MAX_FETCH_BYTES: usize = 256 * 1024;
 pub const DEFAULT_FETCH_TIMEOUT_MS: u64 = 20_000;
@@ -100,24 +100,11 @@ pub fn fetch_url(
     let mut redirects_followed = 0usize;
 
     let response = loop {
-        let mut builder = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_millis(timeout_ms))
-            .redirect(Policy::none());
-        if let Some(host) = current_url.host_str()
-            && !current_addrs.is_empty()
-            && host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<IpAddr>()
-                .is_err()
-        {
-            builder = builder.resolve_to_addrs(host, &current_addrs);
-        }
-        let client = builder.build().map_err(|err| WebError::Http {
-            status: None,
-            message: format!("failed to build HTTP client: {err}"),
-        })?;
+        let client = build_ssrf_http_client(
+            Duration::from_millis(timeout_ms),
+            &current_url,
+            &current_addrs,
+        )?;
 
         let resp = client
             .get(current_url.clone())

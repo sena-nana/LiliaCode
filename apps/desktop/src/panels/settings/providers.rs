@@ -3,8 +3,8 @@ use std::sync::Arc;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
     IntoView, Store, StoreList, StorePath, callout, dynamic, group_row_on_line, segmented,
-    segmented_option, select, settings_group, settings_row, status_badge, switch, text,
-    text_input, when, widget,
+    segmented_option, select, settings_group, settings_row, status_badge, switch, text, text_input,
+    when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, LengthSpec, NumberChanged, NumberInput, SegmentedOptionChosen,
@@ -16,8 +16,8 @@ use crate::messages::{PendingConfirmAction, SettingsMsg, ShellMsg};
 use crate::panels::outlined_item_card;
 use crate::store::{
     ConversationStoreStoreFields, CustomProfileRowStoreFields, DetectedEnvProviderRowStoreFields,
-    ProviderProfileRowStoreFields, ProviderTestStatus, SettingsStoreStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields, mode_label_zh,
+    ProviderProfileRowStoreFields, ProviderTestStatus, SettingsStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, mode_label_zh,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
@@ -42,35 +42,54 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
                 target_ids::SETTINGS_PRESET_OPENAI,
             )
             .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ApplyProviderPreset("openai")));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::ApplyProviderPreset("openai"),
+                ));
             }),
             bind_target(
                 subtle_small_button("Anthropic"),
                 target_ids::SETTINGS_PRESET_ANTHROPIC,
             )
             .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ApplyProviderPreset("anthropic")));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::ApplyProviderPreset("anthropic"),
+                ));
             }),
             bind_target(
                 subtle_small_button("DeepSeek"),
                 target_ids::SETTINGS_PRESET_DEEPSEEK,
             )
             .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ApplyProviderPreset("deepseek")));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::ApplyProviderPreset("deepseek"),
+                ));
             }),
             bind_target(
                 subtle_small_button("Ollama 本地"),
                 target_ids::SETTINGS_PRESET_OLLAMA,
             )
             .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ApplyProviderPreset("ollama")));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::ApplyProviderPreset("ollama"),
+                ));
+            }),
+            bind_target_dynamic(
+                subtle_small_button("LM Studio 本地"),
+                String::from("lilia.settings.preset.lmstudio"),
+            )
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::ApplyProviderPreset("lmstudio"),
+                ));
             }),
             bind_target(
                 subtle_small_button("自定义"),
                 target_ids::SETTINGS_PRESET_CUSTOM,
             )
             .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ApplyProviderPreset("custom")));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::ApplyProviderPreset("custom"),
+                ));
             }),
         )),
         target_ids::SETTINGS_PROVIDER_PRESETS,
@@ -109,17 +128,31 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
                                     text(env_row.env_var())
                                         .foreground(Some(SemanticColorRole::Text)),
                                     text(move || {
-                                        format!(
-                                            "检测到 {} 环境变量，可直接导入钥匙串",
-                                            env_row.label().get()
-                                        )
+                                        let preview = env_row.masked_preview().get();
+                                        let trimmed = preview.trim();
+                                        if trimmed.is_empty() {
+                                            format!(
+                                                "检测到 {} 环境变量，可直接导入钥匙串",
+                                                env_row.label().get()
+                                            )
+                                        } else {
+                                            format!(
+                                                "检测到 {}（{}），可直接导入钥匙串",
+                                                env_row.label().get(),
+                                                trimmed
+                                            )
+                                        }
                                     })
                                     .foreground(Some(SemanticColorRole::Muted)),
                                 )),
                                 widget(Stack::spacer()),
                                 bind_target_dynamic(subtle_small_button("导入到钥匙串"), target)
                                     .on_cx(move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ImportEnvProvider(import_var.clone())));
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                SettingsMsg::ImportEnvProvider(import_var.clone()),
+                                            ),
+                                        );
                                     }),
                             )),
                         )
@@ -200,8 +233,7 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
                             }
                         })
                         .tone(move || {
-                            if provider.has_credential().get()
-                                || provider.is_local_keyless().get()
+                            if provider.has_credential().get() || provider.is_local_keyless().get()
                             {
                                 StatusTone::Success
                             } else {
@@ -227,28 +259,40 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
                                     subtle_small_button("设为默认"),
                                     default_target.clone(),
                                 )
-                                .on_cx(move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDefaultProvider(default_id.clone())));
-                                })
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                SettingsMsg::SetDefaultProvider(default_id.clone()),
+                                            ),
+                                        );
+                                    },
+                                )
                             },
                         ),
                         bind_target_dynamic(subtle_small_button("编辑"), edit_target).on_cx(
                             move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::EditProviderProfile(edit_id.clone())));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::EditProviderProfile(edit_id.clone()),
+                                ));
                             },
                         ),
                         bind_target_dynamic(subtle_small_button("测试连接"), test_target)
                             .disabled(move || settings.provider_test_state().get().is_testing())
                             .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::TestProviderConnection(Some(test_id.clone()))));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::TestProviderConnection(Some(test_id.clone())),
+                                ));
                             }),
                         bind_target_dynamic(danger_small_button("删除"), delete_target).on_cx(
                             move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::RequestConfirm(
                                         PendingConfirmAction::DeleteProviderProfile(
                                             delete_id.clone(),
                                         ),
-                                    )));
+                                    ),
+                                ));
                             },
                         ),
                     )),
@@ -270,7 +314,9 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
                     ])
                     .value(move || Some(Arc::from(settings.draft_protocol_family().get())))
                     .on_cx(move |_, event: &SelectChanged, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftProtocolFamily(event.value.to_string())));
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            SettingsMsg::SetDraftProtocolFamily(event.value.to_string()),
+                        ));
                     }),
                 target_ids::SETTINGS_PROVIDER_PROTOCOL,
             );
@@ -331,9 +377,8 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
                             .error(move || {
                                 let raw = settings.draft_endpoint().get();
                                 let trimmed = raw.trim();
-                                (!trimmed.is_empty() && !is_http_url(trimmed)).then(|| {
-                                    Arc::from("接口地址必须以 http:// 或 https:// 开头")
-                                })
+                                (!trimmed.is_empty() && !is_http_url(trimmed))
+                                    .then(|| Arc::from("接口地址必须以 http:// 或 https:// 开头"))
                             })
                             .control(bind_target(
                                 text_input()
@@ -343,12 +388,116 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
                             )),
                     ),
                     group_row_on_line(
-                        settings_row("模型名称").stacked(true).control(bind_target(
-                            text_input()
-                                .placeholder("如 gpt-4o-mini 或 claude-sonnet-4-20250514")
-                                .model(settings.draft_model()),
-                            target_ids::SETTINGS_PROVIDER_MODEL,
-                        )),
+                        settings_row("模型名称")
+                            .hint("可直接输入模型 ID，或填写接口地址后点击“获取模型列表”自动发现")
+                            .stacked(true)
+                            .control(
+                                widget(
+                                    Stack::column(0.0)
+                                        .gap_step(SpacingStep::Xs)
+                                        .min_width(LengthSpec::Px(0.0)),
+                                )
+                                .children((
+                                    widget(
+                                        Stack::bar(0.0)
+                                            .gap_step(SpacingStep::Xs)
+                                            .align(AlignSpec::Center)
+                                            .min_width(LengthSpec::Px(0.0)),
+                                    )
+                                    .children((
+                                        widget(
+                                            Stack::row(0.0)
+                                                .width(LengthSpec::Px(0.0))
+                                                .grow(1.0)
+                                                .shrink(1.0)
+                                                .min_width(LengthSpec::Px(0.0))
+                                                .with_layout(|layout| {
+                                                    layout.allow_shrink = true;
+                                                }),
+                                        )
+                                        .children(bind_target(
+                                            text_input()
+                                                .placeholder(
+                                                    "如 gpt-4o-mini 或 claude-sonnet-4-20250514",
+                                                )
+                                                .model(settings.draft_model()),
+                                            target_ids::SETTINGS_PROVIDER_MODEL,
+                                        )),
+                                        bind_target_dynamic(
+                                            subtle_small_button("获取模型列表")
+                                                .label(move || {
+                                                    if settings.provider_models_loading().get() {
+                                                        String::from("获取中...")
+                                                    } else {
+                                                        String::from("获取模型列表")
+                                                    }
+                                                })
+                                                .disabled(move || {
+                                                    settings.provider_models_loading().get()
+                                                        || !is_http_url(
+                                                            &settings.draft_endpoint().get(),
+                                                        )
+                                                })
+                                                .on_cx(|_, _: &Activate, cx| {
+                                                    cx.dispatch_program_all(
+                                                        crate::messages::DesktopMessage::from(
+                                                            SettingsMsg::FetchProviderModels,
+                                                        ),
+                                                    );
+                                                }),
+                                            String::from("lilia.settings.provider.fetch-models"),
+                                        ),
+                                    )),
+                                    dynamic(
+                                        move || settings.discovered_provider_models().get(),
+                                        move |models| {
+                                            if models.is_empty() {
+                                                return ().into_any();
+                                            }
+                                            let options: Vec<SelectOption> = models
+                                                .iter()
+                                                .map(|m| SelectOption::new(m.clone(), m.clone()))
+                                                .collect();
+                                            bind_target_dynamic(
+                                                select()
+                                                    .label("可用模型列表")
+                                                    .options(options)
+                                                    .value(move || {
+                                                        let current = settings.draft_model().get();
+                                                        (!current.trim().is_empty())
+                                                            .then(|| Arc::from(current))
+                                                    })
+                                                    .on_cx(move |_, ev: &SelectChanged, _| {
+                                                        settings
+                                                            .draft_model()
+                                                            .set(ev.value.to_string());
+                                                    }),
+                                                String::from(
+                                                    "lilia.settings.provider.model-picker",
+                                                ),
+                                            )
+                                            .into_any()
+                                        },
+                                    ),
+                                    when(
+                                        move || {
+                                            !settings
+                                                .provider_models_error()
+                                                .get()
+                                                .trim()
+                                                .is_empty()
+                                        },
+                                        move || {
+                                            callout(
+                                                tabler::ALERT_TRIANGLE,
+                                                StatusTone::Warning,
+                                                move || settings.provider_models_error().get(),
+                                            )
+                                            .quiet()
+                                        },
+                                    ),
+                                )),
+                            ),
                     ),
                     group_row_on_line(
                         settings_row("访问密钥")
@@ -365,12 +514,10 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
                                 target_ids::SETTINGS_PROVIDER_API_KEY,
                             )),
                     ),
-                    group_row_on_line(
-                        settings_row("设为默认模型服务").control(bind_target(
-                            switch("").model(settings.draft_provider_is_default()),
-                            target_ids::SETTINGS_PROVIDER_IS_DEFAULT,
-                        )),
-                    ),
+                    group_row_on_line(settings_row("设为默认模型服务").control(bind_target(
+                        switch("").model(settings.draft_provider_is_default()),
+                        target_ids::SETTINGS_PROVIDER_IS_DEFAULT,
+                    ))),
                 ],
             )
             .footer(
@@ -388,7 +535,9 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
                                 target_ids::SETTINGS_PROVIDER_CANCEL_EDIT,
                             )
                             .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ResetProviderForm));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::ResetProviderForm,
+                                ));
                             })
                         }),
                         bind_target(
@@ -400,7 +549,9 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
                                 || !is_http_url(&settings.draft_endpoint().get())
                         })
                         .on_cx(|_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::TestProviderConnection(None)));
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::TestProviderConnection(None),
+                            ));
                         }),
                         bind_target(
                             primary_small_button(if is_editing {
@@ -420,7 +571,9 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
                                 || model.trim().is_empty()
                         })
                         .on_cx(|_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SaveProviderProfile));
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SaveProviderProfile,
+                            ));
                         }),
                     )),
                 )),
@@ -442,15 +595,19 @@ pub(super) fn build_web_search_card(store: Store<WorkbenchStore>) -> impl IntoVi
         select()
             .label("搜索提供方")
             .options(vec![
+                SelectOption::new("auto", "自动（免密钥兜底）"),
                 SelectOption::new("duckduckgo", "DuckDuckGo（免密钥）"),
                 SelectOption::new("tavily", "Tavily 搜索"),
                 SelectOption::new("brave", "Brave 搜索"),
-                SelectOption::new("serper", "Serper 搜索"),
+                SelectOption::new("exa", "Exa 搜索"),
                 SelectOption::new("searxng", "SearXNG（自托管）"),
+                SelectOption::new("wikipedia", "Wikipedia（免密钥）"),
             ])
             .value(move || Some(Arc::from(settings.web_search_provider().get())))
             .on_cx(|_, event: &SelectChanged, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SelectWebSearchProvider(event.value.to_string())));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::SelectWebSearchProvider(event.value.to_string()),
+                ));
             }),
         target_ids::SETTINGS_WEB_SEARCH_PROVIDER,
     );
@@ -475,12 +632,22 @@ pub(super) fn build_web_search_card(store: Store<WorkbenchStore>) -> impl IntoVi
                         status_badge(move || {
                             if settings.web_search_has_key().get() {
                                 Arc::from("已配置密钥")
+                            } else if matches!(
+                                settings.web_search_provider().get().as_str(),
+                                "auto" | "duckduckgo" | "wikipedia"
+                            ) {
+                                Arc::from("免密钥可用")
                             } else {
                                 Arc::from("未配置密钥")
                             }
                         })
                         .tone(move || {
-                            if settings.web_search_has_key().get() {
+                            if settings.web_search_has_key().get()
+                                || matches!(
+                                    settings.web_search_provider().get().as_str(),
+                                    "auto" | "duckduckgo" | "wikipedia"
+                                )
+                            {
                                 StatusTone::Success
                             } else {
                                 StatusTone::Neutral
@@ -495,7 +662,9 @@ pub(super) fn build_web_search_card(store: Store<WorkbenchStore>) -> impl IntoVi
                                     target_ids::SETTINGS_WEB_SEARCH_CLEAR_KEY,
                                 )
                                 .on_cx(|_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ClearWebSearchApiKey));
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        SettingsMsg::ClearWebSearchApiKey,
+                                    ));
                                 })
                             },
                         ),
@@ -553,7 +722,9 @@ pub(super) fn build_web_search_card(store: Store<WorkbenchStore>) -> impl IntoVi
                         })
                         .on_cx(|_, ev: &NumberChanged, cx| {
                             let rounded = ev.value.round().clamp(1.0, 20.0) as u32;
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetWebSearchMaxResults(rounded.to_string())));
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetWebSearchMaxResults(rounded.to_string()),
+                            ));
                         }),
                         target_ids::SETTINGS_WEB_SEARCH_MAX_RESULTS,
                     )),
@@ -572,7 +743,9 @@ pub(super) fn build_web_search_card(store: Store<WorkbenchStore>) -> impl IntoVi
                 !trimmed.is_empty() && !is_http_url(trimmed)
             })
             .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SaveWebSearchConfig));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::SaveWebSearchConfig,
+                ));
             }),
         ),
     )
@@ -592,7 +765,9 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                         .wrap(true),
                 )
                 .children((
-                    reactive_tag(move || format!("{}模式", mode_label_zh(&conv.active_mode().get()))),
+                    reactive_tag(move || {
+                        format!("{}模式", mode_label_zh(&conv.active_mode().get()))
+                    }),
                     when(
                         move || !conv.active_profile_name().get().is_empty(),
                         move || {
@@ -615,7 +790,9 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                                     target_ids::SETTINGS_PROFILE_DEACTIVATE,
                                 )
                                 .on_cx(|_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::DeactivateCustomProfile));
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        SettingsMsg::DeactivateCustomProfile,
+                                    ));
                                 }),
                             ))
                         },
@@ -640,8 +817,11 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                 let edit_name = name_val.clone();
                 let delete_name = name_val.clone();
 
-                let activate_target =
-                    format!("{}{}", target_ids::SETTINGS_PROFILE_ACTIVATE_PREFIX, name_val);
+                let activate_target = format!(
+                    "{}{}",
+                    target_ids::SETTINGS_PROFILE_ACTIVATE_PREFIX,
+                    name_val
+                );
                 let edit_target =
                     format!("{}{}", target_ids::SETTINGS_PROFILE_EDIT_PREFIX, name_val);
                 let delete_target =
@@ -654,7 +834,11 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                         reactive_tag(move || mode_label_zh(&row.base_mode().get()).to_owned()),
                         when(
                             move || row.is_active().get(),
-                            || status_badge("已启用").tone(StatusTone::Success).compact(true),
+                            || {
+                                status_badge("已启用")
+                                    .tone(StatusTone::Success)
+                                    .compact(true)
+                            },
                         ),
                     )),
                     when(
@@ -675,20 +859,26 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                         bind_target_dynamic(subtle_small_button("启用"), activate_target)
                             .disabled(move || row.is_active().get())
                             .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::ActivateCustomProfile(activate_name.clone())));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::ActivateCustomProfile(activate_name.clone()),
+                                ));
                             }),
                         bind_target_dynamic(subtle_small_button("编辑"), edit_target).on_cx(
                             move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::EditCustomProfile(edit_name.clone())));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::EditCustomProfile(edit_name.clone()),
+                                ));
                             },
                         ),
                         bind_target_dynamic(danger_small_button("删除"), delete_target).on_cx(
                             move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::RequestConfirm(
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::RequestConfirm(
                                         PendingConfirmAction::DeleteCustomProfile(
                                             delete_name.clone(),
                                         ),
-                                    )));
+                                    ),
+                                ));
                             },
                         ),
                     )),
@@ -697,7 +887,13 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
     ));
 
     let form_card = dynamic(
-        move || !settings.draft_editing_profile_name().get().trim().is_empty(),
+        move || {
+            !settings
+                .draft_editing_profile_name()
+                .get()
+                .trim()
+                .is_empty()
+        },
         move |is_editing| {
             let is_editing = *is_editing;
             let base_mode_pills = bind_target(
@@ -705,22 +901,30 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                     segmented_option("标准")
                         .selected(move || settings.draft_profile_base_mode().get() == "standard")
                         .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftProfileBaseMode("standard")));
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetDraftProfileBaseMode("standard"),
+                            ));
                         }),
                     segmented_option("代码")
                         .selected(move || settings.draft_profile_base_mode().get() == "code")
                         .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftProfileBaseMode("code")));
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetDraftProfileBaseMode("code"),
+                            ));
                         }),
                     segmented_option("创作")
                         .selected(move || settings.draft_profile_base_mode().get() == "creator")
                         .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftProfileBaseMode("creator")));
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetDraftProfileBaseMode("creator"),
+                            ));
                         }),
                     segmented_option("极简")
                         .selected(move || settings.draft_profile_base_mode().get() == "minimal")
                         .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::SetDraftProfileBaseMode("minimal")));
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetDraftProfileBaseMode("minimal"),
+                            ));
                         }),
                 )),
                 target_ids::SETTINGS_PROFILE_BASE_MODE,
@@ -752,22 +956,24 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                     ),
                     group_row_on_line(settings_row("基础模式").control(base_mode_pills)),
                     group_row_on_line(
-                        settings_row("覆盖模型（可选）").stacked(true).control(bind_target(
-                            text_input()
-                                .placeholder("留空沿用基础模式默认模型")
-                                .model(settings.draft_profile_model_id()),
-                            target_ids::SETTINGS_PROFILE_MODEL,
-                        )),
+                        settings_row("覆盖模型（可选）")
+                            .stacked(true)
+                            .control(bind_target(
+                                text_input()
+                                    .placeholder("留空沿用基础模式默认模型")
+                                    .model(settings.draft_profile_model_id()),
+                                target_ids::SETTINGS_PROFILE_MODEL,
+                            )),
                     ),
                     group_row_on_line(
-                        settings_row("系统指令（每行一条）").stacked(true).control(
-                            bind_target(
+                        settings_row("系统指令（每行一条）")
+                            .stacked(true)
+                            .control(bind_target(
                                 widget(nana_ui::runtime::TextArea::new("").auto_grow(2, 5))
                                     .placeholder("例如：请始终使用中文总结变更并附上验证命令")
                                     .model(settings.draft_profile_instructions()),
                                 target_ids::SETTINGS_PROFILE_INSTRUCTIONS,
-                            ),
-                        ),
+                            )),
                     ),
                 ],
             )

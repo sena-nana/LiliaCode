@@ -19,7 +19,7 @@ use lilia_harness::{
 use lilia_storage::LiliaDataPaths;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{
-    ActionRegistry, AppContext, Breadcrumb, CommandPalette, ConfirmDialog, DesktopShell,
+    ActionRegistry, AppContext, Breadcrumb, CommandPalette, ConfirmDialog, DesktopShell, Dialog,
     DocumentId, Entity, FrameworkError, ImageViewer, Keymap, KeymapState, MountedView,
     StableNodeId, Toast, ToastDismissed, ToastStack, ToastTone,
 };
@@ -37,15 +37,20 @@ use nana_ui_platform::{FileDragKind, InputPayload, PointerPhase, WindowEvent, Wi
 use thiserror::Error;
 
 use crate::actions::{build_action_keymap, build_action_registry};
-use crate::messages::{DesktopMessage, PendingConfirmAction, ShellMsg, TerminalBrowserMsg};
+use crate::messages::{
+    DesktopMessage, PendingConfirmAction, SettingsMsg, ShellMsg, TerminalBrowserMsg,
+};
 use crate::store::{
-    ConversationStoreStoreFields, ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
-    WorkspaceLayoutPrefs,
+    ComposerAttachmentRow, ConversationStoreStoreFields, ShellStoreStoreFields,
+    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkspaceLayoutPrefs,
 };
 use crate::view::{mount_workbench_view_with_handles, place_toast_stack, toast_tone_from_str};
 
 #[cfg(test)]
-pub(crate) use terminal_browser::{browser_texture_slot_for_tab, decode_browser_png_bytes};
+pub(crate) use terminal_browser::{
+    PendingBrowserSurfaceInput, browser_texture_slot_for_tab, decode_browser_png_bytes,
+    push_coalesced_browser_surface_input,
+};
 #[cfg(test)]
 pub(crate) use turn::build_ask_user_answers;
 pub(crate) use turn::interaction_rows_from_requests;
@@ -90,6 +95,8 @@ pub struct WindowSession {
     pub confirm_dialog: Entity<ConfirmDialog>,
     pub command_palette: Entity<CommandPalette>,
     pub image_viewer: Entity<ImageViewer>,
+    pub markdown_image_viewer: Entity<ImageViewer>,
+    pub markdown_diagram_dialog: Entity<Dialog>,
     pub targets: crate::target_ids::TargetRegistry,
     pub dispatcher: crate::view::DesktopDispatcher,
     pub program_context: Option<RuntimeProgramContext<DesktopMessage>>,
@@ -137,6 +144,17 @@ pub struct LiliaDesktopApp {
     expanded_timeline_ids: HashSet<String>,
     next_task_seq: AtomicU64,
     next_browser_tab_seq: AtomicU64,
+    next_selection_req_seq: AtomicU64,
+    latest_selection_req_seq: AtomicU64,
+    next_markdown_texture_seq: AtomicU64,
+    task_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
+    queued_prompts: HashMap<String, Vec<crate::store::QueuedPromptItem>>,
+    next_queued_prompt_seq: AtomicU64,
+    active_task_checkpoints: Vec<crate::messages::TaskCheckpointInfo>,
+    pre_edit_draft: Option<(String, Vec<ComposerAttachmentRow>)>,
+    last_submitted_draft: Option<(String, String, Vec<ComposerAttachmentRow>)>,
+    confirm_close_bypass: bool,
+    close_to_tray_toast_shown: bool,
     remote_bridge: Arc<std::sync::Mutex<Option<RemoteBridgeServer>>>,
     tray: Option<tray::SystemTray>,
     keep_awake_guard: Option<lilia_platform::power::KeepAwakeGuard>,
@@ -154,6 +172,11 @@ pub struct LiliaDesktopApp {
     gpu_context: Option<nana_ui::GpuContext>,
     browser_texture_cache: Vec<terminal_browser::CachedBrowserTexture>,
     browser_pending_decodes: HashSet<(String, String, u64)>,
+    browser_surface_in_flight: bool,
+    browser_surface_pending: VecDeque<(
+        lilia_harness::BrowserScope,
+        terminal_browser::PendingBrowserSurfaceInput,
+    )>,
     #[cfg(debug_assertions)]
     debug_listener_started: bool,
     #[cfg(debug_assertions)]
@@ -163,11 +186,25 @@ pub struct LiliaDesktopApp {
 }
 
 impl LiliaDesktopApp {
-    pub fn from_harness(harness: LiliaHarnessRuntime) -> Result<Self, DesktopError> {
+    pub fn from_harness(mut harness: LiliaHarnessRuntime) -> Result<Self, DesktopError> {
         let existing_tasks = harness.list_tasks()?.len() as u64;
         let appearance = read_appearance_from_home(harness.paths().home());
         let appearance_settings = read_appearance_settings_from_home(harness.paths().home());
         let layout_prefs = read_workspace_layout_prefs_from_home(harness.paths().home());
+        if !layout_prefs.active_mode.is_empty() {
+            let saved_mode = match layout_prefs.active_mode.as_str() {
+                "standard" => Some(LiliaMode::Standard),
+                "code" => Some(LiliaMode::Code),
+                "minimal" => Some(LiliaMode::Minimal),
+                "creator" => Some(LiliaMode::Creator),
+                _ => None,
+            };
+            if let Some(mode) = saved_mode
+                && harness.active_mode() != mode
+            {
+                let _ = harness.switch_mode(mode);
+            }
+        }
         let automation_tick_at = harness
             .list_automations()
             .ok()
@@ -186,6 +223,17 @@ impl LiliaDesktopApp {
             expanded_timeline_ids: HashSet::new(),
             next_task_seq: AtomicU64::new(existing_tasks + 1),
             next_browser_tab_seq: AtomicU64::new(1),
+            next_selection_req_seq: AtomicU64::new(1),
+            latest_selection_req_seq: AtomicU64::new(0),
+            next_markdown_texture_seq: AtomicU64::new(1),
+            task_drafts: HashMap::new(),
+            queued_prompts: HashMap::new(),
+            next_queued_prompt_seq: AtomicU64::new(1),
+            active_task_checkpoints: Vec::new(),
+            pre_edit_draft: None,
+            last_submitted_draft: None,
+            confirm_close_bypass: false,
+            close_to_tray_toast_shown: false,
             remote_bridge: Arc::new(std::sync::Mutex::new(remote_bridge)),
             tray: None,
             keep_awake_guard: None,
@@ -203,6 +251,8 @@ impl LiliaDesktopApp {
             gpu_context: None,
             browser_texture_cache: Vec::new(),
             browser_pending_decodes: HashSet::new(),
+            browser_surface_in_flight: false,
+            browser_surface_pending: VecDeque::new(),
             #[cfg(debug_assertions)]
             debug_listener_started: false,
             #[cfg(debug_assertions)]
@@ -287,9 +337,11 @@ impl LiliaDesktopApp {
         let mut remaining = Vec::new();
         for probe in self.pending_frame_probes.drain(..) {
             if probe.window_id == window_id {
-                let _ = probe.responder.send(crate::agent_debug::AgentDebugResponse::err(
-                    "window closed before frame presented",
-                ));
+                let _ = probe
+                    .responder
+                    .send(crate::agent_debug::AgentDebugResponse::err(
+                        "window closed before frame presented",
+                    ));
             } else {
                 remaining.push(probe);
             }
@@ -392,9 +444,8 @@ impl LiliaDesktopApp {
                 .into(),
             );
             let m10 = settings::collect_m10_settings_payload(&guard);
-            dispatch_ctx.dispatch(
-                crate::messages::SettingsMsg::M10SettingsLoaded(Box::new(m10)).into(),
-            );
+            dispatch_ctx
+                .dispatch(crate::messages::SettingsMsg::M10SettingsLoaded(Box::new(m10)).into());
             let _ = active_task;
         });
     }
@@ -421,6 +472,17 @@ impl LiliaDesktopApp {
     ) -> Result<(), DesktopError> {
         install_theme_tokens(cx, self.appearance, self.theme_tokens())?;
         let initial_state = self.build_initial_store_inner(defer_heavy_io)?;
+        if !initial_state.shell.active_task_id.is_empty()
+            && let Ok(parsed_task) = lilia_harness::TaskId::new(&initial_state.shell.active_task_id)
+        {
+            let checkpoints = {
+                let guard = self.harness_read();
+                workbench::load_task_checkpoints(&guard, &parsed_task)
+            };
+            self.active_task_checkpoints = checkpoints;
+        } else {
+            self.active_task_checkpoints.clear();
+        }
         let initial_toast = initial_state.shell.toast_visible.then(|| {
             (
                 initial_state.shell.toast_tone.clone(),
@@ -451,6 +513,8 @@ impl LiliaDesktopApp {
                 confirm_dialog: handles.confirm_dialog,
                 command_palette: handles.command_palette,
                 image_viewer: handles.image_viewer,
+                markdown_image_viewer: handles.markdown_image_viewer,
+                markdown_diagram_dialog: handles.markdown_diagram_dialog,
                 targets: handles.targets,
                 dispatcher: handles.dispatcher,
                 program_context: None,
@@ -490,7 +554,9 @@ impl LiliaDesktopApp {
             let entity = cx.push_toast(session.toast_stack, toast)?;
             let toast_id = entity.stable_id();
             cx.on(entity, move |_, _: &ToastDismissed, view_cx| {
-                view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::DismissToastNode(toast_id)));
+                view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ShellMsg::DismissToastNode(toast_id),
+                ));
             })?;
             session.active_toasts.push(entity);
         }
@@ -588,13 +654,10 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         action: PendingConfirmAction,
     ) -> Result<(), DesktopError> {
-        let palette_open = self.windows.get(&window_id).is_some_and(|session| {
-            session
-                .store
-                .shell()
-                .command_palette_open()
-                .get_untracked()
-        });
+        let palette_open = self
+            .windows
+            .get(&window_id)
+            .is_some_and(|session| session.store.shell().command_palette_open().get_untracked());
         if palette_open {
             let _ = self.close_command_palette(window_id, cx);
         }
@@ -632,9 +695,10 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-    ) -> Result<(), DesktopError> {
+    ) -> Result<Vec<WindowCommand>, DesktopError> {
         let Some(action) = self.pending_confirm_action.take() else {
-            return self.cancel_pending_action(window_id, cx);
+            self.cancel_pending_action(window_id, cx)?;
+            return Ok(Vec::new());
         };
         if let Some(session) = self.windows.get(&window_id)
             && session.store.shell().confirm_open().get_untracked()
@@ -642,40 +706,136 @@ impl LiliaDesktopApp {
             session.store.shell().confirm_open().set(false);
         }
         match action {
-            PendingConfirmAction::DeleteProject(id) => self.delete_project(window_id, cx, &id),
-            PendingConfirmAction::DeleteTask(id) => self.delete_task(window_id, cx, &id),
+            PendingConfirmAction::DeleteProject(id) => {
+                self.delete_project(window_id, cx, &id)?;
+            }
+            PendingConfirmAction::DeleteTask(id) => {
+                self.delete_task(window_id, cx, &id)?;
+            }
             PendingConfirmAction::GitDiscardFile(path) => {
-                self.git_discard_file(window_id, cx, &path)
+                self.git_discard_file(window_id, cx, &path)?;
             }
             PendingConfirmAction::GitRevertHunk { path, hunk_index } => {
-                self.git_revert_hunk(window_id, cx, &path, hunk_index)
+                self.git_revert_hunk(window_id, cx, &path, hunk_index)?;
             }
             PendingConfirmAction::DeleteWorkspaceFile(path) => {
-                self.delete_workspace_file(window_id, cx, &path)
+                self.delete_workspace_file(window_id, cx, &path)?;
+            }
+            PendingConfirmAction::DeleteWorkspaceDir(path) => {
+                self.delete_workspace_dir(window_id, cx, &path)?;
+            }
+            PendingConfirmAction::RestoreCodeCheckpoint { turn_id, .. } => {
+                self.restore_code_checkpoint(window_id, cx, &turn_id)?;
             }
             PendingConfirmAction::DeleteProviderProfile(id) => {
-                self.delete_provider_profile(window_id, cx, &id)
+                self.delete_provider_profile(window_id, cx, &id)?;
             }
             PendingConfirmAction::DeleteMcpServer { name, scope } => {
-                self.delete_mcp_server(window_id, cx, &name, &scope)
+                self.delete_mcp_server(window_id, cx, &name, &scope)?;
             }
             PendingConfirmAction::DeleteHookRule { id, scope } => {
-                self.delete_hook_rule(window_id, cx, &id, &scope)
+                self.delete_hook_rule(window_id, cx, &id, &scope)?;
             }
             PendingConfirmAction::DeleteGlobalSkill(name) => {
-                self.delete_global_skill_action(window_id, cx, &name)
+                self.delete_global_skill_action(window_id, cx, &name)?;
             }
-            PendingConfirmAction::DeleteMemory(id) => self.delete_memory_action(window_id, cx, &id),
+            PendingConfirmAction::DeleteMemory(id) => {
+                self.delete_memory_action(window_id, cx, &id)?;
+            }
             PendingConfirmAction::DeleteAutomation(id) => {
-                self.delete_automation_action(window_id, cx, &id)
+                self.delete_automation_action(window_id, cx, &id)?;
             }
             PendingConfirmAction::DeleteCustomProfile(name) => {
-                self.delete_custom_profile_action(window_id, cx, &name)
+                self.delete_custom_profile_action(window_id, cx, &name)?;
             }
-            PendingConfirmAction::UninstallPlugin(id) => self.uninstall_plugin(window_id, cx, &id),
+            PendingConfirmAction::UninstallPlugin(id) => {
+                self.uninstall_plugin(window_id, cx, &id)?;
+            }
             PendingConfirmAction::RemoteRevokeDevice(device_id) => {
-                self.remote_revoke_device(window_id, cx, &device_id)
+                self.remote_revoke_device(window_id, cx, &device_id)?;
             }
+            PendingConfirmAction::DiscardUnsavedFileAndSelect(path) => {
+                self.select_workspace_file_force(window_id, cx, &path)?;
+            }
+            PendingConfirmAction::ConfirmCloseWindow(target_id) => {
+                self.confirm_close_bypass = true;
+                self.persist_workspace_layout_prefs_sync(window_id);
+                cx.flush_reactive()?;
+                return Ok(vec![WindowCommand::Close(target_id)]);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    pub(crate) fn handle_close_requested(
+        &mut self,
+        id: WindowId,
+        mut cx: Option<&mut AppContext>,
+    ) -> RuntimeProgramUpdate {
+        if self.confirm_close_bypass {
+            self.confirm_close_bypass = false;
+            return RuntimeProgramUpdate {
+                window_commands: vec![WindowCommand::Close(id)],
+                ..RuntimeProgramUpdate::default()
+            };
+        }
+        let close_to_tray = self
+            .windows
+            .get(&id)
+            .is_some_and(|session| session.store.shell().close_to_tray().get_untracked())
+            || self.layout_prefs.close_to_tray;
+        let tray_native = self.is_tray_native_active();
+        let has_remote_bridge = self
+            .remote_bridge
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false);
+        let background_active = has_remote_bridge || self.automation_tick_at.is_some();
+        if id == WindowId::PRIMARY && (close_to_tray || (tray_native && background_active)) {
+            if let Some(session) = self.windows.get(&id)
+                && let Some(cx) = cx.as_deref_mut()
+            {
+                let store = session.store;
+                if close_to_tray {
+                    if !self.close_to_tray_toast_shown {
+                        self.close_to_tray_toast_shown = true;
+                        self.show_toast(store, "info", "LiliaCode 已最小化到系统托盘");
+                    }
+                } else {
+                    self.show_toast(store, "info", "后台服务运行中，窗口已最小化至系统托盘");
+                }
+                let _ = cx.flush_reactive();
+                let _ = self.sync_window_toast(id, cx);
+            }
+            return RuntimeProgramUpdate {
+                window_commands: vec![
+                    WindowCommand::SetMinimized {
+                        id,
+                        minimized: true,
+                    },
+                    WindowCommand::SetSkipTaskbar {
+                        id,
+                        skip_taskbar: true,
+                    },
+                ],
+                ..RuntimeProgramUpdate::default()
+            };
+        }
+        let has_active_work = self.windows.get(&id).is_some_and(|session| {
+            session.store.conversation().is_generating().get_untracked()
+                || session.store.tools().selected_file_dirty().get_untracked()
+        });
+        if has_active_work
+            && let Some(cx) = cx
+            && self
+                .request_confirm(id, cx, PendingConfirmAction::ConfirmCloseWindow(id))
+                .is_ok()
+        {
+            return RuntimeProgramUpdate::redraw(id);
+        }
+        RuntimeProgramUpdate {
+            window_commands: vec![WindowCommand::Close(id)],
+            ..RuntimeProgramUpdate::default()
         }
     }
 
@@ -773,6 +933,7 @@ impl ApplicationState for LiliaDesktopApp {
     }
 
     fn window_closed(&mut self, id: WindowId) {
+        self.persist_workspace_layout_prefs_sync(id);
         if id == WindowId::PRIMARY {
             lilia_platform::launcher::set_launch_request_callback(None);
             let terminal_service = self.harness_read().terminal_service();
@@ -808,7 +969,8 @@ impl ApplicationState for LiliaDesktopApp {
         let window_id = context.window_id();
         let (width, height) = context.geometry().logical_size;
         self.set_viewport_size(width, height);
-        self.host_textures.insert(window_id, window.textures.clone());
+        self.host_textures
+            .insert(window_id, window.textures.clone());
         self.gpu_context = Some(context.gpu().clone());
         let textures = window.textures.clone();
         self.upload_cached_browser_textures_to(window_id, &textures);
@@ -856,7 +1018,17 @@ impl ApplicationState for LiliaDesktopApp {
     ) -> RuntimeProgramUpdate {
         self.resolve_file_dialog(event, context);
         if let WindowEvent::Resized { geometry, .. } = event {
+            let prev = self.window_size;
             self.set_viewport_size(geometry.logical_size.0, geometry.logical_size.1);
+            if self.window_size != prev {
+                context.dispatch(
+                    ShellMsg::ViewportResized {
+                        width: self.window_size.0,
+                        height: self.window_size.1,
+                    }
+                    .into(),
+                );
+            }
         }
         RuntimeProgramUpdate::default()
     }
@@ -881,7 +1053,10 @@ impl ApplicationState for LiliaDesktopApp {
                     key,
                     input.disposition.prevent_default,
                 ) {
-                    Ok(true) => return Ok(RuntimeProgramUpdate::redraw(id)),
+                    Ok(true) => {
+                        let _ = self.sync_window_toast(id, cx);
+                        return Ok(RuntimeProgramUpdate::redraw(id));
+                    }
                     Ok(false) => {}
                     Err(err) => {
                         self.record_error_status(id, cx, &err);
@@ -935,8 +1110,9 @@ impl ApplicationState for LiliaDesktopApp {
                         .active_tab()
                         .get_untracked()
                         .is_full_page()
-                    && let Ok(extent) =
-                        cx.read(session.shell, |s| s.model.region_extent(&RegionId::Inspector))
+                    && let Ok(extent) = cx.read(session.shell, |s| {
+                        s.model.region_extent(&RegionId::Inspector)
+                    })
                 {
                     let width = extent
                         .clamp(
@@ -945,17 +1121,18 @@ impl ApplicationState for LiliaDesktopApp {
                         )
                         .round() as u32;
                     if width > 0
-                        && session
-                            .store
-                            .shell()
-                            .inspector_width_px()
-                            .get_untracked()
-                            != width
+                        && session.store.shell().inspector_width_px().get_untracked() != width
                     {
                         session.store.shell().inspector_width_px().set(width);
                         session.store.shell().inspector_user_resized().set(true);
+                        if matches!(pointer.phase, PointerPhase::Up) {
+                            self.persist_workspace_layout_prefs(id);
+                        }
                         let _ = cx.flush_reactive();
                         return Ok(RuntimeProgramUpdate::redraw(id));
+                    }
+                    if matches!(pointer.phase, PointerPhase::Up) {
+                        self.persist_workspace_layout_prefs(id);
                     }
                 }
             }
@@ -986,35 +1163,13 @@ impl ApplicationState for LiliaDesktopApp {
     fn close_requested(
         &mut self,
         id: WindowId,
-        _windows: &mut HashMap<WindowId, ApplicationWindow>,
+        windows: &mut HashMap<WindowId, ApplicationWindow>,
         _context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
-        let tray_native = self.is_tray_native_active();
-        let has_remote_bridge = self
-            .remote_bridge
-            .lock()
-            .map(|guard| guard.is_some())
-            .unwrap_or(false);
-        let background_active = has_remote_bridge || self.automation_tick_at.is_some();
-        if id == WindowId::PRIMARY && tray_native && background_active {
-            return RuntimeProgramUpdate {
-                window_commands: vec![
-                    WindowCommand::SetMinimized {
-                        id,
-                        minimized: true,
-                    },
-                    WindowCommand::SetSkipTaskbar {
-                        id,
-                        skip_taskbar: true,
-                    },
-                ],
-                ..RuntimeProgramUpdate::default()
-            };
-        }
-        RuntimeProgramUpdate {
-            window_commands: vec![WindowCommand::Close(id)],
-            ..RuntimeProgramUpdate::default()
-        }
+        let cx = windows
+            .get_mut(&id)
+            .map(|window| window.document.context_mut());
+        self.handle_close_requested(id, cx)
     }
 
     fn update(
@@ -1072,6 +1227,16 @@ impl LiliaDesktopApp {
                 self.handle_terminal_browser_message(window_id, cx, context, msg)?;
             }
             DesktopMessage::Settings(msg) => {
+                if matches!(msg, SettingsMsg::ProvidersSynced { .. })
+                    && let Some(session) = self.windows.get(&window_id)
+                    && !session
+                        .store
+                        .shell()
+                        .providers_initialized()
+                        .get_untracked()
+                {
+                    session.store.shell().providers_initialized().set(true);
+                }
                 self.handle_settings_message(window_id, cx, context, msg)?;
             }
             #[cfg(debug_assertions)]
@@ -1111,6 +1276,18 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
             String::from("删除工作区文件"),
             format!("确定从磁盘删除文件 `{path}` 吗？此操作不可撤销。"),
             String::from("删除文件"),
+        ),
+        PendingConfirmAction::DeleteWorkspaceDir(path) => (
+            String::from("删除文件夹"),
+            format!("确定从磁盘删除文件夹 `{path}` 及其全部内容吗？此操作不可撤销。"),
+            String::from("删除文件夹"),
+        ),
+        PendingConfirmAction::RestoreCodeCheckpoint { file_summary, .. } => (
+            String::from("恢复代码快照"),
+            format!(
+                "确定将工作区恢复到此轮对话开始前的代码状态吗？\n\n受影响文件：{file_summary}\n\n当前未提交的对应修改将被覆盖或移除。"
+            ),
+            String::from("恢复代码"),
         ),
         PendingConfirmAction::DeleteProviderProfile(id) => (
             String::from("删除模型服务"),
@@ -1156,6 +1333,16 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
             String::from("撤销已授权设备"),
             format!("确定撤销设备 `{device_id}` 的远程访问权限吗？"),
             String::from("撤销授权"),
+        ),
+        PendingConfirmAction::DiscardUnsavedFileAndSelect(path) => (
+            String::from("放弃未保存更改"),
+            format!("当前文件有未保存修改，确定放弃并切换到 `{path}` 吗？"),
+            String::from("放弃并切换"),
+        ),
+        PendingConfirmAction::ConfirmCloseWindow(_) => (
+            String::from("确认关闭窗口"),
+            String::from("当前有正在进行的生成任务或未保存的文件修改，确定要关闭窗口吗？"),
+            String::from("仍要关闭"),
         ),
     }
 }
