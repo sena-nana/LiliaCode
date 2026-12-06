@@ -30,7 +30,10 @@ const FORBIDDEN_WEB_FILENAMES: &[&str] = &[
     "tsconfig.json",
 ];
 
-const FORBIDDEN_CARGO_TOKENS: &[&str] = &["tauri", "vue", "vite", "node", "nodejs"];
+const FORBIDDEN_CARGO_TOKENS: &[&str] = &[
+    "tauri", "vue", "vite", "node", "nodejs", "electron", "deno", "bun", "webpack", "esbuild",
+    "parcel",
+];
 
 const FORBIDDEN_ACL_PATTERNS: &[&str] = &[
     "icacls",
@@ -41,6 +44,46 @@ const FORBIDDEN_ACL_PATTERNS: &[&str] = &[
     "setfilesecurity",
     "createrestrictedtoken",
     "createappcontainerprofile",
+    "net user",
+    "net localgroup",
+    "sc create",
+    "sc.exe create",
+    "sc config",
+    "schtasks /create",
+    "reg add",
+    "reg.exe add",
+    "chmod +s",
+    "setuid(",
+    "setgid(",
+    "seteuid(",
+    "virtualalloc",
+    "writeprocessmemory",
+    "createremotethread",
+    "ntcreatethreadex",
+    "std::mem::transmute",
+    "core::mem::transmute",
+    "std::arch::asm!",
+    "core::arch::asm!",
+    "#[link(",
+    "extern \"system\"",
+    "extern \"c\"",
+    "libloading::",
+    "libc::dlopen",
+];
+
+const RESERVED_TOOL_NAMESPACES: &[&str] = &[
+    "workspace.",
+    "coding.",
+    "terminal.",
+    "browser.",
+    "web.",
+    "ptc.",
+    "creator.",
+    "mcp.",
+    "extensions.",
+    "memory.",
+    "agent.",
+    "__lilia.",
 ];
 
 const DEFAULT_BUILD_TIMEOUT_MS: u64 = 120_000;
@@ -462,6 +505,13 @@ fn validate_manifest(
             errors.push(format!(
                 "manifest `tools` contains invalid tool identifier `{tool}`"
             ));
+        } else if RESERVED_TOOL_NAMESPACES
+            .iter()
+            .any(|prefix| tool.starts_with(prefix))
+        {
+            errors.push(format!(
+                "manifest `tools` entry `{tool}` collides with reserved built-in namespace"
+            ));
         }
     }
     for provider in &manifest.context_providers {
@@ -550,8 +600,8 @@ fn scan_plugin_tree(
                     ));
                 }
             }
-            if contains_unsafe_block(text) {
-                security_violations.push(format!("`{rel}` contains forbidden `unsafe {{` block"));
+            if contains_unsafe_usage(text) {
+                security_violations.push(format!("`{rel}` contains forbidden `unsafe` construct"));
             }
         }
     }
@@ -648,10 +698,7 @@ fn is_forbidden_web_file(path: &Path) -> bool {
     false
 }
 
-fn contains_unsafe_block(text: &str) -> bool {
-    if text.contains("unsafe {") || text.contains("unsafe{") {
-        return true;
-    }
+fn contains_unsafe_usage(text: &str) -> bool {
     let bytes = text.as_bytes();
     let needle = b"unsafe";
     let mut idx = 0usize;
@@ -664,13 +711,29 @@ fn contains_unsafe_block(text: &str) -> bool {
             while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
                 cursor += 1;
             }
-            if cursor < bytes.len() && bytes[cursor] == b'{' {
-                return true;
+            if cursor < bytes.len() {
+                let rest = &text[cursor..];
+                if rest.starts_with('{')
+                    || starts_with_keyword(rest, "fn")
+                    || starts_with_keyword(rest, "impl")
+                    || starts_with_keyword(rest, "trait")
+                    || starts_with_keyword(rest, "extern")
+                {
+                    return true;
+                }
             }
         }
         idx = end;
     }
     false
+}
+
+fn starts_with_keyword(rest: &str, keyword: &str) -> bool {
+    if !rest.starts_with(keyword) {
+        return false;
+    }
+    let after = rest.as_bytes().get(keyword.len()).copied();
+    after.is_none_or(|b| !is_ident_byte(b))
 }
 
 fn is_ident_byte(byte: u8) -> bool {

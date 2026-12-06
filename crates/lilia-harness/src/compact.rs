@@ -8,6 +8,7 @@ use serde_json::json;
 
 pub const COMPACTION_PROVIDER_ID: &str = "lilia.compaction";
 pub const COMPACTION_MESSAGE_NAME: &str = "lilia.compaction.summary";
+pub const DEFAULT_MODEL_COMPACTION_INPUT_CHARS: usize = 48_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextCompactionOptions {
@@ -175,11 +176,26 @@ pub fn build_deterministic_summary(messages: &[AgentMessage], max_chars: usize) 
     truncate_chars(&joined, max_chars.max(128))
 }
 
-/// Builds the prompt sent to an optional semantic summarization model call.
+/// Builds the prompt sent to an optional semantic summarization model call with a bounded
+/// input window so oversized sessions cannot overflow the summarization request.
 pub fn build_model_compaction_prompt(messages: &[AgentMessage], max_chars: usize) -> String {
-    let mut transcript = String::from(
-        "Summarize the following earlier conversation turns concisely so work can continue seamlessly. Preserve user goals, key technical decisions, file paths, errors resolved, and pending open items.\n\n",
-    );
+    build_model_compaction_prompt_bounded(messages, max_chars, DEFAULT_MODEL_COMPACTION_INPUT_CHARS)
+}
+
+/// Builds a bounded semantic summarization prompt capped at `max_input_chars`, preserving
+/// prior compaction summaries plus the earliest and latest turns if truncation is required.
+pub fn build_model_compaction_prompt_bounded(
+    messages: &[AgentMessage],
+    max_summary_chars: usize,
+    max_input_chars: usize,
+) -> String {
+    let header = "Summarize the following earlier conversation turns concisely so work can continue seamlessly. Preserve user goals, key technical decisions, file paths, errors resolved, and pending open items.\n\n";
+    let footer = format!("\nKeep the summary under {max_summary_chars} characters.");
+    let body_budget = max_input_chars
+        .saturating_sub(header.len() + footer.len() + 64)
+        .max(512);
+
+    let mut rendered_lines = Vec::with_capacity(messages.len());
     for msg in messages {
         let role = match msg.role {
             AgentRole::System => "System",
@@ -189,19 +205,66 @@ pub fn build_model_compaction_prompt(messages: &[AgentMessage], max_chars: usize
         };
         let snippet = condense_line(msg.content.trim(), 600);
         if !snippet.is_empty() {
-            transcript.push_str(role);
+            let mut line = String::from(role);
             if let Some(name) = msg.name.as_deref() {
-                transcript.push('(');
-                transcript.push_str(name);
-                transcript.push(')');
+                line.push('(');
+                line.push_str(name);
+                line.push(')');
             }
-            transcript.push_str(": ");
-            transcript.push_str(&snippet);
-            transcript.push('\n');
+            line.push_str(": ");
+            line.push_str(&snippet);
+            rendered_lines.push(line);
         }
     }
-    transcript.push_str(&format!("\nKeep the summary under {max_chars} characters."));
-    transcript
+
+    let total_chars: usize = rendered_lines.iter().map(|l| l.chars().count() + 1).sum();
+    let mut selected_body = String::new();
+    if total_chars <= body_budget {
+        for line in rendered_lines {
+            selected_body.push_str(&line);
+            selected_body.push('\n');
+        }
+    } else if !rendered_lines.is_empty() {
+        // Keep earliest lines (including prior summary / initial goal) and latest turns.
+        let half_budget = body_budget / 2;
+        let mut head = Vec::new();
+        let mut head_chars = 0usize;
+        for line in &rendered_lines {
+            let cost = line.chars().count() + 1;
+            if head_chars + cost > half_budget && !head.is_empty() {
+                break;
+            }
+            head.push(line.clone());
+            head_chars += cost;
+        }
+        let mut tail = Vec::new();
+        let mut tail_chars = 0usize;
+        for line in rendered_lines.iter().skip(head.len()).rev() {
+            let cost = line.chars().count() + 1;
+            if tail_chars + cost > body_budget.saturating_sub(head_chars + 48) {
+                break;
+            }
+            tail.push(line.clone());
+            tail_chars += cost;
+        }
+        tail.reverse();
+        let omitted = rendered_lines.len().saturating_sub(head.len() + tail.len());
+        for line in head {
+            selected_body.push_str(&line);
+            selected_body.push('\n');
+        }
+        if omitted > 0 {
+            selected_body.push_str(&format!(
+                "[... {omitted} intermediate messages truncated to fit compaction input budget ...]\n"
+            ));
+        }
+        for line in tail {
+            selected_body.push_str(&line);
+            selected_body.push('\n');
+        }
+    }
+
+    format!("{header}{selected_body}{footer}")
 }
 
 pub(crate) fn build_compaction_summary_message(
@@ -267,8 +330,25 @@ pub fn estimate_messages_tokens(messages: &[AgentMessage]) -> u64 {
     messages
         .iter()
         .map(|msg| {
-            let chars = msg.content.chars().count() as u64;
-            chars.div_ceil(4).saturating_add(4)
+            let content_chars = msg.content.chars().count() as u64;
+            let parts_chars: u64 = msg
+                .parts
+                .iter()
+                .map(|part| match part {
+                    mutsuki_agent_contracts::AgentContentPart::Text { text } => {
+                        text.chars().count() as u64
+                    }
+                    mutsuki_agent_contracts::AgentContentPart::Document { size_bytes, .. } => {
+                        size_bytes.unwrap_or(0).min(128 * 1024)
+                    }
+                    mutsuki_agent_contracts::AgentContentPart::Image { .. }
+                    | mutsuki_agent_contracts::AgentContentPart::Audio { .. }
+                    | mutsuki_agent_contracts::AgentContentPart::RemoteUrl { .. } => 1_024,
+                })
+                .sum();
+            (content_chars.saturating_add(parts_chars))
+                .div_ceil(4)
+                .saturating_add(4)
         })
         .sum()
 }
@@ -310,5 +390,23 @@ mod tests {
         assert!(summary.contains("Turn 2 User: Add regression test"));
         assert!(summary.contains("workspace.read_file"));
         assert!(summary.chars().count() <= 500);
+    }
+
+    #[test]
+    fn bounded_compaction_prompt_truncates_oversized_history() {
+        let mut messages = Vec::new();
+        messages.push(AgentMessage::user("Initial primary objective"));
+        for idx in 0..80 {
+            messages.push(AgentMessage::assistant(format!(
+                "Step {idx}: {}",
+                "x".repeat(400)
+            )));
+        }
+        messages.push(AgentMessage::user("Latest instruction"));
+        let prompt = build_model_compaction_prompt_bounded(&messages, 1_500, 4_000);
+        assert!(prompt.len() <= 4_200);
+        assert!(prompt.contains("Initial primary objective"));
+        assert!(prompt.contains("Latest instruction"));
+        assert!(prompt.contains("intermediate messages truncated"));
     }
 }

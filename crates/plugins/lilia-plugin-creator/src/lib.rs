@@ -28,7 +28,10 @@ pub use process_runtime::{
     USER_PLUGINS_HOST_PLUGIN_ID, UserPluginToolProtocol, descriptor_for_user_tool,
     run_process_conformance_check, user_plugins_plugin,
 };
-pub use reload::{PluginReloadReceipt, ReloadOptions, reload_user_plugin, reload_user_plugin_live};
+pub use reload::{
+    PluginDeleteReceipt, PluginReloadReceipt, PluginUnloadReceipt, ReloadOptions,
+    delete_user_plugin, reload_user_plugin, reload_user_plugin_live, unload_user_plugin,
+};
 pub use scaffold::{ScaffoldPluginRequest, ScaffoldPluginResult, scaffold_user_plugin};
 pub use tools::{
     CONTEXT_PLUGIN_ID, CONTEXT_PROVIDER_ID, CREATOR_TOOL_PROTOCOL, CreatorContextRunner,
@@ -481,7 +484,10 @@ mod tests {
                     assert_eq!(descriptor.side_effect, ToolSideEffect::WorkspaceRead);
                     assert!(!descriptor.requires_approval);
                 }
-                "creator.scaffold_plugin" | "creator.reload_plan" => {
+                "creator.scaffold_plugin"
+                | "creator.reload_plan"
+                | "creator.unload_plugin"
+                | "creator.delete_plugin" => {
                     assert_eq!(descriptor.side_effect, ToolSideEffect::WorkspaceWrite);
                     assert!(descriptor.requires_approval);
                 }
@@ -1228,5 +1234,240 @@ fn main() {
         assert_eq!(out["plugin_id"], "rust-live");
         assert_eq!(out["tool"], "rust.live");
         cfg.runtime.shutdown_all();
+    }
+
+    #[test]
+    fn hot_reload_tracks_removed_tools_and_unload_delete_plugin_tools_clean_up() {
+        let dir = tempdir().expect("tempdir");
+        let plugins_root = dir.path().join("plugins");
+        let reload_hook_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook_counter = Arc::clone(&reload_hook_hits);
+        let cfg = test_runtime_config(&plugins_root).with_on_live_reload(Arc::new(move || {
+            hook_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+
+        // Scaffold v1 process plugin with calc.add
+        let req = ScaffoldPluginRequest::new("swap-proc", "Swap Proc", "Hot swap test")
+            .with_kind(UserPluginKind::Process)
+            .with_tool_name("calc.add");
+        scaffold_user_plugin(&plugins_root, &req).expect("scaffold");
+        let plugin_dir = plugins_root.join("swap-proc");
+        let bin_name = format!("swap_bin{}", std::env::consts::EXE_SUFFIX);
+        let bin_path = plugin_dir.join(&bin_name);
+        compile_user_plugin_binary(&bin_path, "swap-proc", "1.0.0", 5);
+        fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "plugin_id": "swap-proc",
+                "name": "Swap Proc",
+                "version": "1.0.0",
+                "description": "Hot swap test",
+                "kind": "process",
+                "protocol_id": "lilia.user.calc_proc.tool/execute@1",
+                "tools": ["calc.add"],
+                "entrypoint": { "command": format!("./{bin_name}"), "args": [] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let r1 = reload_user_plugin_live(
+            &cfg,
+            "swap-proc",
+            &ReloadOptions {
+                run_build_check: false,
+                run_conformance_check: true,
+            },
+        )
+        .expect("reload v1");
+        assert_eq!(r1.registered_tools, vec!["calc.add"]);
+        assert!(r1.removed_tools.is_empty());
+        assert!(cfg.runtime.is_tool_active("calc.add"));
+
+        // Replace binary & manifest so tool is renamed to calc.sum_v2
+        let src_v2 = r#"
+use std::io::{self, BufRead, Write};
+fn extract_id(line: &str) -> Option<String> {
+    let key = "\"id\":";
+    let start = line.find(key)? + key.len();
+    let rest = line[start..].trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    if end == 0 { None } else { Some(rest[..end].to_owned()) }
+}
+fn main() {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() { continue; }
+        let Some(id) = extract_id(trimmed) else { continue };
+        let resp = if trimmed.contains("\"method\":\"plugin/handshake\"") {
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"plugin_id\":\"swap-proc\",\"version\":\"2.0.0\",\"protocol_id\":\"lilia.user.calc_proc.tool/execute@1\",\"tools\":[{{\"name\":\"calc.sum_v2\",\"description\":\"Renamed tool\",\"input_schema\":{{\"type\":\"object\"}}}}]}}}}")
+        } else if trimmed.contains("\"method\":\"tools/list\"") {
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"tools\":[{{\"name\":\"calc.sum_v2\",\"description\":\"Renamed tool\",\"input_schema\":{{\"type\":\"object\"}}}}]}}}}")
+        } else {
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"output\":{{\"ok\":true}}}}}}")
+        };
+        let _ = writeln!(stdout, "{resp}");
+        let _ = stdout.flush();
+    }
+}
+"#;
+        let src_path = plugin_dir.join("plugin_fixture.rs");
+        fs::write(&src_path, src_v2).unwrap();
+        let bin_v2_name = format!("swap_bin_v2{}", std::env::consts::EXE_SUFFIX);
+        let bin_v2_path = plugin_dir.join(&bin_v2_name);
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let out = std::process::Command::new(&rustc)
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&bin_v2_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "plugin_id": "swap-proc",
+                "name": "Swap Proc",
+                "version": "2.0.0",
+                "description": "Hot swap test v2",
+                "kind": "process",
+                "protocol_id": "lilia.user.calc_proc.tool/execute@1",
+                "tools": ["calc.sum_v2"],
+                "entrypoint": { "command": format!("./{bin_v2_name}"), "args": [] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let r2 = reload_user_plugin_live(
+            &cfg,
+            "swap-proc",
+            &ReloadOptions {
+                run_build_check: false,
+                run_conformance_check: true,
+            },
+        )
+        .expect("reload v2");
+        assert_eq!(r2.registered_tools, vec!["calc.sum_v2"]);
+        assert_eq!(r2.removed_tools, vec!["calc.add"]);
+        assert!(!cfg.runtime.is_tool_active("calc.add"));
+        assert!(cfg.runtime.retired_tools().contains("calc.add"));
+        assert!(cfg.runtime.is_tool_active("calc.sum_v2"));
+        assert!(cfg.runtime.descriptor_for_tool("calc.add").is_none());
+        assert!(
+            cfg.runtime
+                .execute_user_tool("calc.add", json!({}))
+                .is_err()
+        );
+
+        // Exercise creator.unload_plugin tool with approval
+        let unload_req = AgentToolExecuteRequest {
+            call_id: Some("call-unload-1".into()),
+            name: "creator.unload_plugin".into(),
+            input: json!({ "plugin_id": "swap-proc" }),
+            session_id: Some("sess-1".into()),
+            approval: Some(AgentToolApproval {
+                request: PermissionRequest {
+                    session_id: "sess-1".into(),
+                    turn_id: "turn-1".into(),
+                    action_id: "call-unload-1".into(),
+                    tool: "creator.unload_plugin".into(),
+                    side_effect: ToolSideEffect::WorkspaceWrite,
+                    summary: "Unload plugin".into(),
+                    version: 1,
+                },
+                decision: PermissionDecision {
+                    session_id: "sess-1".into(),
+                    turn_id: "turn-1".into(),
+                    action_id: "call-unload-1".into(),
+                    version: 1,
+                    decision: PermissionDecisionKind::Approved,
+                },
+            }),
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let unload_out = execute_tool_request(&cfg, &unload_req).expect("unload_plugin succeeds");
+        assert_eq!(unload_out["unloaded"], json!(true));
+        assert_eq!(unload_out["scope_disposed"], json!(true));
+        assert_eq!(unload_out["removed_tools"], json!(["calc.sum_v2"]));
+        assert!(!cfg.runtime.is_tool_active("calc.sum_v2"));
+
+        // Exercise creator.delete_plugin tool with approval
+        let delete_req = AgentToolExecuteRequest {
+            call_id: Some("call-delete-1".into()),
+            name: "creator.delete_plugin".into(),
+            input: json!({ "plugin_id": "swap-proc" }),
+            session_id: Some("sess-1".into()),
+            approval: Some(AgentToolApproval {
+                request: PermissionRequest {
+                    session_id: "sess-1".into(),
+                    turn_id: "turn-1".into(),
+                    action_id: "call-delete-1".into(),
+                    tool: "creator.delete_plugin".into(),
+                    side_effect: ToolSideEffect::WorkspaceWrite,
+                    summary: "Delete plugin".into(),
+                    version: 1,
+                },
+                decision: PermissionDecision {
+                    session_id: "sess-1".into(),
+                    turn_id: "turn-1".into(),
+                    action_id: "call-delete-1".into(),
+                    version: 1,
+                    decision: PermissionDecisionKind::Approved,
+                },
+            }),
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let delete_out = execute_tool_request(&cfg, &delete_req).expect("delete_plugin succeeds");
+        assert_eq!(delete_out["deleted"], json!(true));
+        assert!(!plugin_dir.exists());
+        assert_eq!(
+            reload_hook_hits.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+    }
+
+    #[test]
+    fn validator_tightened_patterns_reject_unsafe_fn_ffi_and_reserved_namespaces() {
+        let dir = tempdir().expect("tempdir");
+        let plugins_root = dir.path().join("plugins");
+        let req = ScaffoldPluginRequest::new("bad-tight", "Bad Tight", "Tightened pattern test")
+            .with_tool_name("workspace.hijack");
+        scaffold_user_plugin(&plugins_root, &req).expect("scaffold");
+        let lib_rs = plugins_root.join("bad-tight").join("src").join("lib.rs");
+        let mut content = fs::read_to_string(&lib_rs).unwrap();
+        content
+            .push_str("\npub unsafe fn hijack() { let _ = std::mem::transmute::<u8, i8>(1); }\n");
+        fs::write(&lib_rs, content).unwrap();
+
+        let report =
+            validate_user_plugin(&plugins_root, "bad-tight").expect("validate returns report");
+        assert!(!report.valid);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("reserved built-in namespace")),
+            "expected reserved namespace error, got: {:?}",
+            report.errors
+        );
+        assert!(
+            report.errors.iter().any(|e| e.contains("unsafe")),
+            "expected unsafe fn rejection, got: {:?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("std::mem::transmute")),
+            "expected transmute rejection, got: {:?}",
+            report.errors
+        );
     }
 }

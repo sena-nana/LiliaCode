@@ -1,5 +1,6 @@
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -344,6 +345,7 @@ struct ServiceInstanceGuard {
     lock_path: PathBuf,
     pid: u32,
     bind_addr: String,
+    _os_lock: File,
 }
 
 impl ServiceInstanceGuard {
@@ -353,31 +355,91 @@ impl ServiceInstanceGuard {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let run_dir = paths.home().join(INSTANCE_LOCK_REL_DIR);
         fs::create_dir_all(&run_dir)?;
-        let lock_path = run_dir.join(SERVICE_LOCK_FILE_NAME);
-        if let Ok(raw) = fs::read_to_string(&lock_path)
-            && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
-            && let Some(existing_addr_str) = parsed.get("bind_addr").and_then(Value::as_str)
-            && let Ok(existing_addr) = existing_addr_str.parse::<SocketAddr>()
-            && TcpStream::connect_timeout(&existing_addr, Duration::from_millis(250)).is_ok()
-        {
-            let existing_pid = parsed.get("pid").and_then(Value::as_u64).unwrap_or(0);
+        let os_lock_path = run_dir.join("service.lock");
+        let os_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&os_lock_path)?;
+        if let Err(err) = os_lock.try_lock() {
+            let lock_path = run_dir.join(SERVICE_LOCK_FILE_NAME);
+            if let Ok(raw) = fs::read_to_string(&lock_path)
+                && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+                && let Some(existing_addr_str) = parsed.get("bind_addr").and_then(Value::as_str)
+            {
+                let existing_pid = parsed.get("pid").and_then(Value::as_u64).unwrap_or(0);
+                return Err(format!(
+                    "another lilia-service --serve instance (pid={existing_pid}, addr={existing_addr_str}) is already running for `{}`; refusing to start a duplicate daemon",
+                    paths.home().display()
+                )
+                .into());
+            }
             return Err(format!(
-                "another lilia-service --serve instance (pid={existing_pid}, addr={existing_addr}) is already running for `{}`; refusing to start a duplicate daemon",
-                paths.home().display()
+                "another lilia-service --serve instance holds `{}` ({err}); refusing to start a duplicate daemon",
+                os_lock_path.display()
             )
             .into());
         }
+
+        let lock_path = run_dir.join(SERVICE_LOCK_FILE_NAME);
         let pid = std::process::id();
         let bind_addr_str = bind_addr.to_string();
-        let payload = json!({
+        let payload = serde_json::to_string_pretty(&json!({
             "pid": pid,
             "bind_addr": bind_addr_str,
-        });
-        fs::write(&lock_path, serde_json::to_string_pretty(&payload)?)?;
+        }))?;
+
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                file.write_all(payload.as_bytes())?;
+                file.flush()?;
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                if let Ok(raw) = fs::read_to_string(&lock_path)
+                    && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+                    && let Some(existing_addr_str) = parsed.get("bind_addr").and_then(Value::as_str)
+                    && let Ok(existing_addr) = existing_addr_str.parse::<SocketAddr>()
+                    && TcpStream::connect_timeout(&existing_addr, Duration::from_millis(250))
+                        .is_ok()
+                {
+                    let existing_pid = parsed.get("pid").and_then(Value::as_u64).unwrap_or(0);
+                    return Err(format!(
+                        "another lilia-service --serve instance (pid={existing_pid}, addr={existing_addr}) is already running for `{}`; refusing to start a duplicate daemon",
+                        paths.home().display()
+                    )
+                    .into());
+                }
+                // We hold the OS exclusive `service.lock`, so any existing `service.json` whose
+                // endpoint is unreachable is guaranteed stale and safe to replace atomically via rename
+                // (avoids Windows DELETE_PENDING PermissionDenied if a peer is reading `service.json`).
+                let tmp_path = run_dir.join(format!("{SERVICE_LOCK_FILE_NAME}.{pid}.tmp"));
+                {
+                    let mut file = OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(&tmp_path)?;
+                    file.write_all(payload.as_bytes())?;
+                    file.flush()?;
+                }
+                if let Err(rename_err) = fs::rename(&tmp_path, &lock_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(rename_err.into());
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+
         Ok(Self {
             lock_path,
             pid,
             bind_addr: bind_addr_str,
+            _os_lock: os_lock,
         })
     }
 }
@@ -499,6 +561,7 @@ fn start_service_daemon(
                     slept += wait;
                 }
             }
+            bridge.shutdown();
         })?;
 
     Ok(ServiceDaemonHandle {
@@ -919,6 +982,7 @@ mod tests {
                 model: "gpt-4o-mini".into(),
                 credential_key: "provider.openai-main".into(),
                 is_default: true,
+                ..Default::default()
             })
             .expect("save provider");
         drop(runtime);
@@ -1236,6 +1300,7 @@ mod tests {
                 model: "local-test-model".into(),
                 credential_key: String::new(),
                 is_default: true,
+                ..Default::default()
             })
             .expect("save loopback provider");
             rt.remote_set_host_enabled(true)
@@ -1265,6 +1330,7 @@ mod tests {
                 project_id: None,
                 task_id: None,
                 enabled: true,
+                ..Default::default()
             })
             .expect("save automation");
             grant.auth_token
@@ -1473,5 +1539,57 @@ mod tests {
 
         daemon1.shutdown();
         drop(desktop_listener);
+    }
+
+    #[test]
+    fn service_instance_guard_acquire_is_atomic_and_recovers_stale_locks() {
+        let home = tempfile::tempdir().expect("temp home");
+        let paths = LiliaDataPaths::from_home(home.path());
+
+        // Stale lock pointing to an unbound port is recovered atomically.
+        let run_dir = paths.home().join(INSTANCE_LOCK_REL_DIR);
+        fs::create_dir_all(&run_dir).unwrap();
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        fs::write(
+            run_dir.join(SERVICE_LOCK_FILE_NAME),
+            json!({ "pid": 999999, "bind_addr": dead_addr.to_string() }).to_string(),
+        )
+        .unwrap();
+
+        let live_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let p = paths.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                ServiceInstanceGuard::acquire(&p, live_addr).map_err(|e| e.to_string())
+            }));
+        }
+
+        let mut guards = Vec::new();
+        let mut errors = Vec::new();
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(g) => guards.push(g),
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+        assert_eq!(
+            guards.len(),
+            1,
+            "exactly one concurrent acquire must win; errors={errors:?}"
+        );
+        assert_eq!(errors.len(), 3, "other 3 racers must fail: {errors:?}");
+        drop(guards);
+        assert!(
+            !run_dir.join(SERVICE_LOCK_FILE_NAME).exists(),
+            "dropping winner guard removes service lock"
+        );
     }
 }

@@ -1,7 +1,10 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use lilia_harness::{HarnessError, LiliaHarnessRuntime, Project, ProjectId, WorkspaceSandbox};
+use lilia_harness::{
+    HarnessError, LiliaHarnessRuntime, Project, ProjectId, SubagentNode, WorkspaceSandbox,
+    WorkspaceSearchOptions,
+};
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
@@ -9,10 +12,11 @@ use nana_ui_platform::WindowId;
 
 use crate::messages::{CodingMsg, DesktopMessage, GitRefreshPayload, PendingConfirmAction};
 use crate::store::{
-    DiffFileRow, GitStatusEntryRow, LspDiagnosticRow, ShellStoreStoreFields, ToolsStoreStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields, WorkspaceFileEntryRow,
-    diff_file_rows_from_result_with_truncated, git_status_entries_from_snapshot_with_truncated,
-    git_status_summary_text,
+    DiffFileRow, GitLogEntryRow, GitStashEntryRow, GitStatusEntryRow, GitWorktreeRow,
+    LspDiagnosticRow, ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkspaceFileEntryRow, WorkspaceSearchHitRow,
+    diff_file_rows_from_result_with_truncated, extract_subagent_role_from_summary,
+    git_status_entries_from_snapshot_with_truncated, git_status_summary_text,
 };
 
 use super::file_dialog::FileDialogPurpose;
@@ -129,6 +133,8 @@ impl LiliaDesktopApp {
                         store.tools().draft_new_dir_path().set(String::new());
                         store.tools().new_dir_form_open().set(false);
                         if store.shell().active_project_id().get_untracked() == project_id {
+                            let mut files = files;
+                            ensure_dir_in_workspace_entries(&mut files, &rel_path);
                             let truncated = files.len() >= MAX_WORKSPACE_FILE_ENTRIES;
                             store.tools().workspace_files_truncated().set(truncated);
                             store.tools().workspace_files().set(files);
@@ -245,6 +251,9 @@ impl LiliaDesktopApp {
                         .tools()
                         .subagents_subtab()
                         .set(subtab.to_owned());
+                    if subtab == "subagents" {
+                        self.sync_subagents_live_state_from_store(session.store);
+                    }
                     let _ = cx.flush_reactive();
                 }
                 Ok(())
@@ -279,7 +288,12 @@ impl LiliaDesktopApp {
             }
             CodingMsg::AbortSubagent(sub_id) => self.abort_subagent(window_id, cx, &sub_id),
             CodingMsg::ToggleSubagentTranscript(sub_id) => {
-                self.toggle_subagent_transcript(window_id, cx, &sub_id)
+                self.toggle_subagent_transcript(window_id, cx, &sub_id)?;
+                if let Some(session) = self.windows.get(&window_id) {
+                    self.sync_subagents_live_state_from_store(session.store);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
             }
             CodingMsg::WorkspaceFilesLoaded { project_id, files } => {
                 let Some(session) = self.windows.get(&window_id) else {
@@ -486,6 +500,7 @@ impl LiliaDesktopApp {
                         Ok(payload) => Self::apply_git_payload(store, *payload),
                         Err(err) => Self::clear_git_state(store, err),
                     }
+                    self.auto_load_focused_untracked_preview(window_id, cx, context)?;
                     cx.flush_reactive()?;
                 }
                 Ok(())
@@ -521,6 +536,7 @@ impl LiliaDesktopApp {
                         }
                         Err(err) => Self::clear_git_state(store, err),
                     }
+                    self.auto_load_focused_untracked_preview(window_id, cx, context)?;
                 }
                 self.show_toast(store, toast_tone, toast_msg);
                 cx.flush_reactive()?;
@@ -548,6 +564,249 @@ impl LiliaDesktopApp {
                     }
                 }
                 self.show_toast(store, toast_tone, toast_msg);
+                cx.flush_reactive()?;
+                self.sync_window_toast(window_id, cx)?;
+                Ok(())
+            }
+            CodingMsg::SetFilesSidebarMode(mode) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .tools()
+                        .files_sidebar_mode()
+                        .set(mode.to_owned());
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            CodingMsg::SearchWorkspaceContent { query, offset } => {
+                self.search_workspace_content_with_ctx(window_id, cx, context, query, offset)
+            }
+            CodingMsg::SearchWorkspaceContentPage(offset) => {
+                let query = self
+                    .windows
+                    .get(&window_id)
+                    .map(|s| s.store.tools().workspace_search_query().get_untracked())
+                    .unwrap_or_default();
+                self.search_workspace_content_with_ctx(window_id, cx, context, query, offset)
+            }
+            CodingMsg::WorkspaceContentSearchLoaded {
+                query,
+                offset,
+                hits,
+                has_more,
+                skipped_files,
+                error,
+            } => {
+                let Some(session) = self.windows.get(&window_id) else {
+                    return Ok(());
+                };
+                let store = session.store;
+                store.tools().workspace_search_loading().set(false);
+                if store.tools().workspace_search_query().get_untracked() == query {
+                    store.tools().workspace_search_offset().set(offset);
+                    store.tools().workspace_search_hits().set(hits);
+                    store.tools().workspace_search_has_more().set(has_more);
+                    store
+                        .tools()
+                        .workspace_search_skipped_files()
+                        .set(skipped_files);
+                    store
+                        .tools()
+                        .workspace_search_error()
+                        .set(error.unwrap_or_default());
+                }
+                cx.flush_reactive()?;
+                Ok(())
+            }
+            CodingMsg::OpenWorkspaceSearchHit { path, line } => {
+                self.open_workspace_search_hit_with_ctx(window_id, cx, context, &path, line)
+            }
+            CodingMsg::SetDiffSubtab(subtab) => {
+                let Some(session) = self.windows.get(&window_id) else {
+                    return Ok(());
+                };
+                session.store.tools().diff_subtab().set(subtab.to_owned());
+                cx.flush_reactive()?;
+                match subtab {
+                    "log" => self.refresh_git_log_with_ctx(window_id, cx, context),
+                    "stashes" => self.refresh_git_stashes_with_ctx(window_id, cx, context),
+                    "worktrees" => self.refresh_git_worktrees_with_ctx(window_id, cx, context),
+                    _ => self.refresh_diff_with_ctx(window_id, cx, context),
+                }
+            }
+            CodingMsg::GitFetch => {
+                self.git_transfer_action_with_ctx(window_id, cx, context, "fetch")
+            }
+            CodingMsg::GitPull => self.git_transfer_action_with_ctx(window_id, cx, context, "pull"),
+            CodingMsg::GitPush => self.git_transfer_action_with_ctx(window_id, cx, context, "push"),
+            CodingMsg::GitStashPush(message) => {
+                self.git_stash_push_with_ctx(window_id, cx, context, message)
+            }
+            CodingMsg::GitStashPop(index) => {
+                self.git_stash_pop_with_ctx(window_id, cx, context, index)
+            }
+            CodingMsg::GitRefreshStashes => {
+                self.refresh_git_stashes_with_ctx(window_id, cx, context)
+            }
+            CodingMsg::GitRefreshLog => self.refresh_git_log_with_ctx(window_id, cx, context),
+            CodingMsg::GitRefreshWorktrees => {
+                self.refresh_git_worktrees_with_ctx(window_id, cx, context)
+            }
+            CodingMsg::GitWorktreeAdd { path, branch } => {
+                self.git_worktree_add_with_ctx(window_id, cx, context, path, branch)
+            }
+            CodingMsg::GitWorktreeRemove(path) => {
+                self.git_worktree_remove_with_ctx(window_id, cx, context, &path)
+            }
+            CodingMsg::GitStashesLoaded { project_id, result } => {
+                let Some(session) = self.windows.get(&window_id) else {
+                    return Ok(());
+                };
+                let store = session.store;
+                if store.shell().active_project_id().get_untracked() == project_id {
+                    match result {
+                        Ok(rows) => store.tools().git_stashes().set(rows),
+                        Err(err) => {
+                            self.show_toast(store, "error", err);
+                            self.sync_window_toast(window_id, cx)?;
+                        }
+                    }
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            CodingMsg::GitLogLoaded { project_id, result } => {
+                let Some(session) = self.windows.get(&window_id) else {
+                    return Ok(());
+                };
+                let store = session.store;
+                if store.shell().active_project_id().get_untracked() == project_id {
+                    match result {
+                        Ok(rows) => store.tools().git_log_entries().set(rows),
+                        Err(err) => {
+                            self.show_toast(store, "error", err);
+                            self.sync_window_toast(window_id, cx)?;
+                        }
+                    }
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            CodingMsg::GitWorktreesLoaded { project_id, result } => {
+                let Some(session) = self.windows.get(&window_id) else {
+                    return Ok(());
+                };
+                let store = session.store;
+                if store.shell().active_project_id().get_untracked() == project_id {
+                    match result {
+                        Ok(rows) => store.tools().git_worktrees().set(rows),
+                        Err(err) => {
+                            self.show_toast(store, "error", err);
+                            self.sync_window_toast(window_id, cx)?;
+                        }
+                    }
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            CodingMsg::InspectSubagentWorktreeDiff(subagent_id) => {
+                self.inspect_subagent_worktree_diff_with_ctx(window_id, cx, context, &subagent_id)
+            }
+            CodingMsg::SubagentWorktreeDiffLoaded {
+                subagent_id,
+                result,
+            } => {
+                let Some(session) = self.windows.get(&window_id) else {
+                    return Ok(());
+                };
+                let store = session.store;
+                match result {
+                    Ok(diff) => {
+                        let summary_header = format!(
+                            "工作树路径：{}\n暂存 {} 个 · 未暂存 {} 个 · 未跟踪 {} 个\n\n{}",
+                            diff.worktree_path,
+                            diff.staged.len(),
+                            diff.unstaged.len(),
+                            diff.untracked.len(),
+                            if diff.diff.trim().is_empty() {
+                                "（暂无文本差异）"
+                            } else {
+                                diff.diff.as_str()
+                            }
+                        );
+                        store
+                            .tools()
+                            .subagent_worktree_diff_title()
+                            .set(format!("子代理工作区变更 · {subagent_id}"));
+                        store
+                            .tools()
+                            .subagent_worktree_diff_text()
+                            .set(summary_header);
+                        store
+                            .tools()
+                            .subagent_worktree_diff_truncated()
+                            .set(diff.truncated);
+                        store.tools().subagent_worktree_diff_open().set(true);
+                    }
+                    Err(err) => {
+                        self.show_toast(store, "error", err);
+                        self.sync_window_toast(window_id, cx)?;
+                    }
+                }
+                cx.flush_reactive()?;
+                Ok(())
+            }
+            CodingMsg::CloseSubagentWorktreeDiff => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .tools()
+                        .subagent_worktree_diff_open()
+                        .set(false);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            CodingMsg::MergeSubagentWorktree(subagent_id) => {
+                self.merge_subagent_worktree_with_ctx(window_id, cx, context, &subagent_id)
+            }
+            CodingMsg::CleanupSubagentWorktree(subagent_id) => {
+                self.cleanup_subagent_worktree_with_ctx(window_id, cx, context, &subagent_id)
+            }
+            CodingMsg::SubagentWorktreeActionCompleted {
+                subagent_id,
+                action,
+                result,
+            } => {
+                let Some(session) = self.windows.get(&window_id) else {
+                    return Ok(());
+                };
+                let store = session.store;
+                match result {
+                    Ok(msg) => {
+                        store.tools().subagent_worktree_ids().update(|ids| {
+                            ids.retain(|id| id != &subagent_id);
+                        });
+                        if store.tools().subagent_worktree_diff_open().get_untracked()
+                            && store
+                                .tools()
+                                .subagent_worktree_diff_title()
+                                .get_untracked()
+                                .contains(&subagent_id)
+                        {
+                            store.tools().subagent_worktree_diff_open().set(false);
+                        }
+                        self.show_toast(store, "success", msg);
+                        if action == "merge" {
+                            self.refresh_diff_with_ctx(window_id, cx, context)?;
+                            self.refresh_workspace_files_with_ctx(window_id, cx, context)?;
+                        }
+                    }
+                    Err(err) => {
+                        self.show_toast(store, "error", err);
+                    }
+                }
                 cx.flush_reactive()?;
                 self.sync_window_toast(window_id, cx)?;
                 Ok(())
@@ -900,7 +1159,29 @@ impl LiliaDesktopApp {
             compute_git_refresh_payload(&guard, &project.id)
         };
         match payload {
-            Ok(data) => Self::apply_git_payload(store, data),
+            Ok(data) => {
+                Self::apply_git_payload(store, data);
+                if !store.tools().diff_view_staged().get_untracked() {
+                    let focus = store.shell().activity_focus_id().get_untracked();
+                    if !focus.is_empty()
+                        && store.tools().untracked_preview_path().get_untracked() != focus
+                        && store
+                            .tools()
+                            .git_entries()
+                            .get_untracked()
+                            .iter()
+                            .any(|e| e.bucket == "Untracked" && e.path == focus)
+                        && let Some(root) = project_workspace_root(project)
+                    {
+                        let (lines, is_binary, truncated) =
+                            read_untracked_preview_lines(&root, &focus);
+                        store.tools().untracked_preview_path().set(focus);
+                        store.tools().untracked_preview_lines().set(lines);
+                        store.tools().untracked_preview_binary().set(is_binary);
+                        store.tools().untracked_preview_truncated().set(truncated);
+                    }
+                }
+            }
             Err(err) => Self::clear_git_state(store, err),
         }
     }
@@ -1031,6 +1312,14 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
+        let files_panel_visible = (store.shell().inspector_visible().get_untracked()
+            && store.shell().active_right_panel().get_untracked()
+                == crate::store::WorkbenchTab::Files
+            && !store.shell().active_tab().get_untracked().is_full_page())
+            || store.shell().active_tab().get_untracked() == crate::store::WorkbenchTab::Files;
+        if !files_panel_visible {
+            return Ok(());
+        }
         let rel_path = store.tools().selected_file_path().get_untracked();
         if rel_path.trim().is_empty() || store.tools().selected_file_readonly().get_untracked() {
             return Ok(());
@@ -1260,6 +1549,10 @@ impl LiliaDesktopApp {
         store.tools().new_dir_form_open().set(false);
         store.tools().selected_dir_path().set(rel_path.clone());
         self.refresh_workspace_files_in_store(store)?;
+        let mut current_files = store.tools().workspace_files().get_untracked();
+        if ensure_dir_in_workspace_entries(&mut current_files, &rel_path) {
+            store.tools().workspace_files().set(current_files);
+        }
         let _ = self.sync_git_passive(store, project_id.as_str());
         self.show_toast(store, "success", format!("已新建文件夹：{rel_path}"));
         cx.flush_reactive()?;
@@ -2192,6 +2485,808 @@ impl LiliaDesktopApp {
         cx.flush_reactive()?;
         Ok(())
     }
+
+    pub(super) fn sync_subagents_live_state_from_store(&self, store: Store<WorkbenchStore>) {
+        let rows = store.tools().subagents().get_untracked();
+        let nodes: Vec<SubagentNode> = rows
+            .into_iter()
+            .map(|row| SubagentNode {
+                subagent_id: row.subagent_id,
+                child_session_id: None,
+                parent_event_id: None,
+                status: match row.status.as_str() {
+                    "queued" => lilia_harness::SubAgentRunStatus::Queued,
+                    "running" => lilia_harness::SubAgentRunStatus::Running,
+                    "completed" => lilia_harness::SubAgentRunStatus::Completed,
+                    "failed" => lilia_harness::SubAgentRunStatus::Failed,
+                    _ => lilia_harness::SubAgentRunStatus::Cancelled,
+                },
+                summary: row.summary,
+                event_count: row.event_count,
+            })
+            .collect();
+        self.sync_subagents_live_state(store, &nodes);
+    }
+
+    pub(super) fn sync_subagents_live_state(
+        &self,
+        store: Store<WorkbenchStore>,
+        subagents: &[SubagentNode],
+    ) {
+        let mut roles = store.tools().subagent_roles().get_untracked();
+        let mut roles_changed = false;
+        for node in subagents {
+            if let Some(role) = extract_subagent_role_from_summary(&node.summary)
+                && roles.get(&node.subagent_id).map(String::as_str) != Some(role.as_str())
+            {
+                roles.insert(node.subagent_id.clone(), role);
+                roles_changed = true;
+            }
+        }
+        if roles_changed {
+            store.tools().subagent_roles().set(roles);
+        }
+
+        let harness = self.harness_read();
+        let mut worktree_ids = Vec::new();
+        for node in subagents {
+            if harness
+                .inspect_subagent_worktree_diff(&node.subagent_id)
+                .is_ok()
+                && !worktree_ids.contains(&node.subagent_id)
+            {
+                worktree_ids.push(node.subagent_id.clone());
+            }
+        }
+        if store.tools().subagent_worktree_ids().get_untracked() != worktree_ids {
+            store.tools().subagent_worktree_ids().set(worktree_ids);
+        }
+
+        let expanded = store.tools().expanded_subagent_id().get_untracked();
+        if !expanded.is_empty()
+            && let Ok(entries) = harness.subagent_transcript(&expanded)
+        {
+            let rows: Vec<crate::store::SubagentTranscriptRow> = entries
+                .into_iter()
+                .enumerate()
+                .map(|(idx, entry)| crate::store::SubagentTranscriptRow {
+                    id: format!("{expanded}:{idx}"),
+                    role: entry.role,
+                    content: entry.content,
+                })
+                .collect();
+            if store.tools().active_subagent_transcript().get_untracked() != rows {
+                store.tools().active_subagent_transcript().set(rows);
+            }
+        }
+    }
+
+    fn auto_load_focused_untracked_preview(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.tools().diff_view_staged().get_untracked() {
+            return Ok(());
+        }
+        let focus = store.shell().activity_focus_id().get_untracked();
+        if focus.is_empty() || store.tools().untracked_preview_path().get_untracked() == focus {
+            return Ok(());
+        }
+        let is_untracked = store
+            .tools()
+            .git_entries()
+            .get_untracked()
+            .iter()
+            .any(|e| e.bucket == "Untracked" && e.path == focus);
+        if is_untracked {
+            self.load_untracked_diff_preview_with_ctx(window_id, cx, context, &focus)?;
+        }
+        Ok(())
+    }
+
+    fn search_workspace_content_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        query: String,
+        offset: usize,
+    ) -> Result<(), DesktopError> {
+        const PAGE_SIZE: usize = 50;
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let trimmed = query.trim().to_owned();
+        store.tools().workspace_search_query().set(trimmed.clone());
+        if trimmed.is_empty() {
+            store.tools().workspace_search_loading().set(false);
+            store.tools().workspace_search_offset().set(0);
+            store.tools().workspace_search_hits().set(Vec::new());
+            store.tools().workspace_search_has_more().set(false);
+            store.tools().workspace_search_skipped_files().set(0);
+            store.tools().workspace_search_error().set(String::new());
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let Some(root) = self.active_workspace_root(store)? else {
+            store.tools().workspace_search_loading().set(false);
+            store
+                .tools()
+                .workspace_search_error()
+                .set(String::from("请先打开绑定工作区的项目"));
+            cx.flush_reactive()?;
+            return Ok(());
+        };
+
+        store.tools().workspace_search_loading().set(true);
+        store.tools().workspace_search_error().set(String::new());
+        cx.flush_reactive()?;
+
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            std::thread::spawn(move || {
+                let (hits, has_more, skipped_files, error) =
+                    run_workspace_content_search(&root, &trimmed, offset, PAGE_SIZE);
+                dispatch_ctx.dispatch(
+                    CodingMsg::WorkspaceContentSearchLoaded {
+                        query: trimmed,
+                        offset,
+                        hits,
+                        has_more,
+                        skipped_files,
+                        error,
+                    }
+                    .into(),
+                );
+            });
+            return Ok(());
+        }
+
+        let (hits, has_more, skipped_files, error) =
+            run_workspace_content_search(&root, &trimmed, offset, PAGE_SIZE);
+        store.tools().workspace_search_loading().set(false);
+        store.tools().workspace_search_offset().set(offset);
+        store.tools().workspace_search_hits().set(hits);
+        store.tools().workspace_search_has_more().set(has_more);
+        store
+            .tools()
+            .workspace_search_skipped_files()
+            .set(skipped_files);
+        store
+            .tools()
+            .workspace_search_error()
+            .set(error.unwrap_or_default());
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    fn open_workspace_search_hit_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        path: &str,
+        line: u32,
+    ) -> Result<(), DesktopError> {
+        let normalized = path.trim().replace('\\', "/");
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        if let Some(session) = self.windows.get(&window_id) {
+            let store = session.store;
+            let next_seq = store
+                .tools()
+                .pending_editor_jump()
+                .get_untracked()
+                .map(|(_, _, _, seq)| seq.wrapping_add(1))
+                .unwrap_or(1)
+                .max(1);
+            store.tools().pending_editor_jump().set(Some((
+                normalized.clone(),
+                line.max(1),
+                1,
+                next_seq,
+            )));
+            if store.tools().selected_file_path().get_untracked() == normalized {
+                cx.flush_reactive()?;
+                return Ok(());
+            }
+        }
+        self.select_workspace_file_with_ctx(window_id, cx, context, &normalized)
+    }
+
+    fn git_transfer_action_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        op: &'static str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let project_id = self.active_project_id_parsed(store)?;
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().expect("harness lock poisoned");
+                let transfer = match op {
+                    "fetch" => guard.workspace_git_fetch(&project_id, None, false),
+                    "pull" => guard.workspace_git_pull(&project_id, None, None, false),
+                    _ => guard.workspace_git_push(&project_id, None, None, false),
+                };
+                match transfer {
+                    Ok(res) => {
+                        let git = compute_git_refresh_payload(&guard, &project_id).map(Box::new);
+                        dispatch_ctx.dispatch(
+                            CodingMsg::GitActionCompleted {
+                                project_id: project_id.as_str().to_owned(),
+                                toast_tone: "success",
+                                toast_msg: format_git_transfer_toast(op, &res.summary),
+                                git,
+                            }
+                            .into(),
+                        );
+                    }
+                    Err(err) => {
+                        let git = compute_git_refresh_payload(&guard, &project_id).map(Box::new);
+                        dispatch_ctx.dispatch(
+                            CodingMsg::GitActionCompleted {
+                                project_id: project_id.as_str().to_owned(),
+                                toast_tone: "error",
+                                toast_msg: err.to_string(),
+                                git,
+                            }
+                            .into(),
+                        );
+                    }
+                }
+            });
+            return Ok(());
+        }
+        let res = {
+            let guard = self.harness_read();
+            match op {
+                "fetch" => guard.workspace_git_fetch(&project_id, None, false)?,
+                "pull" => guard.workspace_git_pull(&project_id, None, None, false)?,
+                _ => guard.workspace_git_push(&project_id, None, None, false)?,
+            }
+        };
+        self.sync_git_passive(store, project_id.as_str())?;
+        self.show_toast(
+            store,
+            "success",
+            format_git_transfer_toast(op, &res.summary),
+        );
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    fn git_stash_push_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        message: Option<String>,
+    ) -> Result<(), DesktopError> {
+        let cleaned = message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.run_git_action(
+            window_id,
+            cx,
+            context,
+            "success",
+            String::from("已将工作区更改暂存到 Stash"),
+            move |h, pid| {
+                h.workspace_git_stash_push(pid, cleaned.as_deref(), false)
+                    .map(|_| ())
+            },
+        )?;
+        self.refresh_git_stashes_with_ctx(window_id, cx, context)
+    }
+
+    fn git_stash_pop_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        index: Option<usize>,
+    ) -> Result<(), DesktopError> {
+        let msg = match index {
+            Some(idx) => format!("已恢复并弹出 stash@{{{idx}}}"),
+            None => String::from("已恢复并弹出最新 Stash"),
+        };
+        self.run_git_action(window_id, cx, context, "success", msg, move |h, pid| {
+            h.workspace_git_stash_pop(pid, index).map(|_| ())
+        })?;
+        self.refresh_git_stashes_with_ctx(window_id, cx, context)
+    }
+
+    fn refresh_git_stashes_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let Ok(project_id) = self.active_project_id_parsed(store) else {
+            store.tools().git_stashes().set(Vec::new());
+            cx.flush_reactive()?;
+            return Ok(());
+        };
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().expect("harness lock poisoned");
+                let result = guard
+                    .workspace_git_stash_list(&project_id)
+                    .map(|items| {
+                        items
+                            .into_iter()
+                            .map(|entry| GitStashEntryRow {
+                                index: entry.index,
+                                reference: entry.reference,
+                                branch: entry.branch.unwrap_or_default(),
+                                message: entry.message,
+                            })
+                            .collect()
+                    })
+                    .map_err(|err| err.to_string());
+                dispatch_ctx.dispatch(
+                    CodingMsg::GitStashesLoaded {
+                        project_id: project_id.as_str().to_owned(),
+                        result,
+                    }
+                    .into(),
+                );
+            });
+            return Ok(());
+        }
+        let rows: Vec<GitStashEntryRow> = self
+            .harness_read()
+            .workspace_git_stash_list(&project_id)?
+            .into_iter()
+            .map(|entry| GitStashEntryRow {
+                index: entry.index,
+                reference: entry.reference,
+                branch: entry.branch.unwrap_or_default(),
+                message: entry.message,
+            })
+            .collect();
+        store.tools().git_stashes().set(rows);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    fn refresh_git_log_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let Ok(project_id) = self.active_project_id_parsed(store) else {
+            store.tools().git_log_entries().set(Vec::new());
+            cx.flush_reactive()?;
+            return Ok(());
+        };
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().expect("harness lock poisoned");
+                let result = guard
+                    .workspace_git_log(&project_id, 50, None)
+                    .map(|items| {
+                        items
+                            .into_iter()
+                            .map(|entry| GitLogEntryRow {
+                                hash: entry.hash,
+                                short_hash: entry.short_hash,
+                                author_name: entry.author_name,
+                                timestamp: entry.timestamp,
+                                subject: entry.subject,
+                            })
+                            .collect()
+                    })
+                    .map_err(|err| err.to_string());
+                dispatch_ctx.dispatch(
+                    CodingMsg::GitLogLoaded {
+                        project_id: project_id.as_str().to_owned(),
+                        result,
+                    }
+                    .into(),
+                );
+            });
+            return Ok(());
+        }
+        let rows: Vec<GitLogEntryRow> = self
+            .harness_read()
+            .workspace_git_log(&project_id, 50, None)?
+            .into_iter()
+            .map(|entry| GitLogEntryRow {
+                hash: entry.hash,
+                short_hash: entry.short_hash,
+                author_name: entry.author_name,
+                timestamp: entry.timestamp,
+                subject: entry.subject,
+            })
+            .collect();
+        store.tools().git_log_entries().set(rows);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    fn refresh_git_worktrees_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let Ok(project_id) = self.active_project_id_parsed(store) else {
+            store.tools().git_worktrees().set(Vec::new());
+            cx.flush_reactive()?;
+            return Ok(());
+        };
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().expect("harness lock poisoned");
+                let result = guard
+                    .workspace_git_worktree_list(&project_id)
+                    .map(|items| {
+                        items
+                            .into_iter()
+                            .map(|wt| GitWorktreeRow {
+                                path: wt.path,
+                                branch: wt.branch.unwrap_or_default(),
+                                head: wt.head.unwrap_or_default(),
+                                is_bare: wt.is_bare,
+                                is_detached: wt.is_detached,
+                                is_locked: wt.is_locked,
+                                is_prunable: wt.is_prunable,
+                            })
+                            .collect()
+                    })
+                    .map_err(|err| err.to_string());
+                dispatch_ctx.dispatch(
+                    CodingMsg::GitWorktreesLoaded {
+                        project_id: project_id.as_str().to_owned(),
+                        result,
+                    }
+                    .into(),
+                );
+            });
+            return Ok(());
+        }
+        let rows: Vec<GitWorktreeRow> = self
+            .harness_read()
+            .workspace_git_worktree_list(&project_id)?
+            .into_iter()
+            .map(|wt| GitWorktreeRow {
+                path: wt.path,
+                branch: wt.branch.unwrap_or_default(),
+                head: wt.head.unwrap_or_default(),
+                is_bare: wt.is_bare,
+                is_detached: wt.is_detached,
+                is_locked: wt.is_locked,
+                is_prunable: wt.is_prunable,
+            })
+            .collect();
+        store.tools().git_worktrees().set(rows);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    fn git_worktree_add_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        path: String,
+        branch: Option<String>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let trimmed_path = path.trim().to_owned();
+        if trimmed_path.is_empty() {
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "请输入工作树路径",
+            ))));
+        }
+        let trimmed_branch = branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        store.tools().draft_worktree_path().set(String::new());
+        store.tools().draft_worktree_branch().set(String::new());
+        let msg = format!("已创建工作树：{trimmed_path}");
+        self.run_git_action(window_id, cx, context, "success", msg, move |h, pid| {
+            let approved_root = h.paths().home().join("worktrees");
+            h.workspace_git_worktree_add_under(
+                pid,
+                &approved_root,
+                Path::new(&trimmed_path),
+                trimmed_branch.as_deref(),
+            )
+            .map(|_| ())
+        })?;
+        self.refresh_git_worktrees_with_ctx(window_id, cx, context)
+    }
+
+    fn git_worktree_remove_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        path: &str,
+    ) -> Result<(), DesktopError> {
+        let trimmed = path.trim().to_owned();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let msg = format!("已移除工作树：{trimmed}");
+        self.run_git_action(window_id, cx, context, "info", msg, move |h, pid| {
+            let approved_root = h.paths().home().join("worktrees");
+            h.workspace_git_worktree_remove_under(pid, &approved_root, Path::new(&trimmed), false)
+        })?;
+        self.refresh_git_worktrees_with_ctx(window_id, cx, context)
+    }
+
+    fn inspect_subagent_worktree_diff_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        subagent_id: &str,
+    ) -> Result<(), DesktopError> {
+        let id = subagent_id.trim().to_owned();
+        if id.is_empty() {
+            return Ok(());
+        }
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().expect("harness lock poisoned");
+                let result = guard
+                    .inspect_subagent_worktree_diff(&id)
+                    .map_err(|err| err.to_string());
+                dispatch_ctx.dispatch(
+                    CodingMsg::SubagentWorktreeDiffLoaded {
+                        subagent_id: id,
+                        result,
+                    }
+                    .into(),
+                );
+            });
+            return Ok(());
+        }
+        let result = self
+            .harness_read()
+            .inspect_subagent_worktree_diff(&id)
+            .map_err(|err| err.to_string());
+        self.handle_coding_message(
+            window_id,
+            cx,
+            context,
+            CodingMsg::SubagentWorktreeDiffLoaded {
+                subagent_id: id,
+                result,
+            },
+        )
+    }
+
+    fn merge_subagent_worktree_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        subagent_id: &str,
+    ) -> Result<(), DesktopError> {
+        let id = subagent_id.trim().to_owned();
+        if id.is_empty() {
+            return Ok(());
+        }
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().expect("harness lock poisoned");
+                let result = guard
+                    .merge_subagent_worktree(&id, true)
+                    .map(|res| {
+                        format!(
+                            "已合并子代理工作树变更（{} 个文件）",
+                            res.applied_files.len()
+                        )
+                    })
+                    .map_err(|err| err.to_string());
+                dispatch_ctx.dispatch(
+                    CodingMsg::SubagentWorktreeActionCompleted {
+                        subagent_id: id,
+                        action: "merge",
+                        result,
+                    }
+                    .into(),
+                );
+            });
+            return Ok(());
+        }
+        let result = self
+            .harness_read()
+            .merge_subagent_worktree(&id, true)
+            .map(|res| {
+                format!(
+                    "已合并子代理工作树变更（{} 个文件）",
+                    res.applied_files.len()
+                )
+            })
+            .map_err(|err| err.to_string());
+        self.handle_coding_message(
+            window_id,
+            cx,
+            context,
+            CodingMsg::SubagentWorktreeActionCompleted {
+                subagent_id: id,
+                action: "merge",
+                result,
+            },
+        )
+    }
+
+    fn cleanup_subagent_worktree_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        subagent_id: &str,
+    ) -> Result<(), DesktopError> {
+        let id = subagent_id.trim().to_owned();
+        if id.is_empty() {
+            return Ok(());
+        }
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().expect("harness lock poisoned");
+                let result = guard
+                    .cleanup_subagent_worktree(&id)
+                    .map(|removed| {
+                        if removed {
+                            String::from("已清理子代理工作树")
+                        } else {
+                            String::from("该子代理无待清理工作树")
+                        }
+                    })
+                    .map_err(|err| err.to_string());
+                dispatch_ctx.dispatch(
+                    CodingMsg::SubagentWorktreeActionCompleted {
+                        subagent_id: id,
+                        action: "cleanup",
+                        result,
+                    }
+                    .into(),
+                );
+            });
+            return Ok(());
+        }
+        let result = self
+            .harness_read()
+            .cleanup_subagent_worktree(&id)
+            .map(|removed| {
+                if removed {
+                    String::from("已清理子代理工作树")
+                } else {
+                    String::from("该子代理无待清理工作树")
+                }
+            })
+            .map_err(|err| err.to_string());
+        self.handle_coding_message(
+            window_id,
+            cx,
+            context,
+            CodingMsg::SubagentWorktreeActionCompleted {
+                subagent_id: id,
+                action: "cleanup",
+                result,
+            },
+        )
+    }
+}
+
+fn format_git_transfer_toast(op: &str, summary: &str) -> String {
+    let verb = match op {
+        "fetch" => "拉取远端索引",
+        "pull" => "拉取并合并",
+        "push" => "推送至远端",
+        _ => op,
+    };
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        format!("{verb}完成")
+    } else {
+        format!("{verb}完成：{trimmed}")
+    }
+}
+
+fn run_workspace_content_search(
+    root: &Path,
+    query: &str,
+    offset: usize,
+    page_size: usize,
+) -> (Vec<WorkspaceSearchHitRow>, bool, usize, Option<String>) {
+    let sandbox = match WorkspaceSandbox::new(root) {
+        Ok(sb) => sb,
+        Err(err) => return (Vec::new(), false, 0, Some(err.to_string())),
+    };
+    let options = WorkspaceSearchOptions {
+        path: None,
+        query,
+        case_sensitive: false,
+        use_regex: false,
+        max_matches: offset.saturating_add(page_size).saturating_add(1),
+        max_file_bytes: lilia_harness::DEFAULT_MAX_WORKSPACE_READ_BYTES,
+        context_lines: 1,
+        file_glob: None,
+    };
+    match sandbox.search_text_detailed(options) {
+        Ok(res) => {
+            let has_more = res.matches.len() > offset.saturating_add(page_size) || res.truncated;
+            let skipped = res.skipped_files.len();
+            let hits = res
+                .matches
+                .into_iter()
+                .skip(offset)
+                .take(page_size)
+                .map(|m| {
+                    let mut context_parts = Vec::new();
+                    for line in m.before_context {
+                        let t = line.text.trim();
+                        if !t.is_empty() {
+                            context_parts.push(t.to_owned());
+                        }
+                    }
+                    for line in m.after_context {
+                        let t = line.text.trim();
+                        if !t.is_empty() {
+                            context_parts.push(t.to_owned());
+                        }
+                    }
+                    WorkspaceSearchHitRow {
+                        id: format!("{}:{}:{}", m.path, m.line, m.column),
+                        path: m.path,
+                        line: m.line as u32,
+                        column: m.column as u32,
+                        text: m.text,
+                        context_preview: context_parts.join(" | "),
+                    }
+                })
+                .collect();
+            (hits, has_more, skipped, None)
+        }
+        Err(err) => (Vec::new(), false, 0, Some(err.to_string())),
+    }
 }
 
 pub(super) fn project_workspace_root(project: &Project) -> Option<PathBuf> {
@@ -2212,7 +3307,37 @@ pub(super) fn project_workspace_root(project: &Project) -> Option<PathBuf> {
         })
 }
 
-pub(super) const MAX_WORKSPACE_FILE_ENTRIES: usize = 800;
+pub(super) const MAX_WORKSPACE_FILE_ENTRIES: usize = 5000;
+
+pub(super) fn ensure_dir_in_workspace_entries(
+    entries: &mut Vec<WorkspaceFileEntryRow>,
+    rel_dir: &str,
+) -> bool {
+    let trimmed = rel_dir.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    let mut cur = String::new();
+    for (depth, seg) in trimmed.split('/').filter(|s| !s.is_empty()).enumerate() {
+        let parent = cur.clone();
+        if !cur.is_empty() {
+            cur.push('/');
+        }
+        cur.push_str(seg);
+        if !entries.iter().any(|e| e.path == cur) {
+            entries.push(WorkspaceFileEntryRow {
+                path: cur.clone(),
+                name: seg.to_owned(),
+                parent_path: parent,
+                is_dir: true,
+                depth,
+            });
+            changed = true;
+        }
+    }
+    changed
+}
 
 pub(super) fn collect_workspace_files(root: &Path) -> Vec<WorkspaceFileEntryRow> {
     collect_workspace_files_with_truncated(root).0
@@ -2221,7 +3346,7 @@ pub(super) fn collect_workspace_files(root: &Path) -> Vec<WorkspaceFileEntryRow>
 pub(super) fn collect_workspace_files_with_truncated(
     root: &Path,
 ) -> (Vec<WorkspaceFileEntryRow>, bool) {
-    const MAX_DEPTH: usize = 6;
+    const MAX_DEPTH: usize = 12;
     const SKIP_DIRS: [&str; 8] = [
         ".git",
         "target",
@@ -2232,6 +3357,82 @@ pub(super) fn collect_workspace_files_with_truncated(
         ".venv",
         "__pycache__",
     ];
+
+    if let Ok(sandbox) = WorkspaceSandbox::new(root)
+        && let Ok(raw_files) = sandbox.collect_workspace_files()
+    {
+        let mut children_map: std::collections::BTreeMap<String, Vec<(bool, String, String)>> =
+            std::collections::BTreeMap::new();
+        let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for file_path in raw_files {
+            let Ok(rel_path) = sandbox.relative_path(&file_path) else {
+                continue;
+            };
+            let segments: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+            if segments.is_empty() || segments.len().saturating_sub(1) > MAX_DEPTH {
+                continue;
+            }
+            let mut parent = String::new();
+            for (idx, seg) in segments.iter().enumerate() {
+                let is_dir = idx + 1 < segments.len();
+                let full_path = if parent.is_empty() {
+                    (*seg).to_owned()
+                } else {
+                    format!("{parent}/{seg}")
+                };
+                if seen_paths.insert(full_path.clone()) {
+                    children_map.entry(parent.clone()).or_default().push((
+                        is_dir,
+                        (*seg).to_owned(),
+                        full_path.clone(),
+                    ));
+                }
+                parent = full_path;
+            }
+        }
+
+        fn emit_sorted_tree(
+            parent: &str,
+            depth: usize,
+            children_map: &mut std::collections::BTreeMap<String, Vec<(bool, String, String)>>,
+            out: &mut Vec<WorkspaceFileEntryRow>,
+            truncated: &mut bool,
+        ) {
+            if depth > MAX_DEPTH {
+                return;
+            }
+            let Some(mut children) = children_map.remove(parent) else {
+                return;
+            };
+            children.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            for (is_dir, name, rel_path) in children {
+                if out.len() >= MAX_WORKSPACE_FILE_ENTRIES {
+                    *truncated = true;
+                    break;
+                }
+                out.push(WorkspaceFileEntryRow {
+                    path: rel_path.clone(),
+                    name,
+                    parent_path: parent.to_owned(),
+                    is_dir,
+                    depth,
+                });
+                if is_dir && depth < MAX_DEPTH {
+                    emit_sorted_tree(&rel_path, depth + 1, children_map, out, truncated);
+                }
+            }
+        }
+
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        emit_sorted_tree("", 0, &mut children_map, &mut entries, &mut truncated);
+        return (entries, truncated);
+    }
 
     fn walk_dir(
         dir: &Path,

@@ -341,7 +341,7 @@ mod tests {
         assert_eq!(descriptors[0].name, WEB_FETCH_TOOL_NAME);
         assert_eq!(descriptors[1].name, WEB_SEARCH_TOOL_NAME);
         for d in &descriptors {
-            assert_eq!(d.side_effect, ToolSideEffect::None);
+            assert_eq!(d.side_effect, ToolSideEffect::ExternalRead);
             assert!(!d.requires_approval);
             assert_eq!(
                 d.target_payload_mode,

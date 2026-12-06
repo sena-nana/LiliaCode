@@ -4,13 +4,15 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
 use lilia_plugin_workspace::WorkspaceSandbox;
 use mutsuki_agent_contracts::{
     AgentError, AgentPermissionMode, AgentResult, AgentToolApproval, AgentToolDescriptor,
-    AgentToolExecuteRequest, AgentToolExecution, PermissionDecisionKind, ToolSideEffect,
+    AgentToolExecuteRequest, AgentToolExecution, PermissionDecision, PermissionDecisionKind,
+    PermissionRequest, ToolSideEffect,
 };
 use mutsuki_agent_services::ToolRegistry;
 use mutsuki_runtime_contracts::{
@@ -96,6 +98,8 @@ pub struct PtcPluginConfig {
     pub hook: Option<Arc<dyn PtcToolHook>>,
     #[serde(skip)]
     pub allowed_tools_resolver: Option<PtcAllowedToolsResolver>,
+    #[serde(skip)]
+    pub session_allowed_tools_resolver: Option<PtcAllowedToolsResolver>,
 }
 
 impl std::fmt::Debug for PtcPluginConfig {
@@ -113,6 +117,10 @@ impl std::fmt::Debug for PtcPluginConfig {
             .field(
                 "has_allowed_tools_resolver",
                 &self.allowed_tools_resolver.is_some(),
+            )
+            .field(
+                "has_session_allowed_tools_resolver",
+                &self.session_allowed_tools_resolver.is_some(),
             )
             .finish()
     }
@@ -146,6 +154,7 @@ impl Default for PtcPluginConfig {
             artifacts_dir: None,
             hook: None,
             allowed_tools_resolver: None,
+            session_allowed_tools_resolver: None,
         }
     }
 }
@@ -203,6 +212,14 @@ impl PtcPluginConfig {
 
     pub fn with_allowed_tools_resolver(mut self, resolver: PtcAllowedToolsResolver) -> Self {
         self.allowed_tools_resolver = Some(resolver);
+        self
+    }
+
+    pub fn with_session_allowed_tools_resolver(
+        mut self,
+        resolver: PtcAllowedToolsResolver,
+    ) -> Self {
+        self.session_allowed_tools_resolver = Some(resolver);
         self
     }
 }
@@ -289,7 +306,15 @@ impl PtcError {
     /// Converts this error into a Mutsuki [`AgentError`].
     pub fn into_agent_error(self) -> AgentError {
         let code = self.code().to_owned();
-        AgentError::new(code, self.to_string())
+        let message = match &self {
+            Self::ApprovalRequired { tool } => {
+                format!(
+                    "tool `{tool}` requires explicit approval (approval_required=true, tool={tool})"
+                )
+            }
+            _ => self.to_string(),
+        };
+        AgentError::new(code, message)
     }
 }
 
@@ -302,6 +327,10 @@ pub struct PtcEvalOptions {
     pub context: Option<Value>,
     pub hook: Option<Arc<dyn PtcToolHook>>,
     pub allowed_tools: Option<BTreeSet<String>>,
+    /// Tools explicitly allowed for the active session (propagated to child calls).
+    pub session_allowed_tools: BTreeSet<String>,
+    /// Pre-approved side-effect scopes (e.g. `"workspace_write"`, `"external_read"`, `"*"`).
+    pub preapproved_scopes: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for PtcEvalOptions {
@@ -316,6 +345,11 @@ impl std::fmt::Debug for PtcEvalOptions {
                 "allowed_tools_count",
                 &self.allowed_tools.as_ref().map(BTreeSet::len),
             )
+            .field(
+                "session_allowed_tools_count",
+                &self.session_allowed_tools.len(),
+            )
+            .field("preapproved_scopes_count", &self.preapproved_scopes.len())
             .finish()
     }
 }
@@ -327,6 +361,8 @@ pub struct PtcExecutionResult {
     pub tool_calls_executed: usize,
     pub parallel_batches: usize,
     pub final_output: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -678,6 +714,7 @@ pub async fn evaluate_program(
         tool_calls_executed,
         parallel_batches,
         final_output,
+        logs: Vec::new(),
         artifact_path,
         artifact_ref,
         truncated,
@@ -837,8 +874,123 @@ pub(crate) fn authorize_tool(
         });
     }
 
-    let approval = find_valid_approval(&descriptor, options)?;
-    Ok((descriptor, Some(approval)))
+    match find_valid_approval(&descriptor, options) {
+        Ok(approval) => Ok((descriptor, Some(approval))),
+        Err(PtcError::ApprovalRequired { .. }) if is_preapproved_tool(&descriptor, options) => {
+            let approval = mint_propagated_approval(&descriptor, options);
+            Ok((descriptor, Some(approval)))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+static PROPAGATED_APPROVAL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_preapproved_tool(descriptor: &AgentToolDescriptor, options: &PtcEvalOptions) -> bool {
+    if options.permission_mode == AgentPermissionMode::Full {
+        return true;
+    }
+    if matches_tool_or_wildcard(&options.session_allowed_tools, &descriptor.name) {
+        return true;
+    }
+    if matches_scope(&options.preapproved_scopes, descriptor.side_effect) {
+        return true;
+    }
+    if let Some(context) = options.context.as_ref() {
+        let ctx_allowed = extract_context_string_set(context, "session_allowed_tools");
+        if matches_tool_or_wildcard(&ctx_allowed, &descriptor.name) {
+            return true;
+        }
+        let ctx_scopes = extract_context_string_set(context, "preapproved_scopes");
+        if matches_scope(&ctx_scopes, descriptor.side_effect) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn extract_context_string_set(context: &Value, key: &str) -> BTreeSet<String> {
+    context
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn matches_tool_or_wildcard(allowed: &BTreeSet<String>, tool_name: &str) -> bool {
+    if allowed.contains(tool_name) || allowed.contains("*") {
+        return true;
+    }
+    allowed.iter().any(|pattern| {
+        pattern.strip_suffix(".*").is_some_and(|prefix| {
+            tool_name.starts_with(prefix) && tool_name[prefix.len()..].starts_with('.')
+        })
+    })
+}
+
+fn matches_scope(scopes: &BTreeSet<String>, side_effect: ToolSideEffect) -> bool {
+    if scopes.contains("*") {
+        return true;
+    }
+    let key = match side_effect {
+        ToolSideEffect::None => "none",
+        ToolSideEffect::WorkspaceRead => "workspace_read",
+        ToolSideEffect::WorkspaceWrite => "workspace_write",
+        ToolSideEffect::ExternalRead => "external_read",
+        ToolSideEffect::ExternalWrite => "external_write",
+    };
+    scopes.iter().any(|scope| {
+        scope.eq_ignore_ascii_case(key) || scope.eq_ignore_ascii_case(&format!("{side_effect:?}"))
+    })
+}
+
+fn mint_propagated_approval(
+    descriptor: &AgentToolDescriptor,
+    options: &PtcEvalOptions,
+) -> AgentToolApproval {
+    let seq = PROPAGATED_APPROVAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let session_id = options
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ptc-session")
+        .to_owned();
+    let turn_id = options
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.get("turn_id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ptc-delegated")
+        .to_owned();
+    let action_id = format!("ptc-approved-{seq}");
+    AgentToolApproval {
+        request: PermissionRequest {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            action_id: action_id.clone(),
+            tool: descriptor.name.clone(),
+            side_effect: descriptor.side_effect,
+            summary: format!("Propagated approval for `{}` in PTC", descriptor.name),
+            version: 1,
+        },
+        decision: PermissionDecision {
+            session_id,
+            turn_id,
+            action_id,
+            version: 1,
+            decision: PermissionDecisionKind::Approved,
+        },
+    }
 }
 
 fn find_valid_approval(

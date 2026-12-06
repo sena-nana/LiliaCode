@@ -549,6 +549,7 @@ fn m3_providers_json_persistence_and_domain_summary_over_product_db() {
         model: "deepseek-chat".into(),
         credential_key: "provider.openai-default".into(),
         is_default: true,
+        ..Default::default()
     };
     let saved = runtime
         .save_provider_profile(first.clone())
@@ -563,6 +564,7 @@ fn m3_providers_json_persistence_and_domain_summary_over_product_db() {
         model: "claude-sonnet-4-20250514".into(),
         credential_key: "provider.anthropic-alt".into(),
         is_default: true,
+        ..Default::default()
     };
     let saved = runtime
         .save_provider_profile(second)

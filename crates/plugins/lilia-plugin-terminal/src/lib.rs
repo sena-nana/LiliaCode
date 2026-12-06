@@ -15,7 +15,7 @@ use thiserror::Error;
 pub use env::{SAFE_ENV_VARS, filter_environment, filtered_environment, is_secret_env_key};
 pub use pty::{
     DEFAULT_PTY_SCROLLBACK_BYTES, PtyOutputChunk, PtyOutputSubscription, PtySessionInfo,
-    PtySessionManager,
+    PtySessionManager, ShellPreset, list_available_shells,
 };
 pub use runner::{
     TerminalCancelToken, TerminalStreamChunk, TerminalStreamKind, run_sandboxed_command,
@@ -991,5 +991,143 @@ mod tests {
                 out.stdout
             );
         }
+    }
+
+    #[test]
+    fn expanded_secret_blocklist_and_head_tail_truncation_preserve_compiler_errors() {
+        let filtered = filter_environment([
+            ("PATH", "/usr/bin"),
+            ("DATABASE_URL", "postgres://user:pass@localhost/db"),
+            ("SSH_AUTH_SOCK", "/tmp/ssh.sock"),
+            ("AZURE_CLIENT_SECRET", "az"),
+            ("GCP_PROJECT_KEY", "gcp"),
+            ("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/creds.json"),
+            ("MY_PRIVATE_KEY", "-----BEGIN"),
+            ("SESSION_COOKIE", "abc"),
+            ("NPM_CONFIG_TOKEN", "npm_xxx"),
+            ("CARGO_HOME", "/tmp/cargo"),
+        ]);
+        assert!(filtered.contains_key("PATH"));
+        assert!(filtered.contains_key("CARGO_HOME"));
+        for secret in [
+            "DATABASE_URL",
+            "SSH_AUTH_SOCK",
+            "AZURE_CLIENT_SECRET",
+            "GCP_PROJECT_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "MY_PRIVATE_KEY",
+            "SESSION_COOKIE",
+            "NPM_CONFIG_TOKEN",
+        ] {
+            assert!(!filtered.contains_key(secret), "{secret} must be stripped");
+        }
+
+        // HEAD + TAIL preservation: a 1024-byte budget preserves both start banner and final error tail!
+        let root = tempdir().expect("workspace tempdir");
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+        let config = TerminalPluginConfig::new(root.path()).with_max_output_bytes(1024);
+        let req = if cfg!(windows) {
+            TerminalExecRequest {
+                program: "powershell.exe".into(),
+                args: vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    "Write-Output 'HEAD_MARKER_START'; 1..200 | ForEach-Object { Write-Output ('padding_line_' + $_ + '_xxxxxxxxxxxxxxxxxxxxxxxx') }; Write-Output 'TAIL_COMPILER_ERROR_E0308'".into(),
+                ],
+                cwd: None,
+                timeout_ms: Some(15_000),
+                max_output_bytes: None,
+            }
+        } else {
+            TerminalExecRequest {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "echo HEAD_MARKER_START; i=1; while [ $i -le 200 ]; do echo padding_line_${i}_xxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done; echo TAIL_COMPILER_ERROR_E0308".into(),
+                ],
+                cwd: None,
+                timeout_ms: Some(15_000),
+                max_output_bytes: None,
+            }
+        };
+        let out = run_sandboxed_command(&sandbox, &config, &req).expect("head+tail command runs");
+        assert!(out.truncated);
+        assert!(out.stdout.len() + out.stderr.len() <= 1024);
+        assert!(
+            out.stdout.contains("HEAD_MARKER_START"),
+            "expected HEAD marker in stdout: {:?}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("TAIL_COMPILER_ERROR_E0308"),
+            "expected TAIL compiler error in stdout: {:?}",
+            out.stdout
+        );
+
+        // Confinement rejects parent traversal in `program` and NUL in `args`.
+        let traversal = TerminalExecRequest::new("../evil/bin");
+        assert!(matches!(
+            run_sandboxed_command(&sandbox, &config, &traversal).unwrap_err(),
+            TerminalError::Workspace(WorkspaceError::PathEscape { .. })
+        ));
+        let nul_arg = TerminalExecRequest {
+            program: "echo".into(),
+            args: vec!["bad\0arg".into()],
+            cwd: None,
+            timeout_ms: None,
+            max_output_bytes: None,
+        };
+        assert!(matches!(
+            run_sandboxed_command(&sandbox, &config, &nul_arg).unwrap_err(),
+            TerminalError::InvalidInput(_)
+        ));
+    }
+
+    #[test]
+    fn pty_lists_available_shells_sets_term_and_filters_secrets() {
+        let shells = list_available_shells();
+        assert!(!shells.is_empty());
+        assert!(shells.iter().any(|s| s.available));
+
+        let root = tempdir().expect("workspace tempdir");
+        let manager = PtySessionManager::new();
+        let preset_id = if cfg!(windows) { "powershell" } else { "sh" };
+        let info = manager
+            .spawn(root.path(), Some(preset_id), 80, 24)
+            .expect("spawn PTY via preset");
+        assert!(info.alive);
+
+        let sub = manager
+            .subscribe_output(&info.session_id)
+            .expect("subscribe");
+        let check_cmd = if cfg!(windows) {
+            b"Write-Output \"TERM=$env:TERM;COLOR=$env:COLORTERM;UTF8=$([Console]::OutputEncoding.CodePage)\"\r\n".as_slice()
+        } else {
+            b"echo \"TERM=$TERM;COLOR=$COLORTERM\"\n".as_slice()
+        };
+        manager
+            .write_input(&info.session_id, check_cmd)
+            .expect("write env check");
+
+        let mut collected = String::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !collected.contains("COLOR=truecolor") {
+            match sub.recv_timeout(Duration::from_millis(200)) {
+                Ok(chunk) => collected.push_str(&chunk.text),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            collected.contains("TERM=xterm-256color") && collected.contains("COLOR=truecolor"),
+            "expected TERM and COLORTERM in PTY output, got: {collected:?}"
+        );
+        #[cfg(windows)]
+        assert!(
+            collected.contains("UTF8=65001"),
+            "expected PowerShell UTF-8 codepage 65001 in PTY output, got: {collected:?}"
+        );
+        manager.close_session(&info.session_id).expect("close");
     }
 }

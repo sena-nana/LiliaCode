@@ -2,13 +2,13 @@ use std::sync::Arc;
 
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, callout, dynamic, group_row_on_line, segmented,
+    IntoView, Store, StoreList, StorePath, callout, chip, dynamic, group_row_on_line, segmented,
     segmented_option, select, settings_group, settings_row, status_badge, switch, text, text_input,
     when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, LengthSpec, NumberChanged, NumberInput, SegmentedOptionChosen,
-    SelectChanged, SelectOption, SemanticColorRole, Stack, StatusTone, TextInput,
+    SelectChanged, SelectOption, SemanticColorRole, Stack, StatusTone, TextArea, TextInput,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep};
 
@@ -16,8 +16,8 @@ use crate::messages::{PendingConfirmAction, SettingsMsg, ShellMsg};
 use crate::panels::outlined_item_card;
 use crate::store::{
     ConversationStoreStoreFields, CustomProfileRowStoreFields, DetectedEnvProviderRowStoreFields,
-    ProviderProfileRowStoreFields, ProviderTestStatus, SettingsStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, mode_label_zh,
+    PermissionRuleRowStoreFields, ProviderProfileRowStoreFields, ProviderTestStatus,
+    SettingsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, mode_label_zh,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
@@ -62,6 +62,24 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
             .on_cx(|_, _: &Activate, cx| {
                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                     SettingsMsg::ApplyProviderPreset("deepseek"),
+                ));
+            }),
+            bind_target(
+                subtle_small_button("Gemini"),
+                target_ids::SETTINGS_PRESET_GEMINI,
+            )
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::ApplyProviderPreset("gemini"),
+                ));
+            }),
+            bind_target(
+                subtle_small_button("OpenRouter"),
+                target_ids::SETTINGS_PRESET_OPENROUTER,
+            )
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::ApplyProviderPreset("openrouter"),
                 ));
             }),
             bind_target(
@@ -498,6 +516,149 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
                                     ),
                                 )),
                             ),
+                    ),
+                    group_row_on_line(
+                        settings_row("候选模型列表")
+                            .hint("为当前模型服务添加多个可选模型（将随主模型一并保存）")
+                            .stacked(true)
+                            .control(
+                                widget(
+                                    Stack::column(0.0)
+                                        .gap_step(SpacingStep::Xs)
+                                        .min_width(LengthSpec::Px(0.0)),
+                                )
+                                .children((
+                                    widget(
+                                        Stack::bar(0.0)
+                                            .gap_step(SpacingStep::Xs)
+                                            .align(AlignSpec::Center)
+                                            .min_width(LengthSpec::Px(0.0)),
+                                    )
+                                    .children((
+                                        widget(
+                                            Stack::row(0.0)
+                                                .width(LengthSpec::Px(0.0))
+                                                .grow(1.0)
+                                                .shrink(1.0)
+                                                .min_width(LengthSpec::Px(0.0))
+                                                .with_layout(|layout| {
+                                                    layout.allow_shrink = true;
+                                                }),
+                                        )
+                                        .children(bind_target(
+                                            text_input()
+                                                .placeholder("输入模型 ID 添加到列表...")
+                                                .model(settings.draft_provider_model_input()),
+                                            target_ids::SETTINGS_PROVIDER_MODEL_INPUT,
+                                        )),
+                                        bind_target(
+                                            subtle_small_button("添加模型")
+                                                .disabled(move || {
+                                                    settings
+                                                        .draft_provider_model_input()
+                                                        .get()
+                                                        .trim()
+                                                        .is_empty()
+                                                })
+                                                .on_cx(move |_, _: &Activate, cx| {
+                                                    let m = settings
+                                                        .draft_provider_model_input()
+                                                        .get_untracked();
+                                                    if !m.trim().is_empty() {
+                                                        cx.dispatch_program_all(
+                                                            crate::messages::DesktopMessage::from(
+                                                                SettingsMsg::AddDraftProviderModel(
+                                                                    m,
+                                                                ),
+                                                            ),
+                                                        );
+                                                    }
+                                                }),
+                                            target_ids::SETTINGS_PROVIDER_MODEL_ADD,
+                                        ),
+                                    )),
+                                    dynamic(
+                                        move || settings.draft_provider_models().get(),
+                                        move |models| {
+                                            if models.is_empty() {
+                                                return ().into_any();
+                                            }
+                                            widget(
+                                                Stack::row(0.0)
+                                                    .gap_step(SpacingStep::Xs)
+                                                    .wrap(true)
+                                                    .min_width(LengthSpec::Px(0.0)),
+                                            )
+                                            .with(|row| {
+                                                for model_id in models {
+                                                    let rm_id = model_id.clone();
+                                                    let rm_target = format!(
+                                                        "{}{}",
+                                                        target_ids::SETTINGS_PROVIDER_MODEL_REMOVE_PREFIX,
+                                                        model_id
+                                                    );
+                                                    row.add(
+                                                        bind_target_dynamic(
+                                                            chip(Arc::<str>::from(format!(
+                                                                "{model_id} ×"
+                                                            )))
+                                                                .on_cx(move |_, _: &Activate, cx| {
+                                                                    cx.dispatch_program_all(
+                                                                        crate::messages::DesktopMessage::from(
+                                                                            SettingsMsg::RemoveDraftProviderModel(
+                                                                                rm_id.clone(),
+                                                                            ),
+                                                                        ),
+                                                                    );
+                                                                }),
+                                                            rm_target,
+                                                        ),
+                                                    );
+                                                }
+                                            })
+                                            .into_any()
+                                        },
+                                    ),
+                                )),
+                            ),
+                    ),
+                    group_row_on_line(
+                        settings_row("代理地址（可选）")
+                            .stacked(true)
+                            .control(bind_target(
+                                text_input()
+                                    .placeholder("如 http://127.0.0.1:7890 或 socks5://...")
+                                    .model(settings.draft_provider_proxy_url()),
+                                target_ids::SETTINGS_PROVIDER_PROXY,
+                            )),
+                    ),
+                    group_row_on_line(
+                        settings_row("上下文窗口覆盖（可选）")
+                            .hint("留空则按模型默认上下文大小计算占用率")
+                            .stacked(true)
+                            .error(move || {
+                                let raw = settings.draft_provider_context_window().get();
+                                let trimmed = raw.trim();
+                                (!trimmed.is_empty()
+                                    && trimmed.parse::<u64>().ok().is_none_or(|v| v == 0))
+                                .then(|| Arc::from("请输入大于 0 的整数词元数"))
+                            })
+                            .control(bind_target(
+                                text_input()
+                                    .placeholder("如 128000")
+                                    .model(settings.draft_provider_context_window()),
+                                target_ids::SETTINGS_PROVIDER_CONTEXT_WINDOW,
+                            )),
+                    ),
+                    group_row_on_line(
+                        settings_row("自定义请求头（可选，每行 Key: Value）")
+                            .stacked(true)
+                            .control(bind_target(
+                                widget(TextArea::new("").auto_grow(2, 5))
+                                    .placeholder("例如：HTTP-Referer: https://example.com\nX-Title: LiliaCode")
+                                    .model(settings.draft_provider_custom_headers()),
+                                target_ids::SETTINGS_PROVIDER_CUSTOM_HEADERS,
+                            )),
                     ),
                     group_row_on_line(
                         settings_row("访问密钥")
@@ -993,5 +1154,126 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
         },
     );
 
-    widget(settings_section_column()).children((active_card, list_section, form_card))
+    let permission_rules_card = build_permission_rules_section(store);
+
+    widget(settings_section_column()).children((
+        active_card,
+        list_section,
+        form_card,
+        permission_rules_card,
+    ))
+}
+
+fn build_permission_rules_section(store: Store<WorkbenchStore>) -> impl IntoView {
+    let settings = store.settings();
+    let action_select = bind_target(
+        select()
+            .label("权限策略")
+            .options(vec![
+                SelectOption::new("allow", "允许 (Allow)"),
+                SelectOption::new("ask", "询问 (Ask)"),
+                SelectOption::new("deny", "拒绝 (Deny)"),
+            ])
+            .value(move || Some(Arc::from(settings.draft_permission_action().get())))
+            .on_cx(move |_, ev: &SelectChanged, _| {
+                settings.draft_permission_action().set(ev.value.to_string());
+            }),
+        target_ids::SETTINGS_PERMISSION_RULE_ACTION,
+    );
+
+    let add_card = settings_group(
+        Some(String::from("持久化工具权限规则")),
+        vec![
+            group_row_on_line(
+                settings_row("工具名称")
+                    .hint("例如 terminal.run、workspace.write_file 或 *")
+                    .stacked(true)
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("输入工具名（如 terminal.run）")
+                            .model(settings.draft_permission_tool()),
+                        target_ids::SETTINGS_PERMISSION_RULE_TOOL,
+                    )),
+            ),
+            group_row_on_line(
+                settings_row("匹配条件（命令前缀或路径通配，可选）")
+                    .stacked(true)
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("如 git status 或 src/**（留空匹配该工具全部调用）")
+                            .model(settings.draft_permission_pattern()),
+                        target_ids::SETTINGS_PERMISSION_RULE_PATTERN,
+                    )),
+            ),
+            group_row_on_line(settings_row("执行动作").control(action_select)),
+        ],
+    )
+    .footer(
+        widget(settings_footer_bar()).children(bind_target(
+            primary_small_button("添加规则")
+                .disabled(move || settings.draft_permission_tool().get().trim().is_empty())
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::AddPermissionRule,
+                    ));
+                }),
+            target_ids::SETTINGS_PERMISSION_RULE_ADD,
+        )),
+    );
+
+    let list = widget(list_section_column()).children((
+        section_heading("已保存权限规则"),
+        settings_empty_card(
+            move || settings.permission_rules().is_empty(),
+            "暂无持久化权限规则",
+            "添加规则后，工具调用将优先按规则自动放行或拦截。",
+        ),
+        settings
+            .permission_rules()
+            .keyed(|rule| rule.id.clone())
+            .each(|rule| {
+                let id_val = rule.id().get_untracked();
+                let remove_id = id_val.clone();
+                let remove_target = format!(
+                    "{}{}",
+                    target_ids::SETTINGS_PERMISSION_RULE_REMOVE_PREFIX,
+                    id_val
+                );
+                widget(outlined_item_card(SpacingStep::Xs)).children((
+                    widget(settings_item_header()).children((
+                        text(rule.tool_pattern()).foreground(Some(SemanticColorRole::Text)),
+                        widget(Stack::spacer()),
+                        status_badge(move || match rule.action().get().as_str() {
+                            "allow" => Arc::from("允许"),
+                            "deny" => Arc::from("拒绝"),
+                            _ => Arc::from("询问"),
+                        })
+                        .tone(move || match rule.action().get().as_str() {
+                            "allow" => StatusTone::Success,
+                            "deny" => StatusTone::Danger,
+                            _ => StatusTone::Warning,
+                        })
+                        .compact(true),
+                    )),
+                    when(
+                        move || !rule.scope_summary().get().is_empty(),
+                        move || {
+                            text(move || format!("匹配模式：{}", rule.scope_summary().get()))
+                                .foreground(Some(SemanticColorRole::Muted))
+                        },
+                    ),
+                    widget(settings_row_actions_bar()).children(
+                        bind_target_dynamic(danger_small_button("删除"), remove_target).on_cx(
+                            move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::RemovePermissionRule(remove_id.clone()),
+                                ));
+                            },
+                        ),
+                    ),
+                ))
+            }),
+    ));
+
+    widget(settings_section_column()).children((add_card, list))
 }

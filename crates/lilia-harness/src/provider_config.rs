@@ -1,6 +1,9 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use lilia_platform::credential::{
     DEFAULT_CREDENTIAL_SERVICE, delete_secret, has_secret, read_secret, read_secret_in,
@@ -40,7 +43,7 @@ pub struct ProviderConnectionTestResult {
 ///
 /// Secrets are never stored in this struct or on disk in JSON; only a keychain
 /// reference key (`credential_key`) is kept here.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiliaProviderProfile {
     pub id: String,
     pub label: String,
@@ -49,6 +52,27 @@ pub struct LiliaProviderProfile {
     pub model: String,
     pub credential_key: String,
     pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_override: Option<u64>,
+}
+
+/// Built-in provider preset metadata for quick setup in UI or CLI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiliaProviderPreset {
+    pub id: String,
+    pub label: String,
+    pub protocol_family: String,
+    pub endpoint: String,
+    pub default_model: String,
+    pub models: Vec<String>,
+    pub env_var: Option<String>,
+    pub base_url_env_var: Option<String>,
 }
 
 impl LiliaProviderProfile {
@@ -86,6 +110,55 @@ impl LiliaProviderProfile {
         let credential_key = self.credential_key.trim().to_owned();
         validate_credential_key(&credential_key)?;
 
+        let mut seen_models = BTreeSet::new();
+        let mut models = Vec::new();
+        for item in self.models {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() && seen_models.insert(trimmed.to_owned()) {
+                models.push(trimmed.to_owned());
+            }
+        }
+        if !models.is_empty() && !seen_models.contains(&model) {
+            models.insert(0, model.clone());
+        }
+
+        let proxy_url = match self.proxy_url.map(|s| s.trim().to_owned()) {
+            Some(url) if !url.is_empty() => {
+                validate_proxy_url(&url)?;
+                Some(url)
+            }
+            _ => None,
+        };
+
+        let mut custom_headers = BTreeMap::new();
+        for (k, v) in self.custom_headers {
+            let key = k.trim();
+            let val = v.trim();
+            if key.is_empty() || val.is_empty() {
+                continue;
+            }
+            if key.contains('\r')
+                || key.contains('\n')
+                || key.contains('\0')
+                || val.contains('\r')
+                || val.contains('\n')
+                || val.contains('\0')
+            {
+                return Err(HarnessError::Agent(format!(
+                    "custom header `{key}` contains invalid control characters"
+                )));
+            }
+            HeaderName::from_bytes(key.as_bytes()).map_err(|err| {
+                HarnessError::Agent(format!("invalid custom header name `{key}`: {err}"))
+            })?;
+            HeaderValue::from_str(val).map_err(|err| {
+                HarnessError::Agent(format!("invalid custom header value for `{key}`: {err}"))
+            })?;
+            custom_headers.insert(key.to_owned(), val.to_owned());
+        }
+
+        let context_window_override = self.context_window_override.filter(|&n| n > 0);
+
         Ok(Self {
             id,
             label,
@@ -94,8 +167,28 @@ impl LiliaProviderProfile {
             model,
             credential_key,
             is_default: self.is_default,
+            models,
+            proxy_url,
+            custom_headers,
+            context_window_override,
         })
     }
+}
+
+fn validate_proxy_url(raw: &str) -> Result<(), HarnessError> {
+    let lower = raw.to_ascii_lowercase();
+    if !(lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("socks5://")
+        || lower.starts_with("socks5h://"))
+    {
+        return Err(HarnessError::Agent(format!(
+            "proxy_url `{raw}` must start with http://, https://, socks5://, or socks5h://"
+        )));
+    }
+    reqwest::Proxy::all(raw)
+        .map_err(|err| HarnessError::Agent(format!("invalid proxy_url `{raw}`: {err}")))?;
+    Ok(())
 }
 
 fn validate_credential_key(key: &str) -> Result<(), HarnessError> {
@@ -289,6 +382,69 @@ pub fn set_default_provider_profile(
     Ok(profiles)
 }
 
+/// Renames an existing provider profile `old_id` to `new_profile` atomically, preserving
+/// `is_default` status and migrating any stored keychain credential when `credential_key` changes.
+pub fn rename_provider_profile(
+    paths: &LiliaDataPaths,
+    old_id: &str,
+    new_profile: LiliaProviderProfile,
+) -> Result<Vec<LiliaProviderProfile>, HarnessError> {
+    let old_target = old_id.trim();
+    if old_target.is_empty() {
+        return Err(HarnessError::Agent(
+            "existing provider profile `old_id` must not be empty".into(),
+        ));
+    }
+    let mut updated = new_profile.normalized()?;
+    let mut profiles = load_provider_profiles(paths)?;
+    let Some(old_idx) = profiles.iter().position(|item| item.id == old_target) else {
+        return Err(HarnessError::Agent(format!(
+            "provider profile `{old_target}` was not found"
+        )));
+    };
+    if updated.id != old_target && profiles.iter().any(|item| item.id == updated.id) {
+        return Err(HarnessError::Agent(format!(
+            "provider profile `{}` already exists",
+            updated.id
+        )));
+    }
+
+    let old_profile = profiles[old_idx].clone();
+    if old_profile.is_default && !updated.is_default {
+        updated.is_default = true;
+    }
+    if updated.is_default {
+        for existing in &mut profiles {
+            existing.is_default = false;
+        }
+    }
+
+    if old_profile.credential_key != updated.credential_key
+        && !old_profile.credential_key.is_empty()
+        && !updated.credential_key.is_empty()
+        && !has_provider_credential(&updated.credential_key)
+        && let Ok(Some(secret)) = resolve_provider_credential(&old_profile.credential_key)
+    {
+        let _ = store_provider_secret(&updated.credential_key, &secret);
+    }
+
+    profiles[old_idx] = updated.clone();
+    if !profiles.is_empty() && !profiles.iter().any(|item| item.is_default) {
+        profiles[0].is_default = true;
+    }
+    write_provider_profiles(paths, &profiles)?;
+
+    if old_profile.credential_key != updated.credential_key
+        && !old_profile.credential_key.is_empty()
+        && !profiles
+            .iter()
+            .any(|item| item.credential_key == old_profile.credential_key)
+    {
+        let _ = delete_provider_secret(&old_profile.credential_key);
+    }
+    Ok(profiles)
+}
+
 /// Resolves a secret from the OS keychain via [`lilia_platform::credential`].
 ///
 /// Returns `Ok(None)` when `credential_key` is empty or no entry is stored.
@@ -368,55 +524,131 @@ fn mask_secret_preview(secret: &str) -> String {
 
 struct EnvProviderSpec {
     env_var: &'static str,
+    base_url_env_var: &'static str,
     provider_id: &'static str,
     label: &'static str,
     protocol_family: &'static str,
     endpoint: &'static str,
     default_model: &'static str,
+    models: &'static [&'static str],
 }
 
-const ENV_PROVIDER_SPECS: [EnvProviderSpec; 3] = [
+const ENV_PROVIDER_SPECS: [EnvProviderSpec; 5] = [
     EnvProviderSpec {
         env_var: "DEEPSEEK_API_KEY",
+        base_url_env_var: "DEEPSEEK_BASE_URL",
         provider_id: "deepseek-env",
         label: "DeepSeek",
         protocol_family: "openai.chat-completions",
         endpoint: "https://api.deepseek.com/v1",
         default_model: "deepseek-chat",
+        models: &["deepseek-chat", "deepseek-reasoner"],
     },
     EnvProviderSpec {
         env_var: "OPENAI_API_KEY",
+        base_url_env_var: "OPENAI_BASE_URL",
         provider_id: "openai-env",
         label: "OpenAI",
         protocol_family: "openai.chat-completions",
         endpoint: "https://api.openai.com/v1",
         default_model: "gpt-4o-mini",
+        models: &["gpt-4o-mini", "gpt-4o", "gpt-4.1", "o4-mini"],
     },
     EnvProviderSpec {
         env_var: "ANTHROPIC_API_KEY",
+        base_url_env_var: "ANTHROPIC_BASE_URL",
         provider_id: "anthropic-env",
         label: "Anthropic",
         protocol_family: "anthropic.messages",
         endpoint: "https://api.anthropic.com",
         default_model: "claude-sonnet-4-20250514",
+        models: &[
+            "claude-sonnet-4-20250514",
+            "claude-opus-4-20250514",
+            "claude-3-5-haiku-20241022",
+        ],
+    },
+    EnvProviderSpec {
+        env_var: "GEMINI_API_KEY",
+        base_url_env_var: "GEMINI_BASE_URL",
+        provider_id: "gemini-env",
+        label: "Gemini",
+        protocol_family: "openai.chat-completions",
+        endpoint: "https://generativelanguage.googleapis.com/v1beta/openai",
+        default_model: "gemini-2.5-flash",
+        models: &["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+    },
+    EnvProviderSpec {
+        env_var: "OPENROUTER_API_KEY",
+        base_url_env_var: "OPENROUTER_BASE_URL",
+        provider_id: "openrouter-env",
+        label: "OpenRouter",
+        protocol_family: "openai.chat-completions",
+        endpoint: "https://openrouter.ai/api/v1",
+        default_model: "anthropic/claude-sonnet-4",
+        models: &[
+            "anthropic/claude-sonnet-4",
+            "openai/gpt-4o",
+            "google/gemini-2.5-pro",
+            "deepseek/deepseek-r1",
+        ],
     },
 ];
 
+/// Returns built-in provider presets (DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter, Ollama).
+pub fn builtin_provider_presets() -> Vec<LiliaProviderPreset> {
+    let mut presets: Vec<LiliaProviderPreset> = ENV_PROVIDER_SPECS
+        .iter()
+        .map(|spec| LiliaProviderPreset {
+            id: spec.provider_id.trim_end_matches("-env").to_owned(),
+            label: spec.label.to_owned(),
+            protocol_family: spec.protocol_family.to_owned(),
+            endpoint: spec.endpoint.to_owned(),
+            default_model: spec.default_model.to_owned(),
+            models: spec.models.iter().map(|s| (*s).to_owned()).collect(),
+            env_var: Some(spec.env_var.to_owned()),
+            base_url_env_var: Some(spec.base_url_env_var.to_owned()),
+        })
+        .collect();
+    presets.push(LiliaProviderPreset {
+        id: "ollama".to_owned(),
+        label: "Ollama (Local)".to_owned(),
+        protocol_family: "openai.chat-completions".to_owned(),
+        endpoint: "http://127.0.0.1:11434/v1".to_owned(),
+        default_model: "qwen2.5-coder:7b".to_owned(),
+        models: vec!["qwen2.5-coder:7b".to_owned(), "deepseek-r1:8b".to_owned()],
+        env_var: None,
+        base_url_env_var: Some("OLLAMA_HOST".to_owned()),
+    });
+    presets
+}
+
 pub fn detect_env_providers() -> Vec<DetectedEnvProvider> {
+    detect_env_providers_with(|key| std::env::var(key).ok())
+}
+
+pub(crate) fn detect_env_providers_with<F>(get_env: F) -> Vec<DetectedEnvProvider>
+where
+    F: Fn(&str) -> Option<String>,
+{
     ENV_PROVIDER_SPECS
         .iter()
         .filter_map(|spec| {
-            let value = std::env::var(spec.env_var).ok()?;
+            let value = get_env(spec.env_var)?;
             let trimmed = value.trim();
             if trimmed.is_empty() {
                 return None;
             }
+            let endpoint = get_env(spec.base_url_env_var)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| spec.endpoint.to_owned());
             Some(DetectedEnvProvider {
                 env_var: spec.env_var.to_owned(),
                 provider_id: spec.provider_id.to_owned(),
                 label: spec.label.to_owned(),
                 protocol_family: spec.protocol_family.to_owned(),
-                endpoint: spec.endpoint.to_owned(),
+                endpoint,
                 default_model: spec.default_model.to_owned(),
                 masked_preview: mask_secret_preview(trimmed),
             })
@@ -425,25 +657,76 @@ pub fn detect_env_providers() -> Vec<DetectedEnvProvider> {
 }
 
 pub fn env_provider_template(env_var: &str) -> Option<(LiliaProviderProfile, String)> {
+    env_provider_template_with(env_var, |key| std::env::var(key).ok())
+}
+
+pub(crate) fn env_provider_template_with<F>(
+    env_var: &str,
+    get_env: F,
+) -> Option<(LiliaProviderProfile, String)>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let target = env_var.trim();
     let spec = ENV_PROVIDER_SPECS
         .iter()
         .find(|item| item.env_var == target)?;
-    let value = std::env::var(spec.env_var).ok()?;
+    let value = get_env(spec.env_var)?;
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
     }
+    let endpoint = get_env(spec.base_url_env_var)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| spec.endpoint.to_owned());
     let profile = LiliaProviderProfile {
         id: spec.provider_id.to_owned(),
         label: spec.label.to_owned(),
         protocol_family: spec.protocol_family.to_owned(),
-        endpoint: spec.endpoint.to_owned(),
+        endpoint,
         model: spec.default_model.to_owned(),
         credential_key: default_credential_key_for_provider(spec.provider_id),
         is_default: false,
+        models: spec.models.iter().map(|s| (*s).to_owned()).collect(),
+        proxy_url: None,
+        custom_headers: BTreeMap::new(),
+        context_window_override: None,
     };
     Some((profile, trimmed.to_owned()))
+}
+
+fn build_blocking_client(
+    profile: &LiliaProviderProfile,
+) -> Result<reqwest::blocking::Client, HarnessError> {
+    let mut builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(10));
+    if let Some(proxy_raw) = profile
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_proxy_url(proxy_raw)?;
+        let proxy = reqwest::Proxy::all(proxy_raw)
+            .map_err(|err| HarnessError::Agent(format!("invalid proxy_url: {err}")))?;
+        builder = builder.proxy(proxy);
+    }
+    if !profile.custom_headers.is_empty() {
+        let mut headers = HeaderMap::new();
+        for (name, val) in &profile.custom_headers {
+            let hname = HeaderName::from_bytes(name.trim().as_bytes()).map_err(|err| {
+                HarnessError::Agent(format!("invalid custom header `{name}`: {err}"))
+            })?;
+            let hval = HeaderValue::from_str(val.trim()).map_err(|err| {
+                HarnessError::Agent(format!("invalid custom header value for `{name}`: {err}"))
+            })?;
+            headers.insert(hname, hval);
+        }
+        builder = builder.default_headers(headers);
+    }
+    builder
+        .build()
+        .map_err(|err| HarnessError::Agent(err.to_string()))
 }
 
 pub fn test_provider_connection(
@@ -480,10 +763,7 @@ pub fn test_provider_connection(
         });
     }
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|err| HarnessError::Agent(err.to_string()))?;
+    let client = build_blocking_client(profile)?;
 
     let probe_url = if is_anthropic {
         if endpoint.ends_with("/v1") {
@@ -639,10 +919,7 @@ pub fn list_provider_models(
         return Err(HarnessError::Agent("未配置 API 密钥".into()));
     }
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|err| HarnessError::Agent(err.to_string()))?;
+    let client = build_blocking_client(profile)?;
 
     let probe_url = if is_anthropic {
         if endpoint.ends_with("/v1") {
@@ -720,7 +997,7 @@ pub fn profile_to_provider_config(
         }
     };
     let credentials: Arc<dyn CredentialBroker> = Arc::new(KeychainCredentialBroker::default());
-    let cfg = if is_anthropic {
+    let base = if is_anthropic {
         LiliaProviderConfig::Anthropic {
             provider_id: profile.id.clone(),
             endpoint: profile.endpoint.clone(),
@@ -737,6 +1014,21 @@ pub fn profile_to_provider_config(
             credential,
             credentials,
             set_as_default: profile.is_default,
+        }
+    };
+    let cfg = if profile.models.is_empty()
+        && profile.proxy_url.is_none()
+        && profile.custom_headers.is_empty()
+        && profile.context_window_override.is_none()
+    {
+        base
+    } else {
+        LiliaProviderConfig::WithOptions {
+            base: Box::new(base),
+            models: profile.models.clone(),
+            proxy_url: profile.proxy_url.clone(),
+            custom_headers: profile.custom_headers.clone(),
+            context_window_override: profile.context_window_override,
         }
     };
     Ok(Some(cfg))
@@ -759,6 +1051,10 @@ mod tests {
             model: "gpt-4o-mini".into(),
             credential_key: "provider.openai-main".into(),
             is_default: true,
+            models: vec!["gpt-4o-mini".into(), "gpt-4o".into()],
+            proxy_url: Some("http://127.0.0.1:7890".into()),
+            custom_headers: BTreeMap::from([("X-Org-Id".into(), "org-1".into())]),
+            context_window_override: Some(128_000),
         };
         let saved = save_provider_profile(&paths, first.clone()).expect("save first");
         assert_eq!(saved, vec![first]);
@@ -771,6 +1067,7 @@ mod tests {
             model: "claude-sonnet-4-20250514".into(),
             credential_key: "provider.anthropic-main".into(),
             is_default: true,
+            ..Default::default()
         };
         let saved = save_provider_profile(&paths, second.clone()).expect("save second");
         assert_eq!(saved.len(), 2);
@@ -782,10 +1079,24 @@ mod tests {
         assert!(!raw.contains("api_key"));
         assert!(!raw.contains("secret"));
         assert_eq!(load_provider_profiles(&paths).expect("reload"), saved);
+
+        // Rename preserves default flag and avoids duplicates.
+        let mut renamed = saved[1].clone();
+        renamed.id = "anthropic-prod".into();
+        renamed.label = "Anthropic Prod".into();
+        let after_rename =
+            rename_provider_profile(&paths, "anthropic-main", renamed).expect("rename");
+        assert_eq!(after_rename.len(), 2);
+        assert!(
+            after_rename
+                .iter()
+                .any(|p| p.id == "anthropic-prod" && p.is_default)
+        );
+        assert!(!after_rename.iter().any(|p| p.id == "anthropic-main"));
     }
 
     #[test]
-    fn provider_profile_rejects_raw_api_secret_in_credential_key() {
+    fn provider_profile_rejects_raw_api_secret_in_credential_key_and_bad_proxy() {
         let temp = tempfile::tempdir().expect("tempdir");
         let paths = LiliaDataPaths::from_home(temp.path());
 
@@ -797,9 +1108,65 @@ mod tests {
             model: "gpt-4o-mini".into(),
             credential_key: "sk-live-secret-12345".into(),
             is_default: false,
+            ..Default::default()
         };
         let err = save_provider_profile(&paths, bad).expect_err("must reject raw secret");
         assert!(err.to_string().contains("credential_key"));
+
+        let bad_proxy = LiliaProviderProfile {
+            id: "bad-proxy".into(),
+            label: "Bad Proxy".into(),
+            protocol_family: "openai.chat-completions".into(),
+            endpoint: "https://api.openai.com/v1".into(),
+            model: "gpt-4o-mini".into(),
+            credential_key: "provider.bad".into(),
+            is_default: false,
+            proxy_url: Some("ftp://invalid-proxy:21".into()),
+            ..Default::default()
+        };
+        assert!(save_provider_profile(&paths, bad_proxy).is_err());
+    }
+
+    #[test]
+    fn env_detection_and_presets_include_gemini_openrouter_and_base_url_overrides() {
+        let presets = builtin_provider_presets();
+        assert!(presets.iter().any(|p| p.id == "gemini"));
+        assert!(presets.iter().any(|p| p.id == "openrouter"));
+
+        let env_map = std::collections::HashMap::from([
+            ("GEMINI_API_KEY", "AIza-test-gemini-key-9999"),
+            (
+                "GEMINI_BASE_URL",
+                "https://custom-gemini.example.com/v1beta/openai",
+            ),
+            ("OPENROUTER_API_KEY", "sk-or-v1-test-openrouter-8888"),
+            (
+                "OPENROUTER_BASE_URL",
+                "https://custom-or.example.com/api/v1",
+            ),
+        ]);
+        let detected = detect_env_providers_with(|k| env_map.get(k).map(|v| (*v).to_owned()));
+        let gemini = detected
+            .iter()
+            .find(|d| d.env_var == "GEMINI_API_KEY")
+            .expect("gemini");
+        assert_eq!(
+            gemini.endpoint,
+            "https://custom-gemini.example.com/v1beta/openai"
+        );
+        let openrouter = detected
+            .iter()
+            .find(|d| d.env_var == "OPENROUTER_API_KEY")
+            .expect("openrouter");
+        assert_eq!(openrouter.endpoint, "https://custom-or.example.com/api/v1");
+
+        let (or_profile, secret) = env_provider_template_with("OPENROUTER_API_KEY", |k| {
+            env_map.get(k).map(|v| (*v).to_owned())
+        })
+        .expect("openrouter template");
+        assert_eq!(secret, "sk-or-v1-test-openrouter-8888");
+        assert_eq!(or_profile.endpoint, "https://custom-or.example.com/api/v1");
+        assert!(!or_profile.models.is_empty());
     }
 
     #[test]
@@ -841,18 +1208,23 @@ mod tests {
     }
 
     #[test]
-    fn list_provider_models_queries_loopback_endpoint_and_falls_back_to_ollama_tags() {
+    fn list_provider_models_queries_loopback_endpoint_sends_custom_headers_and_falls_back() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
+        let seen_custom_header = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let seen_flag = std::sync::Arc::clone(&seen_custom_header);
         let server = std::thread::spawn(move || {
             for _ in 0..2 {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let mut buf = [0u8; 2048];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
+                if req.to_ascii_lowercase().contains("x-lilia-test: ok") {
+                    *seen_flag.lock().unwrap() = true;
+                }
                 if req.starts_with("GET /v1/models") {
                     let resp =
                         "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -878,9 +1250,12 @@ mod tests {
             model: "qwen2.5-coder:7b".into(),
             credential_key: String::new(),
             is_default: false,
+            custom_headers: BTreeMap::from([("X-Lilia-Test".into(), "ok".into())]),
+            ..Default::default()
         };
         let models = list_provider_models(&profile, None).expect("list ollama models");
         assert_eq!(models, vec!["deepseek-r1:8b", "qwen2.5-coder:7b"]);
         let _ = server.join();
+        assert!(*seen_custom_header.lock().unwrap());
     }
 }

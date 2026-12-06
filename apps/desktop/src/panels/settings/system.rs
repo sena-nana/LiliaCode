@@ -499,6 +499,42 @@ pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoVie
                         .foreground(Some(SemanticColorRole::Muted)),
                 ),
             ),
+            group_row_on_line(
+                settings_row("估算费用").control(
+                    text(move || {
+                        let label = settings.estimated_cost_label().get();
+                        if label.is_empty() {
+                            String::from("--")
+                        } else {
+                            label
+                        }
+                    })
+                    .foreground(Some(SemanticColorRole::Muted)),
+                ),
+            ),
+            group_row_on_line(
+                settings_row("上下文占用").control(
+                    status_badge(move || {
+                        let label = settings.context_utilization_label().get();
+                        if label.is_empty() {
+                            Arc::from("--")
+                        } else {
+                            Arc::from(label)
+                        }
+                    })
+                    .tone(move || {
+                        let bp = settings.context_utilization_bp().get();
+                        if bp >= 8_500 {
+                            StatusTone::Warning
+                        } else if bp > 0 {
+                            StatusTone::Info
+                        } else {
+                            StatusTone::Neutral
+                        }
+                    })
+                    .compact(true),
+                ),
+            ),
         ],
     );
 

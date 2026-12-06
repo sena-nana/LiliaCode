@@ -9,13 +9,13 @@ use nana_ui::runtime::view::{
 use nana_ui::runtime::{
     AccessibilityRole, Activate, AlignSpec, Button, ContentFit, ControlSize, HostSurfaceEvent,
     IconButton, InputModifiers, LengthSpec, OverflowSpec, PointerButton, ScrollAxes, ScrollView,
-    SemanticColorRole, Stack, StatusTone, Text, TextSubmitted, TextureSlotName, Toolbar,
-    WhiteSpaceSpec,
+    SemanticColorRole, SplitPane, SplitPaneModel, Stack, StatusTone, Text, TextSubmitted,
+    TextureSlotName, Toolbar, WhiteSpaceSpec,
 };
 use nana_ui::theme::{
     HAIRLINE, RadiusTier, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
 };
-use nana_ui::{ButtonKind, CardKind};
+use nana_ui::{ButtonKind, CardKind, SplitAxis};
 
 use crate::messages::{ShellMsg, TerminalBrowserMsg};
 use crate::panels::{outlined_item_card, vertical_fill_scroll};
@@ -25,7 +25,7 @@ use crate::store::{
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
-const BROWSER_SURFACE_HEIGHT_PX: f32 = 260.0;
+const BROWSER_VIEWPORT_MIN_HEIGHT_PX: f32 = 160.0;
 
 pub(crate) fn should_forward_browser_surface_key(key: &str, modifiers: InputModifiers) -> bool {
     if key.is_empty()
@@ -121,6 +121,15 @@ pub(crate) fn map_host_surface_event_to_browser_msg(
                 click_count: 1,
             })
         }
+        HostSurfaceEvent::PointerMove {
+            uv: Some([u, v]), ..
+        } if u.is_finite() && v.is_finite() => Some(TerminalBrowserMsg::BrowserSurfacePointer {
+            u: u.clamp(0.0, 1.0),
+            v: v.clamp(0.0, 1.0),
+            button: BrowserMouseButton::Left,
+            kind: BrowserPointerEventKind::Move,
+            click_count: 0,
+        }),
         HostSurfaceEvent::Wheel {
             uv: Some([u, v]),
             delta_x,
@@ -520,20 +529,60 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         target_ids::BROWSER_FOCUS_CLEAR,
     ));
 
-    let body = widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Xl)
-            .padding_step(SpacingStep::Xxxl, SpacingStep::Xl)
-            .min_width(LengthSpec::Px(0.0)),
+    let content_area = dynamic(
+        move || tools.browser_tabs().is_empty(),
+        move |is_empty| {
+            if *is_empty {
+                let empty_body = widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Xl)
+                        .padding_step(SpacingStep::Xxxl, SpacingStep::Xl)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    when(
+                        move || !tools.browser_host_requests().is_empty(),
+                        move || build_host_requests_section(store),
+                    ),
+                    build_tabs_section(store),
+                ));
+                widget(vertical_fill_scroll("浏览器状态"))
+                    .children(empty_body)
+                    .into_any()
+            } else {
+                let split_model = SplitPaneModel::new(SplitAxis::Vertical, 220.0, 120.0, 420.0)
+                    .with_from_end(true);
+                let top_pane = widget(
+                    Stack::fill_column(0.0)
+                        .padding_step(SpacingStep::Xxxl, SpacingStep::Lg)
+                        .min_width(LengthSpec::Px(0.0))
+                        .min_height(LengthSpec::Px(0.0)),
+                )
+                .children(build_active_viewport_section(store));
+                let bottom_pane = widget(vertical_fill_scroll("浏览器详情与标签页")).children(
+                    widget(
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Lg)
+                            .padding_step(SpacingStep::Xxxl, SpacingStep::Md)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        build_active_details_section(store),
+                        when(
+                            move || !tools.browser_host_requests().is_empty(),
+                            move || build_host_requests_section(store),
+                        ),
+                        build_tabs_section(store),
+                    )),
+                );
+                widget(SplitPane::new(&split_model))
+                    .first(top_pane)
+                    .second(bottom_pane)
+                    .into_any()
+            }
+        },
     )
-    .children((
-        build_active_viewport_section(store),
-        when(
-            move || !tools.browser_host_requests().is_empty(),
-            move || build_host_requests_section(store),
-        ),
-        build_tabs_section(store),
-    ));
+    .grow();
 
     let window_mode_bar = when(
         move || tools.browser_available().get(),
@@ -605,7 +654,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             TerminalBrowserMsg::BrowserSetVisibleWindow(next_visible),
                         ));
                     }),
-                    String::from("lilia.browser.visible-window-toggle"),
+                    target_ids::BROWSER_VISIBLE_WINDOW_TOGGLE.to_owned(),
                 ),
             ))
         },
@@ -618,7 +667,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         action_bar,
         focus_banner,
         divider(),
-        widget(vertical_fill_scroll("浏览器状态")).children(body),
+        content_area,
     ))
 }
 
@@ -634,7 +683,6 @@ fn active_browser_tab_row(store: Store<WorkbenchStore>) -> Option<crate::store::
 
 fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView {
     let tools = store.tools();
-    let excerpt_expanded = signal(false);
     when(
         move || !tools.browser_tabs().is_empty(),
         move || {
@@ -780,7 +828,7 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
                                         ),
                                     );
                                 }),
-                                String::from("lilia.browser.takeover.visible-window"),
+                                target_ids::BROWSER_TAKEOVER_VISIBLE_WINDOW.to_owned(),
                             ),
                             widget(
                                 Button::new("恢复代理")
@@ -831,22 +879,22 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
                         target_ids::BROWSER_VIEWPORT_SURFACE,
                     );
 
-                    let frame = Stack::column(0.0)
+                    let frame = Stack::fill_column(0.0)
                         .surface(SemanticColorRole::Subtle)
                         .border(SemanticColorRole::Border, HAIRLINE)
                         .radius(RadiusTier::Md)
-                        .width(LengthSpec::Fill)
-                        .height(LengthSpec::Px(BROWSER_SURFACE_HEIGHT_PX))
                         .min_width(LengthSpec::Px(0.0))
+                        .min_height(LengthSpec::Px(BROWSER_VIEWPORT_MIN_HEIGHT_PX))
                         .with_layout(|layout| {
                             layout.overflow_x = OverflowSpec::Hidden;
                             layout.overflow_y = OverflowSpec::Hidden;
                         });
 
                     widget(
-                        Stack::column(0.0)
+                        Stack::fill_column(0.0)
                             .gap_step(SpacingStep::Xxs)
-                            .min_width(LengthSpec::Px(0.0)),
+                            .min_width(LengthSpec::Px(0.0))
+                            .min_height(LengthSpec::Px(0.0)),
                     )
                     .children((
                         widget(frame).children(surface_view),
@@ -854,11 +902,36 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
                             Text::new("直接点击、滚轮滚动或输入即可交互")
                                 .role(TypeRole::Hint)
                                 .color(SemanticColorRole::Muted),
-                        ),
+                        )
+                        .flex_shrink(0.0),
                     ))
                 },
             );
 
+            let mut card = outlined_item_card(SpacingStep::Sm);
+            {
+                let layout = card.style.layout_mut();
+                layout.height = Some(LengthSpec::Fill);
+                layout.flex_grow = Some(1.0);
+                layout.flex_shrink = Some(1.0);
+                layout.min_height = Some(LengthSpec::Px(0.0));
+            }
+            widget(card).children((
+                header_bar,
+                url_line,
+                takeover_banner,
+                interactive_surface_block,
+            ))
+        },
+    )
+}
+
+fn build_active_details_section(store: Store<WorkbenchStore>) -> impl IntoView {
+    let tools = store.tools();
+    let excerpt_expanded = signal(false);
+    when(
+        move || !tools.browser_tabs().is_empty(),
+        move || {
             let details_block = dynamic(
                 move || {
                     let targets = active_browser_tab_row(store)
@@ -955,13 +1028,7 @@ fn build_active_viewport_section(store: Store<WorkbenchStore>) -> impl IntoView 
                 },
             );
 
-            widget(outlined_item_card(SpacingStep::Sm)).children((
-                header_bar,
-                url_line,
-                takeover_banner,
-                interactive_surface_block,
-                details_block,
-            ))
+            widget(outlined_item_card(SpacingStep::Sm)).children(details_block)
         },
     )
 }

@@ -65,7 +65,7 @@ impl ChatAttachment {
             && self
                 .mime
                 .as_deref()
-                .is_some_and(|mime| mime.starts_with("image/"))
+                .is_some_and(|mime| mime.starts_with("image/") && mime != "image/svg+xml")
     }
 
     pub fn reference_label(&self) -> &'static str {

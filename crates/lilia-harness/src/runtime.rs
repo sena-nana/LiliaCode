@@ -10,17 +10,20 @@ use lilia_contracts::{
 };
 use lilia_plugin_browser::{BrowserBackend, BrowserHostDecisionReceipt, BrowserSessionManager};
 use lilia_plugin_coding::{
-    DEFAULT_MAX_DIFF_BYTES, GitBranchInfo, GitCommitResult, GitDiffResult, GitStatusSnapshot,
-    LspFileDiagnostics, LspManager,
+    DEFAULT_MAX_DIFF_BYTES, GitBranchInfo, GitCommitResult, GitDiffResult, GitLogEntry,
+    GitStashEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, LspFileDiagnostics,
+    LspManager, WorktreeInfo,
 };
 use lilia_plugin_creator::{
-    CreatorPluginConfig, CreatorPluginRuntime, PluginReloadReceipt, PluginValidationReport,
-    ReloadOptions, RuntimeIntrospection, ScaffoldPluginRequest, ScaffoldPluginResult,
-    UserPluginSummary, ValidationOptions, inspect_runtime as creator_inspect_runtime,
+    CreatorPluginConfig, CreatorPluginRuntime, PluginDeleteReceipt, PluginReloadReceipt,
+    PluginUnloadReceipt, PluginValidationReport, ReloadOptions, RuntimeIntrospection,
+    ScaffoldPluginRequest, ScaffoldPluginResult, UserPluginSummary, ValidationOptions,
+    delete_user_plugin as creator_delete_user_plugin, inspect_runtime as creator_inspect_runtime,
     list_user_plugins as creator_list_user_plugins,
     reload_user_plugin as creator_reload_user_plugin,
     reload_user_plugin_live as creator_reload_user_plugin_live,
     scaffold_user_plugin as creator_scaffold_user_plugin,
+    unload_user_plugin as creator_unload_user_plugin,
     validate_user_plugin as creator_validate_user_plugin,
     validate_user_plugin_with_options as creator_validate_user_plugin_with_options,
 };
@@ -65,15 +68,19 @@ use crate::automation_service::{
     AutomationExecutionOutcome, AutomationRunRecord, AutomationService, AutomationSpec,
     SaveAutomationInput, now_unix_ms as automation_now_unix_ms,
 };
-use crate::checkpoint::{CheckpointRestoreResult, WorkspaceCheckpointSummary};
+use crate::checkpoint::{
+    CheckpointRestorePreview, CheckpointRestoreResult, WorkspaceCheckpointSummary,
+};
 use crate::compact::{ContextCompactionOptions, ContextCompactionReport};
 use crate::domain_views::{DomainSummary, read_domain_summary_with_memories};
 use crate::engine::{
     DEFAULT_MAX_WORKSPACE_READ_BYTES, DEFAULT_TURN_TIMEOUT_SECS, LiliaAgentEngine,
-    LiliaAgentEngineConfig, LiliaProviderConfig, SessionStreamHandle, TerminalStreamSubscription,
+    LiliaAgentEngineConfig, LiliaProviderConfig, ReasoningEffort, SessionStreamHandle,
+    TerminalStreamSubscription,
 };
 use crate::memory_service::{MemoryRecord, MemoryScope, MemoryService, SaveMemoryInput};
 use crate::mode::{LiliaMode, LiliaModeCapabilities, LiliaProfileSpec};
+use crate::permission_mode::{LiliaPermissionMode, PermissionRule};
 use crate::profile_store::{
     NamedCustomProfile, delete_custom_profile as remove_custom_profile,
     list_custom_profiles as read_custom_profiles, load_all_profile_specs,
@@ -81,11 +88,13 @@ use crate::profile_store::{
     save_custom_profile as write_custom_profile, save_profile_spec,
 };
 use crate::provider_config::{
-    DetectedEnvProvider, LiliaProviderProfile, ProviderConnectionTestResult,
-    default_credential_key_for_provider, delete_provider_profile as remove_provider_profile,
-    delete_provider_secret, detect_env_providers as scan_env_providers, env_provider_template,
+    DetectedEnvProvider, LiliaProviderPreset, LiliaProviderProfile, ProviderConnectionTestResult,
+    builtin_provider_presets as catalog_provider_presets, default_credential_key_for_provider,
+    delete_provider_profile as remove_provider_profile, delete_provider_secret,
+    detect_env_providers as scan_env_providers, env_provider_template,
     list_provider_models as fetch_provider_models, load_provider_profiles,
-    profile_to_provider_config, save_provider_profile as persist_provider_profile,
+    profile_to_provider_config, rename_provider_profile as rename_saved_provider_profile,
+    save_provider_profile as persist_provider_profile,
     set_default_provider_profile as update_default_provider_profile, store_provider_secret,
     test_provider_connection as probe_provider_connection,
 };
@@ -93,6 +102,7 @@ use crate::remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer, Shar
 use crate::session_store::SqliteSessionPersistence;
 use crate::subagent::{
     SessionWorkspaceOverrides, SubagentExecutionResult, SubagentNode, SubagentSpawnRequest,
+    SubagentWorktreeDiff, SubagentWorktreeMergeResult,
 };
 use crate::task_bridge::{LiliaTaskBridge, PreparedTaskTurn};
 use crate::terminal::LiliaPtyTerminalService;
@@ -624,17 +634,18 @@ impl LiliaHarnessRuntime {
         Ok(path)
     }
 
-    pub fn delete_custom_profile(&self, name: &str) -> Result<bool, HarnessError> {
+    pub fn delete_custom_profile(&mut self, name: &str) -> Result<bool, HarnessError> {
         let prior_profile_id = read_custom_profile(&self.paths, name)
             .ok()
             .map(|spec| spec.profile_id);
         let removed = remove_custom_profile(&self.paths, name)?;
         if removed && let Some(deleted_id) = prior_profile_id {
-            let was_active = self
-                .shared_mode
-                .lock()
-                .map(|guard| guard.profile_id == deleted_id)
-                .unwrap_or(false);
+            let was_active = self.active_profile.profile_id == deleted_id
+                || self
+                    .shared_mode
+                    .lock()
+                    .map(|guard| guard.profile_id == deleted_id)
+                    .unwrap_or(false);
             if was_active {
                 let spec = load_profile_spec(&self.paths, LiliaMode::Standard)?;
                 let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
@@ -649,10 +660,13 @@ impl LiliaHarnessRuntime {
                 self.engine.configure_profile(&compiled_plan)?;
                 if let Ok(mut guard) = self.shared_mode.lock() {
                     guard.active_mode = LiliaMode::Standard;
-                    guard.profile_id = compiled.profile_id;
+                    guard.profile_id = compiled.profile_id.clone();
                     guard.default_permission_mode =
                         LiliaMode::Standard.capabilities().default_permission_mode;
                 }
+                self.active_mode = LiliaMode::Standard;
+                self.active_spec = spec;
+                self.active_profile = compiled;
             }
         }
         Ok(removed)
@@ -913,6 +927,34 @@ impl LiliaHarnessRuntime {
         Ok(remove_global_skill(self.paths.home(), name)?)
     }
 
+    pub fn create_workspace_skill(
+        &self,
+        name: &str,
+        description: &str,
+        body: &str,
+    ) -> Result<SkillDescriptor, HarnessError> {
+        let Some(workspace) = self.active_workspace_dir() else {
+            return Err(HarnessError::Agent(
+                "当前未绑定项目工作区，无法创建工作区技能".to_owned(),
+            ));
+        };
+        Ok(write_global_skill(
+            &workspace.join(".lilia"),
+            name,
+            description,
+            body,
+        )?)
+    }
+
+    pub fn delete_workspace_skill(&self, name: &str) -> Result<bool, HarnessError> {
+        let Some(workspace) = self.active_workspace_dir() else {
+            return Err(HarnessError::Agent(
+                "当前未绑定项目工作区，无法删除工作区技能".to_owned(),
+            ));
+        };
+        Ok(remove_global_skill(&workspace.join(".lilia"), name)?)
+    }
+
     pub fn resolve_slash_skill(
         &self,
         input: &str,
@@ -1096,6 +1138,56 @@ impl LiliaHarnessRuntime {
         mode: AgentPermissionMode,
     ) -> Result<(), HarnessError> {
         self.task_bridge().set_task_permission_mode(task_id, mode)
+    }
+
+    pub fn task_lilia_permission_mode(&self, task_id: &TaskId) -> LiliaPermissionMode {
+        self.task_bridge().task_lilia_permission_mode(task_id)
+    }
+
+    pub fn set_task_lilia_permission_mode(
+        &self,
+        task_id: &TaskId,
+        mode: LiliaPermissionMode,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge()
+            .set_task_lilia_permission_mode(task_id, mode)
+    }
+
+    pub fn list_permission_rules(&self) -> Vec<PermissionRule> {
+        self.engine.permission_modes().list_rules()
+    }
+
+    pub fn upsert_permission_rule(&self, rule: PermissionRule) -> Result<(), HarnessError> {
+        self.engine.permission_modes().upsert_rule(rule)
+    }
+
+    pub fn remove_permission_rule(&self, rule_id: &str) -> Result<bool, HarnessError> {
+        self.engine.permission_modes().remove_rule(rule_id)
+    }
+
+    pub fn task_model_override(&self, task_id: &TaskId) -> Option<String> {
+        self.task_bridge().task_model_override(task_id)
+    }
+
+    pub fn set_task_model_override(
+        &self,
+        task_id: &TaskId,
+        model: Option<&str>,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge().set_task_model_override(task_id, model)
+    }
+
+    pub fn task_reasoning_effort(&self, task_id: &TaskId) -> ReasoningEffort {
+        self.task_bridge().task_reasoning_effort(task_id)
+    }
+
+    pub fn set_task_reasoning_effort(
+        &self,
+        task_id: &TaskId,
+        effort: ReasoningEffort,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge()
+            .set_task_reasoning_effort(task_id, effort)
     }
 
     pub fn allow_tool_for_session(
@@ -1420,6 +1512,35 @@ impl LiliaHarnessRuntime {
         load_provider_profiles(&self.paths)
     }
 
+    pub fn builtin_provider_presets(&self) -> Vec<LiliaProviderPreset> {
+        catalog_provider_presets()
+    }
+
+    pub fn rename_provider_profile(
+        &self,
+        old_id: &str,
+        mut new_profile: LiliaProviderProfile,
+        api_key: Option<&str>,
+    ) -> Result<Vec<LiliaProviderProfile>, HarnessError> {
+        let old_trimmed = old_id.trim();
+        let trimmed_secret = api_key.map(str::trim).filter(|v| !v.is_empty());
+        if let Some(secret) = trimmed_secret {
+            if new_profile.credential_key.trim().is_empty() {
+                new_profile.credential_key = default_credential_key_for_provider(&new_profile.id);
+            }
+            store_provider_secret(&new_profile.credential_key, secret)?;
+        }
+        let target_id = new_profile.id.trim().to_owned();
+        let profiles = rename_saved_provider_profile(&self.paths, old_trimmed, new_profile)?;
+        if target_id != old_trimmed {
+            let _ = self.engine.remove_provider(old_trimmed);
+        }
+        if let Some(saved) = profiles.iter().find(|item| item.id == target_id) {
+            self.sync_provider_into_engine(saved)?;
+        }
+        Ok(profiles)
+    }
+
     pub fn workspace_git_status(
         &self,
         project_id: &ProjectId,
@@ -1566,6 +1687,125 @@ impl LiliaHarnessRuntime {
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
+    pub fn workspace_git_fetch(
+        &self,
+        project_id: &ProjectId,
+        remote: Option<&str>,
+        prune: bool,
+    ) -> Result<GitTransferResult, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_fetch(&sandbox, remote, prune)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_pull(
+        &self,
+        project_id: &ProjectId,
+        remote: Option<&str>,
+        branch: Option<&str>,
+        rebase: bool,
+    ) -> Result<GitTransferResult, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_pull(&sandbox, remote, branch, rebase)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_push(
+        &self,
+        project_id: &ProjectId,
+        remote: Option<&str>,
+        branch: Option<&str>,
+        set_upstream: bool,
+    ) -> Result<GitTransferResult, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_push(&sandbox, remote, branch, set_upstream)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_stash_push(
+        &self,
+        project_id: &ProjectId,
+        message: Option<&str>,
+        include_untracked: bool,
+    ) -> Result<GitStatusSnapshot, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_stash_push(&sandbox, message, include_untracked)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_stash_pop(
+        &self,
+        project_id: &ProjectId,
+        index: Option<usize>,
+    ) -> Result<GitStatusSnapshot, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_stash_pop(&sandbox, index)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_stash_list(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Vec<GitStashEntry>, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_stash_list(&sandbox)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_log(
+        &self,
+        project_id: &ProjectId,
+        limit: usize,
+        branch: Option<&str>,
+    ) -> Result<Vec<GitLogEntry>, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_log(&sandbox, limit, branch)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_worktree_list(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Vec<WorktreeInfo>, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_worktree_list(&sandbox)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_worktree_add_under(
+        &self,
+        project_id: &ProjectId,
+        approved_root: &Path,
+        worktree_path: &Path,
+        branch_name: Option<&str>,
+    ) -> Result<GitWorktreeCreated, HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_worktree_add_under(
+            &sandbox,
+            approved_root,
+            worktree_path,
+            branch_name,
+        )
+        .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_worktree_remove_under(
+        &self,
+        project_id: &ProjectId,
+        approved_root: &Path,
+        worktree_path: &Path,
+        force: bool,
+    ) -> Result<(), HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_worktree_remove_under(
+            &sandbox,
+            approved_root,
+            worktree_path,
+            force,
+        )
+        .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
     pub fn workspace_create_dir(
         &self,
         project_id: &ProjectId,
@@ -1608,12 +1848,34 @@ impl LiliaHarnessRuntime {
         self.task_bridge().list_task_checkpoints(task_id)
     }
 
+    pub fn preview_task_checkpoint_restore(
+        &self,
+        task_id: &TaskId,
+        turn_id: &str,
+    ) -> Result<CheckpointRestorePreview, HarnessError> {
+        self.task_bridge()
+            .preview_task_checkpoint_restore(task_id, turn_id)
+    }
+
     pub fn restore_task_checkpoint(
         &self,
         task_id: &TaskId,
         turn_id: &str,
     ) -> Result<CheckpointRestoreResult, HarnessError> {
         self.task_bridge().restore_task_checkpoint(task_id, turn_id)
+    }
+
+    pub fn restore_task_checkpoint_with_options(
+        &self,
+        task_id: &TaskId,
+        turn_id: &str,
+        rewind_conversation: bool,
+    ) -> Result<CheckpointRestoreResult, HarnessError> {
+        self.task_bridge().restore_task_checkpoint_with_options(
+            task_id,
+            turn_id,
+            rewind_conversation,
+        )
     }
 
     pub fn lsp_manager(&self) -> Arc<LspManager> {
@@ -1654,6 +1916,27 @@ impl LiliaHarnessRuntime {
         request: SubagentSpawnRequest,
     ) -> Result<SubagentExecutionResult, HarnessError> {
         self.task_bridge().spawn_subagent(task_id, request)
+    }
+
+    pub fn inspect_subagent_worktree_diff(
+        &self,
+        subagent_id: &str,
+    ) -> Result<SubagentWorktreeDiff, HarnessError> {
+        self.task_bridge()
+            .inspect_subagent_worktree_diff(subagent_id)
+    }
+
+    pub fn merge_subagent_worktree(
+        &self,
+        subagent_id: &str,
+        cleanup_after_merge: bool,
+    ) -> Result<SubagentWorktreeMergeResult, HarnessError> {
+        self.task_bridge()
+            .merge_subagent_worktree(subagent_id, cleanup_after_merge)
+    }
+
+    pub fn cleanup_subagent_worktree(&self, subagent_id: &str) -> Result<bool, HarnessError> {
+        self.task_bridge().cleanup_subagent_worktree(subagent_id)
     }
 
     // --- Memory ---
@@ -2134,6 +2417,38 @@ impl LiliaHarnessRuntime {
         Ok(receipt)
     }
 
+    pub fn unload_user_plugin(&self, plugin_id: &str) -> Result<PluginUnloadReceipt, HarnessError> {
+        let cfg = CreatorPluginConfig::new(
+            self.plugins_dir(),
+            self.active_mode().as_str(),
+            self.scope_manager.clone(),
+            self.root_scope.clone(),
+            self.engine.tool_registry().clone(),
+            self.engine.mounted_context_providers(),
+        )
+        .with_runtime(self.engine.creator_plugin_runtime());
+        let receipt = creator_unload_user_plugin(&cfg, plugin_id)?;
+        let _ = self.sync_mcp_tools_into_profiles()?;
+        self.engine.sync_context_tools();
+        Ok(receipt)
+    }
+
+    pub fn delete_user_plugin(&self, plugin_id: &str) -> Result<PluginDeleteReceipt, HarnessError> {
+        let cfg = CreatorPluginConfig::new(
+            self.plugins_dir(),
+            self.active_mode().as_str(),
+            self.scope_manager.clone(),
+            self.root_scope.clone(),
+            self.engine.tool_registry().clone(),
+            self.engine.mounted_context_providers(),
+        )
+        .with_runtime(self.engine.creator_plugin_runtime());
+        let receipt = creator_delete_user_plugin(&cfg, plugin_id)?;
+        let _ = self.sync_mcp_tools_into_profiles()?;
+        self.engine.sync_context_tools();
+        Ok(receipt)
+    }
+
     pub fn notify_project_file_saved(
         &self,
         project_id: &ProjectId,
@@ -2215,6 +2530,9 @@ fn execute_automation_spec_with_bridge(
             created.id
         }
     };
+    if let Some(perm_mode) = spec.permission_mode {
+        bridge.set_task_lilia_permission_mode(&task_id, perm_mode)?;
+    }
     let run = bridge.run_task_prompt(&task_id, &spec.prompt)?;
     let session_id = product_store
         .list_bindings_for_task(&task_id)?
@@ -2390,6 +2708,56 @@ impl LiliaTurnExecutor {
         self.task_bridge().set_task_permission_mode(task_id, mode)
     }
 
+    pub fn task_lilia_permission_mode(&self, task_id: &TaskId) -> LiliaPermissionMode {
+        self.task_bridge().task_lilia_permission_mode(task_id)
+    }
+
+    pub fn set_task_lilia_permission_mode(
+        &self,
+        task_id: &TaskId,
+        mode: LiliaPermissionMode,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge()
+            .set_task_lilia_permission_mode(task_id, mode)
+    }
+
+    pub fn list_permission_rules(&self) -> Vec<PermissionRule> {
+        self.engine.permission_modes().list_rules()
+    }
+
+    pub fn upsert_permission_rule(&self, rule: PermissionRule) -> Result<(), HarnessError> {
+        self.engine.permission_modes().upsert_rule(rule)
+    }
+
+    pub fn remove_permission_rule(&self, rule_id: &str) -> Result<bool, HarnessError> {
+        self.engine.permission_modes().remove_rule(rule_id)
+    }
+
+    pub fn task_model_override(&self, task_id: &TaskId) -> Option<String> {
+        self.task_bridge().task_model_override(task_id)
+    }
+
+    pub fn set_task_model_override(
+        &self,
+        task_id: &TaskId,
+        model: Option<&str>,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge().set_task_model_override(task_id, model)
+    }
+
+    pub fn task_reasoning_effort(&self, task_id: &TaskId) -> ReasoningEffort {
+        self.task_bridge().task_reasoning_effort(task_id)
+    }
+
+    pub fn set_task_reasoning_effort(
+        &self,
+        task_id: &TaskId,
+        effort: ReasoningEffort,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge()
+            .set_task_reasoning_effort(task_id, effort)
+    }
+
     pub fn allow_tool_for_session(
         &self,
         task_id: &TaskId,
@@ -2551,6 +2919,27 @@ impl LiliaTurnExecutor {
         self.task_bridge().spawn_subagent(task_id, request)
     }
 
+    pub fn inspect_subagent_worktree_diff(
+        &self,
+        subagent_id: &str,
+    ) -> Result<SubagentWorktreeDiff, HarnessError> {
+        self.task_bridge()
+            .inspect_subagent_worktree_diff(subagent_id)
+    }
+
+    pub fn merge_subagent_worktree(
+        &self,
+        subagent_id: &str,
+        cleanup_after_merge: bool,
+    ) -> Result<SubagentWorktreeMergeResult, HarnessError> {
+        self.task_bridge()
+            .merge_subagent_worktree(subagent_id, cleanup_after_merge)
+    }
+
+    pub fn cleanup_subagent_worktree(&self, subagent_id: &str) -> Result<bool, HarnessError> {
+        self.task_bridge().cleanup_subagent_worktree(subagent_id)
+    }
+
     pub fn tick_due_automations(&self) -> Result<Vec<AutomationRunRecord>, HarnessError> {
         let bridge = self.task_bridge();
         self.automation_service
@@ -2581,12 +2970,34 @@ impl LiliaTurnExecutor {
         self.task_bridge().list_task_checkpoints(task_id)
     }
 
+    pub fn preview_task_checkpoint_restore(
+        &self,
+        task_id: &TaskId,
+        turn_id: &str,
+    ) -> Result<CheckpointRestorePreview, HarnessError> {
+        self.task_bridge()
+            .preview_task_checkpoint_restore(task_id, turn_id)
+    }
+
     pub fn restore_task_checkpoint(
         &self,
         task_id: &TaskId,
         turn_id: &str,
     ) -> Result<CheckpointRestoreResult, HarnessError> {
         self.task_bridge().restore_task_checkpoint(task_id, turn_id)
+    }
+
+    pub fn restore_task_checkpoint_with_options(
+        &self,
+        task_id: &TaskId,
+        turn_id: &str,
+        rewind_conversation: bool,
+    ) -> Result<CheckpointRestoreResult, HarnessError> {
+        self.task_bridge().restore_task_checkpoint_with_options(
+            task_id,
+            turn_id,
+            rewind_conversation,
+        )
     }
 
     pub fn workspace_create_dir(

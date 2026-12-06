@@ -3,11 +3,11 @@ use std::sync::Arc;
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{
     IntoView, Store, StoreList, StorePath, dynamic, group_row_on_line, segmented, segmented_option,
-    settings_group, settings_row, status_badge, text, text_input, when, widget,
+    select, settings_group, settings_row, status_badge, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, Button, ControlSize, SegmentedOptionChosen, SemanticColorRole, Stack, StatusTone,
-    TextArea,
+    Activate, AlignSpec, Button, ControlSize, LengthSpec, SegmentedOptionChosen, SelectChanged,
+    SelectOption, SemanticColorRole, Stack, StatusTone, TextArea,
 };
 use nana_ui::theme::SpacingStep;
 
@@ -175,61 +175,147 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
         },
     );
 
+    let filter_bar = widget(
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Sm)
+            .wrap(true)
+            .align(AlignSpec::Center)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            Stack::row(0.0)
+                .width(LengthSpec::Px(0.0))
+                .grow(1.0)
+                .shrink(1.0)
+                .min_width(LengthSpec::Px(0.0))
+                .with_layout(|layout| {
+                    layout.allow_shrink = true;
+                }),
+        )
+        .children(bind_target(
+            text_input()
+                .label("搜索长期记忆")
+                .placeholder("按标题、内容或标签过滤记忆...")
+                .model(settings.memory_search_query()),
+            target_ids::SETTINGS_MEMORY_SEARCH,
+        )),
+        bind_target(
+            segmented().label("筛选作用域").children((
+                segmented_option("全部")
+                    .selected(move || {
+                        let s = settings.memory_scope_filter().get();
+                        s.is_empty() || s == "all"
+                    })
+                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            SettingsMsg::SetMemoryFilterScope("all"),
+                        ));
+                    }),
+                segmented_option("全局")
+                    .selected(move || settings.memory_scope_filter().get() == "global")
+                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            SettingsMsg::SetMemoryFilterScope("global"),
+                        ));
+                    }),
+                segmented_option("当前项目")
+                    .selected(move || settings.memory_scope_filter().get() == "project")
+                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            SettingsMsg::SetMemoryFilterScope("project"),
+                        ));
+                    }),
+            )),
+            target_ids::SETTINGS_MEMORY_FILTER_SCOPE,
+        ),
+    ));
+
     let list_section = widget(list_section_column()).children((
         section_heading("已保存的长期记忆"),
+        filter_bar,
         settings_empty_card(
             move || settings.memories().is_empty(),
             "暂无长期记忆",
             "在上方添加后，智能代理将在相关对话中自动检索这些背景信息。",
         ),
-        settings.memories().keyed(|row| row.id.clone()).each(|row| {
-            let id_val = row.id().get_untracked();
-            let edit_id = id_val.clone();
-            let delete_id = id_val.clone();
-            let edit_target = format!("{}{}", target_ids::SETTINGS_MEMORY_EDIT_PREFIX, id_val);
-            let delete_target = format!("{}{}", target_ids::SETTINGS_MEMORY_DELETE_PREFIX, id_val);
+        settings
+            .memories()
+            .keyed(|row| row.id.clone())
+            .each(move |row| {
+                let id_val = row.id().get_untracked();
+                let edit_id = id_val.clone();
+                let delete_id = id_val.clone();
+                let edit_target = format!("{}{}", target_ids::SETTINGS_MEMORY_EDIT_PREFIX, id_val);
+                let delete_target =
+                    format!("{}{}", target_ids::SETTINGS_MEMORY_DELETE_PREFIX, id_val);
 
-            widget(outlined_item_card(SpacingStep::Xs)).children((
-                widget(settings_item_header()).children((
-                    text(row.title()).foreground(Some(SemanticColorRole::Text)),
-                    widget(Stack::spacer()),
-                    reactive_tag(move || scope_label_zh(&row.scope().get()).to_owned()),
-                    reactive_tag(move || memory_source_label_zh(&row.source().get()).to_owned()),
-                )),
-                text(row.content()).foreground(Some(SemanticColorRole::Muted)),
-                when(
-                    move || !row.tags_text().get().is_empty(),
-                    move || {
-                        text(move || format!("标签：{}", row.tags_text().get()))
-                            .foreground(Some(SemanticColorRole::Muted))
-                    },
-                ),
-                widget(settings_row_actions_bar()).children((
-                    bind_target_dynamic(subtle_small_button("编辑"), edit_target).on_cx(
-                        move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                SettingsMsg::EditMemory(edit_id.clone()),
-                            ));
-                        },
-                    ),
-                    bind_target_dynamic(danger_small_button("删除"), delete_target).on_cx(
-                        move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                ShellMsg::RequestConfirm(PendingConfirmAction::DeleteMemory(
-                                    delete_id.clone(),
-                                )),
-                            ));
-                        },
-                    ),
-                )),
-            ))
-        }),
+                widget(outlined_item_card(SpacingStep::Xs))
+                    .visible(move || {
+                        let scope_filter = settings.memory_scope_filter().get();
+                        if scope_filter == "global" && row.scope().get() != "global" {
+                            return false;
+                        }
+                        if scope_filter == "project" && row.scope().get() != "project" {
+                            return false;
+                        }
+                        let q = settings.memory_search_query().get();
+                        let trimmed = q.trim().to_ascii_lowercase();
+                        if trimmed.is_empty() {
+                            return true;
+                        }
+                        row.title().get().to_ascii_lowercase().contains(&trimmed)
+                            || row.content().get().to_ascii_lowercase().contains(&trimmed)
+                            || row
+                                .tags_text()
+                                .get()
+                                .to_ascii_lowercase()
+                                .contains(&trimmed)
+                    })
+                    .children((
+                        widget(settings_item_header()).children((
+                            text(row.title()).foreground(Some(SemanticColorRole::Text)),
+                            widget(Stack::spacer()),
+                            reactive_tag(move || scope_label_zh(&row.scope().get()).to_owned()),
+                            reactive_tag(move || {
+                                memory_source_label_zh(&row.source().get()).to_owned()
+                            }),
+                        )),
+                        text(row.content()).foreground(Some(SemanticColorRole::Muted)),
+                        when(
+                            move || !row.tags_text().get().is_empty(),
+                            move || {
+                                text(move || format!("标签：{}", row.tags_text().get()))
+                                    .foreground(Some(SemanticColorRole::Muted))
+                            },
+                        ),
+                        widget(settings_row_actions_bar()).children((
+                            bind_target_dynamic(subtle_small_button("编辑"), edit_target).on_cx(
+                                move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        SettingsMsg::EditMemory(edit_id.clone()),
+                                    ));
+                                },
+                            ),
+                            bind_target_dynamic(danger_small_button("删除"), delete_target).on_cx(
+                                move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ShellMsg::RequestConfirm(
+                                            PendingConfirmAction::DeleteMemory(delete_id.clone()),
+                                        ),
+                                    ));
+                                },
+                            ),
+                        )),
+                    ))
+            }),
     ));
 
     widget(settings_section_column()).children((form_card, list_section))
 }
 
 pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoView {
+    let shell = store.shell();
     let settings = store.settings();
     let form_card = dynamic(
         move || {
@@ -241,6 +327,76 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
         },
         move |is_editing| {
             let is_editing = *is_editing;
+            let schedule_pills = bind_target(
+                segmented().label("调度模式").children((
+                    segmented_option("固定间隔")
+                        .selected(move || settings.draft_automation_schedule_kind().get() != "cron")
+                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetDraftAutomationScheduleKind("interval"),
+                            ));
+                        }),
+                    segmented_option("Cron 表达式")
+                        .selected(move || settings.draft_automation_schedule_kind().get() == "cron")
+                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetDraftAutomationScheduleKind("cron"),
+                            ));
+                        }),
+                )),
+                target_ids::SETTINGS_AUTOMATION_SCHEDULE_KIND,
+            );
+            let permission_select = bind_target(
+                select()
+                    .label("执行权限模式")
+                    .options(vec![
+                        SelectOption::new("ask", "每次确认 (Ask)"),
+                        SelectOption::new("full", "自动编辑 (AutoEdit)"),
+                        SelectOption::new("bypass", "自动放行 (Bypass)"),
+                        SelectOption::new("read_only", "仅只读 (ReadOnly)"),
+                    ])
+                    .value(move || {
+                        let mode = settings.draft_automation_permission_mode().get();
+                        if mode.is_empty() {
+                            Some(Arc::from("ask"))
+                        } else {
+                            Some(Arc::from(mode))
+                        }
+                    })
+                    .on_cx(|_, ev: &SelectChanged, cx| {
+                        let mode = match ev.value.as_ref() {
+                            "full" => "full",
+                            "bypass" => "bypass",
+                            "read_only" => "read_only",
+                            _ => "ask",
+                        };
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            SettingsMsg::SetDraftAutomationPermissionMode(mode),
+                        ));
+                    }),
+                target_ids::SETTINGS_AUTOMATION_PERMISSION,
+            );
+            let project_select = bind_target(
+                select()
+                    .label("目标项目")
+                    .bind(move |s| {
+                        let mut options = vec![SelectOption::new("", "跟随当前项目")];
+                        for p in shell.projects().get() {
+                            options.push(SelectOption::new(p.id.clone(), p.name.clone()));
+                        }
+                        if s.options != options {
+                            s.options = options;
+                        }
+                    })
+                    .value(move || Some(Arc::from(settings.draft_automation_project_id().get())))
+                    .on_cx(|_, ev: &SelectChanged, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            SettingsMsg::SetDraftAutomationProject(ev.value.to_string()),
+                        ));
+                    }),
+                target_ids::SETTINGS_AUTOMATION_PROJECT,
+            );
+
             settings_group(
                 Some(String::from(if is_editing {
                     "编辑定时任务"
@@ -264,10 +420,14 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                             target_ids::SETTINGS_AUTOMATION_PROMPT,
                         )),
                     ),
+                    group_row_on_line(settings_row("调度方式").control(schedule_pills)),
                     group_row_on_line(
                         settings_row("执行间隔（秒）")
                             .stacked(true)
                             .error(move || {
+                                if settings.draft_automation_schedule_kind().get() == "cron" {
+                                    return None;
+                                }
                                 let raw = settings.draft_automation_interval_secs().get();
                                 let trimmed = raw.trim();
                                 if trimmed.is_empty() {
@@ -282,7 +442,7 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                                 widget(
                                     Stack::column(0.0)
                                         .gap_step(SpacingStep::Xxs)
-                                        .min_width(nana_ui::runtime::LengthSpec::Px(0.0)),
+                                        .min_width(LengthSpec::Px(0.0)),
                                 )
                                 .children((
                                     bind_target(
@@ -299,7 +459,31 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                                     .foreground(Some(SemanticColorRole::Muted)),
                                 )),
                             ),
-                    ),
+                    )
+                    .visible(move || settings.draft_automation_schedule_kind().get() != "cron"),
+                    group_row_on_line(
+                        settings_row("Cron 表达式")
+                            .hint("5 段标准 Cron（分 时 日 月 周），如 0 9 * * 1-5")
+                            .stacked(true)
+                            .error(move || {
+                                if settings.draft_automation_schedule_kind().get() != "cron" {
+                                    return None;
+                                }
+                                let raw = settings.draft_automation_cron_expr().get();
+                                let trimmed = raw.trim();
+                                (!trimmed.is_empty() && trimmed.split_whitespace().count() != 5)
+                                    .then(|| Arc::from("Cron 表达式需包含 5 个空格分隔字段"))
+                            })
+                            .control(bind_target(
+                                text_input()
+                                    .placeholder("如 0 9 * * 1-5")
+                                    .model(settings.draft_automation_cron_expr()),
+                                target_ids::SETTINGS_AUTOMATION_CRON,
+                            )),
+                    )
+                    .visible(move || settings.draft_automation_schedule_kind().get() == "cron"),
+                    group_row_on_line(settings_row("目标项目").control(project_select)),
+                    group_row_on_line(settings_row("权限模式").control(permission_select)),
                 ],
             )
             .footer(settings_form_footer(
@@ -309,15 +493,24 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                 target_ids::SETTINGS_AUTOMATION_SAVE,
                 "保存定时任务",
                 move || {
-                    let valid_interval = settings
-                        .draft_automation_interval_secs()
-                        .get()
-                        .trim()
-                        .parse::<u64>()
-                        .is_ok_and(|v| v >= 60);
+                    let schedule_ok = if settings.draft_automation_schedule_kind().get() == "cron" {
+                        settings
+                            .draft_automation_cron_expr()
+                            .get()
+                            .split_whitespace()
+                            .count()
+                            == 5
+                    } else {
+                        settings
+                            .draft_automation_interval_secs()
+                            .get()
+                            .trim()
+                            .parse::<u64>()
+                            .is_ok_and(|v| v >= 60)
+                    };
                     settings.draft_automation_name().get().trim().is_empty()
                         || settings.draft_automation_prompt().get().trim().is_empty()
-                        || !valid_interval
+                        || !schedule_ok
                 },
                 || SettingsMsg::SaveAutomation.into(),
             ))
@@ -357,11 +550,21 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                     id_val
                 );
 
+                let schedule_id = id_val.clone();
                 widget(outlined_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
                         text(row.name()).foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
-                        reactive_tag(move || format_interval_zh(row.interval_secs().get())),
+                        reactive_tag(move || {
+                            if let Some(label) = settings
+                                .automation_schedules()
+                                .with(|m| m.get(&schedule_id).cloned())
+                                && !label.is_empty()
+                            {
+                                return label;
+                            }
+                            format_interval_zh(row.interval_secs().get())
+                        }),
                         status_badge(move || {
                             if row.enabled().get() {
                                 Arc::from("运行中")
@@ -448,6 +651,13 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                     .automation_runs()
                     .keyed(|run| run.run_id.clone())
                     .each(move |run| {
+                        let run_id_for_task = run.run_id().get_untracked();
+                        let run_id_for_btn = run_id_for_task.clone();
+                        let open_task_target = format!(
+                            "{}{}",
+                            target_ids::SETTINGS_AUTOMATION_RUN_OPEN_TASK_PREFIX,
+                            run_id_for_task
+                        );
                         widget(outlined_item_card(SpacingStep::Xs)).children((
                             widget(settings_item_header()).children((
                                 text(move || {
@@ -486,6 +696,39 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                                 }
                             })
                             .foreground(Some(SemanticColorRole::Muted)),
+                            when(
+                                move || {
+                                    settings.automation_run_tasks().with(|m| {
+                                        m.get(&run_id_for_task).is_some_and(|t| !t.is_empty())
+                                    })
+                                },
+                                move || {
+                                    let lookup_id = run_id_for_btn.clone();
+                                    widget(settings_row_actions_bar()).children(
+                                        bind_target_dynamic(
+                                            subtle_small_button("查看会话"),
+                                            open_task_target.clone(),
+                                        )
+                                        .on_cx(
+                                            move |_, _: &Activate, cx| {
+                                                if let Some(task_id) = settings
+                                                    .automation_run_tasks()
+                                                    .with(|m| m.get(&lookup_id).cloned())
+                                                    && !task_id.is_empty()
+                                                {
+                                                    cx.dispatch_program_all(
+                                                        crate::messages::DesktopMessage::from(
+                                                            SettingsMsg::OpenAutomationRunTask(
+                                                                task_id,
+                                                            ),
+                                                        ),
+                                                    );
+                                                }
+                                            },
+                                        ),
+                                    )
+                                },
+                            ),
                         ))
                     }),
             ))

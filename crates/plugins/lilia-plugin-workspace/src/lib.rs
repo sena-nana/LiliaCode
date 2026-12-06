@@ -13,9 +13,11 @@ pub use context::{
 };
 pub use sandbox::{
     BoundedLineRangeRead, BoundedRead, BoundedTextRead, DEFAULT_MAX_READ_BYTES,
-    StaticWorkspaceResolver, WorkspaceEntry, WorkspaceEntryKind, WorkspaceError,
-    WorkspaceGlobResult, WorkspaceListResult, WorkspaceResolver, WorkspaceSandbox,
-    WorkspaceSearchMatch, WorkspaceSearchResult, WorkspaceWriteResult,
+    StaticWorkspaceResolver, WorkspaceCreateDirResult, WorkspaceDeleteResult, WorkspaceEditResult,
+    WorkspaceEntry, WorkspaceEntryKind, WorkspaceError, WorkspaceFileReadResult,
+    WorkspaceGlobResult, WorkspaceListResult, WorkspaceRenameResult, WorkspaceResolver,
+    WorkspaceSandbox, WorkspaceSearchContextLine, WorkspaceSearchMatch, WorkspaceSearchOptions,
+    WorkspaceSearchResult, WorkspaceSkippedFile, WorkspaceWriteResult,
 };
 pub use tools::{
     PLUGIN_ID, TOOLS_RUNNER_ID, WORKSPACE_TOOL_PROTOCOL, WorkspaceToolProtocol,
@@ -195,10 +197,11 @@ mod tests {
         }
     }
 
-    fn approval_for_write(
+    fn approval_for_tool(
         session_id: &str,
         turn_id: &str,
         call_id: &str,
+        tool: &str,
         version: u64,
         decision: PermissionDecisionKind,
     ) -> AgentToolApproval {
@@ -207,9 +210,9 @@ mod tests {
                 session_id: session_id.to_owned(),
                 turn_id: turn_id.to_owned(),
                 action_id: call_id.to_owned(),
-                tool: "workspace.write_file".to_owned(),
+                tool: tool.to_owned(),
                 side_effect: ToolSideEffect::WorkspaceWrite,
-                summary: "Write workspace file".to_owned(),
+                summary: format!("Execute {tool}"),
                 version,
             },
             decision: PermissionDecision {
@@ -220,6 +223,23 @@ mod tests {
                 decision,
             },
         }
+    }
+
+    fn approval_for_write(
+        session_id: &str,
+        turn_id: &str,
+        call_id: &str,
+        version: u64,
+        decision: PermissionDecisionKind,
+    ) -> AgentToolApproval {
+        approval_for_tool(
+            session_id,
+            turn_id,
+            call_id,
+            "workspace.write_file",
+            version,
+            decision,
+        )
     }
 
     fn try_create_symlink(original: &Path, link: &Path, is_dir: bool) -> bool {
@@ -359,7 +379,7 @@ mod tests {
     #[test]
     fn tool_descriptors_declare_side_effects_and_approval_requirements() {
         let descriptors = tool_descriptors();
-        assert_eq!(descriptors.len(), 5);
+        assert_eq!(descriptors.len(), 9);
         let by_name: std::collections::BTreeMap<_, _> = descriptors
             .into_iter()
             .map(|tool| (tool.name.clone(), tool))
@@ -381,16 +401,22 @@ mod tests {
             assert_eq!(tool.target_protocol_id, WORKSPACE_TOOL_PROTOCOL);
         }
 
-        let write_tool = by_name
-            .get("workspace.write_file")
-            .expect("write tool registered");
-        assert_eq!(write_tool.side_effect, ToolSideEffect::WorkspaceWrite);
-        assert!(write_tool.requires_approval);
-        assert_eq!(
-            write_tool.target_payload_mode,
-            ToolTargetPayloadMode::ExecutionRequest
-        );
-        assert_eq!(write_tool.target_protocol_id, WORKSPACE_TOOL_PROTOCOL);
+        for write_tool_name in [
+            "workspace.write_file",
+            "workspace.edit_file",
+            "workspace.delete_file",
+            "workspace.rename_path",
+            "workspace.create_dir",
+        ] {
+            let write_tool = by_name.get(write_tool_name).expect("write tool registered");
+            assert_eq!(write_tool.side_effect, ToolSideEffect::WorkspaceWrite);
+            assert!(write_tool.requires_approval);
+            assert_eq!(
+                write_tool.target_payload_mode,
+                ToolTargetPayloadMode::ExecutionRequest
+            );
+            assert_eq!(write_tool.target_protocol_id, WORKSPACE_TOOL_PROTOCOL);
+        }
     }
 
     #[test]
@@ -458,7 +484,10 @@ mod tests {
         )
         .expect("read succeeds");
         let read_out = read_res.output.expect("read output");
-        assert_eq!(read_out["content"], "fn main() {\n");
+        assert_eq!(read_out["content"], "1 | fn main() {");
+        assert_eq!(read_out["total_lines"], 3);
+        assert_eq!(read_out["start_line"], 1);
+        assert_eq!(read_out["end_line"], 1);
         assert_eq!(read_out["truncated"], true);
 
         // 3. workspace.search_text (ignores target/)
@@ -967,5 +996,259 @@ mod tests {
             ));
             assert!(outside_dir.join("keep.txt").exists());
         }
+    }
+
+    #[test]
+    fn read_file_formats_line_numbers_supports_opt_out_and_handles_binary_files() {
+        let root = tempdir().expect("workspace tempdir");
+        fs::write(root.path().join("notes.txt"), "alpha\nbeta\ngamma\n").expect("write text");
+        fs::write(root.path().join("raw.bin"), b"\x00\x01\x02binary").expect("write bin");
+        fs::write(
+            root.path().join("pic.png"),
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+        )
+        .expect("write png");
+        fs::write(root.path().join("doc.pdf"), b"%PDF-1.7\n%\x80\x81\n").expect("write pdf");
+
+        let config = WorkspacePluginConfig::new(root.path());
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+
+        let numbered = execute_tool_request(
+            &sandbox,
+            &config,
+            &AgentToolExecuteRequest {
+                call_id: Some("c1".into()),
+                name: "workspace.read_file".into(),
+                input: json!({ "path": "notes.txt" }),
+                session_id: Some("s1".into()),
+                approval: None,
+                context: None,
+                permission_mode: AgentPermissionMode::Ask,
+            },
+        )
+        .expect("read numbered");
+        assert_eq!(numbered["content"], "1 | alpha\n2 | beta\n3 | gamma");
+        assert_eq!(numbered["total_lines"], 3);
+        assert_eq!(numbered["start_line"], 1);
+        assert_eq!(numbered["end_line"], 3);
+        assert_eq!(numbered["is_binary"], false);
+
+        let raw_text = execute_tool_request(
+            &sandbox,
+            &config,
+            &AgentToolExecuteRequest {
+                call_id: Some("c2".into()),
+                name: "workspace.read_file".into(),
+                input: json!({ "path": "notes.txt", "line_numbers": false }),
+                session_id: Some("s1".into()),
+                approval: None,
+                context: None,
+                permission_mode: AgentPermissionMode::Ask,
+            },
+        )
+        .expect("read raw");
+        assert_eq!(raw_text["content"], "alpha\nbeta\ngamma\n");
+        assert_eq!(raw_text["total_lines"], 3);
+
+        for (file, expected_kind, expected_mime) in [
+            ("raw.bin", "binary", "application/octet-stream"),
+            ("pic.png", "image", "image/png"),
+            ("doc.pdf", "pdf", "application/pdf"),
+        ] {
+            let out = execute_tool_request(
+                &sandbox,
+                &config,
+                &AgentToolExecuteRequest {
+                    call_id: Some("c-bin".into()),
+                    name: "workspace.read_file".into(),
+                    input: json!({ "path": file }),
+                    session_id: Some("s1".into()),
+                    approval: None,
+                    context: None,
+                    permission_mode: AgentPermissionMode::Ask,
+                },
+            )
+            .expect("binary metadata read succeeds");
+            assert_eq!(out["is_binary"], true);
+            assert_eq!(out["file_kind"], expected_kind);
+            assert_eq!(out["mime_type"], expected_mime);
+            assert_eq!(out["content"], "");
+        }
+    }
+
+    #[test]
+    fn write_tools_require_call_id_and_execute_edit_delete_rename_create_dir() {
+        let root = tempdir().expect("workspace tempdir");
+        fs::write(root.path().join("code.rs"), "fn a() { 1 }\nfn b() { 1 }\n").expect("write code");
+
+        let config = WorkspacePluginConfig::new(root.path());
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+
+        // Missing call_id is rejected even with matching approval action_id.
+        let missing_call_id = AgentToolExecuteRequest {
+            call_id: None,
+            name: "workspace.write_file".into(),
+            input: json!({ "path": "x.txt", "content": "nope" }),
+            session_id: Some("s1".into()),
+            approval: Some(approval_for_write(
+                "s1",
+                "t1",
+                "call-x",
+                1,
+                PermissionDecisionKind::Approved,
+            )),
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        assert_eq!(
+            execute_tool_request(&sandbox, &config, &missing_call_id)
+                .unwrap_err()
+                .code,
+            "agent.approval.invalid_binding"
+        );
+
+        // edit_file with line validation disambiguates duplicate `1`
+        let edit_req = AgentToolExecuteRequest {
+            call_id: Some("call-edit".into()),
+            name: "workspace.edit_file".into(),
+            input: json!({
+                "path": "code.rs",
+                "old_text": "1",
+                "new_text": "2",
+                "start_line": 2,
+                "end_line": 2
+            }),
+            session_id: Some("s1".into()),
+            approval: Some(approval_for_tool(
+                "s1",
+                "t1",
+                "call-edit",
+                "workspace.edit_file",
+                1,
+                PermissionDecisionKind::Approved,
+            )),
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let edit_out = execute_tool_request(&sandbox, &config, &edit_req).expect("edit succeeds");
+        assert_eq!(edit_out["replacements"], 1);
+        assert_eq!(
+            fs::read_to_string(root.path().join("code.rs")).unwrap(),
+            "fn a() { 1 }\nfn b() { 2 }\n"
+        );
+
+        // create_dir, rename_path, delete_file
+        let mkdir_out = execute_tool_request(
+            &sandbox,
+            &config,
+            &AgentToolExecuteRequest {
+                call_id: Some("call-mkdir".into()),
+                name: "workspace.create_dir".into(),
+                input: json!({ "path": "moved" }),
+                session_id: Some("s1".into()),
+                approval: Some(approval_for_tool(
+                    "s1",
+                    "t1",
+                    "call-mkdir",
+                    "workspace.create_dir",
+                    1,
+                    PermissionDecisionKind::Approved,
+                )),
+                context: None,
+                permission_mode: AgentPermissionMode::Ask,
+            },
+        )
+        .expect("create_dir succeeds");
+        assert_eq!(mkdir_out["path"], "moved");
+        assert_eq!(mkdir_out["created"], true);
+
+        let rename_out = execute_tool_request(
+            &sandbox,
+            &config,
+            &AgentToolExecuteRequest {
+                call_id: Some("call-mv".into()),
+                name: "workspace.rename_path".into(),
+                input: json!({ "from": "code.rs", "to": "moved/code.rs" }),
+                session_id: Some("s1".into()),
+                approval: Some(approval_for_tool(
+                    "s1",
+                    "t1",
+                    "call-mv",
+                    "workspace.rename_path",
+                    1,
+                    PermissionDecisionKind::Approved,
+                )),
+                context: None,
+                permission_mode: AgentPermissionMode::Ask,
+            },
+        )
+        .expect("rename succeeds");
+        assert_eq!(rename_out["to"], "moved/code.rs");
+
+        let del_out = execute_tool_request(
+            &sandbox,
+            &config,
+            &AgentToolExecuteRequest {
+                call_id: Some("call-rm".into()),
+                name: "workspace.delete_file".into(),
+                input: json!({ "path": "moved/code.rs" }),
+                session_id: Some("s1".into()),
+                approval: Some(approval_for_tool(
+                    "s1",
+                    "t1",
+                    "call-rm",
+                    "workspace.delete_file",
+                    1,
+                    PermissionDecisionKind::Approved,
+                )),
+                context: None,
+                permission_mode: AgentPermissionMode::Ask,
+            },
+        )
+        .expect("delete succeeds");
+        assert_eq!(del_out["deleted"], true);
+        assert!(!root.path().join("moved/code.rs").exists());
+    }
+
+    #[test]
+    fn search_text_supports_context_lines_file_glob_and_reports_skipped_oversized_files() {
+        let root = tempdir().expect("workspace tempdir");
+        fs::write(root.path().join("a.rs"), "line 1\nline 2 target\nline 3\n").expect("write a.rs");
+        fs::write(root.path().join("b.txt"), "target in txt\n").expect("write b.txt");
+        let big = "target ".repeat(100 * 1024); // ~700 KiB > 512 KiB
+        fs::write(root.path().join("huge.rs"), big).expect("write huge.rs");
+
+        let config = WorkspacePluginConfig::new(root.path());
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+        let out = execute_tool_request(
+            &sandbox,
+            &config,
+            &AgentToolExecuteRequest {
+                call_id: Some("call-search".into()),
+                name: "workspace.search_text".into(),
+                input: json!({
+                    "query": "target",
+                    "context_lines": 1,
+                    "file_glob": "*.rs"
+                }),
+                session_id: Some("s1".into()),
+                approval: None,
+                context: None,
+                permission_mode: AgentPermissionMode::Ask,
+            },
+        )
+        .expect("search succeeds");
+
+        let matches = out["matches"].as_array().expect("matches");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["path"], "a.rs");
+        assert_eq!(matches[0]["before_context"][0]["line"], 1);
+        assert_eq!(matches[0]["before_context"][0]["text"], "line 1");
+        assert_eq!(matches[0]["after_context"][0]["line"], 3);
+        assert_eq!(matches[0]["after_context"][0]["text"], "line 3");
+
+        let skipped = out["skipped_files"].as_array().expect("skipped_files");
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0]["path"], "huge.rs");
     }
 }

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -43,6 +44,7 @@ pub struct CdpBrowserConfig {
     pub viewport_width: u32,
     pub viewport_height: u32,
     pub command_timeout: Duration,
+    pub allow_localhost: bool,
 }
 
 impl Default for CdpBrowserConfig {
@@ -54,6 +56,7 @@ impl Default for CdpBrowserConfig {
             viewport_width: DEFAULT_VIEWPORT_WIDTH,
             viewport_height: DEFAULT_VIEWPORT_HEIGHT,
             command_timeout: Duration::from_millis(DEFAULT_COMMAND_TIMEOUT_MS),
+            allow_localhost: false,
         }
     }
 }
@@ -86,6 +89,14 @@ impl CdpBrowserConfig {
 
     pub fn with_command_timeout(mut self, timeout: Duration) -> Self {
         self.command_timeout = timeout.max(Duration::from_millis(500));
+        self
+    }
+
+    /// Explicitly opts in to navigating to local dev servers (`localhost`, `127.0.0.1`, `[::1]`).
+    /// Cloud metadata (`169.254.169.254`), private LAN IPs, and non-`127.0.0.1` loopback addresses
+    /// remain blocked even when enabled.
+    pub fn with_allow_localhost(mut self, allow: bool) -> Self {
+        self.allow_localhost = allow;
         self
     }
 }
@@ -591,7 +602,7 @@ impl BrowserBackend for CdpBrowserBackend {
                         "no pending download URL associated with host request".to_owned(),
                     )
                 })?;
-                validate_navigation_url(&url)?;
+                validate_navigation_url_with_policy(&url, self.config.allow_localhost)?;
                 let browser = self.ensure_browser_locked(&mut guard)?;
                 let bytes = fetch_bytes_in_session(&mut browser.conn, &session_id, &url, timeout)?;
                 let target_path = PathBuf::from(path);
@@ -625,7 +636,7 @@ impl BrowserBackend for CdpBrowserBackend {
                             "no pending new-window URL associated with host request".to_owned(),
                         )
                     })?;
-                validate_navigation_url(&url)?;
+                validate_navigation_url_with_policy(&url, self.config.allow_localhost)?;
                 let page = self.open_tab_locked(&mut guard, target_scope, &url)?;
                 Ok(Some(page))
             }
@@ -780,7 +791,12 @@ impl CdpBrowserBackend {
                     conn.send_command(
                         Some(&session_id),
                         "Input.dispatchMouseEvent",
-                        json!({ "type": "mouseMoved", "x": x, "y": y }),
+                        json!({
+                            "type": "mouseMoved",
+                            "x": x,
+                            "y": y,
+                            "pointerType": "mouse"
+                        }),
                         timeout,
                     )?;
                 }
@@ -969,7 +985,7 @@ impl CdpBrowserBackend {
             match op {
                 BrowserOperation::Observe => {}
                 BrowserOperation::Navigate { url } => {
-                    validate_navigation_url(url)?;
+                    validate_navigation_url_with_policy(url, self.config.allow_localhost)?;
                     navigate_session(conn, &session_id, url, timeout)?;
                 }
                 BrowserOperation::Back => {
@@ -1323,7 +1339,18 @@ mod win_job {
     }
 }
 
-fn validate_navigation_url(url: &str) -> Result<(), BrowserError> {
+/// Validates a browser navigation URL with strict default SSRF protection (blocking cloud
+/// metadata, private LAN ranges, and loopback addresses).
+pub fn validate_navigation_url(url: &str) -> Result<(), BrowserError> {
+    validate_navigation_url_with_policy(url, false)
+}
+
+/// Validates a browser navigation URL with SSRF protection, optionally permitting explicit
+/// localhost dev servers (`localhost`, `127.0.0.1`, `[::1]`) when `allow_localhost` is `true`.
+pub fn validate_navigation_url_with_policy(
+    url: &str,
+    allow_localhost: bool,
+) -> Result<(), BrowserError> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err(BrowserError::InvalidInput(
@@ -1334,13 +1361,242 @@ fn validate_navigation_url(url: &str) -> Result<(), BrowserError> {
         return Ok(());
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
+    let (default_port, after_scheme) = if let Some(rest) = lower.strip_prefix("http://") {
+        (
+            80u16,
+            &trimmed[7..trimmed.len() - (lower.len() - 7 - rest.len())],
+        )
+    } else if let Some(rest) = lower.strip_prefix("https://") {
+        (
+            443u16,
+            &trimmed[8..trimmed.len() - (lower.len() - 8 - rest.len())],
+        )
+    } else {
+        return Err(BrowserError::InvalidInput(format!(
+            "unsupported navigation URL scheme (only http://, https://, and about:blank are allowed): {}",
+            redact_url(trimmed)
+        )));
+    };
+
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() {
+        return Err(BrowserError::InvalidInput(
+            "navigation url must include a host".to_owned(),
+        ));
+    }
+    let host_port = if let Some((_, hp)) = authority.rsplit_once('@') {
+        hp
+    } else {
+        authority
+    };
+    let (host, port) = split_host_port(host_port, default_port)?;
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() {
+        return Err(BrowserError::InvalidInput(
+            "navigation url host must not be empty".to_owned(),
+        ));
+    }
+
+    if host_lower == "metadata.google.internal"
+        || host_lower.ends_with(".internal")
+        || host_lower.ends_with(".local")
+    {
+        return Err(BrowserError::InvalidInput(format!(
+            "SSRF protection blocked internal navigation host `{}`",
+            redact_url(trimmed)
+        )));
+    }
+
+    let is_localhost_name = host_lower == "localhost" || host_lower.ends_with(".localhost");
+    if is_localhost_name {
+        if allow_localhost && host_lower == "localhost" {
+            return Ok(());
+        }
+        return Err(BrowserError::InvalidInput(format!(
+            "SSRF protection blocked loopback navigation host `{}`",
+            redact_url(trimmed)
+        )));
+    }
+
+    if let Some(ip) = parse_ip_or_obfuscated_ipv4(&host_lower) {
+        check_browser_ip_allowed(&ip, allow_localhost, trimmed)?;
         return Ok(());
     }
-    Err(BrowserError::InvalidInput(format!(
-        "unsupported navigation URL scheme (only http://, https://, and about:blank are allowed): {}",
-        redact_url(trimmed)
-    )))
+
+    // Best-effort DNS resolution check: if hostname resolves to metadata/private/loopback IPv4 or
+    // ::1/fe80:: IPv6, reject. (Skip fc00::/7 ULA on DNS results to avoid false positives from
+    // local TUN/Fake-IP DNS proxies, while still blocking fc00::/7 IP literals above.)
+    if let Ok(addrs) = (host_lower.as_str(), port).to_socket_addrs() {
+        for addr in addrs {
+            let ip = addr.ip();
+            if let IpAddr::V6(v6) = ip
+                && v6.to_ipv4_mapped().is_none()
+                && (v6.segments()[0] & 0xfe00) == 0xfc00
+            {
+                continue;
+            }
+            check_browser_ip_allowed(&ip, allow_localhost, trimmed)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn split_host_port(host_port: &str, default_port: u16) -> Result<(&str, u16), BrowserError> {
+    if host_port.starts_with('[') {
+        let Some(close) = host_port.find(']') else {
+            return Err(BrowserError::InvalidInput(
+                "unclosed IPv6 host bracket in navigation URL".to_owned(),
+            ));
+        };
+        let host = &host_port[1..close];
+        let rest = &host_port[close + 1..];
+        if rest.is_empty() {
+            return Ok((host, default_port));
+        }
+        let Some(port_str) = rest.strip_prefix(':') else {
+            return Err(BrowserError::InvalidInput(
+                "invalid IPv6 authority in navigation URL".to_owned(),
+            ));
+        };
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| BrowserError::InvalidInput("invalid port in navigation URL".to_owned()))?;
+        return Ok((host, port));
+    }
+    if let Some((h, p)) = host_port.rsplit_once(':')
+        && !h.contains(':')
+    {
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| BrowserError::InvalidInput("invalid port in navigation URL".to_owned()))?;
+        return Ok((h, port));
+    }
+    Ok((host_port, default_port))
+}
+
+fn parse_ip_or_obfuscated_ipv4(host: &str) -> Option<IpAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    // Single-integer IPv4 (decimal `2852039166` or hex `0xa9fea9fe` or octal `025177524776`).
+    if let Some(val) = parse_ip_number(host)
+        && let Ok(v32) = u32::try_from(val)
+    {
+        return Some(IpAddr::V4(Ipv4Addr::from(v32)));
+    }
+    // Dotted IPv4 with hex/octal octets (e.g. `0177.0.0.1` or `0x7f.0.0.1`).
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() == 4
+        && let (Some(a), Some(b), Some(c), Some(d)) = (
+            parse_ip_number(parts[0]).and_then(|v| u8::try_from(v).ok()),
+            parse_ip_number(parts[1]).and_then(|v| u8::try_from(v).ok()),
+            parse_ip_number(parts[2]).and_then(|v| u8::try_from(v).ok()),
+            parse_ip_number(parts[3]).and_then(|v| u8::try_from(v).ok()),
+        )
+    {
+        return Some(IpAddr::V4(Ipv4Addr::new(a, b, c, d)));
+    }
+    None
+}
+
+fn parse_ip_number(token: &str) -> Option<u64> {
+    if token.is_empty() {
+        return None;
+    }
+    if let Some(hex) = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))
+    {
+        if hex.is_empty() {
+            return None;
+        }
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    if token.len() > 1
+        && token.starts_with('0')
+        && token.bytes().all(|b| (b'0'..=b'7').contains(&b))
+    {
+        return u64::from_str_radix(&token[1..], 8).ok();
+    }
+    if token.bytes().all(|b| b.is_ascii_digit()) {
+        return token.parse::<u64>().ok();
+    }
+    None
+}
+
+fn check_browser_ip_allowed(
+    ip: &IpAddr,
+    allow_localhost: bool,
+    raw_url: &str,
+) -> Result<(), BrowserError> {
+    match ip {
+        IpAddr::V4(v4) => check_browser_ipv4_allowed(*v4, allow_localhost, raw_url),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return check_browser_ipv4_allowed(mapped, allow_localhost, raw_url);
+            }
+            let segs = v6.segments();
+            if *v6 == Ipv6Addr::LOCALHOST {
+                if allow_localhost {
+                    return Ok(());
+                }
+                return Err(BrowserError::InvalidInput(format!(
+                    "SSRF protection blocked loopback IPv6 `{}`",
+                    redact_url(raw_url)
+                )));
+            }
+            if v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xfe00) == 0xfc00
+            {
+                return Err(BrowserError::InvalidInput(format!(
+                    "SSRF protection blocked private/link-local IPv6 `{}`",
+                    redact_url(raw_url)
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_browser_ipv4_allowed(
+    v4: Ipv4Addr,
+    allow_localhost: bool,
+    raw_url: &str,
+) -> Result<(), BrowserError> {
+    let octets = v4.octets();
+    // Always block cloud metadata & link-local (169.254.0.0/16), unspecified (0.0.0.0/8),
+    // private LANs (10/8, 172.16/12, 192.168/16), CGNAT (100.64/10), multicast/broadcast (>=224).
+    if v4.is_link_local()
+        || v4.is_private()
+        || v4.is_unspecified()
+        || octets[0] == 0
+        || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        || v4.is_multicast()
+        || v4.is_broadcast()
+    {
+        return Err(BrowserError::InvalidInput(format!(
+            "SSRF protection blocked private/metadata address `{}`",
+            redact_url(raw_url)
+        )));
+    }
+    if v4.is_loopback() {
+        // When localhost opt-in is active, allow only canonical 127.0.0.1; block non-127.0.0.1
+        // loopback probing (e.g. 127.0.0.2, 127.1.2.3) and block all loopback when disabled.
+        if allow_localhost && v4 == Ipv4Addr::LOCALHOST {
+            return Ok(());
+        }
+        return Err(BrowserError::InvalidInput(format!(
+            "SSRF protection blocked loopback address `{}`",
+            redact_url(raw_url)
+        )));
+    }
+    Ok(())
 }
 
 fn navigate_session(

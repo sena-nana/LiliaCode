@@ -10,6 +10,7 @@ pub mod memory_service;
 pub mod mode;
 pub mod permission_mode;
 pub mod plan_mode;
+pub mod pricing;
 pub mod profile_store;
 pub mod provider_config;
 pub mod remote_bridge;
@@ -35,16 +36,17 @@ pub use attachments::{
 };
 pub use automation_service::{
     AutomationExecutionOutcome, AutomationExecutionOutput, AutomationRunRecord, AutomationService,
-    AutomationSpec, SaveAutomationInput,
+    AutomationSpec, CronSchedule, SaveAutomationInput, next_cron_run_after_ms, validate_cron_expr,
 };
 pub use checkpoint::{
-    CHECKPOINTS_DIR_NAME, CheckpointRestoreResult, PreTurnFileState, WorkspaceCheckpointStore,
+    CHECKPOINTS_DIR_NAME, CheckpointFileAction, CheckpointFilePreview, CheckpointRestorePreview,
+    CheckpointRestoreResult, PreTurnFileState, WorkspaceCheckpointStore,
     WorkspaceCheckpointSummary,
 };
 pub use compact::{
     COMPACTION_MESSAGE_NAME, COMPACTION_PROVIDER_ID, ContextCompactionOptions,
-    ContextCompactionReport, build_deterministic_summary, build_model_compaction_prompt,
-    estimate_messages_tokens,
+    ContextCompactionReport, DEFAULT_MODEL_COMPACTION_INPUT_CHARS, build_deterministic_summary,
+    build_model_compaction_prompt, build_model_compaction_prompt_bounded, estimate_messages_tokens,
 };
 pub use context_cache::{ContextSegment, ContextSegmentTier, LiliaContextPrefixOrder};
 pub use domain_views::{
@@ -52,7 +54,8 @@ pub use domain_views::{
 };
 pub use engine::{
     DEFAULT_MAX_WORKSPACE_READ_BYTES, DEFAULT_TURN_TIMEOUT_SECS, LiliaAgentEngine,
-    LiliaAgentEngineConfig, LiliaProviderConfig, LiveTerminalChunk, SessionStreamHandle,
+    LiliaAgentEngineConfig, LiliaProviderConfig, LiveTerminalChunk, ReasoningEffort,
+    SessionStreamHandle, TaskModelOverridesState, TaskModelSettingsRegistry,
     TerminalStreamSubscription,
 };
 pub use lilia_contracts::{
@@ -69,15 +72,17 @@ pub use lilia_plugin_browser::{
     map_surface_uv_to_viewport, redact_url,
 };
 pub use lilia_plugin_coding::{
-    DiffFile, DiffHunk, DiffLine, GitBranchInfo, GitCommitResult, GitDiffResult, GitStatusSnapshot,
-    GitWorktreeCreated, LspDiagnostic, LspFileDiagnostics, LspHoverResult, LspLocation, LspManager,
-    LspPosition, LspRange, LspServerConfig, SymbolEntry, SymbolKind, WorktreeInfo,
+    DiffFile, DiffHunk, DiffLine, GitBranchInfo, GitCommitResult, GitDiffResult, GitLogEntry,
+    GitStashEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, LspDiagnostic,
+    LspFileDiagnostics, LspHoverResult, LspLocation, LspManager, LspPosition, LspRange,
+    LspServerConfig, SymbolEntry, SymbolKind, WorktreeInfo,
 };
 pub use lilia_plugin_creator::{
-    CreatorPluginRuntime, LoadedPluginSnapshot, PluginReloadReceipt, PluginValidationReport,
-    ProcessConformanceReport, ProcessHandshakeResult, ReloadOptions, RuntimeIntrospection,
-    RuntimeScopeSummary, ScaffoldPluginRequest, ScaffoldPluginResult, UserPluginEntrypoint,
-    UserPluginKind, UserPluginManifest, UserPluginSummary, UserPluginToolSpec, ValidationOptions,
+    CreatorPluginRuntime, LoadedPluginSnapshot, PluginDeleteReceipt, PluginReloadReceipt,
+    PluginUnloadReceipt, PluginValidationReport, ProcessConformanceReport, ProcessHandshakeResult,
+    ReloadOptions, RuntimeIntrospection, RuntimeScopeSummary, ScaffoldPluginRequest,
+    ScaffoldPluginResult, UserPluginEntrypoint, UserPluginKind, UserPluginManifest,
+    UserPluginSummary, UserPluginToolSpec, ValidationOptions,
 };
 pub use lilia_plugin_extensions::{
     DEFAULT_HOOK_TIMEOUT_MS, ExtensionsError, HookCommandDecision, HookConfigStore,
@@ -87,8 +92,8 @@ pub use lilia_plugin_extensions::{
 };
 pub use lilia_plugin_mcp::{
     McpConfigScope, McpConfigStore, McpCredentialResolver, McpError, McpManager, McpServerConfig,
-    McpServerStatus, McpTransportConfig, TOOL_GET_PROMPT, TOOL_READ_RESOURCE,
-    delete_server_auth_token, read_server_auth_token, store_server_auth_token,
+    McpServerStatus, McpTransportConfig, TOOL_GET_PROMPT, TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES,
+    TOOL_READ_RESOURCE, delete_server_auth_token, read_server_auth_token, store_server_auth_token,
 };
 pub use lilia_plugin_ptc::{
     PtcCallSpec, PtcExecutionInput, PtcExecutionResult, PtcHookDecision, PtcProgram,
@@ -102,15 +107,19 @@ pub use lilia_plugin_remote::{
 };
 pub use lilia_plugin_terminal::{
     DEFAULT_PTY_SCROLLBACK_BYTES, PtyOutputChunk, PtyOutputSubscription, PtySessionInfo,
-    PtySessionManager, TerminalCancelToken, TerminalError, TerminalExecOutput,
+    PtySessionManager, ShellPreset, TerminalCancelToken, TerminalError, TerminalExecOutput,
     TerminalExecutionTracker, TerminalStreamChunk, TerminalStreamKind, TerminalStreamListener,
+    list_available_shells,
 };
 pub use lilia_plugin_web::{
     WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME, WebError, WebPluginConfig, WebSearchConfig,
     WebSearchHit, WebSearchProviderKind, delete_search_api_key, load_web_search_config,
     read_search_api_key, save_web_search_config, store_search_api_key,
 };
-pub use lilia_plugin_workspace::WorkspaceSandbox;
+pub use lilia_plugin_workspace::{
+    WorkspaceSandbox, WorkspaceSearchContextLine, WorkspaceSearchMatch, WorkspaceSearchOptions,
+    WorkspaceSearchResult, WorkspaceSkippedFile,
+};
 pub use lilia_storage::{
     LegacyImportCounts, LegacyImportPreview, LegacyImportReport, MigrationRunRecord,
 };
@@ -134,12 +143,17 @@ pub use mutsuki_agent_contracts::{
 pub use mutsuki_runtime_contracts::{
     ResourceAccess, ResourceId, ResourceLifetime, ResourceSealState, ResourceSemantic,
 };
-pub use permission_mode::PermissionModeRegistry;
+pub use permission_mode::{
+    LiliaPermissionMode, PermissionModeRegistry, PermissionRule, PermissionRuleAction,
+};
 pub use plan_mode::{
     PLAN_MODE_SYSTEM_RULE, PLAN_PROFILE_SUFFIX, PlanModeRegistry, PlanSubmission,
     PlanSubmissionStep, SUBMIT_PLAN_TOOL_NAME, approve_plan_resolution, base_profile_id_for,
     parse_plan_submission, plan_profile_id_for, reject_plan_with_feedback_resolution,
     resolution_approves_plan, submit_plan_tool_descriptor,
+};
+pub use pricing::{
+    ModelPricingSpec, effective_context_window, estimate_usage_cost_usd, lookup_model_spec,
 };
 pub use profile_store::{
     NamedCustomProfile, custom_profile_path, delete_custom_profile, list_custom_profiles,
@@ -147,13 +161,14 @@ pub use profile_store::{
     profiles_dir, save_custom_profile, save_profile_spec, validate_custom_profile_name,
 };
 pub use provider_config::{
-    CREDENTIAL_SERVICE, DetectedEnvProvider, KeychainCredentialBroker, LiliaProviderProfile,
-    PROVIDERS_FILE_NAME, ProviderConnectionTestResult, default_credential_key_for_provider,
-    delete_provider_profile, delete_provider_secret, detect_env_providers, has_provider_credential,
+    CREDENTIAL_SERVICE, DetectedEnvProvider, KeychainCredentialBroker, LiliaProviderPreset,
+    LiliaProviderProfile, PROVIDERS_FILE_NAME, ProviderConnectionTestResult,
+    builtin_provider_presets, default_credential_key_for_provider, delete_provider_profile,
+    delete_provider_secret, detect_env_providers, has_provider_credential,
     is_local_keyless_endpoint, list_provider_models, load_provider_profiles,
     parse_models_response_json, profile_to_provider_config, providers_file_path,
-    resolve_provider_credential, save_provider_profile, set_default_provider_profile,
-    store_provider_secret, test_provider_connection,
+    rename_provider_profile, resolve_provider_credential, save_provider_profile,
+    set_default_provider_profile, store_provider_secret, test_provider_connection,
 };
 pub use remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer};
 pub use runtime::{
@@ -165,7 +180,8 @@ pub use subagent::{
     SUBAGENT_SPAWN_TOOL_NAME, SUBAGENT_TOOL_PROTOCOL, SessionWorkspaceOverrides,
     SubagentExecutionMode, SubagentExecutionResult, SubagentManager, SubagentNode, SubagentRecord,
     SubagentRunOutcome, SubagentSpawnRequest, SubagentTaskSpec, SubagentTranscriptEntry,
-    intersect_delegation_policy, project_subagent_tree,
+    SubagentWorktreeDiff, SubagentWorktreeMergeResult, intersect_delegation_policy,
+    project_subagent_tree,
 };
 pub use task_bridge::{LiliaTaskBridge, PreparedTaskTurn};
 pub use terminal::{

@@ -387,12 +387,12 @@ impl Session {
     }
 
     pub fn send(&self, payload: &AgentDebugRequest) -> Result<AgentDebugResponse> {
-        let encoded = serde_json::to_value(payload)
-            .map_err(|error| XtaskError::failure("agent_debug_serialize_failed", error.to_string()))?;
+        let encoded = serde_json::to_value(payload).map_err(|error| {
+            XtaskError::failure("agent_debug_serialize_failed", error.to_string())
+        })?;
         let raw = self.request(&encoded)?;
-        serde_json::from_value(raw).map_err(|error| {
-            XtaskError::failure("agent_debug_response_invalid", error.to_string())
-        })
+        serde_json::from_value(raw)
+            .map_err(|error| XtaskError::failure("agent_debug_response_invalid", error.to_string()))
     }
 
     pub fn pid(&self) -> u32 {
@@ -580,7 +580,10 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
         } else {
             ui_click(&session, &tab_target)?
         };
-        let active_tab = reply.observation.as_ref().map(|obs| obs.active_tab.as_str());
+        let active_tab = reply
+            .observation
+            .as_ref()
+            .map(|obs| obs.active_tab.as_str());
         if active_tab != Some(tab) {
             return Err(XtaskError::failure(
                 "agent_debug_tab_mismatch",
@@ -841,10 +844,7 @@ fn set_theme(session: &Session, theme: &str) -> Result<AgentDebugResponse> {
         theme: theme.to_owned(),
     })?;
     require_ok(&response, &format!("set-theme {theme}"))?;
-    let actual = response
-        .observation
-        .as_ref()
-        .map(|obs| obs.theme.as_str());
+    let actual = response.observation.as_ref().map(|obs| obs.theme.as_str());
     if actual != Some(theme) {
         return Err(XtaskError::failure(
             "agent_debug_theme_mismatch",
@@ -888,10 +888,7 @@ fn ui_input(session: &Session, target: &str, text: &str) -> Result<AgentDebugRes
     Ok(response)
 }
 
-pub(crate) fn assert_snapshot_contains(
-    snapshot: &AgentDebugUiSnapshot,
-    target_id: &str,
-) -> Result {
+pub(crate) fn assert_snapshot_contains(snapshot: &AgentDebugUiSnapshot, target_id: &str) -> Result {
     let found = snapshot.targets.iter().any(|entry| entry.id == target_id);
     if !found {
         return Err(XtaskError::failure(

@@ -13,6 +13,7 @@ use crate::error::McpError;
 /// OS keyring service identity matching LiliaCode's canonical credential namespace.
 pub const CREDENTIAL_SERVICE: &str = DEFAULT_CREDENTIAL_SERVICE;
 pub const MCP_CONFIG_FILE_NAME: &str = "mcp.json";
+pub const WORKSPACE_MCP_CONFIG_FILE_NAME: &str = ".mcp.json";
 pub const DEFAULT_MCP_TIMEOUT_MS: u64 = 30_000;
 
 /// Resolution boundary for MCP configuration files.
@@ -120,6 +121,8 @@ pub struct McpServerConfig {
     pub requires_approval: bool,
     #[serde(default = "default_global_scope")]
     pub scope: McpConfigScope,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub legacy_sse: bool,
 }
 
 impl McpServerConfig {
@@ -136,6 +139,7 @@ impl McpServerConfig {
             timeout_ms: DEFAULT_MCP_TIMEOUT_MS,
             requires_approval: true,
             scope: McpConfigScope::Global,
+            legacy_sse: false,
         }
     }
 
@@ -153,7 +157,43 @@ impl McpServerConfig {
             timeout_ms: DEFAULT_MCP_TIMEOUT_MS,
             requires_approval: true,
             scope: McpConfigScope::Global,
+            legacy_sse: false,
         }
+    }
+
+    pub fn sse(name: impl Into<String>, url: impl Into<String>) -> Self {
+        Self::http(name, url).with_legacy_sse(true)
+    }
+
+    pub fn with_legacy_sse(mut self, legacy_sse: bool) -> Self {
+        self.legacy_sse = legacy_sse;
+        self
+    }
+
+    /// Returns a copy with `${ENV_VAR}` and `${ENV_VAR:-default}` expanded across
+    /// command, args, env values, URL, and HTTP headers.
+    pub fn with_expanded_env(&self) -> Self {
+        let mut cloned = self.clone();
+        match &mut cloned.transport {
+            McpTransportConfig::Stdio {
+                command, args, env, ..
+            } => {
+                *command = expand_env_vars(command);
+                for arg in args {
+                    *arg = expand_env_vars(arg);
+                }
+                for val in env.values_mut() {
+                    *val = expand_env_vars(val);
+                }
+            }
+            McpTransportConfig::Http { url, headers, .. } => {
+                *url = expand_env_vars(url);
+                for val in headers.values_mut() {
+                    *val = expand_env_vars(val);
+                }
+            }
+        }
+        cloned
     }
 
     pub fn normalized(mut self) -> Result<Self, McpError> {
@@ -281,7 +321,7 @@ impl McpServerDiskEntry {
                 auth_header,
                 auth_scheme,
             } => Self {
-                transport: Some("http".to_owned()),
+                transport: Some(if config.legacy_sse { "sse" } else { "http" }.to_owned()),
                 command: None,
                 args: Vec::new(),
                 env: BTreeMap::new(),
@@ -303,19 +343,28 @@ impl McpServerDiskEntry {
             .transport
             .as_deref()
             .map(|t| t.trim().to_ascii_lowercase());
+        let is_legacy_sse = matches!(inferred.as_deref(), Some("sse"));
         let transport = match inferred.as_deref() {
             Some("stdio") | None if self.command.is_some() => McpTransportConfig::Stdio {
-                command: self.command.unwrap_or_default(),
-                args: self.args,
-                env: self.env,
+                command: expand_env_vars(&self.command.unwrap_or_default()),
+                args: self.args.into_iter().map(|a| expand_env_vars(&a)).collect(),
+                env: self
+                    .env
+                    .into_iter()
+                    .map(|(k, v)| (k, expand_env_vars(&v)))
+                    .collect(),
                 cwd: self.cwd,
             },
             Some("http" | "sse" | "streamable_http" | "streamable-http") | None
                 if self.url.is_some() =>
             {
                 McpTransportConfig::Http {
-                    url: self.url.unwrap_or_default(),
-                    headers: self.headers,
+                    url: expand_env_vars(&self.url.unwrap_or_default()),
+                    headers: self
+                        .headers
+                        .into_iter()
+                        .map(|(k, v)| (k, expand_env_vars(&v)))
+                        .collect(),
                     auth_credential_key: self.auth_credential_key,
                     auth_header: self.auth_header,
                     auth_scheme: self.auth_scheme,
@@ -339,6 +388,7 @@ impl McpServerDiskEntry {
             timeout_ms: self.timeout_ms,
             requires_approval: self.requires_approval,
             scope,
+            legacy_sse: is_legacy_sse,
         }
         .normalized()
     }
@@ -388,6 +438,13 @@ impl McpConfigStore {
             .map(|root| root.join(".lilia").join(MCP_CONFIG_FILE_NAME))
     }
 
+    /// Standard workspace-root `.mcp.json` path (`<workspace>/.mcp.json`).
+    pub fn workspace_mcp_json_path(&self) -> Option<PathBuf> {
+        self.workspace_root
+            .as_ref()
+            .map(|root| root.join(WORKSPACE_MCP_CONFIG_FILE_NAME))
+    }
+
     pub fn path_for_scope(&self, scope: McpConfigScope) -> Result<PathBuf, McpError> {
         match scope {
             McpConfigScope::Global => Ok(self.global_config_path()),
@@ -399,7 +456,8 @@ impl McpConfigStore {
         }
     }
 
-    /// Loads global config and overlays project config entries cleanly by server name.
+    /// Loads global config and overlays `<workspace>/.mcp.json` and `<workspace>/.lilia/mcp.json`
+    /// cleanly by server name.
     pub fn load_merged(&self) -> Result<Vec<McpServerConfig>, McpError> {
         let mut merged = BTreeMap::new();
         for server in self.load_scope(McpConfigScope::Global)? {
@@ -413,15 +471,27 @@ impl McpConfigStore {
         Ok(merged.into_values().collect())
     }
 
-    /// Loads servers defined strictly in the given scope.
+    /// Loads servers defined strictly in the given scope (for `Project`, merges `<workspace>/.mcp.json`
+    /// beneath `<workspace>/.lilia/mcp.json`).
     pub fn load_scope(&self, scope: McpConfigScope) -> Result<Vec<McpServerConfig>, McpError> {
+        let mut merged = BTreeMap::new();
+        if scope == McpConfigScope::Project
+            && let Some(ws_mcp_json) = self.workspace_mcp_json_path()
+            && ws_mcp_json.exists()
+        {
+            let file = read_config_file(&ws_mcp_json)?;
+            for (name, entry) in file.mcp_servers {
+                let cfg = entry.into_config(name, scope)?;
+                merged.insert(cfg.name.clone(), cfg);
+            }
+        }
         let path = self.path_for_scope(scope)?;
         let file = read_config_file(&path)?;
-        let mut servers = Vec::with_capacity(file.mcp_servers.len());
         for (name, entry) in file.mcp_servers {
-            servers.push(entry.into_config(name, scope)?);
+            let cfg = entry.into_config(name, scope)?;
+            merged.insert(cfg.name.clone(), cfg);
         }
-        Ok(servers)
+        Ok(merged.into_values().collect())
     }
 
     /// Adds or updates a server entry in the specified scope and returns the updated merged list.
@@ -532,6 +602,48 @@ fn validate_credential_key(key: &str) -> Result<(), McpError> {
         ));
     }
     Ok(())
+}
+
+/// Expands `${VAR}` and `${VAR:-default}` references using the current process environment.
+pub fn expand_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(idx) = rest.find("${") {
+        out.push_str(&rest[..idx]);
+        let after_open = &rest[idx + 2..];
+        let Some(close_rel) = after_open.find('}') else {
+            out.push_str(&rest[idx..]);
+            return out;
+        };
+        let expr = &after_open[..close_rel];
+        let (var_name, default_val) = match expr.split_once(":-") {
+            Some((name, def)) => (name.trim(), Some(def)),
+            None => (expr.trim(), None),
+        };
+        if var_name.is_empty()
+            || !var_name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            out.push_str(&rest[idx..idx + 2 + close_rel + 1]);
+        } else {
+            match std::env::var(var_name) {
+                Ok(val) if !val.is_empty() || default_val.is_none() => out.push_str(&val),
+                _ => {
+                    if let Some(def) = default_val {
+                        out.push_str(def);
+                    }
+                }
+            }
+        }
+        rest = &after_open[close_rel + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 const fn default_true() -> bool {

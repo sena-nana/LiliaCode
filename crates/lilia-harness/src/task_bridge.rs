@@ -5,12 +5,14 @@ use lilia_contracts::{
     AgentSessionBinding, AgentSessionRef, BindingId, ExpectedRevision, ProductEntity,
     ProductRevision, ProductTask, ProductTaskStatus, Project, ProjectId, TaskId,
 };
+use lilia_plugin_extensions::HookDecisionKind;
 use lilia_storage::ProductRepository;
 use mutsuki_agent_contracts::{
     AGENT_MESSAGE_CONTEXT_INJECTIONS_META, AgentContentPart, AgentEvent, AgentEventEnvelope,
     AgentEventMeta, AgentMessage, AgentPermissionMode, AgentRole, AgentRunRequest, AgentRunResult,
-    AgentRunStatus, AgentSession, ApprovalDenialPolicy, InteractionRequest, InteractionResolution,
-    PermissionDecision, PermissionDecisionKind, PermissionRequest,
+    AgentRunStatus, AgentSession, AgentToolListRequest, ApprovalDenialPolicy,
+    ContextInjectionPlacement, ContextProvenance, InteractionRequest, InteractionResolution,
+    PermissionDecision, PermissionDecisionKind, PermissionRequest, ToolSideEffect,
 };
 
 const DEFAULT_CODING_MAX_STEPS: u32 = 24;
@@ -21,15 +23,24 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::HarnessError;
-use crate::checkpoint::{CheckpointRestoreResult, WorkspaceCheckpointSummary};
+use crate::checkpoint::{
+    CheckpointRestorePreview, CheckpointRestoreResult, WorkspaceCheckpointSummary,
+};
 use crate::compact::{
     ContextCompactionOptions, ContextCompactionReport, build_compacted_events,
     build_compaction_summary_message, build_deterministic_summary, build_model_compaction_prompt,
     estimate_messages_tokens, partition_session_for_compaction,
 };
-use crate::engine::LiliaAgentEngine;
+use crate::engine::{LiliaAgentEngine, ReasoningEffort};
+use crate::permission_mode::{
+    LiliaPermissionMode, PermissionRuleAction, extract_command_and_path_from_args,
+    is_safe_bypass_command,
+};
 use crate::plan_mode::{plan_profile_id_for, resolution_approves_plan};
-use crate::subagent::{SubagentExecutionResult, SubagentNode, SubagentSpawnRequest};
+use crate::subagent::{
+    SubagentExecutionResult, SubagentNode, SubagentSpawnRequest, SubagentWorktreeDiff,
+    SubagentWorktreeMergeResult,
+};
 use crate::trajectory::LiliaTrajectoryView;
 
 /// Result of phase 1 of a two-phase regenerate or edit-and-resend turn.
@@ -86,11 +97,39 @@ impl<'a> LiliaTaskBridge<'a> {
         }
     }
 
+    /// Permission mode passed into Mutsuki's `AgentLoop`: routes `AutoEdit`/`Bypass`
+    /// through `Ask` + `auto_resolve_session_allowed_approvals` so durable rules and
+    /// safe-bypass policies apply uniformly without hitting Mutsuki's `Full` event-queue gap.
+    fn effective_mutsuki_permission_mode_for_task(&self, task_id: &TaskId) -> AgentPermissionMode {
+        match self.effective_permission_mode_for_task(task_id) {
+            AgentPermissionMode::ReadOnly => AgentPermissionMode::ReadOnly,
+            AgentPermissionMode::Ask | AgentPermissionMode::Full => AgentPermissionMode::Ask,
+        }
+    }
+
+    pub fn effective_lilia_permission_mode_for_task(
+        &self,
+        task_id: &TaskId,
+    ) -> LiliaPermissionMode {
+        if self.is_task_plan_mode(task_id) {
+            LiliaPermissionMode::ReadOnly
+        } else {
+            self.task_lilia_permission_mode(task_id)
+        }
+    }
+
     pub fn task_permission_mode(&self, task_id: &TaskId) -> AgentPermissionMode {
         self.engine
             .permission_modes()
             .mode_for(task_id)
             .unwrap_or(self.default_permission_mode)
+    }
+
+    pub fn task_lilia_permission_mode(&self, task_id: &TaskId) -> LiliaPermissionMode {
+        self.engine
+            .permission_modes()
+            .lilia_mode_for(task_id)
+            .unwrap_or_else(|| LiliaPermissionMode::from_agent_mode(self.default_permission_mode))
     }
 
     pub fn set_task_permission_mode(
@@ -100,6 +139,54 @@ impl<'a> LiliaTaskBridge<'a> {
     ) -> Result<(), HarnessError> {
         let _ = self.product_store.get_task(task_id)?;
         self.engine.permission_modes().set_mode(task_id, mode)
+    }
+
+    pub fn set_task_lilia_permission_mode(
+        &self,
+        task_id: &TaskId,
+        mode: LiliaPermissionMode,
+    ) -> Result<(), HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        self.engine.permission_modes().set_lilia_mode(task_id, mode)
+    }
+
+    pub fn task_model_override(&self, task_id: &TaskId) -> Option<String> {
+        self.engine
+            .task_overrides()
+            .model_override(task_id.as_str())
+    }
+
+    pub fn set_task_model_override(
+        &self,
+        task_id: &TaskId,
+        model: Option<&str>,
+    ) -> Result<(), HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        self.engine
+            .task_overrides()
+            .set_model_override(task_id.as_str(), model)
+    }
+
+    pub fn task_reasoning_effort(&self, task_id: &TaskId) -> ReasoningEffort {
+        self.engine
+            .task_overrides()
+            .reasoning_effort(task_id.as_str())
+    }
+
+    pub fn set_task_reasoning_effort(
+        &self,
+        task_id: &TaskId,
+        effort: ReasoningEffort,
+    ) -> Result<(), HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        self.engine
+            .task_overrides()
+            .set_reasoning_effort(task_id.as_str(), effort)
+    }
+
+    fn effective_model_for_task(&self, task_id: &TaskId, profile_id: &str) -> Option<String> {
+        self.task_model_override(task_id)
+            .or_else(|| self.engine.effective_model_for_profile(profile_id))
     }
 
     pub fn allow_tool_for_session(
@@ -283,6 +370,9 @@ impl<'a> LiliaTaskBridge<'a> {
                 session = updated;
             }
         }
+        if let Some(updated) = self.fire_session_start_hooks(&session.session_id, task_id)? {
+            session = updated;
+        }
         let binding = AgentSessionBinding {
             binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
             task_id: task.id.clone(),
@@ -292,29 +382,200 @@ impl<'a> LiliaTaskBridge<'a> {
             revision: ProductRevision::INITIAL,
         };
         self.product_store.record_binding(binding)?;
-        self.fire_session_start_hooks(&session.session_id, task_id);
         Ok(session)
     }
 
-    fn fire_session_start_hooks(&self, session_id: &str, task_id: &TaskId) {
+    fn record_hook_notices_in_session(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        event_label: &str,
+        notices: Vec<String>,
+    ) -> Result<Option<AgentSession>, HarnessError> {
+        let cleaned = normalize_hook_notices(notices);
+        if cleaned.is_empty() {
+            return Ok(None);
+        }
+        let session = self.engine.get_session(session_id)?;
+        let mut seq = session.next_event_sequence;
+        let mut messages = Vec::with_capacity(cleaned.len());
+        let mut events = Vec::with_capacity(cleaned.len());
+        for text in cleaned {
+            seq = seq.saturating_add(1);
+            messages.push(AgentMessage::system(text.clone()));
+            events.push(AgentEventEnvelope {
+                session_id: session_id.to_owned(),
+                sequence: seq,
+                meta: AgentEventMeta::new(
+                    format!("hook:{event_label}:{}", Uuid::new_v4()),
+                    "lilia.hooks",
+                )
+                .with_turn(turn_id.to_owned()),
+                event: AgentEvent::ContextInjected {
+                    turn_id: turn_id.to_owned(),
+                    text,
+                    provenance: ContextProvenance::new(
+                        "lilia.hooks",
+                        "hook",
+                        event_label,
+                        event_label,
+                    ),
+                    placement: ContextInjectionPlacement::Prefix,
+                },
+            });
+        }
+        self.engine
+            .append_session_history(session_id, messages, events, false)
+            .map(Some)
+    }
+
+    fn fire_session_start_hooks(
+        &self,
+        session_id: &str,
+        task_id: &TaskId,
+    ) -> Result<Option<AgentSession>, HarnessError> {
         let ws = self.engine.resolve_effective_workspace(Some(session_id));
-        if let Ok(hooks) = self.engine.hook_engine(ws.as_deref()) {
-            let _ = hooks.run_session_start(
-                session_id,
-                serde_json::json!({ "task_id": task_id.as_str() }),
-            );
+        let hooks = self.engine.hook_engine(ws.as_deref())?;
+        let outcome = hooks.run_session_start(
+            session_id,
+            serde_json::json!({ "task_id": task_id.as_str() }),
+        )?;
+        let mut notices = normalize_hook_notices(outcome.injected_messages);
+        match outcome.decision {
+            HookDecisionKind::Deny => Err(HarnessError::Agent(format_hook_denial_reason(
+                outcome.reason,
+                &notices,
+                "session_start denied by lifecycle hook",
+            ))),
+            HookDecisionKind::Ask => Err(HarnessError::Agent(format_hook_denial_reason(
+                outcome.reason,
+                &notices,
+                "session_start hook requires approval",
+            ))),
+            HookDecisionKind::Allow => {
+                if let Some(reason) = outcome
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    && !notices.iter().any(|n| n == reason)
+                {
+                    notices.push(reason.to_owned());
+                }
+                self.record_hook_notices_in_session(
+                    session_id,
+                    "session-start",
+                    "SessionStart",
+                    notices,
+                )
+            }
         }
     }
 
-    fn fire_turn_end_hooks(&self, session_id: &str, turn_id: &str, status: &AgentRunStatus) {
+    fn fire_turn_end_hooks(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        status: &AgentRunStatus,
+    ) -> Result<Vec<String>, HarnessError> {
         let ws = self.engine.resolve_effective_workspace(Some(session_id));
-        if let Ok(hooks) = self.engine.hook_engine(ws.as_deref()) {
-            let _ = hooks.run_turn_end(
-                session_id,
-                turn_id,
-                serde_json::json!({ "status": format!("{status:?}") }),
-            );
+        let hooks = match self.engine.hook_engine(ws.as_deref()) {
+            Ok(engine) => engine,
+            Err(err) => {
+                let _ = self.record_hook_notices_in_session(
+                    session_id,
+                    turn_id,
+                    "TurnEnd",
+                    vec![format!("turn_end hook load failed: {err}")],
+                );
+                return Err(err);
+            }
+        };
+        let outcome = match hooks.run_turn_end(
+            session_id,
+            turn_id,
+            serde_json::json!({ "status": format!("{status:?}") }),
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let _ = self.record_hook_notices_in_session(
+                    session_id,
+                    turn_id,
+                    "TurnEnd",
+                    vec![format!("turn_end hook failed: {err}")],
+                );
+                return Err(HarnessError::from(err));
+            }
+        };
+        let mut notices = normalize_hook_notices(outcome.injected_messages);
+        match outcome.decision {
+            HookDecisionKind::Deny => {
+                let reason = format_hook_denial_reason(
+                    outcome.reason,
+                    &notices,
+                    "turn_end denied by lifecycle hook",
+                );
+                let _ = self.record_hook_notices_in_session(
+                    session_id,
+                    turn_id,
+                    "TurnEnd",
+                    vec![reason.clone()],
+                );
+                Err(HarnessError::Agent(reason))
+            }
+            HookDecisionKind::Ask => {
+                let reason = outcome
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or("turn_end hook requires approval")
+                    .to_owned();
+                if !notices.iter().any(|n| n == &reason) {
+                    notices.push(reason);
+                }
+                let _ = self.record_hook_notices_in_session(
+                    session_id,
+                    turn_id,
+                    "TurnEnd",
+                    notices.clone(),
+                );
+                Ok(notices)
+            }
+            HookDecisionKind::Allow => {
+                if let Some(reason) = outcome
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    && !notices.iter().any(|n| n == reason)
+                {
+                    notices.push(reason.to_owned());
+                }
+                let _ = self.record_hook_notices_in_session(
+                    session_id,
+                    turn_id,
+                    "TurnEnd",
+                    notices.clone(),
+                );
+                Ok(notices)
+            }
         }
+    }
+
+    fn apply_terminal_turn_end_hooks(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        result: &mut AgentRunResult,
+    ) -> Result<(), HarnessError> {
+        if is_terminal_run_status(&result.status) {
+            let notices = self.fire_turn_end_hooks(session_id, turn_id, &result.status)?;
+            for notice in notices {
+                result.messages.push(AgentMessage::system(notice));
+            }
+        }
+        Ok(())
     }
 
     pub fn run_task_prompt(
@@ -338,13 +599,27 @@ impl<'a> LiliaTaskBridge<'a> {
         if !prompt.trim().is_empty() {
             let _ = self.auto_title_task_if_default(task_id, prompt);
         }
-        if estimate_messages_tokens(&session.messages) >= AUTO_COMPACT_TOKEN_THRESHOLD
+        let effective_provider = self
+            .engine
+            .effective_provider_for_profile(&session.profile_id);
+        let effective_model = self.effective_model_for_task(task_id, &session.profile_id);
+        let context_window = self.engine.effective_context_window_for_provider(
+            effective_provider.as_deref(),
+            effective_model.as_deref(),
+        );
+        let dynamic_compact_threshold = ((context_window as f64) * 0.80)
+            .round()
+            .max(8_192.0)
+            .min((AUTO_COMPACT_TOKEN_THRESHOLD as f64).max((context_window as f64) * 0.80))
+            as u64;
+
+        if estimate_messages_tokens(&session.messages) >= dynamic_compact_threshold
             && let Ok(report) = self.compact_task_session_with_options(
                 task_id,
                 ContextCompactionOptions {
                     keep_recent_turns: 2,
                     max_summary_chars: 4_000,
-                    use_model_summary: false,
+                    use_model_summary: true,
                 },
             )
             && report.compacted
@@ -352,7 +627,8 @@ impl<'a> LiliaTaskBridge<'a> {
             session = self.ensure_task_session(task_id)?;
         }
 
-        let permission_mode = self.effective_permission_mode_for_task(task_id);
+        let permission_mode = self.effective_mutsuki_permission_mode_for_task(task_id);
+        let reasoning_effort = self.task_reasoning_effort(task_id);
         let mut auto_compacted_on_overflow = false;
 
         loop {
@@ -387,15 +663,20 @@ impl<'a> LiliaTaskBridge<'a> {
                     request.permission_mode = permission_mode;
                     request.approval_denial_policy = ApprovalDenialPolicy::ContinueWithToolError;
                     request.stream = true;
-                    request.provider_hint = self.engine.default_provider_id();
-                    request.model = self.engine.effective_model_for_profile(&profile_id);
+                    request.provider_hint = self.engine.effective_provider_for_profile(&profile_id);
+                    request.model = self.effective_model_for_task(task_id, &profile_id);
+                    if let Some(effort_val) = reasoning_effort.metadata_value() {
+                        request.metadata = Some(serde_json::json!({
+                            "reasoningEffort": effort_val
+                        }));
+                    }
                     request
                 },
             );
 
             match run_outcome {
                 Ok(result) => {
-                    let result = self.auto_resolve_session_allowed_approvals(
+                    let mut result = self.auto_resolve_session_allowed_approvals(
                         task_id,
                         &active_session_id,
                         &profile_id,
@@ -406,14 +687,12 @@ impl<'a> LiliaTaskBridge<'a> {
                     if result.status == AgentRunStatus::Completed {
                         self.maybe_auto_extract_memories(task_id, prompt, &result);
                     }
-                    if is_terminal_run_status(&result.status) {
-                        self.fire_turn_end_hooks(&active_session_id, &turn_id, &result.status);
-                    }
+                    self.apply_terminal_turn_end_hooks(&active_session_id, &turn_id, &mut result)?;
                     return Ok(result);
                 }
                 Err(err @ HarnessError::Cancelled { .. }) => {
                     let _ = self.sync_task_status_from_run(task_id, &AgentRunStatus::Cancelled);
-                    self.fire_turn_end_hooks(
+                    let _ = self.fire_turn_end_hooks(
                         &active_session_id,
                         &turn_id,
                         &AgentRunStatus::Cancelled,
@@ -436,7 +715,7 @@ impl<'a> LiliaTaskBridge<'a> {
                             ContextCompactionOptions {
                                 keep_recent_turns: 1,
                                 max_summary_chars: 4_000,
-                                use_model_summary: false,
+                                use_model_summary: true,
                             },
                         ) && report.compacted
                         {
@@ -445,7 +724,11 @@ impl<'a> LiliaTaskBridge<'a> {
                             continue;
                         }
                     }
-                    self.fire_turn_end_hooks(&active_session_id, &turn_id, &AgentRunStatus::Failed);
+                    let _ = self.fire_turn_end_hooks(
+                        &active_session_id,
+                        &turn_id,
+                        &AgentRunStatus::Failed,
+                    );
                     return Err(err);
                 }
             }
@@ -477,7 +760,13 @@ impl<'a> LiliaTaskBridge<'a> {
                     if attempt >= MAX_TRANSIENT_TURN_RETRIES || !is_retryable_turn_error(&err) {
                         return Err(err);
                     }
-                    let backoff = transient_retry_backoff(attempt);
+                    // Never auto-replay a turn that already committed side effects (file edits,
+                    // terminal/external commands, checkpoints) — fail loudly instead of duplicating them.
+                    if self.turn_committed_side_effects(active_session_id, pre_turn_seq, turn_id) {
+                        return Err(err);
+                    }
+                    let backoff = parse_retry_after_duration(&err.to_string())
+                        .unwrap_or_else(|| transient_retry_backoff(attempt));
                     if !self.sleep_unless_cancelled(active_session_id, initial_cancel_gen, backoff)
                     {
                         return Err(HarnessError::Cancelled {
@@ -576,41 +865,170 @@ impl<'a> LiliaTaskBridge<'a> {
         if permission_mode == AgentPermissionMode::ReadOnly {
             return Ok(result);
         }
+        let lilia_mode = self.effective_lilia_permission_mode_for_task(task_id);
+        let model_override = self.task_model_override(task_id);
+        let reasoning_effort = self.task_reasoning_effort(task_id);
+
         for _ in 0..MAX_SESSION_AUTO_APPROVAL_ROUNDS {
             if result.status != AgentRunStatus::WaitingApproval
                 || result.pending_approvals.is_empty()
             {
                 break;
             }
-            let all_allowed = result.pending_approvals.iter().all(|req| {
-                self.engine
-                    .permission_modes()
-                    .is_tool_allowed_for_session(task_id, &req.tool)
-            });
-            if !all_allowed {
-                break;
-            }
-            let resume_turn_id = result.pending_approvals[0].turn_id.clone();
-            let decisions: Vec<PermissionDecision> = result
-                .pending_approvals
-                .iter()
-                .map(|req| PermissionDecision {
+            let session_opt = self.engine.get_session(session_id).ok();
+            let mut decisions = Vec::with_capacity(result.pending_approvals.len());
+            let mut needs_interactive_prompt = false;
+
+            for req in &result.pending_approvals {
+                let (cmd, path) = session_opt
+                    .as_ref()
+                    .and_then(|sess| find_tool_call_input_in_session(sess, &req.action_id))
+                    .map(|val| extract_command_and_path_from_args(&val))
+                    .unwrap_or((None, None));
+                let rule_decision = self.engine.permission_modes().evaluate_rule(
+                    &req.tool,
+                    cmd.as_deref(),
+                    path.as_deref(),
+                );
+                let auto_kind = match rule_decision {
+                    Some(PermissionRuleAction::Deny) => Some(PermissionDecisionKind::Rejected),
+                    Some(PermissionRuleAction::Allow) => Some(PermissionDecisionKind::Approved),
+                    Some(PermissionRuleAction::Ask) => None,
+                    None => {
+                        if self
+                            .engine
+                            .permission_modes()
+                            .is_tool_allowed_for_session(task_id, &req.tool)
+                        {
+                            Some(PermissionDecisionKind::Approved)
+                        } else if lilia_mode == LiliaPermissionMode::AutoEdit {
+                            (req.side_effect == ToolSideEffect::WorkspaceWrite)
+                                .then_some(PermissionDecisionKind::Approved)
+                        } else if lilia_mode == LiliaPermissionMode::Bypass {
+                            if req.tool == "terminal.exec" {
+                                cmd.as_deref()
+                                    .is_some_and(is_safe_bypass_command)
+                                    .then_some(PermissionDecisionKind::Approved)
+                            } else {
+                                Some(PermissionDecisionKind::Approved)
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                };
+
+                let Some(decision) = auto_kind else {
+                    needs_interactive_prompt = true;
+                    break;
+                };
+                decisions.push(PermissionDecision {
                     session_id: req.session_id.clone(),
                     turn_id: req.turn_id.clone(),
                     action_id: req.action_id.clone(),
                     version: req.version,
-                    decision: PermissionDecisionKind::Approved,
-                })
-                .collect();
-            result = self.engine.resolve_approval_with_profile(
+                    decision,
+                });
+            }
+
+            if needs_interactive_prompt || decisions.is_empty() {
+                break;
+            }
+
+            let resume_turn_id = result.pending_approvals[0].turn_id.clone();
+            result = self.engine.resolve_approval_with_options(
                 session_id,
                 profile_id,
                 &resume_turn_id,
                 decisions,
                 permission_mode,
+                model_override.as_deref(),
+                reasoning_effort,
             )?;
         }
         Ok(result)
+    }
+
+    fn turn_committed_side_effects(
+        &self,
+        session_id: &str,
+        pre_turn_seq: u64,
+        turn_id: &str,
+    ) -> bool {
+        if let Ok(checkpoints) = self.engine.list_session_checkpoints(session_id)
+            && checkpoints.iter().any(|cp| cp.turn_id == turn_id)
+        {
+            return true;
+        }
+        let Ok(session) = self.engine.get_session(session_id) else {
+            return false;
+        };
+        let descriptors = self
+            .engine
+            .tool_registry()
+            .list(AgentToolListRequest { profile_id: None })
+            .tools;
+        let mut completed_ids = std::collections::BTreeSet::new();
+        for env in &session.events {
+            if env.sequence <= pre_turn_seq {
+                continue;
+            }
+            if let AgentEvent::ToolCallCompleted { call_id, .. }
+            | AgentEvent::ToolResult { call_id, .. } = &env.event
+            {
+                completed_ids.insert(call_id.as_str());
+            }
+        }
+        let failed_msg_call_ids: std::collections::BTreeSet<String> = session
+            .messages
+            .iter()
+            .filter(|msg| msg.role == AgentRole::Tool)
+            .filter_map(|msg| {
+                let meta = msg.metadata.as_ref()?;
+                let is_err =
+                    meta.get("is_error").and_then(serde_json::Value::as_bool) == Some(true);
+                if !is_err {
+                    return None;
+                }
+                meta.get("call_id")
+                    .or_else(|| meta.get("tool_call_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .collect();
+
+        for env in &session.events {
+            if env.sequence <= pre_turn_seq {
+                continue;
+            }
+            if let AgentEvent::ToolCallStarted { call_id, name, .. } = &env.event
+                && completed_ids.contains(call_id.as_str())
+                && !failed_msg_call_ids.contains(call_id.as_str())
+            {
+                let mutating_descriptor = descriptors.iter().any(|desc| {
+                    desc.name == *name
+                        && matches!(
+                            desc.side_effect,
+                            ToolSideEffect::WorkspaceWrite | ToolSideEffect::ExternalWrite
+                        )
+                });
+                let mutating_name = matches!(
+                    name.as_str(),
+                    "workspace.write_file"
+                        | "workspace.edit_file"
+                        | "workspace.delete_file"
+                        | "coding.apply_patch"
+                        | "coding.git_commit"
+                        | "terminal.exec"
+                        | "memory.save"
+                        | "subagent.spawn"
+                ) || name.starts_with("mcp.");
+                if mutating_descriptor || mutating_name {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn run_prepared_turn(
@@ -1030,11 +1448,16 @@ impl<'a> LiliaTaskBridge<'a> {
         };
 
         let target_profile_id = self.effective_profile_id_for_task(task_id);
+        let model_override = self.task_model_override(task_id);
         let summary = if options.use_model_summary && self.engine.has_registered_provider() {
             let prompt =
                 build_model_compaction_prompt(&split.earlier_messages, options.max_summary_chars);
             self.engine
-                .summarize_messages_with_model(&target_profile_id, &prompt)
+                .summarize_messages_with_model_override(
+                    &target_profile_id,
+                    &prompt,
+                    model_override.as_deref(),
+                )
                 .ok()
                 .filter(|text| !text.trim().is_empty())
                 .unwrap_or_else(|| {
@@ -1071,6 +1494,9 @@ impl<'a> LiliaTaskBridge<'a> {
             compacted_messages,
             compacted_events,
         )?;
+        let _ = self
+            .engine
+            .clone_checkpoints_to_session(&source.session_id, &compacted_session.session_id);
 
         let replacement = AgentSessionBinding {
             binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
@@ -1121,17 +1547,21 @@ impl<'a> LiliaTaskBridge<'a> {
                 }
             }
         }
-        let permission_mode = self.effective_permission_mode_for_task(task_id);
+        let permission_mode = self.effective_mutsuki_permission_mode_for_task(task_id);
+        let model_override = self.task_model_override(task_id);
+        let reasoning_effort = self.task_reasoning_effort(task_id);
         let last_user_prompt = last_user_prompt_from_session(&session);
-        match self.engine.resolve_approval_with_profile(
+        match self.engine.resolve_approval_with_options(
             &session.session_id,
             &session.profile_id,
             turn_id,
             decisions,
             permission_mode,
+            model_override.as_deref(),
+            reasoning_effort,
         ) {
             Ok(result) => {
-                let result = self.auto_resolve_session_allowed_approvals(
+                let mut result = self.auto_resolve_session_allowed_approvals(
                     task_id,
                     &session.session_id,
                     &session.profile_id,
@@ -1142,18 +1572,21 @@ impl<'a> LiliaTaskBridge<'a> {
                 if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
                     self.maybe_auto_extract_memories(task_id, &last_user_prompt, &result);
                 }
-                if is_terminal_run_status(&result.status) {
-                    self.fire_turn_end_hooks(&session.session_id, turn_id, &result.status);
-                }
+                self.apply_terminal_turn_end_hooks(&session.session_id, turn_id, &mut result)?;
                 Ok(result)
             }
             Err(err @ HarnessError::Cancelled { .. }) => {
                 let _ = self.sync_task_status_from_run(task_id, &AgentRunStatus::Cancelled);
-                self.fire_turn_end_hooks(&session.session_id, turn_id, &AgentRunStatus::Cancelled);
+                let _ = self.fire_turn_end_hooks(
+                    &session.session_id,
+                    turn_id,
+                    &AgentRunStatus::Cancelled,
+                );
                 Err(err)
             }
             Err(err) => {
-                self.fire_turn_end_hooks(&session.session_id, turn_id, &AgentRunStatus::Failed);
+                let _ =
+                    self.fire_turn_end_hooks(&session.session_id, turn_id, &AgentRunStatus::Failed);
                 Err(err)
             }
         }
@@ -1208,17 +1641,21 @@ impl<'a> LiliaTaskBridge<'a> {
                 }
             }
         }
-        let permission_mode = self.effective_permission_mode_for_task(task_id);
+        let permission_mode = self.effective_mutsuki_permission_mode_for_task(task_id);
+        let model_override = self.task_model_override(task_id);
+        let reasoning_effort = self.task_reasoning_effort(task_id);
         let last_user_prompt = last_user_prompt_from_session(&session);
-        match self.engine.resolve_interaction_with_profile(
+        match self.engine.resolve_interaction_with_options(
             &session.session_id,
             &session.profile_id,
             turn_id,
             resolutions,
             permission_mode,
+            model_override.as_deref(),
+            reasoning_effort,
         ) {
             Ok(result) => {
-                let result = self.auto_resolve_session_allowed_approvals(
+                let mut result = self.auto_resolve_session_allowed_approvals(
                     task_id,
                     &session.session_id,
                     &session.profile_id,
@@ -1229,18 +1666,21 @@ impl<'a> LiliaTaskBridge<'a> {
                 if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
                     self.maybe_auto_extract_memories(task_id, &last_user_prompt, &result);
                 }
-                if is_terminal_run_status(&result.status) {
-                    self.fire_turn_end_hooks(&session.session_id, turn_id, &result.status);
-                }
+                self.apply_terminal_turn_end_hooks(&session.session_id, turn_id, &mut result)?;
                 Ok(result)
             }
             Err(err @ HarnessError::Cancelled { .. }) => {
                 let _ = self.sync_task_status_from_run(task_id, &AgentRunStatus::Cancelled);
-                self.fire_turn_end_hooks(&session.session_id, turn_id, &AgentRunStatus::Cancelled);
+                let _ = self.fire_turn_end_hooks(
+                    &session.session_id,
+                    turn_id,
+                    &AgentRunStatus::Cancelled,
+                );
                 Err(err)
             }
             Err(err) => {
-                self.fire_turn_end_hooks(&session.session_id, turn_id, &AgentRunStatus::Failed);
+                let _ =
+                    self.fire_turn_end_hooks(&session.session_id, turn_id, &AgentRunStatus::Failed);
                 Err(err)
             }
         }
@@ -1271,7 +1711,9 @@ impl<'a> LiliaTaskBridge<'a> {
                 task_id.as_str()
             )));
         };
-        self.engine.trajectory(binding.agent_session.as_str())
+        let model_override = self.task_model_override(task_id);
+        self.engine
+            .trajectory_for_model(binding.agent_session.as_str(), model_override.as_deref())
     }
 
     pub fn task_timeline_projection(
@@ -1349,6 +1791,26 @@ impl<'a> LiliaTaskBridge<'a> {
             .spawn_subagent(&session.session_id, permission_mode, request)
     }
 
+    pub fn inspect_subagent_worktree_diff(
+        &self,
+        subagent_id: &str,
+    ) -> Result<SubagentWorktreeDiff, HarnessError> {
+        self.engine.inspect_subagent_worktree_diff(subagent_id)
+    }
+
+    pub fn merge_subagent_worktree(
+        &self,
+        subagent_id: &str,
+        cleanup_after_merge: bool,
+    ) -> Result<SubagentWorktreeMergeResult, HarnessError> {
+        self.engine
+            .merge_subagent_worktree(subagent_id, cleanup_after_merge)
+    }
+
+    pub fn cleanup_subagent_worktree(&self, subagent_id: &str) -> Result<bool, HarnessError> {
+        self.engine.cleanup_subagent_worktree(subagent_id)
+    }
+
     pub fn list_task_checkpoints(
         &self,
         task_id: &TaskId,
@@ -1362,12 +1824,40 @@ impl<'a> LiliaTaskBridge<'a> {
             .list_session_checkpoints(binding.agent_session.as_str())
     }
 
+    pub fn preview_task_checkpoint_restore(
+        &self,
+        task_id: &TaskId,
+        turn_id: &str,
+    ) -> Result<CheckpointRestorePreview, HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        let bindings = self.product_store.list_bindings_for_task(task_id)?;
+        let binding = bindings.first().ok_or_else(|| {
+            HarnessError::Agent(format!(
+                "task `{}` has no session checkpoints to preview",
+                task_id.as_str()
+            ))
+        })?;
+        let session_id = binding.agent_session.as_str();
+        let sandbox = self.engine.resolve_workspace_sandbox(Some(session_id))?;
+        self.engine
+            .preview_session_checkpoint_restore(session_id, turn_id, &sandbox)
+    }
+
     pub fn restore_task_checkpoint(
         &self,
         task_id: &TaskId,
         turn_id: &str,
     ) -> Result<CheckpointRestoreResult, HarnessError> {
-        let _ = self.product_store.get_task(task_id)?;
+        self.restore_task_checkpoint_with_options(task_id, turn_id, false)
+    }
+
+    pub fn restore_task_checkpoint_with_options(
+        &self,
+        task_id: &TaskId,
+        turn_id: &str,
+        rewind_conversation: bool,
+    ) -> Result<CheckpointRestoreResult, HarnessError> {
+        let task = self.product_store.get_task(task_id)?;
         let bindings = self.product_store.list_bindings_for_task(task_id)?;
         let binding = bindings.first().ok_or_else(|| {
             HarnessError::Agent(format!(
@@ -1375,10 +1865,53 @@ impl<'a> LiliaTaskBridge<'a> {
                 task_id.as_str()
             ))
         })?;
-        let session_id = binding.agent_session.as_str();
-        let sandbox = self.engine.resolve_workspace_sandbox(Some(session_id))?;
-        self.engine
-            .restore_session_checkpoint(session_id, turn_id, &sandbox)
+        let session_id = binding.agent_session.as_str().to_owned();
+        let sandbox = self.engine.resolve_workspace_sandbox(Some(&session_id))?;
+        let restored = self
+            .engine
+            .restore_session_checkpoint(&session_id, turn_id, &sandbox)?;
+
+        if rewind_conversation {
+            let source = self.engine.get_session(&session_id)?;
+            let cut_seq = source
+                .events
+                .iter()
+                .take_while(|env| {
+                    env.meta.turn_id.as_deref() != Some(turn_id)
+                        && match &env.event {
+                            AgentEvent::UserMessage { turn_id: t, .. }
+                            | AgentEvent::TurnState { turn_id: t, .. } => t.as_str() != turn_id,
+                            _ => true,
+                        }
+                })
+                .last()
+                .map(|env| env.sequence);
+            let replacement_session = match cut_seq {
+                Some(seq) => {
+                    let target_session_id = format!("sess-{}", Uuid::new_v4());
+                    self.engine.fork_session_with_profile(
+                        &source.session_id,
+                        &target_session_id,
+                        Some(seq),
+                        None,
+                    )?
+                }
+                None => self
+                    .engine
+                    .create_session(&source.profile_id, Some(task.title))?,
+            };
+            let replacement = AgentSessionBinding {
+                binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
+                task_id: task_id.clone(),
+                conversation_id: binding.conversation_id.clone(),
+                agent_session: AgentSessionRef::new(replacement_session.session_id)?,
+                profile_id: Some(replacement_session.profile_id),
+                revision: ProductRevision::INITIAL,
+            };
+            self.product_store.replace_binding_for_task(replacement)?;
+        }
+
+        Ok(restored)
     }
 
     fn maybe_auto_extract_memories(&self, task_id: &TaskId, prompt: &str, result: &AgentRunResult) {
@@ -1431,6 +1964,33 @@ impl<'a> LiliaTaskBridge<'a> {
     }
 }
 
+fn normalize_hook_notices(notices: Vec<String>) -> Vec<String> {
+    notices
+        .into_iter()
+        .map(|m| m.trim().to_owned())
+        .filter(|m| !m.is_empty())
+        .collect()
+}
+
+fn format_hook_denial_reason(
+    reason: Option<String>,
+    notices: &[String],
+    default_reason: &str,
+) -> String {
+    let mut base = reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .unwrap_or(default_reason)
+        .to_owned();
+    if !notices.is_empty() {
+        base.push_str(" (hook notice: ");
+        base.push_str(&notices.join("; "));
+        base.push(')');
+    }
+    base
+}
+
 fn is_terminal_run_status(status: &AgentRunStatus) -> bool {
     matches!(
         status,
@@ -1466,6 +2026,76 @@ pub(crate) fn is_retryable_turn_error(err: &HarnessError) -> bool {
         || msg.contains("agent.adapter.retry_exhausted")
         || msg.contains("connection reset")
         || msg.contains("broken pipe")
+        || msg.contains("timed out")
+        || msg.contains("timeout")
+        || msg.contains("time out")
+}
+
+pub(crate) fn parse_retry_after_duration(message: &str) -> Option<Duration> {
+    let lower = message.to_ascii_lowercase();
+    for marker in [
+        "retry-after:",
+        "retry-after=",
+        "retry_after:",
+        "retry_after=",
+        "retry after ",
+        "retry in ",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            let tail = lower[pos + marker.len()..].trim_start();
+            let digits: String = tail
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit() || *ch == '.')
+                .collect();
+            if digits.is_empty() {
+                continue;
+            }
+            let unit_tail = tail[digits.len()..].trim_start();
+            let secs = digits.parse::<f64>().ok()?;
+            if !secs.is_finite() || secs <= 0.0 {
+                continue;
+            }
+            let millis = if unit_tail.starts_with("ms") {
+                secs
+            } else {
+                secs * 1_000.0
+            };
+            let clamped = (millis as u64).clamp(100, 30_000);
+            return Some(Duration::from_millis(clamped));
+        }
+    }
+    None
+}
+
+fn find_tool_call_input_in_session(
+    session: &AgentSession,
+    call_id: &str,
+) -> Option<serde_json::Value> {
+    for env in session.events.iter().rev() {
+        if let AgentEvent::ToolCallStarted {
+            call_id: ev_call_id,
+            input,
+            ..
+        } = &env.event
+            && ev_call_id == call_id
+        {
+            return Some(input.clone());
+        }
+    }
+    for msg in session.messages.iter().rev() {
+        if let Some(meta) = &msg.metadata
+            && let Some(calls) = meta.get("tool_calls").and_then(serde_json::Value::as_array)
+        {
+            for call in calls {
+                if call.get("call_id").and_then(serde_json::Value::as_str) == Some(call_id)
+                    && let Some(input) = call.get("input")
+                {
+                    return Some(input.clone());
+                }
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn is_context_overflow_error(err: &HarnessError) -> bool {

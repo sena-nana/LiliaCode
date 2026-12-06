@@ -10,6 +10,8 @@ use lilia_platform::process_tree::ProcessTreeGuard;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 
+use url::Url;
+
 use crate::config::McpCredentialResolver;
 use crate::error::McpError;
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse};
@@ -450,7 +452,8 @@ impl Drop for StdioTransport {
     }
 }
 
-/// Real Streamable HTTP / SSE MCP transport (POST JSON-RPC + JSON or `text/event-stream` parsing).
+/// Real Streamable HTTP / SSE MCP transport (POST JSON-RPC + JSON or `text/event-stream` parsing,
+/// with legacy `GET /sse` + `event: endpoint` + `POST` fallback).
 pub struct StreamableHttpTransport {
     endpoint: String,
     headers: BTreeMap<String, String>,
@@ -458,8 +461,17 @@ pub struct StreamableHttpTransport {
     auth_header: String,
     auth_scheme: String,
     credentials: Arc<dyn McpCredentialResolver>,
+    legacy_sse: bool,
+    legacy_state: Mutex<Option<LegacySseSession>>,
     session_id: Mutex<Option<String>>,
     next_id: AtomicU64,
+}
+
+#[derive(Clone)]
+struct LegacySseSession {
+    post_endpoint: String,
+    pending: Arc<Mutex<HashMap<u64, mpsc::Sender<JsonRpcResponse>>>>,
+    closed: Arc<AtomicBool>,
 }
 
 impl StreamableHttpTransport {
@@ -478,13 +490,270 @@ impl StreamableHttpTransport {
             auth_header: auth_header.unwrap_or_else(|| "Authorization".to_owned()),
             auth_scheme: auth_scheme.unwrap_or_else(|| "Bearer".to_owned()),
             credentials,
+            legacy_sse: false,
+            legacy_state: Mutex::new(None),
             session_id: Mutex::new(None),
             next_id: AtomicU64::new(1),
         }
     }
 
+    pub fn with_legacy_sse(mut self, legacy_sse: bool) -> Self {
+        self.legacy_sse = legacy_sse;
+        self
+    }
+
     pub fn session_id(&self) -> Option<String> {
         self.session_id.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn clear_session(&self) {
+        if let Ok(mut guard) = self.session_id.lock() {
+            *guard = None;
+        }
+        if let Ok(mut legacy) = self.legacy_state.lock()
+            && let Some(session) = legacy.take()
+        {
+            session.closed.store(true, Ordering::Release);
+        }
+    }
+
+    fn active_legacy_session(&self) -> Option<LegacySseSession> {
+        self.legacy_state.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|s| !s.closed.load(Ordering::Acquire))
+                .cloned()
+        })
+    }
+
+    fn ensure_legacy_sse_connected(&self, timeout: Duration) -> Result<LegacySseSession, McpError> {
+        if let Some(existing) = self.active_legacy_session() {
+            return Ok(existing);
+        }
+        let mut headers = self.build_headers()?;
+        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(timeout)
+            .build()
+            .map_err(|err| {
+                McpError::Transport(format!("failed to build SSE HTTP client: {err}"))
+            })?;
+        let response = client
+            .get(&self.endpoint)
+            .headers(headers)
+            .send()
+            .map_err(|err| {
+                McpError::Transport(format!("HTTP GET `{}` failed: {err}", self.endpoint))
+            })?;
+        self.capture_session_header(response.headers());
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().unwrap_or_default();
+            return Err(McpError::Transport(format!(
+                "MCP legacy SSE GET `{}` returned status {}: {}",
+                self.endpoint,
+                status.as_u16(),
+                truncate_for_error(&body, 300)
+            )));
+        }
+
+        let base_url = Url::parse(&self.endpoint).map_err(|err| {
+            McpError::InvalidConfig(format!("invalid MCP SSE URL `{}`: {err}", self.endpoint))
+        })?;
+        let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<JsonRpcResponse>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (endpoint_tx, endpoint_rx) = mpsc::channel::<Result<String, McpError>>();
+
+        let reader_pending = Arc::clone(&pending);
+        let reader_closed = Arc::clone(&closed);
+        std::thread::spawn(move || {
+            let mut buf_reader = BufReader::new(response);
+            let mut raw_line = String::new();
+            let mut event_name = String::new();
+            let mut data_lines: Vec<String> = Vec::new();
+            let mut endpoint_sent = false;
+
+            loop {
+                if reader_closed.load(Ordering::Acquire) {
+                    break;
+                }
+                raw_line.clear();
+                let read_bytes = match buf_reader.read_line(&mut raw_line) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        if !endpoint_sent {
+                            let _ = endpoint_tx.send(Err(McpError::Transport(format!(
+                                "failed reading legacy SSE stream: {err}"
+                            ))));
+                        }
+                        break;
+                    }
+                };
+                let line = raw_line.trim_end_matches(['\r', '\n']);
+                if read_bytes == 0 || line.is_empty() {
+                    if !data_lines.is_empty() {
+                        let payload = data_lines.join("\n");
+                        data_lines.clear();
+                        let trimmed = payload.trim();
+                        if event_name == "endpoint" && !endpoint_sent {
+                            endpoint_sent = true;
+                            match base_url.join(trimmed) {
+                                Ok(resolved) => {
+                                    let _ = endpoint_tx.send(Ok(resolved.into()));
+                                }
+                                Err(err) => {
+                                    let _ = endpoint_tx.send(Err(McpError::Protocol(format!(
+                                        "invalid SSE endpoint URI `{trimmed}`: {err}"
+                                    ))));
+                                }
+                            }
+                        } else if !trimmed.is_empty()
+                            && trimmed != "[DONE]"
+                            && let Ok(resp) = serde_json::from_str::<JsonRpcResponse>(trimmed)
+                            && let Some(id) = resp.id.as_ref().and_then(Value::as_u64)
+                            && let Ok(mut map) = reader_pending.lock()
+                            && let Some(tx) = map.remove(&id)
+                        {
+                            let _ = tx.send(resp);
+                        }
+                    }
+                    event_name.clear();
+                    if read_bytes == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                if line.starts_with(':') {
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("event:") {
+                    event_name = rest.trim().to_owned();
+                } else if let Some(rest) = line.strip_prefix("data:") {
+                    data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+                }
+            }
+            reader_closed.store(true, Ordering::Release);
+            if !endpoint_sent {
+                let _ = endpoint_tx.send(Err(McpError::Protocol(
+                    "legacy SSE stream closed before sending `endpoint` event".to_owned(),
+                )));
+            }
+        });
+
+        let post_endpoint = endpoint_rx.recv_timeout(timeout).map_err(|_| {
+            closed.store(true, Ordering::Release);
+            McpError::Timeout {
+                operation: "sse/endpoint".to_owned(),
+                timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            }
+        })??;
+
+        let session = LegacySseSession {
+            post_endpoint,
+            pending,
+            closed,
+        };
+        if let Ok(mut guard) = self.legacy_state.lock() {
+            *guard = Some(session.clone());
+        }
+        Ok(session)
+    }
+
+    fn send_via_legacy_sse(
+        &self,
+        id: u64,
+        rpc: &JsonRpcRequest,
+        timeout: Duration,
+        method: &str,
+    ) -> Result<Value, McpError> {
+        let session = self.ensure_legacy_sse_connected(timeout)?;
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut map) = session.pending.lock() {
+            map.insert(id, tx);
+        }
+        let headers = self.build_headers()?;
+        let client = Self::client_with_timeout(timeout)?;
+        let response = client
+            .post(&session.post_endpoint)
+            .headers(headers)
+            .json(rpc)
+            .send()
+            .map_err(|err| {
+                if let Ok(mut map) = session.pending.lock() {
+                    map.remove(&id);
+                }
+                if err.is_timeout() {
+                    McpError::Timeout {
+                        operation: method.to_owned(),
+                        timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    }
+                } else {
+                    McpError::Transport(format!(
+                        "HTTP POST `{}` failed: {err}",
+                        session.post_endpoint
+                    ))
+                }
+            })?;
+        self.capture_session_header(response.headers());
+        let status = response.status();
+        if status.as_u16() == 404 || status.as_u16() == 410 {
+            if let Ok(mut map) = session.pending.lock() {
+                map.remove(&id);
+            }
+            let body = response.text().unwrap_or_default();
+            self.clear_session();
+            return Err(McpError::SessionExpired {
+                status: status.as_u16(),
+                message: truncate_for_error(&body, 300).to_owned(),
+            });
+        }
+        if !status.is_success() {
+            if let Ok(mut map) = session.pending.lock() {
+                map.remove(&id);
+            }
+            let body = response.text().unwrap_or_default();
+            return Err(McpError::Transport(format!(
+                "MCP SSE POST `{}` returned status {}: {}",
+                session.post_endpoint,
+                status.as_u16(),
+                truncate_for_error(&body, 300)
+            )));
+        }
+
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let body = response.text().unwrap_or_default();
+        if !body.trim().is_empty() {
+            if let Ok(mut map) = session.pending.lock() {
+                map.remove(&id);
+            }
+            if content_type.contains("text/event-stream") {
+                let parsed = parse_sse_jsonrpc_response(&body, id)?;
+                return unwrap_jsonrpc_response(parsed);
+            }
+            let parsed: JsonRpcResponse = serde_json::from_str(&body).map_err(|err| {
+                McpError::Protocol(format!(
+                    "invalid JSON-RPC response from MCP SSE endpoint: {err}"
+                ))
+            })?;
+            return unwrap_jsonrpc_response(parsed);
+        }
+
+        let parsed = rx.recv_timeout(timeout).map_err(|_| {
+            if let Ok(mut map) = session.pending.lock() {
+                map.remove(&id);
+            }
+            McpError::Timeout {
+                operation: method.to_owned(),
+                timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            }
+        })?;
+        unwrap_jsonrpc_response(parsed)
     }
 
     fn build_headers(&self) -> Result<HeaderMap, McpError> {
@@ -560,6 +829,10 @@ impl McpTransport for StreamableHttpTransport {
     ) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let rpc = JsonRpcRequest::request(id, method, params);
+        if self.legacy_sse || self.active_legacy_session().is_some() {
+            return self.send_via_legacy_sse(id, &rpc, timeout, method);
+        }
+
         let headers = self.build_headers()?;
         let client = Self::client_with_timeout(timeout)?;
         let response = client
@@ -588,10 +861,21 @@ impl McpTransport for StreamableHttpTransport {
             .to_ascii_lowercase();
 
         if !status.is_success() {
+            let status_code = status.as_u16();
             let body = response.text().unwrap_or_default();
+            if (status_code == 404 || status_code == 410) && self.session_id().is_some() {
+                self.clear_session();
+                return Err(McpError::SessionExpired {
+                    status: status_code,
+                    message: truncate_for_error(&body, 300).to_owned(),
+                });
+            }
+            if method == "initialize" && (status_code == 404 || status_code == 405) {
+                return self.send_via_legacy_sse(id, &rpc, timeout, method);
+            }
             return Err(McpError::Transport(format!(
                 "MCP HTTP server returned status {}: {}",
-                status.as_u16(),
+                status_code,
                 truncate_for_error(&body, 300)
             )));
         }
@@ -616,24 +900,39 @@ impl McpTransport for StreamableHttpTransport {
         let rpc = JsonRpcRequest::notification(method, params);
         let headers = self.build_headers()?;
         let client = Self::client_with_timeout(Duration::from_secs(10))?;
+        let target_url = if let Some(session) = self.active_legacy_session() {
+            session.post_endpoint
+        } else if self.legacy_sse {
+            self.ensure_legacy_sse_connected(Duration::from_secs(10))?
+                .post_endpoint
+        } else {
+            self.endpoint.clone()
+        };
         let response = client
-            .post(&self.endpoint)
+            .post(&target_url)
             .headers(headers)
             .json(&rpc)
             .send()
             .map_err(|err| {
                 McpError::Transport(format!(
-                    "HTTP notification `{method}` failed on `{}`: {err}",
-                    self.endpoint
+                    "HTTP notification `{method}` failed on `{target_url}`: {err}",
                 ))
             })?;
         self.capture_session_header(response.headers());
         let status = response.status();
         if !status.is_success() {
+            let status_code = status.as_u16();
             let body = response.text().unwrap_or_default();
+            if (status_code == 404 || status_code == 410) && self.session_id().is_some() {
+                self.clear_session();
+                return Err(McpError::SessionExpired {
+                    status: status_code,
+                    message: truncate_for_error(&body, 200).to_owned(),
+                });
+            }
             return Err(McpError::Transport(format!(
                 "MCP notification `{method}` rejected with HTTP {}: {}",
-                status.as_u16(),
+                status_code,
                 truncate_for_error(&body, 200)
             )));
         }
@@ -646,6 +945,11 @@ impl McpTransport for StreamableHttpTransport {
             .lock()
             .ok()
             .and_then(|mut guard| guard.take());
+        if let Ok(mut legacy) = self.legacy_state.lock()
+            && let Some(sse) = legacy.take()
+        {
+            sse.closed.store(true, Ordering::Release);
+        }
         if let Some(session_id) = session
             && let Ok(client) = Self::client_with_timeout(Duration::from_secs(5))
             && let Ok(mut headers) = self.build_headers()

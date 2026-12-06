@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use lilia_plugin_mcp::{
     InMemoryCredentialResolver, MCP_TOOL_PROTOCOL, McpConfigScope, McpConfigStore, McpError,
-    McpManager, McpServerConfig, McpTransportConfig, PLUGIN_ID, TOOL_GET_PROMPT,
-    TOOL_READ_RESOURCE, parse_sse_jsonrpc_response, tool_descriptors, tools_plugin,
+    McpManager, McpServerConfig, McpTransportConfig, PLUGIN_ID, TOOL_GET_PROMPT, TOOL_LIST_PROMPTS,
+    TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE, parse_sse_jsonrpc_response, tool_descriptors,
+    tools_plugin,
 };
 use mutsuki_agent_contracts::{
     AgentPermissionMode, AgentToolApproval, AgentToolExecuteRequest, PermissionDecision,
@@ -464,6 +465,7 @@ fn loopback_http_sse_mcp_server_end_to_end_and_mutsuki_approval_gating() {
         timeout_ms: 5_000,
         requires_approval: true,
         scope: McpConfigScope::Global,
+        legacy_sse: false,
     };
     store
         .upsert_server(McpConfigScope::Global, server_cfg)
@@ -514,9 +516,9 @@ fn loopback_http_sse_mcp_server_end_to_end_and_mutsuki_approval_gating() {
         "Please summarize rust"
     );
 
-    // Check Mutsuki descriptor properties (server tool + built-in read_resource & get_prompt)
+    // Check Mutsuki descriptor properties (server tool + built-in read_resource, get_prompt, list_resources, list_prompts)
     let descriptors = tool_descriptors(&manager);
-    assert_eq!(descriptors.len(), 3);
+    assert_eq!(descriptors.len(), 5);
     assert_eq!(descriptors[0].name, "mcp.remote-sse.add_numbers");
     assert_eq!(descriptors[0].side_effect, ToolSideEffect::ExternalWrite);
     assert!(descriptors[0].requires_approval);
@@ -531,6 +533,12 @@ fn loopback_http_sse_mcp_server_end_to_end_and_mutsuki_approval_gating() {
     assert_eq!(descriptors[2].name, TOOL_GET_PROMPT);
     assert_eq!(descriptors[2].side_effect, ToolSideEffect::ExternalRead);
     assert!(!descriptors[2].requires_approval);
+    assert_eq!(descriptors[3].name, TOOL_LIST_RESOURCES);
+    assert_eq!(descriptors[3].side_effect, ToolSideEffect::ExternalRead);
+    assert!(!descriptors[3].requires_approval);
+    assert_eq!(descriptors[4].name, TOOL_LIST_PROMPTS);
+    assert_eq!(descriptors[4].side_effect, ToolSideEffect::ExternalRead);
+    assert!(!descriptors[4].requires_approval);
 
     // Execute via Mutsuki Runner plugin bridge
     let mut loaded = tools_plugin(Arc::clone(&manager)).build();
@@ -676,6 +684,76 @@ fn loopback_http_sse_mcp_server_end_to_end_and_mutsuki_approval_gating() {
         "Please summarize mcp"
     );
 
+    let list_res_req = AgentToolExecuteRequest {
+        call_id: Some("call-list-res".into()),
+        name: TOOL_LIST_RESOURCES.into(),
+        input: json!({ "server": "remote-sse" }),
+        session_id: Some("sess-1".into()),
+        approval: None,
+        context: None,
+        permission_mode: AgentPermissionMode::ReadOnly,
+    };
+    let list_res = run_single_task(
+        &mut runner,
+        Task::new(
+            "t-list-res",
+            MCP_TOOL_PROTOCOL,
+            serde_json::to_value(list_res_req).unwrap(),
+        ),
+    )
+    .expect("mcp.list_resources succeeds");
+    let list_res_out = list_res.output.expect("list_resources output");
+    assert_eq!(list_res_out["resources"][0]["uri"], "mem://guide");
+
+    let list_prompts_req = AgentToolExecuteRequest {
+        call_id: Some("call-list-prompts".into()),
+        name: TOOL_LIST_PROMPTS.into(),
+        input: json!({ "server": "remote-sse" }),
+        session_id: Some("sess-1".into()),
+        approval: None,
+        context: None,
+        permission_mode: AgentPermissionMode::ReadOnly,
+    };
+    let list_prompts = run_single_task(
+        &mut runner,
+        Task::new(
+            "t-list-prompts",
+            MCP_TOOL_PROTOCOL,
+            serde_json::to_value(list_prompts_req).unwrap(),
+        ),
+    )
+    .expect("mcp.list_prompts succeeds");
+    let list_prompts_out = list_prompts.output.expect("list_prompts output");
+    assert_eq!(list_prompts_out["prompts"][0]["name"], "summarize");
+
+    // 5. Missing call_id must be rejected even when approval is supplied
+    let missing_call_id = AgentToolExecuteRequest {
+        call_id: None,
+        name: "mcp.remote-sse.add_numbers".into(),
+        input: json!({ "a": 1, "b": 2 }),
+        session_id: Some("sess-1".into()),
+        approval: Some(external_write_approval(
+            "mcp.remote-sse.add_numbers",
+            "sess-1",
+            "turn-1",
+            "call-missing",
+            3,
+            PermissionDecisionKind::Approved,
+        )),
+        context: None,
+        permission_mode: AgentPermissionMode::Ask,
+    };
+    let err = run_single_task(
+        &mut runner,
+        Task::new(
+            "t-missing-call-id",
+            MCP_TOOL_PROTOCOL,
+            serde_json::to_value(missing_call_id).unwrap(),
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(err.error().code, "agent.approval.invalid_binding");
+
     // Shutdown sends HTTP DELETE with Mcp-Session-Id
     manager.disconnect_server("remote-sse").expect("disconnect");
     assert!(delete_received.load(Ordering::Acquire));
@@ -711,6 +789,7 @@ fn real_stdio_child_process_mcp_server_end_to_end() {
         timeout_ms: 4_000,
         requires_approval: true,
         scope: McpConfigScope::Global,
+        legacy_sse: false,
     };
     store
         .upsert_server(McpConfigScope::Global, server_cfg)
@@ -827,6 +906,7 @@ fn real_stdio_child_process_mcp_server_end_to_end() {
         timeout_ms: 250,
         requires_approval: false,
         scope: McpConfigScope::Global,
+        legacy_sse: false,
     };
     manager
         .upsert_server(McpConfigScope::Global, short_cfg)
@@ -1002,4 +1082,264 @@ fn read_only_hint_annotation_classifies_mcp_tool_as_external_read() {
     let write_desc = descriptor_for_mcp_tool("docs", &write_tool, true);
     assert_eq!(write_desc.side_effect, ToolSideEffect::ExternalWrite);
     assert!(write_desc.requires_approval);
+}
+
+#[test]
+fn workspace_dot_mcp_json_and_env_var_expansion_work() {
+    let home = tempdir().expect("home");
+    let workspace = tempdir().expect("workspace");
+    unsafe {
+        std::env::set_var("LILIA_TEST_MCP_TOKEN", "tok-abc-123");
+        std::env::set_var("LILIA_TEST_MCP_ARG", "--verbose");
+    }
+    std::fs::write(
+        workspace.path().join(".mcp.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "ws-stdio": {
+                    "command": "echo-mcp",
+                    "args": ["${LILIA_TEST_MCP_ARG}", "${LILIA_UNSET_ARG:-fallback}"],
+                    "env": {
+                        "API_TOKEN": "${LILIA_TEST_MCP_TOKEN}"
+                    }
+                },
+                "ws-sse": {
+                    "transport": "sse",
+                    "url": "https://mcp.example.com/sse",
+                    "headers": {
+                        "Authorization": "Bearer ${LILIA_TEST_MCP_TOKEN}"
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let store = McpConfigStore::new(home.path(), Some(workspace.path().to_path_buf()));
+    let servers = store.load_merged().expect("load merged with .mcp.json");
+    assert_eq!(servers.len(), 2);
+
+    let stdio = servers.iter().find(|s| s.name == "ws-stdio").unwrap();
+    match &stdio.transport {
+        McpTransportConfig::Stdio { args, env, .. } => {
+            assert_eq!(args, &vec!["--verbose".to_owned(), "fallback".to_owned()]);
+            assert_eq!(
+                env.get("API_TOKEN").map(String::as_str),
+                Some("tok-abc-123")
+            );
+        }
+        other => panic!("expected stdio, got {other:?}"),
+    }
+
+    let sse = servers.iter().find(|s| s.name == "ws-sse").unwrap();
+    assert!(sse.legacy_sse);
+    match &sse.transport {
+        McpTransportConfig::Http { headers, .. } => {
+            assert_eq!(
+                headers.get("Authorization").map(String::as_str),
+                Some("Bearer tok-abc-123")
+            );
+        }
+        other => panic!("expected http/sse, got {other:?}"),
+    }
+
+    unsafe {
+        std::env::remove_var("LILIA_TEST_MCP_TOKEN");
+        std::env::remove_var("LILIA_TEST_MCP_ARG");
+    }
+}
+
+#[test]
+fn legacy_get_sse_transport_and_session_expiry_404_reinitialize_work() {
+    // Part A: legacy GET /sse -> event: endpoint -> POST 202 + SSE event: message response
+    let sse_listener = TcpListener::bind("127.0.0.1:0").expect("bind legacy sse");
+    let sse_addr = sse_listener.local_addr().unwrap();
+    let sse_stop = Arc::new(AtomicBool::new(false));
+    let sse_stop_srv = Arc::clone(&sse_stop);
+    let sse_tx_holder: Arc<Mutex<Option<std::sync::mpsc::Sender<String>>>> =
+        Arc::new(Mutex::new(None));
+    let sse_tx_holder_srv = Arc::clone(&sse_tx_holder);
+
+    let sse_srv = std::thread::spawn(move || {
+        sse_listener.set_nonblocking(true).unwrap();
+        while !sse_stop_srv.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = sse_listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let Some((method, _headers, body)) = read_http_request(&mut stream) else {
+                continue;
+            };
+            if method == "GET" {
+                let (tx, rx) = std::sync::mpsc::channel::<String>();
+                *sse_tx_holder_srv.lock().unwrap() = Some(tx);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\nevent: endpoint\ndata: /messages?sid=legacy1\n\n",
+                );
+                let _ = stream.flush();
+                let stop_stream = Arc::clone(&sse_stop_srv);
+                std::thread::spawn(move || {
+                    while !stop_stream.load(Ordering::Acquire) {
+                        match rx.recv_timeout(Duration::from_millis(50)) {
+                            Ok(event_payload) => {
+                                let msg = format!("event: message\ndata: {event_payload}\n\n");
+                                if stream.write_all(msg.as_bytes()).is_err() {
+                                    break;
+                                }
+                                let _ = stream.flush();
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                });
+            } else if method == "POST" {
+                let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.flush();
+                if let Ok(req) = serde_json::from_str::<Value>(&body)
+                    && let Some(id) = req.get("id").and_then(Value::as_u64)
+                {
+                    let method_name = req["method"].as_str().unwrap_or("");
+                    let result = match method_name {
+                        "initialize" => json!({
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {},
+                            "serverInfo": { "name": "legacy-sse-srv", "version": "1.0" }
+                        }),
+                        "tools/list" => json!({
+                            "tools": [{ "name": "ping", "description": "Ping", "inputSchema": { "type": "object" } }]
+                        }),
+                        "tools/call" => json!({
+                            "content": [{ "type": "text", "text": "pong-sse" }],
+                            "isError": false
+                        }),
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+                    if let Some(tx) = sse_tx_holder_srv.lock().unwrap().as_ref() {
+                        let _ = tx.send(resp);
+                    }
+                }
+            }
+        }
+    });
+
+    let home = tempdir().expect("home");
+    let store = McpConfigStore::new(home.path(), None);
+    let sse_cfg =
+        McpServerConfig::sse("legacy-sse", format!("http://{sse_addr}/sse")).with_legacy_sse(true);
+    let mut sse_cfg = sse_cfg;
+    sse_cfg.requires_approval = false;
+    store
+        .upsert_server(McpConfigScope::Global, sse_cfg)
+        .unwrap();
+    let mgr = Arc::new(McpManager::new(store));
+    let status = mgr
+        .connect_server("legacy-sse")
+        .expect("connect legacy sse");
+    assert_eq!(status.transport_kind, "sse");
+    assert_eq!(status.tool_names, vec!["mcp.legacy-sse.ping"]);
+    let res = mgr
+        .call_namespaced_tool("mcp.legacy-sse.ping", json!({}))
+        .expect("call tool over legacy sse");
+    assert_eq!(res.joined_text(), "pong-sse");
+    sse_stop.store(true, Ordering::Release);
+    let _ = sse_srv.join();
+
+    // Part B: HTTP 404/410 session expiry automatically re-initializes and retries
+    let exp_listener = TcpListener::bind("127.0.0.1:0").expect("bind expiry srv");
+    let exp_addr = exp_listener.local_addr().unwrap();
+    let exp_stop = Arc::new(AtomicBool::new(false));
+    let exp_stop_srv = Arc::clone(&exp_stop);
+    let init_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let init_count_srv = Arc::clone(&init_count);
+
+    let exp_srv = std::thread::spawn(move || {
+        exp_listener.set_nonblocking(true).unwrap();
+        while !exp_stop_srv.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = exp_listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let Some((method, headers, body)) = read_http_request(&mut stream) else {
+                continue;
+            };
+            if method != "POST" {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                continue;
+            }
+            let req: Value = serde_json::from_str(&body).unwrap_or_default();
+            let method_name = req["method"].as_str().unwrap_or("");
+            let id = req.get("id").cloned();
+            if method_name == "initialize" {
+                let n = init_count_srv.fetch_add(1, Ordering::Relaxed) + 1;
+                let sid = format!("sess-gen-{n}");
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "serverInfo": { "name": "expiry-srv", "version": "1.0" }
+                    }
+                })
+                .to_string();
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: {sid}\r\nContent-Length: {}\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = stream.write_all(raw.as_bytes());
+                continue;
+            }
+            if method_name == "notifications/initialized" {
+                let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n");
+                continue;
+            }
+            let sid = headers
+                .get("mcp-session-id")
+                .map(String::as_str)
+                .unwrap_or("");
+            if method_name == "tools/call" && sid == "sess-gen-1" {
+                // Simulate expired session with HTTP 404
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 15\r\n\r\nsession expired",
+                );
+                continue;
+            }
+            let result = match method_name {
+                "tools/list" => json!({
+                    "tools": [{ "name": "echo", "description": "Echo", "inputSchema": { "type": "object" } }]
+                }),
+                "tools/call" => json!({
+                    "content": [{ "type": "text", "text": format!("ok-after-reinit:{sid}") }],
+                    "isError": false
+                }),
+                _ => json!({}),
+            };
+            let resp = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{resp}",
+                resp.len()
+            );
+            let _ = stream.write_all(raw.as_bytes());
+        }
+    });
+
+    let home2 = tempdir().expect("home2");
+    let store2 = McpConfigStore::new(home2.path(), None);
+    let mut exp_cfg = McpServerConfig::http("expiry", format!("http://{exp_addr}/mcp"));
+    exp_cfg.requires_approval = false;
+    store2
+        .upsert_server(McpConfigScope::Global, exp_cfg)
+        .unwrap();
+    let mgr2 = Arc::new(McpManager::new(store2));
+    mgr2.connect_server("expiry").expect("connect expiry");
+    let call_res = mgr2
+        .call_namespaced_tool("mcp.expiry.echo", json!({}))
+        .expect("call recovers from 404 session expiry");
+    assert_eq!(call_res.joined_text(), "ok-after-reinit:sess-gen-2");
+    assert_eq!(init_count.load(Ordering::Relaxed), 2);
+    exp_stop.store(true, Ordering::Release);
+    let _ = exp_srv.join();
 }

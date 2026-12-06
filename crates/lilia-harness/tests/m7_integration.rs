@@ -319,6 +319,7 @@ fn hot_provider_keyless_localhost_default_switch_delete_and_connection_test() {
         model: "qwen2.5-coder:7b".into(),
         credential_key: String::new(),
         is_default: true,
+        ..Default::default()
     };
 
     let probe = test_provider_connection(&local_profile, None).expect("probe connection");
@@ -355,6 +356,7 @@ fn hot_provider_keyless_localhost_default_switch_delete_and_connection_test() {
         model: "gpt-4o-mini".into(),
         credential_key: test_key.clone(),
         is_default: true,
+        ..Default::default()
     };
     let _ = runtime
         .save_provider_profile_with_secret(keyed_profile, Some("sk-test-1234567890"))

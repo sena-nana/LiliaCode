@@ -6,6 +6,7 @@
 
 pub mod credential;
 pub mod launcher;
+pub mod notification;
 pub mod power;
 pub mod process_tree;
 
@@ -16,3 +17,4 @@ pub use credential::{
     store_secret,
 };
 pub use error::{PlatformError, PlatformResult};
+pub use notification::send_desktop_notification;

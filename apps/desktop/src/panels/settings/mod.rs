@@ -155,7 +155,11 @@ pub(super) fn settings_form_footer(
             )
         }),
         bind_target(
-            primary_small_button(if is_editing { "保存更改" } else { create_label }),
+            primary_small_button(if is_editing {
+                "保存更改"
+            } else {
+                create_label
+            }),
             save_target,
         )
         .disabled(disabled)
@@ -228,13 +232,12 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         .min_width(LengthSpec::Px(0.0)),
                 )
                 .children(
-                    bind_target(
-                        subtle_small_button("刷新状态"),
-                        target_ids::PLUGINS_REFRESH,
-                    )
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(SettingsMsg::RefreshRuntime));
-                    }),
+                    bind_target(subtle_small_button("刷新状态"), target_ids::PLUGINS_REFRESH)
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::RefreshRuntime,
+                            ));
+                        }),
                 )
             });
 

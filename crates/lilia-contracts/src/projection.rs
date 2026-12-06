@@ -349,7 +349,10 @@ mod tests {
         assert_eq!(normalize_timeline_status(""), "info");
         assert!(is_running_timeline_status("running"));
         assert!(is_terminal_timeline_status("completed"));
-        assert_eq!(timeline_action_kind_for_event("plan"), Some("plan_approval"));
+        assert_eq!(
+            timeline_action_kind_for_event("plan"),
+            Some("plan_approval")
+        );
         assert!(is_tool_window_kind("command"));
 
         let sanitized = sanitize_timeline_payload(json!({

@@ -233,6 +233,19 @@ pub fn project_trajectory_to_timeline_events(
             .iter()
             .map(|req| req.action_id.as_str())
             .collect();
+        let settled_turns: HashSet<&str> = view
+            .groups
+            .iter()
+            .filter(|group| {
+                matches!(
+                    group.source_kind.as_str(),
+                    "assistant" | "error" | "failed" | "cancelled"
+                )
+            })
+            .flat_map(|group| group.items.iter())
+            .filter_map(|item| item.turn_id.as_deref())
+            .filter(|tid| !tid.is_empty())
+            .collect();
 
         for (group_idx, group) in view.groups.iter().enumerate() {
             let items: Vec<TrajItemView<'_>> = group
@@ -290,6 +303,7 @@ pub fn project_trajectory_to_timeline_events(
                         source_id,
                         &items,
                         &pending_action_ids,
+                        &settled_turns,
                         &mut alloc_seq,
                     );
                     if !steps.is_empty() {
@@ -664,6 +678,7 @@ fn project_process_group(
     source_id: Option<&str>,
     items: &[TrajItemView<'_>],
     pending_action_ids: &HashSet<&str>,
+    settled_turns: &HashSet<&str>,
     alloc_seq: &mut impl FnMut(Option<u64>) -> u64,
 ) -> Vec<TimelineProjectionEvent> {
     let mut merged: Vec<(usize, &TrajItemView<'_>, Option<&TrajItemView<'_>>)> = Vec::new();
@@ -685,7 +700,13 @@ fn project_process_group(
     let mut out = Vec::with_capacity(merged.len());
     for (item_idx, first, second) in merged {
         let inferred_tool = extract_tool_hint(source_kind, first.summary, first.call_id);
-        let (raw_status, tone) = infer_step_status(source_kind, first, second, pending_action_ids);
+        let (raw_status, tone) = infer_step_status(
+            source_kind,
+            first,
+            second,
+            pending_action_ids,
+            settled_turns,
+        );
         let kind = TimelineStepKind::classify(source_kind, inferred_tool.as_deref(), raw_status);
         let id = stable_item_id("step", group_idx, item_idx, first);
         let seq = alloc_seq(second.and_then(|s| s.sequence).or(first.sequence));
@@ -749,6 +770,7 @@ fn infer_step_status(
     first: &TrajItemView<'_>,
     second: Option<&TrajItemView<'_>>,
     pending_action_ids: &HashSet<&str>,
+    settled_turns: &HashSet<&str>,
 ) -> (&'static str, &'static str) {
     if matches!(source_kind, "error" | "failed") {
         return ("failed", "failed");
@@ -770,6 +792,7 @@ fn infer_step_status(
     } else if matches!(source_kind, "tool" | "tool_call")
         && second.is_none()
         && first.call_id.is_some()
+        && !first.turn_id.is_some_and(|tid| settled_turns.contains(tid))
         && first
             .summary
             .contains(&format!("({})", first.call_id.unwrap_or_default()))

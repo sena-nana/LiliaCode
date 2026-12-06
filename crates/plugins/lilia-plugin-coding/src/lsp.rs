@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use lilia_platform::process_tree::ProcessTreeGuard;
-use lilia_plugin_workspace::WorkspaceSandbox;
+use lilia_plugin_workspace::{WorkspaceError, WorkspaceSandbox};
 use lilia_storage::LiliaDataPaths;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ const DIAGNOSTICS_SETTLE_WAIT_MS: u64 = 1200;
 const INITIAL_DIAGNOSTICS_SETTLE_WAIT_MS: u64 = 4000;
 const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LSP_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_OPEN_LSP_DOCS: usize = 64;
 
 const SECRET_SUBSTRINGS: &[&str] = &["API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL"];
 const SECRET_PREFIXES: &[&str] = &[
@@ -367,6 +368,28 @@ struct DiagnosticsStore {
     by_uri: BTreeMap<String, Vec<LspDiagnostic>>,
     uri_generations: BTreeMap<String, u64>,
     generation: u64,
+    active_progress: BTreeSet<String>,
+    progress_end_generation: u64,
+}
+
+#[derive(Clone, Debug)]
+struct OpenDocEntry {
+    version: i32,
+    text: String,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct OpenDocsState {
+    docs: BTreeMap<String, OpenDocEntry>,
+    access_seq: u64,
+}
+
+impl OpenDocsState {
+    fn touch_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.access_seq
+    }
 }
 
 /// Real `Content-Length`-framed stdio LSP client with full lifecycle, diagnostics capture,
@@ -381,7 +404,7 @@ pub struct LspClient {
     tree_guard: Mutex<Option<ProcessTreeGuard>>,
     pending: Arc<Mutex<PendingLspMap>>,
     diagnostics: Arc<(Mutex<DiagnosticsStore>, Condvar)>,
-    open_docs: Mutex<BTreeMap<String, (i32, String)>>,
+    open_docs: Mutex<OpenDocsState>,
     stderr_buf: Arc<Mutex<String>>,
     closed: Arc<AtomicBool>,
     initialized: AtomicBool,
@@ -431,6 +454,8 @@ impl LspClient {
                 by_uri: BTreeMap::new(),
                 uri_generations: BTreeMap::new(),
                 generation: 0,
+                active_progress: BTreeSet::new(),
+                progress_end_generation: 0,
             }),
             Condvar::new(),
         ));
@@ -501,7 +526,7 @@ impl LspClient {
             tree_guard: Mutex::new(Some(tree_guard)),
             pending,
             diagnostics,
-            open_docs: Mutex::new(BTreeMap::new()),
+            open_docs: Mutex::new(OpenDocsState::default()),
             stderr_buf,
             closed,
             initialized: AtomicBool::new(false),
@@ -546,6 +571,9 @@ impl LspClient {
                 "version": env!("CARGO_PKG_VERSION"),
             },
             "capabilities": {
+                "window": {
+                    "workDoneProgress": true
+                },
                 "textDocument": {
                     "synchronization": {
                         "didSave": true,
@@ -568,9 +596,36 @@ impl LspClient {
         Ok(result)
     }
 
-    /// Sends `textDocument/didOpen` for `path`.
+    /// Sends `textDocument/didOpen` for `path`, evicting the least-recently-used buffer if open
+    /// documents exceed [`MAX_OPEN_LSP_DOCS`].
     pub fn did_open(&self, path: &Path, language_id: &str, text: &str) -> Result<(), CodingError> {
         let uri = path_to_file_uri(path)?;
+        let evicted_uri = {
+            let mut state = self
+                .open_docs
+                .lock()
+                .map_err(|_| CodingError::Lsp("LSP open_docs mutex poisoned".into()))?;
+            if state.docs.contains_key(&uri) {
+                drop(state);
+                return self.did_change(path, text);
+            }
+            if state.docs.len() >= MAX_OPEN_LSP_DOCS {
+                state
+                    .docs
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(k, _)| k.clone())
+                    .and_then(|oldest_key| {
+                        state.docs.remove(&oldest_key)?;
+                        Some(oldest_key)
+                    })
+            } else {
+                None
+            }
+        };
+        if let Some(evicted) = evicted_uri {
+            let _ = self.send_did_close_uri(&evicted);
+        }
         self.send_notification(
             "textDocument/didOpen",
             json!({
@@ -582,8 +637,16 @@ impl LspClient {
                 }
             }),
         )?;
-        if let Ok(mut docs) = self.open_docs.lock() {
-            docs.insert(uri, (1, text.to_owned()));
+        if let Ok(mut state) = self.open_docs.lock() {
+            let seq = state.touch_seq();
+            state.docs.insert(
+                uri,
+                OpenDocEntry {
+                    version: 1,
+                    text: text.to_owned(),
+                    last_used: seq,
+                },
+            );
         }
         Ok(())
     }
@@ -592,12 +655,20 @@ impl LspClient {
     pub fn did_change(&self, path: &Path, text: &str) -> Result<(), CodingError> {
         let uri = path_to_file_uri(path)?;
         let next_version = {
-            let mut docs = self
+            let mut state = self
                 .open_docs
                 .lock()
                 .map_err(|_| CodingError::Lsp("LSP open_docs mutex poisoned".into()))?;
-            let next = docs.get(&uri).map(|(v, _)| v + 1).unwrap_or(1);
-            docs.insert(uri.clone(), (next, text.to_owned()));
+            let seq = state.touch_seq();
+            let next = state.docs.get(&uri).map(|e| e.version + 1).unwrap_or(1);
+            state.docs.insert(
+                uri.clone(),
+                OpenDocEntry {
+                    version: next,
+                    text: text.to_owned(),
+                    last_used: seq,
+                },
+            );
             next
         };
         self.send_notification(
@@ -605,6 +676,67 @@ impl LspClient {
             json!({
                 "textDocument": { "uri": uri, "version": next_version },
                 "contentChanges": [{ "text": text }],
+            }),
+        )
+    }
+
+    /// Sends `textDocument/didClose` if `path` is currently tracked as open, removing its buffer state.
+    pub fn did_close(&self, path: &Path) -> Result<bool, CodingError> {
+        let uri = path_to_file_uri(path)?;
+        self.did_close_uri(&uri)
+    }
+
+    /// Sends `textDocument/didClose` for an open `uri` and removes its open buffer state.
+    pub fn did_close_uri(&self, uri: &str) -> Result<bool, CodingError> {
+        let key = normalize_uri_key(uri);
+        let removed = {
+            let mut state = self
+                .open_docs
+                .lock()
+                .map_err(|_| CodingError::Lsp("LSP open_docs mutex poisoned".into()))?;
+            state.docs.remove(&key).is_some()
+        };
+        if removed {
+            self.send_did_close_uri(&key)?;
+        }
+        Ok(removed)
+    }
+
+    /// Closes all currently open documents cleanly via `textDocument/didClose`.
+    pub fn close_all_documents(&self) {
+        let uris: Vec<String> = if let Ok(mut state) = self.open_docs.lock() {
+            state
+                .docs
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .filter_map(|k| {
+                    state.docs.remove(&k)?;
+                    Some(k)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for uri in uris {
+            let _ = self.send_did_close_uri(&uri);
+        }
+    }
+
+    /// Returns the URIs of currently tracked open documents.
+    pub fn open_document_uris(&self) -> Vec<String> {
+        self.open_docs
+            .lock()
+            .map(|state| state.docs.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn send_did_close_uri(&self, uri: &str) -> Result<(), CodingError> {
+        self.send_notification(
+            "textDocument/didClose",
+            json!({
+                "textDocument": { "uri": uri }
             }),
         )
     }
@@ -627,21 +759,109 @@ impl LspClient {
         text: &str,
     ) -> Result<bool, CodingError> {
         let uri = path_to_file_uri(path)?;
-        let state = self
-            .open_docs
-            .lock()
-            .ok()
-            .and_then(|docs| docs.get(&uri).cloned());
-        match state {
+        let existing = {
+            let mut state = self
+                .open_docs
+                .lock()
+                .map_err(|_| CodingError::Lsp("LSP open_docs mutex poisoned".into()))?;
+            let seq = state.touch_seq();
+            state.docs.get_mut(&uri).map(|entry| {
+                entry.last_used = seq;
+                entry.text.clone()
+            })
+        };
+        match existing {
             None => {
                 self.did_open(path, language_id, text)?;
                 Ok(true)
             }
-            Some((_, previous)) if previous != text => {
+            Some(previous) if previous != text => {
                 self.did_change(path, text)?;
                 Ok(true)
             }
             Some(_) => Ok(false),
+        }
+    }
+
+    /// Returns true if the server currently has any active `window/workDoneProgress` / `$/progress` tasks.
+    pub fn has_active_progress(&self) -> bool {
+        let (lock, _) = &*self.diagnostics;
+        lock.lock()
+            .map(|store| !store.active_progress.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Waits for active `$/progress` tasks to settle and `publishDiagnostics` for `uri` to advance.
+    pub fn wait_for_uri_diagnostics_settled(
+        &self,
+        uri: &str,
+        previous_generation: u64,
+        settle_timeout: Duration,
+        progress_timeout: Duration,
+    ) {
+        let key = normalize_uri_key(uri);
+        let (lock, cvar) = &*self.diagnostics;
+        let Ok(mut guard) = lock.lock() else {
+            return;
+        };
+
+        // Phase 1: Wait while background workDoneProgress (e.g. rust-analyzer indexing/check) is active.
+        let progress_deadline = Instant::now() + progress_timeout;
+        while !guard.active_progress.is_empty() {
+            let remaining = progress_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, wait_res) = match cvar.wait_timeout(guard, remaining) {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            guard = next_guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+
+        // Phase 2: Wait up to `settle_timeout` for diagnostics targeting `key` (or new progress).
+        let mut settle_deadline = Instant::now() + settle_timeout;
+        loop {
+            let uri_updated =
+                guard.uri_generations.get(&key).copied().unwrap_or(0) > previous_generation;
+            if uri_updated && guard.active_progress.is_empty() {
+                break;
+            }
+            // If server started a fresh progress token before emitting diagnostics, wait for it too,
+            // then reset the post-progress settle deadline so delayed `publishDiagnostics` still lands.
+            if !guard.active_progress.is_empty() {
+                let remaining_prog = progress_deadline.saturating_duration_since(Instant::now());
+                if remaining_prog.is_zero() {
+                    break;
+                }
+                let (next_guard, wait_res) = match cvar.wait_timeout(guard, remaining_prog) {
+                    Ok(pair) => pair,
+                    Err(_) => return,
+                };
+                guard = next_guard;
+                if wait_res.timed_out() {
+                    break;
+                }
+                if guard.active_progress.is_empty() {
+                    settle_deadline = Instant::now() + settle_timeout;
+                }
+                continue;
+            }
+            let remaining = settle_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, wait_res) = match cvar.wait_timeout(guard, remaining) {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            guard = next_guard;
+            if wait_res.timed_out() {
+                break;
+            }
         }
     }
 
@@ -773,8 +993,11 @@ impl LspClient {
     /// Performs LSP `shutdown` request + `exit` notification and cleanly stops the child process.
     pub fn shutdown(&self) -> Result<(), CodingError> {
         if !self.closed.swap(true, Ordering::AcqRel) && self.initialized.load(Ordering::Acquire) {
+            self.close_all_documents();
             let _ = self.send_request_with_timeout("shutdown", Value::Null, Duration::from_secs(2));
             let _ = self.send_notification("exit", Value::Null);
+        } else if let Ok(mut state) = self.open_docs.lock() {
+            state.docs.clear();
         }
         if let Ok(mut guard) = self.stdin.lock() {
             guard.take();
@@ -943,23 +1166,37 @@ impl LspManager {
         path: Option<&str>,
     ) -> Result<Vec<LspFileDiagnostics>, CodingError> {
         if let Some(raw_path) = path {
-            let resolved = sandbox.resolve_existing(raw_path)?;
+            let resolved = match sandbox.resolve_existing(raw_path) {
+                Ok(p) => p,
+                Err(WorkspaceError::NotFound { .. }) => {
+                    self.close_missing_document_if_open(sandbox, raw_path);
+                    return Err(WorkspaceError::NotFound {
+                        path: raw_path.to_owned(),
+                    }
+                    .into());
+                }
+                Err(err) => return Err(err.into()),
+            };
             let content = read_lsp_document(sandbox, raw_path)?;
             let (client, lang_id, just_started) =
                 self.client_for_file_with_status(sandbox.root(), &resolved)?;
             let target_uri = path_to_file_uri(&resolved)?;
             let uri_gen_before = client.diagnostics_generation_for_uri(&target_uri);
             let synced = client.ensure_document_synced(&resolved, &lang_id, &content)?;
-            if synced || just_started {
-                let wait_ms = if just_started {
+            if synced || just_started || client.has_active_progress() {
+                let settle_ms = if just_started {
                     INITIAL_DIAGNOSTICS_SETTLE_WAIT_MS
                 } else {
                     DIAGNOSTICS_SETTLE_WAIT_MS
                 };
-                client.wait_for_uri_diagnostics_update(
+                let progress_timeout = client
+                    .default_timeout
+                    .max(Duration::from_millis(INITIAL_DIAGNOSTICS_SETTLE_WAIT_MS));
+                client.wait_for_uri_diagnostics_settled(
                     &target_uri,
                     uri_gen_before,
-                    Duration::from_millis(wait_ms),
+                    Duration::from_millis(settle_ms),
+                    progress_timeout,
                 );
             }
             let mut diags = client.diagnostics(Some(&resolved))?;
@@ -1043,6 +1280,79 @@ impl LspManager {
         let (client, lang_id) = self.client_for_file(sandbox.root(), &resolved)?;
         client.ensure_document_synced(&resolved, &lang_id, &content)?;
         client.did_save(&resolved, Some(&content))
+    }
+
+    /// Sends `textDocument/didClose` for `path` on an active LSP client without starting a new one.
+    pub fn close_document(
+        &self,
+        sandbox: &WorkspaceSandbox,
+        path: &str,
+    ) -> Result<bool, CodingError> {
+        let resolved = sandbox.resolve_existing(path)?;
+        let Some(cfg) = self.config_for_path(&resolved) else {
+            return Ok(false);
+        };
+        let key = (
+            sandbox.root().to_path_buf(),
+            cfg.language_id.to_ascii_lowercase(),
+        );
+        let client = self
+            .clients
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&key).cloned())
+            .filter(|c| !c.is_closed());
+        match client {
+            Some(c) => c.did_close(&resolved),
+            None => Ok(false),
+        }
+    }
+
+    /// Sends `textDocument/didClose` for all open documents on active clients in `sandbox`.
+    pub fn close_workspace_documents(&self, sandbox: &WorkspaceSandbox) {
+        let root_key = sandbox.root().to_path_buf();
+        let active: Vec<Arc<LspClient>> = self
+            .clients
+            .lock()
+            .ok()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|((root, _), client)| root == &root_key && !client.is_closed())
+                    .map(|(_, client)| Arc::clone(client))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for client in active {
+            client.close_all_documents();
+        }
+    }
+
+    fn close_missing_document_if_open(&self, sandbox: &WorkspaceSandbox, raw_path: &str) {
+        let candidate = if Path::new(raw_path).is_absolute() {
+            PathBuf::from(raw_path)
+        } else {
+            sandbox.root().join(raw_path)
+        };
+        let Ok(uri) = path_to_file_uri(&candidate) else {
+            return;
+        };
+        let root_key = sandbox.root().to_path_buf();
+        let active: Vec<Arc<LspClient>> = self
+            .clients
+            .lock()
+            .ok()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|((root, _), client)| root == &root_key && !client.is_closed())
+                    .map(|(_, client)| Arc::clone(client))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for client in active {
+            let _ = client.did_close_uri(&uri);
+        }
     }
 
     pub fn has_active_client_for_path(&self, sandbox: &WorkspaceSandbox, path: &str) -> bool {
@@ -1293,6 +1603,18 @@ fn handle_incoming_lsp_message(
 
     // 1. Server-to-client request (has both `id` and `method`) -> reply politely so servers don't stall.
     if let (Some(method), Some(id)) = (has_method, has_id) {
+        if method == "window/workDoneProgress/create"
+            && let Some(token) = msg
+                .get("params")
+                .and_then(|p| p.get("token"))
+                .and_then(progress_token_key)
+        {
+            let (lock, cvar) = &**diagnostics;
+            if let Ok(mut store) = lock.lock() {
+                store.active_progress.insert(token);
+                cvar.notify_all();
+            }
+        }
         let reply_result = match method {
             "workspace/configuration" => {
                 let count = msg
@@ -1338,6 +1660,29 @@ fn handle_incoming_lsp_message(
                 *uri_gen = uri_gen.wrapping_add(1);
                 cvar.notify_all();
             }
+        } else if method == "$/progress"
+            && let Some(params) = msg.get("params")
+            && let Some(token) = params.get("token").and_then(progress_token_key)
+        {
+            let kind = params
+                .get("value")
+                .and_then(|v| v.get("kind"))
+                .and_then(Value::as_str);
+            let (lock, cvar) = &**diagnostics;
+            if let Ok(mut store) = lock.lock() {
+                match kind {
+                    Some("begin") | Some("report") => {
+                        store.active_progress.insert(token);
+                    }
+                    Some("end") => {
+                        store.active_progress.remove(&token);
+                        store.progress_end_generation =
+                            store.progress_end_generation.wrapping_add(1);
+                    }
+                    _ => {}
+                }
+                cvar.notify_all();
+            }
         }
         return;
     }
@@ -1360,6 +1705,14 @@ fn handle_incoming_lsp_message(
                 let _ = tx.send(Ok(result));
             }
         }
+    }
+}
+
+fn progress_token_key(token: &Value) -> Option<String> {
+    match token {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
     }
 }
 

@@ -5,7 +5,9 @@ mod cdp_ws;
 pub mod session;
 pub mod tools;
 
-pub use artifacts::BrowserArtifactStore;
+pub use artifacts::{
+    BrowserArtifactStore, DEFAULT_MAX_SCREENSHOT_BYTES, DEFAULT_MAX_SCREENSHOT_COUNT,
+};
 pub use backend::{
     BrowserBackend, BrowserBackendOutcome, BrowserError, BrowserMouseButton,
     BrowserPointerEventKind, BrowserSurfaceKeyInput, BrowserSurfacePointerInput,
@@ -13,7 +15,8 @@ pub use backend::{
 };
 pub use cdp_backend::{
     CdpBrowserBackend, CdpBrowserConfig, DEFAULT_COMMAND_TIMEOUT_MS, DEFAULT_VIEWPORT_HEIGHT,
-    DEFAULT_VIEWPORT_WIDTH, discover_chromium_executable,
+    DEFAULT_VIEWPORT_WIDTH, discover_chromium_executable, validate_navigation_url,
+    validate_navigation_url_with_policy,
 };
 pub use session::{BrowserHostDecisionReceipt, BrowserSessionManager};
 pub use tools::{
@@ -1265,9 +1268,11 @@ mod tests {
   <input id="name-input" type="text" placeholder="Enter name" />
   <button id="submit-btn" onclick="document.title = 'Submitted: ' + document.getElementById('name-input').value; document.getElementById('status').innerText = 'Status: ' + document.getElementById('name-input').value;">Submit Form</button>
   <div id="status">Idle</div>
+  <div id="hover-status">NoHover</div>
   <div id="key-status">NoKey</div>
   <div id="scroll-status">ScrollY=0</div>
   <div id="upload-status">NoFile</div>
+  <div id="hover-box" style="position:fixed;left:0;top:0;width:120px;height:60px;" onmouseover="document.getElementById('hover-status').innerText = 'Hovered';" >HoverZone</div>
   <a id="next-link" href="/page2">Go to Page 2</a>
   <a id="dl-link" href="/download.txt" download="hello.txt">Download File</a>
   <input id="file-input" type="file" onchange="document.getElementById('upload-status').innerText = 'Uploaded:' + Array.from(this.files).map(f => f.name).join(',');" />
@@ -1319,10 +1324,12 @@ mod tests {
     #[test]
     fn cdp_backend_end_to_end_navigation_dom_click_type_key_scroll_back_forward_reload_and_screenshot()
      {
-        let Some(backend) = CdpBrowserBackend::auto_detect() else {
+        let mut cfg = CdpBrowserConfig::new().with_allow_localhost(true);
+        if cfg.executable_path.is_none() {
             panic!("expected Microsoft Edge / Chrome / Chromium to be available for CDP test");
-        };
-        let backend = Arc::new(backend);
+        }
+        cfg.headless = true;
+        let backend = Arc::new(CdpBrowserBackend::new(cfg));
         let dir = tempdir().expect("artifacts tempdir");
         let manager = Arc::new(BrowserSessionManager::with_artifacts_root(
             Arc::clone(&backend) as _,
@@ -1507,10 +1514,12 @@ mod tests {
 
     #[test]
     fn cdp_backend_host_requests_approve_and_reject_and_human_controls_have_real_effect() {
-        let Some(backend) = CdpBrowserBackend::auto_detect() else {
+        let mut cfg = CdpBrowserConfig::new().with_allow_localhost(true);
+        if cfg.executable_path.is_none() {
             panic!("expected Microsoft Edge / Chrome / Chromium to be available for CDP test");
-        };
-        let backend = Arc::new(backend);
+        }
+        cfg.headless = true;
+        let backend = Arc::new(CdpBrowserBackend::new(cfg));
         let dir = tempdir().expect("artifacts tempdir");
         let manager =
             BrowserSessionManager::with_artifacts_root(Arc::clone(&backend) as _, dir.path());
@@ -1881,5 +1890,112 @@ mod tests {
                 "text:hello world",
             ]
         );
+    }
+
+    #[test]
+    fn artifact_store_enforces_lru_count_and_byte_caps() {
+        let dir = tempdir().expect("artifacts tempdir");
+        let store = BrowserArtifactStore::new(dir.path())
+            .with_max_screenshots(2)
+            .with_max_total_bytes(20);
+
+        let r1 = store.store_screenshot(b"12345678").expect("store 1");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let r2 = store.store_screenshot(b"abcdefgh").expect("store 2");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Touch r1 again -> r2 becomes LRU!
+        let _ = store.store_screenshot(b"12345678").expect("touch 1");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Storing r3 (8 bytes) triggers count eviction (max 2) -> r2 evicted, r1 and r3 retained!
+        let r3 = store.store_screenshot(b"ijklmnop").expect("store 3");
+
+        let p1 = store.resolve_screenshot_path(&r1).unwrap();
+        let p2 = store.resolve_screenshot_path(&r2).unwrap();
+        let p3 = store.resolve_screenshot_path(&r3).unwrap();
+        assert!(p1.exists(), "touched MRU screenshot r1 should be retained");
+        assert!(!p2.exists(), "LRU screenshot r2 should be evicted");
+        assert!(p3.exists(), "newest screenshot r3 should be retained");
+
+        // Total-bytes cap: storing a 15-byte shot evicts r1 (8 bytes) so total <= 20? No, 8+15=23 > 20, so r1 is evicted and r3? Wait: only r3 (8) vs new (15) -> 8+15=23 > 20, so r3 is evicted too leaving just r4!
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let r4 = store.store_screenshot(b"0123456789abcde").expect("store 4");
+        assert!(store.resolve_screenshot_path(&r4).unwrap().exists());
+        assert!(!p1.exists());
+    }
+
+    #[test]
+    fn validate_navigation_url_blocks_ssrf_and_supports_explicit_localhost_opt_in() {
+        // Cloud metadata & private LANs always blocked
+        for blocked in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://10.0.0.1/admin",
+            "http://172.16.0.5/",
+            "http://192.168.1.1/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://2852039166/", // decimal 169.254.169.254
+            "http://0177.0.0.1/", // octal 127.0.0.1
+            "http://127.0.0.2:8080/",
+            "http://127.0.0.1:3000/",
+            "http://localhost:3000/",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_navigation_url(blocked).is_err(),
+                "expected `{blocked}` to be blocked by default SSRF guard"
+            );
+        }
+
+        // Explicit localhost opt-in allows localhost / 127.0.0.1 / [::1], while still blocking
+        // metadata, private LANs, and non-127.0.0.1 loopback probing.
+        assert!(validate_navigation_url_with_policy("http://127.0.0.1:3000/", true).is_ok());
+        assert!(validate_navigation_url_with_policy("http://localhost:5173/", true).is_ok());
+        assert!(validate_navigation_url_with_policy("http://[::1]:8080/", true).is_ok());
+        assert!(validate_navigation_url_with_policy("http://169.254.169.254/", true).is_err());
+        assert!(validate_navigation_url_with_policy("http://192.168.1.1/", true).is_err());
+        assert!(validate_navigation_url_with_policy("http://127.0.0.2:8080/", true).is_err());
+        validate_navigation_url("https://93.184.216.34/docs").expect("public IP URL allowed");
+        validate_navigation_url("https://docs.example.invalid/docs")
+            .expect("public hostname allowed");
+    }
+
+    #[test]
+    fn cdp_backend_forwards_pointer_move_for_hover_states() {
+        let mut cfg = CdpBrowserConfig::new().with_allow_localhost(true);
+        if cfg.executable_path.is_none() {
+            panic!("expected Microsoft Edge / Chrome / Chromium to be available for CDP test");
+        }
+        cfg.headless = true;
+        let backend = Arc::new(CdpBrowserBackend::new(cfg));
+        let dir = tempdir().expect("artifacts tempdir");
+        let manager =
+            BrowserSessionManager::with_artifacts_root(Arc::clone(&backend) as _, dir.path());
+        let server = LoopbackTestServer::start();
+        let scope = test_scope("cdp-hover");
+
+        manager.open_scope(&scope).expect("open scope");
+        manager
+            .navigate(&scope, format!("{}/", server.base_url))
+            .expect("navigate");
+        // Move pointer over `#hover-box` at top-left (u=0.03, v=0.03 -> ~38px, ~24px)
+        manager
+            .host_surface_pointer(
+                &scope,
+                BrowserSurfacePointerInput {
+                    u: 0.03,
+                    v: 0.03,
+                    button: BrowserMouseButton::Left,
+                    kind: BrowserPointerEventKind::Move,
+                    click_count: 0,
+                },
+            )
+            .expect("pointer move succeeds");
+        let excerpt = manager.page_text_excerpt(&scope).unwrap_or_default();
+        assert!(
+            excerpt.contains("Hovered"),
+            "expected mouseover hover state in DOM, got: {excerpt}"
+        );
+        manager.close_scope(&scope).expect("close");
+        backend.shutdown();
     }
 }

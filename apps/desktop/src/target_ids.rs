@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use lilia_harness::LiliaMode;
-use nana_ui::runtime::view::{El, node_ref, on_cleanup, on_mount, use_context};
+use nana_ui::runtime::view::{El, NodeRef, node_ref, on_cleanup, on_mount, use_context};
 use nana_ui::runtime::{ComponentView, StableNodeId, UiWorld};
 use nana_ui::theme::ThemeAppearance;
 
@@ -44,6 +44,8 @@ pub const TASK_PIN_PREFIX: &str = "lilia.task.pin.";
 pub const TASK_ARCHIVE_PREFIX: &str = "lilia.task.archive.";
 pub const TASK_RENAME_PREFIX: &str = "lilia.task.rename.";
 pub const TASK_DELETE_PREFIX: &str = "lilia.task.delete.";
+pub const TASK_UNREAD_DOT_PREFIX: &str = "lilia.task.unread.";
+pub const TASK_STOP_PREFIX: &str = "lilia.task.stop.";
 
 pub const STATUS_PROJECT_PICKER: &str = "lilia.status-bar.project-picker";
 pub const STATUS_PROJECT_ITEM_PREFIX: &str = "lilia.status-bar.project.";
@@ -65,6 +67,9 @@ pub const COMPOSER_MODEL_MENU: &str = "lilia.task-session.composer.model-menu";
 pub const COMPOSER_MODEL_CONFIGURE: &str = "lilia.task-session.composer.model-configure";
 pub const COMPOSER_MODEL_ITEM_PREFIX: &str = "lilia.task-session.composer.model.";
 pub const COMPOSER_MODEL_MANAGE: &str = "lilia.task-session.composer.model-manage";
+pub const COMPOSER_TASK_MODEL_CLEAR: &str = "lilia.task-session.composer.model-clear";
+pub const COMPOSER_REASONING_MENU: &str = "lilia.task-session.composer.reasoning-menu";
+pub const COMPOSER_REASONING_PREFIX: &str = "lilia.task-session.composer.reasoning.";
 pub const COMPOSER_PLAN_TOGGLE: &str = "lilia.task-session.composer.plan-toggle";
 pub const COMPOSER_PERMISSION_MENU: &str = "lilia.task-session.composer.permission-menu";
 pub const COMPOSER_PERMISSION_PREFIX: &str = "lilia.task-session.composer.permission.";
@@ -72,6 +77,8 @@ pub const COMPOSER_EDIT_CANCEL: &str = "lilia.task-session.composer.edit-cancel"
 pub const COMPOSER_JUMP_RUNNING_TASK: &str = "lilia.task-session.composer.jump-running-task";
 pub const COMPOSER_ATTACHMENT_REMOVE_PREFIX: &str =
     "lilia.task-session.composer.attachment-remove.";
+pub const COMPOSER_ATTACHMENT_PREVIEW_PREFIX: &str =
+    "lilia.task-session.composer.attachment-preview.";
 pub const COMPOSER_QUEUE_STRIP: &str = "lilia.task-session.composer.queue-strip";
 pub const COMPOSER_QUEUE_EDIT_PREFIX: &str = "lilia.task-session.composer.queue-edit.";
 pub const COMPOSER_QUEUE_CANCEL_PREFIX: &str = "lilia.task-session.composer.queue-cancel.";
@@ -79,6 +86,18 @@ pub const TIMELINE: &str = "lilia.task-session.timeline";
 pub const TIMELINE_JUMP_BOTTOM: &str = "lilia.task-session.timeline.jump-bottom";
 pub const WELCOME_CONFIGURE_PROVIDER: &str = "lilia.welcome.configure-provider";
 pub const STREAMING_REPLY_ROW: &str = "lilia.task-session.streaming-reply";
+pub const STREAMING_TOOLS_LIST: &str = "lilia.task-session.streaming-tools";
+pub const STREAMING_TOOL_CARD_PREFIX: &str = "lilia.task-session.streaming-tool.";
+pub const CONVERSATION_SEARCH_BAR: &str = "lilia.task-session.search.bar";
+pub const CONVERSATION_SEARCH_INPUT: &str = "lilia.task-session.search.input";
+pub const CONVERSATION_SEARCH_PREV: &str = "lilia.task-session.search.prev";
+pub const CONVERSATION_SEARCH_NEXT: &str = "lilia.task-session.search.next";
+pub const CONVERSATION_SEARCH_CLOSE: &str = "lilia.task-session.search.close";
+pub const MARKDOWN_CODE_COPY_PREFIX: &str = "lilia.markdown.code-copy.";
+pub const CHECKPOINT_RESTORE_DIALOG: &str = "lilia.checkpoint.restore-dialog";
+pub const CHECKPOINT_RESTORE_REWIND_CHECK: &str = "lilia.checkpoint.restore-rewind";
+pub const CHECKPOINT_RESTORE_CONFIRM: &str = "lilia.checkpoint.restore-confirm";
+pub const CHECKPOINT_RESTORE_CANCEL: &str = "lilia.checkpoint.restore-cancel";
 pub const TIMELINE_EXPAND_PREFIX: &str = "lilia.timeline.expand.";
 pub const TIMELINE_INSPECT_PREFIX: &str = "lilia.timeline.inspect.";
 pub const TIMELINE_QUOTE_PREFIX: &str = "lilia.timeline.quote.";
@@ -117,12 +136,49 @@ pub const DIFF_DETAIL_STAGE_FILE: &str = "lilia.diff.detail.stage-file";
 pub const DIFF_DETAIL_UNSTAGE_FILE: &str = "lilia.diff.detail.unstage-file";
 pub const DIFF_DETAIL_DISCARD_FILE: &str = "lilia.diff.detail.discard-file";
 pub const DIFF_VIEW: &str = "lilia.diff.view";
+pub const DIFF_REMOTE_MENU: &str = "lilia.diff.remote-menu";
+pub const DIFF_GIT_FETCH: &str = "lilia.diff.git.fetch";
+pub const DIFF_GIT_PULL: &str = "lilia.diff.git.pull";
+pub const DIFF_GIT_PUSH: &str = "lilia.diff.git.push";
+pub const DIFF_GIT_STASH_PUSH: &str = "lilia.diff.git.stash-push";
+pub const DIFF_GIT_STASH_POP: &str = "lilia.diff.git.stash-pop";
+pub const DIFF_STAGE_ALL: &str = "lilia.diff.stage-all";
+pub const DIFF_UNSTAGE_ALL: &str = "lilia.diff.unstage-all";
+pub const DIFF_BRANCH_SELECT: &str = "lilia.diff.branch-select";
+pub const DIFF_NEW_BRANCH_TOGGLE: &str = "lilia.diff.new-branch.toggle";
+pub const DIFF_NEW_BRANCH_INPUT: &str = "lilia.diff.new-branch.input";
+pub const DIFF_NEW_BRANCH_CREATE: &str = "lilia.diff.new-branch.create";
+pub const DIFF_NEW_BRANCH_CANCEL: &str = "lilia.diff.new-branch.cancel";
+pub const DIFF_SUBTAB_CHANGES: &str = "lilia.diff.subtab.changes";
+pub const DIFF_SUBTAB_LOG: &str = "lilia.diff.subtab.log";
+pub const DIFF_SUBTAB_STASHES: &str = "lilia.diff.subtab.stashes";
+pub const DIFF_SUBTAB_WORKTREES: &str = "lilia.diff.subtab.worktrees";
+pub const DIFF_WORKTREE_PATH_INPUT: &str = "lilia.diff.worktree.path";
+pub const DIFF_WORKTREE_BRANCH_INPUT: &str = "lilia.diff.worktree.branch";
+pub const DIFF_WORKTREE_ADD: &str = "lilia.diff.worktree.add";
+pub const DIFF_WORKTREE_REMOVE_PREFIX: &str = "lilia.diff.worktree.remove.";
 
 pub const FILES_REFRESH: &str = "lilia.files.refresh";
+pub const FILES_FILTER: &str = "lilia.files.filter";
 pub const FILES_NEW_TOGGLE: &str = "lilia.files.new-toggle";
 pub const FILES_NEW_INPUT: &str = "lilia.files.new.input";
 pub const FILES_NEW_CREATE: &str = "lilia.files.new.create";
 pub const FILES_NEW_CANCEL: &str = "lilia.files.new.cancel";
+pub const FILES_NEW_DIR_TOGGLE: &str = "lilia.files.new-dir.toggle";
+pub const FILES_NEW_DIR_INPUT: &str = "lilia.files.new-dir.input";
+pub const FILES_NEW_DIR_CREATE: &str = "lilia.files.new-dir.create";
+pub const FILES_NEW_DIR_CANCEL: &str = "lilia.files.new-dir.cancel";
+pub const FILES_RENAME_INPUT: &str = "lilia.files.rename.input";
+pub const FILES_RENAME_SUBMIT: &str = "lilia.files.rename.submit";
+pub const FILES_RENAME_CANCEL: &str = "lilia.files.rename.cancel";
+pub const FILES_DIR_RENAME: &str = "lilia.files.dir.rename";
+pub const FILES_DIR_DELETE: &str = "lilia.files.dir.delete";
+pub const FILES_MODE_TREE: &str = "lilia.files.mode.tree";
+pub const FILES_MODE_SEARCH: &str = "lilia.files.mode.search";
+pub const FILES_CONTENT_SEARCH_INPUT: &str = "lilia.files.content-search.input";
+pub const FILES_CONTENT_SEARCH_PREV: &str = "lilia.files.content-search.prev";
+pub const FILES_CONTENT_SEARCH_NEXT: &str = "lilia.files.content-search.next";
+pub const FILES_CONTENT_SEARCH_HIT_PREFIX: &str = "lilia.files.content-search.hit.";
 pub const FILES_TREE: &str = "lilia.files.tree";
 pub const FILES_SAVE: &str = "lilia.files.save";
 pub const FILES_DELETE: &str = "lilia.files.delete";
@@ -134,6 +190,8 @@ pub const FILES_DIAGNOSTIC_PREFIX: &str = "lilia.files.diagnostic.";
 pub const TERMINAL_SUBTAB_INTERACTIVE: &str = "lilia.terminal.subtab.interactive";
 pub const TERMINAL_SUBTAB_AGENT: &str = "lilia.terminal.subtab.agent";
 pub const TERMINAL_NEW_TAB: &str = "lilia.terminal.new-tab";
+pub const TERMINAL_SHELL_MENU: &str = "lilia.terminal.shell-menu";
+pub const TERMINAL_SHELL_PREFIX: &str = "lilia.terminal.shell.";
 pub const TERMINAL_EMPTY_NEW_TAB: &str = "lilia.terminal.empty.new-tab";
 pub const TERMINAL_STOP_AGENT: &str = "lilia.terminal.agent.stop";
 pub const TERMINAL_FOCUS_CLEAR: &str = "lilia.terminal.agent.focus-clear";
@@ -141,6 +199,7 @@ pub const TERMINAL_PTY_TAB_PREFIX: &str = "lilia.terminal.pty-tab.";
 pub const TERMINAL_PTY_VIEW: &str = "lilia.terminal.pty.view";
 pub const TERMINAL_CMD_INTERRUPT: &str = "lilia.terminal.cmd.interrupt";
 pub const TERMINAL_CMD_COPY: &str = "lilia.terminal.cmd.copy";
+pub const TERMINAL_CMD_PASTE: &str = "lilia.terminal.cmd.paste";
 
 pub const SUBAGENTS_SUBTAB_LIST: &str = "lilia.subagents.subtab.list";
 pub const SUBAGENTS_SUBTAB_TRAJECTORY: &str = "lilia.subagents.subtab.trajectory";
@@ -148,6 +207,10 @@ pub const SUBAGENTS_EXPORT: &str = "lilia.subagents.export";
 pub const SUBAGENTS_FOCUS_CLEAR: &str = "lilia.subagents.focus-clear";
 pub const SUBAGENT_TOGGLE_PREFIX: &str = "lilia.subagents.toggle.";
 pub const SUBAGENT_ABORT_PREFIX: &str = "lilia.subagents.abort.";
+pub const SUBAGENT_WORKTREE_DIFF_PREFIX: &str = "lilia.subagents.worktree.diff.";
+pub const SUBAGENT_WORKTREE_MERGE_PREFIX: &str = "lilia.subagents.worktree.merge.";
+pub const SUBAGENT_WORKTREE_CLEANUP_PREFIX: &str = "lilia.subagents.worktree.cleanup.";
+pub const SUBAGENT_WORKTREE_DIFF_DIALOG: &str = "lilia.subagents.worktree.diff-dialog";
 
 pub const TOAST_DISMISS: &str = "lilia.toast.dismiss";
 pub const PLUGINS_REFRESH: &str = "lilia.plugins.refresh";
@@ -173,12 +236,20 @@ pub const SETTINGS_PRESET_OPENAI: &str = "lilia.settings.provider.preset.openai"
 pub const SETTINGS_PRESET_ANTHROPIC: &str = "lilia.settings.provider.preset.anthropic";
 pub const SETTINGS_PRESET_DEEPSEEK: &str = "lilia.settings.provider.preset.deepseek";
 pub const SETTINGS_PRESET_OLLAMA: &str = "lilia.settings.provider.preset.ollama";
+pub const SETTINGS_PRESET_GEMINI: &str = "lilia.settings.provider.preset.gemini";
+pub const SETTINGS_PRESET_OPENROUTER: &str = "lilia.settings.provider.preset.openrouter";
 pub const SETTINGS_PRESET_CUSTOM: &str = "lilia.settings.provider.preset.custom";
 pub const SETTINGS_PROVIDER_ID: &str = "lilia.settings.provider.id";
 pub const SETTINGS_PROVIDER_PROTOCOL: &str = "lilia.settings.provider.protocol";
 pub const SETTINGS_PROVIDER_ENDPOINT: &str = "lilia.settings.provider.endpoint";
 pub const SETTINGS_PROVIDER_MODEL: &str = "lilia.settings.provider.model";
 pub const SETTINGS_PROVIDER_API_KEY: &str = "lilia.settings.provider.api-key";
+pub const SETTINGS_PROVIDER_PROXY: &str = "lilia.settings.provider.proxy";
+pub const SETTINGS_PROVIDER_CONTEXT_WINDOW: &str = "lilia.settings.provider.context-window";
+pub const SETTINGS_PROVIDER_CUSTOM_HEADERS: &str = "lilia.settings.provider.custom-headers";
+pub const SETTINGS_PROVIDER_MODEL_INPUT: &str = "lilia.settings.provider.model-input";
+pub const SETTINGS_PROVIDER_MODEL_ADD: &str = "lilia.settings.provider.model-add";
+pub const SETTINGS_PROVIDER_MODEL_REMOVE_PREFIX: &str = "lilia.settings.provider.model-remove.";
 pub const SETTINGS_PROVIDER_IS_DEFAULT: &str = "lilia.settings.provider.is-default";
 pub const SETTINGS_PROVIDER_CANCEL_EDIT: &str = "lilia.settings.provider.cancel-edit";
 pub const SETTINGS_PROVIDER_TEST: &str = "lilia.settings.provider.test";
@@ -188,6 +259,11 @@ pub const SETTINGS_PROVIDER_EDIT_PREFIX: &str = "lilia.settings.provider.edit.";
 pub const SETTINGS_PROVIDER_TEST_PREFIX: &str = "lilia.settings.provider.test.";
 pub const SETTINGS_PROVIDER_DELETE_PREFIX: &str = "lilia.settings.provider.delete.";
 pub const SETTINGS_PROVIDER_IMPORT_ENV_PREFIX: &str = "lilia.settings.provider.import-env.";
+pub const SETTINGS_PERMISSION_RULE_TOOL: &str = "lilia.settings.permission.tool";
+pub const SETTINGS_PERMISSION_RULE_PATTERN: &str = "lilia.settings.permission.pattern";
+pub const SETTINGS_PERMISSION_RULE_ACTION: &str = "lilia.settings.permission.action";
+pub const SETTINGS_PERMISSION_RULE_ADD: &str = "lilia.settings.permission.add";
+pub const SETTINGS_PERMISSION_RULE_REMOVE_PREFIX: &str = "lilia.settings.permission.remove.";
 pub const SETTINGS_WEB_SEARCH_PROVIDER: &str = "lilia.settings.web-search.provider";
 pub const SETTINGS_WEB_SEARCH_API_KEY: &str = "lilia.settings.web-search.api-key";
 pub const SETTINGS_WEB_SEARCH_CLEAR_KEY: &str = "lilia.settings.web-search.clear-key";
@@ -205,17 +281,23 @@ pub const SETTINGS_PROFILE_ACTIVATE_PREFIX: &str = "lilia.settings.profile.activ
 pub const SETTINGS_PROFILE_EDIT_PREFIX: &str = "lilia.settings.profile.edit.";
 pub const SETTINGS_PROFILE_DELETE_PREFIX: &str = "lilia.settings.profile.delete.";
 pub const SETTINGS_MCP_NAME: &str = "lilia.settings.mcp.name";
+pub const SETTINGS_MCP_SCOPE: &str = "lilia.settings.mcp.scope";
 pub const SETTINGS_MCP_TRANSPORT: &str = "lilia.settings.mcp.transport";
 pub const SETTINGS_MCP_COMMAND: &str = "lilia.settings.mcp.command";
 pub const SETTINGS_MCP_ARGS: &str = "lilia.settings.mcp.args";
+pub const SETTINGS_MCP_CWD: &str = "lilia.settings.mcp.cwd";
+pub const SETTINGS_MCP_ENV: &str = "lilia.settings.mcp.env";
 pub const SETTINGS_MCP_URL: &str = "lilia.settings.mcp.url";
+pub const SETTINGS_MCP_HEADERS: &str = "lilia.settings.mcp.headers";
 pub const SETTINGS_MCP_AUTH_TOKEN: &str = "lilia.settings.mcp.auth-token";
 pub const SETTINGS_MCP_REQUIRES_APPROVAL: &str = "lilia.settings.mcp.requires-approval";
 pub const SETTINGS_MCP_CANCEL_EDIT: &str = "lilia.settings.mcp.cancel-edit";
 pub const SETTINGS_MCP_SAVE: &str = "lilia.settings.mcp.save";
 pub const SETTINGS_MCP_TOGGLE_PREFIX: &str = "lilia.settings.mcp.toggle.";
+pub const SETTINGS_MCP_RECONNECT_PREFIX: &str = "lilia.settings.mcp.reconnect.";
 pub const SETTINGS_MCP_EDIT_PREFIX: &str = "lilia.settings.mcp.edit.";
 pub const SETTINGS_MCP_DELETE_PREFIX: &str = "lilia.settings.mcp.delete.";
+pub const SETTINGS_SKILL_SCOPE: &str = "lilia.settings.skill.scope";
 pub const SETTINGS_SKILL_NAME: &str = "lilia.settings.skill.name";
 pub const SETTINGS_SKILL_DESCRIPTION: &str = "lilia.settings.skill.description";
 pub const SETTINGS_SKILL_BODY: &str = "lilia.settings.skill.body";
@@ -224,6 +306,7 @@ pub const SETTINGS_SKILL_SAVE: &str = "lilia.settings.skill.save";
 pub const SETTINGS_SKILL_USE_PREFIX: &str = "lilia.settings.skill.use.";
 pub const SETTINGS_SKILL_EDIT_PREFIX: &str = "lilia.settings.skill.edit.";
 pub const SETTINGS_SKILL_DELETE_PREFIX: &str = "lilia.settings.skill.delete.";
+pub const SETTINGS_HOOK_SCOPE: &str = "lilia.settings.hook.scope";
 pub const SETTINGS_HOOK_ID: &str = "lilia.settings.hook.id";
 pub const SETTINGS_HOOK_EVENT: &str = "lilia.settings.hook.event";
 pub const SETTINGS_HOOK_MATCHER: &str = "lilia.settings.hook.matcher";
@@ -240,7 +323,11 @@ pub const PLUGINS_DESCRIPTION: &str = "lilia.plugins.description";
 pub const PLUGINS_KIND: &str = "lilia.plugins.kind";
 pub const PLUGINS_VALIDATE_PREFIX: &str = "lilia.plugins.validate.";
 pub const PLUGINS_RELOAD_PREFIX: &str = "lilia.plugins.reload.";
+pub const PLUGINS_UNLOAD_PREFIX: &str = "lilia.plugins.unload.";
+pub const PLUGINS_DELETE_PREFIX: &str = "lilia.plugins.delete.";
 pub const PLUGINS_UNINSTALL_PREFIX: &str = "lilia.plugins.uninstall.";
+pub const SETTINGS_MEMORY_SEARCH: &str = "lilia.settings.memory.search";
+pub const SETTINGS_MEMORY_FILTER_SCOPE: &str = "lilia.settings.memory.filter-scope";
 pub const SETTINGS_MEMORY_SCOPE: &str = "lilia.settings.memory.scope";
 pub const SETTINGS_MEMORY_TITLE: &str = "lilia.settings.memory.title";
 pub const SETTINGS_MEMORY_CONTENT: &str = "lilia.settings.memory.content";
@@ -252,12 +339,18 @@ pub const SETTINGS_MEMORY_DELETE_PREFIX: &str = "lilia.settings.memory.delete.";
 pub const SETTINGS_AUTOMATION_NAME: &str = "lilia.settings.automation.name";
 pub const SETTINGS_AUTOMATION_PROMPT: &str = "lilia.settings.automation.prompt";
 pub const SETTINGS_AUTOMATION_INTERVAL: &str = "lilia.settings.automation.interval";
+pub const SETTINGS_AUTOMATION_SCHEDULE_KIND: &str = "lilia.settings.automation.schedule-kind";
+pub const SETTINGS_AUTOMATION_CRON: &str = "lilia.settings.automation.cron";
+pub const SETTINGS_AUTOMATION_PERMISSION: &str = "lilia.settings.automation.permission";
+pub const SETTINGS_AUTOMATION_PROJECT: &str = "lilia.settings.automation.project";
 pub const SETTINGS_AUTOMATION_CANCEL_EDIT: &str = "lilia.settings.automation.cancel-edit";
 pub const SETTINGS_AUTOMATION_SAVE: &str = "lilia.settings.automation.save";
 pub const SETTINGS_AUTOMATION_TOGGLE_PREFIX: &str = "lilia.settings.automation.toggle.";
 pub const SETTINGS_AUTOMATION_RUN_PREFIX: &str = "lilia.settings.automation.run.";
 pub const SETTINGS_AUTOMATION_EDIT_PREFIX: &str = "lilia.settings.automation.edit.";
 pub const SETTINGS_AUTOMATION_DELETE_PREFIX: &str = "lilia.settings.automation.delete.";
+pub const SETTINGS_AUTOMATION_RUN_OPEN_TASK_PREFIX: &str =
+    "lilia.settings.automation.run-open-task.";
 pub const SETTINGS_REMOTE_TOGGLE: &str = "lilia.settings.remote.toggle";
 pub const SETTINGS_REMOTE_KEEP_AWAKE: &str = "lilia.settings.remote.keep-awake";
 pub const SETTINGS_REMOTE_START_PAIRING: &str = "lilia.settings.remote.start-pairing";
@@ -291,12 +384,16 @@ pub const BROWSER_TAB_SELECT_PREFIX: &str = "lilia.browser.tab.select.";
 pub const BROWSER_HOST_APPROVE_PREFIX: &str = "lilia.browser.host-request.approve.";
 pub const BROWSER_HOST_REJECT_PREFIX: &str = "lilia.browser.host-request.reject.";
 pub const BROWSER_TAKEOVER_PREFIX: &str = "lilia.browser.takeover.";
+pub const BROWSER_VISIBLE_WINDOW_TOGGLE: &str = "lilia.browser.visible-window-toggle";
+pub const BROWSER_TAKEOVER_VISIBLE_WINDOW: &str = "lilia.browser.takeover.visible-window";
 pub const BROWSER_RESUME_PREFIX: &str = "lilia.browser.resume.";
 pub const BROWSER_CLOSE_PREFIX: &str = "lilia.browser.close.";
 
 pub const APPROVAL_APPROVE_PREFIX: &str = "lilia.approval.approve.";
 pub const APPROVAL_ALLOW_SESSION_PREFIX: &str = "lilia.approval.allow-session.";
+pub const APPROVAL_ALLOW_DURABLE_PREFIX: &str = "lilia.approval.allow-durable.";
 pub const APPROVAL_DENY_PREFIX: &str = "lilia.approval.deny.";
+pub const APPROVAL_APPROVE_ALL: &str = "lilia.approval.approve-all";
 pub const MARKDOWN_IMAGE_VIEWER: &str = "lilia.markdown.image-viewer";
 pub const MARKDOWN_DIAGRAM_DIALOG: &str = "lilia.markdown.diagram-dialog";
 
@@ -367,17 +464,14 @@ fn is_node_visible_in_world(world: &UiWorld, node: StableNodeId) -> bool {
     world.is_mounted(node) && world.is_overlay_reachable(node) && !world.is_inert(node)
 }
 
-/// Bind a mounted NanaUI element to a stable debug target ID when a `TargetRegistry` is active.
-pub fn bind_target<C: ComponentView, Children>(
-    el: El<C, Children>,
-    target_id: impl Into<String>,
-) -> El<C, Children> {
+/// Create a [`NodeRef`] that registers its mounted node under `target_id` when a `TargetRegistry` is active.
+pub fn bind_target_ref(target_id: impl Into<String>) -> NodeRef {
+    let ref_node = node_ref();
     let Some(registry) = use_context::<TargetRegistry>() else {
-        return el;
+        return ref_node;
     };
     let target_id = target_id.into();
     let mount_id = target_id.clone();
-    let ref_node = node_ref();
     let mounted: Arc<Mutex<Option<StableNodeId>>> = Arc::new(Mutex::new(None));
     let mount_reg = registry.clone();
     let mount_slot = Arc::clone(&mounted);
@@ -395,7 +489,15 @@ pub fn bind_target<C: ComponentView, Children>(
             registry.unregister(&target_id, id);
         }
     });
-    el.node_ref(ref_node)
+    ref_node
+}
+
+/// Bind a mounted NanaUI element to a stable debug target ID when a `TargetRegistry` is active.
+pub fn bind_target<C: ComponentView, Children>(
+    el: El<C, Children>,
+    target_id: impl Into<String>,
+) -> El<C, Children> {
+    el.node_ref(bind_target_ref(target_id))
 }
 
 pub use bind_target as bind_target_dynamic;
@@ -685,4 +787,32 @@ pub fn ask_user_cancel_target_id(interaction_id: &str) -> String {
 
 pub fn ask_user_submit_target_id(interaction_id: &str) -> String {
     format!("{ASK_USER_SUBMIT_PREFIX}{interaction_id}")
+}
+
+pub fn task_unread_dot_target_id(task_id: &str) -> String {
+    format!("{TASK_UNREAD_DOT_PREFIX}{task_id}")
+}
+
+pub fn task_stop_target_id(task_id: &str) -> String {
+    format!("{TASK_STOP_PREFIX}{task_id}")
+}
+
+pub fn streaming_tool_card_target_id(call_id: &str) -> String {
+    format!("{STREAMING_TOOL_CARD_PREFIX}{call_id}")
+}
+
+pub fn markdown_code_copy_target_id(id: &str) -> String {
+    format!("{MARKDOWN_CODE_COPY_PREFIX}{id}")
+}
+
+pub fn composer_reasoning_target_id(effort: &str) -> String {
+    format!("{COMPOSER_REASONING_PREFIX}{effort}")
+}
+
+pub fn composer_attachment_preview_target_id(id: &str) -> String {
+    format!("{COMPOSER_ATTACHMENT_PREVIEW_PREFIX}{id}")
+}
+
+pub fn approval_allow_durable_target_id(action_id: &str) -> String {
+    format!("{APPROVAL_ALLOW_DURABLE_PREFIX}{action_id}")
 }

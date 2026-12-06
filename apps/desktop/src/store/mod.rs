@@ -5,7 +5,9 @@ pub mod tools;
 
 use std::collections::HashSet;
 
-use lilia_harness::{AgentMessage, LiliaMode, LiliaTrajectoryView, ProductTask, Project};
+use lilia_harness::{
+    AgentMessage, LiliaMode, LiliaPermissionMode, LiliaTrajectoryView, ProductTask, Project,
+};
 use nana_ui::runtime::view::{Store, StorePath};
 
 use crate::timeline::timeline_entries_from_harness;
@@ -14,6 +16,44 @@ pub use conversation::*;
 pub use settings::*;
 pub use shell::*;
 pub use tools::*;
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct WorkspaceSearchHitRow {
+    pub id: String,
+    pub path: String,
+    pub line: u32,
+    pub column: u32,
+    pub text: String,
+    pub context_preview: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct GitStashEntryRow {
+    pub index: usize,
+    pub reference: String,
+    pub branch: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct GitLogEntryRow {
+    pub hash: String,
+    pub short_hash: String,
+    pub author_name: String,
+    pub timestamp: String,
+    pub subject: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct GitWorktreeRow {
+    pub path: String,
+    pub branch: String,
+    pub head: String,
+    pub is_bare: bool,
+    pub is_detached: bool,
+    pub is_locked: bool,
+    pub is_prunable: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WorkbenchTab {
@@ -228,15 +268,36 @@ pub fn permission_mode_key(mode: lilia_harness::AgentPermissionMode) -> &'static
 
 pub fn parse_permission_mode(key: &str) -> lilia_harness::AgentPermissionMode {
     match key.trim().to_ascii_lowercase().as_str() {
-        "full" | "auto" | "auto_edit" => lilia_harness::AgentPermissionMode::Full,
+        "full" | "auto" | "auto_edit" | "bypass" | "bypass_permissions" => {
+            lilia_harness::AgentPermissionMode::Full
+        }
         "read_only" | "readonly" => lilia_harness::AgentPermissionMode::ReadOnly,
         _ => lilia_harness::AgentPermissionMode::Ask,
     }
 }
 
+pub fn lilia_permission_mode_key(mode: LiliaPermissionMode) -> &'static str {
+    match mode {
+        LiliaPermissionMode::Ask => "ask",
+        LiliaPermissionMode::AutoEdit => "full",
+        LiliaPermissionMode::Bypass => "bypass",
+        LiliaPermissionMode::ReadOnly => "read_only",
+    }
+}
+
+pub fn parse_lilia_permission_mode(key: &str) -> LiliaPermissionMode {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "full" | "auto" | "auto_edit" | "autoedit" => LiliaPermissionMode::AutoEdit,
+        "bypass" | "bypass_permissions" | "bypasspermissions" => LiliaPermissionMode::Bypass,
+        "read_only" | "readonly" => LiliaPermissionMode::ReadOnly,
+        _ => LiliaPermissionMode::Ask,
+    }
+}
+
 pub fn permission_mode_label_zh(key: &str) -> &'static str {
     match key {
-        "full" => "自动编辑",
+        "full" | "auto_edit" => "自动编辑",
+        "bypass" => "全部自动",
         "read_only" => "只读",
         _ => "询问",
     }

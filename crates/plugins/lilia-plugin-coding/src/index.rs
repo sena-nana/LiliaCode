@@ -1,12 +1,72 @@
-use std::collections::BTreeSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use lilia_plugin_workspace::{WorkspaceError, WorkspaceSandbox};
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Language as TsLanguage, Node, Parser};
 
 use crate::CodingError;
+
+const MAX_CACHED_INDEX_FILES: usize = 20_000;
+
+#[derive(Clone, Debug)]
+struct CachedIndexedFile {
+    len: u64,
+    mtime: Option<SystemTime>,
+    content_hash: u64,
+    max_file_bytes: usize,
+    symbols: Vec<SymbolEntry>,
+}
+
+/// Statistics observed by [`SymbolIndexCache`] across incremental indexing calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexCacheStats {
+    pub mtime_hits: u64,
+    pub hash_hits: u64,
+    pub misses: u64,
+    pub cached_files: usize,
+}
+
+/// Incremental mtime and content-hash cache avoiding repeated AST re-parsing of unchanged files.
+#[derive(Default)]
+pub struct SymbolIndexCache {
+    entries: HashMap<PathBuf, CachedIndexedFile>,
+    stats: IndexCacheStats,
+}
+
+impl SymbolIndexCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn stats(&self) -> IndexCacheStats {
+        let mut s = self.stats;
+        s.cached_files = self.entries.len();
+        s
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.stats = IndexCacheStats::default();
+    }
+}
+
+static GLOBAL_INDEX_CACHE: OnceLock<Mutex<SymbolIndexCache>> = OnceLock::new();
+
+fn global_index_cache() -> &'static Mutex<SymbolIndexCache> {
+    GLOBAL_INDEX_CACHE.get_or_init(|| Mutex::new(SymbolIndexCache::new()))
+}
+
+/// Returns a snapshot of the global incremental symbol index cache statistics.
+pub fn global_index_cache_stats() -> IndexCacheStats {
+    global_index_cache()
+        .lock()
+        .map(|cache| cache.stats())
+        .unwrap_or_default()
+}
 
 /// Default maximum number of symbols returned by [`index_symbols`].
 pub const DEFAULT_MAX_INDEX_RESULTS: usize = 200;
@@ -75,6 +135,28 @@ pub fn index_symbols_bounded(
     max_results: usize,
     max_file_bytes: usize,
 ) -> Result<CodeIndexResult, CodingError> {
+    let mut cache = global_index_cache()
+        .lock()
+        .map_err(|_| CodingError::InvalidInput("symbol index cache mutex poisoned".into()))?;
+    index_symbols_with_cache(
+        sandbox,
+        query,
+        path_prefix,
+        max_results,
+        max_file_bytes,
+        &mut cache,
+    )
+}
+
+/// Bounded symbol indexing using an explicit [`SymbolIndexCache`] for incremental mtime/hash caching.
+pub fn index_symbols_with_cache(
+    sandbox: &WorkspaceSandbox,
+    query: Option<&str>,
+    path_prefix: Option<&str>,
+    max_results: usize,
+    max_file_bytes: usize,
+    cache: &mut SymbolIndexCache,
+) -> Result<CodeIndexResult, CodingError> {
     if max_results == 0 {
         return Err(CodingError::InvalidInput(
             "max_results must be greater than zero".into(),
@@ -92,11 +174,25 @@ pub fn index_symbols_bounded(
         .filter(|value| !value.is_empty())
         .map(str::to_lowercase);
 
-    let mut visited_dirs = BTreeSet::new();
-    visited_dirs.insert(sandbox.root().to_path_buf());
+    // Reuse WorkspaceSandbox's .gitignore-aware traversal.
+    let raw_files = sandbox.collect_workspace_files()?;
     let mut files = Vec::new();
-    collect_indexable_files(sandbox, sandbox.root(), &mut visited_dirs, &mut files)?;
+    let mut live_paths = HashSet::new();
+    for full_path in raw_files {
+        if let Ok(rel) = sandbox.relative_path(&full_path)
+            && file_language(&rel).is_some()
+        {
+            live_paths.insert(full_path.clone());
+            files.push((rel, full_path));
+        }
+    }
     files.sort_by(|left, right| left.0.cmp(&right.0));
+
+    // Prune deleted files under this sandbox root so cache stays bounded and accurate.
+    let root = sandbox.root();
+    cache.entries.retain(|cached_path, _| {
+        !cached_path.starts_with(root) || live_paths.contains(cached_path)
+    });
 
     let mut symbols = Vec::new();
     let mut truncated = false;
@@ -113,56 +209,96 @@ pub fn index_symbols_bounded(
         if !meta.is_file() || meta.len() > max_file_bytes as u64 {
             continue;
         }
-        let Ok(bytes) = fs::read(&full_path) else {
-            continue;
-        };
-        if bytes.contains(&0) {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
+        let len = meta.len();
+        let mtime = meta.modified().ok();
 
-        let extracted = match file_language(&rel_path) {
-            Some(Language::Rust) => extract_tree_sitter_symbols(
-                &rel_path,
-                text,
-                tree_sitter_rust::LANGUAGE.into(),
-                Language::Rust,
-            ),
-            Some(Language::TypeScript) => extract_tree_sitter_symbols(
-                &rel_path,
-                text,
-                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-                Language::TypeScript,
-            ),
-            Some(Language::Tsx) => extract_tree_sitter_symbols(
-                &rel_path,
-                text,
-                tree_sitter_typescript::LANGUAGE_TSX.into(),
-                Language::Tsx,
-            ),
-            Some(Language::JavaScript) => extract_tree_sitter_symbols(
-                &rel_path,
-                text,
-                tree_sitter_javascript::LANGUAGE.into(),
-                Language::JavaScript,
-            ),
-            Some(Language::Python) => extract_tree_sitter_symbols(
-                &rel_path,
-                text,
-                tree_sitter_python::LANGUAGE.into(),
-                Language::Python,
-            ),
-            Some(Language::Go) => extract_tree_sitter_symbols(
-                &rel_path,
-                text,
-                tree_sitter_go::LANGUAGE.into(),
-                Language::Go,
-            ),
-            Some(Language::Markdown) => extract_markdown_headings(&rel_path, text),
-            Some(Language::Toml) => extract_toml_sections(&rel_path, text),
-            None => continue,
+        let extracted = if let Some(cached) = cache.entries.get(&full_path)
+            && cached.max_file_bytes == max_file_bytes
+            && cached.len == len
+            && mtime.is_some()
+            && cached.mtime == mtime
+        {
+            cache.stats.mtime_hits += 1;
+            cached.symbols.clone()
+        } else {
+            let Ok(bytes) = fs::read(&full_path) else {
+                continue;
+            };
+            if bytes.contains(&0) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            let content_hash = fnv1a_64(&bytes);
+            if let Some(cached) = cache.entries.get_mut(&full_path)
+                && cached.content_hash == content_hash
+                && cached.max_file_bytes == max_file_bytes
+            {
+                cached.len = len;
+                cached.mtime = mtime;
+                cache.stats.hash_hits += 1;
+                cached.symbols.clone()
+            } else {
+                cache.stats.misses += 1;
+                let parsed = match file_language(&rel_path) {
+                    Some(Language::Rust) => extract_tree_sitter_symbols(
+                        &rel_path,
+                        text,
+                        tree_sitter_rust::LANGUAGE.into(),
+                        Language::Rust,
+                    ),
+                    Some(Language::TypeScript) => extract_tree_sitter_symbols(
+                        &rel_path,
+                        text,
+                        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                        Language::TypeScript,
+                    ),
+                    Some(Language::Tsx) => extract_tree_sitter_symbols(
+                        &rel_path,
+                        text,
+                        tree_sitter_typescript::LANGUAGE_TSX.into(),
+                        Language::Tsx,
+                    ),
+                    Some(Language::JavaScript) => extract_tree_sitter_symbols(
+                        &rel_path,
+                        text,
+                        tree_sitter_javascript::LANGUAGE.into(),
+                        Language::JavaScript,
+                    ),
+                    Some(Language::Python) => extract_tree_sitter_symbols(
+                        &rel_path,
+                        text,
+                        tree_sitter_python::LANGUAGE.into(),
+                        Language::Python,
+                    ),
+                    Some(Language::Go) => extract_tree_sitter_symbols(
+                        &rel_path,
+                        text,
+                        tree_sitter_go::LANGUAGE.into(),
+                        Language::Go,
+                    ),
+                    Some(Language::Markdown) => extract_markdown_headings(&rel_path, text),
+                    Some(Language::Toml) => extract_toml_sections(&rel_path, text),
+                    None => continue,
+                };
+                if cache.entries.len() >= MAX_CACHED_INDEX_FILES
+                    && !cache.entries.contains_key(&full_path)
+                {
+                    cache.entries.clear();
+                }
+                cache.entries.insert(
+                    full_path.clone(),
+                    CachedIndexedFile {
+                        len,
+                        mtime,
+                        content_hash,
+                        max_file_bytes,
+                        symbols: parsed.clone(),
+                    },
+                );
+                parsed
+            }
         };
 
         for entry in extracted {
@@ -190,6 +326,15 @@ pub fn index_symbols_bounded(
         symbols,
         truncated,
     })
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -475,58 +620,6 @@ fn normalize_path_prefix(
     } else {
         Ok(Some(stripped.to_owned()))
     }
-}
-
-fn collect_indexable_files(
-    sandbox: &WorkspaceSandbox,
-    dir: &Path,
-    visited_dirs: &mut BTreeSet<PathBuf>,
-    out: &mut Vec<(String, PathBuf)>,
-) -> Result<(), CodingError> {
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        entries.push(entry?);
-    }
-    entries.sort_by_key(|entry| entry.file_name());
-
-    for entry in entries {
-        let file_name = entry.file_name();
-        if file_name == ".git" || file_name == "target" || file_name == "node_modules" {
-            continue;
-        }
-        let entry_path = entry.path();
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            let Ok(target_canon) = fs::canonicalize(&entry_path) else {
-                continue;
-            };
-            if !target_canon.starts_with(sandbox.root()) {
-                continue;
-            }
-            if target_canon.is_dir() {
-                if visited_dirs.insert(target_canon.clone()) {
-                    collect_indexable_files(sandbox, &target_canon, visited_dirs, out)?;
-                }
-            } else if target_canon.is_file()
-                && let Ok(rel) = sandbox.relative_path(&target_canon)
-                && file_language(&rel).is_some()
-            {
-                out.push((rel, target_canon));
-            }
-        } else if file_type.is_dir() {
-            let canon_dir = fs::canonicalize(&entry_path)?;
-            if canon_dir.starts_with(sandbox.root()) && visited_dirs.insert(canon_dir.clone()) {
-                collect_indexable_files(sandbox, &canon_dir, visited_dirs, out)?;
-            }
-        } else if file_type.is_file()
-            && let Ok(rel) = sandbox.relative_path(&entry_path)
-            && file_language(&rel).is_some()
-        {
-            out.push((rel, entry_path));
-        }
-    }
-
-    Ok(())
 }
 
 fn extract_markdown_headings(path: &str, text: &str) -> Vec<SymbolEntry> {

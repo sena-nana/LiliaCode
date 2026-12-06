@@ -2,7 +2,10 @@ use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
+use lilia_platform::process_tree::ProcessTreeGuard;
 use lilia_plugin_workspace::{WorkspaceError, WorkspaceSandbox};
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +16,10 @@ use crate::diff::{DiffFile, extract_single_hunk_patch_from_raw, parse_unified_di
 pub const DEFAULT_MAX_DIFF_BYTES: usize = 256 * 1024;
 /// Default byte cap for structured git metadata commands (1 MiB).
 pub const DEFAULT_MAX_GIT_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Default execution timeout for local git commands (30s).
+pub const DEFAULT_GIT_TIMEOUT_MS: u64 = 30_000;
+/// Default execution timeout for network git commands (`fetch`/`pull`/`push`, 60s).
+pub const DEFAULT_GIT_NETWORK_TIMEOUT_MS: u64 = 60_000;
 
 /// Snapshot of git working tree and index status inside a workspace.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +73,36 @@ pub struct GitBranchInfo {
     pub name: String,
     pub is_current: bool,
     pub upstream: Option<String>,
+}
+
+/// Result of a git remote transfer command (`fetch`, `pull`, `push`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitTransferResult {
+    pub operation: String,
+    pub remote: Option<String>,
+    pub branch: Option<String>,
+    pub summary: String,
+    pub status: GitStatusSnapshot,
+}
+
+/// Single entry in `git stash list`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStashEntry {
+    pub index: usize,
+    pub reference: String,
+    pub branch: Option<String>,
+    pub message: String,
+}
+
+/// Single commit entry returned by [`git_log`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitLogEntry {
+    pub hash: String,
+    pub short_hash: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub timestamp: String,
+    pub subject: String,
 }
 
 struct BoundedProcessOutput {
@@ -244,8 +281,27 @@ pub fn git_worktree_add(
     worktree_path: &Path,
     branch_name: Option<&str>,
 ) -> Result<GitWorktreeCreated, CodingError> {
+    git_worktree_add_internal(sandbox, None, worktree_path, branch_name)
+}
+
+/// Creates a new isolated git worktree at `worktree_path` under an explicit `approved_root`.
+pub fn git_worktree_add_under(
+    sandbox: &WorkspaceSandbox,
+    approved_root: &Path,
+    worktree_path: &Path,
+    branch_name: Option<&str>,
+) -> Result<GitWorktreeCreated, CodingError> {
+    git_worktree_add_internal(sandbox, Some(approved_root), worktree_path, branch_name)
+}
+
+fn git_worktree_add_internal(
+    sandbox: &WorkspaceSandbox,
+    approved_root: Option<&Path>,
+    worktree_path: &Path,
+    branch_name: Option<&str>,
+) -> Result<GitWorktreeCreated, CodingError> {
     ensure_git_repo(sandbox)?;
-    let clean_path = resolve_worktree_path(sandbox, worktree_path)?;
+    let clean_path = resolve_worktree_path_with_root(sandbox, worktree_path, approved_root, false)?;
     if let Ok(canon) = std::fs::canonicalize(&clean_path)
         && canon == sandbox.root()
     {
@@ -299,8 +355,27 @@ pub fn git_worktree_remove(
     worktree_path: &Path,
     force: bool,
 ) -> Result<(), CodingError> {
+    git_worktree_remove_internal(sandbox, None, worktree_path, force)
+}
+
+/// Removes a linked git worktree at `worktree_path` confined to `sandbox` or `approved_root`.
+pub fn git_worktree_remove_under(
+    sandbox: &WorkspaceSandbox,
+    approved_root: &Path,
+    worktree_path: &Path,
+    force: bool,
+) -> Result<(), CodingError> {
+    git_worktree_remove_internal(sandbox, Some(approved_root), worktree_path, force)
+}
+
+fn git_worktree_remove_internal(
+    sandbox: &WorkspaceSandbox,
+    approved_root: Option<&Path>,
+    worktree_path: &Path,
+    force: bool,
+) -> Result<(), CodingError> {
     ensure_git_repo(sandbox)?;
-    let clean_path = resolve_worktree_path(sandbox, worktree_path)?;
+    let clean_path = resolve_worktree_path_with_root(sandbox, worktree_path, approved_root, true)?;
 
     if let Ok(canon) = std::fs::canonicalize(&clean_path)
         && canon == sandbox.root()
@@ -622,6 +697,334 @@ pub fn git_checkout_branch(
     git_status(sandbox)
 }
 
+/// Fetches updates from `remote` (or all configured default remote) with optional `--prune`.
+pub fn git_fetch(
+    sandbox: &WorkspaceSandbox,
+    remote: Option<&str>,
+    prune: bool,
+) -> Result<GitTransferResult, CodingError> {
+    ensure_git_repo(sandbox)?;
+    let validated_remote = match remote.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => Some(validate_remote_name(r)?),
+        None => None,
+    };
+    let mut args: Vec<&str> = vec!["fetch"];
+    if prune {
+        args.push("--prune");
+    }
+    if let Some(ref r) = validated_remote {
+        args.push(r.as_str());
+    }
+    let label = format!("git {}", args.join(" "));
+    let output = run_git_bounded_with_timeout(
+        sandbox,
+        &args,
+        DEFAULT_MAX_GIT_OUTPUT_BYTES,
+        Duration::from_millis(DEFAULT_GIT_NETWORK_TIMEOUT_MS),
+    )?;
+    check_git_success(&output, &label)?;
+    let summary = summarize_git_output(&output, "Fetched successfully");
+    let status = git_status(sandbox)?;
+    Ok(GitTransferResult {
+        operation: "fetch".to_owned(),
+        remote: validated_remote,
+        branch: None,
+        summary,
+        status,
+    })
+}
+
+/// Pulls updates from `remote`/`branch` into the current working tree (optionally with `--rebase`).
+pub fn git_pull(
+    sandbox: &WorkspaceSandbox,
+    remote: Option<&str>,
+    branch: Option<&str>,
+    rebase: bool,
+) -> Result<GitTransferResult, CodingError> {
+    ensure_git_repo(sandbox)?;
+    let validated_remote = match remote.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => Some(validate_remote_name(r)?),
+        None => None,
+    };
+    let validated_branch = match branch.map(str::trim).filter(|b| !b.is_empty()) {
+        Some(b) => Some(validate_branch_name(b)?),
+        None => None,
+    };
+    if validated_branch.is_some() && validated_remote.is_none() {
+        return Err(CodingError::InvalidInput(
+            "git_pull requires `remote` when `branch` is specified".into(),
+        ));
+    }
+    let mut args: Vec<&str> = vec!["pull"];
+    if rebase {
+        args.push("--rebase");
+    }
+    if let Some(ref r) = validated_remote {
+        args.push(r.as_str());
+    }
+    if let Some(ref b) = validated_branch {
+        args.push(b.as_str());
+    }
+    let label = format!("git {}", args.join(" "));
+    let output = run_git_bounded_with_timeout(
+        sandbox,
+        &args,
+        DEFAULT_MAX_GIT_OUTPUT_BYTES,
+        Duration::from_millis(DEFAULT_GIT_NETWORK_TIMEOUT_MS),
+    )?;
+    check_git_success(&output, &label)?;
+    let summary = summarize_git_output(&output, "Pulled successfully");
+    let status = git_status(sandbox)?;
+    Ok(GitTransferResult {
+        operation: "pull".to_owned(),
+        remote: validated_remote,
+        branch: validated_branch,
+        summary,
+        status,
+    })
+}
+
+/// Pushes commits to `remote`/`branch` with optional `-u` (`--set-upstream`).
+pub fn git_push(
+    sandbox: &WorkspaceSandbox,
+    remote: Option<&str>,
+    branch: Option<&str>,
+    set_upstream: bool,
+) -> Result<GitTransferResult, CodingError> {
+    ensure_git_repo(sandbox)?;
+    let validated_remote = match remote.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => Some(validate_remote_name(r)?),
+        None => None,
+    };
+    let validated_branch = match branch.map(str::trim).filter(|b| !b.is_empty()) {
+        Some(b) => Some(validate_branch_name(b)?),
+        None => None,
+    };
+    if validated_branch.is_some() && validated_remote.is_none() {
+        return Err(CodingError::InvalidInput(
+            "git_push requires `remote` when `branch` is specified".into(),
+        ));
+    }
+    let mut args: Vec<&str> = vec!["push"];
+    if set_upstream {
+        args.push("-u");
+    }
+    if let Some(ref r) = validated_remote {
+        args.push(r.as_str());
+    }
+    if let Some(ref b) = validated_branch {
+        args.push(b.as_str());
+    }
+    let label = format!("git {}", args.join(" "));
+    let output = run_git_bounded_with_timeout(
+        sandbox,
+        &args,
+        DEFAULT_MAX_GIT_OUTPUT_BYTES,
+        Duration::from_millis(DEFAULT_GIT_NETWORK_TIMEOUT_MS),
+    )?;
+    check_git_success(&output, &label)?;
+    let summary = summarize_git_output(&output, "Pushed successfully");
+    let status = git_status(sandbox)?;
+    Ok(GitTransferResult {
+        operation: "push".to_owned(),
+        remote: validated_remote,
+        branch: validated_branch,
+        summary,
+        status,
+    })
+}
+
+/// Saves local modifications into a new stash entry (`git stash push`).
+pub fn git_stash_push(
+    sandbox: &WorkspaceSandbox,
+    message: Option<&str>,
+    include_untracked: bool,
+) -> Result<GitStatusSnapshot, CodingError> {
+    ensure_git_repo(sandbox)?;
+    let mut args: Vec<&str> = vec!["stash", "push"];
+    if include_untracked {
+        args.push("--include-untracked");
+    }
+    let clean_msg = message
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| {
+            if m.contains('\0') {
+                return Err(CodingError::InvalidInput(
+                    "stash message must not contain null bytes".into(),
+                ));
+            }
+            Ok(m)
+        })
+        .transpose()?;
+    if let Some(msg) = clean_msg {
+        args.push("-m");
+        args.push(msg);
+    }
+    let output = run_git_bounded(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+    check_git_success(&output, "git stash push")?;
+    git_status(sandbox)
+}
+
+/// Applies and drops a stash entry (`git stash pop [stash@{index}]`).
+pub fn git_stash_pop(
+    sandbox: &WorkspaceSandbox,
+    index: Option<usize>,
+) -> Result<GitStatusSnapshot, CodingError> {
+    ensure_git_repo(sandbox)?;
+    let stash_ref = index.map(|i| format!("stash@{{{i}}}"));
+    let mut args: Vec<&str> = vec!["stash", "pop"];
+    if let Some(ref r) = stash_ref {
+        args.push(r.as_str());
+    }
+    let output = run_git_bounded(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+    check_git_success(&output, "git stash pop")?;
+    git_status(sandbox)
+}
+
+/// Lists stash entries inside `sandbox` (`git stash list`).
+pub fn git_stash_list(sandbox: &WorkspaceSandbox) -> Result<Vec<GitStashEntry>, CodingError> {
+    if !is_inside_work_tree(sandbox)? {
+        return Ok(Vec::new());
+    }
+    let output = run_git_bounded(
+        sandbox,
+        &["stash", "list", "--format=%gd%x09%s"],
+        DEFAULT_MAX_GIT_OUTPUT_BYTES,
+    )?;
+    check_git_success(&output, "git stash list")?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut entries = Vec::new();
+    for (fallback_idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        let (reference, raw_msg) = line.split_once('\t').unwrap_or((line, ""));
+        let index = reference
+            .strip_prefix("stash@{")
+            .and_then(|s| s.strip_suffix('}'))
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(fallback_idx);
+        let (branch, message) = if let Some(rest) = raw_msg
+            .strip_prefix("WIP on ")
+            .or_else(|| raw_msg.strip_prefix("On "))
+        {
+            if let Some((b, msg)) = rest.split_once(": ") {
+                (Some(b.to_owned()), msg.to_owned())
+            } else {
+                (None, raw_msg.to_owned())
+            }
+        } else {
+            (None, raw_msg.to_owned())
+        };
+        entries.push(GitStashEntry {
+            index,
+            reference: reference.to_owned(),
+            branch,
+            message,
+        });
+    }
+    Ok(entries)
+}
+
+/// Returns up to `limit` commit log entries from `branch` (or `HEAD`).
+pub fn git_log(
+    sandbox: &WorkspaceSandbox,
+    limit: usize,
+    branch: Option<&str>,
+) -> Result<Vec<GitLogEntry>, CodingError> {
+    if limit == 0 {
+        return Err(CodingError::InvalidInput(
+            "git_log limit must be greater than zero".into(),
+        ));
+    }
+    if !is_inside_work_tree(sandbox)? {
+        return Ok(Vec::new());
+    }
+    let capped = limit.min(500);
+    let count_arg = format!("-n{capped}");
+    let validated_branch = match branch.map(str::trim).filter(|b| !b.is_empty()) {
+        Some(b) => Some(validate_branch_name(b)?),
+        None => None,
+    };
+    let mut args: Vec<&str> = vec![
+        "log",
+        count_arg.as_str(),
+        "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s%x1e",
+    ];
+    if let Some(ref b) = validated_branch {
+        args.push(b.as_str());
+    }
+    let output = run_git_bounded(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("does not have any commits yet")
+            || lower.contains("unknown revision")
+            || lower.contains("bad default revision 'head'")
+        {
+            return Ok(Vec::new());
+        }
+        return Err(CodingError::GitFailed {
+            command: format!("git {}", args.join(" ")),
+            code: output.status.code(),
+            stderr,
+        });
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut entries = Vec::new();
+    for record in text.split('\x1e') {
+        let record = record.trim_matches(['\r', '\n']);
+        if record.is_empty() {
+            continue;
+        }
+        let mut fields = record.splitn(6, '\x1f');
+        let hash = fields.next().unwrap_or_default().trim().to_owned();
+        let short_hash = fields.next().unwrap_or_default().trim().to_owned();
+        let author_name = fields.next().unwrap_or_default().to_owned();
+        let author_email = fields.next().unwrap_or_default().to_owned();
+        let timestamp = fields.next().unwrap_or_default().trim().to_owned();
+        let subject = fields.next().unwrap_or_default().to_owned();
+        if !hash.is_empty() {
+            entries.push(GitLogEntry {
+                hash,
+                short_hash,
+                author_name,
+                author_email,
+                timestamp,
+                subject,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+fn validate_remote_name(remote: &str) -> Result<String, CodingError> {
+    let trimmed = remote.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(CodingError::InvalidInput(format!(
+            "invalid git remote name `{remote}`"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn summarize_git_output(output: &BoundedProcessOutput, fallback: &str) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (false, false) => format!("{stdout}\n{stderr}"),
+        (false, true) => stdout,
+        (true, false) => stderr,
+        (true, true) => fallback.to_owned(),
+    }
+}
+
 fn validate_branch_name(branch: &str) -> Result<String, CodingError> {
     let trimmed = branch.trim();
     if trimmed.is_empty()
@@ -636,9 +1039,11 @@ fn validate_branch_name(branch: &str) -> Result<String, CodingError> {
     Ok(trimmed.to_owned())
 }
 
-fn resolve_worktree_path(
+fn resolve_worktree_path_with_root(
     sandbox: &WorkspaceSandbox,
     worktree_path: &Path,
+    approved_root: Option<&Path>,
+    allow_existing_worktree: bool,
 ) -> Result<PathBuf, CodingError> {
     let raw = worktree_path.as_os_str();
     if raw.is_empty() {
@@ -659,6 +1064,14 @@ fn resolve_worktree_path(
             )));
         }
     }
+    for component in worktree_path.components() {
+        if matches!(component, Component::ParentDir) {
+            return Err(WorkspaceError::PathEscape {
+                path: worktree_path.display().to_string(),
+            }
+            .into());
+        }
+    }
     let resolved = if worktree_path.is_relative() {
         sandbox.root().join(worktree_path)
     } else {
@@ -674,7 +1087,96 @@ fn resolve_worktree_path(
             clean.display()
         )));
     }
-    Ok(clean)
+
+    let canon_target = canonicalize_with_missing_tail(&clean).map_err(|_| {
+        CodingError::from(WorkspaceError::PathEscape {
+            path: worktree_path.display().to_string(),
+        })
+    })?;
+    let canon_clean = strip_windows_verbatim_prefix(&canon_target);
+
+    let mut allowed_roots = vec![strip_windows_verbatim_prefix(sandbox.root())];
+    if let Some(extra) = approved_root
+        && let Ok(canon_extra) = std::fs::canonicalize(extra)
+    {
+        allowed_roots.push(strip_windows_verbatim_prefix(&canon_extra));
+    }
+    if let Some(lilia_home) = std::env::var_os("LILIA_HOME").filter(|v| !v.is_empty()) {
+        let wt_dir = PathBuf::from(lilia_home).join("worktrees");
+        if let Ok(canon_wt) = canonicalize_with_missing_tail(&wt_dir) {
+            allowed_roots.push(strip_windows_verbatim_prefix(&canon_wt));
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+    {
+        let wt_dir = PathBuf::from(home).join(".lilia").join("worktrees");
+        if let Ok(canon_wt) = canonicalize_with_missing_tail(&wt_dir) {
+            allowed_roots.push(strip_windows_verbatim_prefix(&canon_wt));
+        }
+    }
+    let temp_wt = std::env::temp_dir().join("lilia-worktrees");
+    if let Ok(canon_temp_wt) = canonicalize_with_missing_tail(&temp_wt) {
+        allowed_roots.push(strip_windows_verbatim_prefix(&canon_temp_wt));
+    }
+    // Support `<lilia_home>/worktrees/<subagent_id>` where `subagent.rs` pre-creates `worktrees`.
+    if let Some(parent) = canon_clean.parent()
+        && parent.file_name().is_some_and(|n| n == "worktrees")
+        && let Ok(meta) = std::fs::symlink_metadata(parent)
+        && meta.is_dir()
+        && !meta.file_type().is_symlink()
+    {
+        allowed_roots.push(parent.to_path_buf());
+    }
+    if allow_existing_worktree && let Ok(existing) = git_worktree_list(sandbox) {
+        for wt in existing {
+            if let Ok(canon_wt) = std::fs::canonicalize(&wt.path) {
+                let clean_wt = strip_windows_verbatim_prefix(&canon_wt);
+                if clean_wt != strip_windows_verbatim_prefix(sandbox.root()) {
+                    allowed_roots.push(clean_wt);
+                }
+            }
+        }
+    }
+
+    if !allowed_roots
+        .iter()
+        .any(|root| canon_clean == *root || canon_clean.starts_with(root))
+    {
+        return Err(WorkspaceError::PathEscape {
+            path: worktree_path.display().to_string(),
+        }
+        .into());
+    }
+
+    Ok(canon_clean)
+}
+
+fn canonicalize_with_missing_tail(path: &Path) -> Result<PathBuf, std::io::Error> {
+    let mut probe = path.to_path_buf();
+    let mut missing: Vec<OsString> = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&probe) {
+            Ok(_) => {
+                let mut canon = std::fs::canonicalize(&probe)?;
+                for part in missing.iter().rev() {
+                    canon.push(part);
+                }
+                return Ok(canon);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = probe.file_name().map(OsStr::to_os_string) else {
+                    return Err(err);
+                };
+                missing.push(name);
+                if !probe.pop() {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
@@ -841,12 +1343,7 @@ where
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    ProcessTreeGuard::configure_command(&mut command, true);
     command
 }
 
@@ -855,11 +1352,26 @@ fn run_git_with_stdin(
     args: &[&str],
     stdin_bytes: &[u8],
 ) -> Result<BoundedProcessOutput, CodingError> {
+    run_git_with_stdin_timeout(
+        sandbox,
+        args,
+        stdin_bytes,
+        Duration::from_millis(DEFAULT_GIT_TIMEOUT_MS),
+    )
+}
+
+fn run_git_with_stdin_timeout(
+    sandbox: &WorkspaceSandbox,
+    args: &[&str],
+    stdin_bytes: &[u8],
+    timeout: Duration,
+) -> Result<BoundedProcessOutput, CodingError> {
     const MAX_STDERR_BYTES: usize = 64 * 1024;
     let mut command = git_command(sandbox, args);
     command.stdin(Stdio::piped());
 
     let mut child = command.spawn().map_err(CodingError::GitSpawn)?;
+    let mut tree_guard = ProcessTreeGuard::attach(&child);
     let stdin_pipe = child.stdin.take();
     let stdout_pipe = child
         .stdout
@@ -870,32 +1382,37 @@ fn run_git_with_stdin(
         .take()
         .ok_or_else(|| CodingError::InvalidInput("failed to capture git stderr".into()))?;
 
-    let (stdin_res, stdout_res, stderr_res) = std::thread::scope(|scope| {
-        let out_handle = scope.spawn(|| read_bounded(stdout_pipe, DEFAULT_MAX_GIT_OUTPUT_BYTES));
-        let err_handle = scope.spawn(|| read_bounded(stderr_pipe, MAX_STDERR_BYTES));
-        let in_handle = scope.spawn(move || -> std::io::Result<()> {
+    let owned_stdin = stdin_bytes.to_vec();
+    let (in_tx, in_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = (|| -> std::io::Result<()> {
             if let Some(mut stdin) = stdin_pipe {
-                stdin.write_all(stdin_bytes)?;
+                stdin.write_all(&owned_stdin)?;
                 stdin.flush()?;
             }
             Ok(())
-        });
-        let in_res = in_handle
-            .join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")));
-        let out = out_handle
-            .join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("stdout reader thread panicked")));
-        let err = err_handle
-            .join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("stderr reader thread panicked")));
-        (in_res, out, err)
+        })();
+        let _ = in_tx.send(res);
+    });
+    let (out_tx, out_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = out_tx.send(read_bounded(stdout_pipe, DEFAULT_MAX_GIT_OUTPUT_BYTES));
+    });
+    let (err_tx, err_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = err_tx.send(read_bounded(stderr_pipe, MAX_STDERR_BYTES));
     });
 
-    stdin_res?;
-    let (stdout, stdout_truncated) = stdout_res?;
-    let (stderr, _) = stderr_res?;
-    let status = child.wait()?;
+    let status = wait_child_with_timeout(&mut child, &mut tree_guard, timeout, args)?;
+    let _ = in_rx.recv_timeout(Duration::from_millis(500));
+    let (stdout, stdout_truncated) = out_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_else(|_| Ok((Vec::new(), false)))?;
+    let (stderr, _) = err_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_else(|_| Ok((Vec::new(), false)))?;
+    tree_guard.terminate();
+
     Ok(BoundedProcessOutput {
         status,
         stdout,
@@ -925,7 +1442,101 @@ fn run_git_bounded(
     args: &[&str],
     max_stdout_bytes: usize,
 ) -> Result<BoundedProcessOutput, CodingError> {
-    run_git_bounded_os(sandbox, args, max_stdout_bytes)
+    run_git_bounded_with_timeout(
+        sandbox,
+        args,
+        max_stdout_bytes,
+        Duration::from_millis(DEFAULT_GIT_TIMEOUT_MS),
+    )
+}
+
+fn run_git_bounded_with_timeout<I, S>(
+    sandbox: &WorkspaceSandbox,
+    args: I,
+    max_stdout_bytes: usize,
+    timeout: Duration,
+) -> Result<BoundedProcessOutput, CodingError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    const MAX_STDERR_BYTES: usize = 64 * 1024;
+    let collected_args: Vec<OsString> = args
+        .into_iter()
+        .map(|s| s.as_ref().to_os_string())
+        .collect();
+
+    let mut command = git_command(sandbox, &collected_args);
+    command.stdin(Stdio::null());
+
+    let mut child = command.spawn().map_err(CodingError::GitSpawn)?;
+    let mut tree_guard = ProcessTreeGuard::attach(&child);
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| CodingError::InvalidInput("failed to capture git stdout".into()))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| CodingError::InvalidInput("failed to capture git stderr".into()))?;
+
+    let (out_tx, out_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = out_tx.send(read_bounded(stdout_pipe, max_stdout_bytes));
+    });
+    let (err_tx, err_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = err_tx.send(read_bounded(stderr_pipe, MAX_STDERR_BYTES));
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut stdout_result: Option<(Vec<u8>, bool)> = None;
+    let status = loop {
+        if stdout_result.is_none()
+            && let Ok(res) = out_rx.try_recv()
+        {
+            let (buf, truncated) = res?;
+            let was_truncated = truncated;
+            stdout_result = Some((buf, truncated));
+            if was_truncated {
+                tree_guard.terminate();
+                let _ = child.kill();
+                break child.wait()?;
+            }
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            tree_guard.terminate();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CodingError::GitFailed {
+                command: format_git_cmd_os(&collected_args),
+                code: None,
+                stderr: format!("git command timed out after {}ms", timeout.as_millis()),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let (stdout, stdout_truncated) = match stdout_result {
+        Some(res) => res,
+        None => out_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| Ok((Vec::new(), false)))?,
+    };
+    let (stderr, _) = err_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_else(|_| Ok((Vec::new(), false)))?;
+    tree_guard.terminate();
+
+    Ok(BoundedProcessOutput {
+        status,
+        stdout,
+        stdout_truncated,
+        stderr,
+    })
 }
 
 fn run_git_bounded_os<I, S>(
@@ -937,46 +1548,45 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    const MAX_STDERR_BYTES: usize = 64 * 1024;
+    run_git_bounded_with_timeout(
+        sandbox,
+        args,
+        max_stdout_bytes,
+        Duration::from_millis(DEFAULT_GIT_TIMEOUT_MS),
+    )
+}
 
-    let mut command = git_command(sandbox, args);
-    command.stdin(Stdio::null());
-
-    let mut child = command.spawn().map_err(CodingError::GitSpawn)?;
-    let stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| CodingError::InvalidInput("failed to capture git stdout".into()))?;
-    let stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| CodingError::InvalidInput("failed to capture git stderr".into()))?;
-
-    let (stdout_res, stderr_res) = std::thread::scope(|scope| {
-        let out_handle = scope.spawn(|| read_bounded(stdout_pipe, max_stdout_bytes));
-        let err_handle = scope.spawn(|| read_bounded(stderr_pipe, MAX_STDERR_BYTES));
-        let out = out_handle
-            .join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("stdout reader thread panicked")));
-        let err = err_handle
-            .join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("stderr reader thread panicked")));
-        (out, err)
-    });
-
-    let (stdout, stdout_truncated) = stdout_res?;
-    let (stderr, _) = stderr_res?;
-    if stdout_truncated {
-        let _ = child.kill();
+fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    tree_guard: &mut ProcessTreeGuard,
+    timeout: Duration,
+    args: &[&str],
+) -> Result<ExitStatus, CodingError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            tree_guard.terminate();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CodingError::GitFailed {
+                command: format!("git {}", args.join(" ")),
+                code: None,
+                stderr: format!("git command timed out after {}ms", timeout.as_millis()),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    let status = child.wait()?;
+}
 
-    Ok(BoundedProcessOutput {
-        status,
-        stdout,
-        stdout_truncated,
-        stderr,
-    })
+fn format_git_cmd_os(args: &[OsString]) -> String {
+    let parts: Vec<String> = args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    format!("git {}", parts.join(" "))
 }
 
 fn read_bounded(mut reader: impl Read, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {

@@ -13,6 +13,101 @@ use crate::TerminalError;
 pub const DEFAULT_PTY_SCROLLBACK_BYTES: usize = 256 * 1024;
 const PTY_READ_CHUNK_BYTES: usize = 4 * 1024;
 
+/// Descriptor for an available interactive shell preset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellPreset {
+    pub id: String,
+    pub label: String,
+    pub program: String,
+    pub available: bool,
+}
+
+/// Lists shell presets supported on this host OS along with their local availability.
+pub fn list_available_shells() -> Vec<ShellPreset> {
+    #[cfg(windows)]
+    {
+        let candidates = [
+            ("pwsh", "PowerShell 7", "pwsh.exe"),
+            ("powershell", "Windows PowerShell", "powershell.exe"),
+            ("cmd", "Command Prompt", "cmd.exe"),
+            ("bash", "Git Bash", "bash.exe"),
+            ("wsl", "WSL", "wsl.exe"),
+        ];
+        candidates
+            .into_iter()
+            .map(|(id, label, prog)| {
+                let resolved = find_executable_in_path(prog).unwrap_or_else(|| prog.to_owned());
+                let available = find_executable_in_path(prog).is_some();
+                ShellPreset {
+                    id: id.to_owned(),
+                    label: label.to_owned(),
+                    program: resolved,
+                    available,
+                }
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut presets = Vec::new();
+        if let Ok(default_shell) = std::env::var("SHELL") {
+            let trimmed = default_shell.trim();
+            if !trimmed.is_empty() {
+                presets.push(ShellPreset {
+                    id: "default".to_owned(),
+                    label: "Default Shell".to_owned(),
+                    program: trimmed.to_owned(),
+                    available: Path::new(trimmed).is_file(),
+                });
+            }
+        }
+        for (id, label, prog) in [
+            ("zsh", "Zsh", "zsh"),
+            ("bash", "Bash", "bash"),
+            ("fish", "Fish", "fish"),
+            ("sh", "POSIX sh", "/bin/sh"),
+        ] {
+            let resolved = find_executable_in_path(prog).unwrap_or_else(|| prog.to_owned());
+            let available = if Path::new(prog).is_absolute() {
+                Path::new(prog).is_file()
+            } else {
+                find_executable_in_path(prog).is_some()
+            };
+            presets.push(ShellPreset {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                program: resolved,
+                available,
+            });
+        }
+        presets
+    }
+}
+
+fn find_executable_in_path(command: &str) -> Option<String> {
+    let p = Path::new(command);
+    if p.is_absolute() || p.components().count() > 1 {
+        return p.is_file().then(|| p.to_string_lossy().into_owned());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let direct = dir.join(command);
+        if direct.is_file() {
+            return Some(direct.to_string_lossy().into_owned());
+        }
+        #[cfg(windows)]
+        if p.extension().is_none() {
+            for ext in ["exe", "cmd", "bat", "com"] {
+                let with_ext = dir.join(format!("{command}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Metadata snapshot of a persistent interactive user PTY session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PtySessionInfo {
@@ -180,6 +275,17 @@ impl PtySessionManager {
             next_id: AtomicU64::new(1),
             sessions: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Spawns a new interactive shell inside an OS PTY rooted at `cwd` (alias for [`Self::spawn_session`]).
+    pub fn spawn(
+        &self,
+        cwd: &Path,
+        shell: Option<&str>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<PtySessionInfo, TerminalError> {
+        self.spawn_session(cwd, shell, cols, rows)
     }
 
     /// Spawns a new interactive shell inside an OS PTY rooted at `cwd`.
@@ -407,6 +513,12 @@ impl std::fmt::Debug for LivePtySession {
 
 fn resolve_shell(requested: Option<&str>) -> String {
     if let Some(shell) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(preset) = list_available_shells()
+            .into_iter()
+            .find(|p| p.id.eq_ignore_ascii_case(shell) && p.available)
+        {
+            return preset.program;
+        }
         return shell.to_owned();
     }
     #[cfg(windows)]
@@ -469,6 +581,7 @@ mod platform {
 
     const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
     const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
     const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
     const STILL_ACTIVE: u32 = 259;
 
@@ -656,14 +769,18 @@ mod platform {
     fn format_windows_pty_command(shell: &str) -> String {
         let trimmed = shell.trim();
         let unquoted = trimmed.trim_matches('"');
-        let is_bare_cmd = Path::new(unquoted)
+        let has_flags = trimmed.contains(" /") || trimmed.contains(" -");
+        let file_name = Path::new(unquoted)
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd")
-            })
-            && !trimmed.contains(" /")
-            && !trimmed.contains(" -");
+            .unwrap_or("");
+        let is_bare_cmd = !has_flags
+            && (file_name.eq_ignore_ascii_case("cmd.exe") || file_name.eq_ignore_ascii_case("cmd"));
+        let is_bare_ps = !has_flags
+            && (file_name.eq_ignore_ascii_case("powershell.exe")
+                || file_name.eq_ignore_ascii_case("powershell")
+                || file_name.eq_ignore_ascii_case("pwsh.exe")
+                || file_name.eq_ignore_ascii_case("pwsh"));
         let quoted = if trimmed.contains(' ') && !trimmed.starts_with('"') {
             format!("\"{trimmed}\"")
         } else {
@@ -671,6 +788,10 @@ mod platform {
         };
         if is_bare_cmd {
             format!("{quoted} /K chcp 65001>nul")
+        } else if is_bare_ps {
+            format!(
+                "{quoted} -NoLogo -NoExit -Command \"[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; chcp 65001 > $null\""
+            )
         } else {
             quoted
         }
@@ -782,6 +903,11 @@ mod platform {
                 .chain(std::iter::once(0))
                 .collect();
 
+            let mut env = crate::env::filtered_environment();
+            env.insert("TERM".to_owned(), "xterm-256color".to_owned());
+            env.insert("COLORTERM".to_owned(), "truecolor".to_owned());
+            let mut env_block = crate::env::encode_windows_utf16_env_block(&env);
+
             let mut pi: ProcessInformation = unsafe { zeroed() };
             let created = unsafe {
                 CreateProcessW(
@@ -790,8 +916,8 @@ mod platform {
                     null_mut(),
                     null_mut(),
                     0,
-                    EXTENDED_STARTUPINFO_PRESENT,
-                    null_mut(),
+                    EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                    env_block.as_mut_ptr().cast::<c_void>(),
                     cwd_utf16.as_ptr(),
                     &mut si.startup_info,
                     &mut pi,
@@ -1008,13 +1134,14 @@ mod platform {
 
     pub(super) struct PlatformPtyBackend {
         master_write: Option<File>,
-        child: Option<Child>,
+        child: Arc<Mutex<Option<Child>>>,
         pgid: i32,
         closed: bool,
     }
 
     pub(super) struct PlatformPtyReader {
         master_read: File,
+        child: Arc<Mutex<Option<Child>>>,
     }
 
     impl PlatformPtyReader {
@@ -1032,8 +1159,40 @@ mod platform {
                     Err(_) => break,
                 }
             }
+            let exit_code = self.reap_child_exit_code();
             if let Ok(mut guard) = state.lock() {
-                guard.mark_exited(None);
+                guard.mark_exited(exit_code);
+            }
+        }
+
+        fn reap_child_exit_code(&self) -> Option<i32> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            loop {
+                let res = {
+                    let Ok(mut guard) = self.child.lock() else {
+                        return None;
+                    };
+                    let Some(child) = guard.as_mut() else {
+                        return None;
+                    };
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            let code = status.code();
+                            *guard = None;
+                            return code;
+                        }
+                        Ok(None) => Ok(()),
+                        Err(_) => {
+                            *guard = None;
+                            return None;
+                        }
+                    }
+                };
+                let _ = res;
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
     }
@@ -1102,9 +1261,13 @@ mod platform {
                 return Err(TerminalError::Io(err));
             }
 
+            let filtered_env = crate::env::filtered_environment();
             let mut cmd = Command::new(shell);
             cmd.current_dir(cwd)
+                .env_clear()
+                .envs(filtered_env)
                 .env("TERM", "xterm-256color")
+                .env("COLORTERM", "truecolor")
                 .stdin(unsafe { Stdio::from_raw_fd(stdin_fd) })
                 .stdout(unsafe { Stdio::from_raw_fd(stdout_fd) })
                 .stderr(unsafe { Stdio::from_raw_fd(stderr_fd) });
@@ -1143,16 +1306,20 @@ mod platform {
             let pid = child.id();
             let master_write = unsafe { File::from_raw_fd(master_fd) };
             let master_read = unsafe { File::from_raw_fd(read_fd) };
+            let shared_child = Arc::new(Mutex::new(Some(child)));
 
             Ok(SpawnedPlatformPty {
                 pid,
                 backend: Self {
                     master_write: Some(master_write),
-                    child: Some(child),
+                    child: Arc::clone(&shared_child),
                     pgid: i32::try_from(pid).unwrap_or(0),
                     closed: false,
                 },
-                reader: PlatformPtyReader { master_read },
+                reader: PlatformPtyReader {
+                    master_read,
+                    child: shared_child,
+                },
             })
         }
 
@@ -1192,7 +1359,9 @@ mod platform {
                     kill(-self.pgid, SIGKILL);
                 }
             }
-            if let Some(mut child) = self.child.take() {
+            if let Ok(mut guard) = self.child.lock()
+                && let Some(mut child) = guard.take()
+            {
                 let _ = child.kill();
                 let _ = child.wait();
             }

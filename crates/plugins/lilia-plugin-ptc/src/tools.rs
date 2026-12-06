@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::evaluator::{
     PtcDispatchFuture, PtcEvalOptions, PtcPluginConfig, PtcToolDispatcher, evaluate_program,
-    is_forbidden_ptc_tool,
+    extract_context_string_set, is_forbidden_ptc_tool,
 };
 use crate::program::PtcProgram;
 use crate::sandbox::{PtcScriptProgram, evaluate_script};
@@ -42,6 +42,8 @@ pub const TOOLS_RUNNER_ID: &str = "lilia.plugin.ptc.tools.runner";
 pub const PTC_TOOL_PROTOCOL: &str = "lilia.ptc.tool/execute@1";
 /// Tool name exposed by `lilia-plugin-ptc`.
 pub const PTC_TOOL_NAME: &str = "run_tool_program";
+const DYNAMIC_USER_PLUGIN_TOOL_PROTOCOL: &str = "lilia.creator.user_plugin/execute@1";
+const DYNAMIC_MCP_TOOL_PROTOCOL: &str = "lilia.mcp.tool/execute@1";
 
 /// Protocol marker for executing typed PTC tool programs.
 #[derive(Clone, Debug)]
@@ -127,6 +129,11 @@ pub fn tools_runner(
             descriptor = descriptor.requires_protocol(tool.target_protocol_id);
         }
     }
+    for dynamic_proto in [DYNAMIC_USER_PLUGIN_TOOL_PROTOCOL, DYNAMIC_MCP_TOOL_PROTOCOL] {
+        if required_protocols.insert(dynamic_proto.to_owned()) {
+            descriptor = descriptor.requires_protocol(dynamic_proto);
+        }
+    }
     let descriptor = descriptor.build();
     let batch_client = client.clone();
     TaskAwaitRunnerAdapter::new(
@@ -176,6 +183,16 @@ async fn run_task(
         .allowed_tools_resolver
         .as_ref()
         .and_then(|resolver| resolver(request.session_id.as_deref()));
+    let mut session_allowed_tools = config
+        .session_allowed_tools_resolver
+        .as_ref()
+        .and_then(|resolver| resolver(request.session_id.as_deref()))
+        .unwrap_or_default();
+    let mut preapproved_scopes = BTreeSet::new();
+    if let Some(ctx_val) = request.context.as_ref() {
+        session_allowed_tools.extend(extract_context_string_set(ctx_val, "session_allowed_tools"));
+        preapproved_scopes.extend(extract_context_string_set(ctx_val, "preapproved_scopes"));
+    }
     let options = PtcEvalOptions {
         session_id: request.session_id,
         permission_mode: request.permission_mode,
@@ -183,6 +200,8 @@ async fn run_task(
         context: request.context,
         hook: config.hook.clone(),
         allowed_tools,
+        session_allowed_tools,
+        preapproved_scopes,
     };
 
     let dispatcher = MutsukiRunnerDispatcher {
@@ -256,10 +275,22 @@ impl PtcToolDispatcher for MutsukiRunnerDispatcher {
                 prepared.push((proto, payload));
                 builder = builder.task(child_task);
             }
-            let handles = self
-                .client
-                .submit_batch(builder.build())
-                .map_err(runtime_failure_to_agent_error)?;
+            let handles = match self.client.submit_batch(builder.build()) {
+                Ok(handles) => handles,
+                Err(failure) if failure.error().code == "runtime.unsupported" => {
+                    let mut fallback_results = Vec::with_capacity(prepared.len());
+                    for (proto, payload) in prepared {
+                        let outcome = self
+                            .ctx
+                            .call_raw(proto, payload)
+                            .await
+                            .map_err(runtime_failure_to_agent_error)?;
+                        fallback_results.push(decode_child_outcome(outcome.into_outcome())?);
+                    }
+                    return Ok(fallback_results);
+                }
+                Err(failure) => return Err(runtime_failure_to_agent_error(failure)),
+            };
             if handles.len() != prepared.len() {
                 return Err(AgentError::new(
                     "agent.tool_failed",
@@ -272,25 +303,42 @@ impl PtcToolDispatcher for MutsukiRunnerDispatcher {
             }
 
             let wait_timeout = Duration::from_secs(120);
-            let wait_started = Instant::now();
+            let deadline = Instant::now() + wait_timeout;
             enum WaitSlot {
                 Outcome(AgentResult<TaskOutcome>),
-                NotReady,
+                TimedOut,
             }
             let outcomes: Vec<WaitSlot> = std::thread::scope(|scope| {
                 let join_handles: Vec<_> = handles
                     .iter()
                     .map(|handle| {
                         let client = self.client.clone();
-                        scope.spawn(
-                            move || match client.wait_outcome(handle, Some(wait_timeout)) {
-                                Ok(Some(outcome)) => WaitSlot::Outcome(Ok(outcome)),
-                                Ok(None) => WaitSlot::NotReady,
-                                Err(failure) => {
-                                    WaitSlot::Outcome(Err(runtime_failure_to_agent_error(failure)))
+                        scope.spawn(move || {
+                            loop {
+                                let now = Instant::now();
+                                if now >= deadline {
+                                    break WaitSlot::TimedOut;
                                 }
-                            },
-                        )
+                                let remaining = deadline.saturating_duration_since(now);
+                                let probe_started = Instant::now();
+                                match client.wait_outcome(handle, Some(remaining)) {
+                                    Ok(Some(outcome)) => break WaitSlot::Outcome(Ok(outcome)),
+                                    Ok(None) => {
+                                        // Keep waiting concurrently instead of cancelling/downgrading on early NotReady.
+                                        if probe_started.elapsed() < Duration::from_millis(5) {
+                                            std::thread::sleep(
+                                                Duration::from_millis(10).min(remaining),
+                                            );
+                                        }
+                                    }
+                                    Err(failure) => {
+                                        break WaitSlot::Outcome(Err(
+                                            runtime_failure_to_agent_error(failure),
+                                        ));
+                                    }
+                                }
+                            }
+                        })
                     })
                     .collect();
                 join_handles
@@ -306,32 +354,13 @@ impl PtcToolDispatcher for MutsukiRunnerDispatcher {
                     .collect()
             });
 
-            let has_not_ready = outcomes
-                .iter()
-                .any(|slot| matches!(slot, WaitSlot::NotReady));
-            if has_not_ready && wait_started.elapsed() < Duration::from_secs(1) {
-                for handle in &handles {
-                    let _ = self.client.cancel_task(handle);
-                }
-                let mut fallback_results = Vec::with_capacity(prepared.len());
-                for (proto, payload) in prepared {
-                    let outcome = self
-                        .ctx
-                        .call_raw(proto, payload)
-                        .await
-                        .map_err(runtime_failure_to_agent_error)?;
-                    fallback_results.push(decode_child_outcome(outcome.into_outcome())?);
-                }
-                return Ok(fallback_results);
-            }
-
             let mut results = Vec::with_capacity(outcomes.len());
             for slot in outcomes {
                 match slot {
                     WaitSlot::Outcome(outcome_res) => {
                         results.push(decode_child_outcome(outcome_res?)?);
                     }
-                    WaitSlot::NotReady => {
+                    WaitSlot::TimedOut => {
                         return Err(AgentError::new(
                             "agent.timeout",
                             "PTC parallel child tool timed out",

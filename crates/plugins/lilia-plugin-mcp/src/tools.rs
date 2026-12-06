@@ -29,6 +29,10 @@ pub const MCP_TOOL_PROTOCOL: &str = "lilia.mcp.tool/execute@1";
 pub const TOOL_READ_RESOURCE: &str = "mcp.read_resource";
 /// Built-in read-only MCP meta-tool name for `prompts/get`.
 pub const TOOL_GET_PROMPT: &str = "mcp.get_prompt";
+/// Built-in read-only MCP meta-tool name for `resources/list`.
+pub const TOOL_LIST_RESOURCES: &str = "mcp.list_resources";
+/// Built-in read-only MCP meta-tool name for `prompts/list`.
+pub const TOOL_LIST_PROMPTS: &str = "mcp.list_prompts";
 
 /// Protocol marker for executing MCP tools through Mutsuki.
 #[derive(Clone, Debug)]
@@ -158,7 +162,45 @@ pub fn builtin_tool_descriptors() -> Vec<AgentToolDescriptor> {
     .build();
     get_prompt.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
 
-    vec![read_resource, get_prompt]
+    let mut list_resources = ToolBuilder::for_protocol::<McpToolProtocol>(
+        TOOL_LIST_RESOURCES,
+        "List available MCP resources (`resources/list`) from a connected MCP server by server name.",
+    )
+    .input_schema(json!({
+        "type": "object",
+        "required": ["server"],
+        "properties": {
+            "server": {
+                "type": "string",
+                "description": "Connected MCP server name."
+            }
+        }
+    }))
+    .side_effect(ToolSideEffect::ExternalRead)
+    .requires_approval(false)
+    .build();
+    list_resources.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
+
+    let mut list_prompts = ToolBuilder::for_protocol::<McpToolProtocol>(
+        TOOL_LIST_PROMPTS,
+        "List available MCP prompts (`prompts/list`) from a connected MCP server by server name.",
+    )
+    .input_schema(json!({
+        "type": "object",
+        "required": ["server"],
+        "properties": {
+            "server": {
+                "type": "string",
+                "description": "Connected MCP server name."
+            }
+        }
+    }))
+    .side_effect(ToolSideEffect::ExternalRead)
+    .requires_approval(false)
+    .build();
+    list_prompts.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
+
+    vec![read_resource, get_prompt, list_resources, list_prompts]
 }
 
 /// Returns Mutsuki tool descriptors for all currently connected MCP servers in `manager`.
@@ -229,6 +271,12 @@ pub fn execute_tool_request(
     }
     if request.name == TOOL_GET_PROMPT {
         return execute_get_prompt(manager, &request.input);
+    }
+    if request.name == TOOL_LIST_RESOURCES {
+        return execute_list_resources(manager, &request.input);
+    }
+    if request.name == TOOL_LIST_PROMPTS {
+        return execute_list_prompts(manager, &request.input);
     }
 
     let (server, tool) = parse_mcp_tool_name(&request.name).ok_or_else(|| {
@@ -364,6 +412,48 @@ fn execute_get_prompt(manager: &McpManager, input: &Value) -> AgentResult<Value>
     }))
 }
 
+fn execute_list_resources(manager: &McpManager, input: &Value) -> AgentResult<Value> {
+    let obj = input.as_object().ok_or_else(|| {
+        AgentError::invalid_input("mcp.list_resources input must be a JSON object")
+    })?;
+    let server = obj
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AgentError::invalid_input("mcp.list_resources requires a non-empty `server` string")
+        })?;
+    let resources = manager
+        .list_resources(server)
+        .map_err(|err| AgentError::new(err.code(), err.to_string()))?;
+    Ok(json!({
+        "server": server,
+        "resources": resources,
+    }))
+}
+
+fn execute_list_prompts(manager: &McpManager, input: &Value) -> AgentResult<Value> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| AgentError::invalid_input("mcp.list_prompts input must be a JSON object"))?;
+    let server = obj
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AgentError::invalid_input("mcp.list_prompts requires a non-empty `server` string")
+        })?;
+    let prompts = manager
+        .list_prompts(server)
+        .map_err(|err| AgentError::new(err.code(), err.to_string()))?;
+    Ok(json!({
+        "server": server,
+        "prompts": prompts,
+    }))
+}
+
 fn validate_mcp_approval(
     execution: &AgentToolExecuteRequest,
     expected_side_effect: ToolSideEffect,
@@ -400,9 +490,13 @@ fn validate_mcp_approval(
             ),
         ));
     }
-    if let Some(call_id) = execution.call_id.as_deref()
-        && (call_id.trim().is_empty() || req.action_id != call_id)
-    {
+    let Some(call_id) = execution.call_id.as_deref() else {
+        return Err(AgentError::new(
+            "agent.approval.invalid_binding",
+            "tool call_id is required to bind approval decision",
+        ));
+    };
+    if call_id.trim().is_empty() || req.action_id != call_id {
         return Err(AgentError::new(
             "agent.approval.invalid_binding",
             "approval action_id does not match tool call_id",

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -584,6 +584,7 @@ pub(crate) struct LoadedUserPlugin {
 pub struct CreatorPluginRuntime {
     plugins: Mutex<BTreeMap<String, LoadedUserPlugin>>,
     tool_routes: Mutex<BTreeMap<String, String>>,
+    retired_tools: Mutex<BTreeSet<String>>,
 }
 
 impl CreatorPluginRuntime {
@@ -592,8 +593,16 @@ impl CreatorPluginRuntime {
     }
 
     pub(crate) fn swap_plugin(&self, loaded: LoadedUserPlugin) -> Option<LoadedUserPlugin> {
+        let (previous, _) = self.swap_plugin_with_diff(loaded);
+        previous
+    }
+
+    pub(crate) fn swap_plugin_with_diff(
+        &self,
+        loaded: LoadedUserPlugin,
+    ) -> (Option<LoadedUserPlugin>, Vec<String>) {
         let plugin_id = loaded.plugin_id.clone();
-        let new_tool_names: Vec<String> =
+        let new_tool_names: BTreeSet<String> =
             loaded.descriptors.iter().map(|d| d.name.clone()).collect();
 
         let previous = {
@@ -608,17 +617,98 @@ impl CreatorPluginRuntime {
             .tool_routes
             .lock()
             .expect("creator runtime tool_routes mutex poisoned");
+        let mut retired = self
+            .retired_tools
+            .lock()
+            .expect("creator runtime retired_tools mutex poisoned");
+        let mut removed_tools = Vec::new();
         if let Some(prev) = &previous {
             for desc in &prev.descriptors {
-                if routes.get(&desc.name).is_some_and(|p| p == &plugin_id) {
+                if !new_tool_names.contains(&desc.name)
+                    && routes.get(&desc.name).is_some_and(|p| p == &plugin_id)
+                {
                     routes.remove(&desc.name);
+                    retired.insert(desc.name.clone());
+                    removed_tools.push(desc.name.clone());
                 }
             }
         }
         for name in new_tool_names {
+            retired.remove(&name);
             routes.insert(name, plugin_id.clone());
         }
-        previous
+        removed_tools.sort();
+        (previous, removed_tools)
+    }
+
+    /// Unloads `plugin_id` from the live runtime, removing all of its tool routes and marking
+    /// those tools as retired. Returns the removed entry (if loaded) and removed tool names.
+    pub(crate) fn unload_plugin(&self, plugin_id: &str) -> (Option<LoadedUserPlugin>, Vec<String>) {
+        let removed_entry = {
+            let mut plugins = self
+                .plugins
+                .lock()
+                .expect("creator runtime plugins mutex poisoned");
+            plugins.remove(plugin_id)
+        };
+
+        let mut routes = self
+            .tool_routes
+            .lock()
+            .expect("creator runtime tool_routes mutex poisoned");
+        let mut retired = self
+            .retired_tools
+            .lock()
+            .expect("creator runtime retired_tools mutex poisoned");
+        let mut removed_tools = Vec::new();
+        if let Some(entry) = &removed_entry {
+            for desc in &entry.descriptors {
+                if routes
+                    .get(&desc.name)
+                    .is_some_and(|owner| owner == plugin_id)
+                {
+                    routes.remove(&desc.name);
+                }
+                retired.insert(desc.name.clone());
+                removed_tools.push(desc.name.clone());
+            }
+        }
+        routes.retain(|tool, owner| {
+            if owner == plugin_id {
+                retired.insert(tool.clone());
+                removed_tools.push(tool.clone());
+                false
+            } else {
+                true
+            }
+        });
+        removed_tools.sort();
+        removed_tools.dedup();
+        (removed_entry, removed_tools)
+    }
+
+    /// Returns the set of currently active user-plugin tool names.
+    pub fn active_tools(&self) -> BTreeSet<String> {
+        self.tool_routes
+            .lock()
+            .map(|routes| routes.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Returns the set of user-plugin tool names that were removed/renamed or unloaded.
+    pub fn retired_tools(&self) -> BTreeSet<String> {
+        self.retired_tools
+            .lock()
+            .map(|retired| retired.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` when `tool_name` is currently backed by a loaded user plugin.
+    pub fn is_tool_active(&self, tool_name: &str) -> bool {
+        self.tool_routes
+            .lock()
+            .map(|routes| routes.contains_key(tool_name))
+            .unwrap_or(false)
     }
 
     /// Returns the loaded Mutsuki tool descriptor for a dynamically registered user plugin tool.
@@ -685,15 +775,26 @@ impl CreatorPluginRuntime {
     }
 
     pub fn shutdown_all(&self) {
+        let mut removed = Vec::new();
         if let Ok(mut plugins) = self.plugins.lock() {
             for (_, entry) in std::mem::take(&mut *plugins) {
+                for desc in &entry.descriptors {
+                    removed.push(desc.name.clone());
+                }
                 if let Some(client) = entry.client {
                     client.shutdown();
                 }
             }
         }
         if let Ok(mut routes) = self.tool_routes.lock() {
-            routes.clear();
+            for (tool, _) in std::mem::take(&mut *routes) {
+                removed.push(tool);
+            }
+        }
+        if let Ok(mut retired) = self.retired_tools.lock() {
+            for tool in removed {
+                retired.insert(tool);
+            }
         }
     }
 }

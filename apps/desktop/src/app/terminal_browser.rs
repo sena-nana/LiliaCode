@@ -11,7 +11,7 @@ use lilia_harness::{
     is_opaque_browser_resource_ref,
 };
 use nana_ui::RuntimeProgramContext;
-use nana_ui::runtime::view::{Store, StorePath};
+use nana_ui::runtime::view::{Store, StoreList, StorePath};
 use nana_ui::runtime::{AppContext, Entity, OverlayHost};
 use nana_ui::{HostTextureRegistry, HostTextureRgba8Format};
 use nana_ui_platform::WindowId;
@@ -53,6 +53,16 @@ pub(crate) fn push_coalesced_browser_surface_input(
                 prev.v = next.v;
                 prev.delta_x += next.delta_x;
                 prev.delta_y += next.delta_y;
+                return;
+            }
+            (
+                PendingBrowserSurfaceInput::Pointer(prev),
+                PendingBrowserSurfaceInput::Pointer(next),
+            ) if prev.kind == BrowserPointerEventKind::Move
+                && next.kind == BrowserPointerEventKind::Move =>
+            {
+                prev.u = next.u;
+                prev.v = next.v;
                 return;
             }
             (PendingBrowserSurfaceInput::Text(prev), PendingBrowserSurfaceInput::Text(next)) => {
@@ -143,6 +153,20 @@ impl LiliaDesktopApp {
             TerminalBrowserMsg::PtySpawnTab => {
                 self.pty_spawn_tab(window_id, cx, context).map(|_| ())
             }
+            TerminalBrowserMsg::PtySpawnTabWithShell(shell) => self
+                .pty_spawn_tab_with_shell(window_id, cx, context, shell.as_deref())
+                .map(|_| ()),
+            TerminalBrowserMsg::PtyAvailableShellsLoaded(shells) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session.store.tools().available_shells().set(shells);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            TerminalBrowserMsg::PtyAutoSpawnIfNeeded => {
+                self.pty_auto_spawn_if_needed(window_id, cx, context)
+            }
+            TerminalBrowserMsg::PtyPasteClipboard => self.pty_paste_clipboard(window_id, cx),
             TerminalBrowserMsg::PtySelectTab(sid) => self.pty_select_tab(window_id, cx, &sid),
             TerminalBrowserMsg::PtyCloseTab(sid) => self.pty_close_tab(window_id, cx, &sid),
             TerminalBrowserMsg::PtySendInput { session_id, bytes } => {
@@ -537,10 +561,21 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
     ) -> Result<String, DesktopError> {
+        self.pty_spawn_tab_with_shell(window_id, cx, context, None)
+    }
+
+    pub fn pty_spawn_tab_with_shell(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        shell: Option<&str>,
+    ) -> Result<String, DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(String::new());
         };
         let store = session.store;
+        self.ensure_available_shells_loaded(store);
         let cwd = self
             .active_workspace_root(store)?
             .filter(|dir| dir.is_dir())
@@ -554,8 +589,9 @@ impl LiliaDesktopApp {
                 dispatch_ctx.dispatch(TerminalBrowserMsg::PtyWakeup(ev).into());
             })));
         }
+        let cleaned_shell = shell.map(str::trim).filter(|s| !s.is_empty());
         let info = terminal_service
-            .spawn_session(&cwd, None, cols, rows)
+            .spawn_session(&cwd, cleaned_shell, cols, rows)
             .map_err(|err| DesktopError::Harness(HarnessError::Agent(err.to_string())))?;
         let sid = info.session_id.clone();
 
@@ -569,6 +605,91 @@ impl LiliaDesktopApp {
         self.show_toast(store, "info", "已启动交互终端");
         cx.flush_reactive()?;
         Ok(sid)
+    }
+
+    pub fn pty_auto_spawn_if_needed(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        self.ensure_available_shells_loaded(store);
+        let project_key = {
+            let pid = store.shell().active_project_id().get_untracked();
+            if pid.trim().is_empty() {
+                String::from("__default__")
+            } else {
+                pid
+            }
+        };
+        if store.tools().pty_auto_spawned_for_project().get_untracked() == project_key {
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        store
+            .tools()
+            .pty_auto_spawned_for_project()
+            .set(project_key);
+        if store.tools().pty_tabs().is_empty() {
+            let _ = self.pty_spawn_tab_with_shell(window_id, cx, context, None)?;
+        } else {
+            cx.flush_reactive()?;
+        }
+        Ok(())
+    }
+
+    fn ensure_available_shells_loaded(&self, store: Store<WorkbenchStore>) {
+        if !store.tools().available_shells().is_empty() {
+            return;
+        }
+        let shells: Vec<(String, String)> = lilia_harness::list_available_shells()
+            .into_iter()
+            .filter(|preset| preset.available)
+            .map(|preset| (preset.program, preset.label))
+            .collect();
+        if !shells.is_empty() {
+            store.tools().available_shells().set(shells);
+        }
+    }
+
+    pub fn pty_paste_clipboard(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let active_id = store.tools().active_pty_id().get_untracked();
+        if active_id.is_empty() {
+            return Ok(());
+        }
+        let text = match nana_ui_platform::read_shared_clipboard(&crate::clipboard::host()) {
+            Ok(Some(t)) => t,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                self.show_toast(store, "error", format!("读取剪贴板失败：{err:?}"));
+                cx.flush_reactive()?;
+                self.sync_window_toast(window_id, cx)?;
+                return Ok(());
+            }
+        };
+        if text.is_empty() {
+            return Ok(());
+        }
+        let bracketed = store.tools().pty_screen().get_untracked().bracketed_paste;
+        let payload = if bracketed {
+            let safe = text.replace("\x1b[200~", "").replace("\x1b[201~", "");
+            format!("\x1b[200~{safe}\x1b[201~")
+        } else {
+            text
+        };
+        self.pty_send_input(window_id, cx, &active_id, payload.as_bytes())
     }
 
     pub fn pty_select_tab(

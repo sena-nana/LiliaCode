@@ -186,7 +186,9 @@ fn build_panel_header(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> impl I
         target_ids::INSPECTOR_CLOSE,
     )
     .on_cx(|_, _: &Activate, cx| {
-        cx.dispatch_program_all(crate::messages::DesktopMessage::from(ShellMsg::CloseRightPanel));
+        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+            ShellMsg::CloseRightPanel,
+        ));
     });
 
     let heading_title = widget(

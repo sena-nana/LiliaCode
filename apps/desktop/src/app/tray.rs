@@ -145,27 +145,33 @@ impl LiliaDesktopApp {
         event: TrayEvent,
     ) -> Result<Vec<WindowCommand>, DesktopError> {
         match event {
-            TrayEvent::ShowWindow => Ok(vec![
-                WindowCommand::SetSkipTaskbar {
-                    id: window_id,
-                    skip_taskbar: false,
-                },
-                WindowCommand::SetMinimized {
-                    id: window_id,
-                    minimized: false,
-                },
-                WindowCommand::Focus(window_id),
-            ]),
-            TrayEvent::HideWindow => Ok(vec![
-                WindowCommand::SetMinimized {
-                    id: window_id,
-                    minimized: true,
-                },
-                WindowCommand::SetSkipTaskbar {
-                    id: window_id,
-                    skip_taskbar: true,
-                },
-            ]),
+            TrayEvent::ShowWindow => {
+                self.window_hidden = false;
+                Ok(vec![
+                    WindowCommand::SetSkipTaskbar {
+                        id: window_id,
+                        skip_taskbar: false,
+                    },
+                    WindowCommand::SetMinimized {
+                        id: window_id,
+                        minimized: false,
+                    },
+                    WindowCommand::Focus(window_id),
+                ])
+            }
+            TrayEvent::HideWindow => {
+                self.window_hidden = true;
+                Ok(vec![
+                    WindowCommand::SetMinimized {
+                        id: window_id,
+                        minimized: true,
+                    },
+                    WindowCommand::SetSkipTaskbar {
+                        id: window_id,
+                        skip_taskbar: true,
+                    },
+                ])
+            }
             TrayEvent::ToggleKeepAwake => {
                 let current = self
                     .harness_read()
@@ -230,6 +236,20 @@ impl LiliaDesktopApp {
     #[cfg(test)]
     pub(crate) fn tray_menu(&self) -> Vec<MenuEntry> {
         self.tray.as_ref().map(SystemTray::menu).unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_tray_native_active_for_test(&mut self, active: bool) {
+        if let Some(tray) = &mut self.tray {
+            tray.native_active = active;
+        } else {
+            self.tray = Some(SystemTray {
+                context: None,
+                native_active: active,
+                keep_awake_enabled: false,
+                remote_host_enabled: false,
+            });
+        }
     }
 
     pub(super) fn shutdown_tray_and_keep_awake(&mut self) {

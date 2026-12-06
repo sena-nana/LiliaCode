@@ -12,8 +12,8 @@ use nana_ui::theme::{SpacingStep, TypeRole};
 
 use crate::messages::ShellMsg;
 use crate::store::{
-    SettingsStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkbenchTab,
+    ConversationStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
+    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -207,20 +207,47 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
     )
     .children((project_control, branch_button, remote_indicator));
 
+    let conv = store.conversation();
     let telemetry_readout = widget(
         Text::new("")
             .role(TypeRole::Hint)
             .color(SemanticColorRole::Muted),
     )
     .visible(move || {
-        settings.total_tokens().get() > 0 || settings.cache_hit_label().get().trim() != "--"
+        settings.total_tokens().get() > 0
+            || conv.telemetry_context_window().get() > 0
+            || settings.cache_hit_label().get().trim() != "--"
+            || conv.telemetry_cost_label().get() != "$0.00"
+    })
+    .bind(move |text| {
+        let high = conv
+            .telemetry_context_percent()
+            .get()
+            .is_some_and(|pct| pct >= 80);
+        text.style.foreground = Some(if high {
+            SemanticColorRole::Warning
+        } else {
+            SemanticColorRole::Muted
+        });
     })
     .value(move || {
-        format!(
-            "缓存 {} · {} 词元",
-            settings.cache_hit_label().get(),
-            settings.total_tokens().get()
-        )
+        let used = conv.telemetry_context_used_tokens().get();
+        let window = conv.telemetry_context_window().get();
+        let pct = conv.telemetry_context_percent().get();
+        let cache = settings.cache_hit_label().get();
+        let cost = conv.telemetry_cost_label().get();
+        let ctx_part = match (window > 0, pct) {
+            (true, Some(p)) => format!(
+                "上下文 {p}% ({}/{})",
+                format_compact_tokens(used),
+                format_compact_tokens(window)
+            ),
+            _ => {
+                let total = settings.total_tokens().get();
+                format!("{} 词元", format_compact_tokens(total))
+            }
+        };
+        format!("{ctx_part} · 缓存 {cache} · {cost}")
     });
 
     widget(StatusBar::new().label("工作区上下文状态").chrome(false)).children((
@@ -228,4 +255,14 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
         widget(Stack::spacer()),
         telemetry_readout,
     ))
+}
+
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{}k", (tokens + 500) / 1_000)
+    } else {
+        format!("{tokens}")
+    }
 }

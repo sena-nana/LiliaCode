@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -7,7 +8,7 @@ use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use url::form_urlencoded;
 
 use crate::manager::RemoteControlManager;
@@ -28,6 +29,8 @@ pub const DEFAULT_PAIR_RATE_LIMIT_PER_MIN: usize = 10;
 pub const DEFAULT_DISPATCH_RATE_LIMIT_PER_MIN: usize = 120;
 /// Default sliding-window duration for bridge rate limiting (60 seconds).
 pub const DEFAULT_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+/// Default grace window for draining active connections on `RemoteBridgeHandle::shutdown`.
+pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 /// Configuration options for the local remote-control HTTP/SSE bridge.
@@ -37,6 +40,7 @@ pub struct RemoteBridgeConfig {
     pub pair_rate_limit_per_window: usize,
     pub dispatch_rate_limit_per_window: usize,
     pub rate_limit_window: Duration,
+    pub shutdown_drain_timeout: Duration,
 }
 
 impl Default for RemoteBridgeConfig {
@@ -46,6 +50,7 @@ impl Default for RemoteBridgeConfig {
             pair_rate_limit_per_window: DEFAULT_PAIR_RATE_LIMIT_PER_MIN,
             dispatch_rate_limit_per_window: DEFAULT_DISPATCH_RATE_LIMIT_PER_MIN,
             rate_limit_window: DEFAULT_RATE_LIMIT_WINDOW,
+            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
         }
     }
 }
@@ -143,6 +148,7 @@ impl SlidingWindowRateLimiter {
 pub struct RemoteBridgeHandle {
     local_addr: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
+    active_connections: Arc<AtomicUsize>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -157,7 +163,12 @@ impl RemoteBridgeHandle {
         format!("http://{}", self.local_addr)
     }
 
-    /// Signals the accept loop and active SSE streams to stop and waits for shutdown.
+    /// Returns the number of currently active in-flight HTTP/SSE connection tasks.
+    pub fn active_connections(&self) -> usize {
+        self.active_connections.load(Ordering::Acquire)
+    }
+
+    /// Signals the accept loop and active SSE streams to stop and drains in-flight connections.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.task.take() {
@@ -201,8 +212,12 @@ pub async fn start_bridge_with_config(
         .map_err(|err| RemoteError::internal(format!("failed to read bridge local_addr: {err}")))?;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let rate_limiter = Arc::new(SlidingWindowRateLimiter::new(&config));
+    let active_connections = Arc::new(AtomicUsize::new(0));
+    let task_active = Arc::clone(&active_connections);
+    let drain_timeout = config.shutdown_drain_timeout;
 
     let task = tokio::spawn(async move {
+        let mut conns: JoinSet<()> = JoinSet::new();
         loop {
             tokio::select! {
                 changed = shutdown_rx.changed() => {
@@ -210,6 +225,7 @@ pub async fn start_bridge_with_config(
                         break;
                     }
                 }
+                Some(_) = conns.join_next(), if !conns.is_empty() => {}
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, peer)) => {
@@ -218,7 +234,16 @@ pub async fn start_bridge_with_config(
                             let conn_shutdown = shutdown_rx.clone();
                             let conn_config = config.clone();
                             let conn_limiter = Arc::clone(&rate_limiter);
-                            tokio::spawn(async move {
+                            let conn_counter = Arc::clone(&task_active);
+                            conn_counter.fetch_add(1, Ordering::AcqRel);
+                            conns.spawn(async move {
+                                struct ConnCounterGuard(Arc<AtomicUsize>);
+                                impl Drop for ConnCounterGuard {
+                                    fn drop(&mut self) {
+                                        self.0.fetch_sub(1, Ordering::AcqRel);
+                                    }
+                                }
+                                let _guard = ConnCounterGuard(conn_counter);
                                 handle_connection(
                                     stream,
                                     peer.ip(),
@@ -240,11 +265,19 @@ pub async fn start_bridge_with_config(
                 }
             }
         }
+        drop(listener);
+        if !conns.is_empty() {
+            let drain = async { while conns.join_next().await.is_some() {} };
+            if tokio::time::timeout(drain_timeout, drain).await.is_err() {
+                conns.shutdown().await;
+            }
+        }
     });
 
     Ok(RemoteBridgeHandle {
         local_addr,
         shutdown_tx,
+        active_connections,
         task: Some(task),
     })
 }
@@ -875,5 +908,106 @@ mod tests {
         assert_eq!(err.0, 408);
         assert_eq!(err.1, "Request Timeout");
         let _ = client_task.await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_inflight_dispatch_connections_gracefully() {
+        struct SlowAckHandler {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl RemoteCommandHandler for SlowAckHandler {
+            fn handle(
+                &self,
+                _device_id: &str,
+                _request: serde_json::Value,
+            ) -> Result<serde_json::Value, RemoteError> {
+                self.started.notify_one();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !self.release.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(serde_json::json!({ "status": "drained" }))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = Arc::new(RemoteControlManager::open_in_dir(dir.path()).unwrap());
+        manager.set_host_enabled(true).unwrap();
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handler = Arc::new(SlowAckHandler {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
+
+        let handle = start_bridge(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Arc::clone(&manager),
+            handler,
+        )
+        .await
+        .expect("start bridge");
+        let base_url = handle.bridge_url();
+        let addr = handle.local_addr();
+        let client = reqwest::Client::new();
+
+        let ticket = manager.start_pairing(&base_url).unwrap();
+        let pair_json: serde_json::Value = client
+            .post(format!("{base_url}/pair"))
+            .json(&serde_json::json!({
+                "ticketId": ticket.ticket_id,
+                "challenge": ticket.challenge,
+                "deviceName": "Drain Device",
+                "protocolVersion": 1,
+                "androidEndpoint": { "endpointId": "dev-drain" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bearer = pair_json["authToken"].as_str().unwrap().to_owned();
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": "cmd-drain-1",
+            "protocolVersion": 1,
+            "sentAt": 1,
+            "deviceId": "dev-drain",
+            "request": { "type": "ping" }
+        }))
+        .unwrap();
+        let req_bytes = format!(
+            "POST /dispatch HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+
+        let client_fut = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req_bytes.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await.unwrap();
+            String::from_utf8_lossy(&resp).into_owned()
+        });
+
+        started.notified().await;
+        assert!(handle.active_connections() >= 1);
+
+        let release_clone = Arc::clone(&release);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            release_clone.store(true, Ordering::Release);
+        });
+
+        handle.shutdown().await;
+        let response = client_fut.await.unwrap();
+        assert!(
+            response.contains("HTTP/1.1 200 OK") && response.contains("drained"),
+            "expected drained 200 OK response, got: {response}"
+        );
     }
 }

@@ -32,6 +32,7 @@ impl McpClient {
         if !config.enabled {
             return Err(McpError::ServerDisabled(config.name.clone()));
         }
+        let config = config.with_expanded_env();
         let timeout = Duration::from_millis(config.timeout_ms);
         let transport: Box<dyn McpTransport> = match &config.transport {
             McpTransportConfig::Stdio {
@@ -46,14 +47,17 @@ impl McpClient {
                 auth_credential_key,
                 auth_header,
                 auth_scheme,
-            } => Box::new(StreamableHttpTransport::new(
-                url.clone(),
-                headers.clone(),
-                auth_credential_key.clone(),
-                auth_header.clone(),
-                auth_scheme.clone(),
-                credentials,
-            )),
+            } => Box::new(
+                StreamableHttpTransport::new(
+                    url.clone(),
+                    headers.clone(),
+                    auth_credential_key.clone(),
+                    auth_header.clone(),
+                    auth_scheme.clone(),
+                    credentials,
+                )
+                .with_legacy_sse(config.legacy_sse),
+            ),
         };
 
         let client = Self::from_transport(config.name.clone(), transport, timeout);
@@ -111,15 +115,32 @@ impl McpClient {
         Ok(parsed)
     }
 
+    fn send_request_with_reinit(
+        &self,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, McpError> {
+        match self
+            .transport
+            .send_request(method, params.clone(), self.default_timeout)
+        {
+            Ok(val) => Ok(val),
+            Err(McpError::SessionExpired { .. }) => {
+                self.initialize()?;
+                self.transport
+                    .send_request(method, params, self.default_timeout)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Calls `tools/list` (following `nextCursor` pagination when present).
     pub fn list_tools(&self) -> Result<Vec<McpToolDefinition>, McpError> {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PAGINATION_PAGES {
             let params = cursor.as_ref().map(|c| json!({ "cursor": c }));
-            let value = self
-                .transport
-                .send_request("tools/list", params, self.default_timeout)?;
+            let value = self.send_request_with_reinit("tools/list", params)?;
             let page: McpToolListPage = serde_json::from_value(value).map_err(|err| {
                 McpError::Protocol(format!("invalid MCP `tools/list` response: {err}"))
             })?;
@@ -138,9 +159,7 @@ impl McpClient {
             "name": name,
             "arguments": arguments,
         });
-        let value =
-            self.transport
-                .send_request("tools/call", Some(params), self.default_timeout)?;
+        let value = self.send_request_with_reinit("tools/call", Some(params))?;
         serde_json::from_value(value)
             .map_err(|err| McpError::Protocol(format!("invalid MCP `tools/call` response: {err}")))
     }
@@ -151,9 +170,7 @@ impl McpClient {
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PAGINATION_PAGES {
             let params = cursor.as_ref().map(|c| json!({ "cursor": c }));
-            let value =
-                self.transport
-                    .send_request("resources/list", params, self.default_timeout)?;
+            let value = self.send_request_with_reinit("resources/list", params)?;
             let page: McpResourceListPage = serde_json::from_value(value).map_err(|err| {
                 McpError::Protocol(format!("invalid MCP `resources/list` response: {err}"))
             })?;
@@ -172,9 +189,7 @@ impl McpClient {
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PAGINATION_PAGES {
             let params = cursor.as_ref().map(|c| json!({ "cursor": c }));
-            let value =
-                self.transport
-                    .send_request("prompts/list", params, self.default_timeout)?;
+            let value = self.send_request_with_reinit("prompts/list", params)?;
             let page: McpPromptListPage = serde_json::from_value(value).map_err(|err| {
                 McpError::Protocol(format!("invalid MCP `prompts/list` response: {err}"))
             })?;
@@ -195,11 +210,7 @@ impl McpClient {
                 "MCP `resources/read` uri must not be empty".to_owned(),
             ));
         }
-        self.transport.send_request(
-            "resources/read",
-            Some(json!({ "uri": trimmed })),
-            self.default_timeout,
-        )
+        self.send_request_with_reinit("resources/read", Some(json!({ "uri": trimmed })))
     }
 
     /// Calls `prompts/get` on the MCP server for `name` and optional JSON object `arguments`.
@@ -222,11 +233,7 @@ impl McpClient {
             }
             params.insert("arguments".to_owned(), args);
         }
-        self.transport.send_request(
-            "prompts/get",
-            Some(Value::Object(params)),
-            self.default_timeout,
-        )
+        self.send_request_with_reinit("prompts/get", Some(Value::Object(params)))
     }
 
     /// Returns `true` when the underlying transport (e.g. stdio child process) has closed/exited.

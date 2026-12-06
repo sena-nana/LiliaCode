@@ -12,6 +12,8 @@ pub enum McpError {
     ServerDisabled(String),
     #[error("MCP server `{0}` is not connected")]
     ServerNotConnected(String),
+    #[error("MCP HTTP session expired (status {status}): {message}")]
+    SessionExpired { status: u16, message: String },
     #[error("MCP transport error: {0}")]
     Transport(String),
     #[error("MCP operation `{operation}` timed out after {timeout_ms}ms")]
@@ -41,6 +43,7 @@ impl McpError {
             Self::ServerNotFound(_) => "mcp.server_not_found",
             Self::ServerDisabled(_) => "mcp.server_disabled",
             Self::ServerNotConnected(_) => "mcp.server_not_connected",
+            Self::SessionExpired { .. } => "mcp.session_expired",
             Self::Transport(_) => "mcp.transport_error",
             Self::Timeout { .. } => "mcp.timeout",
             Self::JsonRpc { .. } => "mcp.jsonrpc_error",

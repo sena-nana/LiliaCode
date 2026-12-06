@@ -19,7 +19,9 @@ use serde_json::{Map, Value, json};
 
 use crate::introspect::{RuntimeIntrospection, inspect_runtime};
 use crate::manifest::UserPluginKind;
-use crate::reload::{ReloadOptions, reload_user_plugin_live};
+use crate::reload::{
+    ReloadOptions, delete_user_plugin, reload_user_plugin_live, unload_user_plugin,
+};
 use crate::scaffold::{ScaffoldPluginRequest, scaffold_user_plugin};
 use crate::validate::{ValidationOptions, validate_user_plugin_with_options};
 use crate::{CreatorError, CreatorPluginConfig};
@@ -105,6 +107,34 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                     "plugin_id": { "type": "string" },
                     "run_build_check": { "type": "boolean" },
                     "run_conformance_check": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        routed_tool(
+            "creator.unload_plugin",
+            "Unload a live user plugin process, unregister its active tools, and dispose its runtime scopes (requires approval)",
+            ToolSideEffect::WorkspaceWrite,
+            true,
+            json!({
+                "type": "object",
+                "required": ["plugin_id"],
+                "properties": {
+                    "plugin_id": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        routed_tool(
+            "creator.delete_plugin",
+            "Unload a user plugin and permanently delete its directory under $LILIA_HOME/plugins/<plugin_id> (requires approval)",
+            ToolSideEffect::WorkspaceWrite,
+            true,
+            json!({
+                "type": "object",
+                "required": ["plugin_id"],
+                "properties": {
+                    "plugin_id": { "type": "string" }
                 },
                 "additionalProperties": false
             }),
@@ -257,6 +287,24 @@ pub fn execute_tool_request(
             };
             let receipt = reload_user_plugin_live(config, &plugin_id, &options)
                 .map_err(creator_to_agent_error)?;
+            if let Some(hook) = &config.on_live_reload {
+                hook();
+            }
+            serialize_tool_output(receipt)
+        }
+        "creator.unload_plugin" => {
+            validate_write_approval(request)?;
+            let plugin_id = required_non_empty_string(input, "plugin_id")?;
+            let receipt = unload_user_plugin(config, &plugin_id).map_err(creator_to_agent_error)?;
+            if let Some(hook) = &config.on_live_reload {
+                hook();
+            }
+            serialize_tool_output(receipt)
+        }
+        "creator.delete_plugin" => {
+            validate_write_approval(request)?;
+            let plugin_id = required_non_empty_string(input, "plugin_id")?;
+            let receipt = delete_user_plugin(config, &plugin_id).map_err(creator_to_agent_error)?;
             if let Some(hook) = &config.on_live_reload {
                 hook();
             }

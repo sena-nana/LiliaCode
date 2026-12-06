@@ -33,6 +33,7 @@ fn hook_event_label_zh(event: &str) -> &'static str {
     match event {
         "PreToolUse" | "pre_tool_use" => "工具调用前",
         "PostToolUse" | "post_tool_use" => "工具调用后",
+        "PostToolUseFailure" | "post_tool_use_failure" => "工具调用失败",
         "SessionStart" | "session_start" => "会话开始时",
         "TurnEnd" | "turn_end" => "轮次结束时",
         _ => "未知事件",
@@ -64,7 +65,8 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
 
                 let toggle_target =
                     format!("{}{}", target_ids::SETTINGS_MCP_TOGGLE_PREFIX, name_val);
-                let reconnect_target = format!("lilia.settings.mcp.reconnect.{name_val}");
+                let reconnect_target =
+                    format!("{}{}", target_ids::SETTINGS_MCP_RECONNECT_PREFIX, name_val);
                 let edit_target = format!("{}{}", target_ids::SETTINGS_MCP_EDIT_PREFIX, name_val);
                 let delete_target =
                     format!("{}{}", target_ids::SETTINGS_MCP_DELETE_PREFIX, name_val);
@@ -74,7 +76,10 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                         text(row.name()).foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
                         reactive_tag(move || {
-                            if row.transport().get().eq_ignore_ascii_case("http") {
+                            let t = row.transport().get();
+                            if t.eq_ignore_ascii_case("sse") {
+                                String::from("SSE")
+                            } else if t.eq_ignore_ascii_case("http") {
                                 String::from("远程 HTTP")
                             } else {
                                 String::from("本地命令")
@@ -240,37 +245,69 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
             }),
     ));
 
-    let form_card = dynamic(
-        move || !settings.draft_mcp_editing_name().get().trim().is_empty(),
-        move |is_editing| {
-            let is_editing = *is_editing;
-            let transport_pills = bind_target(
-                segmented().label("传输协议").children((
-                    segmented_option("本地命令")
-                        .selected(move || settings.draft_mcp_transport().get() != "http")
-                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                SettingsMsg::SetDraftMcpTransport("stdio"),
-                            ));
-                        }),
-                    segmented_option("远程 HTTP")
-                        .selected(move || settings.draft_mcp_transport().get() == "http")
-                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                SettingsMsg::SetDraftMcpTransport("http"),
-                            ));
-                        }),
-                )),
-                target_ids::SETTINGS_MCP_TRANSPORT,
-            );
+    let form_card =
+        dynamic(
+            move || !settings.draft_mcp_editing_name().get().trim().is_empty(),
+            move |is_editing| {
+                let is_editing = *is_editing;
+                let scope_pills = bind_target(
+                    segmented().label("配置作用域").children((
+                        segmented_option("全局")
+                            .selected(move || settings.draft_mcp_scope().get() != "project")
+                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::SetDraftMcpScope("global"),
+                                ));
+                            }),
+                        segmented_option("当前项目")
+                            .selected(move || settings.draft_mcp_scope().get() == "project")
+                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::SetDraftMcpScope("project"),
+                                ));
+                            }),
+                    )),
+                    target_ids::SETTINGS_MCP_SCOPE,
+                );
+                let transport_pills = bind_target(
+                    segmented().label("传输协议").children((
+                        segmented_option("本地命令")
+                            .selected(move || {
+                                !matches!(
+                                    settings.draft_mcp_transport().get().as_str(),
+                                    "http" | "sse"
+                                )
+                            })
+                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::SetDraftMcpTransport("stdio"),
+                                ));
+                            }),
+                        segmented_option("远程 HTTP")
+                            .selected(move || settings.draft_mcp_transport().get() == "http")
+                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::SetDraftMcpTransport("http"),
+                                ));
+                            }),
+                        segmented_option("SSE")
+                            .selected(move || settings.draft_mcp_transport().get() == "sse")
+                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::SetDraftMcpTransport("sse"),
+                                ));
+                            }),
+                    )),
+                    target_ids::SETTINGS_MCP_TRANSPORT,
+                );
 
-            settings_group(
-                Some(String::from(if is_editing {
-                    "编辑 MCP 服务"
-                } else {
-                    "新增 MCP 服务"
-                })),
-                vec![
+                settings_group(
+                    Some(String::from(if is_editing {
+                        "编辑 MCP 服务"
+                    } else {
+                        "新增 MCP 服务"
+                    })),
+                    vec![
                     group_row_on_line(
                         settings_row("服务名称").stacked(true).control(bind_target(
                             text_input()
@@ -279,6 +316,7 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                             target_ids::SETTINGS_MCP_NAME,
                         )),
                     ),
+                    group_row_on_line(settings_row("配置作用域").control(scope_pills)),
                     group_row_on_line(settings_row("传输协议").control(transport_pills)),
                     group_row_on_line(
                         settings_row("启动命令").stacked(true).control(bind_target(
@@ -288,25 +326,59 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                             target_ids::SETTINGS_MCP_COMMAND,
                         )),
                     )
-                    .visible(move || settings.draft_mcp_transport().get() != "http"),
+                    .visible(move || {
+                        !matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
+                    }),
                     group_row_on_line(
                         settings_row("命令参数（可选）")
+                            .hint("支持引号包裹含空格路径，如 \"C:\\Program Files\\tool\\app.exe\"")
                             .stacked(true)
                             .control(bind_target(
                             text_input()
                                 .placeholder(
-                                    "空格分隔参数，如 -y @modelcontextprotocol/server-filesystem .",
+                                    "如 -y @modelcontextprotocol/server-filesystem .",
                                 )
                                 .model(settings.draft_mcp_args()),
                             target_ids::SETTINGS_MCP_ARGS,
                         )),
                     )
-                    .visible(move || settings.draft_mcp_transport().get() != "http"),
+                    .visible(move || {
+                        !matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
+                    }),
+                    group_row_on_line(
+                        settings_row("工作目录（可选）")
+                            .stacked(true)
+                            .control(bind_target(
+                                text_input()
+                                    .placeholder("留空则继承当前工作区目录")
+                                    .model(settings.draft_mcp_cwd()),
+                                target_ids::SETTINGS_MCP_CWD,
+                            )),
+                    )
+                    .visible(move || {
+                        !matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
+                    }),
+                    group_row_on_line(
+                        settings_row("环境变量（可选，每行 KEY=VALUE）")
+                            .stacked(true)
+                            .control(bind_target(
+                                widget(TextArea::new("").auto_grow(2, 4))
+                                    .placeholder("例如：NODE_ENV=production")
+                                    .model(settings.draft_mcp_env()),
+                                target_ids::SETTINGS_MCP_ENV,
+                            )),
+                    )
+                    .visible(move || {
+                        !matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
+                    }),
                     group_row_on_line(
                         settings_row("服务地址")
                             .stacked(true)
                             .error(move || {
-                                if settings.draft_mcp_transport().get() != "http" {
+                                if !matches!(
+                                    settings.draft_mcp_transport().get().as_str(),
+                                    "http" | "sse"
+                                ) {
                                     return None;
                                 }
                                 let raw = settings.draft_mcp_url().get();
@@ -321,7 +393,22 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                                 target_ids::SETTINGS_MCP_URL,
                             )),
                     )
-                    .visible(move || settings.draft_mcp_transport().get() == "http"),
+                    .visible(move || {
+                        matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
+                    }),
+                    group_row_on_line(
+                        settings_row("自定义请求头（可选，每行 Key: Value）")
+                            .stacked(true)
+                            .control(bind_target(
+                                widget(TextArea::new("").auto_grow(2, 4))
+                                    .placeholder("例如：X-Workspace: default")
+                                    .model(settings.draft_mcp_headers()),
+                                target_ids::SETTINGS_MCP_HEADERS,
+                            )),
+                    )
+                    .visible(move || {
+                        matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
+                    }),
                     group_row_on_line(
                         settings_row("认证令牌（可选）")
                             .hint("写入系统钥匙串，留空则保留现有令牌")
@@ -333,34 +420,39 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                                 target_ids::SETTINGS_MCP_AUTH_TOKEN,
                             )),
                     )
-                    .visible(move || settings.draft_mcp_transport().get() == "http"),
+                    .visible(move || {
+                        matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
+                    }),
                     group_row_on_line(settings_row("调用前需用户确认").control(bind_target(
                         switch("").model(settings.draft_mcp_requires_approval()),
                         target_ids::SETTINGS_MCP_REQUIRES_APPROVAL,
                     ))),
                 ],
-            )
-            .footer(settings_form_footer(
-                is_editing,
-                target_ids::SETTINGS_MCP_CANCEL_EDIT,
-                || SettingsMsg::CancelEditMcpServer.into(),
-                target_ids::SETTINGS_MCP_SAVE,
-                "保存 MCP 服务",
-                move || {
-                    let name = settings.draft_mcp_name().get();
-                    if name.trim().is_empty() {
-                        return true;
-                    }
-                    if settings.draft_mcp_transport().get() == "http" {
-                        !is_http_url(&settings.draft_mcp_url().get())
-                    } else {
-                        settings.draft_mcp_command().get().trim().is_empty()
-                    }
-                },
-                || SettingsMsg::SaveMcpServer.into(),
-            ))
-        },
-    );
+                )
+                .footer(settings_form_footer(
+                    is_editing,
+                    target_ids::SETTINGS_MCP_CANCEL_EDIT,
+                    || SettingsMsg::CancelEditMcpServer.into(),
+                    target_ids::SETTINGS_MCP_SAVE,
+                    "保存 MCP 服务",
+                    move || {
+                        let name = settings.draft_mcp_name().get();
+                        if name.trim().is_empty() {
+                            return true;
+                        }
+                        if matches!(
+                            settings.draft_mcp_transport().get().as_str(),
+                            "http" | "sse"
+                        ) {
+                            !is_http_url(&settings.draft_mcp_url().get())
+                        } else {
+                            settings.draft_mcp_command().get().trim().is_empty()
+                        }
+                    },
+                    || SettingsMsg::SaveMcpServer.into(),
+                ))
+            },
+        );
 
     widget(settings_section_column()).children((list_section, form_card))
 }
@@ -413,33 +505,27 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
                                 ));
                             },
                         ),
-                        when(
-                            move || skill.source().get() != "全局",
-                            move || {
-                                let preview_name = preview_name.clone();
-                                let preview_source = preview_source.clone();
-                                bind_target_dynamic(
-                                    subtle_small_button("查看内容"),
-                                    preview_target.clone(),
-                                )
-                                .on_cx(
-                                    move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(
-                                            crate::messages::DesktopMessage::from(
-                                                SettingsMsg::PreviewSkill {
-                                                    name: preview_name.clone(),
-                                                    source: preview_source.clone(),
-                                                },
-                                            ),
-                                        );
+                        {
+                            let preview_name = preview_name.clone();
+                            let preview_source = preview_source.clone();
+                            bind_target_dynamic(
+                                subtle_small_button("查看内容"),
+                                preview_target.clone(),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::PreviewSkill {
+                                        name: preview_name.clone(),
+                                        source: preview_source.clone(),
                                     },
-                                )
-                            },
-                        ),
+                                ));
+                            })
+                        },
                         when(
-                            move || skill.source().get() == "全局",
+                            move || matches!(skill.source().get().as_str(), "全局" | "工作区"),
                             move || {
                                 let edit_name = edit_name.clone();
+                                let edit_source = source_val.clone();
                                 let delete_name = delete_name.clone();
                                 widget(Stack::row(0.0).gap_step(SpacingRole::Buttons).wrap(true))
                                     .children((
@@ -451,9 +537,10 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
                                             move |_, _: &Activate, cx| {
                                                 cx.dispatch_program_all(
                                                     crate::messages::DesktopMessage::from(
-                                                        SettingsMsg::EditGlobalSkill(
-                                                            edit_name.clone(),
-                                                        ),
+                                                        SettingsMsg::EditSkill {
+                                                            name: edit_name.clone(),
+                                                            source: edit_source.clone(),
+                                                        },
                                                     ),
                                                 );
                                             },
@@ -487,13 +574,33 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
         move || !settings.draft_editing_skill_name().get().trim().is_empty(),
         move |is_editing| {
             let is_editing = *is_editing;
+            let scope_pills = bind_target(
+                segmented().label("技能作用域").children((
+                    segmented_option("全局")
+                        .selected(move || settings.draft_skill_scope().get() != "workspace")
+                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetDraftSkillScope("global"),
+                            ));
+                        }),
+                    segmented_option("工作区")
+                        .selected(move || settings.draft_skill_scope().get() == "workspace")
+                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetDraftSkillScope("workspace"),
+                            ));
+                        }),
+                )),
+                target_ids::SETTINGS_SKILL_SCOPE,
+            );
             settings_group(
                 Some(String::from(if is_editing {
-                    "编辑全局技能"
+                    "编辑技能"
                 } else {
-                    "新增全局技能"
+                    "新增技能"
                 })),
                 vec![
+                    group_row_on_line(settings_row("技能作用域").control(scope_pills)),
                     group_row_on_line(
                         settings_row("技能名称")
                             .stacked(true)
@@ -729,12 +836,32 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
         move || !settings.draft_editing_hook_id().get().trim().is_empty(),
         move |is_editing| {
             let is_editing = *is_editing;
+            let scope_pills = bind_target(
+                segmented().label("钩子作用域").children((
+                    segmented_option("全局")
+                        .selected(move || settings.draft_hook_scope().get() != "project")
+                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetDraftHookScope("global"),
+                            ));
+                        }),
+                    segmented_option("当前项目")
+                        .selected(move || settings.draft_hook_scope().get() == "project")
+                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetDraftHookScope("project"),
+                            ));
+                        }),
+                )),
+                target_ids::SETTINGS_HOOK_SCOPE,
+            );
             let event_select = bind_target(
                 select()
                     .label("触发事件")
                     .options(vec![
                         SelectOption::new("PreToolUse", "工具调用前"),
                         SelectOption::new("PostToolUse", "工具调用后"),
+                        SelectOption::new("PostToolUseFailure", "工具调用失败"),
                         SelectOption::new("SessionStart", "会话开始时"),
                         SelectOption::new("TurnEnd", "轮次结束时"),
                     ])
@@ -742,6 +869,7 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
                     .on_cx(|_, event: &SelectChanged, cx| {
                         let static_ev = match event.value.as_ref() {
                             "PostToolUse" => "PostToolUse",
+                            "PostToolUseFailure" => "PostToolUseFailure",
                             "SessionStart" => "SessionStart",
                             "TurnEnd" => "TurnEnd",
                             _ => "PreToolUse",
@@ -760,6 +888,7 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
                     "新增钩子规则"
                 })),
                 vec![
+                    group_row_on_line(settings_row("配置作用域").control(scope_pills)),
                     group_row_on_line(
                         settings_row("规则标识").stacked(true).control(bind_target(
                             text_input()
@@ -912,12 +1041,13 @@ pub(super) fn build_extensions_management_view(store: Store<WorkbenchStore>) -> 
                 let id_val = plugin.plugin_id().get_untracked();
                 let validate_id = id_val.clone();
                 let reload_id = id_val.clone();
-                let uninstall_id = id_val.clone();
+                let unload_id = id_val.clone();
+                let delete_id = id_val.clone();
 
                 let validate_target = format!("{}{}", target_ids::PLUGINS_VALIDATE_PREFIX, id_val);
                 let reload_target = format!("{}{}", target_ids::PLUGINS_RELOAD_PREFIX, id_val);
-                let uninstall_target =
-                    format!("{}{}", target_ids::PLUGINS_UNINSTALL_PREFIX, id_val);
+                let unload_target = format!("{}{}", target_ids::PLUGINS_UNLOAD_PREFIX, id_val);
+                let delete_target = format!("{}{}", target_ids::PLUGINS_DELETE_PREFIX, id_val);
 
                 widget(outlined_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
@@ -966,11 +1096,18 @@ pub(super) fn build_extensions_management_view(store: Store<WorkbenchStore>) -> 
                                 ));
                             },
                         ),
-                        bind_target_dynamic(danger_small_button("卸载"), uninstall_target).on_cx(
+                        bind_target_dynamic(subtle_small_button("仅停用"), unload_target).on_cx(
+                            move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::UnloadPlugin(unload_id.clone()),
+                                ));
+                            },
+                        ),
+                        bind_target_dynamic(danger_small_button("删除"), delete_target).on_cx(
                             move |_, _: &Activate, cx| {
                                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                     ShellMsg::RequestConfirm(
-                                        PendingConfirmAction::UninstallPlugin(uninstall_id.clone()),
+                                        PendingConfirmAction::DeleteUserPlugin(delete_id.clone()),
                                     ),
                                 ));
                             },

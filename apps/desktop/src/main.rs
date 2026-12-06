@@ -205,8 +205,7 @@ fn main() -> Result<(), HostedRunError> {
         )
         .persist_key("main");
     apply_legacy_window_frame(paths.home(), &mut descriptor);
-    let application =
-        NanaApplication::builder(identity).diagnostics(DiagnosticsConfig::default());
+    let application = NanaApplication::builder(identity).diagnostics(DiagnosticsConfig::default());
     match FileStore::open(paths.home().join("view-state")) {
         Ok(store) => application
             .run_with_store::<RuntimeApplication<LiliaDesktopApp>>(descriptor, shared_store(store)),

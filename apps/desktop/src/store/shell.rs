@@ -192,6 +192,7 @@ pub struct ShellStore {
     pub remote_pairing_uri: String,
     pub remote_devices: Vec<RemoteDeviceRow>,
     pub providers_initialized: bool,
+    pub now_unix_ms: i64,
 }
 
 impl ShellStore {
@@ -237,6 +238,14 @@ impl ShellStore {
             remote_pairing_uri: String::new(),
             remote_devices: Vec::new(),
             providers_initialized: false,
+            now_unix_ms: current_unix_ms(),
         }
     }
+}
+
+pub fn current_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }

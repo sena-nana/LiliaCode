@@ -1,24 +1,29 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nana_ui::ButtonKind;
 use nana_ui::Icon;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    El, IntoView, Signal, StorePath, disclosure_toggle, dynamic, signal, use_context, widget,
+    AnyView, El, IntoView, Signal, Store, StorePath, disclosure_toggle, dynamic, signal,
+    use_context, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, ControlSize, FocusWithinChanged, IconButton, IconGlyph,
-    JustifySpec, LengthSpec, NativeMarkdown, NodeStyle, PointerHoverChanged, PositionSpec,
-    RichTextEvent, SemanticColorRole, Stack, Text,
+    JustifySpec, LengthSpec, MarkdownBlock, NativeMarkdown, NodeStyle, PointerHoverChanged,
+    PositionSpec, RichTextEvent, SemanticColorRole, Stack, Text,
 };
 use nana_ui::theme::{
-    BorderWidth, RadiusTier, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
+    BorderWidth, HAIRLINE, RadiusTier, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken,
+    TypeRole,
 };
 
 use crate::messages::ConversationMsg;
 use crate::panels::timeline_icon_disc;
-use crate::store::WorkbenchTab;
-use crate::target_ids::{self, bind_target};
+use crate::store::{
+    ConversationStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+};
+use crate::target_ids::{self, bind_target, bind_target_dynamic};
 use crate::timeline::{
     StepKind, TimelineEntryRow, TimelineEntryRowStoreFields, TimelineRole, TimelineTone,
 };
@@ -59,17 +64,45 @@ pub fn build_timeline_row<P>(row: P) -> impl IntoView
 where
     P: StorePath<Value = TimelineEntryRow> + TimelineEntryRowStoreFields,
 {
+    let wb = use_context::<Store<WorkbenchStore>>();
+    let row_id = row.id().get_untracked();
     let role = TimelineRole::from_parts(
         &row.role_kind().get_untracked(),
         &row.step_kind().get_untracked(),
     );
-    match role {
+    let inner = match role {
         TimelineRole::User => user_row(row).into_any(),
         TimelineRole::Reply => rail_row(row, false, reply_body(row)).into_any(),
         TimelineRole::Step(_) | TimelineRole::Group => {
             rail_row(row, true, step_body(row)).into_any()
         }
-    }
+    };
+    widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0))
+            .radius(RadiusTier::Sm),
+    )
+    .bind(move |stack| {
+        let mut ring_width = 0.0;
+        if let Some(wb) = wb {
+            let conv = wb.conversation();
+            if conv.search_open().get() {
+                let matches = conv.search_match_ids().get();
+                if let Some(pos) = matches.iter().position(|id| id == &row_id) {
+                    let active_idx = conv.search_active_index().get();
+                    ring_width = if pos == active_idx { 2.0 } else { HAIRLINE };
+                }
+            }
+        }
+        let base = Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0))
+            .radius(RadiusTier::Sm)
+            .ring(SemanticColorRole::Accent, ring_width);
+        *stack = base;
+    })
+    .children(inner)
 }
 
 fn entry_frame(gap: impl Into<SpacingStep>) -> Stack {
@@ -110,43 +143,227 @@ fn timeline_markdown_style(role: TimelineRole) -> NodeStyle {
     style
 }
 
+fn apply_inline_images_to_md(
+    md: &mut NativeMarkdown,
+    images: &BTreeMap<String, (String, u32, u32)>,
+) {
+    for (src, (slot, width, height)) in images {
+        let _ = md.resolve_image(src, slot.as_str(), *width, *height);
+    }
+}
+
+fn attach_markdown_events(view: El<NativeMarkdown>) -> El<NativeMarkdown> {
+    view.on_cx(|_, ev: &RichTextEvent, cx| match ev {
+        RichTextEvent::LinkActivated(url) => {
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                ConversationMsg::ActivateMarkdownLink(url.to_string()),
+            ));
+        }
+        RichTextEvent::ImageActivated(image) => {
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                ConversationMsg::OpenMarkdownImage {
+                    source: image.source.clone(),
+                    alt: image.alt.clone(),
+                },
+            ));
+        }
+        RichTextEvent::DiagramActivated(diagram) => {
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                ConversationMsg::OpenMarkdownDiagram {
+                    source: diagram.source.to_string(),
+                },
+            ));
+        }
+        RichTextEvent::SelectionChanged(_) => {}
+    })
+}
+
+fn render_code_block_card(
+    language: Option<String>,
+    source: String,
+    code_style: NodeStyle,
+    copy_target_id: String,
+) -> AnyView {
+    let lang_label = language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("code")
+        .to_owned();
+    let copy_source = source.clone();
+    let copy_btn = bind_target_dynamic(
+        widget(row_action(tabler::COPY, "复制代码")).on_cx(move |_, _: &Activate, cx| {
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                ConversationMsg::CopyMarkdownCode(copy_source.clone()),
+            ));
+        }),
+        copy_target_id,
+    );
+    let header = widget(
+        Stack::bar(0.0)
+            .align(AlignSpec::Center)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            Text::new(lang_label)
+                .role(TypeRole::Meta)
+                .color(SemanticColorRole::Muted),
+        ),
+        widget(Stack::spacer()),
+        copy_btn,
+    ));
+
+    let code_md = attach_markdown_events(widget(
+        NativeMarkdown::from_blocks([MarkdownBlock::Code { language, source }]).style(code_style),
+    ));
+
+    widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xxs)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((header, code_md))
+    .into_any()
+}
+
+pub(crate) fn render_markdown_content<S>(
+    source: S,
+    style: NodeStyle,
+    wb: Option<Store<WorkbenchStore>>,
+    scope_id: impl Into<String>,
+) -> impl IntoView
+where
+    S: Fn() -> String + Clone + Send + 'static,
+{
+    let has_code_source = source.clone();
+    let source_no_code = source.clone();
+    let source_with_code = source;
+    let style_no_code = style.clone();
+    let style_with_code = style;
+    let scope_prefix: String = scope_id.into();
+
+    dynamic(
+        move || {
+            let src = has_code_source();
+            NativeMarkdown::parse(&src)
+                .blocks()
+                .iter()
+                .any(|block| matches!(block, MarkdownBlock::Code { .. }))
+        },
+        move |has_code| {
+            if !*has_code {
+                let source_fn = source_no_code.clone();
+                let initial = source_fn();
+                let mut last_source = initial.clone();
+                let mut last_images = wb
+                    .map(|w| w.conversation().inline_markdown_images().get_untracked())
+                    .unwrap_or_default();
+                let mut initial_md = NativeMarkdown::parse(&initial).style(style_no_code.clone());
+                apply_inline_images_to_md(&mut initial_md, &last_images);
+                attach_markdown_events(widget(initial_md).bind(move |md| {
+                    let next = source_fn();
+                    let imgs = wb
+                        .map(|w| w.conversation().inline_markdown_images().get())
+                        .unwrap_or_default();
+                    if next != last_source {
+                        let mut parsed = NativeMarkdown::parse(&next).style(md.style.clone());
+                        apply_inline_images_to_md(&mut parsed, &imgs);
+                        *md = parsed;
+                        last_source = next;
+                        last_images = imgs;
+                    } else if imgs != last_images {
+                        apply_inline_images_to_md(md, &imgs);
+                        last_images = imgs;
+                    }
+                }))
+                .into_any()
+            } else {
+                let source_fn = source_with_code.clone();
+                let block_style = style_with_code.clone();
+                let scope_prefix = scope_prefix.clone();
+                dynamic(
+                    move || {
+                        let src = source_fn();
+                        let imgs = wb
+                            .map(|w| w.conversation().inline_markdown_images().get())
+                            .unwrap_or_default();
+                        (src, imgs)
+                    },
+                    move |(src, imgs)| {
+                        let parsed = NativeMarkdown::parse(src);
+                        let mut children: Vec<AnyView> = Vec::new();
+                        let mut prose_blocks: Vec<MarkdownBlock> = Vec::new();
+                        let mut code_block_idx = 0usize;
+
+                        let flush_prose =
+                            |prose: &mut Vec<MarkdownBlock>, out: &mut Vec<AnyView>| {
+                                if prose.is_empty() {
+                                    return;
+                                }
+                                let mut md = NativeMarkdown::from_blocks(std::mem::take(prose))
+                                    .style(block_style.clone());
+                                apply_inline_images_to_md(&mut md, imgs);
+                                out.push(attach_markdown_events(widget(md)).into_any());
+                            };
+
+                        for block in parsed.blocks() {
+                            match block {
+                                MarkdownBlock::Code { language, source } => {
+                                    flush_prose(&mut prose_blocks, &mut children);
+                                    let mut code_style = block_style.clone();
+                                    code_style.layout_mut().width = Some(LengthSpec::Fill);
+                                    let copy_target_id = target_ids::markdown_code_copy_target_id(
+                                        &format!("{scope_prefix}.{code_block_idx}"),
+                                    );
+                                    code_block_idx += 1;
+                                    children.push(render_code_block_card(
+                                        language.clone(),
+                                        source.clone(),
+                                        code_style,
+                                        copy_target_id,
+                                    ));
+                                }
+                                other => prose_blocks.push(other.clone()),
+                            }
+                        }
+                        flush_prose(&mut prose_blocks, &mut children);
+
+                        let is_shrink = block_style.layout.width == Some(LengthSpec::Shrink);
+                        let col = if is_shrink {
+                            Stack::column(0.0)
+                                .gap_step(SpacingStep::Sm)
+                                .width(LengthSpec::Shrink)
+                                .min_width(LengthSpec::Px(0.0))
+                        } else {
+                            Stack::column(0.0)
+                                .gap_step(SpacingStep::Sm)
+                                .width(LengthSpec::Fill)
+                                .min_width(LengthSpec::Px(0.0))
+                        };
+                        widget(col).children(children).into_any()
+                    },
+                )
+                .into_any()
+            }
+        },
+    )
+}
+
 fn markdown_view<P>(row: P, role: TimelineRole) -> impl IntoView
 where
     P: StorePath<Value = TimelineEntryRow> + TimelineEntryRowStoreFields,
 {
-    let initial = row.markdown().get_untracked();
-    let mut last_source = initial.clone();
-    widget(NativeMarkdown::parse(&initial).style(timeline_markdown_style(role)))
-        .bind(move |md| {
-            let next = row.markdown().get();
-            if next != last_source {
-                *md = NativeMarkdown::parse(&next).style(md.style.clone());
-                last_source = next;
-            }
-        })
-        .on_cx(|_, ev: &RichTextEvent, cx| match ev {
-            RichTextEvent::LinkActivated(url) => {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                    ConversationMsg::ActivateMarkdownLink(url.to_string()),
-                ));
-            }
-            RichTextEvent::ImageActivated(image) => {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                    ConversationMsg::OpenMarkdownImage {
-                        source: image.source.clone(),
-                        alt: image.alt.clone(),
-                    },
-                ));
-            }
-            RichTextEvent::DiagramActivated(diagram) => {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                    ConversationMsg::OpenMarkdownDiagram {
-                        source: diagram.source.to_string(),
-                    },
-                ));
-            }
-            RichTextEvent::SelectionChanged(_) => {}
-        })
+    let wb = use_context::<Store<WorkbenchStore>>();
+    let row_id = row.id().get_untracked();
+    render_markdown_content(
+        move || row.markdown().get(),
+        timeline_markdown_style(role),
+        wb,
+        row_id,
+    )
 }
 
 fn inspect_target_tab(role: TimelineRole) -> Option<WorkbenchTab> {
@@ -528,7 +745,9 @@ where
     };
     let can_retry = move || {
         let role = TimelineRole::from_parts(&row.role_kind().get(), &row.step_kind().get());
-        row.can_retry().get() && !matches!(role, TimelineRole::Step(_) | TimelineRole::Group)
+        row.role_kind().get() != "user"
+            && row.can_retry().get()
+            && !matches!(role, TimelineRole::Step(_) | TimelineRole::Group)
     };
     let can_regenerate = move || {
         row.role_kind().get() == "reply"

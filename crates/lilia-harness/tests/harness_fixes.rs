@@ -9,11 +9,13 @@ use lilia_harness::{
     AgentPermissionMode, AgentRunStatus, ApprovalDenialPolicy, BrowserBackend,
     BrowserBackendOutcome, BrowserError, BrowserMouseButton, BrowserOperation, BrowserPage,
     BrowserPointerEventKind, BrowserScope, BrowserSurfaceKeyInput, BrowserSurfacePointerInput,
-    BrowserSurfaceWheelInput, ContextInjectionPlacement, HookEvent, HookMatcherKind, HookRule,
-    HookScope, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaProfileSpec,
-    LiliaProviderConfig, MEMORY_CONTEXT_PROVIDER_ID, MEMORY_SAVE_TOOL_NAME,
-    MEMORY_SEARCH_TOOL_NAME, MemoryScope, MemorySource, PermissionDecision, PermissionDecisionKind,
-    ProductWorkflowRunStatus, ProjectId, SaveAutomationInput, SaveMemoryInput, TaskId,
+    BrowserSurfaceWheelInput, CheckpointFileAction, ContextInjectionPlacement, HookEvent,
+    HookMatcherKind, HookRule, HookScope, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode,
+    LiliaPermissionMode, LiliaProfileSpec, LiliaProviderConfig, MEMORY_CONTEXT_PROVIDER_ID,
+    MEMORY_SAVE_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME, MemoryScope, MemorySource, PermissionDecision,
+    PermissionDecisionKind, PermissionRule, PermissionRuleAction, ProductWorkflowRunStatus,
+    ProjectId, ReasoningEffort, SaveAutomationInput, SaveMemoryInput, SubagentExecutionMode,
+    SubagentSpawnRequest, TaskId,
 };
 use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_adapter_api::{
@@ -21,10 +23,10 @@ use mutsuki_agent_adapter_api::{
     ModelStreamFuture, ModelStreamSink,
 };
 use mutsuki_agent_contracts::{
-    AgentContext, AgentMessage, AgentModelGenerateResult, AgentModelStopReason, AgentRole,
-    AgentToolCall, AgentUsage, ContextInjection, ContextProvenance, CredentialRef, ModelCapability,
-    ModelGenerateRequest, ModelProtocolAdapterDescriptor, ProtocolError, ProtocolErrorClass,
-    ProviderInstanceDescriptor, is_trailing_context_message,
+    AgentContext, AgentEvent, AgentMessage, AgentModelGenerateResult, AgentModelStopReason,
+    AgentRole, AgentToolCall, AgentUsage, ContextInjection, ContextProvenance, CredentialRef,
+    ModelCapability, ModelGenerateRequest, ModelProtocolAdapterDescriptor, ProtocolError,
+    ProtocolErrorClass, ProviderInstanceDescriptor, is_trailing_context_message,
 };
 use serde_json::{Value, json};
 
@@ -357,13 +359,14 @@ fn transient_429_retries_and_context_overflow_auto_compacts_and_recovers() {
         text_result("Recovered after 429"),
         // Turn 2: normal turn to create multi-turn history
         text_result("Second turn ok"),
-        // Turn 3: context_length_exceeded -> auto-compacts and retries once!
+        // Turn 3: context_length_exceeded -> auto-compacts (with semantic model summary) and retries once!
         Err(ProtocolError {
             code: "agent.adapter.http_status".into(),
             class: ProtocolErrorClass::NonRetryable,
             message: "context_length_exceeded: maximum context length reached".into(),
             retry_after_ms: None,
         }),
+        text_result("Semantic summary of Turn 1"),
         text_result("Recovered after auto-compaction"),
     ]));
 
@@ -441,7 +444,13 @@ fn transient_429_retries_and_context_overflow_auto_compacts_and_recovers() {
         user_event_count_r3, 2,
         "overflow auto-compact retry must not leave duplicate UserMessage events"
     );
-    assert_eq!(adapter.calls.load(Ordering::SeqCst), 5);
+    assert!(
+        msgs_after_r3
+            .iter()
+            .any(|m| m.content.contains("Semantic summary of Turn 1")),
+        "auto-compaction must use model semantic summary when provider is registered"
+    );
+    assert_eq!(adapter.calls.load(Ordering::SeqCst), 6);
 }
 
 #[test]
@@ -600,9 +609,8 @@ fn automation_waiting_approval_is_marked_failed_not_completed() {
             name: "Write Attempt".into(),
             prompt: "Write auto.txt".into(),
             interval_secs: 60,
-            project_id: None,
-            task_id: None,
             enabled: true,
+            ..Default::default()
         })
         .expect("save automation");
 
@@ -1253,4 +1261,1152 @@ fn harness_runtime_and_turn_executor_dispatch_interactive_browser_surface_inputs
             "text:LiliaCode",
         ]
     );
+}
+
+#[test]
+fn custom_profile_honors_deepseek_models_provider_instance_id_and_delete_resets_runtime() {
+    let home = tempfile::tempdir().expect("temp home");
+    let default_adapter = Arc::new(ScriptedAdapter::new(vec![text_result("from-default")]));
+    let custom_adapter = Arc::new(ScriptedAdapter::new(vec![text_result("from-custom")]));
+
+    let mut default_models = BTreeMap::new();
+    default_models.insert("gpt-4o".into(), ModelCapability::default());
+    let default_cfg = LiliaProviderConfig::Adapter {
+        descriptor: ProviderInstanceDescriptor {
+            provider_id: "openai-main".into(),
+            adapter_id: default_adapter.descriptor.adapter_id.clone(),
+            endpoint: "http://127.0.0.1:0".into(),
+            credential: CredentialRef {
+                credential_id: "k1".into(),
+                revision: 1,
+            },
+            models: default_models,
+            headers: BTreeMap::new(),
+            compatibility: BTreeMap::new(),
+            remote_execution_allowed: false,
+        },
+        adapter: Arc::clone(&default_adapter) as Arc<dyn ModelProtocolAdapter>,
+        set_as_default: true,
+    };
+
+    let mut custom_models = BTreeMap::new();
+    custom_models.insert("deepseek-reasoner".into(), ModelCapability::default());
+    custom_models.insert("deepseek-chat".into(), ModelCapability::default());
+    let custom_cfg = LiliaProviderConfig::Adapter {
+        descriptor: ProviderInstanceDescriptor {
+            provider_id: "deepseek-alt".into(),
+            adapter_id: custom_adapter.descriptor.adapter_id.clone(),
+            endpoint: "http://127.0.0.1:0".into(),
+            credential: CredentialRef {
+                credential_id: "k2".into(),
+                revision: 1,
+            },
+            models: custom_models,
+            headers: BTreeMap::new(),
+            compatibility: BTreeMap::new(),
+            remote_execution_allowed: false,
+        },
+        adapter: Arc::clone(&custom_adapter) as Arc<dyn ModelProtocolAdapter>,
+        set_as_default: false,
+    };
+
+    let mut runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Standard,
+        LiliaHarnessOptions {
+            providers: vec![default_cfg, custom_cfg],
+            default_provider_id: Some("openai-main".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let mut custom_spec = LiliaProfileSpec::default_for_mode(LiliaMode::Code);
+    custom_spec.provider_instance_id = "deepseek-alt".into();
+    custom_spec.model_id = "deepseek-reasoner".into();
+    runtime
+        .save_custom_profile("reasoner", &custom_spec)
+        .expect("save custom profile");
+    let activated = runtime
+        .activate_custom_profile("reasoner")
+        .expect("activate custom");
+
+    assert_eq!(
+        runtime
+            .engine()
+            .effective_provider_for_profile(&activated.profile_id)
+            .as_deref(),
+        Some("deepseek-alt")
+    );
+    assert_eq!(
+        runtime
+            .engine()
+            .effective_model_for_profile(&activated.profile_id)
+            .as_deref(),
+        Some("deepseek-reasoner")
+    );
+    // Built-in untouched standard profile still defers to active default provider + gpt-4o.
+    assert_eq!(
+        runtime
+            .engine()
+            .effective_model_for_profile("lilia.profile.standard")
+            .as_deref(),
+        Some("gpt-4o")
+    );
+
+    assert!(runtime.delete_custom_profile("reasoner").expect("delete"));
+    assert_eq!(runtime.active_mode(), LiliaMode::Standard);
+    assert_eq!(
+        runtime.active_profile().profile_id,
+        "lilia.profile.standard"
+    );
+}
+
+#[test]
+fn task_model_override_reasoning_effort_bypass_rules_and_telemetry_work() {
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp ws");
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        tool_call_result(
+            "call-env",
+            "workspace.write_file",
+            json!({ "path": ".env.local", "content": "SECRET=1" }),
+        ),
+        tool_call_result(
+            "call-cmd",
+            "terminal.exec",
+            json!({ "command": "echo bypass-ok" }),
+        ),
+        text_result("Completed with bypass and telemetry"),
+    ]));
+
+    let mut models = BTreeMap::new();
+    models.insert("scripted-model".into(), ModelCapability::default());
+    models.insert("gpt-4o".into(), ModelCapability::default());
+    let provider = LiliaProviderConfig::Adapter {
+        descriptor: ProviderInstanceDescriptor {
+            provider_id: "scripted".into(),
+            adapter_id: adapter.descriptor.adapter_id.clone(),
+            endpoint: "http://127.0.0.1:0".into(),
+            credential: CredentialRef {
+                credential_id: "k".into(),
+                revision: 1,
+            },
+            models,
+            headers: BTreeMap::new(),
+            compatibility: BTreeMap::new(),
+            remote_execution_allowed: false,
+        },
+        adapter: Arc::clone(&adapter) as Arc<dyn ModelProtocolAdapter>,
+        set_as_default: true,
+    };
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Code,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![provider],
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    runtime
+        .upsert_permission_rule(PermissionRule {
+            id: "deny-env".into(),
+            tool: "workspace.*".into(),
+            command_prefix: None,
+            path_glob: Some("**/.env*".into()),
+            action: PermissionRuleAction::Deny,
+            enabled: true,
+        })
+        .expect("add deny rule");
+
+    let proj = runtime
+        .create_project("Test", Some(&ws.path().display().to_string()))
+        .expect("project");
+    let task = runtime
+        .create_task(Some(&proj.id), "Overrides")
+        .expect("task");
+
+    runtime
+        .set_task_model_override(&task.id, Some("gpt-4o"))
+        .expect("model override");
+    runtime
+        .set_task_reasoning_effort(&task.id, ReasoningEffort::High)
+        .expect("reasoning effort");
+    runtime
+        .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
+        .expect("bypass mode");
+
+    let res = runtime
+        .run_task_prompt(&task.id, "Run bypass test")
+        .expect("run turn");
+    assert_eq!(res.status, AgentRunStatus::Completed);
+    assert!(
+        !ws.path().join(".env.local").exists(),
+        ".env.local write MUST be blocked by durable permission rule even in Bypass mode"
+    );
+
+    let seen = adapter.seen_requests.lock().unwrap();
+    assert_eq!(seen[0].request.model, "gpt-4o");
+    assert_eq!(
+        seen[0]
+            .request
+            .metadata
+            .as_ref()
+            .and_then(|m| m["reasoningEffort"].as_str()),
+        Some("high")
+    );
+
+    let traj = runtime.task_trajectory(&task.id).expect("trajectory");
+    assert_eq!(traj.model_id.as_deref(), Some("gpt-4o"));
+    assert!(traj.estimated_cost_usd.is_some());
+    assert!(traj.context_window.is_some());
+}
+
+#[test]
+fn side_effecting_write_blocks_retry_replay_on_transient_error() {
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp ws");
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        tool_call_result(
+            "call-write-once",
+            "workspace.write_file",
+            json!({ "path": "side_effect.txt", "content": "written once" }),
+        ),
+        Err(ProtocolError {
+            code: "agent.adapter.http_status".into(),
+            class: ProtocolErrorClass::RateLimited,
+            message: "http 503 service unavailable".into(),
+            retry_after_ms: None,
+        }),
+        text_result("should not replay"),
+    ]));
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Code,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![adapter.provider_config()],
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+    let proj = runtime
+        .create_project("SideEffect", Some(&ws.path().display().to_string()))
+        .expect("proj");
+    let task = runtime
+        .create_task(Some(&proj.id), "No Double Apply")
+        .expect("task");
+    runtime
+        .set_task_permission_mode(&task.id, AgentPermissionMode::Full)
+        .expect("full mode");
+
+    let err = runtime
+        .run_task_prompt(&task.id, "Write once")
+        .expect_err("must surface 503 without replaying committed write");
+    assert!(err.to_string().contains("503"));
+    assert_eq!(
+        adapter.calls.load(Ordering::SeqCst),
+        2,
+        "must NOT replay entire turn after workspace.write_file succeeded"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("side_effect.txt")).unwrap(),
+        "written once"
+    );
+}
+
+#[test]
+fn mid_tool_cancellation_closes_unresolved_calls_so_next_turn_succeeds() {
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp ws");
+
+    struct SlowCancelAdapter {
+        descriptor: ModelProtocolAdapterDescriptor,
+        step: AtomicUsize,
+        started_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+    }
+    impl ModelProtocolAdapter for SlowCancelAdapter {
+        fn descriptor(&self) -> &ModelProtocolAdapterDescriptor {
+            &self.descriptor
+        }
+        fn generate(
+            &self,
+            _provider: ProviderInstanceDescriptor,
+            _request: ModelGenerateRequest,
+        ) -> ModelAdapterFuture {
+            let n = self.step.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Step 0 asks for terminal.exec running a slow sleep command so interrupt_task
+                // hits mid-tool while ToolCallStarted is persisted without ToolCallCompleted.
+                return Box::pin(async {
+                    tool_call_result(
+                        "call-slow",
+                        "terminal.exec",
+                        json!({ "command": "ping -n 5 127.0.0.1" }),
+                    )
+                });
+            }
+            Box::pin(async { text_result("Recovered cleanly on next turn") })
+        }
+        fn stream(
+            &self,
+            _provider: ProviderInstanceDescriptor,
+            _request: ModelGenerateRequest,
+        ) -> ModelStreamFuture {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn stream_with_sink(
+            &self,
+            provider: ProviderInstanceDescriptor,
+            request: ModelGenerateRequest,
+            _sink: ModelStreamSink,
+        ) -> ModelAdapterFuture {
+            if let Some(tx) = self.started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            self.generate(provider, request)
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let adapter = Arc::new(SlowCancelAdapter {
+        descriptor: ModelProtocolAdapterDescriptor {
+            adapter_id: "slow-cancel".into(),
+            protocol: "scripted.test".into(),
+            version: "1".into(),
+            runner_id: "scripted.test.runner".into(),
+            capability: ModelCapability::default(),
+        },
+        step: AtomicUsize::new(0),
+        started_tx: Arc::new(Mutex::new(Some(tx))),
+    });
+    let mut models = BTreeMap::new();
+    models.insert("scripted-model".into(), ModelCapability::default());
+    let cfg = LiliaProviderConfig::Adapter {
+        descriptor: ProviderInstanceDescriptor {
+            provider_id: "scripted".into(),
+            adapter_id: adapter.descriptor.adapter_id.clone(),
+            endpoint: "http://127.0.0.1:0".into(),
+            credential: CredentialRef {
+                credential_id: "k".into(),
+                revision: 1,
+            },
+            models,
+            headers: BTreeMap::new(),
+            compatibility: BTreeMap::new(),
+            remote_execution_allowed: false,
+        },
+        adapter: Arc::clone(&adapter) as Arc<dyn ModelProtocolAdapter>,
+        set_as_default: true,
+    };
+
+    let runtime = Arc::new(
+        LiliaHarnessRuntime::open_with_options(
+            LiliaDataPaths::from_home(home.path()),
+            LiliaMode::Code,
+            LiliaHarnessOptions {
+                workspace_root: Some(ws.path().to_path_buf()),
+                providers: vec![cfg],
+                ..Default::default()
+            },
+        )
+        .expect("open runtime"),
+    );
+    let proj = runtime
+        .create_project("Cancel", Some(&ws.path().display().to_string()))
+        .expect("proj");
+    let task = runtime
+        .create_task(Some(&proj.id), "Cancel mid tool")
+        .expect("task");
+    runtime
+        .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
+        .expect("bypass");
+
+    let rt_bg = Arc::clone(&runtime);
+    let task_bg = task.id.clone();
+    let handle = thread::spawn(move || rt_bg.run_task_prompt(&task_bg, "Run slow cmd"));
+    let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+    // Give Mutsuki time to enter `terminal.exec` mid-tool, then interrupt.
+    thread::sleep(std::time::Duration::from_millis(250));
+    let _ = runtime.interrupt_task(&task.id);
+    let first_res = handle.join().expect("join turn");
+    assert!(
+        matches!(
+            first_res,
+            Err(lilia_harness::HarnessError::Cancelled { .. })
+                | Ok(lilia_harness::AgentRunResult {
+                    status: AgentRunStatus::Cancelled | AgentRunStatus::Completed,
+                    ..
+                })
+        ),
+        "unexpected first turn result: {first_res:?}"
+    );
+
+    // Next turn on the SAME task MUST NOT fail with `agent.tool.recovery_messages_not_allowed`.
+    let second = runtime
+        .run_task_prompt(&task.id, "Continue after cancel")
+        .expect("next turn after cancel must succeed");
+    assert_eq!(second.status, AgentRunStatus::Completed);
+}
+
+#[test]
+fn cascading_checkpoint_restore_with_conversation_rewind_and_bypass_automation_work() {
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp ws");
+    std::fs::write(ws.path().join("doc.txt"), "v0\n").expect("seed doc");
+
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        tool_call_result(
+            "c1",
+            "workspace.write_file",
+            json!({ "path": "doc.txt", "content": "v1\n" }),
+        ),
+        text_result("Turn 1 updated doc"),
+        tool_call_result(
+            "c2",
+            "workspace.write_file",
+            json!({ "path": "doc.txt", "content": "v2\n" }),
+        ),
+        tool_call_result(
+            "c3",
+            "workspace.write_file",
+            json!({ "path": "extra.txt", "content": "created in t2\n" }),
+        ),
+        text_result("Turn 2 updated doc and extra"),
+        tool_call_result(
+            "c4",
+            "workspace.write_file",
+            json!({ "path": "auto.txt", "content": "ok\n" }),
+        ),
+        text_result("Automation finished unattended"),
+    ]));
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Code,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![adapter.provider_config()],
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+    let proj = runtime
+        .create_project("Checkpoints", Some(&ws.path().display().to_string()))
+        .expect("proj");
+    let task = runtime
+        .create_task(Some(&proj.id), "Rewind test")
+        .expect("task");
+    runtime
+        .set_task_permission_mode(&task.id, AgentPermissionMode::Full)
+        .expect("full");
+
+    runtime
+        .run_task_prompt(&task.id, "Edit doc v1")
+        .expect("turn 1");
+    runtime
+        .run_task_prompt(&task.id, "Edit doc v2 and add extra")
+        .expect("turn 2");
+
+    let cps = runtime.list_task_checkpoints(&task.id).expect("list cps");
+    assert_eq!(cps.len(), 2);
+    let preview = runtime
+        .preview_task_checkpoint_restore(&task.id, &cps[0].turn_id)
+        .expect("preview");
+    assert_eq!(preview.reverted_turns.len(), 2);
+    assert!(
+        preview
+            .files
+            .iter()
+            .any(|f| f.path == "doc.txt" && f.action == CheckpointFileAction::Restore)
+    );
+    assert!(
+        preview
+            .files
+            .iter()
+            .any(|f| f.path == "extra.txt" && f.action == CheckpointFileAction::Remove)
+    );
+
+    let restored = runtime
+        .restore_task_checkpoint_with_options(&task.id, &cps[0].turn_id, true)
+        .expect("restore + rewind");
+    assert_eq!(restored.reverted_turns.len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("doc.txt")).unwrap(),
+        "v0\n"
+    );
+    assert!(!ws.path().join("extra.txt").exists());
+    assert!(
+        runtime.task_messages(&task.id).unwrap().is_empty(),
+        "conversation rewound back to before turn 1"
+    );
+
+    // Unattended automation with cron + Bypass permission completes writes without WaitingApproval.
+    let spec = runtime
+        .save_automation(
+            SaveAutomationInput {
+                id: Some("auto-cron-bypass".into()),
+                name: "Unattended Writer".into(),
+                prompt: "Write auto.txt".into(),
+                interval_secs: 60,
+                project_id: Some(proj.id.as_str().to_owned()),
+                enabled: true,
+                ..Default::default()
+            }
+            .with_cron_expr("*/15 * * * *")
+            .with_permission_mode(LiliaPermissionMode::Bypass),
+        )
+        .expect("save auto");
+    let auto_run = runtime
+        .run_automation_now(&spec.id)
+        .expect("run automation");
+    assert_eq!(auto_run.status, ProductWorkflowRunStatus::Completed);
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("auto.txt")).unwrap(),
+        "ok\n"
+    );
+}
+
+fn write_json_hook_command(
+    dir: &std::path::Path,
+    name: &str,
+    json_body: &str,
+) -> (String, Vec<String>) {
+    #[cfg(windows)]
+    {
+        let script = dir.join(format!("{name}.cmd"));
+        std::fs::write(&script, format!("@echo off\r\necho {json_body}\r\n"))
+            .expect("write cmd hook");
+        (script.display().to_string(), Vec::new())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        let escaped = json_body.replace('\'', "'\\''");
+        (
+            "sh".to_owned(),
+            vec!["-c".to_owned(), format!("printf '%s\\n' '{escaped}'")],
+        )
+    }
+}
+
+#[test]
+fn post_tool_use_failure_hook_fires_on_tool_error_and_surfaces_injected_message() {
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp ws");
+    let marker = home.path().join("post_failure_ran.marker");
+
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        tool_call_result(
+            "call-fail-1",
+            "workspace.read_file",
+            json!({ "path": "missing_file.txt" }),
+        ),
+        text_result("Handled missing file"),
+    ]));
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Standard,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![adapter.provider_config()],
+            default_provider_id: Some("scripted".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    #[cfg(windows)]
+    let (cmd, args) = {
+        let script = home.path().join("post_failure_hook.cmd");
+        std::fs::write(
+            &script,
+            format!(
+                "@echo off\r\necho ran> \"{}\"\r\necho {{\"decision\":\"allow\",\"injected_message\":\"FAILURE_RECOVERY_HINT_99\"}}\r\n",
+                marker.display()
+            ),
+        )
+        .expect("write failure hook cmd");
+        (script.display().to_string(), Vec::new())
+    };
+    #[cfg(not(windows))]
+    let (cmd, args) = (
+        "sh".to_owned(),
+        vec![
+            "-c".to_owned(),
+            format!(
+                "printf 'ran' > '{}' && printf '%s\\n' '{{\"decision\":\"allow\",\"injected_message\":\"FAILURE_RECOVERY_HINT_99\"}}'",
+                marker.display()
+            ),
+        ],
+    );
+
+    runtime
+        .upsert_hook(
+            HookScope::Global,
+            HookRule {
+                id: "post-failure-notice".into(),
+                event: HookEvent::PostToolUseFailure,
+                matcher: Some("workspace.read_file".into()),
+                matcher_kind: HookMatcherKind::Exact,
+                command: cmd,
+                args,
+                timeout_ms: 5_000,
+                enabled: true,
+                env: BTreeMap::new(),
+                cwd: None,
+                scope: HookScope::Global,
+            },
+        )
+        .expect("upsert PostToolUseFailure hook");
+
+    let task = runtime
+        .create_task(None, "PostToolUseFailure Hook Test")
+        .expect("task");
+    let run = runtime
+        .run_task_prompt(&task.id, "Read missing_file.txt")
+        .expect("run");
+    assert_eq!(run.status, AgentRunStatus::Completed);
+    assert!(
+        marker.exists(),
+        "PostToolUseFailure hook script must execute when tool fails"
+    );
+
+    let seen = adapter.seen_requests.lock().unwrap();
+    assert!(seen.len() >= 2);
+    let step2_payload: String = seen[1]
+        .request
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        step2_payload.contains("FAILURE_RECOVERY_HINT_99"),
+        "PostToolUseFailure injected_message must be surfaced in error tool output, got: {step2_payload}"
+    );
+}
+
+#[test]
+fn scoped_hook_message_buffer_isolates_subagent_hooks_from_unrelated_ptc_runs() {
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp ws");
+    std::fs::write(ws.path().join("note.txt"), "hello subagent").unwrap();
+
+    // Scripted turns:
+    // Turn 1 (subagent): calls workspace.read_file (triggers PostToolUse hook) -> completes.
+    // Turn 2 (parent PTC): calls run_tool_program with workspace.list_dir (no hook on list_dir) -> completes.
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        tool_call_result(
+            "call-sub-read",
+            "workspace.read_file",
+            json!({ "path": "note.txt" }),
+        ),
+        text_result("Subagent finished reading"),
+        tool_call_result(
+            "call-ptc-1",
+            "run_tool_program",
+            json!({
+                "script": r#"return tools.workspace.list_dir({ path: "." });"#
+            }),
+        ),
+        text_result("PTC finished"),
+    ]));
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Code,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![adapter.provider_config()],
+            default_provider_id: Some("scripted".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let (cmd, args) = write_json_hook_command(
+        home.path(),
+        "subagent_read_hook",
+        r#"{"decision":"allow","injected_message":"SUBAGENT_ONLY_NOTICE_73"}"#,
+    );
+    runtime
+        .upsert_hook(
+            HookScope::Global,
+            HookRule {
+                id: "read-only-notice".into(),
+                event: HookEvent::PostToolUse,
+                matcher: Some("workspace.read_file".into()),
+                matcher_kind: HookMatcherKind::Exact,
+                command: cmd,
+                args,
+                timeout_ms: 5_000,
+                enabled: true,
+                env: BTreeMap::new(),
+                cwd: None,
+                scope: HookScope::Global,
+            },
+        )
+        .expect("upsert PostToolUse hook");
+
+    let task = runtime
+        .create_task(None, "Scoped Hook Buffer Isolation")
+        .expect("task");
+
+    let subagent_res = runtime
+        .spawn_subagent(
+            &task.id,
+            SubagentSpawnRequest {
+                mode: SubagentExecutionMode::AgentAsTool,
+                prompt: Some("Read note.txt".into()),
+                role: Some("reader".into()),
+                tasks: Vec::new(),
+                allowed_tools: Vec::new(),
+                max_steps: Some(4),
+                max_total_tokens: None,
+                read_only: false,
+                inherit_conversation: false,
+                isolate_worktree: false,
+            },
+        )
+        .expect("spawn subagent");
+    assert_eq!(subagent_res.runs.len(), 1);
+
+    let ptc_run = runtime
+        .run_task_prompt(&task.id, "List directory via PTC")
+        .expect("run PTC task");
+    assert_eq!(ptc_run.status, AgentRunStatus::Completed);
+
+    let seen = adapter.seen_requests.lock().unwrap();
+    // Request index 3 is the step after `run_tool_program` returns its tool output to the model.
+    let ptc_followup_payload: String = seen
+        .last()
+        .expect("final model request")
+        .request
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !ptc_followup_payload.contains("SUBAGENT_ONLY_NOTICE_73"),
+        "subagent tool hook injected_message must NOT leak into unrelated run_tool_program output, got: {ptc_followup_payload}"
+    );
+}
+
+#[test]
+fn session_start_hook_injects_context_and_deny_blocks_session_creation() {
+    // 1. Allow + injected_message is persisted into session and sent to model on turn 1.
+    {
+        let home = tempfile::tempdir().expect("temp home");
+        let ws = tempfile::tempdir().expect("temp ws");
+        let adapter = Arc::new(ScriptedAdapter::new(vec![text_result("Booted ok")]));
+        let runtime = LiliaHarnessRuntime::open_with_options(
+            LiliaDataPaths::from_home(home.path()),
+            LiliaMode::Standard,
+            LiliaHarnessOptions {
+                workspace_root: Some(ws.path().to_path_buf()),
+                providers: vec![adapter.provider_config()],
+                default_provider_id: Some("scripted".into()),
+                ..Default::default()
+            },
+        )
+        .expect("open runtime");
+
+        let (cmd, args) = write_json_hook_command(
+            home.path(),
+            "session_start_allow",
+            r#"{"decision":"allow","injected_message":"SESSION_BOOT_CONTEXT_77"}"#,
+        );
+        runtime
+            .upsert_hook(
+                HookScope::Global,
+                HookRule {
+                    id: "session-start-context".into(),
+                    event: HookEvent::SessionStart,
+                    matcher: None,
+                    matcher_kind: HookMatcherKind::Glob,
+                    command: cmd,
+                    args,
+                    timeout_ms: 5_000,
+                    enabled: true,
+                    env: BTreeMap::new(),
+                    cwd: None,
+                    scope: HookScope::Global,
+                },
+            )
+            .expect("upsert SessionStart hook");
+
+        let task = runtime
+            .create_task(None, "SessionStart Inject Test")
+            .expect("task");
+        let run = runtime
+            .run_task_prompt(&task.id, "Hello")
+            .expect("run task");
+        assert_eq!(run.status, AgentRunStatus::Completed);
+
+        let seen = adapter.seen_requests.lock().unwrap();
+        let req0_text: String = seen[0]
+            .request
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            req0_text.contains("SESSION_BOOT_CONTEXT_77"),
+            "SessionStart injected_message must be included in initial model request, got: {req0_text}"
+        );
+
+        let events = runtime.task_events(&task.id).expect("task events");
+        assert!(
+            events.iter().any(|env| matches!(
+                &env.event,
+                AgentEvent::ContextInjected { text, .. } if text == "SESSION_BOOT_CONTEXT_77"
+            )),
+            "SessionStart injected_message must be recorded as ContextInjected event"
+        );
+    }
+
+    // 2. Deny + reason + injected_message blocks session start cleanly without binding.
+    {
+        let home = tempfile::tempdir().expect("temp home");
+        let ws = tempfile::tempdir().expect("temp ws");
+        let adapter = Arc::new(ScriptedAdapter::new(vec![text_result("Should not run")]));
+        let runtime = LiliaHarnessRuntime::open_with_options(
+            LiliaDataPaths::from_home(home.path()),
+            LiliaMode::Standard,
+            LiliaHarnessOptions {
+                workspace_root: Some(ws.path().to_path_buf()),
+                providers: vec![adapter.provider_config()],
+                default_provider_id: Some("scripted".into()),
+                ..Default::default()
+            },
+        )
+        .expect("open runtime");
+
+        let (cmd, args) = write_json_hook_command(
+            home.path(),
+            "session_start_deny",
+            r#"{"decision":"deny","reason":"workspace policy blocked","injected_message":"CONTACT_ADMIN"}"#,
+        );
+        runtime
+            .upsert_hook(
+                HookScope::Global,
+                HookRule {
+                    id: "session-start-deny".into(),
+                    event: HookEvent::SessionStart,
+                    matcher: None,
+                    matcher_kind: HookMatcherKind::Glob,
+                    command: cmd,
+                    args,
+                    timeout_ms: 5_000,
+                    enabled: true,
+                    env: BTreeMap::new(),
+                    cwd: None,
+                    scope: HookScope::Global,
+                },
+            )
+            .expect("upsert SessionStart deny hook");
+
+        let task = runtime
+            .create_task(None, "SessionStart Deny Test")
+            .expect("task");
+        let err = runtime
+            .run_task_prompt(&task.id, "Hello")
+            .expect_err("SessionStart Deny must fail run_task_prompt");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("workspace policy blocked") && msg.contains("CONTACT_ADMIN"),
+            "SessionStart Deny error should surface reason and injected_message, got: {msg}"
+        );
+        assert!(
+            runtime.task_messages(&task.id).unwrap().is_empty(),
+            "denied SessionStart must not bind a session to the task"
+        );
+    }
+}
+
+#[test]
+fn turn_end_hook_consumes_injected_messages_decision_and_reason() {
+    // 1. Allow + injected_message is appended to result.messages and session ContextInjected events.
+    {
+        let home = tempfile::tempdir().expect("temp home");
+        let ws = tempfile::tempdir().expect("temp ws");
+        let adapter = Arc::new(ScriptedAdapter::new(vec![text_result("Turn finished")]));
+        let runtime = LiliaHarnessRuntime::open_with_options(
+            LiliaDataPaths::from_home(home.path()),
+            LiliaMode::Standard,
+            LiliaHarnessOptions {
+                workspace_root: Some(ws.path().to_path_buf()),
+                providers: vec![adapter.provider_config()],
+                default_provider_id: Some("scripted".into()),
+                ..Default::default()
+            },
+        )
+        .expect("open runtime");
+
+        let (cmd, args) = write_json_hook_command(
+            home.path(),
+            "turn_end_allow",
+            r#"{"decision":"allow","injected_message":"TURN_AUDIT_COMPLETE_88"}"#,
+        );
+        runtime
+            .upsert_hook(
+                HookScope::Global,
+                HookRule {
+                    id: "turn-end-audit".into(),
+                    event: HookEvent::TurnEnd,
+                    matcher: None,
+                    matcher_kind: HookMatcherKind::Glob,
+                    command: cmd,
+                    args,
+                    timeout_ms: 5_000,
+                    enabled: true,
+                    env: BTreeMap::new(),
+                    cwd: None,
+                    scope: HookScope::Global,
+                },
+            )
+            .expect("upsert TurnEnd hook");
+
+        let task = runtime
+            .create_task(None, "TurnEnd Inject Test")
+            .expect("task");
+        let run = runtime
+            .run_task_prompt(&task.id, "Finish work")
+            .expect("run task");
+        assert_eq!(run.status, AgentRunStatus::Completed);
+        assert!(
+            run.messages
+                .iter()
+                .any(|m| m.role == AgentRole::System && m.content == "TURN_AUDIT_COMPLETE_88"),
+            "TurnEnd injected_message must be surfaced in AgentRunResult.messages"
+        );
+        let events = runtime.task_events(&task.id).expect("task events");
+        assert!(
+            events.iter().any(|env| matches!(
+                &env.event,
+                AgentEvent::ContextInjected { text, .. } if text == "TURN_AUDIT_COMPLETE_88"
+            )),
+            "TurnEnd injected_message must be recorded as ContextInjected event"
+        );
+    }
+
+    // 2. Deny + reason + injected_message surfaces failure from TurnEnd.
+    {
+        let home = tempfile::tempdir().expect("temp home");
+        let ws = tempfile::tempdir().expect("temp ws");
+        let adapter = Arc::new(ScriptedAdapter::new(vec![text_result("Turn finished")]));
+        let runtime = LiliaHarnessRuntime::open_with_options(
+            LiliaDataPaths::from_home(home.path()),
+            LiliaMode::Standard,
+            LiliaHarnessOptions {
+                workspace_root: Some(ws.path().to_path_buf()),
+                providers: vec![adapter.provider_config()],
+                default_provider_id: Some("scripted".into()),
+                ..Default::default()
+            },
+        )
+        .expect("open runtime");
+
+        let (cmd, args) = write_json_hook_command(
+            home.path(),
+            "turn_end_deny",
+            r#"{"decision":"deny","reason":"missing verification","injected_message":"RUN_TESTS"}"#,
+        );
+        runtime
+            .upsert_hook(
+                HookScope::Global,
+                HookRule {
+                    id: "turn-end-deny".into(),
+                    event: HookEvent::TurnEnd,
+                    matcher: None,
+                    matcher_kind: HookMatcherKind::Glob,
+                    command: cmd,
+                    args,
+                    timeout_ms: 5_000,
+                    enabled: true,
+                    env: BTreeMap::new(),
+                    cwd: None,
+                    scope: HookScope::Global,
+                },
+            )
+            .expect("upsert TurnEnd deny hook");
+
+        let task = runtime
+            .create_task(None, "TurnEnd Deny Test")
+            .expect("task");
+        let err = runtime
+            .run_task_prompt(&task.id, "Finish work")
+            .expect_err("TurnEnd Deny must surface error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("missing verification") && msg.contains("RUN_TESTS"),
+            "TurnEnd Deny error should include reason and injected_message, got: {msg}"
+        );
+    }
+}
+
+#[test]
+fn ptc_propagates_session_allowed_tools_and_auto_edit_writes_with_checkpoints() {
+    // 1. AutoEdit mode propagates WorkspaceWrite approvals into PTC and captures checkpoints on workspace.edit_file.
+    {
+        let home = tempfile::tempdir().expect("temp home");
+        let ws = tempfile::tempdir().expect("temp ws");
+        std::fs::write(ws.path().join("target.txt"), "before line\n").expect("seed target");
+
+        let adapter = Arc::new(ScriptedAdapter::new(vec![
+            tool_call_result(
+                "call-ptc-edit",
+                "run_tool_program",
+                json!({
+                    "script": r#"return tools.workspace.edit_file({ path: "target.txt", old_text: "before line", new_text: "after line" });"#
+                }),
+            ),
+            text_result("Edited via PTC"),
+        ]));
+        let runtime = LiliaHarnessRuntime::open_with_options(
+            LiliaDataPaths::from_home(home.path()),
+            LiliaMode::Code,
+            LiliaHarnessOptions {
+                workspace_root: Some(ws.path().to_path_buf()),
+                providers: vec![adapter.provider_config()],
+                default_provider_id: Some("scripted".into()),
+                ..Default::default()
+            },
+        )
+        .expect("open runtime");
+
+        let task = runtime
+            .create_task(None, "PTC AutoEdit Test")
+            .expect("create task");
+        runtime
+            .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::AutoEdit)
+            .expect("set AutoEdit");
+
+        let run = runtime
+            .run_task_prompt(&task.id, "Edit target.txt via PTC")
+            .expect("run task");
+        assert_eq!(run.status, AgentRunStatus::Completed);
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("target.txt")).expect("read edited"),
+            "after line\n"
+        );
+        let checkpoints = runtime
+            .list_task_checkpoints(&task.id)
+            .expect("list checkpoints");
+        assert!(
+            !checkpoints.is_empty(),
+            "PTC workspace.edit_file must capture a rewind checkpoint"
+        );
+    }
+
+    // 2. Ask mode blocks write in PTC unless session-allowed, after which write succeeds without ApprovalRequired.
+    {
+        let home = tempfile::tempdir().expect("temp home");
+        let ws = tempfile::tempdir().expect("temp ws");
+
+        let adapter = Arc::new(ScriptedAdapter::new(vec![
+            tool_call_result(
+                "call-ptc-write-ask",
+                "run_tool_program",
+                json!({
+                    "script": r#"return tools.workspace.write_file({ path: "note.txt", content: "session allowed" });"#
+                }),
+            ),
+            text_result("Written after session allow"),
+        ]));
+        let runtime = LiliaHarnessRuntime::open_with_options(
+            LiliaDataPaths::from_home(home.path()),
+            LiliaMode::Code,
+            LiliaHarnessOptions {
+                workspace_root: Some(ws.path().to_path_buf()),
+                providers: vec![adapter.provider_config()],
+                default_provider_id: Some("scripted".into()),
+                ..Default::default()
+            },
+        )
+        .expect("open runtime");
+
+        let task = runtime
+            .create_task(None, "PTC Session Allow Test")
+            .expect("create task");
+        runtime
+            .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Ask)
+            .expect("set Ask");
+        runtime
+            .allow_tool_for_session(&task.id, "workspace.write_file")
+            .expect("allow workspace.write_file for session");
+
+        let run = runtime
+            .run_task_prompt(&task.id, "Write note.txt via PTC")
+            .expect("run task");
+        assert_eq!(run.status, AgentRunStatus::Completed);
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("note.txt")).expect("read note"),
+            "session allowed"
+        );
+    }
+
+    // 3. Unconditional PermissionRuleAction::Allow propagates into PTC even in Ask mode without session allow.
+    {
+        let home = tempfile::tempdir().expect("temp home");
+        let ws = tempfile::tempdir().expect("temp ws");
+
+        let adapter = Arc::new(ScriptedAdapter::new(vec![
+            tool_call_result(
+                "call-ptc-write-rule",
+                "run_tool_program",
+                json!({
+                    "script": r#"return tools.workspace.write_file({ path: "rule.txt", content: "rule allowed" });"#
+                }),
+            ),
+            text_result("Written via durable rule"),
+        ]));
+        let runtime = LiliaHarnessRuntime::open_with_options(
+            LiliaDataPaths::from_home(home.path()),
+            LiliaMode::Code,
+            LiliaHarnessOptions {
+                workspace_root: Some(ws.path().to_path_buf()),
+                providers: vec![adapter.provider_config()],
+                default_provider_id: Some("scripted".into()),
+                ..Default::default()
+            },
+        )
+        .expect("open runtime");
+
+        runtime
+            .upsert_permission_rule(PermissionRule {
+                id: "allow-ws-write".into(),
+                tool: "workspace.write_file".into(),
+                command_prefix: None,
+                path_glob: None,
+                action: PermissionRuleAction::Allow,
+                enabled: true,
+            })
+            .expect("upsert allow rule");
+
+        let task = runtime
+            .create_task(None, "PTC Durable Rule Test")
+            .expect("create task");
+        runtime
+            .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Ask)
+            .expect("set Ask");
+
+        let run = runtime
+            .run_task_prompt(&task.id, "Write rule.txt via PTC")
+            .expect("run task");
+        assert_eq!(run.status, AgentRunStatus::Completed);
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("rule.txt")).expect("read rule file"),
+            "rule allowed"
+        );
+    }
 }

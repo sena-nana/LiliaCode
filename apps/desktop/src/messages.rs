@@ -39,6 +39,11 @@ pub enum PendingConfirmAction {
     RemoteRevokeDevice(String),
     DiscardUnsavedFileAndSelect(String),
     ConfirmCloseWindow(nana_ui_platform::WindowId),
+    GitStashPop(Option<usize>),
+    GitRemoveWorktree(String),
+    MergeSubagentWorktree(String),
+    CleanupSubagentWorktree(String),
+    DeleteUserPlugin(String),
 }
 
 #[derive(Debug)]
@@ -69,6 +74,8 @@ pub struct TaskSelectionPayload {
     pub task_id: String,
     pub plan_mode: bool,
     pub permission_mode: String,
+    pub task_model_override: Option<String>,
+    pub task_reasoning_effort: String,
     pub messages: Vec<lilia_harness::AgentMessage>,
     pub trajectory: Option<lilia_harness::LiliaTrajectoryView>,
     pub subagents: Vec<lilia_harness::SubagentNode>,
@@ -151,6 +158,7 @@ pub enum ShellMsg {
         width: f32,
         height: f32,
     },
+    RefreshRelativeTimestamps,
 }
 
 #[derive(Debug)]
@@ -176,6 +184,18 @@ pub enum ConversationMsg {
         task_id: String,
         note: String,
     },
+    StreamToolCallStarted {
+        task_id: String,
+        call_id: String,
+        tool_name: String,
+        summary: String,
+    },
+    StreamToolCallFinished {
+        task_id: String,
+        call_id: String,
+        ok: bool,
+        detail: String,
+    },
     TurnFinished {
         task_id: String,
         status_note: Option<String>,
@@ -184,8 +204,13 @@ pub enum ConversationMsg {
         completed_cleanly: bool,
     },
     StopGeneration,
+    StopTaskGeneration(String),
     TogglePlanMode,
     CompactActiveSession,
+    CompactSessionCompleted {
+        task_id: String,
+        result: Result<lilia_harness::ContextCompactionReport, String>,
+    },
     ForkActiveSession,
     TimelineToggleExpand(String),
     TimelineInspect(String),
@@ -197,9 +222,25 @@ pub enum ConversationMsg {
     TimelineStartEdit(String),
     CancelEditUserMessage,
     RequestRestoreCodeCheckpoint(String),
+    SetCheckpointRewindConversation(bool),
+    ConfirmRestoreCodeCheckpoint {
+        turn_id: String,
+        rewind_conversation: bool,
+    },
+    CloseCheckpointRestoreDialog,
+    MarkCheckpointRestoreDialogClosed,
+    CodeCheckpointPreviewLoaded {
+        task_id: String,
+        turn_id: String,
+        reverted_turns: Vec<String>,
+        files: Vec<String>,
+        diff_summary: String,
+        error: Option<String>,
+    },
     CodeCheckpointRestored {
         task_id: String,
         turn_id: String,
+        rewind_conversation: bool,
         result: Result<(usize, usize), String>,
     },
     ToggleAskUserOption {
@@ -242,7 +283,38 @@ pub enum ConversationMsg {
         version: u64,
         tool: String,
     },
+    AllowToolDurablyAndApprove {
+        session_id: String,
+        turn_id: String,
+        action_id: String,
+        version: u64,
+        tool: String,
+        pattern: Option<String>,
+    },
+    AddDurablePermissionRule {
+        tool: String,
+        pattern: Option<String>,
+    },
+    RemoveDurablePermissionRule(String),
+    ApproveAllPending,
     SetTaskPermissionMode(String),
+    SetTaskModelOverride {
+        provider_id: Option<String>,
+        model: Option<String>,
+    },
+    SetTaskReasoningEffort(String),
+    CopyMarkdownCode(String),
+    OpenConversationSearch,
+    CloseConversationSearch,
+    SetConversationSearchQuery(String),
+    NextConversationSearchMatch,
+    PrevConversationSearchMatch,
+    OpenAttachmentPreview {
+        path: String,
+        title: String,
+    },
+    InlineImagesDecoded(Vec<(String, u32, u32, Vec<u8>)>),
+    AttachmentThumbnailsDecoded(Vec<(String, u32, u32, Vec<u8>)>),
     ActivateMarkdownLink(String),
     OpenMarkdownImage {
         source: String,
@@ -400,12 +472,73 @@ pub enum CodingMsg {
         toast_msg: String,
         git: Result<Box<GitRefreshPayload>, String>,
     },
+    SetFilesSidebarMode(&'static str),
+    SearchWorkspaceContent {
+        query: String,
+        offset: usize,
+    },
+    SearchWorkspaceContentPage(usize),
+    WorkspaceContentSearchLoaded {
+        query: String,
+        offset: usize,
+        hits: Vec<crate::store::WorkspaceSearchHitRow>,
+        has_more: bool,
+        skipped_files: usize,
+        error: Option<String>,
+    },
+    OpenWorkspaceSearchHit {
+        path: String,
+        line: u32,
+    },
+    SetDiffSubtab(&'static str),
+    GitFetch,
+    GitPull,
+    GitPush,
+    GitStashPush(Option<String>),
+    GitStashPop(Option<usize>),
+    GitRefreshStashes,
+    GitRefreshLog,
+    GitRefreshWorktrees,
+    GitWorktreeAdd {
+        path: String,
+        branch: Option<String>,
+    },
+    GitWorktreeRemove(String),
+    GitStashesLoaded {
+        project_id: String,
+        result: Result<Vec<crate::store::GitStashEntryRow>, String>,
+    },
+    GitLogLoaded {
+        project_id: String,
+        result: Result<Vec<crate::store::GitLogEntryRow>, String>,
+    },
+    GitWorktreesLoaded {
+        project_id: String,
+        result: Result<Vec<crate::store::GitWorktreeRow>, String>,
+    },
+    InspectSubagentWorktreeDiff(String),
+    SubagentWorktreeDiffLoaded {
+        subagent_id: String,
+        result: Result<lilia_harness::SubagentWorktreeDiff, String>,
+    },
+    CloseSubagentWorktreeDiff,
+    MergeSubagentWorktree(String),
+    CleanupSubagentWorktree(String),
+    SubagentWorktreeActionCompleted {
+        subagent_id: String,
+        action: &'static str,
+        result: Result<String, String>,
+    },
 }
 
 #[derive(Debug)]
 pub enum TerminalBrowserMsg {
     SetTerminalSubtab(&'static str),
     PtySpawnTab,
+    PtySpawnTabWithShell(Option<String>),
+    PtyAvailableShellsLoaded(Vec<(String, String)>),
+    PtyAutoSpawnIfNeeded,
+    PtyPasteClipboard,
     PtySelectTab(String),
     PtyCloseTab(String),
     PtySendInput {
@@ -651,6 +784,25 @@ pub enum SettingsMsg {
         error: Option<String>,
     },
     OpenLiliaHomeDir,
+    AddDraftProviderModel(String),
+    RemoveDraftProviderModel(String),
+    AddPermissionRule,
+    RemovePermissionRule(String),
+    SetDraftMcpScope(&'static str),
+    SetDraftHookScope(&'static str),
+    SetDraftSkillScope(&'static str),
+    EditSkill {
+        name: String,
+        source: String,
+    },
+    UnloadPlugin(String),
+    DeletePlugin(String),
+    SetMemoryFilterScope(&'static str),
+    SetMemorySearchQuery(String),
+    SetDraftAutomationScheduleKind(&'static str),
+    SetDraftAutomationPermissionMode(&'static str),
+    SetDraftAutomationProject(String),
+    OpenAutomationRunTask(String),
 }
 
 #[derive(Debug)]

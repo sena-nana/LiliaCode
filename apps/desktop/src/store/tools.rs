@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use lilia_contracts::{TerminalGridDelta, TerminalGridSnapshot};
 use lilia_harness::{
@@ -333,7 +333,7 @@ pub fn trajectory_rows_from_view(view: &LiliaTrajectoryView) -> Vec<TrajectoryRo
                     summary: item.summary.clone(),
                     timestamp_label,
                     offset_ms,
-                    step_duration_ms: 0,
+                    step_duration_ms: u64::default(),
                     step_duration_label: String::new(),
                     duration_ratio_bp: 0,
                     turn_id: item.turn_id.clone().unwrap_or_default(),
@@ -728,6 +728,30 @@ pub fn terminal_rows_from_task(
     rows
 }
 
+pub fn extract_subagent_role_from_summary(summary: &str) -> Option<String> {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("Queued ")
+        .or_else(|| trimmed.strip_prefix("Running "))
+        && let Some((role, _)) = rest.split_once(" subagent")
+    {
+        let r = role.trim();
+        if !r.is_empty() {
+            return Some(r.to_owned());
+        }
+    }
+    if let Some((role, _)) = trimmed.split_once(" subagent") {
+        let r = role.trim();
+        if !r.is_empty() && !r.contains(' ') {
+            return Some(r.to_owned());
+        }
+    }
+    None
+}
+
 pub fn subagent_rows_from_nodes(nodes: &[SubagentNode]) -> Vec<SubagentRow> {
     nodes.iter().map(SubagentRow::from_node).collect()
 }
@@ -749,6 +773,15 @@ pub fn browser_host_request_rows_from_requests(
 pub struct ToolsStore {
     pub workspace_files: Vec<WorkspaceFileEntryRow>,
     pub workspace_files_truncated: bool,
+    pub files_sidebar_mode: String,
+    pub workspace_search_query: String,
+    pub workspace_search_offset: usize,
+    pub workspace_search_hits: Vec<super::WorkspaceSearchHitRow>,
+    pub workspace_search_has_more: bool,
+    pub workspace_search_skipped_files: usize,
+    pub workspace_search_loading: bool,
+    pub workspace_search_error: String,
+    pub pending_editor_jump: Option<(String, u32, u32, u64)>,
     pub selected_file_path: String,
     pub selected_file_content: String,
     pub selected_file_truncated: bool,
@@ -780,8 +813,16 @@ pub struct ToolsStore {
     pub untracked_preview_binary: bool,
     pub untracked_preview_truncated: bool,
     pub draft_commit_message: String,
+    pub diff_subtab: String,
+    pub git_stashes: Vec<super::GitStashEntryRow>,
+    pub git_log_entries: Vec<super::GitLogEntryRow>,
+    pub git_worktrees: Vec<super::GitWorktreeRow>,
+    pub draft_worktree_path: String,
+    pub draft_worktree_branch: String,
     pub terminal_records: Vec<TerminalRecordRow>,
     pub terminal_subtab: String,
+    pub available_shells: Vec<(String, String)>,
+    pub pty_auto_spawned_for_project: String,
     pub pty_tabs: Vec<PtyTabRow>,
     pub active_pty_id: String,
     pub pty_screen: TerminalGridSnapshot,
@@ -806,6 +847,12 @@ pub struct ToolsStore {
     pub browser_type_target: String,
     pub browser_type_text: String,
     pub subagents: Vec<SubagentRow>,
+    pub subagent_roles: BTreeMap<String, String>,
+    pub subagent_worktree_ids: Vec<String>,
+    pub subagent_worktree_diff_open: bool,
+    pub subagent_worktree_diff_title: String,
+    pub subagent_worktree_diff_text: String,
+    pub subagent_worktree_diff_truncated: bool,
     pub trajectory: Vec<TrajectoryRow>,
     pub subagents_subtab: String,
     pub expanded_subagent_id: String,
@@ -817,6 +864,15 @@ impl ToolsStore {
         Self {
             workspace_files: Vec::new(),
             workspace_files_truncated: false,
+            files_sidebar_mode: String::from("tree"),
+            workspace_search_query: String::new(),
+            workspace_search_offset: 0,
+            workspace_search_hits: Vec::new(),
+            workspace_search_has_more: false,
+            workspace_search_skipped_files: 0,
+            workspace_search_loading: false,
+            workspace_search_error: String::new(),
+            pending_editor_jump: None,
             selected_file_path: String::new(),
             selected_file_content: String::new(),
             selected_file_truncated: false,
@@ -848,8 +904,16 @@ impl ToolsStore {
             untracked_preview_binary: false,
             untracked_preview_truncated: false,
             draft_commit_message: String::new(),
+            diff_subtab: String::from("changes"),
+            git_stashes: Vec::new(),
+            git_log_entries: Vec::new(),
+            git_worktrees: Vec::new(),
+            draft_worktree_path: String::new(),
+            draft_worktree_branch: String::new(),
             terminal_records: Vec::new(),
             terminal_subtab: String::from("interactive"),
+            available_shells: Vec::new(),
+            pty_auto_spawned_for_project: String::new(),
             pty_tabs: Vec::new(),
             active_pty_id: String::new(),
             pty_screen: TerminalGridSnapshot::blank(96, 24),
@@ -874,6 +938,12 @@ impl ToolsStore {
             browser_type_target: String::new(),
             browser_type_text: String::new(),
             subagents: Vec::new(),
+            subagent_roles: BTreeMap::new(),
+            subagent_worktree_ids: Vec::new(),
+            subagent_worktree_diff_open: false,
+            subagent_worktree_diff_title: String::new(),
+            subagent_worktree_diff_text: String::new(),
+            subagent_worktree_diff_truncated: false,
             trajectory: Vec::new(),
             subagents_subtab: String::from("subagents"),
             expanded_subagent_id: String::new(),

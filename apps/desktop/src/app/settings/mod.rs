@@ -3,7 +3,7 @@ mod memory_auto;
 mod providers;
 mod system;
 
-use lilia_harness::RuntimeIntrospection;
+use lilia_harness::{RuntimeIntrospection, TaskId};
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
@@ -12,8 +12,8 @@ use nana_ui_platform::WindowId;
 use crate::messages::{DesktopMessage, SettingsMsg};
 use crate::store::{
     ContextProviderRow, ConversationStoreStoreFields, RuntimeScopeRow, RuntimeToolRow,
-    SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, UserPluginRow,
-    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, TelemetrySnapshot,
+    UserPluginRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
     context_provider_rows_from_introspection, runtime_scope_rows_from_introspection,
     runtime_tool_rows_from_introspection, user_plugin_rows_from_summaries,
 };
@@ -295,6 +295,7 @@ impl LiliaDesktopApp {
                 if let Some(session) = self.windows.get(&window_id) {
                     let store = session.store;
                     apply_providers_sync_payload(store, *payload);
+                    self.sync_permission_rules(store);
                     if reset_form {
                         Self::clear_provider_draft_fields(store);
                     }
@@ -348,6 +349,7 @@ impl LiliaDesktopApp {
             SettingsMsg::M10SettingsLoaded(payload) => {
                 if let Some(session) = self.windows.get(&window_id) {
                     apply_m10_settings_payload(session.store, *payload);
+                    self.sync_automation_extra_maps(session.store);
                     let _ = cx.flush_reactive();
                 }
                 Ok(())
@@ -392,6 +394,7 @@ impl LiliaDesktopApp {
                 if let Some(session) = self.windows.get(&window_id) {
                     let store = session.store;
                     apply_m10_settings_payload(store, *payload);
+                    self.sync_automation_extra_maps(store);
                     if clear_memory_draft {
                         Self::clear_memory_draft(store);
                     }
@@ -458,6 +461,112 @@ impl LiliaDesktopApp {
                 Ok(())
             }
             SettingsMsg::OpenLiliaHomeDir => self.open_lilia_home_dir(window_id, cx),
+            SettingsMsg::AddDraftProviderModel(model) => {
+                self.add_draft_provider_model(window_id, cx, &model)
+            }
+            SettingsMsg::RemoveDraftProviderModel(model) => {
+                self.remove_draft_provider_model(window_id, cx, &model)
+            }
+            SettingsMsg::AddPermissionRule => self.add_permission_rule_action(window_id, cx),
+            SettingsMsg::RemovePermissionRule(rule_id) => {
+                self.remove_permission_rule_action(window_id, cx, &rule_id)
+            }
+            SettingsMsg::SetDraftMcpScope(scope) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .draft_mcp_scope()
+                        .set(scope.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::SetDraftHookScope(scope) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .draft_hook_scope()
+                        .set(scope.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::SetDraftSkillScope(scope) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .draft_skill_scope()
+                        .set(scope.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::EditSkill { name, source } => {
+                self.edit_skill_action(window_id, cx, &name, &source)
+            }
+            SettingsMsg::UnloadPlugin(plugin_id) => {
+                self.unload_plugin_action(window_id, cx, &plugin_id)
+            }
+            SettingsMsg::DeletePlugin(plugin_id) => {
+                self.delete_plugin_action(window_id, cx, &plugin_id)
+            }
+            SettingsMsg::SetMemoryFilterScope(scope) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .memory_scope_filter()
+                        .set(scope.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::SetMemorySearchQuery(query) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session.store.settings().memory_search_query().set(query);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::SetDraftAutomationScheduleKind(kind) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .draft_automation_schedule_kind()
+                        .set(kind.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::SetDraftAutomationPermissionMode(mode) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .draft_automation_permission_mode()
+                        .set(mode.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::SetDraftAutomationProject(project_id) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .draft_automation_project_id()
+                        .set(project_id);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::OpenAutomationRunTask(task_id) => {
+                self.open_automation_run_task_action(window_id, cx, &task_id)
+            }
         }
     }
 
@@ -550,6 +659,10 @@ impl LiliaDesktopApp {
         }
         if !shell.activity_focus_id().get_untracked().is_empty() {
             shell.activity_focus_id().set(String::new());
+        }
+        self.sync_permission_rules(store);
+        if section == SettingsSection::Telemetry {
+            self.sync_telemetry_extras(store);
         }
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             self.sync_remote(store)?;
@@ -667,6 +780,31 @@ impl LiliaDesktopApp {
             user_plugin_rows_from_summaries(&introspection.user_plugins);
         if settings.user_plugins().get_untracked() != user_plugins {
             settings.user_plugins().set(user_plugins);
+        }
+    }
+
+    pub(super) fn sync_telemetry_extras(&self, store: Store<WorkbenchStore>) {
+        let task_id_str = store.shell().active_task_id().get_untracked();
+        let view = (!task_id_str.trim().is_empty())
+            .then(|| TaskId::new(task_id_str).ok())
+            .flatten()
+            .and_then(|tid| self.harness_read().task_trajectory(&tid).ok());
+        let snap = TelemetrySnapshot::from_view(view.as_ref());
+        let settings = store.settings();
+        if settings.estimated_cost_label().get_untracked() != snap.estimated_cost_label {
+            settings
+                .estimated_cost_label()
+                .set(snap.estimated_cost_label);
+        }
+        if settings.context_utilization_label().get_untracked() != snap.context_utilization_label {
+            settings
+                .context_utilization_label()
+                .set(snap.context_utilization_label);
+        }
+        if settings.context_utilization_bp().get_untracked() != snap.context_utilization_bp {
+            settings
+                .context_utilization_bp()
+                .set(snap.context_utilization_bp);
         }
     }
 }

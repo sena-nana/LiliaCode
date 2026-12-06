@@ -6,7 +6,8 @@ pub use error::ExtensionsError;
 pub use hooks::{
     DEFAULT_HOOK_TIMEOUT_MS, HOOKS_CONFIG_FILE_NAME, HookCommandDecision, HookConfigStore,
     HookDecisionKind, HookEngine, HookEvent, HookExecutionOutcome, HookMatcherKind, HookPayload,
-    HookRule, HookScope, MAX_HOOK_OUTPUT_BYTES, SingleHookResult, glob_matches,
+    HookRule, HookRunOutcome, HookScope, MAX_HOOK_OUTPUT_BYTES, ScopedHookMessageBuffer,
+    SingleHookResult, glob_matches,
 };
 pub use skills::{
     DEFAULT_MAX_SKILLS_SUMMARY_BYTES, SKILL_FILE_NAME, SKILL_LOAD_TOOL_NAME,

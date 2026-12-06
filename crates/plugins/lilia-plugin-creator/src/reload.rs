@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,8 +48,33 @@ pub struct PluginReloadReceipt {
     pub previous_scope_disposed: bool,
     #[serde(default)]
     pub registered_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_tools: Vec<String>,
     #[serde(default)]
     pub live_process_attached: bool,
+}
+
+/// Receipt returned when a loaded user plugin is unloaded from runtime and scope manager.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginUnloadReceipt {
+    pub plugin_id: String,
+    pub unloaded: bool,
+    pub scope_disposed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_tools: Vec<String>,
+}
+
+/// Receipt returned when a user plugin is unloaded and its directory is deleted from disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginDeleteReceipt {
+    pub plugin_id: String,
+    pub deleted: bool,
+    pub unloaded: bool,
+    pub scope_disposed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_path: Option<PathBuf>,
 }
 
 /// Validates `plugin_id` under `plugins_root` and atomically activates a child scope under
@@ -95,6 +121,7 @@ pub fn reload_user_plugin(
             .into_iter()
             .map(|t| t.name)
             .collect(),
+        removed_tools: Vec::new(),
         live_process_attached: report.conformance_passed,
     })
 }
@@ -220,7 +247,7 @@ pub fn reload_user_plugin_live(
         client: candidate_client,
         descriptors,
     };
-    let previous_loaded = config.runtime.swap_plugin(loaded);
+    let (previous_loaded, removed_tools) = config.runtime.swap_plugin_with_diff(loaded);
 
     // Stage 6: Dispose prior generation's Mutsuki scopes and shut down prior process cleanly.
     let previous_scope_disposed = match dispose_previous_scopes(
@@ -261,7 +288,83 @@ pub fn reload_user_plugin_live(
         generation: next_generation,
         previous_scope_disposed,
         registered_tools: registered_tool_names,
+        removed_tools,
         live_process_attached,
+    })
+}
+
+/// Unloads a live user plugin, shuts down its child process, removes its tool routes, and disposes
+/// any active Mutsuki scopes associated with `plugin_id`.
+pub fn unload_user_plugin(
+    config: &CreatorPluginConfig,
+    plugin_id: &str,
+) -> Result<PluginUnloadReceipt, CreatorError> {
+    validate_plugin_id(plugin_id)?;
+    let (removed_entry, removed_tools) = config.runtime.unload_plugin(plugin_id);
+    let unloaded = removed_entry.is_some();
+    if let Some(entry) = removed_entry
+        && let Some(client) = entry.client
+    {
+        client.shutdown();
+    }
+
+    let (_, active_scopes) = inspect_existing_scopes(&config.scope_manager, plugin_id);
+    let mut scope_disposed = false;
+    for scope_id in active_scopes {
+        config
+            .scope_manager
+            .dispose_scope_blocking(&scope_id, DEFAULT_SCOPE_TIMEOUT)
+            .map_err(|err| {
+                CreatorError::Runtime(format!(
+                    "failed disposing scope `{}` while unloading `{plugin_id}`: {}",
+                    scope_id.as_str(),
+                    err.error().route
+                ))
+            })?;
+        scope_disposed = true;
+    }
+
+    Ok(PluginUnloadReceipt {
+        plugin_id: plugin_id.to_owned(),
+        unloaded,
+        scope_disposed,
+        removed_tools,
+    })
+}
+
+/// Unloads `plugin_id` (if active) and deletes its contained plugin directory under `plugins_root`.
+pub fn delete_user_plugin(
+    config: &CreatorPluginConfig,
+    plugin_id: &str,
+) -> Result<PluginDeleteReceipt, CreatorError> {
+    validate_plugin_id(plugin_id)?;
+    let (sandbox, plugin_dir) = contain_plugin_dir(&config.plugins_root, plugin_id)?;
+    let meta = fs::symlink_metadata(&plugin_dir).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CreatorError::InvalidInput(format!(
+                "user plugin `{plugin_id}` does not exist under `{}`",
+                sandbox.root().display()
+            ))
+        } else {
+            CreatorError::Io(err)
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(CreatorError::PathEscape {
+            path: plugin_dir.display().to_string(),
+        });
+    }
+
+    let unload = unload_user_plugin(config, plugin_id)?;
+    fs::remove_dir_all(&plugin_dir)?;
+
+    Ok(PluginDeleteReceipt {
+        plugin_id: plugin_id.to_owned(),
+        deleted: true,
+        unloaded: unload.unloaded,
+        scope_disposed: unload.scope_disposed,
+        removed_tools: unload.removed_tools,
+        deleted_path: Some(plugin_dir),
     })
 }
 

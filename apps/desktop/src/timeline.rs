@@ -358,7 +358,7 @@ impl TimelineEntryRow {
             markdown,
             expanded: true,
             can_expand: false,
-            can_retry: has_text,
+            can_retry: false,
             can_copy: has_text,
             can_branch: false,
             key_node: true,
@@ -538,6 +538,7 @@ fn timeline_entry_from_projection_event(
     };
 
     let is_error_step = role_kind == "step" && StepKind::from_key(step_kind) == StepKind::Error;
+    let is_user_row = role_kind == "user";
 
     TimelineEntryRow {
         id,
@@ -549,7 +550,7 @@ fn timeline_entry_from_projection_event(
         markdown,
         expanded,
         can_expand,
-        can_retry: payload_bool("canRetry").unwrap_or(false) || is_error_step,
+        can_retry: (!is_user_row && payload_bool("canRetry").unwrap_or(false)) || is_error_step,
         can_copy: payload_bool("canCopy").unwrap_or(has_body),
         can_branch: payload_bool("canBranch").unwrap_or(false),
         key_node: payload_bool("keyNode").unwrap_or(matches!(role_kind, "user" | "reply")),
@@ -659,12 +660,18 @@ fn build_group_row(steps: &[TimelineEntryRow], expanded_ids: &HashSet<String>) -
             .join("\n\n")
     };
 
+    let title = match tone {
+        TimelineTone::Running => format!("正在执行 {count} 个步骤"),
+        TimelineTone::Waiting => String::from("等待确认"),
+        _ => format!("已完成 {count} 个步骤"),
+    };
+
     TimelineEntryRow {
         id: group_id,
         role_kind: TimelineRole::Group.as_str().to_owned(),
         step_kind: String::new(),
         tone: tone.as_str().to_owned(),
-        title: format!("已完成 {count} 个步骤"),
+        title,
         detail,
         markdown,
         expanded,

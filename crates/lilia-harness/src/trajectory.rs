@@ -1,10 +1,12 @@
 use std::collections::BTreeSet;
 
 use mutsuki_agent_contracts::{
-    AgentEvent, AgentEventEnvelope, AgentMessage, PermissionRequest, SessionTrajectory,
+    AgentEvent, AgentEventEnvelope, AgentMessage, AgentUsage, PermissionRequest, SessionTrajectory,
     SessionTrajectoryGroup, TrajectoryMetrics, derive_model_messages, project_session_trajectory,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::pricing::{effective_context_window, estimate_usage_cost_usd};
 
 /// UI-friendly summary projection over Mutsuki's append-only [`SessionTrajectory`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -17,6 +19,18 @@ pub struct LiliaTrajectoryView {
     pub pending_approvals: Vec<PermissionRequest>,
     #[serde(default)]
     pub metrics: TrajectoryMetrics,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_utilization: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_usage: Option<AgentUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_cost_usd: Option<f64>,
 }
 
 impl LiliaTrajectoryView {
@@ -28,6 +42,12 @@ impl LiliaTrajectoryView {
             groups: Vec::new(),
             pending_approvals: Vec::new(),
             metrics: TrajectoryMetrics::default(),
+            model_id: None,
+            estimated_cost_usd: None,
+            context_window: None,
+            context_utilization: None,
+            subagent_usage: None,
+            subagent_cost_usd: None,
         }
     }
 
@@ -42,6 +62,67 @@ impl LiliaTrajectoryView {
             groups: trajectory.groups,
             pending_approvals,
             metrics: trajectory.metrics,
+            model_id: None,
+            estimated_cost_usd: None,
+            context_window: None,
+            context_utilization: None,
+            subagent_usage: None,
+            subagent_cost_usd: None,
+        }
+    }
+
+    pub fn from_events_with_telemetry(
+        session_id: &str,
+        events: &[AgentEventEnvelope],
+        model_id: Option<&str>,
+        context_window_override: Option<u64>,
+        subagent_usage: Option<AgentUsage>,
+        subagent_cost_usd: Option<f64>,
+    ) -> Self {
+        let mut view = Self::from_events(session_id, events);
+        let clean_model = model_id
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(ToOwned::to_owned);
+        let cw = effective_context_window(clean_model.as_deref(), context_window_override);
+        view.model_id = clean_model.clone();
+        view.context_window = Some(cw);
+
+        let latest_turn_context_tokens = events
+            .iter()
+            .rev()
+            .find_map(|env| match &env.event {
+                AgentEvent::Usage { usage, .. } => Some(
+                    usage
+                        .input_tokens
+                        .saturating_add(usage.cache_read_tokens)
+                        .saturating_add(usage.cache_creation_tokens),
+                ),
+                _ => None,
+            })
+            .unwrap_or(0);
+        if cw > 0 {
+            view.context_utilization =
+                Some((latest_turn_context_tokens as f64 / cw as f64).clamp(0.0, 2.0));
+        }
+
+        if let Some(ref model) = clean_model {
+            view.estimated_cost_usd = Some(estimate_usage_cost_usd(
+                Some(model.as_str()),
+                &view.metrics.usage,
+            ));
+        }
+        view.subagent_usage = subagent_usage;
+        view.subagent_cost_usd = subagent_cost_usd;
+        view
+    }
+
+    pub fn total_cost_usd(&self) -> Option<f64> {
+        match (self.estimated_cost_usd, self.subagent_cost_usd) {
+            (Some(a), Some(b)) => Some(a + b),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         }
     }
 

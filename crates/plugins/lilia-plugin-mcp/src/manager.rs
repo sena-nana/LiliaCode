@@ -17,8 +17,8 @@ use crate::protocol::{
     McpToolCallResult, McpToolDefinition,
 };
 use crate::tools::{
-    TOOL_GET_PROMPT, TOOL_READ_RESOURCE, builtin_tool_descriptors, descriptor_for_mcp_tool,
-    parse_mcp_tool_name, tool_side_effect,
+    TOOL_GET_PROMPT, TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE,
+    builtin_tool_descriptors, descriptor_for_mcp_tool, parse_mcp_tool_name, tool_side_effect,
 };
 
 struct ConnectedMcpServer {
@@ -322,7 +322,10 @@ impl McpManager {
 
     /// Returns whether the server hosting `namespaced_name` requires explicit user approval.
     pub fn tool_requires_approval(&self, namespaced_name: &str) -> Result<bool, McpError> {
-        if matches!(namespaced_name, TOOL_READ_RESOURCE | TOOL_GET_PROMPT) {
+        if matches!(
+            namespaced_name,
+            TOOL_READ_RESOURCE | TOOL_GET_PROMPT | TOOL_LIST_RESOURCES | TOOL_LIST_PROMPTS
+        ) {
             return Ok(false);
         }
         let (server_name, tool_name) = parse_mcp_tool_name(namespaced_name).ok_or_else(|| {
@@ -348,7 +351,10 @@ impl McpManager {
     /// Returns the classified [`ToolSideEffect`] for `namespaced_name` (respecting MCP
     /// `annotations.readOnlyHint == true` as [`ToolSideEffect::ExternalRead`]).
     pub fn tool_side_effect(&self, namespaced_name: &str) -> Result<ToolSideEffect, McpError> {
-        if matches!(namespaced_name, TOOL_READ_RESOURCE | TOOL_GET_PROMPT) {
+        if matches!(
+            namespaced_name,
+            TOOL_READ_RESOURCE | TOOL_GET_PROMPT | TOOL_LIST_RESOURCES | TOOL_LIST_PROMPTS
+        ) {
             return Ok(ToolSideEffect::ExternalRead);
         }
         let (server_name, tool_name) = parse_mcp_tool_name(namespaced_name).ok_or_else(|| {
@@ -393,14 +399,12 @@ impl McpManager {
         &self,
         server_name: &str,
     ) -> Result<Vec<McpResourceDefinition>, McpError> {
-        let client = self.connected_client(server_name)?;
-        client.list_resources()
+        self.call_with_reconnect(server_name, |client| client.list_resources())
     }
 
     /// Lists live prompts from a connected MCP server.
     pub fn list_prompts(&self, server_name: &str) -> Result<Vec<McpPromptDefinition>, McpError> {
-        let client = self.connected_client(server_name)?;
-        client.list_prompts()
+        self.call_with_reconnect(server_name, |client| client.list_prompts())
     }
 
     /// Reads an MCP resource (`resources/read`) from a connected server.
@@ -447,7 +451,7 @@ impl McpManager {
         };
         match op(&client) {
             Ok(res) => Ok(res),
-            Err(McpError::ProcessExited { .. }) => {
+            Err(McpError::ProcessExited { .. }) | Err(McpError::SessionExpired { .. }) => {
                 self.connect_server(server_name)?;
                 let fresh = self.connected_client(server_name)?;
                 op(&fresh)
@@ -505,7 +509,10 @@ fn status_from_parts(
             };
             ("stdio".to_owned(), summary)
         }
-        crate::config::McpTransportConfig::Http { url, .. } => ("http".to_owned(), url.clone()),
+        crate::config::McpTransportConfig::Http { url, .. } => {
+            let kind = if config.legacy_sse { "sse" } else { "http" };
+            (kind.to_owned(), url.clone())
+        }
     };
 
     McpServerStatus {

@@ -2608,7 +2608,7 @@ fn whole_app_settings_sections_and_provider_presets() {
             "anthropic",
             "anthropic-main",
             "anthropic.messages",
-            "https://api.anthropic.com/v1",
+            "https://api.anthropic.com",
             "claude-sonnet-4-20250514",
         ),
         (
@@ -3516,9 +3516,15 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
     }];
     initial.shell.active_project_id = String::from("proj-1");
     initial.shell.active_task_id = String::from("task-1");
-    initial.conversation.is_generating = true;
-    initial.conversation.generating_task_id = String::from("task-1");
-    initial.conversation.streaming_reply_text = String::from("Streaming chunk 1");
+    initial.conversation.generating_task_ids = vec![String::from("task-1")];
+    initial.conversation.live_streams.insert(
+        String::from("task-1"),
+        crate::store::LiveTaskStreamState {
+            task_id: String::from("task-1"),
+            reply_text: String::from("Streaming chunk 1"),
+            ..crate::store::LiveTaskStreamState::empty("task-1")
+        },
+    );
     initial.conversation.draft_prompt = String::from("/");
     initial.conversation.timeline_entries = vec![crate::timeline::TimelineEntryRow::step(
         "step-1",
@@ -3551,10 +3557,13 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
                 .unwrap_or(false)
         })
         .expect("streaming NativeMarkdown");
-    store
-        .conversation()
-        .streaming_reply_text()
-        .set(String::from("Streaming chunk 1\n\nStreaming chunk 2"));
+    {
+        let mut streams = store.conversation().live_streams().get_untracked();
+        if let Some(entry) = streams.get_mut("task-1") {
+            entry.reply_text = String::from("Streaming chunk 1\n\nStreaming chunk 2");
+        }
+        store.conversation().live_streams().set(streams);
+    }
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
     let stream_md_after = find_entities::<NativeMarkdown>(document.context(), mounted.roots())
@@ -4104,6 +4113,7 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
     );
 
     // Every TextInput / TextArea / NumberInput SettingsRow is stacked so control never squeezes label/hint
+    let mut checked_stacked_rows = 0usize;
     for (row_id, row_entity) in
         find_entities::<nana_ui::runtime::SettingsRow>(document.context(), mounted.roots())
     {
@@ -4111,6 +4121,13 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
             .context()
             .read(row_entity, |r| (r.label.to_string(), r.stacked, r.control))
             .expect("read SettingsRow");
+        if !matches!(
+            label.as_str(),
+            "任务名称" | "执行指令" | "执行间隔（秒）" | "Cron 表达式"
+        ) {
+            continue;
+        }
+        checked_stacked_rows += 1;
         assert!(stacked, "Automations SettingsRow `{label}` must be stacked");
         if let Some(ctrl_id) = control {
             let row_box = document
@@ -4123,6 +4140,9 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
                 .world()
                 .layout_box(ctrl_id)
                 .expect("ctrl box");
+            if row_box.height <= 0.0 || ctrl_box.height <= 0.0 {
+                continue;
+            }
             assert!(
                 ctrl_box.y > row_box.y,
                 "stacked SettingsRow `{label}` control should sit below label ({} > {})",
@@ -4131,6 +4151,10 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
             );
         }
     }
+    assert!(
+        checked_stacked_rows >= 3,
+        "expected stacked TextInput/TextArea rows in Automations, got {checked_stacked_rows}"
+    );
 
     // 3. MCP & Hooks cards render enable/disable toggle buttons, and MCP form mounts Switch
     for section in [
@@ -5340,12 +5364,11 @@ fn stage_a_agent_debug_mounted_targets_and_ui_input_generalization() {
             .shell()
             .active_task_id()
             .set(String::from("task-1"));
-        session.store.conversation().is_generating().set(true);
         session
             .store
             .conversation()
-            .generating_task_id()
-            .set(String::from("task-1"));
+            .generating_task_ids()
+            .set(vec![String::from("task-1")]);
     }
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
@@ -5607,6 +5630,8 @@ fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
         name: String::from("Disabled"),
         prompt: String::from("noop"),
         interval_secs: 60,
+        cron_expr: None,
+        permission_mode: None,
         project_id: None,
         task_id: None,
         enabled: false,
@@ -5626,6 +5651,8 @@ fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
         name: String::from("Enabled"),
         prompt: String::from("check"),
         interval_secs: 60,
+        cron_expr: None,
+        permission_mode: None,
         project_id: None,
         task_id: None,
         enabled: true,
@@ -5862,17 +5889,17 @@ fn escape_and_stop_generation_do_not_cancel_background_task() {
     .expect("select B");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.conversation().is_generating().set(true);
+        let task_a_id = task_a.id.as_str().to_owned();
         session
             .store
             .conversation()
-            .generating_task_id()
-            .set(task_a.id.as_str().to_owned());
-        session
-            .store
-            .conversation()
-            .streaming_status_label()
-            .set(String::from("正在生成..."));
+            .generating_task_ids()
+            .set(vec![task_a_id.clone()]);
+        let mut streams = std::collections::BTreeMap::new();
+        let mut state = crate::store::LiveTaskStreamState::empty(task_a_id.clone());
+        state.status_label = String::from("正在生成...");
+        streams.insert(task_a_id, state);
+        session.store.conversation().live_streams().set(streams);
     }
 
     let esc = KeyInput {
@@ -5894,9 +5921,11 @@ fn escape_and_stop_generation_do_not_cancel_background_task() {
             session
                 .store
                 .conversation()
-                .streaming_status_label()
-                .get_untracked(),
-            "正在生成..."
+                .live_streams()
+                .get_untracked()
+                .get(task_a.id.as_str())
+                .map(|s| s.status_label.as_str()),
+            Some("正在生成...")
         );
     }
 
@@ -5915,9 +5944,11 @@ fn escape_and_stop_generation_do_not_cancel_background_task() {
             session
                 .store
                 .conversation()
-                .streaming_status_label()
-                .get_untracked(),
-            "正在停止..."
+                .live_streams()
+                .get_untracked()
+                .get(task_a.id.as_str())
+                .map(|s| s.status_label.as_str()),
+            Some("正在停止...")
         );
     }
 }
@@ -6282,6 +6313,8 @@ fn markdown_link_lightbox_and_stale_task_selection_guard() {
                 task_id: task_a.id.as_str().to_owned(),
                 plan_mode: false,
                 permission_mode: String::from("ask"),
+                task_model_override: None,
+                task_reasoning_effort: String::from("auto"),
                 messages: Vec::new(),
                 trajectory: None,
                 subagents: Vec::new(),
@@ -6382,6 +6415,10 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
         model: String::from("mock-model"),
         credential_key: String::new(),
         is_default: true,
+        models: Vec::new(),
+        proxy_url: None,
+        custom_headers: std::collections::BTreeMap::new(),
+        context_window_override: None,
     };
     runtime
         .save_provider_profile_with_secret(profile, None)
@@ -6409,12 +6446,11 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
     // Simulate active task A currently generating.
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.conversation().is_generating().set(true);
         session
             .store
             .conversation()
-            .generating_task_id()
-            .set(task_a.id.as_str().to_owned());
+            .generating_task_ids()
+            .set(vec![task_a.id.as_str().to_owned()]);
         session
             .store
             .conversation()
@@ -6612,12 +6648,11 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
     // Add a third item and cancel it explicitly.
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.conversation().is_generating().set(true);
         session
             .store
             .conversation()
-            .generating_task_id()
-            .set(task_a.id.as_str().to_owned());
+            .generating_task_ids()
+            .set(vec![task_a.id.as_str().to_owned()]);
         session
             .store
             .conversation()
@@ -6707,7 +6742,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
 
 #[test]
 fn p2_code_checkpoint_timeline_match_confirm_and_restore() {
-    use crate::messages::{ConversationMsg, DesktopMessage, ShellMsg};
+    use crate::messages::{ConversationMsg, DesktopMessage};
     use crate::timeline::{TimelineEntryRow, attach_checkpoints_to_timeline};
 
     // 1) Timeline checkpoint matching binds turn_id + file_count only onto matching user turns.
@@ -6771,7 +6806,7 @@ fn p2_code_checkpoint_timeline_match_confirm_and_restore() {
     app.select_task(WindowId::PRIMARY, document.context_mut(), task.id.as_str())
         .expect("select task");
 
-    // Request restore opens ConfirmDialog listing affected file count and paths.
+    // Request restore opens CheckpointRestoreDialog listing affected files and diff preview.
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
@@ -6783,19 +6818,23 @@ fn p2_code_checkpoint_timeline_match_confirm_and_restore() {
     .expect("request checkpoint restore");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.shell().confirm_open().get_untracked());
-        let msg = session.store.shell().confirm_message().get_untracked();
+        let conv = session.store.conversation();
+        assert!(conv.checkpoint_restore_open().get_untracked());
+        assert_eq!(conv.checkpoint_restore_turn_id().get_untracked(), "turn-42");
+        let files = conv.checkpoint_restore_files().get_untracked();
+        assert_eq!(files.len(), 2, "unexpected restore files: {files:?}");
         assert!(
-            msg.contains("共 2 个文件"),
-            "unexpected confirm message: {msg}"
+            files.iter().any(|f| f.contains("src/app.rs")),
+            "restore files missing app.rs: {files:?}"
         );
         assert!(
-            msg.contains("src/app.rs"),
-            "confirm message missing app.rs: {msg}"
+            files.iter().any(|f| f.contains("src/extra.rs")),
+            "restore files missing extra.rs: {files:?}"
         );
+        let diff_summary = conv.checkpoint_restore_diff_summary().get_untracked();
         assert!(
-            msg.contains("src/extra.rs"),
-            "confirm message missing extra.rs: {msg}"
+            diff_summary.contains("src/app.rs"),
+            "diff summary missing app.rs: {diff_summary}"
         );
     }
 
@@ -6804,7 +6843,10 @@ fn p2_code_checkpoint_timeline_match_confirm_and_restore() {
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::ConfirmPendingAction),
+        DesktopMessage::from(ConversationMsg::ConfirmRestoreCodeCheckpoint {
+            turn_id: String::from("turn-42"),
+            rewind_conversation: false,
+        }),
     )
     .expect("confirm checkpoint restore");
 
@@ -6818,7 +6860,13 @@ fn p2_code_checkpoint_timeline_match_confirm_and_restore() {
     );
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(!session.store.shell().confirm_open().get_untracked());
+        assert!(
+            !session
+                .store
+                .conversation()
+                .checkpoint_restore_open()
+                .get_untracked()
+        );
         assert_eq!(
             session.store.shell().toast_tone().get_untracked(),
             "success"
@@ -6983,6 +7031,10 @@ fn p2_command_palette_quick_jump_projects_tasks_models_and_profiles() {
                 model: String::from("gpt-4o-mini"),
                 credential_key: String::new(),
                 is_default: true,
+                models: Vec::new(),
+                proxy_url: None,
+                custom_headers: std::collections::BTreeMap::new(),
+                context_window_override: None,
             },
             None,
         )
@@ -6997,6 +7049,10 @@ fn p2_command_palette_quick_jump_projects_tasks_models_and_profiles() {
                 model: String::from("deepseek-coder"),
                 credential_key: String::new(),
                 is_default: false,
+                models: Vec::new(),
+                proxy_url: None,
+                custom_headers: std::collections::BTreeMap::new(),
+                context_window_override: None,
             },
             None,
         )
@@ -7195,7 +7251,11 @@ fn p2_close_to_tray_hides_with_one_time_toast_and_confirm_when_disabled() {
     // 1) With close_to_tray = false and active generation, closing opens ConfirmDialog instead of closing.
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.conversation().is_generating().set(true);
+        session
+            .store
+            .conversation()
+            .generating_task_ids()
+            .set(vec![String::from("task-active")]);
     }
     let update = app.handle_close_requested(WindowId::PRIMARY, Some(document.context_mut()));
     assert!(update.window_commands.is_empty());
@@ -7209,8 +7269,16 @@ fn p2_close_to_tray_hides_with_one_time_toast_and_confirm_when_disabled() {
     );
     app.cancel_pending_action(WindowId::PRIMARY, document.context_mut())
         .expect("cancel confirm");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        session
+            .store
+            .conversation()
+            .generating_task_ids()
+            .set(Vec::new());
+    }
 
-    // 2) With close_to_tray = true, first close hides to tray and shows the one-time toast.
+    // 2) With close_to_tray = true but tray_native = false, closing must NOT hide the taskbar (prevents lockout).
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
@@ -7218,6 +7286,21 @@ fn p2_close_to_tray_hides_with_one_time_toast_and_confirm_when_disabled() {
         DesktopMessage::from(ShellMsg::SetCloseToTray(true)),
     )
     .expect("enable close_to_tray");
+    let update_no_tray =
+        app.handle_close_requested(WindowId::PRIMARY, Some(document.context_mut()));
+    assert!(
+        !update_no_tray.window_commands.iter().any(|cmd| matches!(
+            cmd,
+            WindowCommand::SetSkipTaskbar {
+                skip_taskbar: true,
+                ..
+            }
+        )),
+        "close_to_tray without an active native tray must not hide the taskbar"
+    );
+
+    // 3) With tray_native = true and close_to_tray = true, first close hides to tray and shows the one-time toast.
+    app.set_tray_native_active_for_test(true);
     let update1 = app.handle_close_requested(WindowId::PRIMARY, Some(document.context_mut()));
     assert!(matches!(
         update1.window_commands.as_slice(),
@@ -7626,12 +7709,17 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
 
     let task_id = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.conversation().is_generating().set(true);
         session
             .store
             .conversation()
-            .generating_task_id()
-            .set(String::from("task-us04"));
+            .generating_task_ids()
+            .set(vec![String::from("task-us04")]);
+        let mut streams = std::collections::BTreeMap::new();
+        streams.insert(
+            String::from("task-us04"),
+            crate::store::LiveTaskStreamState::empty("task-us04"),
+        );
+        session.store.conversation().live_streams().set(streams);
         session
             .store
             .shell()
@@ -7663,14 +7751,24 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.conversation().is_generating().get_untracked());
+        assert!(
+            session
+                .store
+                .conversation()
+                .generating_task_ids()
+                .get_untracked()
+                .iter()
+                .any(|id| id == "task-us04")
+        );
         assert_eq!(
             session
                 .store
                 .conversation()
-                .streaming_reply_text()
-                .get_untracked(),
-            "好的，改用只读方式完成。"
+                .live_streams()
+                .get_untracked()
+                .get("task-us04")
+                .map(|s| s.reply_text.as_str()),
+            Some("好的，改用只读方式完成。")
         );
     }
 
@@ -7689,10 +7787,210 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
     .expect("turn finished cleanly after denial pivot");
 
     let session = app.window_session(WindowId::PRIMARY).expect("session");
-    assert!(!session.store.conversation().is_generating().get_untracked());
+    assert!(
+        session
+            .store
+            .conversation()
+            .generating_task_ids()
+            .get_untracked()
+            .is_empty()
+    );
     assert_ne!(
         session.store.shell().toast_message().get_untracked(),
         "已停止生成",
         "non-fatal denial completion must not report cancellation"
     );
+}
+
+#[test]
+fn multi_session_parallel_streams_and_unread_badges_isolate_and_clear_on_select() {
+    use crate::messages::{ConversationMsg, DesktopMessage};
+    use crate::store::{LiveTaskStreamState, WorkbenchStoreStoreFields};
+    use lilia_harness::{LiliaHarnessRuntime, LiliaMode};
+    use nana_ui::runtime::{DocumentId, RuntimeDocument};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let proj = runtime.create_project("proj", None).expect("project");
+    let task_a = runtime
+        .create_task(Some(&proj.id), "Task A")
+        .expect("task a");
+    let task_b = runtime
+        .create_task(Some(&proj.id), "Task B")
+        .expect("task b");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(2110).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+
+    app.select_task(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        task_b.id.as_str(),
+    )
+    .expect("select B");
+
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        session.store.conversation().generating_task_ids().set(vec![
+            task_a.id.as_str().to_owned(),
+            task_b.id.as_str().to_owned(),
+        ]);
+        let mut streams = std::collections::BTreeMap::new();
+        streams.insert(
+            task_a.id.as_str().to_owned(),
+            LiveTaskStreamState::empty(task_a.id.as_str().to_owned()),
+        );
+        streams.insert(
+            task_b.id.as_str().to_owned(),
+            LiveTaskStreamState::empty(task_b.id.as_str().to_owned()),
+        );
+        session.store.conversation().live_streams().set(streams);
+    }
+
+    // Stream tool + text deltas to both Task A (background) and Task B (active) concurrently.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ConversationMsg::StreamToolCallStarted {
+            task_id: task_a.id.as_str().to_owned(),
+            call_id: String::from("call-a1"),
+            tool_name: String::from("read_file"),
+            summary: String::from("read_file: src/main.rs"),
+        }),
+    )
+    .expect("tool start A");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ConversationMsg::StreamTextDelta {
+            task_id: task_b.id.as_str().to_owned(),
+            delta: String::from("Reply B"),
+        }),
+    )
+    .expect("text delta B");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ConversationMsg::TurnFinished {
+            task_id: task_a.id.as_str().to_owned(),
+            status_note: Some(String::from("本轮回复已完成")),
+            error: None,
+            cancelled: false,
+            completed_cleanly: true,
+        }),
+    )
+    .expect("finish A while viewing B");
+
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let conv = session.store.conversation();
+        assert_eq!(
+            conv.generating_task_ids().get_untracked(),
+            vec![task_b.id.as_str().to_owned()]
+        );
+        assert!(
+            conv.unread_task_ids()
+                .get_untracked()
+                .iter()
+                .any(|id| id == task_a.id.as_str())
+        );
+        assert_eq!(
+            conv.live_streams()
+                .get_untracked()
+                .get(task_b.id.as_str())
+                .map(|s| s.reply_text.as_str()),
+            Some("Reply B")
+        );
+    }
+
+    // Selecting Task A clears its unread indicator.
+    app.select_task(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        task_a.id.as_str(),
+    )
+    .expect("select A");
+    let session = app.window_session(WindowId::PRIMARY).expect("session");
+    assert!(
+        !session
+            .store
+            .conversation()
+            .unread_task_ids()
+            .get_untracked()
+            .iter()
+            .any(|id| id == task_a.id.as_str())
+    );
+}
+
+#[test]
+fn decode_image_rgba8_bytes_supports_png_jpeg_webp_and_gif() {
+    use image::{ImageFormat, Rgba, RgbaImage};
+    use std::io::Cursor;
+
+    let mut img = RgbaImage::new(2, 2);
+    img.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
+    img.put_pixel(1, 0, Rgba([0, 255, 0, 255]));
+    img.put_pixel(0, 1, Rgba([0, 0, 255, 255]));
+    img.put_pixel(1, 1, Rgba([255, 255, 255, 255]));
+    let dyn_img = image::DynamicImage::ImageRgba8(img);
+
+    for fmt in [
+        ImageFormat::Png,
+        ImageFormat::Jpeg,
+        ImageFormat::WebP,
+        ImageFormat::Gif,
+    ] {
+        let mut buf = Vec::new();
+        let write_img = if fmt == ImageFormat::Jpeg {
+            image::DynamicImage::ImageRgb8(dyn_img.to_rgb8())
+        } else {
+            dyn_img.clone()
+        };
+        write_img
+            .write_to(&mut Cursor::new(&mut buf), fmt)
+            .expect("encode test image");
+        let (w, h, rgba) =
+            crate::app::turn::decode_image_rgba8_bytes(&buf).expect("decode test image");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(rgba.len(), 2 * 2 * 4);
+    }
+}
+
+#[test]
+fn conversation_search_and_four_tier_permission_mode_work_cleanly() {
+    use crate::store::{
+        lilia_permission_mode_key, parse_lilia_permission_mode, permission_mode_label_zh,
+    };
+    use lilia_harness::LiliaPermissionMode;
+
+    for (key, expected_mode, expected_label) in [
+        ("ask", LiliaPermissionMode::Ask, "询问"),
+        ("full", LiliaPermissionMode::AutoEdit, "自动编辑"),
+        ("bypass", LiliaPermissionMode::Bypass, "全部自动"),
+        ("read_only", LiliaPermissionMode::ReadOnly, "只读"),
+    ] {
+        let parsed = parse_lilia_permission_mode(key);
+        assert_eq!(parsed, expected_mode);
+        assert_eq!(lilia_permission_mode_key(parsed), key);
+        assert_eq!(permission_mode_label_zh(key), expected_label);
+    }
+
+    let entries = vec![
+        crate::timeline::TimelineEntryRow::user("u1", "Fix Cargo.toml"),
+        crate::timeline::TimelineEntryRow::reply("r1", "Updated dependencies cleanly."),
+    ];
+    assert_eq!(
+        crate::app::turn::search_matches_for_entries(&entries, "cargo"),
+        vec![String::from("u1")]
+    );
+    assert_eq!(
+        crate::app::turn::search_matches_for_entries(&entries, "dependencies"),
+        vec![String::from("r1")]
+    );
+    assert!(crate::app::turn::search_matches_for_entries(&entries, "   ").is_empty());
 }

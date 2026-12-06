@@ -81,7 +81,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
 fn routed_tool(name: &str, description: &str, input_schema: Value) -> AgentToolDescriptor {
     let mut descriptor = ToolBuilder::for_protocol::<WebToolProtocol>(name, description)
         .input_schema(input_schema)
-        .side_effect(ToolSideEffect::None)
+        .side_effect(ToolSideEffect::ExternalRead)
         .requires_approval(false)
         .build();
     descriptor.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;

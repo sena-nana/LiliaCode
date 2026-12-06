@@ -3,19 +3,22 @@ use std::time::Duration;
 
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    Store, StorePath, button, entity_ref, provide, store, widget, with_refs,
+    Store, StorePath, button, entity_ref, provide, store, when, widget, with_refs,
 };
 use nana_ui::runtime::{
-    ActionMenu, ActionMenuItem, Activate, AppContext, Breadcrumb, BreadcrumbItem, BreadcrumbTone,
-    CommandPalette, CommandPaletteEvent, CommandPaletteItem, ConfirmDialog, ConfirmIntent,
-    ControlSize, DesktopShell, Dialog, DialogToggled, DocumentId, Entity, FrameworkError, Icon,
-    IconButton, ImageViewer, ImageViewerContent, ImageViewerEvent, LanguageTag, LayoutBox,
-    LengthSpec, MarkdownBlock, MenuItemMark, MountedView, NativeMarkdown, NodeStyle,
-    OverlayChanged, OverlayClosing, OverlayHost, PanelInsets, PopoverAlignment, PopoverPlacement,
-    PositionSpec, ScrollAxes, ScrollView, Stack, TITLE_BAR_HEIGHT, ToastStack, ToastTone,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, AppContext, Breadcrumb, BreadcrumbItem,
+    BreadcrumbTone, Checkbox, CommandPalette, CommandPaletteEvent, CommandPaletteItem,
+    ConfirmDialog, ConfirmIntent, ControlSize, DesktopShell, Dialog, DialogToggled, DocumentId,
+    Entity, FrameworkError, Icon, IconButton, ImageViewer, ImageViewerContent, ImageViewerEvent,
+    LanguageTag, LayoutBox, LengthSpec, MarkdownBlock, MenuItemMark, MountedView, NativeMarkdown,
+    NodeStyle, OverlayChanged, OverlayClosing, OverlayHost, PanelInsets, PopoverAlignment,
+    PopoverPlacement, PositionSpec, ScrollAxes, ScrollView, SemanticColorRole, Spinner, Stack,
+    StatusTone, TITLE_BAR_HEIGHT, Text, ToastStack, ToastTone, ToggleChanged, WhiteSpaceSpec,
     WorkspaceModel, WorkspaceMutation,
 };
-use nana_ui::theme::{ThemeAppearance, space};
+use nana_ui::theme::{
+    HAIRLINE, RadiusTier, SpacingStep, ThemeAppearance, TypeRole, space, type_scale,
+};
 use nana_ui::{
     ButtonKind, DialogSize, Icon as BuiltinIcon, RegionId, RegionRole, RegionState, WorkspaceLayout,
 };
@@ -35,6 +38,8 @@ const TITLE_BREADCRUMB_WIDTH: f32 = 420.0;
 const TOAST_MAX_WIDTH: f32 = 420.0;
 const TOAST_MAX_HEIGHT: f32 = 360.0;
 const TOAST_STACK_Z_INDEX: i32 = 100;
+const CHECKPOINT_SUMMARY_MIN_HEIGHT_PX: f32 = 120.0;
+const CHECKPOINT_SUMMARY_MAX_HEIGHT_PX: f32 = 360.0;
 const DEFAULT_TOAST_VIEWPORT: (f32, f32) = (1280.0, 800.0);
 const SIDEBAR_WIDTH_PX: f32 = 240.0;
 const DIAGRAM_DIALOG_MAX_HEIGHT_PX: f32 = 560.0;
@@ -103,6 +108,8 @@ pub struct MountedWorkbenchHandles {
     pub image_viewer: Entity<ImageViewer>,
     pub markdown_image_viewer: Entity<ImageViewer>,
     pub markdown_diagram_dialog: Entity<Dialog>,
+    pub checkpoint_restore_dialog: Entity<Dialog>,
+    pub subagent_worktree_diff_dialog: Entity<Dialog>,
     pub targets: crate::target_ids::TargetRegistry,
     pub dispatcher: DesktopDispatcher,
 }
@@ -245,12 +252,21 @@ pub fn mount_workbench_view_with_handles(
             shell,
             toast_stack,
             confirm_dialog,
-            (command_palette, image_viewer, markdown_image_viewer, markdown_diagram_dialog),
+            (
+                (
+                    palette,
+                    image_viewer,
+                    markdown_image_viewer,
+                    markdown_diagram_dialog,
+                ),
+                (checkpoint_restore_dialog, subagent_worktree_diff_dialog),
+            ),
         ),
     ) = cx.mount_view_root(document, || {
         provide(provide_targets);
         provide(provide_dispatcher);
         let store = store(initial_state);
+        provide(store);
         store_slot.set(Some(store));
         let shell_store = store.shell();
         let conv_store = store.conversation();
@@ -264,6 +280,8 @@ pub fn mount_workbench_view_with_handles(
         let image_viewer_ref = entity_ref::<ImageViewer>();
         let markdown_image_viewer_ref = entity_ref::<ImageViewer>();
         let markdown_diagram_dialog_ref = entity_ref::<Dialog>();
+        let checkpoint_restore_dialog_ref = entity_ref::<Dialog>();
+        let subagent_worktree_diff_dialog_ref = entity_ref::<Dialog>();
 
         let sidebar_toggle = widget(
             IconButton::new(BuiltinIcon::Sidebar, "")
@@ -654,6 +672,283 @@ pub fn mount_workbench_view_with_handles(
             crate::target_ids::MARKDOWN_DIAGRAM_DIALOG,
         );
 
+        let checkpoint_restore_body = {
+            let loading_view = when(
+                move || conv_store.checkpoint_restore_loading().get(),
+                move || {
+                    widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .align(AlignSpec::Center),
+                    )
+                    .children((
+                        widget(
+                            Spinner::new("加载检查点预览")
+                                .label_visible(false)
+                                .size(type_scale::HINT),
+                        ),
+                        widget(
+                            Text::new("正在计算受影响文件与变更预览...")
+                                .role(TypeRole::Hint)
+                                .color(SemanticColorRole::Muted),
+                        ),
+                    ))
+                },
+            );
+
+            let error_view = when(
+                move || !conv_store.checkpoint_restore_error().get().trim().is_empty(),
+                move || {
+                    nana_ui::runtime::view::callout(
+                        tabler::ALERT_TRIANGLE,
+                        StatusTone::Danger,
+                        move || conv_store.checkpoint_restore_error().get(),
+                    )
+                },
+            );
+
+            let summary_scroll = widget(
+                ScrollView::new(ScrollAxes::Vertical)
+                    .label("检查点变更预览")
+                    .with_layout(|layout| {
+                        layout.width = Some(LengthSpec::Fill);
+                        layout.min_width = Some(LengthSpec::Px(0.0));
+                        layout.min_height = Some(LengthSpec::Px(CHECKPOINT_SUMMARY_MIN_HEIGHT_PX));
+                        layout.max_height = Some(LengthSpec::Px(CHECKPOINT_SUMMARY_MAX_HEIGHT_PX));
+                        layout.allow_shrink = true;
+                    }),
+            )
+            .children(
+                widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Sm)
+                        .padding_step(SpacingStep::Md, SpacingStep::Sm)
+                        .surface(SemanticColorRole::Subtle)
+                        .border(SemanticColorRole::BorderSoft, HAIRLINE)
+                        .radius(RadiusTier::Sm)
+                        .width(LengthSpec::Fill)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    widget({
+                        let mut t = Text::new("")
+                            .role(TypeRole::Hint)
+                            .color(SemanticColorRole::Muted);
+                        t.style.layout_mut().width = Some(LengthSpec::Fill);
+                        t.style.layout_mut().white_space = WhiteSpaceSpec::Normal;
+                        t
+                    })
+                    .value(move || {
+                        let turns = conv_store.checkpoint_restore_reverted_turns().get();
+                        let files = conv_store.checkpoint_restore_files().get();
+                        if files.is_empty() {
+                            String::from("将还原选定轮次及之后的工作区变更")
+                        } else {
+                            format!(
+                                "将回退 {} 个轮次，共影响 {} 个文件：\n{}",
+                                turns.len().max(1),
+                                files.len(),
+                                files.join("\n")
+                            )
+                        }
+                    }),
+                    when(
+                        move || {
+                            !conv_store
+                                .checkpoint_restore_diff_summary()
+                                .get()
+                                .trim()
+                                .is_empty()
+                        },
+                        move || {
+                            widget({
+                                let mut t = Text::new("")
+                                    .role(TypeRole::Meta)
+                                    .color(SemanticColorRole::Text);
+                                t.style.layout_mut().width = Some(LengthSpec::Fill);
+                                t.style.layout_mut().white_space = WhiteSpaceSpec::PreWrap;
+                                t
+                            })
+                            .value(move || conv_store.checkpoint_restore_diff_summary().get())
+                        },
+                    ),
+                )),
+            );
+
+            let rewind_checkbox = crate::target_ids::bind_target(
+                widget(Checkbox::new("同时回退该轮次之后的对话记录", false))
+                    .checked(move || conv_store.checkpoint_restore_rewind_conversation().get())
+                    .on_cx(|_, ev: &ToggleChanged, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ConversationMsg::SetCheckpointRewindConversation(ev.checked),
+                        ));
+                    }),
+                crate::target_ids::CHECKPOINT_RESTORE_REWIND_CHECK,
+            );
+
+            widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
+                    .width(LengthSpec::Fill)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                widget(
+                    Text::new("确认将工作区恢复到该轮次执行前的状态？当前未提交的对应修改将被覆盖或移除。")
+                        .role(TypeRole::Body)
+                        .color(SemanticColorRole::Text),
+                ),
+                loading_view,
+                error_view,
+                summary_scroll,
+                rewind_checkbox,
+            ))
+        };
+
+        let checkpoint_restore_dialog = crate::target_ids::bind_target(
+            widget(
+                Dialog::new("恢复代码检查点")
+                    .size(DialogSize::Wide)
+                    .danger(true),
+            )
+            .entity_ref(checkpoint_restore_dialog_ref)
+            .open(move || conv_store.checkpoint_restore_open().get())
+            .body(checkpoint_restore_body)
+            .footer(
+                widget(Stack::row(space::XS)).children((
+                    crate::target_ids::bind_target(
+                        button("取消").kind(ButtonKind::Subtle).on_cx(
+                            |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ConversationMsg::CloseCheckpointRestoreDialog,
+                                ));
+                            },
+                        ),
+                        crate::target_ids::CHECKPOINT_RESTORE_CANCEL,
+                    ),
+                    crate::target_ids::bind_target(
+                        button("确认恢复")
+                            .kind(ButtonKind::Danger)
+                            .disabled(move || conv_store.checkpoint_restore_loading().get())
+                            .on_cx(move |_, _: &Activate, cx| {
+                                let turn_id = conv_store
+                                    .checkpoint_restore_turn_id()
+                                    .get_untracked();
+                                let rewind = conv_store
+                                    .checkpoint_restore_rewind_conversation()
+                                    .get_untracked();
+                                if !turn_id.is_empty() {
+                                    cx.dispatch_program_all(
+                                        crate::messages::DesktopMessage::from(
+                                            ConversationMsg::ConfirmRestoreCodeCheckpoint {
+                                                turn_id,
+                                                rewind_conversation: rewind,
+                                            },
+                                        ),
+                                    );
+                                }
+                            }),
+                        crate::target_ids::CHECKPOINT_RESTORE_CONFIRM,
+                    ),
+                )),
+            )
+            .on_cx(move |_, toggled: &DialogToggled, cx| {
+                if !toggled.open && conv_store.checkpoint_restore_open().get_untracked() {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        ConversationMsg::MarkCheckpointRestoreDialogClosed,
+                    ));
+                }
+            }),
+            crate::target_ids::CHECKPOINT_RESTORE_DIALOG,
+        );
+
+        let subagent_worktree_diff_body = widget(
+            ScrollView::new(ScrollAxes::Both)
+                .label("子代理工作区变更")
+                .with_layout(|layout| {
+                    layout.width = Some(LengthSpec::Fill);
+                    layout.max_height = Some(LengthSpec::Px(DIAGRAM_DIALOG_MAX_HEIGHT_PX));
+                    layout.min_width = Some(LengthSpec::Px(0.0));
+                    layout.min_height = Some(LengthSpec::Px(DIAGRAM_DIALOG_MIN_HEIGHT_PX));
+                    layout.allow_shrink = true;
+                }),
+        )
+        .children(
+            widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .padding_step(SpacingStep::Md, SpacingStep::Sm)
+                    .surface(SemanticColorRole::Subtle)
+                    .border(SemanticColorRole::BorderSoft, HAIRLINE)
+                    .radius(RadiusTier::Sm)
+                    .width(LengthSpec::Fill)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                when(
+                    move || tools_store.subagent_worktree_diff_truncated().get(),
+                    move || {
+                        widget(
+                            Text::new("变更内容较长，仅展示部分差异预览")
+                                .role(TypeRole::Hint)
+                                .color(SemanticColorRole::Warning),
+                        )
+                    },
+                ),
+                widget({
+                    let mut t = Text::new("")
+                        .role(TypeRole::Meta)
+                        .color(SemanticColorRole::Text);
+                    t.style.layout_mut().width = Some(LengthSpec::Fill);
+                    t.style.layout_mut().white_space = WhiteSpaceSpec::PreWrap;
+                    t
+                })
+                .value(move || {
+                    let text = tools_store.subagent_worktree_diff_text().get();
+                    if text.trim().is_empty() {
+                        String::from("工作区暂无文件差异")
+                    } else {
+                        text
+                    }
+                }),
+            )),
+        );
+
+        let subagent_worktree_diff_dialog = crate::target_ids::bind_target(
+            widget(Dialog::new("子代理工作区变更").size(DialogSize::Wide))
+                .entity_ref(subagent_worktree_diff_dialog_ref)
+                .open(move || tools_store.subagent_worktree_diff_open().get())
+                .bind(move |dialog| {
+                    let next_title = tools_store.subagent_worktree_diff_title().get();
+                    let resolved = if next_title.trim().is_empty() {
+                        "子代理工作区变更"
+                    } else {
+                        next_title.as_str()
+                    };
+                    if dialog.title.as_ref() != resolved {
+                        dialog.title = Arc::from(resolved);
+                    }
+                })
+                .body(subagent_worktree_diff_body)
+                .footer(widget(Stack::row(space::XS)).children(
+                    button("关闭").kind(ButtonKind::Subtle).on_cx(
+                        |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                CodingMsg::CloseSubagentWorktreeDiff,
+                            ));
+                        },
+                    ),
+                ))
+                .on_cx(move |_, toggled: &DialogToggled, cx| {
+                    if !toggled.open && tools_store.subagent_worktree_diff_open().get_untracked() {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            CodingMsg::CloseSubagentWorktreeDiff,
+                        ));
+                    }
+                }),
+            crate::target_ids::SUBAGENT_WORKTREE_DIFF_DIALOG,
+        );
+
         let shell = widget(
             DesktopShell::from_model(initial_model)
                 .title("LiliaCode")
@@ -721,7 +1016,9 @@ pub fn mount_workbench_view_with_handles(
         .overlay(command_palette)
         .overlay(image_viewer)
         .overlay(markdown_image_viewer)
-        .overlay(markdown_diagram_dialog);
+        .overlay(markdown_diagram_dialog)
+        .overlay(checkpoint_restore_dialog)
+        .overlay(subagent_worktree_diff_dialog);
 
         let root = widget(Stack::fill_column(0.0).with_layout(|layout| {
             layout.position = PositionSpec::Relative;
@@ -736,10 +1033,16 @@ pub fn mount_workbench_view_with_handles(
                 toast_stack_ref,
                 confirm_ref,
                 (
-                    palette_ref,
-                    image_viewer_ref,
-                    markdown_image_viewer_ref,
-                    markdown_diagram_dialog_ref,
+                    (
+                        palette_ref,
+                        image_viewer_ref,
+                        markdown_image_viewer_ref,
+                        markdown_diagram_dialog_ref,
+                    ),
+                    (
+                        checkpoint_restore_dialog_ref,
+                        subagent_worktree_diff_dialog_ref,
+                    ),
                 ),
             ),
         )
@@ -749,10 +1052,29 @@ pub fn mount_workbench_view_with_handles(
     cx.flush_reactive()?;
     if let Some(overlay_id) = cx.read(shell, |s| s.overlay)? {
         let overlay_host = Entity::<OverlayHost>::from_stable_id(overlay_id);
-        let palette_id = command_palette.stable_id();
+        let palette_id = palette.stable_id();
         let image_viewer_id = image_viewer.stable_id();
         let markdown_image_viewer_id = markdown_image_viewer.stable_id();
+        let checkpoint_restore_dialog_id = checkpoint_restore_dialog.stable_id();
+        let subagent_worktree_diff_dialog_id = subagent_worktree_diff_dialog.stable_id();
         cx.on(overlay_host, move |_, closing: &OverlayClosing, view_cx| {
+            if closing.root == checkpoint_restore_dialog_id
+                && store
+                    .conversation()
+                    .checkpoint_restore_open()
+                    .get_untracked()
+            {
+                view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ConversationMsg::MarkCheckpointRestoreDialogClosed,
+                ));
+            }
+            if closing.root == subagent_worktree_diff_dialog_id
+                && store.tools().subagent_worktree_diff_open().get_untracked()
+            {
+                view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    CodingMsg::CloseSubagentWorktreeDiff,
+                ));
+            }
             if closing.root == palette_id && store.shell().command_palette_open().get_untracked() {
                 view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                     ShellMsg::MarkCommandPaletteClosed,
@@ -817,10 +1139,12 @@ pub fn mount_workbench_view_with_handles(
         shell,
         toast_stack,
         confirm_dialog,
-        command_palette,
+        command_palette: palette,
         image_viewer,
         markdown_image_viewer,
         markdown_diagram_dialog,
+        checkpoint_restore_dialog,
+        subagent_worktree_diff_dialog,
         targets,
         dispatcher,
     })

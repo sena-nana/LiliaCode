@@ -96,17 +96,23 @@ pub fn prepare_file_attachment(
     let stored_path = dir.join(format!("{id}-{safe_name}"));
 
     let header = read_header_magic_bytes(source_path)?;
-    let mime_type = detect_mime_type_from_header(source_path, &header).to_owned();
-    let stored_size_bytes = if is_text_attachment_mime(&mime_type)
-        && size_bytes > MAX_INLINE_TEXT_ATTACHMENT_BYTES as u64
-    {
-        write_truncated_text_attachment(source_path, &stored_path)?
+    let mut mime_type = detect_mime_type_from_header(source_path, &header).to_owned();
+    let stored_size_bytes = if is_text_attachment_mime(&mime_type) {
+        let (override_mime, written_bytes) =
+            normalize_and_store_text_attachment(source_path, &stored_path, size_bytes)?;
+        if let Some(m) = override_mime {
+            mime_type = m.to_owned();
+        }
+        written_bytes
     } else {
         fs::copy(source_path, &stored_path)?;
         size_bytes
     };
 
-    let is_image = mime_type.starts_with("image/");
+    let is_image = matches!(
+        mime_type.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    );
     let (width, height) = if is_image {
         detect_image_dimensions_from_header(&header)
             .map_or((None, None), |(w, h)| (Some(w), Some(h)))
@@ -187,7 +193,17 @@ pub fn attachments_to_content_parts(
             let att = &item.attachment;
             let size_bytes = item.size_bytes();
             let mime_type = item.mime_type().to_owned();
-            let is_image = item.is_image();
+            let is_image = item.is_image() && mime_type != "image/svg+xml";
+            if !is_image && !is_supported_document_mime(&mime_type) {
+                return AgentContentPart::Text {
+                    text: format!(
+                        "[Unsupported binary attachment `{}` ({}, {}); not sent inline to model]",
+                        att.name,
+                        mime_type,
+                        format_attachment_size(size_bytes)
+                    ),
+                };
+            }
             let kind_id = if is_image {
                 String::from("attachment.image")
             } else {
@@ -274,6 +290,103 @@ fn is_text_attachment_mime(mime: &str) -> bool {
     mime.starts_with("text/") || mime == "application/json" || mime == "image/svg+xml"
 }
 
+fn is_supported_document_mime(mime: &str) -> bool {
+    is_text_attachment_mime(mime) || mime == "application/pdf"
+}
+
+fn normalize_and_store_text_attachment(
+    source_path: &Path,
+    dest_path: &Path,
+    size_bytes: u64,
+) -> Result<(Option<&'static str>, u64), HarnessError> {
+    let raw_sample = read_bounded_bytes(source_path, MAX_INLINE_TEXT_ATTACHMENT_BYTES)?;
+    if raw_sample.starts_with(&[0xFF, 0xFE]) || raw_sample.starts_with(&[0xFE, 0xFF]) {
+        let le = raw_sample.starts_with(&[0xFF, 0xFE]);
+        let payload = &raw_sample[2..];
+        let mut units = Vec::with_capacity(payload.len() / 2);
+        for chunk in payload.as_chunks::<2>().0 {
+            units.push(if le {
+                u16::from_le_bytes([chunk[0], chunk[1]])
+            } else {
+                u16::from_be_bytes([chunk[0], chunk[1]])
+            });
+        }
+        let decoded = String::from_utf16_lossy(&units);
+        let mut final_text = truncate_utf8_to_budget(&decoded, MAX_INLINE_TEXT_ATTACHMENT_BYTES);
+        if size_bytes > MAX_INLINE_TEXT_ATTACHMENT_BYTES as u64
+            && !final_text.ends_with(TEXT_TRUNCATION_MARKER)
+        {
+            let body_budget =
+                MAX_INLINE_TEXT_ATTACHMENT_BYTES.saturating_sub(TEXT_TRUNCATION_MARKER.len());
+            final_text = format!(
+                "{}{}",
+                truncate_utf8_to_budget(&final_text, body_budget),
+                TEXT_TRUNCATION_MARKER
+            );
+        }
+        let bytes = final_text.as_bytes();
+        fs::write(dest_path, bytes)?;
+        return Ok((Some("text/plain"), bytes.len() as u64));
+    }
+
+    // Detect binary files mislabeled with a text extension (NUL bytes in non-UTF-16 stream).
+    if raw_sample.contains(&0) {
+        fs::copy(source_path, dest_path)?;
+        return Ok((Some("application/octet-stream"), size_bytes));
+    }
+
+    if size_bytes <= MAX_INLINE_TEXT_ATTACHMENT_BYTES as u64 {
+        match std::str::from_utf8(&raw_sample) {
+            Ok(_) => {
+                fs::copy(source_path, dest_path)?;
+                return Ok((None, size_bytes));
+            }
+            Err(_) => {
+                let notice =
+                    "[Note: non-UTF-8 text file transcoded lossily for model compatibility]\n";
+                let decoded = String::from_utf8_lossy(&raw_sample);
+                let body = truncate_utf8_to_budget(
+                    &decoded,
+                    MAX_INLINE_TEXT_ATTACHMENT_BYTES.saturating_sub(notice.len()),
+                );
+                let combined = format!("{notice}{body}");
+                let bytes = combined.as_bytes();
+                fs::write(dest_path, bytes)?;
+                return Ok((Some("text/plain"), bytes.len() as u64));
+            }
+        }
+    }
+
+    let written = write_truncated_text_attachment(source_path, dest_path)?;
+    Ok((None, written))
+}
+
+fn read_bounded_bytes(source_path: &Path, limit: usize) -> Result<Vec<u8>, HarnessError> {
+    let mut file = fs::File::open(source_path)?;
+    let mut buf = vec![0u8; limit];
+    let mut total = 0usize;
+    while total < limit {
+        let n = file.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    buf.truncate(total);
+    Ok(buf)
+}
+
+fn truncate_utf8_to_budget(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
 fn write_truncated_text_attachment(
     source_path: &Path,
     dest_path: &Path,
@@ -351,7 +464,7 @@ pub fn detect_mime_type_from_header(path: &Path, header: &[u8]) -> &'static str 
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
-        Some("svg") => "image/svg+xml",
+        Some("svg") => "text/plain",
         Some("pdf") => "application/pdf",
         Some("json") => "application/json",
         Some("md" | "markdown") => "text/markdown",
@@ -486,5 +599,30 @@ mod tests {
         f.set_len(MAX_ATTACHMENT_BYTES + 1)
             .expect("set len > 20MiB");
         assert!(prepare_file_attachment(temp.path(), &too_large).is_err());
+    }
+
+    #[test]
+    fn svg_non_utf8_and_binary_attachments_degrade_gracefully() {
+        let temp = tempfile::tempdir().expect("temp dir");
+
+        let svg = temp.path().join("diagram.svg");
+        fs::write(&svg, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>").expect("write svg");
+        let svg_prep = prepare_file_attachment(temp.path(), &svg).expect("prep svg");
+        assert!(!svg_prep.is_image());
+        assert_eq!(svg_prep.mime_type(), "text/plain");
+        let svg_parts = attachments_to_content_parts(&[svg_prep]);
+        assert!(matches!(svg_parts[0], AgentContentPart::Document { .. }));
+
+        let latin1 = temp.path().join("legacy.txt");
+        fs::write(&latin1, b"caf\xe9 au lait").expect("write non-utf8");
+        let latin1_prep = prepare_file_attachment(temp.path(), &latin1).expect("prep non-utf8");
+        let stored_text = fs::read_to_string(&latin1_prep.attachment.path).expect("valid utf8");
+        assert!(stored_text.contains("non-UTF-8"));
+
+        let bin = temp.path().join("archive.bin");
+        fs::write(&bin, [0x00u8, 0x01, 0x02, 0xFF]).expect("write bin");
+        let bin_prep = prepare_file_attachment(temp.path(), &bin).expect("prep bin");
+        let bin_parts = attachments_to_content_parts(&[bin_prep]);
+        assert!(matches!(bin_parts[0], AgentContentPart::Text { .. }));
     }
 }

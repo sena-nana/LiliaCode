@@ -18,7 +18,8 @@ use std::sync::Arc;
 
 use crate::WorkspacePluginConfig;
 use crate::sandbox::{
-    StaticWorkspaceResolver, WorkspaceError, WorkspaceResolver, WorkspaceSandbox,
+    StaticWorkspaceResolver, WorkspaceCreateDirResult, WorkspaceError, WorkspaceRenameResult,
+    WorkspaceResolver, WorkspaceSandbox, WorkspaceSearchOptions,
 };
 
 /// Mutsuki plugin ID for LiliaCode workspace tools.
@@ -55,7 +56,8 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                     "start_line": { "type": "integer", "minimum": 1 },
                     "end_line": { "type": "integer", "minimum": 1 },
                     "offset_lines": { "type": "integer", "minimum": 0 },
-                    "limit_lines": { "type": "integer", "minimum": 1 }
+                    "limit_lines": { "type": "integer", "minimum": 1 },
+                    "line_numbers": { "type": "boolean" }
                 },
                 "additionalProperties": false
             }),
@@ -103,7 +105,9 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                     "path": { "type": "string" },
                     "case_sensitive": { "type": "boolean" },
                     "regex": { "type": "boolean" },
-                    "max_matches": { "type": "integer", "minimum": 1 }
+                    "max_matches": { "type": "integer", "minimum": 1 },
+                    "context_lines": { "type": "integer", "minimum": 0, "maximum": 20 },
+                    "file_glob": { "type": "string" }
                 },
                 "additionalProperties": false
             }),
@@ -119,6 +123,68 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                 "properties": {
                     "path": { "type": "string" },
                     "content": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        routed_tool(
+            "workspace.edit_file",
+            "Atomically perform a targeted string replacement in a file inside the workspace sandbox with optional line range validation (requires approval)",
+            ToolSideEffect::WorkspaceWrite,
+            true,
+            json!({
+                "type": "object",
+                "required": ["path", "old_text", "new_text"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "old_text": { "type": "string" },
+                    "new_text": { "type": "string" },
+                    "start_line": { "type": "integer", "minimum": 1 },
+                    "end_line": { "type": "integer", "minimum": 1 },
+                    "replace_all": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        routed_tool(
+            "workspace.delete_file",
+            "Delete a regular file inside the workspace sandbox (requires approval)",
+            ToolSideEffect::WorkspaceWrite,
+            true,
+            json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        routed_tool(
+            "workspace.rename_path",
+            "Rename or move a file or directory inside the workspace sandbox (requires approval)",
+            ToolSideEffect::WorkspaceWrite,
+            true,
+            json!({
+                "type": "object",
+                "required": ["from", "to"],
+                "properties": {
+                    "from": { "type": "string" },
+                    "to": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        routed_tool(
+            "workspace.create_dir",
+            "Create a directory inside the workspace sandbox (requires approval)",
+            ToolSideEffect::WorkspaceWrite,
+            true,
+            json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string" }
                 },
                 "additionalProperties": false
             }),
@@ -244,7 +310,8 @@ pub fn execute_tool_request(
             let end_line = optional_positive_usize(input, "end_line")?;
             let offset_lines = optional_non_negative_usize(input, "offset_lines")?;
             let limit_lines = optional_positive_usize(input, "limit_lines")?;
-            if start_line.is_some()
+            let line_numbers = optional_bool(input, "line_numbers")?.unwrap_or(true);
+            let (req_start, req_end) = if start_line.is_some()
                 || end_line.is_some()
                 || offset_lines.is_some()
                 || limit_lines.is_some()
@@ -261,16 +328,14 @@ pub fn execute_tool_request(
                     }
                     (None, None) => None,
                 };
-                let read = sandbox
-                    .read_text_lines_bounded(&path, effective_start, effective_end, max_bytes)
-                    .map_err(workspace_to_agent_error)?;
-                serialize_tool_output(read)
+                (Some(effective_start), effective_end)
             } else {
-                let read = sandbox
-                    .read_text_bounded(&path, max_bytes)
-                    .map_err(workspace_to_agent_error)?;
-                serialize_tool_output(read)
-            }
+                (None, None)
+            };
+            let read = sandbox
+                .read_file_structured(&path, req_start, req_end, max_bytes, line_numbers)
+                .map_err(workspace_to_agent_error)?;
+            serialize_tool_output(read)
         }
         "workspace.list_dir" => {
             let path = optional_string(input, "path")?.unwrap_or_else(|| ".".to_owned());
@@ -301,15 +366,21 @@ pub fn execute_tool_request(
             let max_matches = optional_positive_usize(input, "max_matches")?
                 .unwrap_or(config.max_search_matches)
                 .min(config.max_search_matches);
+            let context_lines = optional_non_negative_usize(input, "context_lines")?
+                .unwrap_or(0)
+                .min(20);
+            let file_glob = optional_string(input, "file_glob")?;
             let result = sandbox
-                .search_text_with_options(
-                    path.as_deref(),
-                    &query,
+                .search_text_detailed(WorkspaceSearchOptions {
+                    path: path.as_deref(),
+                    query: &query,
                     case_sensitive,
                     use_regex,
                     max_matches,
-                    config.max_search_file_bytes,
-                )
+                    max_file_bytes: config.max_search_file_bytes,
+                    context_lines,
+                    file_glob: file_glob.as_deref(),
+                })
                 .map_err(workspace_to_agent_error)?;
             serialize_tool_output(result)
         }
@@ -321,6 +392,61 @@ pub fn execute_tool_request(
                 .write_atomic(&path, content.as_bytes())
                 .map_err(workspace_to_agent_error)?;
             serialize_tool_output(written)
+        }
+        "workspace.edit_file" => {
+            validate_write_approval(request)?;
+            let path = required_non_empty_string(input, "path")?;
+            let old_text = required_string_allow_empty(input, "old_text")?;
+            let new_text = required_string_allow_empty(input, "new_text")?;
+            let start_line = optional_positive_usize(input, "start_line")?;
+            let end_line = optional_positive_usize(input, "end_line")?;
+            let replace_all = optional_bool(input, "replace_all")?.unwrap_or(false);
+            let edited = sandbox
+                .edit_file(
+                    &path,
+                    &old_text,
+                    &new_text,
+                    start_line,
+                    end_line,
+                    replace_all,
+                )
+                .map_err(workspace_to_agent_error)?;
+            serialize_tool_output(edited)
+        }
+        "workspace.delete_file" => {
+            validate_write_approval(request)?;
+            let path = required_non_empty_string(input, "path")?;
+            let deleted = sandbox
+                .delete_file(&path)
+                .map_err(workspace_to_agent_error)?;
+            serialize_tool_output(deleted)
+        }
+        "workspace.rename_path" => {
+            validate_write_approval(request)?;
+            let from = required_non_empty_string(input, "from")?;
+            let to = required_non_empty_string(input, "to")?;
+            let renamed = sandbox
+                .rename_path(&from, &to)
+                .map_err(workspace_to_agent_error)?;
+            let to_rel = sandbox
+                .relative_path(&renamed)
+                .map_err(workspace_to_agent_error)?;
+            serialize_tool_output(WorkspaceRenameResult { from, to: to_rel })
+        }
+        "workspace.create_dir" => {
+            validate_write_approval(request)?;
+            let path = required_non_empty_string(input, "path")?;
+            let existed = sandbox.resolve_existing(&path).is_ok();
+            let created = sandbox
+                .create_dir(&path)
+                .map_err(workspace_to_agent_error)?;
+            let rel_path = sandbox
+                .relative_path(&created)
+                .map_err(workspace_to_agent_error)?;
+            serialize_tool_output(WorkspaceCreateDirResult {
+                path: rel_path,
+                created: !existed,
+            })
         }
         other => Err(AgentError::not_found(format!(
             "unknown workspace tool `{other}`"
@@ -361,12 +487,16 @@ fn validate_write_approval(execution: &AgentToolExecuteRequest) -> AgentResult<(
     if req.tool != execution.name || req.side_effect != ToolSideEffect::WorkspaceWrite {
         return Err(AgentError::new(
             "agent.approval.invalid_binding",
-            "approval request does not match workspace.write_file",
+            format!("approval request does not match {}", execution.name),
         ));
     }
-    if let Some(call_id) = execution.call_id.as_deref()
-        && (call_id.trim().is_empty() || req.action_id != call_id)
-    {
+    let Some(call_id) = execution.call_id.as_deref() else {
+        return Err(AgentError::new(
+            "agent.approval.invalid_binding",
+            "tool call_id is required to bind approval decision",
+        ));
+    };
+    if call_id.trim().is_empty() || req.action_id != call_id {
         return Err(AgentError::new(
             "agent.approval.invalid_binding",
             "approval action_id does not match tool call_id",

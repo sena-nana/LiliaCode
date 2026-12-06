@@ -20,7 +20,10 @@ use crate::subagent::{
 };
 use lilia_plugin_creator::USER_PLUGINS_HOST_PLUGIN_ID;
 use lilia_plugin_extensions::{SKILL_LOAD_TOOL_NAME, SKILLS_CONTEXT_PROVIDER_ID, SKILLS_PLUGIN_ID};
-use lilia_plugin_mcp::{PLUGIN_ID as MCP_PLUGIN_ID, TOOL_GET_PROMPT, TOOL_READ_RESOURCE};
+use lilia_plugin_mcp::{
+    PLUGIN_ID as MCP_PLUGIN_ID, TOOL_GET_PROMPT, TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES,
+    TOOL_READ_RESOURCE,
+};
 use lilia_plugin_web::{PLUGIN_ID as WEB_PLUGIN_ID, WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME};
 
 /// DeepSeek-Harness-aligned operational presets for LiliaCode.
@@ -351,9 +354,13 @@ impl LiliaProfileSpec {
                 "workspace.search_text".to_owned(),
             ],
             (_, false) => vec![
+                "workspace.create_dir".to_owned(),
+                "workspace.delete_file".to_owned(),
+                "workspace.edit_file".to_owned(),
                 "workspace.glob".to_owned(),
                 "workspace.list_dir".to_owned(),
                 "workspace.read_file".to_owned(),
+                "workspace.rename_path".to_owned(),
                 "workspace.search_text".to_owned(),
                 "workspace.write_file".to_owned(),
             ],
@@ -436,9 +443,11 @@ impl LiliaProfileSpec {
                 ]
             } else {
                 vec![
+                    "creator.delete_plugin".to_owned(),
                     "creator.inspect_runtime".to_owned(),
                     "creator.reload_plan".to_owned(),
                     "creator.scaffold_plugin".to_owned(),
+                    "creator.unload_plugin".to_owned(),
                     "creator.validate_plugin".to_owned(),
                 ]
             };
@@ -478,8 +487,12 @@ impl LiliaProfileSpec {
             });
         }
         if caps.enable_mcp {
-            let mut effective_mcp_tools =
-                vec![TOOL_READ_RESOURCE.to_owned(), TOOL_GET_PROMPT.to_owned()];
+            let mut effective_mcp_tools = vec![
+                TOOL_LIST_RESOURCES.to_owned(),
+                TOOL_LIST_PROMPTS.to_owned(),
+                TOOL_READ_RESOURCE.to_owned(),
+                TOOL_GET_PROMPT.to_owned(),
+            ];
             if !plan_mode {
                 effective_mcp_tools.extend(mcp_tools.iter().cloned());
             }

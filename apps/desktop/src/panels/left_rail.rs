@@ -15,10 +15,10 @@ use nana_ui::runtime::{
     SidebarRowState, SidebarRowTone, SidebarSection, Spinner, StableNodeId, Stack, Text,
     sidebar_row_tool_button, sidebar_section_tool_button,
 };
-use nana_ui::theme::{SpacingRole, SpacingStep, TypeRole, type_scale};
+use nana_ui::theme::{RadiusTier, SpacingRole, SpacingStep, TypeRole, space, type_scale};
 
 use crate::actions::ACTION_NEW_TASK;
-use crate::messages::{PendingConfirmAction, SettingsMsg, ShellMsg};
+use crate::messages::{ConversationMsg, PendingConfirmAction, SettingsMsg, ShellMsg};
 use crate::panels::settings::{settings_model, settings_section_from_tab_id, settings_state_for};
 use crate::store::{
     ConversationStoreStoreFields, ProjectRow, ProjectRowStoreFields, SettingsStoreStoreFields,
@@ -34,13 +34,6 @@ fn matches_search(haystack: &str, query: &str) -> bool {
         return true;
     }
     haystack.to_lowercase().contains(&trimmed.to_lowercase())
-}
-
-fn now_unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 pub(crate) fn format_relative_time_compact(updated_at_ms: i64, now_ms: i64) -> String {
@@ -808,6 +801,10 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                 let attention_id = task_id.clone();
                 let pinned_leading_id = task_id.clone();
                 let tone_attention_id = task_id.clone();
+                let stop_id = task_id.clone();
+                let stop_check_id = task_id.clone();
+                let unread_running_id = task_id.clone();
+                let unread_check_id = task_id.clone();
                 let pin_id = task_id.clone();
                 let pin_check_id = task_id.clone();
                 let archive_id = task_id.clone();
@@ -816,6 +813,8 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                 let delete_id = delete_id.clone();
 
                 let row_target = target_ids::task_target_id(&task_id);
+                let stop_target = target_ids::task_stop_target_id(&task_id);
+                let unread_target = target_ids::task_unread_dot_target_id(&task_id);
                 let menu_target = target_ids::task_menu_target_id(&task_id);
                 let pin_target = target_ids::task_pin_target_id(&task_id);
                 let archive_target = target_ids::task_archive_target_id(&task_id);
@@ -911,8 +910,11 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
 
                 let leading = dynamic(
                     move || {
-                        let is_running = (conv.is_generating().get()
-                            && conv.generating_task_id().get() == running_id)
+                        let is_running = conv
+                            .generating_task_ids()
+                            .get()
+                            .iter()
+                            .any(|id| id == &running_id)
                             || task_item.status().get() == "Running";
                         let needs_attention = (shell.active_task_id().get() == attention_id
                             && (!conv.approvals().is_empty()
@@ -950,6 +952,32 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                 let leading_slot =
                     widget(Stack::row(0.0).align(AlignSpec::Center).shrink(0.0)).children(leading);
 
+                let dot_base = Stack::row(0.0)
+                    .shrink(0.0)
+                    .surface(SemanticColorRole::Accent)
+                    .with_layout(|layout| {
+                        layout.width = Some(LengthSpec::Px(space::SM));
+                        layout.height = Some(LengthSpec::Px(space::SM));
+                    });
+                let dot_style = dot_base.node_style().radius(RadiusTier::Full);
+                let unread_dot = bind_target(
+                    widget(dot_base.style(dot_style)).visible(move || {
+                        let is_running = conv
+                            .generating_task_ids()
+                            .get()
+                            .iter()
+                            .any(|id| id == &unread_running_id)
+                            || task_item.status().get() == "Running";
+                        !is_running
+                            && conv
+                                .unread_task_ids()
+                                .get()
+                                .iter()
+                                .any(|id| id == &unread_check_id)
+                    }),
+                    unread_target,
+                );
+
                 let mut time_text = Text::new("")
                     .role(TypeRole::Hint)
                     .color(SemanticColorRole::Faint);
@@ -957,8 +985,43 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                 let trailing_time = widget(time_text)
                     .visible(move || task_item.updated_at_ms().get() > 0)
                     .value(move || {
-                        format_relative_time_compact(task_item.updated_at_ms().get(), now_unix_ms())
+                        format_relative_time_compact(
+                            task_item.updated_at_ms().get(),
+                            shell.now_unix_ms().get(),
+                        )
                     });
+
+                let trailing = widget(
+                    Stack::row(0.0)
+                        .gap_step(SpacingStep::Xxs)
+                        .align(AlignSpec::Center)
+                        .shrink(0.0),
+                )
+                .children((unread_dot, trailing_time));
+
+                let stop_btn = bind_target(
+                    widget(sidebar_row_tool_button(tabler::PLAYER_STOP, "停止该会话"))
+                        .visible(move || {
+                            conv.generating_task_ids()
+                                .get()
+                                .iter()
+                                .any(|id| id == &stop_check_id)
+                        })
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ConversationMsg::StopTaskGeneration(stop_id.clone()),
+                            ));
+                        }),
+                    stop_target,
+                );
+
+                let tools = widget(
+                    Stack::row(0.0)
+                        .gap_step(SpacingRole::IconTools)
+                        .align(AlignSpec::Center)
+                        .shrink(0.0),
+                )
+                .children((stop_btn, menu));
 
                 bind_target(
                     widget(
@@ -967,8 +1030,8 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                             .tools_rest(RowToolsRest::Yield),
                     )
                     .leading(leading_slot)
-                    .trailing(trailing_time)
-                    .tools(menu)
+                    .trailing(trailing)
+                    .tools(tools)
                     .bind(move |row| {
                         let next_title = task_item.title().get();
                         if !next_title.is_empty() && row.label.as_ref() != next_title {

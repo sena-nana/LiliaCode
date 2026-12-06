@@ -11,10 +11,10 @@ use nana_ui::runtime::view::{
     segmented, segmented_option, signal, status_badge, text, theme_signal, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, FileTab, FileTabEvent, LengthSpec, PathText,
-    SegmentedOptionChosen, SemanticColorRole, Stack, StatusTone, TerminalCell, TerminalCursor,
-    TerminalCursorShape, TerminalEvent, TerminalPosition, TerminalScreen, TerminalView, Text,
-    Toolbar, WhiteSpaceSpec,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, FileTab, FileTabEvent,
+    LengthSpec, PathText, PopoverPlacement, SegmentedOptionChosen, SemanticColorRole, Stack,
+    StatusTone, TerminalCell, TerminalCursor, TerminalCursorShape, TerminalEvent, TerminalPosition,
+    TerminalScreen, TerminalView, Text, Toolbar, WhiteSpaceSpec,
 };
 use nana_ui::theme::{
     CompiledTheme, HAIRLINE, RadiusTier, SpacingStep, TextWeight, ThemeAppearance, TypeRole,
@@ -26,7 +26,7 @@ use crate::store::{
     PtyTabRowStoreFields, ShellStoreStoreFields, TerminalRecordRowStoreFields,
     ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
 };
-use crate::target_ids::{self, bind_target};
+use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
 const TERMINAL_PANE_MIN_HEIGHT_PX: f32 = 220.0;
 
@@ -234,6 +234,20 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     ),
                     bind_target(
                         widget(
+                            Button::new("粘贴")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small)
+                                .icon(tabler::CLIPBOARD),
+                        )
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                TerminalBrowserMsg::PtyPasteClipboard,
+                            ));
+                        }),
+                        target_ids::TERMINAL_CMD_PASTE,
+                    ),
+                    bind_target(
+                        widget(
                             Button::new("Ctrl+C")
                                 .kind(ButtonKind::Subtle)
                                 .size(ControlSize::Small),
@@ -249,22 +263,88 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
             },
         ),
         when(
-            move || tools.terminal_subtab().get() != "agent" && !tools.pty_tabs().is_empty(),
-            || {
-                bind_target(
-                    widget(
-                        Button::new("新建终端")
-                            .kind(ButtonKind::Subtle)
-                            .size(ControlSize::Small)
-                            .icon(tabler::PLUS),
-                    )
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            TerminalBrowserMsg::PtySpawnTab,
-                        ));
-                    }),
-                    target_ids::TERMINAL_NEW_TAB,
+            move || tools.terminal_subtab().get() != "agent",
+            move || {
+                widget(
+                    Stack::row(0.0)
+                        .gap_step(SpacingStep::Xxs)
+                        .align(AlignSpec::Center)
+                        .shrink(0.0),
                 )
+                .children((
+                    when(
+                        move || !tools.pty_tabs().is_empty(),
+                        || {
+                            bind_target(
+                                widget(
+                                    Button::new("新建终端")
+                                        .kind(ButtonKind::Subtle)
+                                        .size(ControlSize::Small)
+                                        .icon(tabler::PLUS),
+                                )
+                                .on_cx(|_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(
+                                        crate::messages::DesktopMessage::from(
+                                            TerminalBrowserMsg::PtySpawnTab,
+                                        ),
+                                    );
+                                }),
+                                target_ids::TERMINAL_NEW_TAB,
+                            )
+                        },
+                    ),
+                    bind_target(
+                        widget(
+                            ActionMenu::new()
+                                .trigger_tool(tabler::TERMINAL_2, "Shell", ButtonKind::Subtle)
+                                .accessible_name("选择 Shell 新建终端")
+                                .placement(PopoverPlacement::Bottom),
+                        )
+                        .children((
+                            widget(
+                                ActionMenuItem::new("系统默认 Shell").leading(tabler::TERMINAL_2),
+                            )
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    TerminalBrowserMsg::PtySpawnTabWithShell(None),
+                                ));
+                            }),
+                            dynamic(
+                                move || tools.available_shells().get(),
+                                move |shells| {
+                                    shells
+                                        .iter()
+                                        .map(|(program, label)| {
+                                            let program_val = program.clone();
+                                            let target_id = format!(
+                                                "{}{}",
+                                                target_ids::TERMINAL_SHELL_PREFIX,
+                                                program
+                                            );
+                                            bind_target_dynamic(
+                                                widget(
+                                                    ActionMenuItem::new(label.clone())
+                                                        .leading(tabler::TERMINAL),
+                                                )
+                                                .on_cx(move |_, _: &Activate, cx| {
+                                                    cx.dispatch_program_all(
+                                                        crate::messages::DesktopMessage::from(
+                                                            TerminalBrowserMsg::PtySpawnTabWithShell(
+                                                                Some(program_val.clone()),
+                                                            ),
+                                                        ),
+                                                    );
+                                                }),
+                                                target_id,
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                },
+                            ),
+                        )),
+                        target_ids::TERMINAL_SHELL_MENU,
+                    ),
+                ))
             },
         ),
         when(

@@ -11,7 +11,7 @@ use std::time::Duration;
 use lilia_harness::{
     LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaProfileSpec, LiliaProviderConfig,
     SubAgentRunStatus, SubagentExecutionMode, SubagentSpawnRequest, SubagentTaskSpec,
-    TOOL_GET_PROMPT, TOOL_READ_RESOURCE,
+    TOOL_GET_PROMPT, TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE,
 };
 use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
@@ -753,7 +753,7 @@ fn p2_workspace_file_ops_mcp_allowlist_browser_and_remote_hmac() {
     let home = tempfile::tempdir().expect("temp home");
     let workspace = tempfile::tempdir().expect("temp workspace");
 
-    // 1. MCP read_resource & get_prompt wired into mode profiles whenever enable_mcp is true
+    // 1. MCP list_resources/list_prompts/read_resource/get_prompt, workspace file ops, and creator unload/delete allowlists
     for mode in [LiliaMode::Standard, LiliaMode::Code, LiliaMode::Creator] {
         let spec = LiliaProfileSpec::default_for_mode(mode);
         for plan_mode in [false, true] {
@@ -766,15 +766,52 @@ fn p2_workspace_file_ops_mcp_allowlist_browser_and_remote_hmac() {
                 .flat_map(|p| p.tools.iter().map(String::as_str))
                 .filter(|t| t.starts_with("mcp."))
                 .collect();
-            assert!(
-                mcp_tools.contains(&TOOL_READ_RESOURCE),
-                "{mode:?} (plan={plan_mode}) missing {TOOL_READ_RESOURCE}: {mcp_tools:?}"
-            );
-            assert!(
-                mcp_tools.contains(&TOOL_GET_PROMPT),
-                "{mode:?} (plan={plan_mode}) missing {TOOL_GET_PROMPT}: {mcp_tools:?}"
-            );
+            for expected_mcp in [
+                TOOL_LIST_RESOURCES,
+                TOOL_LIST_PROMPTS,
+                TOOL_READ_RESOURCE,
+                TOOL_GET_PROMPT,
+            ] {
+                assert!(
+                    mcp_tools.contains(&expected_mcp),
+                    "{mode:?} (plan={plan_mode}) missing {expected_mcp}: {mcp_tools:?}"
+                );
+            }
+
+            let ws_tools: Vec<&str> = compiled
+                .plugins
+                .iter()
+                .filter(|p| p.plugin_id == "lilia.plugin.workspace")
+                .flat_map(|p| p.tools.iter().map(String::as_str))
+                .collect();
+            for expected_ws in [
+                "workspace.edit_file",
+                "workspace.delete_file",
+                "workspace.rename_path",
+                "workspace.create_dir",
+            ] {
+                assert_eq!(
+                    ws_tools.contains(&expected_ws),
+                    !plan_mode,
+                    "{mode:?} (plan={plan_mode}) workspace tool `{expected_ws}` mismatch: {ws_tools:?}"
+                );
+            }
         }
+    }
+    let creator_compiled = LiliaProfileSpec::default_for_mode(LiliaMode::Creator)
+        .compile_agent_profile_with_dynamic_tools(false, &[], &[])
+        .expect("creator profile");
+    let creator_tools: Vec<&str> = creator_compiled
+        .plugins
+        .iter()
+        .filter(|p| p.plugin_id == "lilia.plugin.creator")
+        .flat_map(|p| p.tools.iter().map(String::as_str))
+        .collect();
+    for expected_creator in ["creator.unload_plugin", "creator.delete_plugin"] {
+        assert!(
+            creator_tools.contains(&expected_creator),
+            "Creator normal mode missing {expected_creator}: {creator_tools:?}"
+        );
     }
     let minimal = LiliaProfileSpec::default_for_mode(LiliaMode::Minimal)
         .compile_agent_profile()
@@ -784,7 +821,12 @@ fn p2_workspace_file_ops_mcp_allowlist_browser_and_remote_hmac() {
             .plugins
             .iter()
             .flat_map(|p| p.tools.iter())
-            .any(|t| t == TOOL_READ_RESOURCE || t == TOOL_GET_PROMPT)
+            .any(|t| {
+                matches!(
+                    t.as_str(),
+                    TOOL_LIST_RESOURCES | TOOL_LIST_PROMPTS | TOOL_READ_RESOURCE | TOOL_GET_PROMPT
+                )
+            })
     );
 
     // 2. Workspace create_dir / rename_path / delete_dir on both runtime and turn_executor

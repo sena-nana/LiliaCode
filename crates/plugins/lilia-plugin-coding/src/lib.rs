@@ -18,16 +18,20 @@ pub use diff::{
     render_single_hunk_patch,
 };
 pub use git::{
-    DEFAULT_MAX_DIFF_BYTES, DEFAULT_MAX_GIT_OUTPUT_BYTES, GitBranchInfo, GitCommitResult,
-    GitDiffResult, GitStatusSnapshot, GitWorktreeCreated, WorktreeInfo, git_checkout_branch,
-    git_commit, git_diff, git_diff_bounded, git_diff_staged, git_diff_unstaged, git_discard_file,
-    git_list_branches, git_revert_hunk, git_stage_all, git_stage_file, git_stage_hunk, git_status,
-    git_unstage_all, git_unstage_file, git_unstage_hunk, git_worktree_add, git_worktree_list,
-    git_worktree_remove,
+    DEFAULT_GIT_NETWORK_TIMEOUT_MS, DEFAULT_GIT_TIMEOUT_MS, DEFAULT_MAX_DIFF_BYTES,
+    DEFAULT_MAX_GIT_OUTPUT_BYTES, GitBranchInfo, GitCommitResult, GitDiffResult, GitLogEntry,
+    GitStashEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, WorktreeInfo,
+    git_checkout_branch, git_commit, git_diff, git_diff_bounded, git_diff_staged,
+    git_diff_unstaged, git_discard_file, git_fetch, git_list_branches, git_log, git_pull, git_push,
+    git_revert_hunk, git_stage_all, git_stage_file, git_stage_hunk, git_stash_list, git_stash_pop,
+    git_stash_push, git_status, git_unstage_all, git_unstage_file, git_unstage_hunk,
+    git_worktree_add, git_worktree_add_under, git_worktree_list, git_worktree_remove,
+    git_worktree_remove_under,
 };
 pub use index::{
-    CodeIndexResult, DEFAULT_MAX_INDEX_FILE_BYTES, DEFAULT_MAX_INDEX_RESULTS, SymbolEntry,
-    SymbolKind, index_symbols, index_symbols_bounded,
+    CodeIndexResult, DEFAULT_MAX_INDEX_FILE_BYTES, DEFAULT_MAX_INDEX_RESULTS, IndexCacheStats,
+    SymbolEntry, SymbolIndexCache, SymbolKind, global_index_cache_stats, index_symbols,
+    index_symbols_bounded, index_symbols_with_cache,
 };
 pub use lsp::{
     DEFAULT_LSP_TIMEOUT_MS, LSP_CONFIG_FILE_NAME, LspClient, LspConfigStore, LspDiagnostic,
@@ -422,10 +426,28 @@ new file mode 100644
 
         let wt_parent = tempdir().expect("worktree parent tempdir");
 
-        // 1. Detached HEAD worktree
+        // Arbitrary out-of-root escape without approved worktree root is rejected.
+        let escape_err =
+            git_worktree_add(&sandbox, &wt_parent.path().join("arbitrary-escape"), None)
+                .unwrap_err();
+        assert!(matches!(
+            escape_err,
+            CodingError::Workspace(WorkspaceError::PathEscape { .. })
+        ));
+        let rel_escape = git_worktree_add(&sandbox, Path::new("../outside-wt"), None).unwrap_err();
+        assert!(matches!(
+            rel_escape,
+            CodingError::Workspace(WorkspaceError::PathEscape { .. })
+        ));
+
+        // 1. Detached HEAD worktree under explicit approved root
         let detached_dir = wt_parent.path().join("wt-detached");
-        let created = git_worktree_add(&sandbox, &detached_dir, None).expect("add detached wt");
-        assert_eq!(created.path, detached_dir);
+        let created = git_worktree_add_under(&sandbox, wt_parent.path(), &detached_dir, None)
+            .expect("add detached wt");
+        assert_eq!(
+            std::fs::canonicalize(&created.path).unwrap(),
+            std::fs::canonicalize(&detached_dir).unwrap()
+        );
         assert!(created.branch.is_none());
         assert!(!created.head_commit.is_empty());
         assert!(detached_dir.join("src/lib.rs").is_file());
@@ -459,8 +481,10 @@ new file mode 100644
         assert!(!detached_dir.exists());
         assert_eq!(git_worktree_list(&sandbox).expect("list 1").len(), 1);
 
-        // 2. Named-branch worktree (clean remove with force = false)
-        let branch_dir = wt_parent.path().join("wt-branch");
+        // 2. Named-branch worktree under `worktrees/` dir (clean remove with force = false)
+        let worktrees_dir = wt_parent.path().join("worktrees");
+        fs::create_dir_all(&worktrees_dir).expect("create worktrees dir");
+        let branch_dir = worktrees_dir.join("wt-branch");
         let created_branch = git_worktree_add(&sandbox, &branch_dir, Some("feat/subagent-iso"))
             .expect("add branch wt");
         assert_eq!(created_branch.branch.as_deref(), Some("feat/subagent-iso"));
@@ -1334,7 +1358,171 @@ pub async fn start_engine() {}
         lsp_manager
             .notify_document_saved(&sandbox, "src/main.rs")
             .expect("didSave succeeds");
+        assert!(
+            lsp_manager
+                .close_document(&sandbox, "src/main.rs")
+                .expect("didClose succeeds")
+        );
+        assert!(
+            !lsp_manager
+                .close_document(&sandbox, "src/main.rs")
+                .expect("closing already-closed doc returns false")
+        );
+
+        // 6. Cold-start workDoneProgress / $/progress delays diagnostics past 1200ms without returning empty
+        fs::write(workspace.path().join("src/slow.rs"), "pub fn slow() {}\n").unwrap();
+        let slow_diags = lsp_manager
+            .diagnostics(&sandbox, Some("src/slow.rs"))
+            .expect("slow diagnostics waits for $/progress end");
+        assert_eq!(slow_diags.len(), 1);
+        assert_eq!(slow_diags[0].path.as_deref(), Some("src/slow.rs"));
+        assert_eq!(
+            slow_diags[0].diagnostics[0].message,
+            "cold-start indexing diagnostic"
+        );
+
         lsp_manager.shutdown_all();
+    }
+
+    #[test]
+    fn git_log_stash_and_remote_fetch_pull_push_work_against_local_bare_repo() {
+        let remote_dir = tempdir().expect("remote bare tempdir");
+        assert!(
+            Command::new("git")
+                .args(["init", "--bare"])
+                .current_dir(remote_dir.path())
+                .status()
+                .expect("git init --bare")
+                .success()
+        );
+
+        let repo_a = tempdir().expect("repo_a tempdir");
+        init_temp_git_repo(repo_a.path());
+        let remote_url = remote_dir.path().to_string_lossy().into_owned();
+        assert!(
+            Command::new("git")
+                .args(["remote", "add", "origin", &remote_url])
+                .current_dir(repo_a.path())
+                .status()
+                .expect("git remote add")
+                .success()
+        );
+
+        let sandbox_a = WorkspaceSandbox::new(repo_a.path()).expect("sandbox_a");
+        let status_a = git_status(&sandbox_a).expect("status_a");
+        let branch = status_a.branch.clone().expect("branch name");
+
+        // Stash push, list, pop
+        fs::write(repo_a.path().join("src/lib.rs"), "pub fn stashed() {}\n").expect("modify");
+        let stashed_status =
+            git_stash_push(&sandbox_a, Some("wip change"), false).expect("stash push");
+        assert!(stashed_status.unstaged.is_empty());
+        let stashes = git_stash_list(&sandbox_a).expect("stash list");
+        assert_eq!(stashes.len(), 1);
+        assert_eq!(stashes[0].index, 0);
+        assert!(stashes[0].message.contains("wip change"));
+
+        let popped_status = git_stash_pop(&sandbox_a, Some(0)).expect("stash pop");
+        assert_eq!(popped_status.unstaged, vec!["src/lib.rs"]);
+        assert!(
+            git_stash_list(&sandbox_a)
+                .expect("stash list empty")
+                .is_empty()
+        );
+
+        // Commit and push to bare remote
+        git_stage_all(&sandbox_a).expect("stage");
+        git_commit(&sandbox_a, "feat: add stashed fn").expect("commit");
+        let log_entries = git_log(&sandbox_a, 5, None).expect("git_log");
+        assert_eq!(log_entries.len(), 2);
+        assert_eq!(log_entries[0].subject, "feat: add stashed fn");
+
+        let pushed = git_push(&sandbox_a, Some("origin"), Some(&branch), true).expect("git_push");
+        assert_eq!(pushed.operation, "push");
+
+        // Clone into repo_b, make commit in repo_a, fetch & pull in repo_b
+        let repo_b = tempdir().expect("repo_b tempdir");
+        assert!(
+            Command::new("git")
+                .args(["clone", &remote_url, "."])
+                .current_dir(repo_b.path())
+                .status()
+                .expect("git clone")
+                .success()
+        );
+        let sandbox_b = WorkspaceSandbox::new(repo_b.path()).expect("sandbox_b");
+
+        fs::write(repo_a.path().join("src/lib.rs"), "pub fn pulled() {}\n").expect("modify a");
+        git_stage_all(&sandbox_a).expect("stage a");
+        git_commit(&sandbox_a, "feat: update for pull").expect("commit a");
+        git_push(&sandbox_a, Some("origin"), Some(&branch), false).expect("push a2");
+
+        let fetched = git_fetch(&sandbox_b, Some("origin"), true).expect("git_fetch");
+        assert_eq!(fetched.operation, "fetch");
+        let pulled = git_pull(&sandbox_b, Some("origin"), Some(&branch), false).expect("git_pull");
+        assert_eq!(pulled.operation, "pull");
+        assert_eq!(
+            fs::read_to_string(repo_b.path().join("src/lib.rs"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "pub fn pulled() {}\n"
+        );
+    }
+
+    #[test]
+    fn code_index_respects_gitignore_and_caches_incrementally() {
+        let root = tempdir().expect("index tempdir");
+        fs::create_dir_all(root.path().join("src")).expect("create src");
+        fs::create_dir_all(root.path().join("ignored_gen")).expect("create ignored_gen");
+        fs::write(root.path().join(".gitignore"), "ignored_gen/\n*.skip.rs\n")
+            .expect("write gitignore");
+        fs::write(root.path().join("src/lib.rs"), "pub fn cached_fn() {}\n").expect("write lib");
+        fs::write(
+            root.path().join("src/skip.skip.rs"),
+            "pub fn skipped_by_glob() {}\n",
+        )
+        .expect("write skip.skip.rs");
+        fs::write(
+            root.path().join("ignored_gen/gen.rs"),
+            "pub fn ignored_dir_fn() {}\n",
+        )
+        .expect("write ignored_gen");
+
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+        let mut cache = SymbolIndexCache::new();
+
+        // First pass: cache miss
+        let res1 = index_symbols_with_cache(&sandbox, None, None, 50, 1024 * 1024, &mut cache)
+            .expect("index 1");
+        assert_eq!(res1.symbols.len(), 1);
+        assert_eq!(res1.symbols[0].name, "cached_fn");
+        assert_eq!(cache.stats().misses, 1);
+        assert_eq!(cache.stats().mtime_hits, 0);
+
+        // Second pass without edits: mtime hit
+        let res2 = index_symbols_with_cache(&sandbox, None, None, 50, 1024 * 1024, &mut cache)
+            .expect("index 2");
+        assert_eq!(res2.symbols, res1.symbols);
+        assert_eq!(cache.stats().mtime_hits, 1);
+
+        // Rewrite identical bytes after brief sleep to bump mtime: content hash hit
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(root.path().join("src/lib.rs"), "pub fn cached_fn() {}\n").expect("touch same");
+        let res3 = index_symbols_with_cache(&sandbox, None, None, 50, 1024 * 1024, &mut cache)
+            .expect("index 3");
+        assert_eq!(res3.symbols, res1.symbols);
+        assert!(cache.stats().hash_hits >= 1 || cache.stats().mtime_hits >= 2);
+
+        // Modify content: cache invalidates and picks up new symbol
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(
+            root.path().join("src/lib.rs"),
+            "pub fn cached_fn() {}\npub fn updated_fn() {}\n",
+        )
+        .expect("modify content");
+        let res4 = index_symbols_with_cache(&sandbox, None, None, 50, 1024 * 1024, &mut cache)
+            .expect("index 4");
+        assert!(res4.symbols.iter().any(|s| s.name == "updated_fn"));
     }
 
     fn compile_stdio_lsp_fixture(dir: &Path) -> PathBuf {
@@ -1411,10 +1599,22 @@ fn main() {
         } else if msg.contains("\"method\":\"textDocument/didOpen\"") || msg.contains("\"method\":\"textDocument/didChange\"") {
             if let Some(uri) = extract_str(&msg, "uri") {
                 last_uri = uri.clone();
-                write_frame(&mut stdout, &format!(
-                    "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{uri}\",\"diagnostics\":[{{\"range\":{{\"start\":{{\"line\":1,\"character\":16}},\"end\":{{\"line\":1,\"character\":17}}}},\"severity\":2,\"source\":\"fixture-lsp\",\"code\":\"unused\",\"message\":\"unused binding detected by fixture LSP\"}}]}}}}"
-                ));
+                if uri.ends_with("slow.rs") {
+                    write_frame(&mut stdout, "{\"jsonrpc\":\"2.0\",\"id\":9001,\"method\":\"window/workDoneProgress/create\",\"params\":{\"token\":\"idx-1\"}}");
+                    write_frame(&mut stdout, "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":\"idx-1\",\"value\":{\"kind\":\"begin\",\"title\":\"Indexing\"}}}");
+                    std::thread::sleep(std::time::Duration::from_millis(1450));
+                    write_frame(&mut stdout, "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":\"idx-1\",\"value\":{\"kind\":\"end\"}}}");
+                    write_frame(&mut stdout, &format!(
+                        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{uri}\",\"diagnostics\":[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":0,\"character\":3}}}},\"severity\":2,\"source\":\"fixture-lsp\",\"code\":\"cold\",\"message\":\"cold-start indexing diagnostic\"}}]}}}}"
+                    ));
+                } else {
+                    write_frame(&mut stdout, &format!(
+                        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{uri}\",\"diagnostics\":[{{\"range\":{{\"start\":{{\"line\":1,\"character\":16}},\"end\":{{\"line\":1,\"character\":17}}}},\"severity\":2,\"source\":\"fixture-lsp\",\"code\":\"unused\",\"message\":\"unused binding detected by fixture LSP\"}}]}}}}"
+                    ));
+                }
             }
+        } else if msg.contains("\"method\":\"textDocument/didClose\"") {
+            // Acknowledge cleanly without crashing.
         } else if msg.contains("\"method\":\"textDocument/definition\"") {
             if let Some(id) = extract_id(&msg) {
                 let uri = extract_str(&msg, "uri").unwrap_or_else(|| last_uri.clone());

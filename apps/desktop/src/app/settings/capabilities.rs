@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use lilia_harness::{
@@ -250,6 +252,117 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
+    pub fn unload_plugin_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        plugin_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let trimmed = plugin_id.trim().to_owned();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                let res = guard
+                    .unload_user_plugin(&trimmed)
+                    .map_err(|err| err.to_string());
+                let introspection = guard.inspect_runtime().ok();
+                drop(guard);
+                let msg = match res {
+                    Ok(receipt) => SettingsMsg::PluginOperationCompleted {
+                        toast_tone: "info",
+                        toast_msg: if receipt.removed_tools.is_empty() {
+                            format!("已停用扩展 `{trimmed}`")
+                        } else {
+                            format!(
+                                "已停用扩展 `{trimmed}`（移除 {} 个工具）",
+                                receipt.removed_tools.len()
+                            )
+                        },
+                        introspection,
+                        error: None,
+                    },
+                    Err(err) => SettingsMsg::PluginOperationCompleted {
+                        toast_tone: "error",
+                        toast_msg: String::new(),
+                        introspection,
+                        error: Some(err),
+                    },
+                };
+                dispatch_ctx.dispatch(msg.into());
+            });
+            return Ok(());
+        }
+        let receipt = self.harness_read().unload_user_plugin(&trimmed)?;
+        self.sync_runtime_introspection(store)?;
+        let toast = if receipt.removed_tools.is_empty() {
+            format!("已停用扩展 `{trimmed}`")
+        } else {
+            format!(
+                "已停用扩展 `{trimmed}`（移除 {} 个工具）",
+                receipt.removed_tools.len()
+            )
+        };
+        self.show_toast(store, "info", toast);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn delete_plugin_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        plugin_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let trimmed = plugin_id.trim().to_owned();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                let res = guard
+                    .delete_user_plugin(&trimmed)
+                    .map_err(|err| err.to_string());
+                let introspection = guard.inspect_runtime().ok();
+                drop(guard);
+                let msg = match res {
+                    Ok(_) => SettingsMsg::PluginOperationCompleted {
+                        toast_tone: "info",
+                        toast_msg: format!("已删除扩展 `{trimmed}`"),
+                        introspection,
+                        error: None,
+                    },
+                    Err(err) => SettingsMsg::PluginOperationCompleted {
+                        toast_tone: "error",
+                        toast_msg: String::new(),
+                        introspection,
+                        error: Some(err),
+                    },
+                };
+                dispatch_ctx.dispatch(msg.into());
+            });
+            return Ok(());
+        }
+        self.harness_read().delete_user_plugin(&trimmed)?;
+        self.sync_runtime_introspection(store)?;
+        self.show_toast(store, "info", format!("已删除扩展 `{trimmed}`"));
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
     pub(in crate::app) fn load_mcp_server_rows(&self) -> Vec<McpServerRow> {
         let guard = self.harness_read();
         collect_mcp_server_rows(&guard)
@@ -266,7 +379,7 @@ impl LiliaDesktopApp {
                 event: rule.event.as_str().to_owned(),
                 matcher: rule.matcher.unwrap_or_else(|| String::from("*")),
                 command: rule.command,
-                args_text: rule.args.join(" "),
+                args_text: format_shell_args(&rule.args),
                 enabled: rule.enabled,
                 scope: match rule.scope {
                     HookScope::Global => String::from("global"),
@@ -309,11 +422,15 @@ impl LiliaDesktopApp {
         settings
             .draft_mcp_editing_scope()
             .set(String::from("global"));
+        settings.draft_mcp_scope().set(String::from("global"));
         settings.draft_mcp_enabled().set(true);
         settings.draft_mcp_name().set(String::new());
         settings.draft_mcp_transport().set(String::from("stdio"));
         settings.draft_mcp_command().set(String::new());
         settings.draft_mcp_args().set(String::new());
+        settings.draft_mcp_cwd().set(String::new());
+        settings.draft_mcp_env().set(String::new());
+        settings.draft_mcp_headers().set(String::new());
         settings.draft_mcp_url().set(String::new());
         settings.draft_mcp_auth_token().set(String::new());
         settings.draft_mcp_requires_approval().set(true);
@@ -341,12 +458,16 @@ impl LiliaDesktopApp {
         let transport = settings.draft_mcp_transport().get_untracked();
         let command = settings.draft_mcp_command().get_untracked();
         let args_text = settings.draft_mcp_args().get_untracked();
+        let cwd_text = settings.draft_mcp_cwd().get_untracked();
+        let env_text = settings.draft_mcp_env().get_untracked();
+        let headers_text = settings.draft_mcp_headers().get_untracked();
         let url = settings.draft_mcp_url().get_untracked();
         let token = settings.draft_mcp_auth_token().get_untracked();
         let requires_approval = settings.draft_mcp_requires_approval().get_untracked();
 
-        let is_http = transport.eq_ignore_ascii_case("http");
-        if is_http {
+        let is_sse = transport.eq_ignore_ascii_case("sse");
+        let is_remote = is_sse || transport.eq_ignore_ascii_case("http");
+        if is_remote {
             let trimmed_url = url.trim();
             if !(trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://")) {
                 return Err(DesktopError::Harness(HarnessError::Agent(String::from(
@@ -362,11 +483,8 @@ impl LiliaDesktopApp {
         let editing_name = settings.draft_mcp_editing_name().get_untracked();
         let editing_trimmed = editing_name.trim();
         let is_editing = !editing_trimmed.is_empty();
-        let target_scope = if is_editing {
-            parse_mcp_scope(&settings.draft_mcp_editing_scope().get_untracked())
-        } else {
-            McpConfigScope::Global
-        };
+        let old_scope = parse_mcp_scope(&settings.draft_mcp_editing_scope().get_untracked());
+        let target_scope = parse_mcp_scope(&settings.draft_mcp_scope().get_untracked());
         let preserved_enabled = if is_editing {
             settings.draft_mcp_enabled().get_untracked()
         } else {
@@ -378,6 +496,11 @@ impl LiliaDesktopApp {
             trimmed_name
         };
 
+        let parsed_args = parse_shell_args(&args_text);
+        let parsed_cwd = (!cwd_text.trim().is_empty()).then(|| PathBuf::from(cwd_text.trim()));
+        let parsed_env = parse_kv_lines(&env_text, '=');
+        let parsed_headers = parse_kv_lines(&headers_text, ':');
+
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             let harness = self.harness_arc();
             let trimmed_name_owned = trimmed_name.to_owned();
@@ -385,21 +508,24 @@ impl LiliaDesktopApp {
             let editing_trimmed_owned = editing_trimmed.to_owned();
             let url_owned = url.trim().to_owned();
             let command_owned = command.trim().to_owned();
-            let args_owned: Vec<String> = args_text.split_whitespace().map(str::to_owned).collect();
             let token_owned = (!token.trim().is_empty()).then_some(token);
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
                 guard.set_active_workspace_root(workspace);
                 let existing = guard.list_mcp_server_configs().ok().and_then(|list| {
                     list.into_iter()
-                        .find(|s| s.scope == target_scope && s.name == lookup_name_owned)
+                        .find(|s| s.scope == old_scope && s.name == lookup_name_owned)
                 });
                 let mut cfg = build_mcp_server_config(
-                    is_http,
+                    is_remote,
+                    is_sse,
                     &trimmed_name_owned,
                     &url_owned,
                     &command_owned,
-                    args_owned,
+                    parsed_args,
+                    parsed_cwd,
+                    parsed_env,
+                    parsed_headers,
                     existing.as_ref(),
                 );
                 cfg.enabled = preserved_enabled;
@@ -407,8 +533,11 @@ impl LiliaDesktopApp {
                 cfg.scope = target_scope;
                 let res =
                     guard.upsert_mcp_server_with_auth(target_scope, cfg, token_owned.as_deref());
-                if res.is_ok() && is_editing && editing_trimmed_owned != trimmed_name_owned {
-                    let _ = guard.remove_mcp_server(target_scope, &editing_trimmed_owned);
+                if res.is_ok()
+                    && is_editing
+                    && (editing_trimmed_owned != trimmed_name_owned || old_scope != target_scope)
+                {
+                    let _ = guard.remove_mcp_server(old_scope, &editing_trimmed_owned);
                 }
                 let rows = collect_mcp_server_rows(&guard);
                 drop(guard);
@@ -436,16 +565,19 @@ impl LiliaDesktopApp {
         guard.set_active_workspace_root(workspace);
         let existing = guard.list_mcp_server_configs().ok().and_then(|list| {
             list.into_iter()
-                .find(|s| s.scope == target_scope && s.name == lookup_name)
+                .find(|s| s.scope == old_scope && s.name == lookup_name)
         });
 
-        let args: Vec<String> = args_text.split_whitespace().map(str::to_owned).collect();
         let mut cfg = build_mcp_server_config(
-            is_http,
+            is_remote,
+            is_sse,
             trimmed_name,
             url.trim(),
             command.trim(),
-            args,
+            parsed_args,
+            parsed_cwd,
+            parsed_env,
+            parsed_headers,
             existing.as_ref(),
         );
         cfg.enabled = preserved_enabled;
@@ -457,8 +589,8 @@ impl LiliaDesktopApp {
             cfg,
             (!token.trim().is_empty()).then_some(token.as_str()),
         )?;
-        if is_editing && editing_trimmed != trimmed_name {
-            let _ = guard.remove_mcp_server(target_scope, editing_trimmed);
+        if is_editing && (editing_trimmed != trimmed_name || old_scope != target_scope) {
+            let _ = guard.remove_mcp_server(old_scope, editing_trimmed);
         }
         drop(guard);
 
@@ -500,8 +632,18 @@ impl LiliaDesktopApp {
             .into_iter()
             .find(|row| row.name == name && (scope.is_empty() || row.scope == scope))
         {
+            let target_scope = parse_mcp_scope(&found.scope);
+            let full_cfg = self
+                .harness_read()
+                .list_mcp_server_configs()
+                .ok()
+                .and_then(|list| {
+                    list.into_iter()
+                        .find(|s| s.name == found.name && s.scope == target_scope)
+                });
             settings.draft_mcp_editing_name().set(found.name.clone());
-            settings.draft_mcp_editing_scope().set(found.scope);
+            settings.draft_mcp_editing_scope().set(found.scope.clone());
+            settings.draft_mcp_scope().set(found.scope);
             settings.draft_mcp_enabled().set(found.enabled);
             settings.draft_mcp_name().set(found.name);
             settings.draft_mcp_transport().set(found.transport);
@@ -512,6 +654,28 @@ impl LiliaDesktopApp {
             settings
                 .draft_mcp_requires_approval()
                 .set(found.requires_approval);
+            match full_cfg.map(|c| c.transport) {
+                Some(McpTransportConfig::Stdio { cwd, env, .. }) => {
+                    settings.draft_mcp_cwd().set(
+                        cwd.map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    );
+                    settings.draft_mcp_env().set(format_kv_lines(&env, '='));
+                    settings.draft_mcp_headers().set(String::new());
+                }
+                Some(McpTransportConfig::Http { headers, .. }) => {
+                    settings.draft_mcp_cwd().set(String::new());
+                    settings.draft_mcp_env().set(String::new());
+                    settings
+                        .draft_mcp_headers()
+                        .set(format_kv_lines(&headers, ':'));
+                }
+                None => {
+                    settings.draft_mcp_cwd().set(String::new());
+                    settings.draft_mcp_env().set(String::new());
+                    settings.draft_mcp_headers().set(String::new());
+                }
+            }
             cx.flush_reactive()?;
         }
         Ok(())
@@ -695,6 +859,7 @@ impl LiliaDesktopApp {
         let event_enum = match event.trim() {
             "PreToolUse" | "pre_tool_use" => HookEvent::PreToolUse,
             "PostToolUse" | "post_tool_use" => HookEvent::PostToolUse,
+            "PostToolUseFailure" | "post_tool_use_failure" => HookEvent::PostToolUseFailure,
             "SessionStart" | "session_start" => HookEvent::SessionStart,
             "TurnEnd" | "turn_end" => HookEvent::TurnEnd,
             _ => {
@@ -707,11 +872,7 @@ impl LiliaDesktopApp {
         let editing_id = settings.draft_editing_hook_id().get_untracked();
         let editing_trimmed = editing_id.trim();
         let is_editing = !editing_trimmed.is_empty();
-        let target_scope = if is_editing {
-            parse_hook_scope(&settings.draft_hook_scope().get_untracked())
-        } else {
-            HookScope::Global
-        };
+        let target_scope = parse_hook_scope(&settings.draft_hook_scope().get_untracked());
         let preserved_enabled = if is_editing {
             settings.draft_hook_enabled().get_untracked()
         } else {
@@ -731,7 +892,7 @@ impl LiliaDesktopApp {
             let m = matcher.trim();
             (!m.is_empty()).then(|| m.to_owned())
         };
-        let args: Vec<String> = args_text.split_whitespace().map(str::to_owned).collect();
+        let args = parse_shell_args(&args_text);
         let rule = HookRule {
             id: trimmed_id.to_owned(),
             event: event_enum,
@@ -868,6 +1029,7 @@ impl LiliaDesktopApp {
     fn reset_skill_form(store: Store<WorkbenchStore>) {
         let settings = store.settings();
         settings.draft_editing_skill_name().set(String::new());
+        settings.draft_skill_scope().set(String::from("global"));
         settings.draft_skill_name().set(String::new());
         settings.draft_skill_description().set(String::new());
         settings.draft_skill_body().set(String::new());
@@ -883,6 +1045,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
+        let workspace = self.active_workspace_root(store)?;
         let name = settings.draft_skill_name().get_untracked();
         let trimmed_name = name.trim().to_owned();
         let desc = settings.draft_skill_description().get_untracked();
@@ -890,22 +1053,37 @@ impl LiliaDesktopApp {
         let editing_name = settings.draft_editing_skill_name().get_untracked();
         let editing_trimmed = editing_name.trim().to_owned();
         let is_editing = !editing_trimmed.is_empty();
+        let is_workspace = settings
+            .draft_skill_scope()
+            .get_untracked()
+            .eq_ignore_ascii_case("workspace");
 
-        self.harness_read()
-            .create_global_skill(&trimmed_name, &desc, &body)?;
-        if is_editing && editing_trimmed != trimmed_name {
-            let _ = self.harness_read().delete_global_skill(&editing_trimmed);
+        {
+            let guard = self.harness_read();
+            guard.set_active_workspace_root(workspace);
+            if is_workspace {
+                guard.create_workspace_skill(&trimmed_name, &desc, &body)?;
+                if is_editing && editing_trimmed != trimmed_name {
+                    let _ = guard.delete_workspace_skill(&editing_trimmed);
+                }
+            } else {
+                guard.create_global_skill(&trimmed_name, &desc, &body)?;
+                if is_editing && editing_trimmed != trimmed_name {
+                    let _ = guard.delete_global_skill(&editing_trimmed);
+                }
+            }
         }
 
         Self::reset_skill_form(store);
         self.sync_extensions_config(store)?;
+        let scope_label = if is_workspace { "工作区" } else { "全局" };
         self.show_toast(
             store,
             "success",
             if is_editing {
-                format!("已更新全局技能 `/{trimmed_name}`")
+                format!("已更新{scope_label}技能 `/{trimmed_name}`")
             } else {
-                format!("已创建全局技能 `/{trimmed_name}`")
+                format!("已创建{scope_label}技能 `/{trimmed_name}`")
             },
         );
         cx.flush_reactive()?;
@@ -918,20 +1096,44 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         name: &str,
     ) -> Result<(), DesktopError> {
+        self.edit_skill_action(window_id, cx, name, "全局")
+    }
+
+    pub fn edit_skill_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        name: &str,
+        source: &str,
+    ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
-        let settings = session.store.settings();
-        let skills = self.harness_read().list_skills()?;
+        let store = session.store;
+        let settings = store.settings();
+        let workspace = self.active_workspace_root(store)?;
+        let guard = self.harness_read();
+        guard.set_active_workspace_root(workspace);
+        let skills = guard.list_skills()?;
+        drop(guard);
+        let want_scope = match source.trim() {
+            "工作区" | "项目" | "workspace" => Some(SkillScope::Workspace),
+            "全局" | "global" => Some(SkillScope::Global),
+            _ => None,
+        };
         let found = skills
             .into_iter()
-            .find(|s| s.name == name && s.scope == SkillScope::Global);
+            .find(|s| s.name == name && want_scope.is_none_or(|scope| s.scope == scope));
         let Some(skill) = found else {
             return Err(DesktopError::Harness(HarnessError::Agent(format!(
-                "仅支持编辑全局技能，未找到可编辑的全局技能 `/{name}`"
+                "未找到可编辑的技能 `/{name}`"
             ))));
         };
         settings.draft_editing_skill_name().set(skill.name.clone());
+        settings.draft_skill_scope().set(match skill.scope {
+            SkillScope::Global => String::from("global"),
+            SkillScope::Workspace => String::from("workspace"),
+        });
         settings.draft_skill_name().set(skill.name);
         settings.draft_skill_description().set(skill.description);
         settings.draft_skill_body().set(skill.body);
@@ -1117,12 +1319,34 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        self.harness_read().delete_global_skill(name)?;
+        let workspace = self.active_workspace_root(store)?;
+        let guard = self.harness_read();
+        guard.set_active_workspace_root(workspace);
+        let skills = guard.list_skills().unwrap_or_default();
+        let is_workspace_first = skills
+            .iter()
+            .find(|s| s.name == name)
+            .is_some_and(|s| s.scope == SkillScope::Workspace);
+        let label = if is_workspace_first {
+            if !guard.delete_workspace_skill(name)? {
+                let _ = guard.delete_global_skill(name)?;
+                "全局"
+            } else {
+                "工作区"
+            }
+        } else if guard.delete_global_skill(name)? {
+            "全局"
+        } else if guard.delete_workspace_skill(name).unwrap_or(false) {
+            "工作区"
+        } else {
+            "全局"
+        };
+        drop(guard);
         if store.settings().draft_editing_skill_name().get_untracked() == name {
             Self::reset_skill_form(store);
         }
         self.sync_extensions_config(store)?;
-        self.show_toast(store, "info", format!("已删除全局技能 `/{name}`"));
+        self.show_toast(store, "info", format!("已删除{label}技能 `/{name}`"));
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1182,7 +1406,7 @@ pub(in crate::app) fn collect_mcp_server_rows(harness: &LiliaHarnessRuntime) -> 
             let last_error = live.and_then(|s| s.last_error.clone()).unwrap_or_default();
             match cfg.transport {
                 McpTransportConfig::Stdio { command, args, .. } => {
-                    let args_text = args.join(" ");
+                    let args_text = format_shell_args(&args);
                     let target_summary = if args_text.is_empty() {
                         command.clone()
                     } else {
@@ -1210,7 +1434,11 @@ pub(in crate::app) fn collect_mcp_server_rows(harness: &LiliaHarnessRuntime) -> 
                     ..
                 } => McpServerRow {
                     name: cfg.name,
-                    transport: String::from("http"),
+                    transport: if cfg.legacy_sse {
+                        String::from("sse")
+                    } else {
+                        String::from("http")
+                    },
                     command: String::new(),
                     args_text: String::new(),
                     target_summary: url.clone(),
@@ -1254,55 +1482,154 @@ fn uninstall_plugin_blocking(harness: &LiliaHarnessRuntime, trimmed: &str) -> Re
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_mcp_server_config(
-    is_http: bool,
+    is_remote: bool,
+    is_sse: bool,
     trimmed_name: &str,
     url: &str,
     command: &str,
     args: Vec<String>,
+    cwd: Option<PathBuf>,
+    env: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
     existing: Option<&McpServerConfig>,
 ) -> McpServerConfig {
-    if is_http {
+    if is_remote {
         let mut base = McpServerConfig::http(trimmed_name, url);
-        if let (
-            McpTransportConfig::Http {
-                auth_credential_key,
-                headers,
-                auth_header,
-                auth_scheme,
-                ..
-            },
-            Some(McpTransportConfig::Http {
+        base.legacy_sse = is_sse;
+        if let McpTransportConfig::Http {
+            auth_credential_key,
+            headers: target_headers,
+            auth_header,
+            auth_scheme,
+            ..
+        } = &mut base.transport
+        {
+            *target_headers = headers;
+            if let Some(McpTransportConfig::Http {
                 auth_credential_key: prev_key,
-                headers: prev_h,
                 auth_header: prev_ah,
                 auth_scheme: prev_as,
                 ..
-            }),
-        ) = (&mut base.transport, existing.map(|e| &e.transport))
-        {
-            *auth_credential_key = prev_key.clone();
-            *headers = prev_h.clone();
-            *auth_header = prev_ah.clone();
-            *auth_scheme = prev_as.clone();
+            }) = existing.map(|e| &e.transport)
+            {
+                *auth_credential_key = prev_key.clone();
+                *auth_header = prev_ah.clone();
+                *auth_scheme = prev_as.clone();
+            }
         }
         base
     } else {
         let mut base = McpServerConfig::stdio(trimmed_name, command, args);
-        if let (
-            McpTransportConfig::Stdio { env, cwd, .. },
-            Some(McpTransportConfig::Stdio {
-                env: prev_env,
-                cwd: prev_cwd,
-                ..
-            }),
-        ) = (&mut base.transport, existing.map(|e| &e.transport))
+        if let McpTransportConfig::Stdio {
+            env: target_env,
+            cwd: target_cwd,
+            ..
+        } = &mut base.transport
         {
-            *env = prev_env.clone();
-            *cwd = prev_cwd.clone();
+            *target_env = env;
+            *target_cwd = cwd;
         }
         base
     }
+}
+
+fn parse_shell_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if q == '"' && ch == '\\' && chars.peek() == Some(&'"') {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch.is_whitespace() {
+                    if in_token {
+                        args.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    in_token = true;
+                } else if ch == '\\' && matches!(chars.peek(), Some(' ' | '\t' | '"' | '\'')) {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                        in_token = true;
+                    }
+                } else {
+                    current.push(ch);
+                    in_token = true;
+                }
+            }
+        }
+    }
+    if in_token {
+        args.push(current);
+    }
+    args
+}
+
+fn format_shell_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.is_empty() || arg.chars().any(|c| c.is_whitespace() || c == '"') {
+                format!("\"{}\"", arg.replace('"', "\\\""))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn parse_kv_lines(raw: &str, default_sep: char) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let pair = trimmed.split_once(default_sep).or_else(|| {
+            if default_sep == ':' {
+                trimmed.split_once('=')
+            } else {
+                trimmed.split_once(':')
+            }
+        });
+        if let Some((k, v)) = pair {
+            let key = k.trim();
+            let val = v.trim();
+            if !key.is_empty() {
+                map.insert(key.to_owned(), val.to_owned());
+            }
+        }
+    }
+    map
+}
+
+fn format_kv_lines(map: &BTreeMap<String, String>, sep: char) -> String {
+    map.iter()
+        .map(|(k, v)| {
+            if sep == ':' {
+                format!("{k}: {v}")
+            } else {
+                format!("{k}={v}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn parse_mcp_scope(scope: &str) -> McpConfigScope {

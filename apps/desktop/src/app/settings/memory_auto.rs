@@ -1,10 +1,11 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use lilia_harness::{
-    AutomationRunRecord, AutomationSpec, HarnessError, LiliaHarnessRuntime, MemoryRecord,
-    MemoryScope, MemorySource, SaveAutomationInput, SaveMemoryInput,
+    AutomationRunRecord, AutomationSpec, HarnessError, LiliaHarnessRuntime, LiliaPermissionMode,
+    MemoryRecord, MemoryScope, MemorySource, SaveAutomationInput, SaveMemoryInput, TaskId,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -29,6 +30,38 @@ impl LiliaDesktopApp {
             collect_m10_settings_payload(&guard)
         };
         apply_m10_settings_payload(store, payload);
+        self.sync_automation_extra_maps(store);
+    }
+
+    pub(in crate::app) fn sync_automation_extra_maps(&self, store: Store<WorkbenchStore>) {
+        let guard = self.harness_read();
+        let schedules: BTreeMap<String, String> = guard
+            .list_automations()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|spec| {
+                spec.cron_expr
+                    .map(|expr| (spec.id, format!("Cron: {expr}")))
+            })
+            .collect();
+        let run_tasks: BTreeMap<String, String> = guard
+            .list_automation_runs(None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|run| {
+                run.task_id
+                    .filter(|t| !t.trim().is_empty())
+                    .map(|t| (run.run_id, t))
+            })
+            .collect();
+        drop(guard);
+        let settings = store.settings();
+        if settings.automation_schedules().get_untracked() != schedules {
+            settings.automation_schedules().set(schedules);
+        }
+        if settings.automation_run_tasks().get_untracked() != run_tasks {
+            settings.automation_run_tasks().set(run_tasks);
+        }
     }
 
     pub fn save_memory_action(
@@ -307,8 +340,16 @@ impl LiliaDesktopApp {
         settings.draft_automation_name().set(String::new());
         settings.draft_automation_prompt().set(String::new());
         settings
+            .draft_automation_schedule_kind()
+            .set(String::from("interval"));
+        settings
             .draft_automation_interval_secs()
             .set(String::from("3600"));
+        settings.draft_automation_cron_expr().set(String::new());
+        settings
+            .draft_automation_permission_mode()
+            .set(String::from("ask"));
+        settings.draft_automation_project_id().set(String::new());
     }
 
     pub fn save_automation_action(
@@ -328,17 +369,46 @@ impl LiliaDesktopApp {
                 "请填写定时任务名称和执行指令",
             ))));
         }
+        let is_cron = settings.draft_automation_schedule_kind().get_untracked() == "cron";
+        let cron_raw = settings.draft_automation_cron_expr().get_untracked();
+        let cron_expr = if is_cron {
+            let trimmed = cron_raw.trim();
+            if trimmed.split_whitespace().count() != 5 {
+                return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                    "请输入合法的 5 段 Cron 表达式（如 0 9 * * 1-5）",
+                ))));
+            }
+            Some(trimmed.to_owned())
+        } else {
+            None
+        };
         let interval_raw = settings.draft_automation_interval_secs().get_untracked();
-        let interval_secs = interval_raw.trim().parse::<u64>().map_err(|_| {
-            DesktopError::Harness(HarnessError::Agent(String::from(
-                "执行间隔必须为不少于 60 秒的整数",
-            )))
-        })?;
-        if interval_secs < 60 {
-            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
-                "执行间隔不能少于 60 秒",
-            ))));
-        }
+        let interval_secs = if is_cron {
+            interval_raw
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|v| *v >= 60)
+                .unwrap_or(3600)
+        } else {
+            let secs = interval_raw.trim().parse::<u64>().map_err(|_| {
+                DesktopError::Harness(HarnessError::Agent(String::from(
+                    "执行间隔必须为不少于 60 秒的整数",
+                )))
+            })?;
+            if secs < 60 {
+                return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                    "执行间隔不能少于 60 秒",
+                ))));
+            }
+            secs
+        };
+        let permission_mode = Some(parse_automation_permission_mode(
+            &settings.draft_automation_permission_mode().get_untracked(),
+        ));
+        let draft_project = settings.draft_automation_project_id().get_untracked();
+        let explicit_project_id =
+            (!draft_project.trim().is_empty()).then(|| draft_project.trim().to_owned());
         let pid = store.shell().active_project_id().get_untracked();
         let editing_id = settings.draft_editing_automation_id().get_untracked();
         let editing_trimmed = editing_id.trim().to_owned();
@@ -356,15 +426,16 @@ impl LiliaDesktopApp {
                 };
                 let preserved_enabled = existing.as_ref().map(|a| a.enabled).unwrap_or(true);
                 let preserved_task_id = existing.as_ref().and_then(|a| a.task_id.clone());
-                let preserved_project_id = existing
-                    .as_ref()
-                    .and_then(|a| a.project_id.clone())
+                let preserved_project_id = explicit_project_id
+                    .or_else(|| existing.as_ref().and_then(|a| a.project_id.clone()))
                     .or_else(|| (!pid.is_empty()).then_some(pid));
                 let outcome = guard.save_automation(SaveAutomationInput {
                     id: is_editing.then_some(editing_trimmed),
                     name: name_owned,
                     prompt: prompt_owned,
                     interval_secs,
+                    cron_expr,
+                    permission_mode,
                     project_id: preserved_project_id,
                     task_id: preserved_task_id,
                     enabled: preserved_enabled,
@@ -414,9 +485,8 @@ impl LiliaDesktopApp {
         };
         let preserved_enabled = existing.as_ref().map(|a| a.enabled).unwrap_or(true);
         let preserved_task_id = existing.as_ref().and_then(|a| a.task_id.clone());
-        let preserved_project_id = existing
-            .as_ref()
-            .and_then(|a| a.project_id.clone())
+        let preserved_project_id = explicit_project_id
+            .or_else(|| existing.as_ref().and_then(|a| a.project_id.clone()))
             .or_else(|| (!pid.is_empty()).then_some(pid));
 
         let saved = self.harness_read().save_automation(SaveAutomationInput {
@@ -424,6 +494,8 @@ impl LiliaDesktopApp {
             name: name.trim().to_owned(),
             prompt: prompt.trim().to_owned(),
             interval_secs,
+            cron_expr,
+            permission_mode,
             project_id: preserved_project_id,
             task_id: preserved_task_id,
             enabled: preserved_enabled,
@@ -458,6 +530,35 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let settings = session.store.settings();
+        if let Ok(Some(spec)) = self.harness_read().get_automation(id) {
+            settings.draft_editing_automation_id().set(spec.id);
+            settings.draft_automation_name().set(spec.name);
+            settings.draft_automation_prompt().set(spec.prompt);
+            settings
+                .draft_automation_interval_secs()
+                .set(spec.interval_secs.max(60).to_string());
+            if let Some(cron) = spec.cron_expr {
+                settings
+                    .draft_automation_schedule_kind()
+                    .set(String::from("cron"));
+                settings.draft_automation_cron_expr().set(cron);
+            } else {
+                settings
+                    .draft_automation_schedule_kind()
+                    .set(String::from("interval"));
+                settings.draft_automation_cron_expr().set(String::new());
+            }
+            settings.draft_automation_permission_mode().set(
+                spec.permission_mode
+                    .map(format_automation_permission_mode)
+                    .unwrap_or_else(|| String::from("ask")),
+            );
+            settings
+                .draft_automation_project_id()
+                .set(spec.project_id.unwrap_or_default());
+            cx.flush_reactive()?;
+            return Ok(());
+        }
         if let Some(row) = settings
             .automations()
             .get_untracked()
@@ -470,6 +571,14 @@ impl LiliaDesktopApp {
             settings
                 .draft_automation_interval_secs()
                 .set(row.interval_secs.to_string());
+            settings
+                .draft_automation_schedule_kind()
+                .set(String::from("interval"));
+            settings.draft_automation_cron_expr().set(String::new());
+            settings
+                .draft_automation_permission_mode()
+                .set(String::from("ask"));
+            settings.draft_automation_project_id().set(String::new());
             cx.flush_reactive()?;
         }
         Ok(())
@@ -781,14 +890,70 @@ impl LiliaDesktopApp {
         if let Some(err) = error {
             self.show_toast(store, "warning", format!("定时任务自动检查失败：{err}"));
         } else if !runs.is_empty() {
-            self.show_toast(
-                store,
-                "info",
-                format!("定时任务已自动执行 {} 项", runs.len()),
-            );
+            let msg = format!("定时任务已自动执行 {} 项", runs.len());
+            self.show_toast(store, "info", &msg);
+            if !self.window_focused || self.window_hidden {
+                let first_summary = runs
+                    .first()
+                    .map(|r| r.summary.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&msg);
+                let _ = lilia_platform::send_desktop_notification(
+                    "LiliaCode 定时任务已完成",
+                    first_summary,
+                );
+            }
         }
         cx.flush_reactive()?;
         Ok(())
+    }
+
+    pub fn open_automation_run_task_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+    ) -> Result<(), DesktopError> {
+        let trimmed = task_id.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let parsed_task = TaskId::new(trimmed).map_err(HarnessError::from)?;
+        let project_id = {
+            let guard = self.harness_read();
+            guard
+                .list_tasks()?
+                .into_iter()
+                .find(|t| t.id == parsed_task)
+                .and_then(|t| t.project_id.map(|pid| pid.as_str().to_owned()))
+        };
+        if let Some(pid) = project_id
+            && let Some(session) = self.windows.get(&window_id)
+            && session.store.shell().active_project_id().get_untracked() != pid
+        {
+            session.store.shell().active_project_id().set(pid);
+        }
+        self.select_task(window_id, cx, trimmed)?;
+        self.select_tab(window_id, cx, crate::store::WorkbenchTab::Conversation)?;
+        Ok(())
+    }
+}
+
+fn parse_automation_permission_mode(raw: &str) -> LiliaPermissionMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "full" | "auto_edit" | "autoedit" => LiliaPermissionMode::AutoEdit,
+        "bypass" => LiliaPermissionMode::Bypass,
+        "read_only" | "readonly" => LiliaPermissionMode::ReadOnly,
+        _ => LiliaPermissionMode::Ask,
+    }
+}
+
+fn format_automation_permission_mode(mode: LiliaPermissionMode) -> String {
+    match mode {
+        LiliaPermissionMode::Ask => String::from("ask"),
+        LiliaPermissionMode::AutoEdit => String::from("full"),
+        LiliaPermissionMode::Bypass => String::from("bypass"),
+        LiliaPermissionMode::ReadOnly => String::from("read_only"),
     }
 }
 

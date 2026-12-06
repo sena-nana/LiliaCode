@@ -578,3 +578,186 @@ fn write_sleeping_hook_script(dir: &Path) -> (String, Vec<String>) {
     .expect("write sleep sh");
     ("sh".to_owned(), vec![script.to_string_lossy().into_owned()])
 }
+
+#[test]
+fn skill_yaml_array_allowed_tools_parses_and_enforces_cleanly() {
+    let dir = tempdir().expect("tempdir");
+    let block_path = dir.path().join("block/SKILL.md");
+    let block_skill = lilia_plugin_extensions::parse_skill_markdown(
+        &block_path,
+        "---\nname: audit-only\ndescription: Read-only audit\nallowed-tools:\n  - workspace.read_file\n  - coding.*\n---\nAudit body\n",
+        SkillScope::Workspace,
+    )
+    .expect("parse block allowed-tools");
+    assert_eq!(
+        block_skill.allowed_tools,
+        vec!["workspace.read_file".to_owned(), "coding.*".to_owned()]
+    );
+    assert!(block_skill.allows_tool("workspace.read_file"));
+    assert!(block_skill.allows_tool("coding.search_symbols"));
+    assert!(!block_skill.allows_tool("workspace.write_file"));
+    let denied = block_skill
+        .enforce_tool("workspace.write_file")
+        .unwrap_err();
+    assert_eq!(denied.code(), "extensions.skill_tool_denied");
+
+    let inline_path = dir.path().join("inline/SKILL.md");
+    let inline_skill = lilia_plugin_extensions::parse_skill_markdown(
+        &inline_path,
+        "---\nname: inline-audit\ndescription: Inline array\nallowed-tools: [workspace.list_dir, \"workspace.search_text\"]\n---\nBody\n",
+        SkillScope::Global,
+    )
+    .expect("parse inline allowed-tools");
+    assert_eq!(
+        inline_skill.allowed_tools,
+        vec![
+            "workspace.list_dir".to_owned(),
+            "workspace.search_text".to_owned()
+        ]
+    );
+    let registry = SkillRegistry::from_skills(vec![block_skill, inline_skill]);
+    assert!(
+        registry
+            .enforce_tool_allowed("inline-audit", "workspace.search_text")
+            .is_ok()
+    );
+    assert!(
+        registry
+            .enforce_tool_allowed("inline-audit", "terminal.exec")
+            .is_err()
+    );
+}
+
+#[test]
+fn hooks_post_tool_use_failure_pre_tool_use_ask_and_scoped_message_buffer_work() {
+    let dir = tempdir().expect("tempdir");
+    let scripts = dir.path().join("scripts");
+    fs::create_dir_all(&scripts).unwrap();
+
+    let (ask_cmd, ask_args) = write_hook_script(
+        &scripts,
+        "ask_hook",
+        r#"{"decision":"ask","injected_message":"need confirmation"}"#,
+    );
+    let (allow_cmd, allow_args) = write_hook_script(
+        &scripts,
+        "allow_hook",
+        r#"{"decision":"allow","injected_message":"audit ok"}"#,
+    );
+    let (fail_cmd, fail_args) = write_hook_script(
+        &scripts,
+        "fail_hook",
+        r#"{"decision":"allow","injected_message":"failure recorded"}"#,
+    );
+
+    let rules = vec![
+        HookRule {
+            id: "ask-write".into(),
+            event: HookEvent::PreToolUse,
+            matcher: Some("workspace.write_file".into()),
+            matcher_kind: HookMatcherKind::Exact,
+            command: ask_cmd,
+            args: ask_args,
+            timeout_ms: 5_000,
+            enabled: true,
+            env: BTreeMap::new(),
+            cwd: None,
+            scope: HookScope::Project,
+        },
+        HookRule {
+            id: "allow-after-ask".into(),
+            event: HookEvent::PreToolUse,
+            matcher: Some("workspace.*".into()),
+            matcher_kind: HookMatcherKind::Glob,
+            command: allow_cmd,
+            args: allow_args,
+            timeout_ms: 5_000,
+            enabled: true,
+            env: BTreeMap::new(),
+            cwd: None,
+            scope: HookScope::Project,
+        },
+        HookRule {
+            id: "on-failure".into(),
+            event: HookEvent::PostToolUseFailure,
+            matcher: Some("workspace.*".into()),
+            matcher_kind: HookMatcherKind::Glob,
+            command: fail_cmd,
+            args: fail_args,
+            timeout_ms: 5_000,
+            enabled: true,
+            env: BTreeMap::new(),
+            cwd: None,
+            scope: HookScope::Project,
+        },
+    ];
+    let engine = HookEngine::from_rules(rules, Some(dir.path().to_path_buf())).expect("engine");
+
+    // PreToolUse Ask persists across subsequent Allow hook & exposes structured HookRunOutcome
+    let ask_outcome: lilia_plugin_extensions::HookRunOutcome = engine
+        .run_pre_tool_use_with_approval(
+            Some("sess-1"),
+            Some("turn-1"),
+            "workspace.write_file",
+            json!({ "path": "a.txt" }),
+            false,
+        )
+        .expect("run pre_tool_use ask");
+    assert_eq!(ask_outcome.decision, HookDecisionKind::Ask);
+    assert!(ask_outcome.requires_approval());
+    assert!(ask_outcome.reason.is_some());
+    assert_eq!(
+        ask_outcome.injected_messages,
+        vec!["need confirmation", "audit ok"]
+    );
+    let structured = ask_outcome.to_structured_json();
+    assert_eq!(structured["requires_approval"], json!(true));
+
+    // Once approved, run_pre_tool_use_with_approval(..., true) upgrades Ask -> Allow
+    let approved_outcome = engine
+        .run_pre_tool_use_with_approval(
+            Some("sess-1"),
+            Some("turn-1"),
+            "workspace.write_file",
+            json!({ "path": "a.txt" }),
+            true,
+        )
+        .expect("run pre_tool_use approved");
+    assert_eq!(approved_outcome.decision, HookDecisionKind::Allow);
+    assert!(!approved_outcome.requires_approval());
+
+    // PostToolUseFailure fires cleanly
+    let fail_outcome = engine
+        .run_post_tool_use_failure(
+            Some("sess-1"),
+            Some("turn-1"),
+            "workspace.write_file",
+            json!({ "path": "a.txt" }),
+            "agent.io_error",
+            "disk full",
+        )
+        .expect("run post_tool_use_failure");
+    assert_eq!(fail_outcome.injected_messages, vec!["failure recorded"]);
+
+    // ScopedHookMessageBuffer keeps subagent and parent hook messages strictly isolated
+    let buffer = lilia_plugin_extensions::ScopedHookMessageBuffer::new();
+    buffer.push(
+        Some("subagent-a"),
+        Some("sess-1"),
+        vec!["sub-a notice".into()],
+    );
+    buffer.push(
+        Some("subagent-b"),
+        Some("sess-1"),
+        vec!["sub-b notice".into()],
+    );
+    assert!(buffer.drain(Some("root"), Some("sess-1")).is_empty());
+    assert_eq!(
+        buffer.drain(Some("subagent-a"), Some("sess-1")),
+        vec!["sub-a notice"]
+    );
+    assert_eq!(
+        buffer.drain(Some("subagent-b"), Some("sess-1")),
+        vec!["sub-b notice"]
+    );
+}

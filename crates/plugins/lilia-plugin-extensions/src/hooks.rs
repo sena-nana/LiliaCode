@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use lilia_storage::LiliaDataPaths;
@@ -19,14 +19,32 @@ pub const MAX_HOOK_OUTPUT_BYTES: usize = 128 * 1024;
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const TIMEOUT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(200);
 
-const SECRET_SUBSTRINGS: &[&str] = &["API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL"];
+const SECRET_SUBSTRINGS: &[&str] = &[
+    "API_KEY",
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "CREDENTIAL",
+    "PRIVATE_KEY",
+    "COOKIE",
+    "DATABASE_URL",
+    "REDIS_URL",
+    "SSH_AUTH_SOCK",
+];
 const SECRET_PREFIXES: &[&str] = &[
     "AWS_",
     "OPENAI_",
     "ANTHROPIC_",
     "DEEPSEEK_",
+    "AZURE_",
+    "GCP_",
+    "GOOGLE_",
     "GH_",
     "GITHUB_",
+    "NPM_CONFIG_",
+    "GEMINI_",
+    "OPENROUTER_",
+    "HF_",
 ];
 
 /// Lifecycle events intercepted by the LiliaCode Hooks engine.
@@ -36,6 +54,8 @@ pub enum HookEvent {
     PreToolUse,
     #[serde(alias = "post_tool_use")]
     PostToolUse,
+    #[serde(alias = "post_tool_use_failure")]
+    PostToolUseFailure,
     #[serde(alias = "session_start")]
     SessionStart,
     #[serde(alias = "turn_end")]
@@ -47,6 +67,7 @@ impl HookEvent {
         match self {
             Self::PreToolUse => "PreToolUse",
             Self::PostToolUse => "PostToolUse",
+            Self::PostToolUseFailure => "PostToolUseFailure",
             Self::SessionStart => "SessionStart",
             Self::TurnEnd => "TurnEnd",
         }
@@ -400,20 +421,93 @@ pub struct SingleHookResult {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HookExecutionOutcome {
     pub decision: HookDecisionKind,
+    #[serde(default)]
+    pub requires_approval: bool,
     pub reason: Option<String>,
     pub modified_input: Option<Value>,
     pub injected_messages: Vec<String>,
     pub hook_results: Vec<SingleHookResult>,
 }
 
+/// Alias preserving the structured hook outcome contract name.
+pub type HookRunOutcome = HookExecutionOutcome;
+
 impl HookExecutionOutcome {
     pub fn allow_empty() -> Self {
         Self {
             decision: HookDecisionKind::Allow,
+            requires_approval: false,
             reason: None,
             modified_input: None,
             injected_messages: Vec::new(),
             hook_results: Vec::new(),
+        }
+    }
+
+    pub fn requires_approval(&self) -> bool {
+        self.requires_approval || self.decision == HookDecisionKind::Ask
+    }
+
+    pub fn to_structured_json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| json!({ "decision": "allow" }))
+    }
+}
+
+type ScopedHookMessageMap = BTreeMap<(String, String), Vec<String>>;
+
+/// Scope-isolated buffer for hook-injected messages (preventing PTC or subagent hook notices
+/// from leaking across parent/child/anonymous sessions).
+#[derive(Clone, Debug, Default)]
+pub struct ScopedHookMessageBuffer {
+    entries: Arc<Mutex<ScopedHookMessageMap>>,
+}
+
+impl ScopedHookMessageBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn normalize_key(scope_id: Option<&str>, session_id: Option<&str>) -> (String, String) {
+        let scope = scope_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("root")
+            .to_owned();
+        let session = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("__ephemeral")
+            .to_owned();
+        (scope, session)
+    }
+
+    pub fn push(&self, scope_id: Option<&str>, session_id: Option<&str>, messages: Vec<String>) {
+        let non_empty: Vec<String> = messages
+            .into_iter()
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return;
+        }
+        let key = Self::normalize_key(scope_id, session_id);
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.entry(key).or_default().extend(non_empty);
+        }
+    }
+
+    pub fn drain(&self, scope_id: Option<&str>, session_id: Option<&str>) -> Vec<String> {
+        let key = Self::normalize_key(scope_id, session_id);
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(&key))
+            .unwrap_or_default()
+    }
+
+    pub fn clear_scope(&self, scope_id: &str) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.retain(|(scope, _), _| scope != scope_id.trim());
         }
     }
 }
@@ -475,6 +569,24 @@ impl HookEngine {
         })
     }
 
+    /// Evaluates `PreToolUse` hooks while accounting for whether explicit approval has already
+    /// been granted for this invocation (`HookDecisionKind::Ask` passes cleanly once approved).
+    pub fn run_pre_tool_use_with_approval(
+        &self,
+        session_id: Option<&str>,
+        turn_id: Option<&str>,
+        tool_name: &str,
+        tool_input: Value,
+        already_approved: bool,
+    ) -> Result<HookExecutionOutcome, ExtensionsError> {
+        let mut outcome = self.run_pre_tool_use(session_id, turn_id, tool_name, tool_input)?;
+        if outcome.decision == HookDecisionKind::Ask && already_approved {
+            outcome.decision = HookDecisionKind::Allow;
+            outcome.requires_approval = false;
+        }
+        Ok(outcome)
+    }
+
     pub fn run_post_tool_use(
         &self,
         session_id: Option<&str>,
@@ -495,6 +607,37 @@ impl HookEngine {
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
             metadata: json!({}),
+        })
+    }
+
+    pub fn run_post_tool_use_failure(
+        &self,
+        session_id: Option<&str>,
+        turn_id: Option<&str>,
+        tool_name: &str,
+        tool_input: Value,
+        error_code: &str,
+        error_message: &str,
+    ) -> Result<HookExecutionOutcome, ExtensionsError> {
+        self.run_event(HookPayload {
+            event: HookEvent::PostToolUseFailure,
+            session_id: session_id.map(str::to_owned),
+            turn_id: turn_id.map(str::to_owned),
+            tool_name: Some(tool_name.to_owned()),
+            tool_input: Some(tool_input),
+            tool_output: Some(json!({
+                "is_error": true,
+                "code": error_code,
+                "message": error_message,
+            })),
+            workspace_root: self
+                .workspace_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            metadata: json!({
+                "error_code": error_code,
+                "error_message": error_message,
+            }),
         })
     }
 
@@ -567,6 +710,7 @@ impl HookEngine {
                 outcome.modified_input = Some(modified);
             }
 
+            let rule_id = rule.id.clone();
             let decision = single.decision;
             let reason = single.reason.clone();
             outcome.hook_results.push(single);
@@ -574,13 +718,17 @@ impl HookEngine {
             match decision {
                 HookDecisionKind::Deny => {
                     outcome.decision = HookDecisionKind::Deny;
+                    outcome.requires_approval = false;
                     outcome.reason = reason;
                     return Ok(outcome);
                 }
                 HookDecisionKind::Ask => {
                     outcome.decision = HookDecisionKind::Ask;
-                    if reason.is_some() {
-                        outcome.reason = reason;
+                    outcome.requires_approval = true;
+                    if let Some(r) = reason.filter(|r| !r.trim().is_empty()) {
+                        outcome.reason = Some(r);
+                    } else if outcome.reason.is_none() {
+                        outcome.reason = Some(format!("hook `{rule_id}` requested approval"));
                     }
                 }
                 HookDecisionKind::Allow => {}

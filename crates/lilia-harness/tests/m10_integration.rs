@@ -617,9 +617,8 @@ fn m10_automation_crud_toggle_run_now_and_tick_due_persists_workflow_runs() {
             name: "Daily Status Check".into(),
             prompt: "Report workspace health".into(),
             interval_secs: 3600,
-            project_id: None,
-            task_id: None,
             enabled: true,
+            ..Default::default()
         })
         .expect("save automation");
     assert_eq!(runtime.list_automations().expect("list").len(), 1);
@@ -679,7 +678,7 @@ fn m10_legacy_import_custom_profiles_and_creator_live_reload_profile_sync() {
     }
     let before_bytes = std::fs::read(&legacy_db_path).expect("read legacy bytes");
 
-    let runtime = LiliaHarnessRuntime::open_with_options(
+    let mut runtime = LiliaHarnessRuntime::open_with_options(
         LiliaDataPaths::from_home(home.path()),
         LiliaMode::Creator,
         LiliaHarnessOptions {

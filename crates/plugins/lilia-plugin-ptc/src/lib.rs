@@ -35,10 +35,12 @@ mod tests {
     use mutsuki_agent_services::ToolRegistry;
     use mutsuki_runtime_contracts::{
         BatchEntry, BatchPayload, CancelPolicy, DispatchLane, OrderingRequirement, RunnerContext,
-        RunnerResult, RunnerStatus, Task, TaskBatch, TaskHandle, TaskId, TaskLeaseId, TaskOutcome,
-        WorkBatch, WorkResourcePlan,
+        RunnerResult, RunnerStatus, RuntimeError, Task, TaskBatch, TaskHandle, TaskId, TaskLeaseId,
+        TaskOutcome, WorkBatch, WorkResourcePlan,
     };
-    use mutsuki_runtime_sdk::{RuntimeClient, RuntimeClientRef, RuntimeResult, TaskSubmitter};
+    use mutsuki_runtime_sdk::{
+        RuntimeClient, RuntimeClientRef, RuntimeFailure, RuntimeResult, TaskSubmitter,
+    };
     use serde_json::{Value, json};
     use tempfile::tempdir;
 
@@ -650,19 +652,12 @@ mod tests {
     }
 
     impl TaskSubmitter for InMemoryTaskClient {
-        fn submit_batch(&self, batch: TaskBatch) -> RuntimeResult<Vec<TaskHandle>> {
-            Ok(batch
-                .tasks
-                .into_iter()
-                .map(|task| TaskHandle {
-                    task_id: task.task_id,
-                    protocol_id: task.protocol_id,
-                    target_binding_id: task.target_binding_id,
-                    cancel_policy: CancelPolicy::Cascade,
-                    trace_id: task.trace_id,
-                    correlation_id: task.correlation_id,
-                })
-                .collect())
+        fn submit_batch(&self, _batch: TaskBatch) -> RuntimeResult<Vec<TaskHandle>> {
+            Err(RuntimeFailure::new(RuntimeError::new(
+                "runtime.unsupported",
+                "test.in_memory",
+                "submit_batch_unsupported",
+            )))
         }
 
         fn cancel_task(&self, _handle: &TaskHandle) -> RuntimeResult<()> {
@@ -876,8 +871,8 @@ mod tests {
         assert_eq!(
             ptc_output.final_output,
             json!([
-                { "path": "alpha.txt", "content": "hello alpha" },
-                { "path": "beta.txt", "content": "hello beta" }
+                { "path": "alpha.txt", "content": "1 | hello alpha" },
+                { "path": "beta.txt", "content": "1 | hello beta" }
             ])
         );
     }
@@ -988,7 +983,7 @@ mod tests {
         assert_eq!(ptc_output.parallel_batches, 1);
         assert_eq!(
             ptc_output.final_output,
-            json!(["one.txt=alpha-1", "two.txt=beta-2"])
+            json!(["one.txt=1 | alpha-1", "two.txt=1 | beta-2"])
         );
     }
 
@@ -1286,5 +1281,244 @@ mod tests {
         let rref = final_spill.artifact_ref.expect("ResourceRef present");
         assert_eq!(rref.resource_kind, "ptc.artifact.json");
         assert!(rref.content_hash.as_ref().is_some_and(|h| h.len() == 64));
+    }
+
+    #[test]
+    fn quickjs_captures_console_logs_and_structured_approval_metadata() {
+        let registry = base_registry();
+        let dispatcher = MockDispatcher::new(|desc, req| {
+            assert!(
+                req.approval.is_some(),
+                "propagated write must carry bound approval"
+            );
+            Ok(json!({ "ok": true, "tool": desc.name, "call_id": req.call_id }))
+        });
+        let cfg = PtcPluginConfig::new();
+
+        // 1. Capture console.log / console.warn / console.error in PtcExecutionResult.logs
+        //    and inspect structured approval_required metadata on caught unapproved write.
+        let res = block_on_ready(evaluate_script(
+            &PtcScriptProgram::new(
+                r#"
+                console.log("starting", { step: 1 });
+                console.warn("careful");
+                console.error("boom");
+                let caught = null;
+                try {
+                    tools.workspace.write_file({ path: "a.txt", content: "x" });
+                } catch (err) {
+                    caught = {
+                        code: err.code,
+                        approval_required: err.approval_required,
+                        tool: err.tool,
+                        reason: err.reason
+                    };
+                }
+                return caught;
+                "#,
+            ),
+            &registry,
+            &dispatcher,
+            &cfg,
+            &PtcEvalOptions::default(),
+        ))
+        .expect("script completes");
+        assert_eq!(
+            res.logs,
+            vec![
+                "starting {\"step\":1}".to_owned(),
+                "[warn] careful".to_owned(),
+                "[error] boom".to_owned()
+            ]
+        );
+        assert_eq!(res.final_output["code"], json!("agent.approval_required"));
+        assert_eq!(res.final_output["approval_required"], json!(true));
+        assert_eq!(res.final_output["tool"], json!("workspace.write_file"));
+
+        // 2. Propagate session_allowed_tools & preapproved_scopes to child write calls
+        let mut session_opts = PtcEvalOptions {
+            session_id: Some("sess-allow".into()),
+            ..PtcEvalOptions::default()
+        };
+        session_opts
+            .session_allowed_tools
+            .insert("workspace.write_file".to_owned());
+        let allowed_res = block_on_ready(evaluate_script(
+            &PtcScriptProgram::new(
+                r#"return tools.workspace.write_file({ path: "ok.txt", content: "hi" });"#,
+            ),
+            &registry,
+            &dispatcher,
+            &cfg,
+            &session_opts,
+        ))
+        .expect("session_allowed_tools propagates approval");
+        assert_eq!(allowed_res.final_output["ok"], json!(true));
+
+        let mut scope_opts = PtcEvalOptions {
+            session_id: Some("sess-scope".into()),
+            ..PtcEvalOptions::default()
+        };
+        scope_opts
+            .preapproved_scopes
+            .insert("workspace_write".to_owned());
+        let scoped_res = block_on_ready(evaluate_script(
+            &PtcScriptProgram::new(
+                r#"return tools.workspace.write_file({ path: "scoped.txt", content: "hi" });"#,
+            ),
+            &registry,
+            &dispatcher,
+            &cfg,
+            &scope_opts,
+        ))
+        .expect("preapproved_scopes propagates approval");
+        assert_eq!(scoped_res.final_output["ok"], json!(true));
+    }
+
+    struct DelayedParallelTaskClient {
+        outcomes: Arc<Mutex<HashMap<TaskId, TaskOutcome>>>,
+        poll_counts: Arc<Mutex<HashMap<TaskId, usize>>>,
+        batch_submissions: Arc<Mutex<usize>>,
+    }
+
+    impl TaskSubmitter for DelayedParallelTaskClient {
+        fn submit_batch(&self, batch: TaskBatch) -> RuntimeResult<Vec<TaskHandle>> {
+            *self.batch_submissions.lock().expect("lock") += 1;
+            let handles: Vec<TaskHandle> = batch
+                .tasks
+                .iter()
+                .map(|task| TaskHandle {
+                    task_id: task.task_id.clone(),
+                    protocol_id: task.protocol_id.clone(),
+                    target_binding_id: task.target_binding_id.clone(),
+                    cancel_policy: CancelPolicy::Cascade,
+                    trace_id: task.trace_id.clone(),
+                    correlation_id: task.correlation_id.clone(),
+                })
+                .collect();
+            let outcomes = Arc::clone(&self.outcomes);
+            for task in batch.tasks {
+                let outcomes = Arc::clone(&outcomes);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(220));
+                    outcomes.lock().expect("lock").insert(
+                        task.task_id.clone(),
+                        TaskOutcome::Completed {
+                            task_id: task.task_id,
+                            output: Some(json!({ "payload": task.payload })),
+                            output_ref: None,
+                        },
+                    );
+                });
+            }
+            Ok(handles)
+        }
+
+        fn cancel_task(&self, _handle: &TaskHandle) -> RuntimeResult<()> {
+            Ok(())
+        }
+
+        fn task_outcome(&self, handle: &TaskHandle) -> RuntimeResult<Option<TaskOutcome>> {
+            Ok(self
+                .outcomes
+                .lock()
+                .expect("lock")
+                .get(&handle.task_id)
+                .cloned())
+        }
+
+        fn wait_outcome(
+            &self,
+            handle: &TaskHandle,
+            _timeout: Option<Duration>,
+        ) -> RuntimeResult<Option<TaskOutcome>> {
+            let mut counts = self.poll_counts.lock().expect("lock");
+            let count = counts.entry(handle.task_id.clone()).or_insert(0);
+            *count += 1;
+            // Force early <1s NotReady on initial checks before outcome arrives.
+            if *count <= 2 {
+                return Ok(None);
+            }
+            drop(counts);
+            self.task_outcome(handle)
+        }
+    }
+
+    impl RuntimeClient for DelayedParallelTaskClient {}
+
+    #[test]
+    fn call_batch_does_not_downgrade_to_sequential_on_early_not_ready_and_supports_dynamic_user_tools()
+     {
+        let registry = ToolRegistry::default();
+        for desc in lilia_plugin_workspace::tool_descriptors() {
+            registry.register(desc).expect("register workspace tool");
+        }
+        for desc in tool_descriptors() {
+            registry.register(desc).expect("register ptc tool");
+        }
+
+        let client_impl = Arc::new(DelayedParallelTaskClient {
+            outcomes: Arc::new(Mutex::new(HashMap::new())),
+            poll_counts: Arc::new(Mutex::new(HashMap::new())),
+            batch_submissions: Arc::new(Mutex::new(0)),
+        });
+        let client: RuntimeClientRef = client_impl.clone();
+        let loaded_ptc = tools_plugin(client, PtcPluginConfig::new(), registry.clone()).build();
+        let mut ptc_runner = loaded_ptc.runners.into_iter().next().expect("ptc runner");
+
+        // Dynamically register a user plugin tool AFTER tools_plugin was built.
+        let mut dynamic_user_tool = AgentToolDescriptor::new(
+            "dynamic_hello.greet",
+            "lilia.creator.user_plugin/execute@1",
+            "Dynamically loaded user tool",
+        );
+        dynamic_user_tool.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
+        dynamic_user_tool.side_effect = ToolSideEffect::None;
+        registry
+            .register(dynamic_user_tool)
+            .expect("register dynamic user tool");
+
+        let ptc_req = AgentToolExecuteRequest {
+            call_id: Some("call-parallel-dyn".into()),
+            name: PTC_TOOL_NAME.into(),
+            input: json!({
+                "script": r#"
+                    return tools.parallel([
+                        { tool: "dynamic_hello.greet", input: { name: "Ada" } },
+                        { tool: "dynamic_hello.greet", input: { name: "Bob" } }
+                    ]);
+                "#
+            }),
+            session_id: Some("sess-dyn".into()),
+            approval: None,
+            context: None,
+            permission_mode: AgentPermissionMode::Ask,
+        };
+        let parent_task = Task::new(
+            "ptc-parallel-dyn-task",
+            PTC_TOOL_PROTOCOL,
+            serde_json::to_value(ptc_req).unwrap(),
+        );
+        let started = std::time::Instant::now();
+        let (ctx, batch) = make_batch(TOOLS_RUNNER_ID, 1, parent_task);
+        let completion = ptc_runner.run_batch(ctx, batch).expect("ptc run_batch");
+        let elapsed = started.elapsed();
+        let entry = completion.results.into_iter().next().expect("entry");
+        assert!(entry.error.is_none(), "unexpected error: {:?}", entry.error);
+        let result = entry.result.expect("result");
+        assert_eq!(result.status, RunnerStatus::Completed);
+        assert_eq!(
+            *client_impl.batch_submissions.lock().expect("lock"),
+            1,
+            "batch must stay submitted in parallel without sequential downgrade"
+        );
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "two 220ms tasks must finish concurrently, elapsed={elapsed:?}"
+        );
+        let ptc_out: PtcExecutionResult =
+            serde_json::from_value(result.output.expect("output")).unwrap();
+        assert_eq!(ptc_out.parallel_batches, 1);
+        assert_eq!(ptc_out.tool_calls_executed, 2);
     }
 }

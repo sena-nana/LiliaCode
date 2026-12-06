@@ -17,9 +17,10 @@ use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 use nana_ui::{ButtonKind, SplitAxis};
 
 use crate::messages::{CodingMsg, PendingConfirmAction, ShellMsg};
-use crate::panels::vertical_fill_scroll;
+use crate::panels::{outlined_item_card, vertical_fill_scroll};
 use crate::store::{
-    DiffFileRow, DiffHunkRow, GitStatusEntryRowStoreFields, ShellStoreStoreFields,
+    DiffFileRow, DiffHunkRow, GitLogEntryRowStoreFields, GitStashEntryRowStoreFields,
+    GitStatusEntryRowStoreFields, GitWorktreeRowStoreFields, ShellStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
@@ -30,7 +31,6 @@ const COMPACT_DIFF_LIST_HEIGHT_PX: f32 = 176.0;
 const BRANCH_SELECT_MAX_WIDTH_PX: f32 = 148.0;
 
 pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
-    let shell = store.shell();
     let tools = store.tools();
     let branch_control = dynamic(
         move || {
@@ -80,7 +80,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     layout.flex_shrink = Some(1.0);
                     layout.allow_shrink = true;
                 }
-                bind_target_dynamic(
+                bind_target(
                     widget(select_widget).on_cx(move |_, ev: &SelectChanged, cx| {
                         let target = ev.value.to_string();
                         if !target.trim().is_empty() && target != active_branch {
@@ -89,12 +89,12 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             ));
                         }
                     }),
-                    String::from("lilia.diff.branch-select"),
+                    target_ids::DIFF_BRANCH_SELECT,
                 )
                 .into_any()
             };
 
-            let new_branch_toggle = bind_target_dynamic(
+            let new_branch_toggle = bind_target(
                 widget(
                     IconButton::new(tabler::GIT_BRANCH, "新建分支")
                         .kind(ButtonKind::Subtle)
@@ -114,7 +114,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         CodingMsg::ToggleNewBranchForm,
                     ));
                 }),
-                String::from("lilia.diff.new-branch-toggle"),
+                target_ids::DIFF_NEW_BRANCH_TOGGLE,
             );
 
             widget(
@@ -151,29 +151,169 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 }
             }),
         widget(Stack::spacer()),
-        segmented().label("代码变更视图").children((
+        when(
+            move || tools.git_is_repo().get(),
+            || {
+                bind_target(
+                    widget(
+                        ActionMenu::new()
+                            .trigger_tool(
+                                tabler::GIT_PULL_REQUEST,
+                                "远端与暂存",
+                                ButtonKind::Subtle,
+                            )
+                            .accessible_name("远端与暂存菜单")
+                            .placement(PopoverPlacement::Bottom),
+                    )
+                    .children((
+                        bind_target(
+                            widget(
+                                ActionMenuItem::new("拉取索引 (Fetch)").leading(tabler::REFRESH),
+                            )
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    CodingMsg::GitFetch,
+                                ));
+                            }),
+                            target_ids::DIFF_GIT_FETCH,
+                        ),
+                        bind_target(
+                            widget(
+                                ActionMenuItem::new("拉取并合并 (Pull)")
+                                    .leading(tabler::ARROW_DOWN),
+                            )
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    CodingMsg::GitPull,
+                                ));
+                            }),
+                            target_ids::DIFF_GIT_PULL,
+                        ),
+                        bind_target(
+                            widget(
+                                ActionMenuItem::new("推送至远端 (Push)").leading(tabler::ARROW_UP),
+                            )
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    CodingMsg::GitPush,
+                                ));
+                            }),
+                            target_ids::DIFF_GIT_PUSH,
+                        ),
+                        bind_target(
+                            widget(
+                                ActionMenuItem::new("暂存当前更改 (Stash)")
+                                    .leading(tabler::ARCHIVE),
+                            )
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    CodingMsg::GitStashPush(None),
+                                ));
+                            }),
+                            target_ids::DIFF_GIT_STASH_PUSH,
+                        ),
+                        bind_target(
+                            widget(
+                                ActionMenuItem::new("恢复最新暂存 (Stash Pop)")
+                                    .leading(tabler::ARCHIVE_OFF),
+                            )
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::RequestConfirm(PendingConfirmAction::GitStashPop(
+                                        None,
+                                    )),
+                                ));
+                            }),
+                            target_ids::DIFF_GIT_STASH_POP,
+                        ),
+                    )),
+                    target_ids::DIFF_REMOTE_MENU,
+                )
+            },
+        ),
+        when(
+            move || tools.diff_subtab().get() == "changes",
+            move || {
+                segmented().label("代码变更视图").children((
+                    bind_target(
+                        segmented_option("未暂存")
+                            .selected(move || !tools.diff_view_staged().get())
+                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    CodingMsg::SetDiffViewStaged(false),
+                                ));
+                            }),
+                        target_ids::DIFF_VIEW_UNSTAGED,
+                    ),
+                    bind_target(
+                        segmented_option("已暂存")
+                            .selected(move || tools.diff_view_staged().get())
+                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    CodingMsg::SetDiffViewStaged(true),
+                                ));
+                            }),
+                        target_ids::DIFF_VIEW_STAGED,
+                    ),
+                ))
+            },
+        ),
+    ));
+
+    let subtab_bar = widget(
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Sm)
+            .align(AlignSpec::Center)
+            .padding_step(SpacingStep::Xxl, SpacingStep::Xs)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children(
+        segmented().label("Git 面板视图").children((
             bind_target(
-                segmented_option("未暂存")
-                    .selected(move || !tools.diff_view_staged().get())
+                segmented_option("变更")
+                    .selected(move || {
+                        let tab = tools.diff_subtab().get();
+                        tab.is_empty() || tab == "changes"
+                    })
                     .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                         cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            CodingMsg::SetDiffViewStaged(false),
+                            CodingMsg::SetDiffSubtab("changes"),
                         ));
                     }),
-                target_ids::DIFF_VIEW_UNSTAGED,
+                target_ids::DIFF_SUBTAB_CHANGES,
             ),
             bind_target(
-                segmented_option("已暂存")
-                    .selected(move || tools.diff_view_staged().get())
+                segmented_option("提交记录")
+                    .selected(move || tools.diff_subtab().get() == "log")
                     .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                         cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            CodingMsg::SetDiffViewStaged(true),
+                            CodingMsg::SetDiffSubtab("log"),
                         ));
                     }),
-                target_ids::DIFF_VIEW_STAGED,
+                target_ids::DIFF_SUBTAB_LOG,
+            ),
+            bind_target(
+                segmented_option("暂存列表")
+                    .selected(move || tools.diff_subtab().get() == "stashes")
+                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            CodingMsg::SetDiffSubtab("stashes"),
+                        ));
+                    }),
+                target_ids::DIFF_SUBTAB_STASHES,
+            ),
+            bind_target(
+                segmented_option("工作树")
+                    .selected(move || tools.diff_subtab().get() == "worktrees")
+                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            CodingMsg::SetDiffSubtab("worktrees"),
+                        ));
+                    }),
+                target_ids::DIFF_SUBTAB_WORKTREES,
             ),
         )),
-    ));
+    );
 
     let new_branch_bar = when(
         move || tools.git_is_repo().get() && tools.new_branch_form_open().get(),
@@ -197,7 +337,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             layout.allow_shrink = true;
                         }),
                 )
-                .children(bind_target_dynamic(
+                .children(bind_target(
                     text_input()
                         .label("新分支名称")
                         .placeholder("输入新分支名称（如 feat/my-branch）")
@@ -214,9 +354,9 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                 ));
                             }
                         }),
-                    String::from("lilia.diff.new-branch.input"),
+                    target_ids::DIFF_NEW_BRANCH_INPUT,
                 )),
-                bind_target_dynamic(
+                bind_target(
                     widget(
                         Button::new("创建并切换")
                             .kind(ButtonKind::Primary)
@@ -229,9 +369,9 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             CodingMsg::GitCreateBranch,
                         ));
                     }),
-                    String::from("lilia.diff.new-branch.create"),
+                    target_ids::DIFF_NEW_BRANCH_CREATE,
                 ),
-                bind_target_dynamic(
+                bind_target(
                     widget(
                         IconButton::new(tabler::X, "取消新建分支")
                             .kind(ButtonKind::Text)
@@ -244,7 +384,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             CodingMsg::ToggleNewBranchForm,
                         ));
                     }),
-                    String::from("lilia.diff.new-branch.cancel"),
+                    target_ids::DIFF_NEW_BRANCH_CANCEL,
                 ),
             ))
         },
@@ -259,7 +399,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
     };
 
     let commit_bar = when(
-        move || tools.git_is_repo().get(),
+        move || tools.git_is_repo().get() && tools.diff_subtab().get() == "changes",
         move || {
             widget(
                 Stack::bar(0.0)
@@ -325,7 +465,31 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
         },
     );
 
-    let main_split = dynamic(
+    let body_area = dynamic(
+        move || tools.diff_subtab().get(),
+        move |subtab| match subtab.as_str() {
+            "log" => build_git_log_view(store).into_any(),
+            "stashes" => build_git_stashes_view(store).into_any(),
+            "worktrees" => build_git_worktrees_view(store).into_any(),
+            _ => build_diff_changes_split(store).into_any(),
+        },
+    )
+    .grow();
+
+    widget(Stack::fill_column(0.0).min_width(LengthSpec::Px(0.0))).children((
+        toolbar,
+        divider(),
+        subtab_bar,
+        new_branch_bar,
+        commit_bar,
+        divider(),
+        body_area,
+    ))
+}
+
+fn build_diff_changes_split(store: Store<WorkbenchStore>) -> impl IntoView {
+    let shell = store.shell();
+    dynamic(
         move || shell.inspector_width_px().get() >= WIDE_DIFF_THRESHOLD_PX,
         move |is_wide| {
             let list_el = build_diff_files_list(store);
@@ -355,14 +519,450 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
             }
         },
     )
-    .grow();
+    .grow()
+}
 
-    widget(Stack::fill_column(0.0).min_width(LengthSpec::Px(0.0))).children((
-        toolbar,
-        new_branch_bar,
-        commit_bar,
+fn build_git_log_view(store: Store<WorkbenchStore>) -> impl IntoView {
+    let tools = store.tools();
+    let header = widget(
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Sm)
+            .align(AlignSpec::Center)
+            .padding_step(SpacingStep::Xl, SpacingStep::Sm)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            Text::new("近期提交记录")
+                .role(TypeRole::Hint)
+                .weight(TextWeight::Semibold)
+                .color(SemanticColorRole::Text),
+        ),
+        widget(Stack::spacer()),
+        widget(
+            Button::new("刷新")
+                .kind(ButtonKind::Subtle)
+                .size(ControlSize::Small)
+                .icon(tabler::REFRESH),
+        )
+        .on_cx(|_, _: &Activate, cx| {
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                CodingMsg::GitRefreshLog,
+            ));
+        }),
+    ));
+
+    let list_body = widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Sm)
+            .padding_step(SpacingStep::Xl, SpacingStep::Md)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        when(
+            move || !tools.git_is_repo().get(),
+            || {
+                empty_state("当前工作区未初始化 Git 仓库")
+                    .compact(true)
+                    .into_any()
+            },
+        ),
+        when(
+            move || tools.git_is_repo().get() && tools.git_log_entries().is_empty(),
+            || {
+                empty_state("暂无提交记录")
+                    .message(Some(Arc::from("点击右上角刷新以加载近期提交历史。")))
+                    .compact(true)
+                    .into_any()
+            },
+        ),
+        tools
+            .git_log_entries()
+            .keyed(|entry| entry.hash.clone())
+            .each(|entry| {
+                widget(outlined_item_card(SpacingStep::Sm)).children((
+                    widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        status_badge(move || Arc::<str>::from(entry.short_hash().get()))
+                            .tone(StatusTone::Info)
+                            .compact(true),
+                        widget(
+                            Text::new("")
+                                .weight(TextWeight::Medium)
+                                .color(SemanticColorRole::Text)
+                                .truncating(),
+                        )
+                        .flex_shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0))
+                        .value(move || entry.subject().get()),
+                    )),
+                    widget(
+                        Text::new("")
+                            .role(TypeRole::Hint)
+                            .color(SemanticColorRole::Muted),
+                    )
+                    .value(move || {
+                        format!(
+                            "{} · {}",
+                            entry.author_name().get(),
+                            entry.timestamp().get()
+                        )
+                    }),
+                ))
+            })
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
+    ));
+
+    widget(
+        Stack::fill_column(0.0)
+            .min_width(LengthSpec::Px(0.0))
+            .min_height(LengthSpec::Px(0.0)),
+    )
+    .children((
+        header,
         divider(),
-        main_split,
+        widget(vertical_fill_scroll("提交记录列表")).children(list_body),
+    ))
+}
+
+fn build_git_stashes_view(store: Store<WorkbenchStore>) -> impl IntoView {
+    let tools = store.tools();
+    let header = widget(
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Sm)
+            .align(AlignSpec::Center)
+            .padding_step(SpacingStep::Xl, SpacingStep::Sm)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            Text::new("暂存列表 (Stash)")
+                .role(TypeRole::Hint)
+                .weight(TextWeight::Semibold)
+                .color(SemanticColorRole::Text),
+        ),
+        widget(Stack::spacer()),
+        widget(
+            Button::new("暂存当前更改")
+                .kind(ButtonKind::Subtle)
+                .size(ControlSize::Small)
+                .icon(tabler::ARCHIVE),
+        )
+        .disabled(move || !tools.git_is_repo().get())
+        .on_cx(|_, _: &Activate, cx| {
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                CodingMsg::GitStashPush(None),
+            ));
+        }),
+        widget(
+            Button::new("刷新")
+                .kind(ButtonKind::Subtle)
+                .size(ControlSize::Small)
+                .icon(tabler::REFRESH),
+        )
+        .on_cx(|_, _: &Activate, cx| {
+            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                CodingMsg::GitRefreshStashes,
+            ));
+        }),
+    ));
+
+    let list_body = widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Sm)
+            .padding_step(SpacingStep::Xl, SpacingStep::Md)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        when(
+            move || tools.git_stashes().is_empty(),
+            || {
+                empty_state("暂无暂存条目")
+                    .message(Some(Arc::from(
+                        "可通过“暂存当前更改”保存未提交的工作区改动。",
+                    )))
+                    .compact(true)
+                    .into_any()
+            },
+        ),
+        tools
+            .git_stashes()
+            .keyed(|entry| format!("{}:{}", entry.index, entry.reference))
+            .each(|entry| {
+                let stash_idx = entry.index().get_untracked();
+                widget(outlined_item_card(SpacingStep::Sm)).children((
+                    widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        status_badge(move || Arc::<str>::from(entry.reference().get()))
+                            .tone(StatusTone::Info)
+                            .compact(true),
+                        when(
+                            move || !entry.branch().get().is_empty(),
+                            move || {
+                                status_badge(move || Arc::<str>::from(entry.branch().get()))
+                                    .tone(StatusTone::Neutral)
+                                    .compact(true)
+                            },
+                        ),
+                        widget(Stack::spacer()),
+                        widget(
+                            Button::new("弹出恢复")
+                                .kind(ButtonKind::Subtle)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ShellMsg::RequestConfirm(PendingConfirmAction::GitStashPop(Some(
+                                    stash_idx,
+                                ))),
+                            ));
+                        }),
+                    )),
+                    widget(Text::new("").color(SemanticColorRole::Text))
+                        .value(move || entry.message().get()),
+                ))
+            })
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
+    ));
+
+    widget(
+        Stack::fill_column(0.0)
+            .min_width(LengthSpec::Px(0.0))
+            .min_height(LengthSpec::Px(0.0)),
+    )
+    .children((
+        header,
+        divider(),
+        widget(vertical_fill_scroll("暂存条目列表")).children(list_body),
+    ))
+}
+
+fn build_git_worktrees_view(store: Store<WorkbenchStore>) -> impl IntoView {
+    let tools = store.tools();
+    let add_form = widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xs)
+            .padding_step(SpacingStep::Xl, SpacingStep::Sm)
+            .surface(SemanticColorRole::Subtle)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            Stack::bar(0.0)
+                .gap_step(SpacingStep::Sm)
+                .align(AlignSpec::Center)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((
+            widget(
+                Text::new("Git 工作树")
+                    .role(TypeRole::Hint)
+                    .weight(TextWeight::Semibold)
+                    .color(SemanticColorRole::Text),
+            ),
+            widget(Stack::spacer()),
+            widget(
+                Button::new("刷新")
+                    .kind(ButtonKind::Subtle)
+                    .size(ControlSize::Small)
+                    .icon(tabler::REFRESH),
+            )
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    CodingMsg::GitRefreshWorktrees,
+                ));
+            }),
+        )),
+        widget(
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Sm)
+                .align(AlignSpec::Center)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((
+            widget(
+                Stack::row(0.0)
+                    .width(LengthSpec::Px(0.0))
+                    .grow(1.0)
+                    .shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0))
+                    .with_layout(|layout| {
+                        layout.allow_shrink = true;
+                    }),
+            )
+            .children(bind_target(
+                text_input()
+                    .label("工作树路径")
+                    .placeholder("相对或子目录路径（如 .worktrees/feat）")
+                    .model(tools.draft_worktree_path()),
+                target_ids::DIFF_WORKTREE_PATH_INPUT,
+            )),
+            widget(
+                Stack::row(0.0)
+                    .width(LengthSpec::Px(0.0))
+                    .grow(1.0)
+                    .shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0))
+                    .with_layout(|layout| {
+                        layout.allow_shrink = true;
+                    }),
+            )
+            .children(bind_target(
+                text_input()
+                    .label("分支名（可选）")
+                    .placeholder("新分支或已有分支（留空则分离）")
+                    .model(tools.draft_worktree_branch()),
+                target_ids::DIFF_WORKTREE_BRANCH_INPUT,
+            )),
+            bind_target(
+                widget(
+                    Button::new("新增")
+                        .kind(ButtonKind::Primary)
+                        .size(ControlSize::Small),
+                )
+                .flex_shrink(0.0)
+                .disabled(move || {
+                    !tools.git_is_repo().get()
+                        || tools.draft_worktree_path().get().trim().is_empty()
+                })
+                .on_cx(move |_, _: &Activate, cx| {
+                    let path = tools.draft_worktree_path().get_untracked();
+                    let branch = tools.draft_worktree_branch().get_untracked();
+                    let branch_opt = (!branch.trim().is_empty()).then_some(branch);
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        CodingMsg::GitWorktreeAdd {
+                            path,
+                            branch: branch_opt,
+                        },
+                    ));
+                }),
+                target_ids::DIFF_WORKTREE_ADD,
+            ),
+        )),
+    ));
+
+    let list_body = widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Sm)
+            .padding_step(SpacingStep::Xl, SpacingStep::Md)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        when(
+            move || tools.git_worktrees().is_empty(),
+            || {
+                empty_state("暂无工作树记录")
+                    .message(Some(Arc::from("点击刷新或填写上方路径创建隔离工作树。")))
+                    .compact(true)
+                    .into_any()
+            },
+        ),
+        tools
+            .git_worktrees()
+            .keyed(|wt| wt.path.clone())
+            .each(|wt| {
+                let wt_path = wt.path().get_untracked();
+                let remove_path = wt_path.clone();
+                let remove_target_id =
+                    format!("{}{}", target_ids::DIFF_WORKTREE_REMOVE_PREFIX, wt_path);
+                let is_bare = wt.is_bare().get_untracked();
+                widget(outlined_item_card(SpacingStep::Sm)).children((
+                    widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        status_badge(move || {
+                            let branch = wt.branch().get();
+                            if !branch.is_empty() {
+                                Arc::<str>::from(branch)
+                            } else if wt.is_detached().get() {
+                                Arc::<str>::from("游离 HEAD")
+                            } else if wt.is_bare().get() {
+                                Arc::<str>::from("裸仓库")
+                            } else {
+                                Arc::<str>::from("工作树")
+                            }
+                        })
+                        .tone(StatusTone::Info)
+                        .compact(true),
+                        when(
+                            move || !wt.head().get().is_empty(),
+                            move || {
+                                status_badge(move || {
+                                    let head: String = wt.head().get().chars().take(8).collect();
+                                    Arc::<str>::from(head)
+                                })
+                                .tone(StatusTone::Neutral)
+                                .compact(true)
+                            },
+                        ),
+                        widget(Stack::spacer()),
+                        (!is_bare).then(|| {
+                            bind_target_dynamic(
+                                widget(
+                                    Button::new("移除")
+                                        .kind(ButtonKind::Subtle)
+                                        .size(ControlSize::Small),
+                                )
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                ShellMsg::RequestConfirm(
+                                                    PendingConfirmAction::GitRemoveWorktree(
+                                                        remove_path.clone(),
+                                                    ),
+                                                ),
+                                            ),
+                                        );
+                                    },
+                                ),
+                                remove_target_id,
+                            )
+                        }),
+                    )),
+                    widget(PathText::new(display_path(&wt_path, false)))
+                        .flex_shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0)),
+                ))
+            })
+            .container(widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .min_width(LengthSpec::Px(0.0)),
+            )),
+    ));
+
+    widget(
+        Stack::fill_column(0.0)
+            .min_width(LengthSpec::Px(0.0))
+            .min_height(LengthSpec::Px(0.0)),
+    )
+    .children((
+        add_form,
+        divider(),
+        widget(vertical_fill_scroll("Git 工作树列表")).children(list_body),
     ))
 }
 
@@ -432,7 +1032,7 @@ fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
                                 .any(|e| e.bucket != "Staged")
                         },
                         || {
-                            bind_target_dynamic(
+                            bind_target(
                                 widget(
                                     Button::new("全部暂存")
                                         .kind(ButtonKind::Subtle)
@@ -443,7 +1043,7 @@ fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
                                         CodingMsg::GitStageAll,
                                     ));
                                 }),
-                                String::from("lilia.diff.stage-all"),
+                                target_ids::DIFF_STAGE_ALL,
                             )
                         },
                     ),
@@ -456,7 +1056,7 @@ fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
                                 .any(|e| e.bucket == "Staged")
                         },
                         || {
-                            bind_target_dynamic(
+                            bind_target(
                                 widget(
                                     Button::new("全部取消暂存")
                                         .kind(ButtonKind::Subtle)
@@ -467,7 +1067,7 @@ fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
                                         CodingMsg::GitUnstageAll,
                                     ));
                                 }),
-                                String::from("lilia.diff.unstage-all"),
+                                target_ids::DIFF_UNSTAGE_ALL,
                             )
                         },
                     ),

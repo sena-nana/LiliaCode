@@ -20,6 +20,7 @@ pub const ACTION_STOP_GENERATION: &str = "task.stop";
 pub const ACTION_TOGGLE_PLAN_MODE: &str = "task.plan_mode";
 pub const ACTION_FORK_SESSION: &str = "task.fork";
 pub const ACTION_COMPACT_SESSION: &str = "task.compact";
+pub const ACTION_FIND_IN_CONVERSATION: &str = "conversation.find";
 pub const ACTION_TAB_CONVERSATION: &str = "tab.conversation";
 pub const ACTION_TAB_DIFF: &str = "tab.diff";
 pub const ACTION_TAB_FILES: &str = "tab.files";
@@ -84,6 +85,10 @@ pub fn build_action_keymap() -> Keymap {
         KeyBinding::new(ACTION_TOGGLE_INSPECTOR, CapturedStroke::new("\\", primary)),
         KeyBinding::new(ACTION_TOGGLE_TERMINAL, CapturedStroke::new("j", primary)),
         KeyBinding::new(ACTION_TAB_SETTINGS, CapturedStroke::new(",", primary)),
+        KeyBinding::new(
+            ACTION_FIND_IN_CONVERSATION,
+            CapturedStroke::new("f", primary),
+        ),
         KeyBinding::new(
             ACTION_STOP_GENERATION,
             CapturedStroke::new("Escape", KeyModifiers::empty()),
@@ -252,5 +257,13 @@ pub fn build_action_registry() -> ActionRegistry {
                 .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
         )
         .expect("unique compact action id");
+    registry
+        .register(
+            ActionDescriptor::labeled(ACTION_FIND_IN_CONVERSATION, "在当前对话中查找")
+                .category("会话")
+                .keywords(["find", "search", "conversation", "查找", "搜索"])
+                .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
+        )
+        .expect("unique conversation find action id");
     registry
 }

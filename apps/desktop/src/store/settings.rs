@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use lilia_harness::{
     DetectedEnvProvider, LiliaMode, LiliaProviderProfile, LiliaTrajectoryView,
     RuntimeIntrospection, RuntimeScopeSummary, UserPluginSummary, has_provider_credential,
@@ -41,6 +43,14 @@ pub struct WebSearchSettingsState {
     pub endpoint_override: String,
     pub max_results: usize,
     pub has_api_key: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct PermissionRuleRow {
+    pub id: String,
+    pub action: String,
+    pub tool_pattern: String,
+    pub scope_summary: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -228,6 +238,9 @@ pub struct TelemetrySnapshot {
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
     pub cache_hit_label: String,
+    pub estimated_cost_label: String,
+    pub context_utilization_label: String,
+    pub context_utilization_bp: u16,
 }
 
 impl TelemetrySnapshot {
@@ -238,17 +251,46 @@ impl TelemetrySnapshot {
                 cache_read_tokens: 0,
                 cache_creation_tokens: 0,
                 cache_hit_label: String::from("--"),
+                estimated_cost_label: String::from("--"),
+                context_utilization_label: String::from("--"),
+                context_utilization_bp: 0,
             };
         };
         let total_tokens = view.total_tokens();
         let cache_read_tokens = view.cache_read_tokens();
         let cache_creation_tokens = view.cache_creation_tokens();
         let cache_hit_label = format_cache_hit_ratio(view.cache_hit_ratio(), total_tokens);
+        let estimated_cost_label = match view.total_cost_usd() {
+            Some(cost) if cost.is_finite() => {
+                if cost < 0.01 && cost > 0.0 {
+                    format!("${cost:.4}")
+                } else {
+                    format!("${cost:.2}")
+                }
+            }
+            _ => String::from("--"),
+        };
+        let (context_utilization_label, context_utilization_bp) = match view.context_utilization {
+            Some(ratio) if ratio.is_finite() => {
+                let pct = (ratio * 100.0).clamp(0.0, 200.0);
+                let bp = (ratio * 10_000.0).round().clamp(0.0, 20_000.0) as u16;
+                let label = if let Some(cw) = view.context_window.filter(|&w| w > 0) {
+                    format!("{pct:.0}% ({}k)", cw / 1_000)
+                } else {
+                    format!("{pct:.0}%")
+                };
+                (label, bp)
+            }
+            _ => (String::from("--"), 0),
+        };
         Self {
             total_tokens,
             cache_read_tokens,
             cache_creation_tokens,
             cache_hit_label,
+            estimated_cost_label,
+            context_utilization_label,
+            context_utilization_bp,
         }
     }
 }
@@ -330,6 +372,16 @@ pub struct SettingsStore {
     pub discovered_provider_models: Vec<String>,
     pub provider_models_error: String,
     pub draft_provider_is_default: bool,
+    pub draft_provider_models: Vec<String>,
+    pub draft_provider_model_input: String,
+    pub draft_provider_proxy_url: String,
+    pub draft_provider_custom_headers: String,
+    pub draft_provider_context_window: String,
+    pub provider_models_by_id: BTreeMap<String, Vec<String>>,
+    pub permission_rules: Vec<PermissionRuleRow>,
+    pub draft_permission_action: String,
+    pub draft_permission_tool: String,
+    pub draft_permission_pattern: String,
     pub draft_editing_profile_name: String,
     pub draft_profile_name: String,
     pub draft_profile_base_mode: String,
@@ -343,12 +395,16 @@ pub struct SettingsStore {
     pub mcp_servers: Vec<McpServerRow>,
     pub draft_mcp_editing_name: String,
     pub draft_mcp_editing_scope: String,
+    pub draft_mcp_scope: String,
     pub draft_mcp_enabled: bool,
     pub draft_mcp_name: String,
     pub draft_mcp_transport: String,
     pub draft_mcp_command: String,
     pub draft_mcp_args: String,
+    pub draft_mcp_cwd: String,
+    pub draft_mcp_env: String,
     pub draft_mcp_url: String,
+    pub draft_mcp_headers: String,
     pub draft_mcp_auth_token: String,
     pub draft_mcp_requires_approval: bool,
     pub hook_rules: Vec<HookRuleRow>,
@@ -361,6 +417,8 @@ pub struct SettingsStore {
     pub draft_hook_command: String,
     pub draft_hook_args: String,
     pub draft_editing_skill_name: String,
+    pub draft_editing_skill_scope: String,
+    pub draft_skill_scope: String,
     pub draft_skill_name: String,
     pub draft_skill_description: String,
     pub draft_skill_body: String,
@@ -378,6 +436,8 @@ pub struct SettingsStore {
     pub draft_plugin_description: String,
     pub draft_plugin_kind: String,
     pub memories: Vec<MemoryItemRow>,
+    pub memory_search_query: String,
+    pub memory_scope_filter: String,
     pub draft_editing_memory_id: String,
     pub draft_memory_scope: String,
     pub draft_memory_title: String,
@@ -385,11 +445,17 @@ pub struct SettingsStore {
     pub draft_memory_tags: String,
     pub automations: Vec<AutomationItemRow>,
     pub automation_runs: Vec<AutomationRunRow>,
+    pub automation_schedules: BTreeMap<String, String>,
+    pub automation_run_tasks: BTreeMap<String, String>,
     pub running_automation_id: String,
     pub draft_editing_automation_id: String,
     pub draft_automation_name: String,
     pub draft_automation_prompt: String,
+    pub draft_automation_schedule_kind: String,
     pub draft_automation_interval_secs: String,
+    pub draft_automation_cron_expr: String,
+    pub draft_automation_permission_mode: String,
+    pub draft_automation_project_id: String,
     pub draft_legacy_db_path: String,
     pub legacy_preview_ready: bool,
     pub legacy_preview_summary: String,
@@ -399,6 +465,9 @@ pub struct SettingsStore {
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
     pub cache_hit_label: String,
+    pub estimated_cost_label: String,
+    pub context_utilization_label: String,
+    pub context_utilization_bp: u16,
     pub remote_require_hmac: bool,
     pub lilia_home_path: String,
 }
@@ -421,6 +490,16 @@ impl SettingsStore {
             discovered_provider_models: Vec::new(),
             provider_models_error: String::new(),
             draft_provider_is_default: true,
+            draft_provider_models: Vec::new(),
+            draft_provider_model_input: String::new(),
+            draft_provider_proxy_url: String::new(),
+            draft_provider_custom_headers: String::new(),
+            draft_provider_context_window: String::new(),
+            provider_models_by_id: BTreeMap::new(),
+            permission_rules: Vec::new(),
+            draft_permission_action: String::from("allow"),
+            draft_permission_tool: String::new(),
+            draft_permission_pattern: String::new(),
             draft_editing_profile_name: String::new(),
             draft_profile_name: String::new(),
             draft_profile_base_mode: String::from("standard"),
@@ -434,12 +513,16 @@ impl SettingsStore {
             mcp_servers: Vec::new(),
             draft_mcp_editing_name: String::new(),
             draft_mcp_editing_scope: String::from("global"),
+            draft_mcp_scope: String::from("global"),
             draft_mcp_enabled: true,
             draft_mcp_name: String::new(),
             draft_mcp_transport: String::from("stdio"),
             draft_mcp_command: String::new(),
             draft_mcp_args: String::new(),
+            draft_mcp_cwd: String::new(),
+            draft_mcp_env: String::new(),
             draft_mcp_url: String::new(),
+            draft_mcp_headers: String::new(),
             draft_mcp_auth_token: String::new(),
             draft_mcp_requires_approval: true,
             hook_rules: Vec::new(),
@@ -452,6 +535,8 @@ impl SettingsStore {
             draft_hook_command: String::new(),
             draft_hook_args: String::new(),
             draft_editing_skill_name: String::new(),
+            draft_editing_skill_scope: String::from("global"),
+            draft_skill_scope: String::from("global"),
             draft_skill_name: String::new(),
             draft_skill_description: String::new(),
             draft_skill_body: String::new(),
@@ -469,6 +554,8 @@ impl SettingsStore {
             draft_plugin_description: String::new(),
             draft_plugin_kind: String::from("rust_crate"),
             memories: Vec::new(),
+            memory_search_query: String::new(),
+            memory_scope_filter: String::from("all"),
             draft_editing_memory_id: String::new(),
             draft_memory_scope: String::from("global"),
             draft_memory_title: String::new(),
@@ -476,11 +563,17 @@ impl SettingsStore {
             draft_memory_tags: String::new(),
             automations: Vec::new(),
             automation_runs: Vec::new(),
+            automation_schedules: BTreeMap::new(),
+            automation_run_tasks: BTreeMap::new(),
             running_automation_id: String::new(),
             draft_editing_automation_id: String::new(),
             draft_automation_name: String::new(),
             draft_automation_prompt: String::new(),
+            draft_automation_schedule_kind: String::from("interval"),
             draft_automation_interval_secs: String::from("3600"),
+            draft_automation_cron_expr: String::new(),
+            draft_automation_permission_mode: String::from("ask"),
+            draft_automation_project_id: String::new(),
             draft_legacy_db_path: String::new(),
             legacy_preview_ready: false,
             legacy_preview_summary: String::new(),
@@ -490,6 +583,9 @@ impl SettingsStore {
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
             cache_hit_label: String::from("--"),
+            estimated_cost_label: String::from("--"),
+            context_utilization_label: String::from("--"),
+            context_utilization_bp: 0,
             remote_require_hmac: false,
             lilia_home_path: default_lilia_home_display(),
         }

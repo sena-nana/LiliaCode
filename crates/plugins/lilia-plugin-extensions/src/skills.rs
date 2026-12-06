@@ -57,9 +57,36 @@ pub struct SkillDescriptor {
     pub slash_command: String,
     pub scope: SkillScope,
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tools: Vec<String>,
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
     pub body: String,
+}
+
+impl SkillDescriptor {
+    /// Returns `true` when `tool_name` is permitted by this skill's `allowed-tools` policy.
+    /// When `allowed_tools` is empty, no per-skill tool restriction applies.
+    pub fn allows_tool(&self, tool_name: &str) -> bool {
+        if self.allowed_tools.is_empty() {
+            return true;
+        }
+        let target = tool_name.trim();
+        self.allowed_tools
+            .iter()
+            .any(|pattern| crate::hooks::glob_matches(pattern, target))
+    }
+
+    /// Enforces this skill's `allowed-tools` frontmatter declaration against `tool_name`.
+    pub fn enforce_tool(&self, tool_name: &str) -> Result<(), ExtensionsError> {
+        if self.allows_tool(tool_name) {
+            return Ok(());
+        }
+        Err(ExtensionsError::SkillToolDenied {
+            skill: self.name.clone(),
+            tool: tool_name.to_owned(),
+        })
+    }
 }
 
 /// Result of resolving a `/` slash command against the [`SkillRegistry`].
@@ -146,6 +173,18 @@ impl SkillRegistry {
                     .trim_start_matches('/')
                     .eq_ignore_ascii_case(&needle)
         })
+    }
+
+    /// Checks whether `tool_name` is permitted when `skill_name` is active.
+    pub fn enforce_tool_allowed(
+        &self,
+        skill_name: &str,
+        tool_name: &str,
+    ) -> Result<(), ExtensionsError> {
+        let Some(skill) = self.get(skill_name) else {
+            return Ok(());
+        };
+        skill.enforce_tool(tool_name)
     }
 
     /// Resolves a user prompt beginning with `/<skill-name> [arguments]`.
@@ -244,7 +283,7 @@ pub fn parse_skill_markdown(
             reason: "unterminated YAML frontmatter (missing closing `---`)".into(),
         })?;
 
-    let mut fields = parse_yaml_frontmatter(frontmatter);
+    let (mut fields, mut arrays) = parse_yaml_frontmatter_with_lists(frontmatter);
     let name = fields
         .remove("name")
         .map(|v| v.trim().to_owned())
@@ -284,12 +323,15 @@ pub fn parse_skill_markdown(
         })
         .unwrap_or_else(|| format!("/{name}"));
 
+    let allowed_tools = extract_allowed_tools(&mut fields, &mut arrays);
+
     Ok(SkillDescriptor {
         name,
         description,
         slash_command,
         scope,
         path: path.to_path_buf(),
+        allowed_tools,
         metadata: fields,
         body: body.trim().to_owned(),
     })
@@ -426,8 +468,11 @@ fn split_frontmatter(after_open: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn parse_yaml_frontmatter(frontmatter: &str) -> BTreeMap<String, String> {
+fn parse_yaml_frontmatter_with_lists(
+    frontmatter: &str,
+) -> (BTreeMap<String, String>, BTreeMap<String, Vec<String>>) {
     let mut map = BTreeMap::new();
+    let mut lists: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let lines: Vec<&str> = frontmatter.lines().collect();
     let mut i = 0usize;
     let mut current_parent: Option<String> = None;
@@ -460,8 +505,57 @@ fn parse_yaml_frontmatter(frontmatter: &str) -> BTreeMap<String, String> {
         };
 
         if val.is_empty() {
+            // Check if subsequent indented lines form a YAML sequence (`- item`).
+            let mut j = i + 1;
+            let mut seq_items = Vec::new();
+            let mut is_sequence = false;
+            while j < lines.len() {
+                let next_line = lines[j];
+                let next_trimmed = next_line.trim();
+                if next_trimmed.is_empty() || next_trimmed.starts_with('#') {
+                    j += 1;
+                    continue;
+                }
+                let next_indent = next_line.len() - next_line.trim_start_matches([' ', '\t']).len();
+                if next_indent < indent {
+                    break;
+                }
+                if let Some(after_dash) = next_trimmed.strip_prefix('-')
+                    && (after_dash.is_empty() || after_dash.starts_with([' ', '\t']))
+                {
+                    is_sequence = true;
+                    let item = unquote_yaml_scalar(after_dash.trim());
+                    if !item.is_empty() {
+                        seq_items.push(item);
+                    }
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            if is_sequence {
+                if !seq_items.is_empty() {
+                    map.insert(full_key.clone(), seq_items.join(", "));
+                    lists.insert(full_key, seq_items);
+                }
+                i = j;
+                continue;
+            }
+
             if indent == 0 {
                 current_parent = Some(key.to_owned());
+            }
+            i += 1;
+            continue;
+        }
+
+        if val.starts_with('[') && val.ends_with(']') {
+            let parsed = parse_inline_yaml_array(val);
+            if !parsed.is_empty() {
+                map.insert(full_key.clone(), parsed.join(", "));
+                lists.insert(full_key, parsed);
+            } else {
+                map.insert(full_key, String::new());
             }
             i += 1;
             continue;
@@ -498,7 +592,79 @@ fn parse_yaml_frontmatter(frontmatter: &str) -> BTreeMap<String, String> {
         i += 1;
     }
 
-    map
+    (map, lists)
+}
+
+fn parse_inline_yaml_array(raw: &str) -> Vec<String> {
+    let inner = raw
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or("");
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in inner.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => {
+                quote = None;
+                current.push(c);
+            }
+            (Some(_), c) => current.push(c),
+            (None, '"' | '\'') => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            (None, ',') => {
+                let item = unquote_yaml_scalar(current.trim());
+                if !item.is_empty() {
+                    items.push(item);
+                }
+                current.clear();
+            }
+            (None, c) => current.push(c),
+        }
+    }
+    let tail = unquote_yaml_scalar(current.trim());
+    if !tail.is_empty() {
+        items.push(tail);
+    }
+    items
+}
+
+fn extract_allowed_tools(
+    fields: &mut BTreeMap<String, String>,
+    lists: &mut BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut raw_items = lists
+        .remove("allowed-tools")
+        .or_else(|| lists.remove("allowed_tools"))
+        .unwrap_or_default();
+    if raw_items.is_empty()
+        && let Some(scalar) = fields
+            .get("allowed-tools")
+            .or_else(|| fields.get("allowed_tools"))
+    {
+        let trimmed = scalar.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            raw_items = parse_inline_yaml_array(trimmed);
+        } else {
+            raw_items = trimmed
+                .split(',')
+                .flat_map(|part| part.split_whitespace())
+                .map(|part| unquote_yaml_scalar(part.trim()))
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    let mut deduped = Vec::new();
+    for item in raw_items {
+        let cleaned = item.trim().to_owned();
+        if !cleaned.is_empty() && !deduped.contains(&cleaned) {
+            deduped.push(cleaned);
+        }
+    }
+    deduped
 }
 
 fn unquote_yaml_scalar(val: &str) -> String {
@@ -670,12 +836,28 @@ impl SkillsToolRunner {
                 AgentError::not_found(format!("skill `{lookup_name}` not found")),
             )
         })?;
+        if let Some(requested_tool) = request
+            .input
+            .get("tool")
+            .or_else(|| request.input.get("check_tool"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Err(err) = skill.enforce_tool(requested_tool)
+        {
+            return Err(runtime_failure(
+                SKILLS_PLUGIN_ID,
+                &task.task_id,
+                AgentError::new("agent.permission.denied", err.to_string()),
+            ));
+        }
         let output = json!({
             "name": skill.name,
             "description": skill.description,
             "slash_command": skill.slash_command,
             "scope": skill.scope,
             "path": skill.path.to_string_lossy(),
+            "allowed_tools": skill.allowed_tools,
             "metadata": skill.metadata,
             "body": skill.body,
         });

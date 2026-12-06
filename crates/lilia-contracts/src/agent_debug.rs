@@ -1,8 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Checked-in JSON authority for legacy/desktop agent-debug contract discovery.
-pub const AGENT_DEBUG_CONTRACT_JSON: &str =
-    include_str!("../contracts/agent-debug-contract.json");
+pub const AGENT_DEBUG_CONTRACT_JSON: &str = include_str!("../contracts/agent-debug-contract.json");
 
 /// Active wire protocol identifier for native desktop agent-debug v2 sessions.
 pub const AGENT_DEBUG_PROTOCOL_V2: &str = "lilia-agent-debug-v2";
@@ -239,9 +238,10 @@ mod tests {
 
     #[test]
     fn agent_debug_v2_requests_and_responses_roundtrip_wire_shape() {
-        let req: AgentDebugRequest =
-            serde_json::from_value(json!({ "command": "ui-click", "targetId": "lilia.workbench.new-task" }))
-                .expect("parse ui-click");
+        let req: AgentDebugRequest = serde_json::from_value(
+            json!({ "command": "ui-click", "targetId": "lilia.workbench.new-task" }),
+        )
+        .expect("parse ui-click");
         assert_eq!(
             req,
             AgentDebugRequest::UiClick {
@@ -262,10 +262,7 @@ mod tests {
         let value = serde_json::to_value(&snap_resp).expect("serialize snapshot");
         assert_eq!(value["ok"], true);
         assert_eq!(value["snapshot"]["targets"][0]["kind"], "text-input");
-        assert_eq!(
-            value["snapshot"]["targets"][0]["nodeId"],
-            "StableNodeId(1)"
-        );
+        assert_eq!(value["snapshot"]["targets"][0]["nodeId"], "StableNodeId(1)");
 
         let obs_resp = AgentDebugResponse::ok()
             .with_protocol(AGENT_DEBUG_PROTOCOL_V2)

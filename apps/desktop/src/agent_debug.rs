@@ -512,10 +512,11 @@ fn execute_ui_click(
     if target_id == target_ids::PROJECT_OPEN
         && let Some(path) = path
     {
-        app.open_project_folder(window_id, cx, path).map_err(|err| {
-            app.record_error_status(window_id, cx, &err);
-            err.to_string()
-        })?;
+        app.open_project_folder(window_id, cx, path)
+            .map_err(|err| {
+                app.record_error_status(window_id, cx, &err);
+                err.to_string()
+            })?;
         return build_observation_typed(app, window_id);
     }
 

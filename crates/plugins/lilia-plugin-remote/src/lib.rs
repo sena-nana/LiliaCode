@@ -5,8 +5,8 @@ pub mod store;
 
 pub use bridge::{
     DEFAULT_DISPATCH_RATE_LIMIT_PER_MIN, DEFAULT_PAIR_RATE_LIMIT_PER_MIN,
-    DEFAULT_RATE_LIMIT_WINDOW, MAX_BODY_BYTES, RemoteBridgeConfig, RemoteBridgeHandle,
-    start_bridge, start_bridge_with_config,
+    DEFAULT_RATE_LIMIT_WINDOW, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT, MAX_BODY_BYTES, RemoteBridgeConfig,
+    RemoteBridgeHandle, start_bridge, start_bridge_with_config,
 };
 pub use manager::RemoteControlManager;
 pub use protocol::{
@@ -830,6 +830,7 @@ mod tests {
                 pair_rate_limit_per_window: 2,
                 dispatch_rate_limit_per_window: 3,
                 rate_limit_window: Duration::from_secs(60),
+                ..RemoteBridgeConfig::default()
             },
         )
         .await

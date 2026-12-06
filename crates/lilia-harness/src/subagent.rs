@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -36,6 +36,7 @@ use uuid::Uuid;
 
 use crate::HarnessError;
 use crate::context_cache::LiliaContextPrefixOrder;
+use crate::permission_mode::{extract_command_and_path_from_args, is_safe_bypass_command};
 use crate::plan_mode::PLAN_PROFILE_SUFFIX;
 
 pub const SUBAGENT_PLUGIN_ID: &str = "lilia.plugin.subagent";
@@ -378,6 +379,43 @@ pub trait SubagentToolHook: Send + Sync {
         _session_id: Option<&str>,
     ) {
     }
+
+    fn on_tool_failure(
+        &self,
+        _tool_name: &str,
+        _input: &Value,
+        _error_code: &str,
+        _error_message: &str,
+        _session_id: Option<&str>,
+    ) {
+    }
+}
+
+/// Diff snapshot for a preserved isolated subagent Git worktree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentWorktreeDiff {
+    pub subagent_id: String,
+    pub worktree_path: String,
+    pub staged: Vec<String>,
+    pub unstaged: Vec<String>,
+    pub untracked: Vec<String>,
+    pub diff: String,
+    pub truncated: bool,
+}
+
+/// Result of merging a preserved isolated subagent worktree back into its parent workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentWorktreeMergeResult {
+    pub subagent_id: String,
+    pub worktree_path: String,
+    pub applied_files: Vec<String>,
+    pub cleaned_up: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PreservedSubagentWorktree {
+    parent_session_id: String,
+    worktree_path: PathBuf,
 }
 
 /// Real in-process subagent execution engine orchestrating isolated child `AgentSession` turns
@@ -395,6 +433,7 @@ pub struct SubagentManager {
     next_seq: AtomicU64,
     entries: Mutex<BTreeMap<String, ActiveSubagentEntry>>,
     pending_parent_events: Mutex<BTreeMap<String, Vec<PendingParentStatus>>>,
+    preserved_worktrees: Mutex<BTreeMap<String, PreservedSubagentWorktree>>,
     parent_sessions: Arc<RwLock<HashMap<String, String>>>,
     tool_hook: Option<Arc<dyn SubagentToolHook>>,
     lilia_home: Option<PathBuf>,
@@ -428,6 +467,7 @@ impl SubagentManager {
             next_seq: AtomicU64::new(0),
             entries: Mutex::new(BTreeMap::new()),
             pending_parent_events: Mutex::new(BTreeMap::new()),
+            preserved_worktrees: Mutex::new(BTreeMap::new()),
             parent_sessions: Arc::new(RwLock::new(HashMap::new())),
             tool_hook: None,
             lilia_home: None,
@@ -491,6 +531,183 @@ impl SubagentManager {
             .filter(|entry| entry.record.parent_session_id == parent_session_id)
             .map(|entry| entry.record.clone())
             .collect()
+    }
+
+    pub fn live_nodes(&self, parent_session_id: &str) -> Vec<SubagentNode> {
+        let Ok(guard) = self.entries.lock() else {
+            return Vec::new();
+        };
+        guard
+            .values()
+            .filter(|entry| entry.record.parent_session_id == parent_session_id)
+            .map(|entry| SubagentNode {
+                subagent_id: entry.record.subagent_id.clone(),
+                child_session_id: Some(entry.record.child_session_id.clone()),
+                parent_event_id: entry.parent_event_id.clone(),
+                status: entry.record.status.clone(),
+                summary: entry.record.summary.clone(),
+                event_count: entry.event_count.max(1),
+            })
+            .collect()
+    }
+
+    pub fn inspect_subagent_worktree_diff(
+        &self,
+        subagent_id: &str,
+    ) -> Result<SubagentWorktreeDiff, HarnessError> {
+        let preserved = self
+            .preserved_worktrees
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(subagent_id.trim()).cloned())
+            .ok_or_else(|| {
+                HarnessError::Agent(format!(
+                    "no preserved worktree found for subagent `{}`",
+                    subagent_id.trim()
+                ))
+            })?;
+        let sandbox = WorkspaceSandbox::new(&preserved.worktree_path)
+            .map_err(|err| HarnessError::Agent(err.to_string()))?;
+        let status = git_status(&sandbox).map_err(|err| HarnessError::Agent(err.to_string()))?;
+        let diff = git_diff_bounded(&sandbox, 256 * 1024)
+            .map_err(|err| HarnessError::Agent(err.to_string()))?;
+        Ok(SubagentWorktreeDiff {
+            subagent_id: subagent_id.trim().to_owned(),
+            worktree_path: preserved.worktree_path.display().to_string(),
+            staged: status.staged,
+            unstaged: status.unstaged,
+            untracked: status.untracked,
+            diff: diff.raw_diff,
+            truncated: diff.truncated,
+        })
+    }
+
+    pub fn merge_subagent_worktree(
+        &self,
+        subagent_id: &str,
+        cleanup_after_merge: bool,
+    ) -> Result<SubagentWorktreeMergeResult, HarnessError> {
+        let target_id = subagent_id.trim();
+        let preserved = self
+            .preserved_worktrees
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(target_id).cloned())
+            .ok_or_else(|| {
+                HarnessError::Agent(format!(
+                    "no preserved worktree found for subagent `{target_id}`"
+                ))
+            })?;
+        let parent_sandbox = self
+            .resolve_parent_workspace_sandbox(&preserved.parent_session_id)
+            .ok_or_else(|| {
+                HarnessError::Agent(
+                    "parent workspace root is unavailable for worktree merge".into(),
+                )
+            })?;
+        let child_sandbox = WorkspaceSandbox::new(&preserved.worktree_path)
+            .map_err(|err| HarnessError::Agent(err.to_string()))?;
+
+        let applied_files = {
+            let _lock = self
+                .worktree_git_lock
+                .lock()
+                .map_err(|_| HarnessError::Runtime("worktree git lock poisoned".into()))?;
+            let status =
+                git_status(&child_sandbox).map_err(|err| HarnessError::Agent(err.to_string()))?;
+            let mut applied = BTreeSet::new();
+
+            if !status.staged.is_empty() || !status.unstaged.is_empty() {
+                let diff_out = std::process::Command::new("git")
+                    .args(["diff", "--binary", "HEAD"])
+                    .current_dir(&preserved.worktree_path)
+                    .output()
+                    .map_err(HarnessError::Io)?;
+                if !diff_out.status.success() {
+                    return Err(HarnessError::Agent(format!(
+                        "git diff in worktree failed: {}",
+                        String::from_utf8_lossy(&diff_out.stderr).trim()
+                    )));
+                }
+                if !diff_out.stdout.is_empty() {
+                    let mut child = std::process::Command::new("git")
+                        .args(["apply", "--whitespace=nowarn", "-"])
+                        .current_dir(parent_sandbox.root())
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .spawn()
+                        .map_err(HarnessError::Io)?;
+                    if let Some(mut stdin) = child.stdin.take() {
+                        use std::io::Write;
+                        stdin.write_all(&diff_out.stdout)?;
+                    }
+                    let apply_out = child.wait_with_output().map_err(HarnessError::Io)?;
+                    if !apply_out.status.success() {
+                        return Err(HarnessError::Agent(format!(
+                            "git apply from subagent worktree failed: {}",
+                            String::from_utf8_lossy(&apply_out.stderr).trim()
+                        )));
+                    }
+                }
+                for p in status.staged.into_iter().chain(status.unstaged) {
+                    applied.insert(p);
+                }
+            }
+
+            for rel in status.untracked {
+                let src = child_sandbox
+                    .resolve_existing(&rel)
+                    .map_err(|err| HarnessError::Agent(err.to_string()))?;
+                if src.is_file() {
+                    let bytes = std::fs::read(&src)?;
+                    let written = parent_sandbox
+                        .write_atomic(&rel, &bytes)
+                        .map_err(|err| HarnessError::Agent(err.to_string()))?;
+                    applied.insert(written.path);
+                }
+            }
+
+            applied.into_iter().collect::<Vec<_>>()
+        };
+
+        let cleaned_up = if cleanup_after_merge {
+            self.cleanup_subagent_worktree(target_id)?
+        } else {
+            false
+        };
+
+        Ok(SubagentWorktreeMergeResult {
+            subagent_id: target_id.to_owned(),
+            worktree_path: preserved.worktree_path.display().to_string(),
+            applied_files,
+            cleaned_up,
+        })
+    }
+
+    pub fn cleanup_subagent_worktree(&self, subagent_id: &str) -> Result<bool, HarnessError> {
+        let target_id = subagent_id.trim();
+        let preserved = self
+            .preserved_worktrees
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(target_id));
+        let Some(entry) = preserved else {
+            return Ok(false);
+        };
+        let parent_sandbox = self
+            .resolve_parent_workspace_sandbox(&entry.parent_session_id)
+            .ok_or_else(|| {
+                HarnessError::Agent(
+                    "parent workspace root is unavailable for worktree cleanup".into(),
+                )
+            })?;
+        let _lock = self
+            .worktree_git_lock
+            .lock()
+            .map_err(|_| HarnessError::Runtime("worktree git lock poisoned".into()))?;
+        let _ = git_worktree_remove(&parent_sandbox, &entry.worktree_path, true);
+        Ok(true)
     }
 
     /// Merges durable `SubagentNode`s projected from `SessionStore` events with live in-flight
@@ -898,9 +1115,8 @@ impl SubagentManager {
 
         let child_profile =
             derive_child_profile(parent_profile, &subagent_id, &role, &effective_scope);
-        self.agent_loop
-            .configure_profile(&child_profile)
-            .map_err(|err| HarnessError::Profile(err.message))?;
+        let _profile_cleanup =
+            ChildToolProfileCleanupGuard::new(self.tools.clone(), child_profile.clone());
         self.tools.configure_profile(&child_profile);
 
         let _ = self
@@ -1102,7 +1318,17 @@ impl SubagentManager {
                 guard.cleanup_now();
             } else if let Some(diff_summary) = inspect_worktree_changes(&guard.worktree_path) {
                 let preserved = guard.worktree_path.display().to_string();
+                let preserved_path = guard.worktree_path.clone();
                 guard.disarm_preserve();
+                if let Ok(mut wguard) = self.preserved_worktrees.lock() {
+                    wguard.insert(
+                        subagent_id.clone(),
+                        PreservedSubagentWorktree {
+                            parent_session_id: parent_session_id.to_owned(),
+                            worktree_path: preserved_path,
+                        },
+                    );
+                }
                 if !output.is_empty() {
                     output.push_str("\n\n");
                 }
@@ -1281,6 +1507,12 @@ impl SubagentManager {
             total_usage.output_tokens = total_usage
                 .output_tokens
                 .saturating_add(generated.usage.output_tokens);
+            total_usage.cache_read_tokens = total_usage
+                .cache_read_tokens
+                .saturating_add(generated.usage.cache_read_tokens);
+            total_usage.cache_creation_tokens = total_usage
+                .cache_creation_tokens
+                .saturating_add(generated.usage.cache_creation_tokens);
             total_usage.total_tokens = total_usage
                 .total_tokens
                 .saturating_add(generated.usage.total_tokens);
@@ -1317,6 +1549,22 @@ impl SubagentManager {
                     SubAgentRunStatus::Failed,
                     format!("{role} subagent exceeded delegation token/cost budget"),
                     generated.message.content,
+                );
+            }
+
+            if !generated.tool_calls.is_empty() {
+                let step_label = format!(
+                    "{role} subagent running {} ({})",
+                    generated.tool_calls[0].name,
+                    generated.tool_calls.len()
+                );
+                self.flush_child_step(
+                    subagent_id,
+                    child_session_id,
+                    Some(&step_label),
+                    &mut persisted_messages,
+                    &mut persisted_events,
+                    false,
                 );
             }
 
@@ -1394,10 +1642,13 @@ impl SubagentManager {
                     }
                     Some(descriptor)
                         if descriptor.requires_approval
-                            && !(isolated_worktree
-                                && write_permitted
-                                && child_permission_mode != AgentPermissionMode::ReadOnly
-                                && descriptor.side_effect == ToolSideEffect::WorkspaceWrite) =>
+                            && !subagent_tool_auto_approved(
+                                descriptor,
+                                &tool_call.input,
+                                isolated_worktree,
+                                write_permitted,
+                                child_permission_mode,
+                            ) =>
                     {
                         let err = AgentError::new(
                             "agent.permission.read_only",
@@ -1475,11 +1726,13 @@ impl SubagentManager {
                             ),
                             Ok(effective_input) => {
                                 let approval = if descriptor.requires_approval
-                                    && isolated_worktree
-                                    && write_permitted
-                                    && child_permission_mode != AgentPermissionMode::ReadOnly
-                                    && descriptor.side_effect == ToolSideEffect::WorkspaceWrite
-                                {
+                                    && subagent_tool_auto_approved(
+                                        descriptor,
+                                        &effective_input,
+                                        isolated_worktree,
+                                        write_permitted,
+                                        child_permission_mode,
+                                    ) {
                                     Some(AgentToolApproval {
                                         request: PermissionRequest {
                                             session_id: child_session_id.to_owned(),
@@ -1542,7 +1795,7 @@ impl SubagentManager {
                                         {
                                             entry.active_tool_handle = None;
                                         }
-                                        match outcome {
+                                        let (result_text, is_error, err_opt) = match outcome {
                                             Ok(Some(TaskOutcome::Completed {
                                                 output: Some(val),
                                                 ..
@@ -1621,7 +1874,19 @@ impl SubagentManager {
                                                     Some(aerr),
                                                 )
                                             }
+                                        };
+                                        if let Some(ref err) = err_opt
+                                            && let Some(hook) = &self.tool_hook
+                                        {
+                                            hook.on_tool_failure(
+                                                &tool_call.name,
+                                                &effective_input,
+                                                &err.code,
+                                                &err.message,
+                                                Some(child_session_id),
+                                            );
                                         }
+                                        (result_text, is_error, err_opt)
                                     }
                                     Ok(_) => {
                                         let err = AgentError::new(
@@ -1681,6 +1946,14 @@ impl SubagentManager {
                 messages.push(tool_msg.clone());
                 persisted_messages.push(tool_msg);
             }
+            self.flush_child_step(
+                subagent_id,
+                child_session_id,
+                None,
+                &mut persisted_messages,
+                &mut persisted_events,
+                false,
+            );
         }
 
         self.persist_child_transcript(child_session_id, persisted_messages, persisted_events);
@@ -1697,12 +1970,46 @@ impl SubagentManager {
         messages: Vec<AgentMessage>,
         events: Vec<AgentEventEnvelope>,
     ) {
+        if messages.is_empty() && events.is_empty() {
+            return;
+        }
         let _ = self.sessions.append(AgentSessionAppendRequest {
             session_id: child_session_id.to_owned(),
             messages,
             events,
             advance_turn: true,
         });
+    }
+
+    fn flush_child_step(
+        &self,
+        subagent_id: &str,
+        child_session_id: &str,
+        summary: Option<&str>,
+        pending_messages: &mut Vec<AgentMessage>,
+        pending_events: &mut Vec<AgentEventEnvelope>,
+        advance_turn: bool,
+    ) {
+        let messages = std::mem::take(pending_messages);
+        let events = std::mem::take(pending_events);
+        let added_events = events.len();
+        if !messages.is_empty() || !events.is_empty() {
+            let _ = self.sessions.append(AgentSessionAppendRequest {
+                session_id: child_session_id.to_owned(),
+                messages,
+                events,
+                advance_turn,
+            });
+        }
+        if (added_events > 0 || summary.is_some())
+            && let Ok(mut guard) = self.entries.lock()
+            && let Some(entry) = guard.get_mut(subagent_id)
+        {
+            entry.event_count = entry.event_count.saturating_add(added_events);
+            if let Some(text) = summary {
+                entry.record.summary = truncate_summary(text, 200);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1942,6 +2249,52 @@ fn normalize_spawn_tasks(
         inherit_conversation: request.inherit_conversation,
         isolate_worktree: request.isolate_worktree,
     }])
+}
+
+struct ChildToolProfileCleanupGuard {
+    tools: ToolRegistry,
+    profile: AgentRuntimeProfile,
+}
+
+impl ChildToolProfileCleanupGuard {
+    fn new(tools: ToolRegistry, profile: AgentRuntimeProfile) -> Self {
+        Self { tools, profile }
+    }
+}
+
+impl Drop for ChildToolProfileCleanupGuard {
+    fn drop(&mut self) {
+        let mut empty = self.profile.clone();
+        empty.plugins.clear();
+        self.tools.configure_profile(&empty);
+    }
+}
+
+fn subagent_tool_auto_approved(
+    descriptor: &AgentToolDescriptor,
+    input: &Value,
+    isolated_worktree: bool,
+    write_permitted: bool,
+    child_permission_mode: AgentPermissionMode,
+) -> bool {
+    if !isolated_worktree
+        || !write_permitted
+        || child_permission_mode == AgentPermissionMode::ReadOnly
+    {
+        return false;
+    }
+    if descriptor.side_effect == ToolSideEffect::WorkspaceWrite {
+        return true;
+    }
+    if descriptor.name == "terminal.exec" {
+        let (cmd, path) = extract_command_and_path_from_args(input);
+        let cwd_safe = path.as_deref().is_none_or(|p| {
+            let candidate = Path::new(p);
+            !candidate.is_absolute() && !p.contains("..")
+        });
+        return cwd_safe && cmd.as_deref().is_some_and(is_safe_bypass_command);
+    }
+    false
 }
 
 struct WorktreeIsolationGuard {

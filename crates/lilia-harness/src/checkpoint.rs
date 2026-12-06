@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
@@ -19,6 +19,7 @@ const MANIFEST_VERSION: u32 = 1;
 const MAX_CHECKPOINT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+static CHECKPOINT_MANIFEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Summary of workspace files snapshotted before a turn mutated them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +36,35 @@ pub struct CheckpointRestoreResult {
     pub turn_id: String,
     pub restored_files: Vec<String>,
     pub removed_files: Vec<String>,
+    #[serde(default)]
+    pub reverted_turns: Vec<String>,
+    #[serde(default)]
+    pub affected_files: Vec<String>,
+}
+
+/// Planned per-file action when previewing a checkpoint restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointFileAction {
+    Restore,
+    Remove,
+    Unchanged,
+}
+
+/// Unified diff preview for one file affected by a checkpoint restore.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointFilePreview {
+    pub path: String,
+    pub action: CheckpointFileAction,
+    pub unified_diff: String,
+}
+
+/// Dry-run preview of a cascading checkpoint restore back to `turn_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointRestorePreview {
+    pub turn_id: String,
+    pub reverted_turns: Vec<String>,
+    pub files: Vec<CheckpointFilePreview>,
 }
 
 /// Persisted original pre-turn state of one workspace file.
@@ -64,6 +94,8 @@ struct TurnCheckpointManifest {
     session_id: String,
     turn_id: String,
     created_at_unix_ms: u64,
+    #[serde(default)]
+    sequence: u64,
     files: BTreeMap<String, PreTurnFileState>,
 }
 
@@ -81,6 +113,8 @@ impl std::fmt::Debug for WorkspaceCheckpointStore {
             .finish_non_exhaustive()
     }
 }
+
+type NetRestorePlan = (Vec<String>, BTreeMap<String, Option<Vec<u8>>>);
 
 impl WorkspaceCheckpointStore {
     pub fn from_lilia_home(lilia_home: impl AsRef<Path>) -> Self {
@@ -203,6 +237,7 @@ impl WorkspaceCheckpointStore {
                 session_id: session_id.to_owned(),
                 turn_id: turn_id.to_owned(),
                 created_at_unix_ms: now_unix_ms(),
+                sequence: CHECKPOINT_MANIFEST_SEQ.fetch_add(1, Ordering::Relaxed),
                 files: BTreeMap::new(),
             },
         };
@@ -257,49 +292,96 @@ impl WorkspaceCheckpointStore {
         self.record_staged_snapshot(session_id, turn_id, staged)
     }
 
-    /// Lists all checkpoints recorded for `session_id` ordered by `(created_at_unix_ms, turn_id)`.
+    /// Lists all checkpoints recorded for `session_id` ordered chronologically
+    /// by `(created_at_unix_ms, sequence, turn_id)`.
     pub fn list_session_checkpoints(
         &self,
         session_id: &str,
     ) -> Result<Vec<WorkspaceCheckpointSummary>, HarnessError> {
         let session_id = validate_id("session_id", session_id)?;
         let _guard = self.lock_io()?;
-        let session_dir = self.session_dir(session_id)?;
-        if !session_dir.is_dir() {
-            return Ok(Vec::new());
-        }
-
-        let mut summaries = Vec::new();
-        for entry in fs::read_dir(&session_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Ok(Some(manifest)) = read_manifest_if_exists(&path) else {
-                continue;
-            };
-            if manifest.session_id != session_id || manifest.files.is_empty() {
-                continue;
-            }
-            summaries.push(WorkspaceCheckpointSummary {
+        let manifests = self.load_sorted_session_manifests(session_id)?;
+        Ok(manifests
+            .into_iter()
+            .filter(|manifest| !manifest.files.is_empty())
+            .map(|manifest| WorkspaceCheckpointSummary {
                 turn_id: manifest.turn_id,
                 session_id: manifest.session_id,
                 created_at_unix_ms: manifest.created_at_unix_ms,
                 files: manifest.files.keys().cloned().collect(),
+            })
+            .collect())
+    }
+
+    /// Generates a dry-run unified diff preview of restoring `session_id` back to before `turn_id`
+    /// (cascading all later turns in reverse chronological order).
+    pub fn preview_checkpoint_restore(
+        &self,
+        sandbox: &WorkspaceSandbox,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<CheckpointRestorePreview, HarnessError> {
+        let session_id = validate_id("session_id", session_id)?;
+        let turn_id = validate_id("turn_id", turn_id)?;
+        let _guard = self.lock_io()?;
+
+        let (reverted_turns, plan) =
+            self.build_cascading_restore_plan(sandbox, session_id, turn_id)?;
+        let mut files = Vec::with_capacity(plan.len());
+        for (rel_path, target_bytes) in plan {
+            let target = sandbox
+                .resolve_existing(&rel_path)
+                .map_err(|err| HarnessError::Agent(err.to_string()));
+            let current_bytes = match target {
+                Ok(path) if path.is_file() => Some(fs::read(&path)?),
+                _ => {
+                    let candidate = sandbox.root().join(&rel_path);
+                    if candidate.is_file() {
+                        Some(fs::read(&candidate)?)
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            let (action, unified_diff) = match (current_bytes, target_bytes) {
+                (Some(cur), Some(tgt)) => {
+                    if cur == tgt {
+                        (CheckpointFileAction::Unchanged, String::new())
+                    } else {
+                        (
+                            CheckpointFileAction::Restore,
+                            render_unified_diff(&rel_path, Some(&cur), Some(&tgt)),
+                        )
+                    }
+                }
+                (None, Some(tgt)) => (
+                    CheckpointFileAction::Restore,
+                    render_unified_diff(&rel_path, None, Some(&tgt)),
+                ),
+                (Some(cur), None) => (
+                    CheckpointFileAction::Remove,
+                    render_unified_diff(&rel_path, Some(&cur), None),
+                ),
+                (None, None) => (CheckpointFileAction::Unchanged, String::new()),
+            };
+            files.push(CheckpointFilePreview {
+                path: rel_path,
+                action,
+                unified_diff,
             });
         }
 
-        summaries.sort_by(|a, b| {
-            a.created_at_unix_ms
-                .cmp(&b.created_at_unix_ms)
-                .then_with(|| a.turn_id.cmp(&b.turn_id))
-        });
-        Ok(summaries)
+        Ok(CheckpointRestorePreview {
+            turn_id: turn_id.to_owned(),
+            reverted_turns,
+            files,
+        })
     }
 
-    /// Restores every file recorded in `(session_id, turn_id)` to its pre-turn state inside
-    /// `sandbox`, validating all jail boundaries and blob digests before mutating any file.
+    /// Restores `turn_id` AND all later turns in `session_id` in reverse chronological order so
+    /// workspace files match their exact state prior to `turn_id`, validating all jail boundaries
+    /// and blob digests before mutating any file.
     pub fn restore_checkpoint(
         &self,
         sandbox: &WorkspaceSandbox,
@@ -311,87 +393,16 @@ impl WorkspaceCheckpointStore {
         let turn_id = validate_id("turn_id", turn_id)?;
         let _guard = self.lock_io()?;
 
-        let turn_dir = self.turn_dir(session_id, turn_id)?;
-        let manifest = read_manifest_if_exists(&turn_dir)?.ok_or_else(|| {
-            HarnessError::Agent(format!(
-                "workspace checkpoint `{turn_id}` not found for session `{session_id}`"
-            ))
-        })?;
-        if manifest.session_id != session_id || manifest.turn_id != turn_id {
-            return Err(HarnessError::Agent(format!(
-                "checkpoint manifest identity mismatch for `{session_id}/{turn_id}`"
-            )));
-        }
+        let (reverted_turns, plan) =
+            self.build_cascading_restore_plan(sandbox, session_id, turn_id)?;
 
-        enum PlannedAction {
-            Write { rel_path: String, bytes: Vec<u8> },
-            Remove { rel_path: String },
-        }
-
-        // Phase 1: Validate every path jail & blob integrity before mutating the workspace.
-        let mut plan = Vec::with_capacity(manifest.files.len());
-        for (rel_path, state) in &manifest.files {
-            validate_checkpoint_rel_path(rel_path)?;
-            let target = sandbox
-                .resolve_for_write(rel_path)
-                .map_err(|err| HarnessError::Agent(err.to_string()))?;
-            let normalized = sandbox
-                .relative_path(&target)
-                .map_err(|err| HarnessError::Agent(err.to_string()))?;
-            validate_checkpoint_rel_path(&normalized)?;
-
-            match state {
-                PreTurnFileState::Existed { bytes_blob, sha256 } => {
-                    if let Ok(sym_meta) = fs::symlink_metadata(&target)
-                        && sym_meta.file_type().is_symlink()
-                    {
-                        return Err(HarnessError::Agent(format!(
-                            "refusing to overwrite symlink `{normalized}` during checkpoint restore"
-                        )));
-                    }
-                    let blob_path = resolve_blob_path(&turn_dir, bytes_blob)?;
-                    let bytes = fs::read(&blob_path).map_err(|err| {
-                        HarnessError::Agent(format!(
-                            "failed reading checkpoint blob for `{normalized}`: {err}"
-                        ))
-                    })?;
-                    let actual = sha256_hex(&bytes);
-                    if !actual.eq_ignore_ascii_case(sha256) {
-                        return Err(HarnessError::Agent(format!(
-                            "checkpoint blob digest mismatch for `{normalized}` (expected {sha256}, got {actual})"
-                        )));
-                    }
-                    plan.push(PlannedAction::Write {
-                        rel_path: normalized,
-                        bytes,
-                    });
-                }
-                PreTurnFileState::DidNotExist => {
-                    if let Ok(sym_meta) = fs::symlink_metadata(&target) {
-                        if sym_meta.file_type().is_symlink() {
-                            return Err(HarnessError::Agent(format!(
-                                "refusing to remove symlink `{normalized}` during checkpoint restore"
-                            )));
-                        }
-                        if sym_meta.is_dir() {
-                            return Err(HarnessError::Agent(format!(
-                                "refusing to remove directory `{normalized}` during checkpoint restore"
-                            )));
-                        }
-                    }
-                    plan.push(PlannedAction::Remove {
-                        rel_path: normalized,
-                    });
-                }
-            }
-        }
-
-        // Phase 2: Execute validated restores atomically within the sandbox jail.
+        // Phase 2: Execute validated net restores atomically within the sandbox jail.
         let mut restored_files = Vec::new();
         let mut removed_files = Vec::new();
-        for action in plan {
-            match action {
-                PlannedAction::Write { rel_path, bytes } => {
+        let mut affected_set = BTreeSet::new();
+        for (rel_path, target_bytes) in plan {
+            match target_bytes {
+                Some(bytes) => {
                     let written = sandbox
                         .write_atomic(&rel_path, &bytes)
                         .map_err(|err| HarnessError::Agent(err.to_string()))?;
@@ -400,9 +411,10 @@ impl WorkspaceCheckpointStore {
                     {
                         let _ = lsp.notify_document_saved(sandbox, &written.path);
                     }
+                    affected_set.insert(written.path.clone());
                     restored_files.push(written.path);
                 }
-                PlannedAction::Remove { rel_path } => {
+                None => {
                     let target = sandbox
                         .resolve_for_write(&rel_path)
                         .map_err(|err| HarnessError::Agent(err.to_string()))?;
@@ -429,6 +441,7 @@ impl WorkspaceCheckpointStore {
                                 )));
                             }
                             fs::remove_file(&target)?;
+                            affected_set.insert(rel_path.clone());
                             removed_files.push(rel_path);
                         }
                     }
@@ -440,15 +453,140 @@ impl WorkspaceCheckpointStore {
             turn_id: turn_id.to_owned(),
             restored_files,
             removed_files,
+            reverted_turns,
+            affected_files: affected_set.into_iter().collect(),
         })
     }
 
+    fn load_sorted_session_manifests(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<TurnCheckpointManifest>, HarnessError> {
+        let session_dir = self.session_dir(session_id)?;
+        if !session_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut manifests = Vec::new();
+        for entry in fs::read_dir(&session_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Ok(Some(manifest)) = read_manifest_if_exists(&path) else {
+                continue;
+            };
+            if manifest.session_id != session_id {
+                continue;
+            }
+            manifests.push(manifest);
+        }
+        manifests.sort_by(|a, b| {
+            a.created_at_unix_ms
+                .cmp(&b.created_at_unix_ms)
+                .then_with(|| a.sequence.cmp(&b.sequence))
+                .then_with(|| a.turn_id.cmp(&b.turn_id))
+        });
+        Ok(manifests)
+    }
+
+    fn build_cascading_restore_plan(
+        &self,
+        sandbox: &WorkspaceSandbox,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<NetRestorePlan, HarnessError> {
+        let manifests = self.load_sorted_session_manifests(session_id)?;
+        let Some(target_idx) = manifests.iter().position(|m| m.turn_id == turn_id) else {
+            return Err(HarnessError::Agent(format!(
+                "workspace checkpoint `{turn_id}` not found for session `{session_id}`"
+            )));
+        };
+
+        let cascade = &manifests[target_idx..];
+        let reverted_turns: Vec<String> = cascade.iter().map(|m| m.turn_id.clone()).collect();
+        // Walk later turns -> target turn in reverse chronological order so the earliest
+        // turn's pre-turn snapshot becomes the net final target state for each touched file.
+        let mut net_plan: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+        for manifest in cascade.iter().rev() {
+            if manifest.session_id != session_id {
+                return Err(HarnessError::Agent(format!(
+                    "checkpoint manifest identity mismatch for `{session_id}/{}`",
+                    manifest.turn_id
+                )));
+            }
+            let turn_dir = self.turn_dir(session_id, &manifest.turn_id)?;
+            for (rel_path, state) in &manifest.files {
+                validate_checkpoint_rel_path(rel_path)?;
+                let target = sandbox
+                    .resolve_for_write(rel_path)
+                    .map_err(|err| HarnessError::Agent(err.to_string()))?;
+                let normalized = sandbox
+                    .relative_path(&target)
+                    .map_err(|err| HarnessError::Agent(err.to_string()))?;
+                validate_checkpoint_rel_path(&normalized)?;
+
+                match state {
+                    PreTurnFileState::Existed { bytes_blob, sha256 } => {
+                        if let Ok(sym_meta) = fs::symlink_metadata(&target)
+                            && sym_meta.file_type().is_symlink()
+                        {
+                            return Err(HarnessError::Agent(format!(
+                                "refusing to overwrite symlink `{normalized}` during checkpoint restore"
+                            )));
+                        }
+                        let blob_path = resolve_blob_path(&turn_dir, bytes_blob)?;
+                        let bytes = fs::read(&blob_path).map_err(|err| {
+                            HarnessError::Agent(format!(
+                                "failed reading checkpoint blob for `{normalized}`: {err}"
+                            ))
+                        })?;
+                        let actual = sha256_hex(&bytes);
+                        if !actual.eq_ignore_ascii_case(sha256) {
+                            return Err(HarnessError::Agent(format!(
+                                "checkpoint blob digest mismatch for `{normalized}` (expected {sha256}, got {actual})"
+                            )));
+                        }
+                        net_plan.insert(normalized, Some(bytes));
+                    }
+                    PreTurnFileState::DidNotExist => {
+                        if let Ok(sym_meta) = fs::symlink_metadata(&target) {
+                            if sym_meta.file_type().is_symlink() {
+                                return Err(HarnessError::Agent(format!(
+                                    "refusing to remove symlink `{normalized}` during checkpoint restore"
+                                )));
+                            }
+                            if sym_meta.is_dir() {
+                                return Err(HarnessError::Agent(format!(
+                                    "refusing to remove directory `{normalized}` during checkpoint restore"
+                                )));
+                            }
+                        }
+                        net_plan.insert(normalized, None);
+                    }
+                }
+            }
+        }
+        Ok((reverted_turns, net_plan))
+    }
+
     /// Copies all checkpoints from `source_session_id` to `target_session_id` when a session is
-    /// rebound to a new profile/mode so earlier turns remain rewindable.
+    /// rebound to a new profile/mode, forked, or compacted so earlier turns remain rewindable.
     pub fn clone_session_checkpoints(
         &self,
         source_session_id: &str,
         target_session_id: &str,
+    ) -> Result<usize, HarnessError> {
+        self.clone_session_checkpoints_filtered(source_session_id, target_session_id, None)
+    }
+
+    /// Copies checkpoints from `source_session_id` to `target_session_id`, optionally restricting
+    /// to `allowed_turn_ids` (used when forking or editing an earlier message).
+    pub fn clone_session_checkpoints_filtered(
+        &self,
+        source_session_id: &str,
+        target_session_id: &str,
+        allowed_turn_ids: Option<&BTreeSet<String>>,
     ) -> Result<usize, HarnessError> {
         let source_session_id = validate_id("session_id", source_session_id)?;
         let target_session_id = validate_id("session_id", target_session_id)?;
@@ -471,6 +609,11 @@ impl WorkspaceCheckpointStore {
                 continue;
             };
             if manifest.session_id != source_session_id {
+                continue;
+            }
+            if let Some(allowed) = allowed_turn_ids
+                && !allowed.contains(&manifest.turn_id)
+            {
                 continue;
             }
             let dst_turn_dir = self.turn_dir(target_session_id, &manifest.turn_id)?;
@@ -780,6 +923,52 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
+fn render_unified_diff(
+    rel_path: &str,
+    old_bytes: Option<&[u8]>,
+    new_bytes: Option<&[u8]>,
+) -> String {
+    let old_label = if old_bytes.is_some() {
+        format!("a/{rel_path}")
+    } else {
+        "/dev/null".to_owned()
+    };
+    let new_label = if new_bytes.is_some() {
+        format!("b/{rel_path}")
+    } else {
+        "/dev/null".to_owned()
+    };
+    let old_is_bin = old_bytes.is_some_and(|b| b.contains(&0) || std::str::from_utf8(b).is_err());
+    let new_is_bin = new_bytes.is_some_and(|b| b.contains(&0) || std::str::from_utf8(b).is_err());
+    if old_is_bin || new_is_bin {
+        return format!("--- {old_label}\n+++ {new_label}\nBinary files differ\n");
+    }
+    let old_text = old_bytes
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .unwrap_or("");
+    let new_text = new_bytes
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .unwrap_or("");
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+    let mut out = format!(
+        "--- {old_label}\n+++ {new_label}\n@@ -1,{} +1,{} @@\n",
+        old_lines.len(),
+        new_lines.len()
+    );
+    for line in &old_lines {
+        out.push('-');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &new_lines {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -873,6 +1062,7 @@ mod tests {
             session_id: "sess-evil".to_owned(),
             turn_id: "turn-evil".to_owned(),
             created_at_unix_ms: 1,
+            sequence: 1,
             files,
         };
         fs::write(
@@ -885,5 +1075,56 @@ mod tests {
             .restore_checkpoint(&sandbox, "sess-evil", "turn-evil", None)
             .expect_err("must reject parent traversal");
         assert!(err.to_string().contains("escapes"));
+    }
+
+    #[test]
+    fn cascading_checkpoint_restore_and_preview_revert_later_turns() {
+        let home = tempfile::tempdir().expect("temp home");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let sandbox = WorkspaceSandbox::new(workspace.path()).expect("sandbox");
+        let store = WorkspaceCheckpointStore::from_lilia_home(home.path());
+
+        sandbox.write_atomic("a.txt", b"base\n").expect("seed a");
+
+        // Turn 1: edits a.txt
+        store
+            .record_pre_turn_file(&sandbox, "sess-cascade", "turn-1", "a.txt")
+            .expect("t1");
+        sandbox.write_atomic("a.txt", b"turn1\n").expect("write t1");
+
+        // Turn 2: edits a.txt and creates b.txt
+        store
+            .record_pre_turn_file(&sandbox, "sess-cascade", "turn-2", "a.txt")
+            .expect("t2 a");
+        store
+            .record_pre_turn_file(&sandbox, "sess-cascade", "turn-2", "b.txt")
+            .expect("t2 b");
+        sandbox
+            .write_atomic("a.txt", b"turn2\n")
+            .expect("write t2 a");
+        sandbox.write_atomic("b.txt", b"new\n").expect("write t2 b");
+
+        let preview = store
+            .preview_checkpoint_restore(&sandbox, "sess-cascade", "turn-1")
+            .expect("preview");
+        assert_eq!(preview.reverted_turns, vec!["turn-1", "turn-2"]);
+        assert_eq!(preview.files.len(), 2);
+        let a_prev = preview.files.iter().find(|f| f.path == "a.txt").unwrap();
+        assert_eq!(a_prev.action, CheckpointFileAction::Restore);
+        assert!(a_prev.unified_diff.contains("-turn2"));
+        assert!(a_prev.unified_diff.contains("+base"));
+
+        let res = store
+            .restore_checkpoint(&sandbox, "sess-cascade", "turn-1", None)
+            .expect("cascade restore");
+        assert_eq!(res.reverted_turns, vec!["turn-1", "turn-2"]);
+        assert_eq!(res.restored_files, vec!["a.txt"]);
+        assert_eq!(res.removed_files, vec!["b.txt"]);
+        assert_eq!(res.affected_files, vec!["a.txt", "b.txt"]);
+        assert_eq!(
+            fs::read_to_string(workspace.path().join("a.txt")).unwrap(),
+            "base\n"
+        );
+        assert!(!workspace.path().join("b.txt").exists());
     }
 }

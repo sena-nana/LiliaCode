@@ -1016,21 +1016,28 @@ fn m8_ecosystem_plugins_wire_mcp_web_skills_and_hooks_end_to_end() {
     );
 
     // Verify Hooks CRUD
+    #[cfg(windows)]
+    let (hook_cmd, hook_args) = {
+        let script = home.path().join("audit_turn_end.cmd");
+        std::fs::write(&script, "@echo off\r\necho {\"decision\":\"allow\"}\r\n")
+            .expect("write turn-end cmd");
+        (script.display().to_string(), Vec::new())
+    };
+    #[cfg(not(windows))]
+    let (hook_cmd, hook_args) = (
+        "sh".to_owned(),
+        vec![
+            "-c".to_owned(),
+            "echo '{\"decision\":\"allow\"}'".to_owned(),
+        ],
+    );
     let hook = HookRule {
         id: "audit-turn-end".into(),
         event: HookEvent::TurnEnd,
         matcher: None,
         matcher_kind: HookMatcherKind::Glob,
-        command: if cfg!(windows) {
-            "cmd".into()
-        } else {
-            "sh".into()
-        },
-        args: if cfg!(windows) {
-            vec!["/C".into(), "echo {\"decision\":\"allow\"}".into()]
-        } else {
-            vec!["-c".into(), "echo '{\"decision\":\"allow\"}'".into()]
-        },
+        command: hook_cmd,
+        args: hook_args,
         timeout_ms: 5_000,
         enabled: true,
         env: Default::default(),

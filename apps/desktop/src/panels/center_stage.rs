@@ -1,21 +1,24 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use lilia_harness::LiliaMode;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
     IntoView, Store, StoreList, StorePath, callout, disclosure_toggle, dynamic, empty_state,
-    entity_ref, signal, status_badge, text, text_input, watch_effect, when, widget,
+    entity_ref, node_ref, on_cleanup, on_mount, search_input, signal, status_badge, text,
+    text_input, use_context, virtual_list_ref, watch_effect, when, widget,
 };
 use nana_ui::runtime::{
-    ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Checkbox, Chip, ControlSize,
-    FormField, Icon, IconButton, IconGlyph, InteractionRequestCard, JustifySpec, LengthSpec,
-    MenuItemMark, NativeMarkdown, NodeStyle, PopoverPlacement, PositionSpec, RichTextEvent,
-    ScrollAxes, ScrollView, SemanticColorRole, Spinner, Stack, StatusTone, Text, TextArea,
+    ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Checkbox, Chip, ContentFit,
+    ControlSize, FormField, GpuTextureView, HostSurface, HostSurfaceEvent, Icon, IconButton,
+    IconGlyph, InteractionRequestCard, JustifySpec, LengthSpec, MenuItemMark, NativeMarkdown,
+    NodeStyle, PointerButton, PopoverPlacement, PositionSpec, RichTextEvent, ScrollAxes,
+    ScrollView, SemanticColorRole, Spinner, StableNodeId, Stack, StatusTone, Text, TextArea,
     TextChanged, TextCompletion, TextCompletionAccepted, TextCompletionEdit, TextInput,
-    TextSelection, TextSubmitted, ToggleChanged, UserScroll, WhiteSpaceSpec,
+    TextSelection, TextSubmitted, ToggleChanged, UserScroll, VirtualAlignment, WhiteSpaceSpec,
 };
 use nana_ui::theme::{
-    HAIRLINE, RadiusTier, SpacingStep, TextWeight, ThemeToken, TypeRole, type_scale,
+    HAIRLINE, RadiusTier, SpacingStep, SquareSize, TextWeight, ThemeToken, TypeRole, UI_METRICS,
+    type_scale,
 };
 use nana_ui::{ButtonKind, CardKind};
 
@@ -27,24 +30,75 @@ use crate::messages::{ConversationMsg, SettingsMsg, ShellMsg};
 use crate::panels::{
     CHAT_CONTENT_MAX_WIDTH, build_composer_status_bar, build_settings_view, build_timeline_row,
     composer_card, composer_send_button, flatten_composer_textarea, timeline_icon_disc,
+    timeline_row::{render_markdown_content, row_action},
     vertical_fill_scroll, vertical_fill_scroll_gutter,
 };
 use crate::store::{
     ApprovalRowStoreFields, AskUserCardRowStoreFields, AskUserOptionRowStoreFields,
     AskUserQuestionRowStoreFields, ComposerAttachmentRowStoreFields, ComposerSkillRow,
-    ConversationStoreStoreFields, PlanReviewCardRowStoreFields, QueuedPromptItemStoreFields,
-    SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, WorkspaceFileEntryRow,
-    has_blocking_interaction, mode_label_zh, permission_mode_label_zh,
+    ConversationStoreStoreFields, LiveTaskStreamState, LiveToolCallRow,
+    PlanReviewCardRowStoreFields, QueuedPromptItemStoreFields, SettingsSection,
+    SettingsStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkbenchTab, WorkspaceFileEntryRow, has_blocking_interaction,
+    mode_label_zh, permission_mode_label_zh,
 };
-use crate::target_ids::{self, bind_target};
+use crate::target_ids::{self, TargetRegistry, bind_target, bind_target_dynamic};
+use crate::view::DesktopDispatcher;
 
-const STREAMING_REPLY_MAX_HEIGHT_PX: f32 = 340.0;
 const STREAMING_REASONING_MAX_HEIGHT_PX: f32 = 140.0;
 const PLAN_PREVIEW_MAX_HEIGHT_PX: f32 = 220.0;
 const ASK_USER_BODY_MAX_HEIGHT_PX: f32 = 280.0;
 const APPROVAL_DETAIL_MAX_HEIGHT_PX: f32 = 120.0;
 const ATTACHMENT_CHIP_LABEL_MAX_WIDTH_PX: f32 = 240.0;
+
+fn is_active_task_generating(store: Store<WorkbenchStore>) -> bool {
+    let active_task = store.shell().active_task_id().get();
+    !active_task.is_empty()
+        && store
+            .conversation()
+            .generating_task_ids()
+            .get()
+            .iter()
+            .any(|id| id == &active_task)
+}
+
+fn active_live_stream(store: Store<WorkbenchStore>) -> Option<LiveTaskStreamState> {
+    let active_task = store.shell().active_task_id().get();
+    if active_task.is_empty() {
+        return None;
+    }
+    store
+        .conversation()
+        .live_streams()
+        .get()
+        .get(&active_task)
+        .cloned()
+}
+
+fn is_active_stream_visible(store: Store<WorkbenchStore>) -> bool {
+    let active_task = store.shell().active_task_id().get();
+    if active_task.is_empty() {
+        return false;
+    }
+    let conv = store.conversation();
+    let generating = conv
+        .generating_task_ids()
+        .get()
+        .iter()
+        .any(|id| id == &active_task);
+    let handing_off = conv
+        .live_streams()
+        .get()
+        .get(&active_task)
+        .is_some_and(|s| s.handing_off);
+    generating || handing_off
+}
+
+fn active_live_tools(store: Store<WorkbenchStore>) -> Vec<LiveToolCallRow> {
+    active_live_stream(store)
+        .map(|s| s.live_tools)
+        .unwrap_or_default()
+}
 
 pub fn build_center_stage(store: Store<WorkbenchStore>) -> impl IntoView {
     dynamic(
@@ -61,15 +115,9 @@ pub fn build_center_stage(store: Store<WorkbenchStore>) -> impl IntoView {
 }
 
 fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
-    let shell = store.shell();
     let conv = store.conversation();
     let top_stage = dynamic(
-        move || {
-            let active_generating = (conv.is_generating().get()
-                || conv.streaming_handing_off().get())
-                && conv.generating_task_id().get() == shell.active_task_id().get();
-            conv.timeline_entries().is_empty() && !active_generating
-        },
+        move || conv.timeline_entries().is_empty() && !is_active_stream_visible(store),
         move |is_empty| {
             if *is_empty {
                 widget(
@@ -83,17 +131,7 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
                 .children(build_welcome_header(store))
                 .into_any()
             } else {
-                widget(
-                    Stack::fill_column(0.0)
-                        .gap_step(SpacingStep::Xl)
-                        .width(LengthSpec::Percent(100.0))
-                        .min_width(LengthSpec::Px(0.0)),
-                )
-                .children((
-                    build_message_timeline(store),
-                    build_live_streaming_row(store),
-                ))
-                .into_any()
+                build_message_timeline(store).into_any()
             }
         },
     )
@@ -218,16 +256,10 @@ fn dispatch_markdown_event(
 }
 
 fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
-    let shell = store.shell();
-    let conv = store.conversation();
     when(
-        move || {
-            (conv.is_generating().get() || conv.streaming_handing_off().get())
-                && conv.generating_task_id().get() == shell.active_task_id().get()
-        },
+        move || is_active_stream_visible(store),
         move || {
             let reasoning_expanded = signal(false);
-            let stream_at_bottom = signal(true);
 
             let icon_disc = widget(timeline_icon_disc()).children(widget(
                 IconGlyph::new(tabler::SPARKLES)
@@ -248,8 +280,9 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
 
             let status_line = when(
                 move || {
-                    conv.is_generating().get()
-                        && !conv.streaming_status_label().get().trim().is_empty()
+                    is_active_task_generating(store)
+                        && active_live_stream(store)
+                            .is_some_and(|s| !s.status_label.trim().is_empty())
                 },
                 move || {
                     widget(
@@ -264,18 +297,141 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
                                 .label_visible(false)
                                 .size(type_scale::HINT),
                         ),
-                        text(move || conv.streaming_status_label().get())
-                            .foreground(Some(SemanticColorRole::Muted)),
+                        text(move || {
+                            active_live_stream(store)
+                                .map(|s| s.status_label)
+                                .unwrap_or_default()
+                        })
+                        .foreground(Some(SemanticColorRole::Muted)),
                     ))
                 },
             );
 
+            let live_tools_section = when(
+                move || !active_live_tools(store).is_empty(),
+                move || {
+                    dynamic(
+                        move || active_live_tools(store),
+                        |tools| {
+                            let col = bind_target_dynamic(
+                                widget(
+                                    Stack::column(0.0)
+                                        .gap_step(SpacingStep::Xxs)
+                                        .width(LengthSpec::Fill)
+                                        .min_width(LengthSpec::Px(0.0)),
+                                ),
+                                target_ids::STREAMING_TOOLS_LIST.to_owned(),
+                            );
+                            col.with(|stack| {
+                                for tool in tools {
+                                    let call_id = tool.call_id.clone();
+                                    let leading = if tool.status == "running" {
+                                        widget(
+                                            Spinner::new("正在执行工具")
+                                                .label_visible(false)
+                                                .size(type_scale::META),
+                                        )
+                                        .into_any()
+                                    } else if tool.status == "failed" {
+                                        widget(
+                                            IconGlyph::new(tabler::ALERT_CIRCLE)
+                                                .size_role(TypeRole::Meta)
+                                                .role(SemanticColorRole::Danger)
+                                                .decorative(),
+                                        )
+                                        .into_any()
+                                    } else {
+                                        widget(
+                                            IconGlyph::new(tabler::CHECK)
+                                                .size_role(TypeRole::Meta)
+                                                .role(SemanticColorRole::Success)
+                                                .decorative(),
+                                        )
+                                        .into_any()
+                                    };
+                                    let title = if tool.summary.trim().is_empty() {
+                                        tool.tool_name.clone()
+                                    } else {
+                                        tool.summary.clone()
+                                    };
+                                    let mut title_txt = Text::new(title)
+                                        .role(TypeRole::Hint)
+                                        .weight(TextWeight::Medium)
+                                        .color(SemanticColorRole::Text)
+                                        .truncating();
+                                    {
+                                        let layout = title_txt.style.layout_mut();
+                                        layout.flex_shrink = Some(1.0);
+                                        layout.min_width = Some(LengthSpec::Px(0.0));
+                                    }
+                                    let header_row = widget(
+                                        Stack::row(0.0)
+                                            .gap_step(SpacingStep::Xs)
+                                            .align(AlignSpec::Center)
+                                            .width(LengthSpec::Fill)
+                                            .min_width(LengthSpec::Px(0.0)),
+                                    )
+                                    .children((leading, widget(title_txt)));
+                                    let card = if tool.detail.trim().is_empty() {
+                                        bind_target_dynamic(
+                                            widget(
+                                                Stack::column(0.0)
+                                                    .gap_step(SpacingStep::Xxs)
+                                                    .padding_step(SpacingStep::Md, SpacingStep::Xs)
+                                                    .surface(SemanticColorRole::Subtle)
+                                                    .border(SemanticColorRole::BorderSoft, HAIRLINE)
+                                                    .radius(RadiusTier::Sm)
+                                                    .width(LengthSpec::Fill)
+                                                    .min_width(LengthSpec::Px(0.0)),
+                                            )
+                                            .children(header_row),
+                                            target_ids::streaming_tool_card_target_id(&call_id),
+                                        )
+                                        .into_any()
+                                    } else {
+                                        let mut detail_txt = Text::new(tool.detail.clone())
+                                            .role(TypeRole::Meta)
+                                            .color(SemanticColorRole::Muted)
+                                            .truncating();
+                                        {
+                                            let layout = detail_txt.style.layout_mut();
+                                            layout.width = Some(LengthSpec::Fill);
+                                            layout.min_width = Some(LengthSpec::Px(0.0));
+                                        }
+                                        bind_target_dynamic(
+                                            widget(
+                                                Stack::column(0.0)
+                                                    .gap_step(SpacingStep::Xxs)
+                                                    .padding_step(SpacingStep::Md, SpacingStep::Xs)
+                                                    .surface(SemanticColorRole::Subtle)
+                                                    .border(SemanticColorRole::BorderSoft, HAIRLINE)
+                                                    .radius(RadiusTier::Sm)
+                                                    .width(LengthSpec::Fill)
+                                                    .min_width(LengthSpec::Px(0.0)),
+                                            )
+                                            .children((header_row, widget(detail_txt))),
+                                            target_ids::streaming_tool_card_target_id(&call_id),
+                                        )
+                                        .into_any()
+                                    };
+                                    stack.add(card);
+                                }
+                            })
+                        },
+                    )
+                },
+            );
+
             let reasoning_block = when(
-                move || !conv.streaming_reasoning_text().get().trim().is_empty(),
+                move || {
+                    active_live_stream(store).is_some_and(|s| !s.reasoning_text.trim().is_empty())
+                },
                 move || {
                     let toggle = disclosure_toggle(
                         move || {
-                            let chars = conv.streaming_reasoning_text().get().chars().count();
+                            let chars = active_live_stream(store)
+                                .map(|s| s.reasoning_text.chars().count())
+                                .unwrap_or(0);
                             Arc::<str>::from(format!("思考过程（{chars} 字）"))
                         },
                         move || reasoning_expanded.get(),
@@ -312,7 +468,11 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
                                     }
                                     t
                                 })
-                                .value(move || conv.streaming_reasoning_text().get()),
+                                .value(move || {
+                                    active_live_stream(store)
+                                        .map(|s| s.reasoning_text)
+                                        .unwrap_or_default()
+                                }),
                             )
                         },
                     );
@@ -332,7 +492,7 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
             );
 
             let reply_text = when(
-                move || !conv.streaming_reply_text().get().is_empty(),
+                move || active_live_stream(store).is_some_and(|s| !s.reply_text.is_empty()),
                 move || {
                     let mut style = NodeStyle::default();
                     {
@@ -340,66 +500,34 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
                         layout.width = Some(LengthSpec::Fill);
                         layout.min_width = Some(LengthSpec::Px(0.0));
                     }
-                    let initial = conv.streaming_reply_text().get_untracked();
-                    let mut last_source = initial.clone();
-                    widget(NativeMarkdown::parse(&initial).style(style))
-                        .bind(move |md| {
-                            let next = conv.streaming_reply_text().get();
-                            if next != last_source {
-                                *md = NativeMarkdown::parse(&next).style(md.style.clone());
-                                last_source = next;
-                            }
-                        })
-                        .on_cx(|_, ev: &RichTextEvent, cx| dispatch_markdown_event(ev, cx))
+                    render_markdown_content(
+                        move || {
+                            active_live_stream(store)
+                                .map(|s| s.reply_text)
+                                .unwrap_or_default()
+                        },
+                        style,
+                        Some(store),
+                        "streaming",
+                    )
                 },
             );
 
-            let stream_inner = widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingStep::Xs)
-                    .width(LengthSpec::Fill)
-                    .min_width(LengthSpec::Px(0.0)),
-            )
-            .children((status_line, reasoning_block, reply_text));
-
             let body = widget(
                 Stack::column(0.0)
+                    .gap_step(SpacingStep::Xs)
                     .grow(1.0)
                     .shrink(1.0)
                     .width(LengthSpec::Px(0.0))
-                    .min_width(LengthSpec::Px(0.0))
-                    .with_layout(|layout| {
-                        layout.max_height = Some(LengthSpec::Px(STREAMING_REPLY_MAX_HEIGHT_PX));
-                    }),
+                    .min_width(LengthSpec::Px(0.0)),
             )
-            .children(
-                widget(
-                    ScrollView::new(ScrollAxes::Vertical)
-                        .label("实时回复")
-                        .follow_end(true)
-                        .with_layout(|layout| {
-                            layout.width = Some(LengthSpec::Fill);
-                            layout.min_width = Some(LengthSpec::Px(0.0));
-                            layout.min_height = Some(LengthSpec::Px(0.0));
-                            layout.max_height = Some(LengthSpec::Px(STREAMING_REPLY_MAX_HEIGHT_PX));
-                            layout.allow_shrink = true;
-                        }),
-                )
-                .bind(move |sv| {
-                    sv.follow_end = stream_at_bottom.get();
-                })
-                .on(move |ev: &UserScroll| {
-                    stream_at_bottom.set_if_changed(ev.at_end);
-                })
-                .children(stream_inner),
-            );
+            .children((status_line, live_tools_section, reasoning_block, reply_text));
 
             bind_target(
                 widget(
                     Stack::row(0.0)
                         .align(AlignSpec::Start)
                         .width(LengthSpec::Fill)
-                        .shrink(1.0)
                         .min_width(LengthSpec::Px(0.0))
                         .with_layout(|layout| {
                             layout.theme.padding_top =
@@ -415,23 +543,174 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
     )
 }
 
+fn build_conversation_search_bar(store: Store<WorkbenchStore>) -> impl IntoView {
+    let conv = store.conversation();
+    when(
+        move || conv.search_open().get(),
+        move || {
+            let query_sig = signal(conv.search_query().get_untracked());
+            let _sync_query = watch_effect(move || {
+                let upstream = conv.search_query().get();
+                query_sig.set_if_changed(upstream);
+            });
+            let input_ref = node_ref();
+            if let Some(registry) = use_context::<TargetRegistry>() {
+                let mount_reg = registry.clone();
+                let mounted: Arc<Mutex<Option<StableNodeId>>> = Arc::new(Mutex::new(None));
+                let mount_slot = Arc::clone(&mounted);
+                on_mount(move |_| {
+                    if let Some(id) = input_ref.get_untracked() {
+                        if let Ok(mut guard) = mount_slot.lock() {
+                            *guard = Some(id);
+                        }
+                        mount_reg.register(target_ids::CONVERSATION_SEARCH_INPUT, id);
+                    }
+                });
+                on_cleanup(move || {
+                    let id = mounted.lock().ok().and_then(|mut guard| guard.take());
+                    if let Some(id) = id {
+                        registry.unregister(target_ids::CONVERSATION_SEARCH_INPUT, id);
+                    }
+                });
+            }
+            let dispatcher = use_context::<DesktopDispatcher>();
+            let submit_dispatcher = dispatcher.clone();
+            let input = search_input(query_sig)
+                .node_ref(input_ref)
+                .placeholder("在当前对话中搜索...")
+                .accessible_name("在当前对话中搜索")
+                .clear_label("清空搜索")
+                .size(ControlSize::Small)
+                .on_change(move |next| {
+                    if conv.search_query().get_untracked() != next
+                        && let Some(disp) = dispatcher.as_ref()
+                    {
+                        disp.dispatch(ConversationMsg::SetConversationSearchQuery(next).into());
+                    }
+                })
+                .on_submit(move |_| {
+                    if let Some(disp) = submit_dispatcher.as_ref() {
+                        disp.dispatch(ConversationMsg::NextConversationSearchMatch.into());
+                    }
+                });
+
+            let input_wrap = widget(
+                Stack::row(0.0)
+                    .grow(1.0)
+                    .shrink(1.0)
+                    .width(LengthSpec::Px(0.0))
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children(input);
+
+            let count_label = widget(
+                Text::new("")
+                    .role(TypeRole::Hint)
+                    .color(SemanticColorRole::Muted),
+            )
+            .value(move || {
+                let query = conv.search_query().get();
+                let matches = conv.search_match_ids().get();
+                if query.trim().is_empty() {
+                    String::new()
+                } else if matches.is_empty() {
+                    String::from("无匹配")
+                } else {
+                    let idx = conv.search_active_index().get() % matches.len();
+                    format!("{}/{}", idx + 1, matches.len())
+                }
+            });
+
+            let prev_btn = bind_target(
+                widget(row_action(tabler::CHEVRON_UP, "上一个匹配")).on_cx(
+                    |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ConversationMsg::PrevConversationSearchMatch,
+                        ));
+                    },
+                ),
+                target_ids::CONVERSATION_SEARCH_PREV,
+            );
+            let next_btn = bind_target(
+                widget(row_action(tabler::CHEVRON_DOWN, "下一个匹配")).on_cx(
+                    |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ConversationMsg::NextConversationSearchMatch,
+                        ));
+                    },
+                ),
+                target_ids::CONVERSATION_SEARCH_NEXT,
+            );
+            let close_btn = bind_target(
+                widget(row_action(tabler::X, "关闭搜索")).on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        ConversationMsg::CloseConversationSearch,
+                    ));
+                }),
+                target_ids::CONVERSATION_SEARCH_CLOSE,
+            );
+
+            bind_target(
+                widget(
+                    Stack::bar(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .align(AlignSpec::Center)
+                        .padding_step(SpacingStep::Md, SpacingStep::Xs)
+                        .surface(SemanticColorRole::Surface)
+                        .border(SemanticColorRole::BorderSoft, HAIRLINE)
+                        .radius(RadiusTier::Md)
+                        .width(LengthSpec::Fill)
+                        .min_width(LengthSpec::Px(0.0)),
+                ),
+                target_ids::CONVERSATION_SEARCH_BAR,
+            )
+            .children((input_wrap, count_label, prev_btn, next_btn, close_btn))
+        },
+    )
+}
+
 fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
+    let conv = store.conversation();
     let at_bottom = signal(true);
     let scroll_ref = entity_ref::<ScrollView>();
+    let list_ref = virtual_list_ref::<u64>();
+    let keyed_timeline = conv.timeline_entries().keyed(|row| row.id.clone());
     let _reset_scroll_on_task = watch_effect(move || {
         let _ = shell.active_task_id().get();
         at_bottom.set_if_changed(true);
     });
+    let scroll_list_ref = list_ref.clone();
+    let _scroll_to_search_match = watch_effect(move || {
+        if !conv.search_open().get() {
+            return;
+        }
+        let matches = conv.search_match_ids().get();
+        if matches.is_empty() {
+            return;
+        }
+        let idx = conv.search_active_index().get() % matches.len();
+        if let Some(target_row_id) = matches.get(idx) {
+            let row_key = keyed_timeline.at(target_row_id).id();
+            at_bottom.set_if_changed(false);
+            scroll_list_ref.scroll_to(&row_key, VirtualAlignment::Center);
+        }
+    });
 
-    let list = store
-        .conversation()
-        .timeline_entries()
-        .keyed(|row| row.id.clone())
+    let list = keyed_timeline
         .each_virtual(64.0, build_timeline_row)
         .measured()
         .gap(0.0)
+        .list_ref(list_ref)
         .within(scroll_ref.node_ref());
+
+    let timeline_flow = widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xs)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((list, build_live_streaming_row(store)));
 
     let scroller = widget(vertical_fill_scroll_gutter("对话时间线").follow_end(true))
         .entity_ref(scroll_ref)
@@ -441,7 +720,7 @@ fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoView {
         .on(move |ev: &UserScroll| {
             at_bottom.set_if_changed(ev.at_end);
         })
-        .children(list);
+        .children(timeline_flow);
 
     let jump_bottom = when(
         move || !at_bottom.get(),
@@ -471,20 +750,30 @@ fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoView {
         },
     );
 
+    let timeline_stage = widget(
+        Stack::fill_column(0.0)
+            .grow(1.0)
+            .shrink(1.0)
+            .min_width(LengthSpec::Px(0.0))
+            .min_height(LengthSpec::Px(0.0))
+            .with_layout(|layout| {
+                layout.position = PositionSpec::Relative;
+            }),
+    )
+    .children((scroller, jump_bottom));
+
     bind_target(
         widget(
             Stack::fill_column(0.0)
+                .gap_step(SpacingStep::Xs)
                 .grow(1.0)
                 .shrink(1.0)
                 .min_width(LengthSpec::Px(0.0))
-                .min_height(LengthSpec::Px(0.0))
-                .with_layout(|layout| {
-                    layout.position = PositionSpec::Relative;
-                }),
+                .min_height(LengthSpec::Px(0.0)),
         ),
         target_ids::TIMELINE,
     )
-    .children((scroller, jump_bottom))
+    .children((build_conversation_search_bar(store), timeline_stage))
 }
 
 fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -492,9 +781,10 @@ fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
     when(
         move || !conv.approvals().is_empty(),
         move || {
-            widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingStep::Md)
+            let header = widget(
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .align(AlignSpec::Center)
                     .min_width(LengthSpec::Px(0.0)),
             )
             .children((
@@ -504,6 +794,34 @@ fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
                         .weight(TextWeight::Semibold)
                         .color(SemanticColorRole::Warning),
                 ),
+                widget(Stack::spacer()),
+                when(
+                    move || conv.approvals().len() > 1,
+                    move || {
+                        bind_target(
+                            widget(
+                                Button::new("全部批准")
+                                    .kind(ButtonKind::Primary)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ConversationMsg::ApproveAllPending,
+                                ));
+                            }),
+                            target_ids::APPROVAL_APPROVE_ALL,
+                        )
+                    },
+                ),
+            ));
+
+            widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                header,
                 conv.approvals()
                     .keyed(|item| item.action_id.clone())
                     .each(|item| {
@@ -606,6 +924,27 @@ fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
                             target_ids::approval_allow_session_target_id(&action_id),
                         );
 
+                        let allow_durable_btn = bind_target(
+                            widget(
+                                Button::new("始终允许此类操作")
+                                    .kind(ButtonKind::Text)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ConversationMsg::AllowToolDurablyAndApprove {
+                                        session_id: item.session_id().get_untracked(),
+                                        turn_id: item.turn_id().get_untracked(),
+                                        action_id: item.action_id().get_untracked(),
+                                        version: item.version().get_untracked(),
+                                        tool: item.tool().get_untracked(),
+                                        pattern: None,
+                                    },
+                                ));
+                            }),
+                            target_ids::approval_allow_durable_target_id(&action_id),
+                        );
+
                         let approve_btn = bind_target(
                             widget(
                                 Button::new("批准")
@@ -637,6 +976,7 @@ fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
                         .children((
                             deny_btn,
                             allow_session_btn,
+                            allow_durable_btn,
                             approve_btn,
                         ));
 
@@ -1152,13 +1492,36 @@ fn build_ask_user_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                                 }));
                                         })
                                         .on_cx(move |_, _: &TextSubmitted, cx| {
-                                            cx.dispatch_program_all(
-                                                crate::messages::DesktopMessage::from(
-                                                    ConversationMsg::SubmitAskUser {
-                                                        interaction_id: submit_inter_id.clone(),
-                                                    },
-                                                ),
-                                            );
+                                            let questions = form.questions().get_untracked();
+                                            let selected = conv.ask_user_selected().get_untracked();
+                                            let free_texts =
+                                                conv.ask_user_free_texts().get_untracked();
+                                            let ready = !questions.is_empty()
+                                                && questions.iter().all(|qq| {
+                                                    let opt_prefix = format!(
+                                                        "{submit_inter_id}::{}::",
+                                                        qq.id
+                                                    );
+                                                    let has_opt = selected
+                                                        .iter()
+                                                        .any(|s| s.starts_with(&opt_prefix));
+                                                    let free_key =
+                                                        format!("{submit_inter_id}::{}", qq.id);
+                                                    let has_free = qq.allow_free_text
+                                                        && free_texts
+                                                            .get(&free_key)
+                                                            .is_some_and(|v| !v.trim().is_empty());
+                                                    has_opt || has_free
+                                                });
+                                            if ready {
+                                                cx.dispatch_program_all(
+                                                    crate::messages::DesktopMessage::from(
+                                                        ConversationMsg::SubmitAskUser {
+                                                            interaction_id: submit_inter_id.clone(),
+                                                        },
+                                                    ),
+                                                );
+                                            }
                                         }),
                                         target_ids::ask_user_free_text_target_id(&free_text_key),
                                     )
@@ -1314,6 +1677,15 @@ fn mode_hint_zh(mode: LiliaMode) -> &'static str {
 }
 
 fn model_chip_label(store: Store<WorkbenchStore>) -> String {
+    let conv = store.conversation();
+    if let Some(override_model) = conv
+        .task_model_override()
+        .get()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        return override_model;
+    }
     let settings = store.settings();
     if !settings.provider_ready().get() {
         return String::from("配置模型");
@@ -1545,6 +1917,7 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
             } else {
                 match conv.permission_mode().get().as_str() {
                     "full" => tabler::SHIELD_BOLT,
+                    "bypass" => tabler::BOLT,
                     "read_only" => tabler::EYE,
                     _ => tabler::SHIELD_CHECK,
                 }
@@ -1572,7 +1945,7 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
         layout.flex_shrink = Some(1.0);
     }
 
-    const PERMISSION_OPTIONS: [(&str, &str, Icon, &str); 3] = [
+    const PERMISSION_OPTIONS: [(&str, &str, Icon, &str); 4] = [
         (
             "ask",
             "询问",
@@ -1584,6 +1957,12 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
             "自动编辑",
             tabler::SHIELD_BOLT,
             "自动批准工作区编辑与命令执行",
+        ),
+        (
+            "bypass",
+            "全部自动",
+            tabler::BOLT,
+            "跳过所有工具权限确认，直接执行",
         ),
         (
             "read_only",
@@ -1632,17 +2011,102 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
     )
 }
 
+fn build_reasoning_effort_menu(store: Store<WorkbenchStore>) -> impl IntoView {
+    let conv = store.conversation();
+    let mut trigger_text = Text::new("")
+        .role(TypeRole::Hint)
+        .color(SemanticColorRole::Muted)
+        .truncating();
+    {
+        let layout = trigger_text.style.layout_mut();
+        layout.flex_shrink = Some(1.0);
+        layout.min_width = Some(LengthSpec::Px(0.0));
+    }
+    let effort_label = |key: &str| -> &'static str {
+        match key {
+            "low" => "思考: 低",
+            "medium" => "思考: 中",
+            "high" => "思考: 高",
+            _ => "思考: 自动",
+        }
+    };
+    let trigger_view = widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xxs)
+            .align(AlignSpec::Center)
+            .shrink(1.0)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(trigger_text)
+            .value(move || effort_label(&conv.task_reasoning_effort().get()).to_owned()),
+        widget(
+            IconGlyph::new(tabler::CHEVRON_DOWN)
+                .size_role(TypeRole::Hint)
+                .role(SemanticColorRole::Muted)
+                .decorative(),
+        ),
+    ));
+    let mut trigger_style = NodeStyle::default();
+    {
+        let layout = trigger_style.layout_mut();
+        layout.min_width = Some(LengthSpec::Px(0.0));
+        layout.flex_shrink = Some(1.0);
+    }
+    const EFFORTS: [(&str, &str, &str); 4] = [
+        ("auto", "自动", "按模型与任务复杂度自适应"),
+        ("low", "低", "更快响应，轻量推理"),
+        ("medium", "中", "平衡响应速度与推理深度"),
+        ("high", "高", "深度推理，适合复杂排障与架构设计"),
+    ];
+    bind_target(
+        widget(
+            ActionMenu::new()
+                .bare_trigger(true)
+                .placement(PopoverPlacement::Top)
+                .trigger_style(trigger_style),
+        )
+        .label(move || Arc::<str>::from(effort_label(&conv.task_reasoning_effort().get())))
+        .trigger(trigger_view)
+        .with(move |menu| {
+            for (key, label, hint) in EFFORTS {
+                let target = target_ids::composer_reasoning_target_id(key);
+                menu.add(bind_target(
+                    widget(
+                        ActionMenuItem::new(label)
+                            .leading(tabler::SPARKLES)
+                            .hint(hint),
+                    )
+                    .bind(move |item| {
+                        item.mark = MenuItemMark::Radio(conv.task_reasoning_effort().get() == key);
+                    })
+                    .on_cx(move |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ConversationMsg::SetTaskReasoningEffort(key.to_owned()),
+                        ));
+                    }),
+                    target,
+                ));
+            }
+        }),
+        target_ids::COMPOSER_REASONING_MENU,
+    )
+}
+
 fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let settings = store.settings();
+    let conv = store.conversation();
     dynamic(
         move || {
             (
                 shell.providers_initialized().get(),
                 settings.providers().get(),
+                conv.provider_models().get(),
+                conv.task_model_override().get(),
             )
         },
-        move |(initialized, providers)| {
+        move |(initialized, providers, provider_models, active_override)| {
             if providers.is_empty() {
                 if !initialized {
                     return widget(
@@ -1699,6 +2163,9 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                     layout.min_width = Some(LengthSpec::Px(0.0));
                     layout.flex_shrink = Some(1.0);
                 }
+                let has_override = active_override
+                    .as_deref()
+                    .is_some_and(|m| !m.trim().is_empty());
                 bind_target(
                     widget(
                         ActionMenu::new()
@@ -1709,26 +2176,74 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                     .label(move || Arc::<str>::from(model_chip_label(store)))
                     .trigger(trigger_view)
                     .with(|menu| {
+                        if has_override {
+                            menu.add(
+                                widget(
+                                    ActionMenuItem::new("恢复全局默认模型")
+                                        .leading(tabler::REFRESH)
+                                        .hint("清除当前会话的模型覆盖"),
+                                )
+                                .on_cx(|_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ConversationMsg::SetTaskModelOverride {
+                                            provider_id: None,
+                                            model: None,
+                                        },
+                                    ));
+                                }),
+                            );
+                        }
                         for provider in providers {
                             let id = provider.id.clone();
-                            let item_target = target_ids::composer_model_item_target_id(&id);
-                            let label = format!("{} · {}", provider.label, provider.model);
-                            let hint = provider.endpoint.clone();
-                            let is_default = provider.is_default;
-                            menu.add(bind_target(
-                                widget(ActionMenuItem::new(label).leading(tabler::CPU).hint(hint))
+                            let models = provider_models
+                                .get(&id)
+                                .cloned()
+                                .filter(|list| !list.is_empty())
+                                .unwrap_or_else(|| vec![provider.model.clone()]);
+                            for (idx, model_name) in models.into_iter().enumerate() {
+                                let pid = id.clone();
+                                let item_target = if idx == 0 {
+                                    target_ids::composer_model_item_target_id(&id)
+                                } else {
+                                    target_ids::composer_model_item_target_id(&format!(
+                                        "{id}::{model_name}"
+                                    ))
+                                };
+                                let label = format!("{} · {}", provider.label, model_name);
+                                let hint = if idx == 0 {
+                                    provider.endpoint.clone()
+                                } else {
+                                    format!("{}（备选模型）", provider.label)
+                                };
+                                let is_selected = match active_override.as_deref() {
+                                    Some(ov) if !ov.trim().is_empty() => {
+                                        provider.is_default && ov.trim() == model_name
+                                    }
+                                    _ => provider.is_default && model_name == provider.model,
+                                };
+                                let model_msg = model_name.clone();
+                                menu.add(bind_target(
+                                    widget(
+                                        ActionMenuItem::new(label).leading(tabler::CPU).hint(hint),
+                                    )
                                     .bind(move |item| {
-                                        item.mark = MenuItemMark::Radio(is_default);
+                                        item.mark = MenuItemMark::Radio(is_selected);
                                     })
-                                    .on_cx(move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(
-                                            crate::messages::DesktopMessage::from(
-                                                SettingsMsg::SetDefaultProvider(id.clone()),
-                                            ),
-                                        );
-                                    }),
-                                item_target,
-                            ));
+                                    .on_cx(
+                                        move |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    ConversationMsg::SetTaskModelOverride {
+                                                        provider_id: Some(pid.clone()),
+                                                        model: Some(model_msg.clone()),
+                                                    },
+                                                ),
+                                            );
+                                        },
+                                    ),
+                                    item_target,
+                                ));
+                            }
                         }
                         menu.add(bind_target(
                             widget(
@@ -1785,10 +2300,11 @@ fn build_composer_attachments_row(store: Store<WorkbenchStore>) -> impl IntoView
             .children(
                 conv.composer_attachments()
                     .keyed(|item| item.id.clone())
-                    .each(|item| {
+                    .each(move |item| {
                         let remove_id = item.id().get_untracked();
                         let remove_target =
                             target_ids::composer_attachment_remove_target_id(&remove_id);
+                        let path = item.stored_path().get_untracked();
                         let filename = item.filename().get_untracked();
                         let mime_type = item.mime_type().get_untracked();
                         let is_image = item.is_image().get_untracked();
@@ -1806,6 +2322,90 @@ fn build_composer_attachments_row(store: Store<WorkbenchStore>) -> impl IntoView
                             .truncating();
                         text_widget.style.layout_mut().max_width =
                             Some(LengthSpec::Px(ATTACHMENT_CHIP_LABEL_MAX_WIDTH_PX));
+
+                        let thumb_path = path.clone();
+                        let preview_path = path.clone();
+                        let preview_title = filename.clone();
+                        let leading = dynamic(
+                            move || {
+                                is_image
+                                    .then(|| {
+                                        conv.composer_attachment_slots()
+                                            .get()
+                                            .get(&thumb_path)
+                                            .cloned()
+                                    })
+                                    .flatten()
+                            },
+                            move |slot_opt| {
+                                if let Some((slot, _, _)) = slot_opt {
+                                    let mut thumb_style =
+                                        NodeStyle::default().square(SquareSize::IconButton);
+                                    thumb_style.layout_mut().flex_shrink = Some(0.0);
+                                    let click_path = preview_path.clone();
+                                    let click_title = preview_title.clone();
+                                    let tex = GpuTextureView::new(slot.clone())
+                                        .with_corner_radius(UI_METRICS.radius_sm)
+                                        .style(thumb_style);
+                                    widget(HostSurface::from_texture(tex).fit(ContentFit::Cover))
+                                        .on_cx(move |_, ev: &HostSurfaceEvent, cx| {
+                                            if matches!(
+                                                ev,
+                                                HostSurfaceEvent::PointerUp {
+                                                    button: PointerButton::Primary,
+                                                    ..
+                                                }
+                                            ) {
+                                                cx.dispatch_program_all(
+                                                    crate::messages::DesktopMessage::from(
+                                                        ConversationMsg::OpenAttachmentPreview {
+                                                            path: click_path.clone(),
+                                                            title: click_title.clone(),
+                                                        },
+                                                    ),
+                                                );
+                                            }
+                                        })
+                                        .into_any()
+                                } else {
+                                    widget(
+                                        IconGlyph::new(icon)
+                                            .size_role(TypeRole::Hint)
+                                            .role(icon_color)
+                                            .decorative(),
+                                    )
+                                    .into_any()
+                                }
+                            },
+                        );
+
+                        let preview_cond_path = path.clone();
+                        let preview_btn_path = path;
+                        let preview_btn_title = filename;
+                        let preview_btn = when(
+                            move || is_image && !preview_cond_path.is_empty(),
+                            move || {
+                                let p = preview_btn_path.clone();
+                                let t = preview_btn_title.clone();
+                                widget(
+                                    IconButton::tool(tabler::EYE, "预览图片")
+                                        .kind(ButtonKind::Text)
+                                        .size(ControlSize::Small),
+                                )
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                ConversationMsg::OpenAttachmentPreview {
+                                                    path: p.clone(),
+                                                    title: t.clone(),
+                                                },
+                                            ),
+                                        );
+                                    },
+                                )
+                            },
+                        );
 
                         let remove_btn = bind_target(
                             widget(
@@ -1828,16 +2428,12 @@ fn build_composer_attachments_row(store: Store<WorkbenchStore>) -> impl IntoView
                                 .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
                                 .surface(SemanticColorRole::Subtle)
                                 .border(SemanticColorRole::BorderSoft, HAIRLINE)
-                                .radius(RadiusTier::Full),
+                                .radius(RadiusTier::Sm),
                         )
                         .children((
-                            widget(
-                                IconGlyph::new(icon)
-                                    .size_role(TypeRole::Hint)
-                                    .role(icon_color)
-                                    .decorative(),
-                            ),
+                            leading,
                             widget(text_widget),
+                            preview_btn,
                             remove_btn,
                         ))
                     }),
@@ -2097,25 +2693,41 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
 
     let background_running_banner = when(
         move || {
-            conv.is_generating().get()
-                && !conv.generating_task_id().get().is_empty()
-                && conv.generating_task_id().get() != shell.active_task_id().get()
+            let active_task = shell.active_task_id().get();
+            conv.generating_task_ids()
+                .get()
+                .iter()
+                .any(|id| id != &active_task)
         },
         move || {
-            callout(
-                tabler::LOADER_2,
-                StatusTone::Info,
-                "另一会话正在后台生成回复，完成后将自动通知",
-            )
-            .trailing(bind_target(
+            let banner_text = {
+                let active_task = shell.active_task_id().get_untracked();
+                let count = conv
+                    .generating_task_ids()
+                    .get_untracked()
+                    .into_iter()
+                    .filter(|id| id != &active_task)
+                    .count();
+                if count <= 1 {
+                    String::from("有会话正在后台生成回复，可在当前会话继续独立对话")
+                } else {
+                    format!("后台有 {count} 个会话正在生成回复，可在当前会话继续独立对话")
+                }
+            };
+            callout(tabler::LOADER_2, StatusTone::Info, banner_text).trailing(bind_target(
                 widget(
                     Button::new("查看运行中会话")
                         .kind(ButtonKind::Text)
                         .size(ControlSize::Small),
                 )
                 .on_cx(move |_, _: &Activate, cx| {
-                    let target_task = conv.generating_task_id().get_untracked();
-                    if !target_task.is_empty() {
+                    let active_task = shell.active_task_id().get_untracked();
+                    if let Some(target_task) = conv
+                        .generating_task_ids()
+                        .get_untracked()
+                        .into_iter()
+                        .find(|id| id != &active_task)
+                    {
                         cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                             ShellMsg::SelectTask(target_task),
                         ));
@@ -2214,12 +2826,10 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     ));
 
     let model_chip = build_model_picker_control(store);
+    let effort_chip = build_reasoning_effort_menu(store);
 
     let action_button = dynamic(
-        move || {
-            conv.is_generating().get()
-                && conv.generating_task_id().get() == shell.active_task_id().get()
-        },
+        move || is_active_task_generating(store),
         move |generating| {
             if *generating {
                 let stop_btn = bind_target(
@@ -2274,23 +2884,14 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
                     target_ids::COMPOSER_SEND,
                 )
                 .tooltip(move || {
-                    let other_running = conv.is_generating().get()
-                        && !conv.generating_task_id().get().is_empty()
-                        && conv.generating_task_id().get() != shell.active_task_id().get();
-                    Some(Arc::<str>::from(if other_running {
-                        "另一会话正在生成回复，请等待完成或切换至该会话停止"
-                    } else if has_blocking_interaction(store) {
+                    Some(Arc::<str>::from(if has_blocking_interaction(store) {
                         "请先处理上方待确认项"
                     } else {
                         "发送"
                     }))
                 })
                 .disabled(move || {
-                    let other_running = conv.is_generating().get()
-                        && !conv.generating_task_id().get().is_empty()
-                        && conv.generating_task_id().get() != shell.active_task_id().get();
-                    other_running
-                        || has_blocking_interaction(store)
+                    has_blocking_interaction(store)
                         || (conv.draft_prompt().get().trim().is_empty()
                             && conv.composer_attachments().is_empty())
                 })
@@ -2311,7 +2912,7 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
             .shrink(1.0)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((model_chip, action_button));
+    .children((effort_chip, model_chip, action_button));
 
     let toolbar = widget(
         Stack::bar(0.0)

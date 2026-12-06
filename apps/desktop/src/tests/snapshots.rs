@@ -3418,10 +3418,17 @@ fn offscreen_snapshots_stage1_components_in_light_and_dark_themes() {
 
     // Case 3: AskUser + Streaming NativeMarkdown + Composer Autocomplete Popover
     let mut conv_store = populated_sample_store();
-    conv_store.conversation.is_generating = true;
-    conv_store.conversation.generating_task_id = String::from("task-demo");
-    conv_store.conversation.streaming_reply_text =
-        String::from("## 正在生成方案\n\n- 保持 `NativeMarkdown` 节点稳定\n- 选择下方选项继续");
+    conv_store.conversation.generating_task_ids = vec![String::from("task-demo")];
+    conv_store.conversation.live_streams.insert(
+        String::from("task-demo"),
+        crate::store::LiveTaskStreamState {
+            task_id: String::from("task-demo"),
+            reply_text: String::from(
+                "## 正在生成方案\n\n- 保持 `NativeMarkdown` 节点稳定\n- 选择下方选项继续",
+            ),
+            ..crate::store::LiveTaskStreamState::empty("task-demo")
+        },
+    );
     conv_store.conversation.draft_prompt = String::from("/");
     conv_store.conversation.pending_ask_users = vec![crate::store::AskUserCardRow {
         session_id: String::from("sess-1"),

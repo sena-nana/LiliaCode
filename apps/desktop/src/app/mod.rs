@@ -3,7 +3,7 @@ mod file_dialog;
 mod settings;
 mod terminal_browser;
 pub mod tray;
-mod turn;
+pub(crate) mod turn;
 mod workbench;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -38,11 +38,12 @@ use thiserror::Error;
 
 use crate::actions::{build_action_keymap, build_action_registry};
 use crate::messages::{
-    DesktopMessage, PendingConfirmAction, SettingsMsg, ShellMsg, TerminalBrowserMsg,
+    CodingMsg, DesktopMessage, PendingConfirmAction, SettingsMsg, ShellMsg, TerminalBrowserMsg,
 };
 use crate::store::{
     ComposerAttachmentRow, ConversationStoreStoreFields, ShellStoreStoreFields,
-    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkspaceLayoutPrefs,
+    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    WorkspaceLayoutPrefs, current_unix_ms, effective_right_panel,
 };
 use crate::view::{mount_workbench_view_with_handles, place_toast_stack, toast_tone_from_str};
 
@@ -97,6 +98,8 @@ pub struct WindowSession {
     pub image_viewer: Entity<ImageViewer>,
     pub markdown_image_viewer: Entity<ImageViewer>,
     pub markdown_diagram_dialog: Entity<Dialog>,
+    pub checkpoint_restore_dialog: Entity<Dialog>,
+    pub subagent_worktree_diff_dialog: Entity<Dialog>,
     pub targets: crate::target_ids::TargetRegistry,
     pub dispatcher: crate::view::DesktopDispatcher,
     pub program_context: Option<RuntimeProgramContext<DesktopMessage>>,
@@ -151,10 +154,12 @@ pub struct LiliaDesktopApp {
     queued_prompts: HashMap<String, Vec<crate::store::QueuedPromptItem>>,
     next_queued_prompt_seq: AtomicU64,
     active_task_checkpoints: Vec<crate::messages::TaskCheckpointInfo>,
-    pre_edit_draft: Option<(String, Vec<ComposerAttachmentRow>)>,
+    pre_edit_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
     last_submitted_draft: Option<(String, String, Vec<ComposerAttachmentRow>)>,
     confirm_close_bypass: bool,
     close_to_tray_toast_shown: bool,
+    pub(super) window_focused: bool,
+    pub(super) window_hidden: bool,
     remote_bridge: Arc<std::sync::Mutex<Option<RemoteBridgeServer>>>,
     tray: Option<tray::SystemTray>,
     keep_awake_guard: Option<lilia_platform::power::KeepAwakeGuard>,
@@ -168,8 +173,11 @@ pub struct LiliaDesktopApp {
     file_dialogs: file_dialog::PendingFileDialogs,
     automation_tick_at: Option<Instant>,
     automation_tick_in_flight: Arc<AtomicBool>,
+    timestamp_refresh_at: Option<Instant>,
     host_textures: HashMap<WindowId, nana_ui::HostTextureRegistry>,
     gpu_context: Option<nana_ui::GpuContext>,
+    uploaded_image_slots: HashMap<String, (String, u32, u32)>,
+    pending_image_decodes: HashSet<String>,
     browser_texture_cache: Vec<terminal_browser::CachedBrowserTexture>,
     browser_pending_decodes: HashSet<(String, String, u64)>,
     browser_surface_in_flight: bool,
@@ -230,10 +238,12 @@ impl LiliaDesktopApp {
             queued_prompts: HashMap::new(),
             next_queued_prompt_seq: AtomicU64::new(1),
             active_task_checkpoints: Vec::new(),
-            pre_edit_draft: None,
+            pre_edit_drafts: HashMap::new(),
             last_submitted_draft: None,
             confirm_close_bypass: false,
             close_to_tray_toast_shown: false,
+            window_focused: true,
+            window_hidden: false,
             remote_bridge: Arc::new(std::sync::Mutex::new(remote_bridge)),
             tray: None,
             keep_awake_guard: None,
@@ -247,8 +257,11 @@ impl LiliaDesktopApp {
             file_dialogs: file_dialog::PendingFileDialogs::default(),
             automation_tick_at,
             automation_tick_in_flight: Arc::new(AtomicBool::new(false)),
+            timestamp_refresh_at: Some(Instant::now() + Duration::from_secs(30)),
             host_textures: HashMap::new(),
             gpu_context: None,
+            uploaded_image_slots: HashMap::new(),
+            pending_image_decodes: HashSet::new(),
             browser_texture_cache: Vec::new(),
             browser_pending_decodes: HashSet::new(),
             browser_surface_in_flight: false,
@@ -515,6 +528,8 @@ impl LiliaDesktopApp {
                 image_viewer: handles.image_viewer,
                 markdown_image_viewer: handles.markdown_image_viewer,
                 markdown_diagram_dialog: handles.markdown_diagram_dialog,
+                checkpoint_restore_dialog: handles.checkpoint_restore_dialog,
+                subagent_worktree_diff_dialog: handles.subagent_worktree_diff_dialog,
                 targets: handles.targets,
                 dispatcher: handles.dispatcher,
                 program_context: None,
@@ -725,7 +740,7 @@ impl LiliaDesktopApp {
                 self.delete_workspace_dir(window_id, cx, &path)?;
             }
             PendingConfirmAction::RestoreCodeCheckpoint { turn_id, .. } => {
-                self.restore_code_checkpoint(window_id, cx, &turn_id)?;
+                self.confirm_restore_code_checkpoint(window_id, cx, None, &turn_id, false)?;
             }
             PendingConfirmAction::DeleteProviderProfile(id) => {
                 self.delete_provider_profile(window_id, cx, &id)?;
@@ -763,6 +778,51 @@ impl LiliaDesktopApp {
                 cx.flush_reactive()?;
                 return Ok(vec![WindowCommand::Close(target_id)]);
             }
+            PendingConfirmAction::GitStashPop(index) => {
+                let ctx = self.dispatch_context_for(window_id, None);
+                self.handle_coding_message(
+                    window_id,
+                    cx,
+                    ctx.as_ref(),
+                    CodingMsg::GitStashPop(index),
+                )?;
+            }
+            PendingConfirmAction::GitRemoveWorktree(path) => {
+                let ctx = self.dispatch_context_for(window_id, None);
+                self.handle_coding_message(
+                    window_id,
+                    cx,
+                    ctx.as_ref(),
+                    CodingMsg::GitWorktreeRemove(path),
+                )?;
+            }
+            PendingConfirmAction::MergeSubagentWorktree(id) => {
+                let ctx = self.dispatch_context_for(window_id, None);
+                self.handle_coding_message(
+                    window_id,
+                    cx,
+                    ctx.as_ref(),
+                    CodingMsg::MergeSubagentWorktree(id),
+                )?;
+            }
+            PendingConfirmAction::CleanupSubagentWorktree(id) => {
+                let ctx = self.dispatch_context_for(window_id, None);
+                self.handle_coding_message(
+                    window_id,
+                    cx,
+                    ctx.as_ref(),
+                    CodingMsg::CleanupSubagentWorktree(id),
+                )?;
+            }
+            PendingConfirmAction::DeleteUserPlugin(id) => {
+                let ctx = self.dispatch_context_for(window_id, None);
+                self.handle_settings_message(
+                    window_id,
+                    cx,
+                    ctx.as_ref(),
+                    SettingsMsg::DeletePlugin(id),
+                )?;
+            }
         }
         Ok(Vec::new())
     }
@@ -791,7 +851,8 @@ impl LiliaDesktopApp {
             .map(|guard| guard.is_some())
             .unwrap_or(false);
         let background_active = has_remote_bridge || self.automation_tick_at.is_some();
-        if id == WindowId::PRIMARY && (close_to_tray || (tray_native && background_active)) {
+        if id == WindowId::PRIMARY && tray_native && (close_to_tray || background_active) {
+            self.window_hidden = true;
             if let Some(session) = self.windows.get(&id)
                 && let Some(cx) = cx.as_deref_mut()
             {
@@ -822,7 +883,12 @@ impl LiliaDesktopApp {
             };
         }
         let has_active_work = self.windows.get(&id).is_some_and(|session| {
-            session.store.conversation().is_generating().get_untracked()
+            !session
+                .store
+                .conversation()
+                .generating_task_ids()
+                .get_untracked()
+                .is_empty()
                 || session.store.tools().selected_file_dirty().get_untracked()
         });
         if has_active_work
@@ -1017,6 +1083,30 @@ impl ApplicationState for LiliaDesktopApp {
         context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
         self.resolve_file_dialog(event, context);
+        if let WindowEvent::FocusChanged {
+            id: win_id,
+            focused,
+        } = event
+            && *win_id == WindowId::PRIMARY
+        {
+            self.window_focused = *focused;
+            if *focused && let Some(session) = self.windows.get(win_id) {
+                let store = session.store;
+                let active_tab = store.shell().active_tab().get_untracked();
+                let files_visible = active_tab == WorkbenchTab::Files
+                    || (!active_tab.is_full_page()
+                        && store.shell().inspector_visible().get_untracked()
+                        && effective_right_panel(store) == WorkbenchTab::Files);
+                if files_visible {
+                    context.dispatch(CodingMsg::RefreshWorkspaceFiles.into());
+                }
+            }
+        }
+        if let WindowEvent::VisibilityChanged { id: win_id, hidden } = event
+            && *win_id == WindowId::PRIMARY
+        {
+            self.window_hidden = *hidden;
+        }
         if let WindowEvent::Resized { geometry, .. } = event {
             let prev = self.window_size;
             self.set_viewport_size(geometry.logical_size.0, geometry.logical_size.1);
@@ -1068,25 +1158,48 @@ impl ApplicationState for LiliaDesktopApp {
                 let Some(session) = self.windows.get(&id) else {
                     return Ok(RuntimeProgramUpdate::default());
                 };
-                let conversation = session.store.conversation();
+                let shell_store = session.store.shell();
+                let conv = session.store.conversation();
+                let modal_blocking = shell_store.confirm_open().get_untracked()
+                    || shell_store.command_palette_open().get_untracked()
+                    || session
+                        .store
+                        .tools()
+                        .browser_image_preview_open()
+                        .get_untracked()
+                    || conv.markdown_lightbox_open().get_untracked()
+                    || conv.checkpoint_restore_open().get_untracked()
+                    || session
+                        .store
+                        .tools()
+                        .subagent_worktree_diff_open()
+                        .get_untracked();
+                if shell_store.active_tab().get_untracked().is_full_page() || modal_blocking {
+                    if conv.file_drag_hovering().get_untracked() {
+                        conv.file_drag_hovering().set(false);
+                        let _ = cx.flush_reactive();
+                        return Ok(RuntimeProgramUpdate::redraw(id));
+                    }
+                    return Ok(RuntimeProgramUpdate::default());
+                }
                 match drag.kind {
                     FileDragKind::Hover => {
-                        if !conversation.file_drag_hovering().get_untracked() {
-                            conversation.file_drag_hovering().set(true);
+                        if !conv.file_drag_hovering().get_untracked() {
+                            conv.file_drag_hovering().set(true);
                             let _ = cx.flush_reactive();
                             return Ok(RuntimeProgramUpdate::redraw(id));
                         }
                     }
                     FileDragKind::Cancel => {
-                        if conversation.file_drag_hovering().get_untracked() {
-                            conversation.file_drag_hovering().set(false);
+                        if conv.file_drag_hovering().get_untracked() {
+                            conv.file_drag_hovering().set(false);
                             let _ = cx.flush_reactive();
                             return Ok(RuntimeProgramUpdate::redraw(id));
                         }
                     }
                     FileDragKind::Drop => {
-                        if conversation.file_drag_hovering().get_untracked() {
-                            conversation.file_drag_hovering().set(false);
+                        if conv.file_drag_hovering().get_untracked() {
+                            conv.file_drag_hovering().set(false);
                         }
                         if !drag.paths.is_empty() {
                             if let Err(err) = self.attach_composer_files(id, cx, drag.paths.clone())
@@ -1142,13 +1255,18 @@ impl ApplicationState for LiliaDesktopApp {
     }
 
     fn next_wakeup(&self) -> Option<Instant> {
-        self.automation_tick_at
+        match (self.automation_tick_at, self.timestamp_refresh_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     fn wake(
         &mut self,
         now: Instant,
-        _windows: &mut HashMap<WindowId, ApplicationWindow>,
+        windows: &mut HashMap<WindowId, ApplicationWindow>,
         context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
         if self
@@ -1156,6 +1274,20 @@ impl ApplicationState for LiliaDesktopApp {
             .is_some_and(|deadline| now >= deadline)
         {
             self.trigger_periodic_automation_tick(now, Some(context));
+        }
+        if self
+            .timestamp_refresh_at
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.timestamp_refresh_at = Some(now + Duration::from_secs(30));
+            let now_ms = current_unix_ms();
+            if let Some(session) = self.windows.get(&WindowId::PRIMARY) {
+                session.store.shell().now_unix_ms().set(now_ms);
+                if let Some(window) = windows.get_mut(&WindowId::PRIMARY) {
+                    let _ = window.document.context_mut().flush_reactive();
+                }
+                return RuntimeProgramUpdate::redraw(WindowId::PRIMARY);
+            }
         }
         RuntimeProgramUpdate::default()
     }
@@ -1343,6 +1475,34 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
             String::from("确认关闭窗口"),
             String::from("当前有正在进行的生成任务或未保存的文件修改，确定要关闭窗口吗？"),
             String::from("仍要关闭"),
+        ),
+        PendingConfirmAction::GitStashPop(index) => (
+            String::from("弹出暂存记录"),
+            match index {
+                Some(idx) => format!("确定弹出并应用暂存记录 `stash@{{{idx}}}` 吗？"),
+                None => String::from("确定弹出并应用最近一条暂存记录吗？"),
+            },
+            String::from("弹出暂存"),
+        ),
+        PendingConfirmAction::GitRemoveWorktree(path) => (
+            String::from("移除 Git 工作树"),
+            format!("确定移除工作树 `{path}` 吗？"),
+            String::from("移除工作树"),
+        ),
+        PendingConfirmAction::MergeSubagentWorktree(id) => (
+            String::from("合并子代理工作树"),
+            format!("确定将子代理 `{id}` 的独立工作树变更合并回当前工作区吗？"),
+            String::from("合并工作树"),
+        ),
+        PendingConfirmAction::CleanupSubagentWorktree(id) => (
+            String::from("清理子代理工作树"),
+            format!("确定清理子代理 `{id}` 的独立工作树吗？未合并的隔离变更将被丢弃。"),
+            String::from("清理工作树"),
+        ),
+        PendingConfirmAction::DeleteUserPlugin(id) => (
+            String::from("删除用户插件"),
+            format!("确定卸载并删除用户插件 `{id}` 的磁盘文件吗？此操作不可撤销。"),
+            String::from("删除插件"),
         ),
     }
 }

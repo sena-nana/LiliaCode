@@ -778,6 +778,7 @@ fn m5_remote_control_lifecycle_and_http_bridge_end_to_end() {
             model: "deepseek-chat".into(),
             credential_key: "provider.deepseek".into(),
             is_default: true,
+            ..Default::default()
         })
         .expect("save provider profile");
     let project = runtime

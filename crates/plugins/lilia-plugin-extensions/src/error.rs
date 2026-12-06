@@ -7,6 +7,8 @@ use thiserror::Error;
 pub enum ExtensionsError {
     #[error("invalid SKILL.md at `{}`: {reason}", path.display())]
     InvalidSkill { path: PathBuf, reason: String },
+    #[error("skill `{skill}` does not allow tool `{tool}`")]
+    SkillToolDenied { skill: String, tool: String },
     #[error("invalid hooks configuration: {0}")]
     InvalidHookConfig(String),
     #[error("invalid hook matcher `{pattern}`: {reason}")]
@@ -25,6 +27,7 @@ impl ExtensionsError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidSkill { .. } => "extensions.invalid_skill",
+            Self::SkillToolDenied { .. } => "extensions.skill_tool_denied",
             Self::InvalidHookConfig(_) => "extensions.invalid_hook_config",
             Self::InvalidMatcher { .. } => "extensions.invalid_matcher",
             Self::HookExecution { .. } => "extensions.hook_execution_failed",

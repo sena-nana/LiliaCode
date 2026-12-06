@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -84,7 +84,7 @@ pub fn run_sandboxed_command_streaming<F>(
 where
     F: FnMut(TerminalStreamChunk) + Send + 'static,
 {
-    validate_exec_inputs(config, request)?;
+    validate_exec_inputs(sandbox, config, request)?;
     let resolved_cwd = resolve_working_directory(sandbox, request.cwd.as_deref())?;
 
     let timeout_ms = request
@@ -112,7 +112,7 @@ where
     let env = filtered_environment();
     let deadline = start + Duration::from_millis(timeout_ms);
 
-    let mut command = build_exec_command(&request.program, &request.args, &resolved_cwd, &env);
+    let mut command = build_exec_command(&request.program, &request.args, &resolved_cwd, &env)?;
     command
         .current_dir(&resolved_cwd)
         .env_clear()
@@ -130,7 +130,7 @@ where
 
     let mut process_tree = ProcessTreeGuard::attach(&child)?;
 
-    let remaining_budget = Arc::new(AtomicUsize::new(max_output_bytes));
+    let remaining_stream_budget = Arc::new(AtomicUsize::new(max_output_bytes));
     let truncated = Arc::new(AtomicBool::new(false));
     let callback = Arc::new(Mutex::new(on_chunk));
 
@@ -138,7 +138,8 @@ where
         child.stdout.take(),
         TerminalStreamKind::Stdout,
         start,
-        Arc::clone(&remaining_budget),
+        max_output_bytes,
+        Arc::clone(&remaining_stream_budget),
         Arc::clone(&truncated),
         Arc::clone(&callback),
     );
@@ -146,7 +147,8 @@ where
         child.stderr.take(),
         TerminalStreamKind::Stderr,
         start,
-        Arc::clone(&remaining_budget),
+        max_output_bytes,
+        Arc::clone(&remaining_stream_budget),
         Arc::clone(&truncated),
         Arc::clone(&callback),
     );
@@ -180,12 +182,11 @@ where
     process_tree.close();
 
     let terminated_early = timed_out || cancelled;
-    let stdout_bytes = collect_pipe_bytes(stdout_rx, terminated_early);
-    let stderr_bytes = collect_pipe_bytes(stderr_rx, terminated_early);
-    let was_truncated = truncated.load(Ordering::Acquire);
-
-    let stdout = decode_output(stdout_bytes, was_truncated);
-    let stderr = decode_output(stderr_bytes, was_truncated);
+    let stdout_cap = collect_pipe_capture(stdout_rx, terminated_early);
+    let stderr_cap = collect_pipe_capture(stderr_rx, terminated_early);
+    let (stdout, stderr, combined_truncated) =
+        finalize_head_tail_streams(stdout_cap, stderr_cap, max_output_bytes);
+    let was_truncated = truncated.load(Ordering::Acquire) || combined_truncated;
     let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let exit_code = if terminated_early {
         None
@@ -205,13 +206,43 @@ where
 }
 
 fn validate_exec_inputs(
+    sandbox: &WorkspaceSandbox,
     config: &TerminalPluginConfig,
     request: &TerminalExecRequest,
 ) -> Result<(), TerminalError> {
-    if request.program.trim().is_empty() || request.program.contains('\0') {
+    let trimmed_prog = request.program.trim();
+    if trimmed_prog.is_empty()
+        || request.program.contains('\0')
+        || request.program.contains('\r')
+        || request.program.contains('\n')
+    {
         return Err(TerminalError::InvalidInput(
-            "program must be a non-empty executable name without null bytes".into(),
+            "program must be a non-empty executable name without null bytes or newlines".into(),
         ));
+    }
+    let prog_path = Path::new(trimmed_prog);
+    if prog_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(TerminalError::Workspace(WorkspaceError::PathEscape {
+            path: request.program.clone(),
+        }));
+    }
+    // Relative paths with subdirectories (other than bare executable names) must stay inside sandbox.
+    if !prog_path.is_absolute()
+        && (trimmed_prog.contains('/') || trimmed_prog.contains('\\'))
+        && !trimmed_prog.starts_with("./")
+        && !trimmed_prog.starts_with(".\\")
+    {
+        let _ = sandbox.resolve_existing(trimmed_prog)?;
+    }
+    for (idx, arg) in request.args.iter().enumerate() {
+        if arg.contains('\0') {
+            return Err(TerminalError::InvalidInput(format!(
+                "args[{idx}] must not contain null bytes"
+            )));
+        }
     }
     if config.max_timeout_ms == 0 {
         return Err(TerminalError::InvalidInput(
@@ -255,21 +286,156 @@ fn resolve_working_directory(
     Ok(resolved)
 }
 
+#[derive(Default)]
+struct StreamCapture {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total_bytes: usize,
+    max_bytes: usize,
+    truncated: bool,
+}
+
+impl StreamCapture {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            head: Vec::with_capacity(max_bytes.min(16 * 1024)),
+            tail: VecDeque::new(),
+            total_bytes: 0,
+            max_bytes,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        if !self.truncated && self.head.len() + bytes.len() <= self.max_bytes {
+            self.head.extend_from_slice(bytes);
+            return;
+        }
+        let head_cap = self.max_bytes / 2;
+        let tail_cap = self.max_bytes.saturating_sub(head_cap);
+        if !self.truncated {
+            self.truncated = true;
+            if self.head.len() > head_cap {
+                let overflow: Vec<u8> = self.head.drain(head_cap..).collect();
+                self.push_tail(&overflow, tail_cap);
+            }
+        }
+        self.push_tail(bytes, tail_cap);
+    }
+
+    fn push_tail(&mut self, bytes: &[u8], tail_cap: usize) {
+        if tail_cap == 0 {
+            return;
+        }
+        if bytes.len() >= tail_cap {
+            self.tail.clear();
+            self.tail
+                .extend(bytes[bytes.len() - tail_cap..].iter().copied());
+        } else {
+            let overflow = (self.tail.len() + bytes.len()).saturating_sub(tail_cap);
+            if overflow > 0 {
+                self.tail.drain(..overflow);
+            }
+            self.tail.extend(bytes.iter().copied());
+        }
+    }
+
+    fn render(mut self, limit: usize) -> (String, bool) {
+        if limit == 0 {
+            return (String::new(), self.total_bytes > 0);
+        }
+        if !self.truncated && self.head.len() <= limit {
+            return (decode_output_bytes(self.head, false), false);
+        }
+        let (tail_a, tail_b) = self.tail.as_slices();
+        let mut combined_tail = Vec::with_capacity(tail_a.len() + tail_b.len());
+        combined_tail.extend_from_slice(tail_a);
+        combined_tail.extend_from_slice(tail_b);
+
+        if !self.truncated {
+            // Was within per-stream cap, but combined stdout+stderr exceeded `max_output_bytes`.
+            let total_len = self.head.len();
+            let head_cap = limit / 2;
+            let tail_cap = limit.saturating_sub(head_cap);
+            let head_part = self.head[..head_cap.min(total_len)].to_vec();
+            let tail_start = total_len.saturating_sub(tail_cap);
+            let tail_part = self.head[tail_start..].to_vec();
+            return (
+                format_head_tail(head_part, tail_part, total_len, limit),
+                true,
+            );
+        }
+
+        let marker_reserve = if limit >= 256 { 32 } else { 0 };
+        let usable = limit.saturating_sub(marker_reserve).max(1);
+        let head_cap = (usable / 2).min(self.head.len());
+        let tail_cap = usable.saturating_sub(head_cap).min(combined_tail.len());
+        self.head.truncate(head_cap);
+        let tail_start = combined_tail.len().saturating_sub(tail_cap);
+        let tail_part = combined_tail[tail_start..].to_vec();
+        (
+            format_head_tail(self.head, tail_part, self.total_bytes, limit),
+            true,
+        )
+    }
+}
+
+fn format_head_tail(
+    mut head: Vec<u8>,
+    mut tail: Vec<u8>,
+    total_bytes: usize,
+    limit: usize,
+) -> String {
+    trim_incomplete_utf8_tail(&mut head);
+    trim_incomplete_utf8_head(&mut tail);
+    let head_str = decode_output_bytes(head, true);
+    let tail_str = decode_output_bytes(tail, true);
+    if limit >= 256 {
+        let omitted = total_bytes.saturating_sub(head_str.len() + tail_str.len());
+        let marker = format!("\n...[truncated {omitted} bytes]...\n");
+        let combined = format!("{head_str}{marker}{tail_str}");
+        if combined.len() <= limit {
+            return combined;
+        }
+    }
+    let mut out = format!("{head_str}{tail_str}");
+    if out.len() > limit {
+        let mut end = limit;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out
+}
+
+fn trim_incomplete_utf8_head(bytes: &mut Vec<u8>) {
+    let mut drop_n = 0usize;
+    while drop_n < bytes.len() && drop_n < 3 && (bytes[drop_n] & 0xC0) == 0x80 {
+        drop_n += 1;
+    }
+    if drop_n > 0 {
+        bytes.drain(..drop_n);
+    }
+}
+
 fn spawn_streaming_pipe_reader<R, F>(
     pipe: Option<R>,
     stream: TerminalStreamKind,
     start: Instant,
-    remaining_budget: Arc<AtomicUsize>,
+    max_stream_bytes: usize,
+    remaining_stream_budget: Arc<AtomicUsize>,
     truncated: Arc<AtomicBool>,
     callback: Arc<Mutex<F>>,
-) -> mpsc::Receiver<Vec<u8>>
+) -> mpsc::Receiver<StreamCapture>
 where
     R: Read + Send + 'static,
     F: FnMut(TerminalStreamChunk) + Send + 'static,
 {
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let mut captured = Vec::new();
+        let mut capture = StreamCapture::new(max_stream_bytes);
         let mut utf8_carry = Vec::new();
         if let Some(mut reader) = pipe {
             let mut chunk = [0u8; PIPE_READ_CHUNK_BYTES];
@@ -277,18 +443,18 @@ where
                 match reader.read(&mut chunk) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let granted = claim_budget(&remaining_budget, n);
+                        let slice = &chunk[..n];
+                        capture.push(slice);
+                        if capture.truncated {
+                            truncated.store(true, Ordering::Release);
+                        }
+                        let granted = claim_budget(&remaining_stream_budget, n);
                         if granted > 0 {
-                            let slice = &chunk[..granted];
-                            captured.extend_from_slice(slice);
-                            utf8_carry.extend_from_slice(slice);
+                            utf8_carry.extend_from_slice(&slice[..granted]);
                             let text = drain_valid_utf8(&mut utf8_carry);
                             if !text.is_empty() {
                                 emit_chunk(&callback, stream, text, start);
                             }
-                        }
-                        if granted < n {
-                            truncated.store(true, Ordering::Release);
                         }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -297,14 +463,43 @@ where
             }
         }
         if !utf8_carry.is_empty() {
-            let text = String::from_utf8_lossy(&utf8_carry).into_owned();
+            let text = decode_output_bytes(utf8_carry, false);
             if !text.is_empty() {
                 emit_chunk(&callback, stream, text, start);
             }
         }
-        let _ = tx.send(captured);
+        let _ = tx.send(capture);
     });
     rx
+}
+
+fn finalize_head_tail_streams(
+    stdout_cap: StreamCapture,
+    stderr_cap: StreamCapture,
+    max_output_bytes: usize,
+) -> (String, String, bool) {
+    let out_len = stdout_cap.total_bytes;
+    let err_len = stderr_cap.total_bytes;
+    let total = out_len.saturating_add(err_len);
+    if total <= max_output_bytes && !stdout_cap.truncated && !stderr_cap.truncated {
+        let (out_s, out_t) = stdout_cap.render(max_output_bytes);
+        let (err_s, err_t) = stderr_cap.render(max_output_bytes);
+        return (out_s, err_s, out_t || err_t);
+    }
+
+    let half = max_output_bytes / 2;
+    let (out_budget, err_budget) = if out_len <= half {
+        (out_len, max_output_bytes.saturating_sub(out_len))
+    } else if err_len <= max_output_bytes.saturating_sub(half) {
+        (max_output_bytes.saturating_sub(err_len), err_len)
+    } else {
+        (half, max_output_bytes.saturating_sub(half))
+    };
+
+    let (out_s, out_t) = stdout_cap.render(out_budget);
+    let remaining_for_err = max_output_bytes.saturating_sub(out_s.len()).min(err_budget);
+    let (err_s, err_t) = stderr_cap.render(remaining_for_err);
+    (out_s, err_s, out_t || err_t || total > max_output_bytes)
 }
 
 fn emit_chunk<F>(callback: &Arc<Mutex<F>>, stream: TerminalStreamKind, text: String, start: Instant)
@@ -364,7 +559,10 @@ fn claim_budget(remaining: &AtomicUsize, want: usize) -> usize {
     granted
 }
 
-fn collect_pipe_bytes(rx: mpsc::Receiver<Vec<u8>>, terminated_early: bool) -> Vec<u8> {
+fn collect_pipe_capture(
+    rx: mpsc::Receiver<StreamCapture>,
+    terminated_early: bool,
+) -> StreamCapture {
     let grace = if terminated_early {
         TERMINATED_PIPE_DRAIN_GRACE
     } else {
@@ -373,11 +571,76 @@ fn collect_pipe_bytes(rx: mpsc::Receiver<Vec<u8>>, terminated_early: bool) -> Ve
     rx.recv_timeout(grace).unwrap_or_default()
 }
 
-fn decode_output(mut bytes: Vec<u8>, truncated: bool) -> String {
+pub(crate) fn decode_output_bytes(mut bytes: Vec<u8>, truncated: bool) -> String {
     if truncated {
         trim_incomplete_utf8_tail(&mut bytes);
     }
+    if let Ok(utf8) = std::str::from_utf8(&bytes) {
+        return utf8.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        if let Some(decoded) = try_decode_windows_oem_or_ansi(&bytes) {
+            return decoded;
+        }
+    }
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(windows)]
+fn try_decode_windows_oem_or_ansi(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+    const CP_ACP: u32 = 0;
+    const CP_OEMCP: u32 = 1;
+
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+
+    let Ok(len) = i32::try_from(bytes.len()) else {
+        return None;
+    };
+    for cp in [CP_OEMCP, CP_ACP] {
+        let needed = unsafe {
+            MultiByteToWideChar(
+                cp,
+                MB_ERR_INVALID_CHARS,
+                bytes.as_ptr(),
+                len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if needed <= 0 {
+            continue;
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written = unsafe {
+            MultiByteToWideChar(
+                cp,
+                MB_ERR_INVALID_CHARS,
+                bytes.as_ptr(),
+                len,
+                wide.as_mut_ptr(),
+                needed,
+            )
+        };
+        if written > 0 {
+            wide.truncate(written as usize);
+            return Some(String::from_utf16_lossy(&wide));
+        }
+    }
+    None
 }
 
 fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
@@ -400,10 +663,23 @@ fn build_exec_command(
     args: &[String],
     cwd: &Path,
     env: &BTreeMap<String, String>,
-) -> Command {
+) -> Result<Command, TerminalError> {
     #[cfg(windows)]
     {
         if let Some(shim_target) = resolve_windows_cmd_shim(program, cwd, env) {
+            if shim_target.contains('&')
+                || shim_target.contains('|')
+                || shim_target.contains('<')
+                || shim_target.contains('>')
+                || shim_target.contains('^')
+                || shim_target.contains('\r')
+                || shim_target.contains('\n')
+                || shim_target.contains('\0')
+            {
+                return Err(TerminalError::InvalidInput(
+                    "Windows batch shim path contains unsafe shell metacharacters".into(),
+                ));
+            }
             let comspec = env
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("COMSPEC"))
@@ -412,7 +688,7 @@ fn build_exec_command(
                 .unwrap_or("cmd.exe");
             let mut cmd = Command::new(comspec);
             cmd.arg("/C").arg(shim_target).args(args);
-            return cmd;
+            return Ok(cmd);
         }
     }
     #[cfg(not(windows))]
@@ -421,7 +697,7 @@ fn build_exec_command(
     }
     let mut cmd = Command::new(program);
     cmd.args(args);
-    cmd
+    Ok(cmd)
 }
 
 #[cfg(windows)]

@@ -296,9 +296,15 @@ impl MemoryService {
                     "SELECT id, created_at_ms FROM product_memories
                      WHERE scope = ?1
                        AND COALESCE(project_id, '') = COALESCE(?2, '')
+                       AND (scope != 'task' OR COALESCE(task_id, '') = COALESCE(?4, ''))
                        AND lower(title) = lower(?3)
                      LIMIT 1",
-                    params![scope.as_str(), project_id.as_deref(), title],
+                    params![
+                        scope.as_str(),
+                        project_id.as_deref(),
+                        title,
+                        task_id.as_deref()
+                    ],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64)),
                 )
                 .optional()
@@ -372,12 +378,44 @@ impl MemoryService {
         Ok(affected > 0)
     }
 
-    /// Selects the highest-signal memories eligible for a turn (`Global` + matching `Project`).
+    /// Selects the highest-signal memories eligible for a turn (`Global` + matching `Project`),
+    /// enforcing a minimum relevance cutoff when `query` has searchable tokens.
     pub fn search_relevant_memories(
         &self,
         project_id: Option<&str>,
         query: &str,
         limit: usize,
+    ) -> Result<Vec<MemoryRecord>, HarnessError> {
+        self.search_relevant_memories_for_task(project_id, None, query, limit)
+    }
+
+    /// Selects the highest-signal memories eligible for a specific task (`Global` + matching
+    /// `Project` + matching `Task`), ensuring `MemoryScope::Task` never leaks across tasks.
+    pub fn search_relevant_memories_for_task(
+        &self,
+        project_id: Option<&str>,
+        task_id: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>, HarnessError> {
+        self.search_relevant_memories_with_min_score(
+            project_id,
+            task_id,
+            query,
+            limit,
+            DEFAULT_MIN_MEMORY_RELEVANCE_SCORE,
+        )
+    }
+
+    /// Selects memories scoped to `(project_id, task_id)` whose relevance score meets `min_score`
+    /// whenever `query` yields non-empty search tokens.
+    pub fn search_relevant_memories_with_min_score(
+        &self,
+        project_id: Option<&str>,
+        task_id: Option<&str>,
+        query: &str,
+        limit: usize,
+        min_score: i64,
     ) -> Result<Vec<MemoryRecord>, HarnessError> {
         let limit = limit.max(1);
         let all = self.list_memories(None, None)?;
@@ -391,25 +429,30 @@ impl MemoryService {
                     project_id.is_some_and(|pid| rec.project_id.as_deref() == Some(pid))
                 }
                 MemoryScope::Task => {
-                    project_id.is_some_and(|pid| rec.project_id.as_deref() == Some(pid))
+                    task_id.is_some_and(|tid| rec.task_id.as_deref() == Some(tid))
+                        && (rec.project_id.is_none()
+                            || project_id.is_some_and(|pid| rec.project_id.as_deref() == Some(pid)))
                 }
             })
-            .map(|rec| {
+            .filter_map(|rec| {
                 let mut score: i64 = match rec.scope {
-                    MemoryScope::Project => 20,
-                    MemoryScope::Global => 10,
-                    MemoryScope::Task => 5,
+                    MemoryScope::Task => 15,
+                    MemoryScope::Project => 10,
+                    MemoryScope::Global => 5,
                 };
                 if rec.source == MemorySource::Manual {
-                    score += 5;
+                    score += 10;
                 }
                 if !query_tokens.is_empty() {
                     let haystack = format!("{} {} {}", rec.title, rec.content, rec.tags.join(" "));
                     let mem_tokens = tokenize(&haystack);
                     let overlap = query_tokens.intersection(&mem_tokens).count() as i64;
                     score += overlap * 25;
+                    if score < min_score {
+                        return None;
+                    }
                 }
-                (score, rec.updated_at_ms, rec)
+                Some((score, rec.updated_at_ms, rec))
             })
             .collect();
 
@@ -518,6 +561,10 @@ fn match_memory_directive<'a>(original: &'a str, lower: &str) -> Option<(&'stati
         ("keep in mind ", "preference"),
         ("my preference is ", "preference"),
         ("our convention is ", "convention"),
+        ("make sure to always ", "convention"),
+        ("always respond in ", "preference"),
+        ("please reply in ", "preference"),
+        ("always reply in ", "preference"),
     ];
     for (prefix, tag) in EN_EXPLICIT {
         if let Some(pos) = lower.find(prefix) {
@@ -548,6 +595,8 @@ fn match_memory_directive<'a>(original: &'a str, lower: &str) -> Option<(&'stati
         ("默认使用", "convention"),
         ("习惯使用", "preference"),
         ("请使用", "convention"),
+        ("请用", "preference"),
+        ("必须使用", "convention"),
         ("偏好：", "preference"),
         ("偏好:", "preference"),
         ("约定：", "convention"),
@@ -596,11 +645,60 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     format!("{truncated}…")
 }
 
+const DEFAULT_MIN_MEMORY_RELEVANCE_SCORE: i64 = 15;
+const TOOL_SEARCH_MIN_RELEVANCE_SCORE: i64 = 25;
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF // Hiragana & Katakana
+            | 0x3400..=0x4DBF // CJK Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xAC00..=0xD7AF // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+    )
+}
+
 fn tokenize(text: &str) -> BTreeSet<String> {
-    text.split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '-')
-        .map(|tok| tok.trim().to_ascii_lowercase())
-        .filter(|tok| tok.chars().count() >= 2)
-        .collect()
+    let mut tokens = BTreeSet::new();
+    let mut ascii_buf = String::new();
+    let mut cjk_buf: Vec<char> = Vec::new();
+
+    let flush_ascii = |buf: &mut String, out: &mut BTreeSet<String>| {
+        if buf.chars().count() >= 2 {
+            out.insert(buf.to_ascii_lowercase());
+        }
+        buf.clear();
+    };
+    let flush_cjk = |buf: &mut Vec<char>, out: &mut BTreeSet<String>| {
+        if buf.len() == 1 {
+            out.insert(buf[0].to_string());
+        } else {
+            for win in buf.windows(2) {
+                let mut gram = String::with_capacity(8);
+                gram.push(win[0]);
+                gram.push(win[1]);
+                out.insert(gram);
+            }
+        }
+        buf.clear();
+    };
+
+    for ch in text.chars() {
+        if is_cjk_char(ch) {
+            flush_ascii(&mut ascii_buf, &mut tokens);
+            cjk_buf.push(ch);
+        } else if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            flush_cjk(&mut cjk_buf, &mut tokens);
+            ascii_buf.push(ch);
+        } else {
+            flush_ascii(&mut ascii_buf, &mut tokens);
+            flush_cjk(&mut cjk_buf, &mut tokens);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut tokens);
+    flush_cjk(&mut cjk_buf, &mut tokens);
+    tokens
 }
 
 fn map_memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
@@ -777,7 +875,13 @@ impl MemoryToolsRunner {
                     .and_then(Value::as_u64)
                     .map_or(MAX_INJECTED_MEMORIES, |n| (n as usize).clamp(1, 20));
                 self.service
-                    .search_relevant_memories(project_id.as_deref(), query, limit)
+                    .search_relevant_memories_with_min_score(
+                        project_id.as_deref(),
+                        task_id.as_deref(),
+                        query,
+                        limit,
+                        TOOL_SEARCH_MIN_RELEVANCE_SCORE,
+                    )
                     .map(|memories| json!({ "memories": memories, "count": memories.len() }))
             }
             other => Err(HarnessError::Agent(format!(
@@ -890,13 +994,21 @@ impl MemoryContextRunner {
         self
     }
 
-    fn resolve_project_id_for_session(&self, session_id: &str) -> Option<String> {
-        let task_id = self
+    fn resolve_scope_for_session(&self, session_id: &str) -> (Option<String>, Option<String>) {
+        let Some(task_id) = self
             .product_store
             .find_task_id_by_session(session_id)
-            .ok()??;
-        let task = self.product_store.get_task(&task_id).ok()?;
-        task.project_id.map(|pid| pid.as_str().to_owned())
+            .ok()
+            .flatten()
+        else {
+            return (None, None);
+        };
+        let project_id = self
+            .product_store
+            .get_task(&task_id)
+            .ok()
+            .and_then(|task| task.project_id.map(|pid| pid.as_str().to_owned()));
+        (project_id, Some(task_id.as_str().to_owned()))
     }
 
     fn resolve_query(&self, request: &ContextProviderRequest) -> String {
@@ -959,7 +1071,7 @@ impl MemoryContextRunner {
             ));
         }
 
-        let project_id = self.resolve_project_id_for_session(&request.session_id);
+        let (project_id, task_id) = self.resolve_scope_for_session(&request.session_id);
         let query = self.resolve_query(&request);
         let source_version = request
             .input
@@ -970,7 +1082,12 @@ impl MemoryContextRunner {
 
         let memories = self
             .service
-            .search_relevant_memories(project_id.as_deref(), &query, MAX_INJECTED_MEMORIES)
+            .search_relevant_memories_for_task(
+                project_id.as_deref(),
+                task_id.as_deref(),
+                &query,
+                MAX_INJECTED_MEMORIES,
+            )
             .map_err(|err| {
                 runtime_failure(
                     MEMORY_CONTEXT_PLUGIN_ID,
@@ -1228,5 +1345,66 @@ mod tests {
                 .iter()
                 .all(|item| item.placement == ContextInjectionPlacement::Trailing)
         );
+    }
+
+    #[test]
+    fn cjk_tokenizer_task_scoping_and_relevance_cutoff_work() {
+        let store = Arc::new(SqliteProductStore::open_in_memory().expect("open store"));
+        let svc = MemoryService::new(store).expect("init memory service");
+
+        let zh = svc
+            .save_memory(SaveMemoryInput {
+                id: None,
+                scope: MemoryScope::Project,
+                project_id: Some("proj-zh".into()),
+                task_id: None,
+                title: "中文风格".into(),
+                content: "请使用中文编写所有架构文档".into(),
+                tags: vec!["语言".into()],
+                source: MemorySource::AutoExtracted,
+            })
+            .expect("save zh");
+        let irrelevant_auto = svc
+            .save_memory(SaveMemoryInput {
+                id: None,
+                scope: MemoryScope::Project,
+                project_id: Some("proj-zh".into()),
+                task_id: None,
+                title: "Unrelated setting".into(),
+                content: "PostgreSQL vacuum tuning notes".into(),
+                tags: vec!["postgres".into()],
+                source: MemorySource::AutoExtracted,
+            })
+            .expect("save unrelated");
+        let task1_mem = svc
+            .save_memory(SaveMemoryInput {
+                id: None,
+                scope: MemoryScope::Task,
+                project_id: Some("proj-zh".into()),
+                task_id: Some("task-a".into()),
+                title: "Task A secret".into(),
+                content: "Architecture token for task A only".into(),
+                tags: Vec::new(),
+                source: MemorySource::Manual,
+            })
+            .expect("save task1");
+
+        // CJK bigram query matches zh memory, filters out irrelevant auto memory, and blocks task-a leakage to task-b.
+        let results_b = svc
+            .search_relevant_memories_for_task(Some("proj-zh"), Some("task-b"), "架构文档", 10)
+            .expect("search task-b");
+        assert!(results_b.iter().any(|m| m.id == zh.id));
+        assert!(!results_b.iter().any(|m| m.id == irrelevant_auto.id));
+        assert!(!results_b.iter().any(|m| m.id == task1_mem.id));
+
+        let results_a = svc
+            .search_relevant_memories_for_task(
+                Some("proj-zh"),
+                Some("task-a"),
+                "architecture token",
+                10,
+            )
+            .expect("search task-a");
+        assert!(results_a.iter().any(|m| m.id == task1_mem.id));
     }
 }

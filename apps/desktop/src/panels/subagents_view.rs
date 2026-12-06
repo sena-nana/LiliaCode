@@ -15,14 +15,15 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::{SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole, space};
 
-use crate::messages::{CodingMsg, ShellMsg};
+use crate::messages::{CodingMsg, PendingConfirmAction, ShellMsg};
 use crate::panels::{outlined_item_card, vertical_fill_scroll};
 use crate::store::{
     ConversationStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
     SubagentRowStoreFields, SubagentTranscriptRowStoreFields, ToolsStoreStoreFields, TrajectoryRow,
-    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, format_duration_compact,
+    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, extract_subagent_role_from_summary,
+    format_duration_compact,
 };
-use crate::target_ids::{self, bind_target};
+use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
 const SLOW_STEP_RATIO_BP: u16 = 6_500;
 
@@ -195,6 +196,8 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     let detail_id_label = subagent_id.clone();
                     let detail_target_id = subagent_id.clone();
                     let abort_id = subagent_id.clone();
+                    let worktree_check_id = subagent_id.clone();
+                    let worktree_btn_id = subagent_id.clone();
                     let expanded_match_id = subagent_id.clone();
 
                     let header_title = widget(
@@ -271,6 +274,91 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                     ),
                                     target_ids::subagent_abort_target_id(&abort_target_id),
                                 )
+                            },
+                        ),
+                        when(
+                            move || {
+                                tools
+                                    .subagent_worktree_ids()
+                                    .get()
+                                    .contains(&worktree_check_id)
+                            },
+                            move || {
+                                let diff_id = worktree_btn_id.clone();
+                                let merge_id = worktree_btn_id.clone();
+                                let cleanup_id = worktree_btn_id.clone();
+                                let diff_target_id = format!(
+                                    "{}{}",
+                                    target_ids::SUBAGENT_WORKTREE_DIFF_PREFIX,
+                                    diff_id
+                                );
+                                let merge_target_id = format!(
+                                    "{}{}",
+                                    target_ids::SUBAGENT_WORKTREE_MERGE_PREFIX,
+                                    merge_id
+                                );
+                                let cleanup_target_id = format!(
+                                    "{}{}",
+                                    target_ids::SUBAGENT_WORKTREE_CLEANUP_PREFIX,
+                                    cleanup_id
+                                );
+                                widget(Stack::row(0.0).gap_step(SpacingStep::Xxs).wrap(true)).children((
+                                    bind_target_dynamic(
+                                        widget(
+                                            Button::new("工作区变更")
+                                                .kind(ButtonKind::Subtle)
+                                                .size(ControlSize::Small),
+                                        )
+                                        .on_cx(move |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    CodingMsg::InspectSubagentWorktreeDiff(
+                                                        diff_id.clone(),
+                                                    ),
+                                                ),
+                                            );
+                                        }),
+                                        diff_target_id,
+                                    ),
+                                    bind_target_dynamic(
+                                        widget(
+                                            Button::new("合并工作树")
+                                                .kind(ButtonKind::Subtle)
+                                                .size(ControlSize::Small),
+                                        )
+                                        .on_cx(move |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    ShellMsg::RequestConfirm(
+                                                        PendingConfirmAction::MergeSubagentWorktree(
+                                                            merge_id.clone(),
+                                                        ),
+                                                    ),
+                                                ),
+                                            );
+                                        }),
+                                        merge_target_id,
+                                    ),
+                                    bind_target_dynamic(
+                                        widget(
+                                            Button::new("清理工作树")
+                                                .kind(ButtonKind::Subtle)
+                                                .size(ControlSize::Small),
+                                        )
+                                        .on_cx(move |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    ShellMsg::RequestConfirm(
+                                                        PendingConfirmAction::CleanupSubagentWorktree(
+                                                            cleanup_id.clone(),
+                                                        ),
+                                                    ),
+                                                ),
+                                            );
+                                        }),
+                                        cleanup_target_id,
+                                    ),
+                                ))
                             },
                         ),
                     ))
@@ -838,14 +926,23 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
 }
 
 fn subagent_display_label(store: Store<WorkbenchStore>, subagent_id: &str) -> String {
-    let idx = store
+    if let Some(role) = store
         .tools()
-        .subagents()
-        .with(|rows| rows.iter().position(|r| r.subagent_id == subagent_id));
-    match idx {
-        Some(i) => format!("子代理 #{}", i + 1),
-        None => String::from("子代理任务"),
+        .subagent_roles()
+        .with(|roles| roles.get(subagent_id).cloned())
+        && !role.trim().is_empty()
+    {
+        return role;
     }
+    let found = store.tools().subagents().with(|rows| {
+        rows.iter()
+            .position(|r| r.subagent_id == subagent_id)
+            .map(|i| {
+                extract_subagent_role_from_summary(&rows[i].summary)
+                    .unwrap_or_else(|| format!("子代理 #{}", i + 1))
+            })
+    });
+    found.unwrap_or_else(|| String::from("子代理任务"))
 }
 
 fn localize_transcript_role(role: &str) -> &'static str {
