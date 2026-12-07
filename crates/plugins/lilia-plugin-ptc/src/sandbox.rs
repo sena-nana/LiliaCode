@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -11,7 +12,7 @@ use serde_json::{Value, json};
 use crate::evaluator::{
     PtcError, PtcEvalOptions, PtcExecutionResult, PtcPluginConfig, PtcToolDispatcher,
     apply_post_hook, apply_pre_hook, authorize_tool, build_child_request, finalize_output,
-    spill_intermediate_if_needed,
+    read_ptc_artifact, spill_intermediate_if_needed,
 };
 
 /// JavaScript/ES2020 PTC program executed inside an embedded QuickJS sandbox.
@@ -57,6 +58,10 @@ enum BridgeCommand {
     CallParallel {
         calls: Vec<(String, Value)>,
         reply: mpsc::Sender<Result<Vec<Value>, PtcError>>,
+    },
+    CallParallelSettled {
+        calls: Vec<(String, Value)>,
+        reply: mpsc::Sender<Vec<Result<Value, PtcError>>>,
     },
     Finished(Result<ScriptWorkerResult, PtcError>),
 }
@@ -132,9 +137,22 @@ const __ptc_flush_async = () => {
   if (batch.length === 0) return;
   try {
     const calls = batch.map((b) => ({ tool: b.tool, input: b.input }));
-    const results = __ptc_invoke_parallel(calls);
+    const raw = __ptc_host_parallel_settled(JSON.stringify(calls));
+    const envelope = JSON.parse(raw);
+    if (!envelope.ok || !Array.isArray(envelope.results)) {
+      const topErr = __ptc_build_error(envelope, "PTC async batch failed");
+      for (let i = 0; i < batch.length; i++) {
+        batch[i].reject(topErr);
+      }
+      return;
+    }
     for (let i = 0; i < batch.length; i++) {
-      batch[i].resolve(results[i]);
+      const item = envelope.results[i];
+      if (item && item.ok) {
+        batch[i].resolve(item.value);
+      } else {
+        batch[i].reject(__ptc_build_error(item || {}, "PTC async call failed"));
+      }
     }
   } catch (err) {
     for (let i = 0; i < batch.length; i++) {
@@ -154,6 +172,19 @@ const __ptc_invoke_async = (toolName, args) => {
   });
 };
 
+const __ptc_read_artifact = (path, opts) => {
+  const options = (opts && typeof opts === "object") ? opts : {};
+  const offset = typeof options.offset === "number" ? Math.max(0, Math.floor(options.offset)) : 0;
+  const maxBytes = typeof options.max_bytes === "number" ? Math.max(1, Math.floor(options.max_bytes)) : 32768;
+  const raw = __ptc_host_read_artifact(String(path ?? ""), offset, maxBytes);
+  const envelope = JSON.parse(raw);
+  if (!envelope.ok) {
+    throw __ptc_build_error(envelope, "PTC readArtifact failed");
+  }
+  return envelope.value;
+};
+globalThis.readArtifact = __ptc_read_artifact;
+
 const __makeProxy = (prefix, asyncMode) => {
   const target = function(args) {
     if (!prefix) {
@@ -168,6 +199,7 @@ const __makeProxy = (prefix, asyncMode) => {
         if (prop === "call") return __ptc_invoke_single;
         if (prop === "parallel") return __ptc_invoke_parallel;
         if (prop === "callAsync") return __ptc_invoke_async;
+        if (prop === "readArtifact") return __ptc_read_artifact;
         if (prop === "async") return __makeProxy("", true);
       }
       if (prop === "then") return undefined;
@@ -244,14 +276,18 @@ pub async fn evaluate_script(
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
     let worker_cancelled = Arc::clone(&cancelled);
 
+    let artifacts_dir_worker = config.artifacts_dir.clone();
     let worker = std::thread::spawn(move || {
         let outcome = run_quickjs_worker(
-            &script_source,
-            max_memory_bytes,
-            max_stack_bytes,
-            timeout_ms,
-            deadline,
-            worker_cancelled,
+            QuickJsWorkerConfig {
+                script_source: &script_source,
+                max_memory_bytes,
+                max_stack_bytes,
+                timeout_ms,
+                deadline,
+                cancelled: worker_cancelled,
+                artifacts_dir: artifacts_dir_worker,
+            },
             cmd_tx.clone(),
         );
         let _ = cmd_tx.send(BridgeCommand::Finished(outcome));
@@ -399,6 +435,72 @@ pub async fn evaluate_script(
                     }
                 }
             }
+            Ok(BridgeCommand::CallParallelSettled { calls, reply }) => {
+                if calls.len() > max_parallel_calls {
+                    let err = PtcError::ParallelLimitExceeded {
+                        calls: calls.len(),
+                        max_parallel_calls,
+                    };
+                    if first_fatal_error.is_none() {
+                        first_fatal_error = Some(PtcError::ParallelLimitExceeded {
+                            calls: calls.len(),
+                            max_parallel_calls,
+                        });
+                    }
+                    let count = calls.len();
+                    let _ = reply.send((0..count).map(|_| Err(clone_ptc_error(&err))).collect());
+                    continue;
+                }
+                if tool_calls_executed + calls.len() > max_steps {
+                    let err = PtcError::StepLimitExceeded {
+                        steps: tool_calls_executed + calls.len(),
+                        max_steps,
+                    };
+                    if first_fatal_error.is_none() {
+                        first_fatal_error = Some(PtcError::StepLimitExceeded {
+                            steps: tool_calls_executed + calls.len(),
+                            max_steps,
+                        });
+                    }
+                    let count = calls.len();
+                    let _ = reply.send((0..count).map(|_| Err(clone_ptc_error(&err))).collect());
+                    continue;
+                }
+                let remaining_batch = deadline.saturating_duration_since(Instant::now());
+                let settled_fut = execute_validated_parallel_settled(
+                    calls,
+                    registry,
+                    dispatcher,
+                    config,
+                    options,
+                    active_hook,
+                );
+                let settled_res = if tokio::runtime::Handle::try_current().is_ok() {
+                    match tokio::time::timeout(remaining_batch, settled_fut).await {
+                        Ok(res) => res,
+                        Err(_) => {
+                            cancelled.store(true, Ordering::Release);
+                            let err = PtcError::ExecutionTimeout { timeout_ms };
+                            let _ = reply.send(vec![Err(clone_ptc_error(&err))]);
+                            break Err(err);
+                        }
+                    }
+                } else {
+                    settled_fut.await
+                };
+                for item in &settled_res {
+                    match item {
+                        Ok(_) => tool_calls_executed += 1,
+                        Err(err) => {
+                            if first_fatal_error.is_none() {
+                                first_fatal_error = Some(clone_ptc_error(err));
+                            }
+                        }
+                    }
+                }
+                parallel_batches += 1;
+                let _ = reply.send(settled_res);
+            }
             Ok(BridgeCommand::Finished(res)) => {
                 break match res {
                     Ok(val) => Ok(val),
@@ -515,6 +617,72 @@ async fn execute_validated_parallel(
     Ok(out)
 }
 
+async fn execute_validated_parallel_settled(
+    calls: Vec<(String, Value)>,
+    registry: &ToolRegistry,
+    dispatcher: &dyn PtcToolDispatcher,
+    config: &PtcPluginConfig,
+    options: &PtcEvalOptions,
+    hook: Option<&dyn crate::evaluator::PtcToolHook>,
+) -> Vec<Result<Value, PtcError>> {
+    let mut final_slots: Vec<Option<Result<Value, PtcError>>> = (0..calls.len()).map(|_| None).collect();
+    let mut dispatch_indices = Vec::new();
+    let mut prepared = Vec::new();
+    let mut meta = Vec::new();
+
+    for (idx, (tool, input)) in calls.into_iter().enumerate() {
+        match authorize_tool(&tool, registry, options) {
+            Ok((descriptor, approval)) => {
+                match apply_pre_hook(hook, &descriptor, input, approval.is_some(), options) {
+                    Ok(resolved_input) => {
+                        let request =
+                            build_child_request(&descriptor, resolved_input.clone(), approval, options);
+                        dispatch_indices.push(idx);
+                        meta.push((descriptor.name.clone(), resolved_input));
+                        prepared.push((descriptor, request));
+                    }
+                    Err(err) => {
+                        final_slots[idx] = Some(Err(err));
+                    }
+                }
+            }
+            Err(err) => {
+                final_slots[idx] = Some(Err(err));
+            }
+        }
+    }
+
+    if !prepared.is_empty() {
+        let settled = dispatcher.call_batch_settled(prepared).await;
+        for ((idx, (tool_name, inp)), outcome) in
+            dispatch_indices.into_iter().zip(meta).zip(settled)
+        {
+            let resolved = match outcome {
+                Ok(val) => {
+                    if let Err(err) = apply_post_hook(hook, &tool_name, &inp, &val, options) {
+                        Err(err)
+                    } else {
+                        spill_intermediate_if_needed(val, config)
+                    }
+                }
+                Err(err) => Err(PtcError::ToolExecutionFailed {
+                    tool: tool_name,
+                    code: err.code,
+                    message: err.message,
+                }),
+            };
+            final_slots[idx] = Some(resolved);
+        }
+    }
+
+    final_slots
+        .into_iter()
+        .map(|slot| {
+            slot.unwrap_or_else(|| Err(PtcError::ScriptError("missing settled slot".to_owned())))
+        })
+        .collect()
+}
+
 fn recv_command_non_tokio(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<BridgeCommand>,
     deadline: Instant,
@@ -540,15 +708,29 @@ fn recv_command_non_tokio(
     }
 }
 
-fn run_quickjs_worker(
-    script_source: &str,
+struct QuickJsWorkerConfig<'a> {
+    script_source: &'a str,
     max_memory_bytes: usize,
     max_stack_bytes: usize,
     timeout_ms: u64,
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
+    artifacts_dir: Option<PathBuf>,
+}
+
+fn run_quickjs_worker(
+    cfg: QuickJsWorkerConfig<'_>,
     cmd_tx: tokio::sync::mpsc::UnboundedSender<BridgeCommand>,
 ) -> Result<ScriptWorkerResult, PtcError> {
+    let QuickJsWorkerConfig {
+        script_source,
+        max_memory_bytes,
+        max_stack_bytes,
+        timeout_ms,
+        deadline,
+        cancelled,
+        artifacts_dir,
+    } = cfg;
     let rt = Runtime::new()
         .map_err(|err| PtcError::ScriptError(format!("failed to create QuickJS runtime: {err}")))?;
     rt.set_memory_limit(max_memory_bytes);
@@ -676,6 +858,102 @@ fn run_quickjs_worker(
                 PtcError::ScriptError(format!("failed setting __ptc_host_parallel: {err}"))
             })?;
 
+        let parallel_settled_tx = cmd_tx.clone();
+        let host_parallel_settled = Function::new(ctx.clone(), move |calls_json: String| {
+            let raw_calls: Value = match serde_json::from_str(&calls_json) {
+                Ok(v) => v,
+                Err(err) => {
+                    return json!({
+                        "ok": false,
+                        "code": "ptc.invalid_program",
+                        "message": format!("invalid parallel calls payload: {err}")
+                    })
+                    .to_string();
+                }
+            };
+            let Some(arr) = raw_calls.as_array() else {
+                return json!({
+                    "ok": false,
+                    "code": "ptc.invalid_program",
+                    "message": "parallel calls must be an array"
+                })
+                .to_string();
+            };
+            let mut parsed = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(tool) = item.get("tool").and_then(Value::as_str) else {
+                    return json!({
+                        "ok": false,
+                        "code": "ptc.invalid_program",
+                        "message": "each parallel call requires a string `tool`"
+                    })
+                    .to_string();
+                };
+                let input = item.get("input").cloned().unwrap_or_else(|| json!({}));
+                parsed.push((tool.to_owned(), input));
+            }
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if parallel_settled_tx
+                .send(BridgeCommand::CallParallelSettled {
+                    calls: parsed,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return json!({
+                    "ok": false,
+                    "code": "ptc.bridge_closed",
+                    "message": "PTC host bridge closed"
+                })
+                .to_string();
+            }
+            match reply_rx.recv() {
+                Ok(outcomes) => {
+                    let results: Vec<Value> = outcomes
+                        .into_iter()
+                        .map(|res| match res {
+                            Ok(val) => json!({ "ok": true, "value": val }),
+                            Err(err) => serde_json::from_str::<Value>(&encode_host_error_envelope(&err))
+                                .unwrap_or_else(|_| json!({ "ok": false, "message": err.to_string() })),
+                        })
+                        .collect();
+                    json!({ "ok": true, "results": results }).to_string()
+                }
+                Err(_) => json!({
+                    "ok": false,
+                    "code": "ptc.bridge_closed",
+                    "message": "PTC host bridge disconnected"
+                })
+                .to_string(),
+            }
+        })
+        .map_err(|err| {
+            PtcError::ScriptError(format!("failed binding __ptc_host_parallel_settled: {err}"))
+        })?;
+        globals
+            .set("__ptc_host_parallel_settled", host_parallel_settled)
+            .map_err(|err| {
+                PtcError::ScriptError(format!(
+                    "failed setting __ptc_host_parallel_settled: {err}"
+                ))
+            })?;
+
+        let read_artifact_fn =
+            Function::new(ctx.clone(), move |path: String, offset: usize, max_bytes: usize| {
+                match read_ptc_artifact(artifacts_dir.as_deref(), &path, offset, max_bytes) {
+                    Ok(value) => json!({ "ok": true, "value": value }).to_string(),
+                    Err(err) => encode_host_error_envelope(&err),
+                }
+            })
+            .map_err(|err| {
+                PtcError::ScriptError(format!("failed binding __ptc_host_read_artifact: {err}"))
+            })?;
+        globals
+            .set("__ptc_host_read_artifact", read_artifact_fn)
+            .map_err(|err| {
+                PtcError::ScriptError(format!("failed setting __ptc_host_read_artifact: {err}"))
+            })?;
+
         ctx.eval::<(), _>(JS_SANDBOX_PRELUDE)
             .catch(&ctx)
             .map_err(|err| classify_quickjs_error(err, &timed_out, timeout_ms, max_memory_bytes))?;
@@ -697,7 +975,9 @@ globalThis.__ptc_error = null;
   }},
   (err) => {{
     globalThis.__ptc_ok = false;
-    globalThis.__ptc_error = (err && err.message) ? String(err.message) : String(err);
+    const msg = (err && err.message) ? String(err.message) : String(err);
+    const stack = (err && err.stack) ? String(err.stack).trim() : "";
+    globalThis.__ptc_error = stack && !stack.includes(msg) ? (msg + "\n" + stack) : (stack || msg);
     globalThis.__ptc_done = true;
   }}
 );
@@ -719,19 +999,22 @@ globalThis.__ptc_error = null;
     });
     eval_outcome?;
 
-    let (json_str, logs_json): (String, String) = ctx.with(|ctx| {
-        if timed_out.load(Ordering::Acquire) {
-            return Err(PtcError::ExecutionTimeout { timeout_ms });
-        }
-        let globals = ctx.globals();
+    let (result, logs_json): (Result<String, PtcError>, String) = ctx.with(|ctx| {
         let logs_json: String = ctx
             .eval::<String, _>("JSON.stringify(__ptc_logs)")
             .unwrap_or_else(|_| "[]".to_owned());
+        if timed_out.load(Ordering::Acquire) {
+            return (Err(PtcError::ExecutionTimeout { timeout_ms }), logs_json);
+        }
+        let globals = ctx.globals();
         let done: bool = globals.get("__ptc_done").unwrap_or(false);
         if !done {
-            return Err(PtcError::ScriptError(
-                "PTC script promise did not settle (unresolved pending promise)".to_owned(),
-            ));
+            return (
+                Err(PtcError::ScriptError(
+                    "PTC script promise did not settle (unresolved pending promise)".to_owned(),
+                )),
+                logs_json,
+            );
         }
         let ok: bool = globals.get("__ptc_ok").unwrap_or(false);
         if !ok {
@@ -740,24 +1023,38 @@ globalThis.__ptc_error = null;
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| "unknown QuickJS exception".to_owned());
-            return Err(classify_error_message(
-                err_msg,
-                &timed_out,
-                timeout_ms,
-                max_memory_bytes,
-            ));
+            return (
+                Err(classify_error_message(
+                    err_msg,
+                    &timed_out,
+                    timeout_ms,
+                    max_memory_bytes,
+                )),
+                logs_json,
+            );
         }
 
         let json_str: String = globals
             .get("__ptc_result_json")
             .unwrap_or_else(|_| "null".to_owned());
-        Ok((json_str, logs_json))
-    })?;
+        (Ok(json_str), logs_json)
+    });
+
+    let logs: Vec<String> = serde_json::from_str(&logs_json).unwrap_or_default();
+    let json_str = match result {
+        Ok(s) => s,
+        Err(PtcError::ScriptError(msg)) if !logs.is_empty() => {
+            return Err(PtcError::ScriptError(format!(
+                "{msg}\n[console]\n{}",
+                logs.join("\n")
+            )));
+        }
+        Err(err) => return Err(err),
+    };
 
     let value: Value = serde_json::from_str(&json_str).map_err(|err| {
         PtcError::Serialization(format!("failed decoding QuickJS JSON result: {err}"))
     })?;
-    let logs: Vec<String> = serde_json::from_str(&logs_json).unwrap_or_default();
     Ok(ScriptWorkerResult { value, logs })
 }
 

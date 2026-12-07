@@ -399,6 +399,76 @@ pub trait PtcToolDispatcher: Send + Sync {
             JoinAllResults::new(futs).await
         })
     }
+
+    /// Dispatches a batch concurrently and settles every child call independently without aborting
+    /// sibling results on a single tool error (supports JS `Promise.allSettled`).
+    fn call_batch_settled<'a>(
+        &'a self,
+        calls: Vec<(AgentToolDescriptor, AgentToolExecuteRequest)>,
+    ) -> Pin<Box<dyn Future<Output = Vec<AgentResult<Value>>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut futs = Vec::with_capacity(calls.len());
+            for (descriptor, request) in calls {
+                futs.push(
+                    Box::pin(async move { self.call_tool(&descriptor, request).await })
+                        as PtcDispatchFuture<'_>,
+                );
+            }
+            JoinAllSettledResults::new(futs).await
+        })
+    }
+}
+
+/// Polls all child tool futures concurrently and preserves per-slot outcomes.
+struct JoinAllSettledResults<'a> {
+    futures: Vec<Option<PtcDispatchFuture<'a>>>,
+    results: Vec<Option<AgentResult<Value>>>,
+}
+
+impl<'a> JoinAllSettledResults<'a> {
+    fn new(futures: Vec<PtcDispatchFuture<'a>>) -> Self {
+        let len = futures.len();
+        Self {
+            futures: futures.into_iter().map(Some).collect(),
+            results: (0..len).map(|_| None).collect(),
+        }
+    }
+}
+
+impl Future for JoinAllSettledResults<'_> {
+    type Output = Vec<AgentResult<Value>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        let mut all_ready = true;
+        for idx in 0..this.futures.len() {
+            if let Some(fut) = this.futures[idx].as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(res) => {
+                        this.results[idx] = Some(res);
+                        this.futures[idx] = None;
+                    }
+                    Poll::Pending => {
+                        all_ready = false;
+                    }
+                }
+            }
+        }
+        if all_ready {
+            let outputs = this
+                .results
+                .iter_mut()
+                .map(|slot| {
+                    slot.take().unwrap_or_else(|| {
+                        Err(AgentError::new("agent.result_missing", "missing batch slot"))
+                    })
+                })
+                .collect();
+            Poll::Ready(outputs)
+        } else {
+            Poll::Pending
+        }
+    }
 }
 
 /// Polls all child tool futures concurrently and returns their outputs in original order.
@@ -859,9 +929,7 @@ pub(crate) fn authorize_tool(
     let needs_explicit_approval = descriptor.requires_approval
         || matches!(
             descriptor.side_effect,
-            ToolSideEffect::WorkspaceWrite
-                | ToolSideEffect::ExternalWrite
-                | ToolSideEffect::ExternalRead
+            ToolSideEffect::WorkspaceWrite | ToolSideEffect::ExternalWrite
         );
     if !needs_explicit_approval {
         return Ok((descriptor, None));
@@ -1368,6 +1436,78 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     text[..end].to_owned()
+}
+
+/// Reads a bounded UTF-8 slice from a spilled PTC artifact file strictly contained within
+/// `artifacts_dir`.
+pub fn read_ptc_artifact(
+    artifacts_dir: Option<&Path>,
+    path: &str,
+    offset: usize,
+    max_bytes: usize,
+) -> Result<Value, PtcError> {
+    let base_dir = artifacts_dir.ok_or_else(|| {
+        PtcError::InvalidProgram("PTC artifacts directory is not configured".to_owned())
+    })?;
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(PtcError::InvalidProgram(
+            "artifact `path` must not be empty".to_owned(),
+        ));
+    }
+    let sandbox = WorkspaceSandbox::new(base_dir).map_err(|err| {
+        PtcError::Io(std::io::Error::other(format!(
+            "invalid PTC artifacts_dir `{}`: {err}",
+            base_dir.display()
+        )))
+    })?;
+    let canon_root = fs::canonicalize(sandbox.root())?;
+    let requested_path = Path::new(trimmed);
+    let canon_target = if requested_path.is_absolute() {
+        let canon = fs::canonicalize(requested_path).map_err(|_| {
+            PtcError::InvalidProgram(format!(
+                "artifact `{trimmed}` does not exist inside artifacts directory"
+            ))
+        })?;
+        if !canon.starts_with(&canon_root) {
+            return Err(PtcError::InvalidProgram(format!(
+                "artifact path `{trimmed}` escapes artifacts directory"
+            )));
+        }
+        canon
+    } else {
+        let resolved = sandbox.resolve_existing(trimmed).map_err(|err| {
+            PtcError::InvalidProgram(format!("invalid artifact path `{trimmed}`: {err}"))
+        })?;
+        let canon = fs::canonicalize(&resolved)?;
+        if !canon.starts_with(&canon_root) {
+            return Err(PtcError::InvalidProgram(format!(
+                "artifact path `{trimmed}` escapes artifacts directory"
+            )));
+        }
+        canon
+    };
+    if !canon_target.is_file() {
+        return Err(PtcError::InvalidProgram(format!(
+            "artifact `{trimmed}` is not a regular file"
+        )));
+    }
+    let bytes = fs::read(&canon_target)?;
+    let total_bytes = bytes.len();
+    let start = offset.min(total_bytes);
+    let bounded = max_bytes.clamp(1, 256 * 1024);
+    let end = start.saturating_add(bounded).min(total_bytes);
+    let slice = &bytes[start..end];
+    let content = String::from_utf8_lossy(slice).into_owned();
+    Ok(serde_json::json!({
+        "path": canon_target.display().to_string(),
+        "offset": start,
+        "next_offset": end,
+        "bytes_read": slice.len(),
+        "total_bytes": total_bytes,
+        "truncated": end < total_bytes,
+        "content": content,
+    }))
 }
 
 const fn default_max_memory_bytes() -> usize {

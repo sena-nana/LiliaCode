@@ -1283,6 +1283,70 @@ impl KeepAwakeBackend for PlatformKeepAwakeBackend {
     }
 }
 
+pub const SERVICE_LOCK_REL_DIR: &str = "run";
+pub const SERVICE_LOCK_FILE_NAME: &str = "service.lock";
+pub const SERVICE_JSON_FILE_NAME: &str = "service.json";
+
+/// Active external `lilia-service --serve` daemon detected via OS lock + `service.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachedServiceInfo {
+    pub pid: u32,
+    pub bind_addr: String,
+    pub bridge_url: String,
+}
+
+/// Probes `$LILIA_HOME/run/service.lock` and `$LILIA_HOME/run/service.json` to detect whether an
+/// external `lilia-service --serve` daemon is actively running for `lilia_home`.
+pub fn detect_running_lilia_service(lilia_home: &std::path::Path) -> Option<AttachedServiceInfo> {
+    let run_dir = lilia_home.join(SERVICE_LOCK_REL_DIR);
+    let os_lock_path = run_dir.join(SERVICE_LOCK_FILE_NAME);
+    let json_path = run_dir.join(SERVICE_JSON_FILE_NAME);
+    if !os_lock_path.exists() || !json_path.exists() {
+        return None;
+    }
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&os_lock_path)
+        .ok()?;
+    match lock_file.try_lock() {
+        Ok(()) => {
+            drop(lock_file);
+            None
+        }
+        Err(_) => {
+            let raw = std::fs::read_to_string(&json_path).ok()?;
+            let parsed: Value = serde_json::from_str(&raw).ok()?;
+            let bind_addr = parsed
+                .get("bind_addr")
+                .and_then(Value::as_str)?
+                .trim()
+                .to_owned();
+            if bind_addr.is_empty() {
+                return None;
+            }
+            let pid = parsed
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let bridge_url = if let Ok(sock) = bind_addr.parse::<SocketAddr>()
+                && sock.ip().is_unspecified()
+            {
+                let ip = lilia_plugin_remote::detect_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
+                format!("http://{ip}:{}", sock.port())
+            } else {
+                format!("http://{bind_addr}")
+            };
+            Some(AttachedServiceInfo {
+                pid,
+                bind_addr,
+                bridge_url,
+            })
+        }
+    }
+}
+
 /// Sync-friendly local HTTP + SSE bridge host wrapping `lilia-plugin-remote`'s
 /// [`RemoteBridgeHandle`] and `lilia_platform::power::KeepAwakeGuard`.
 pub struct RemoteBridgeServer {

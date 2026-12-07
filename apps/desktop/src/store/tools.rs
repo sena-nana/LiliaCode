@@ -94,6 +94,8 @@ pub struct BrowserNetworkRow {
     pub mime_type: String,
     pub failed: bool,
     pub error_text: String,
+    pub request_headers: Vec<(String, String)>,
+    pub response_headers: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -106,10 +108,27 @@ pub struct WorkspaceFileEntryRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct FileOutlineRow {
+    pub name: String,
+    pub kind: String,
+    pub line: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct LspCompletionOptionRow {
+    pub label: String,
+    pub detail: String,
+    pub kind: String,
+    pub insert_text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct LspDiagnosticRow {
     pub path: String,
     pub line: u32,
     pub character: u32,
+    pub end_line: u32,
+    pub end_character: u32,
     pub severity: String,
     pub message: String,
 }
@@ -499,10 +518,11 @@ pub fn trajectory_rows_from_view(view: &LiliaTrajectoryView) -> Vec<TrajectoryRo
                 .clamp(400, 10_000);
             row.duration_ratio_bp = ratio as u16;
         }
-        if total_span_ms > 0 {
-            if row.step_duration_ms > 0 {
-                let start_ms = row.offset_ms.saturating_sub(row.step_duration_ms);
-                let start_bp = (start_ms.saturating_mul(10_000) / total_span_ms).min(9_700) as u16;
+        if row.step_duration_ms > 0 {
+            let start_ms = row.offset_ms.saturating_sub(row.step_duration_ms);
+            if let Some(raw_start_bp) = start_ms.saturating_mul(10_000).checked_div(total_span_ms)
+            {
+                let start_bp = raw_start_bp.min(9_700) as u16;
                 let max_width = 10_000_u64.saturating_sub(start_bp as u64).max(300);
                 let width_bp = row
                     .step_duration_ms
@@ -511,12 +531,15 @@ pub fn trajectory_rows_from_view(view: &LiliaTrajectoryView) -> Vec<TrajectoryRo
                     .clamp(300, max_width) as u16;
                 row.start_offset_bp = start_bp;
                 row.span_width_bp = width_bp;
-            } else if row.offset_ms > 0 {
-                let start_bp =
-                    (row.offset_ms.saturating_mul(10_000) / total_span_ms).min(9_800) as u16;
-                row.start_offset_bp = start_bp;
-                row.span_width_bp = 200;
             }
+        } else if row.offset_ms > 0
+            && let Some(raw_start_bp) = row
+                .offset_ms
+                .saturating_mul(10_000)
+                .checked_div(total_span_ms)
+        {
+            row.start_offset_bp = raw_start_bp.min(9_800) as u16;
+            row.span_width_bp = 200;
         }
     }
 
@@ -1220,10 +1243,17 @@ pub struct ToolsStore {
     pub workspace_search_file_glob: String,
     pub files_find_open_seq: u64,
     pub lsp_status_label: String,
+    pub selected_file_outline: Vec<FileOutlineRow>,
+    pub lsp_completions_path: String,
+    pub lsp_completions: Vec<LspCompletionOptionRow>,
     pub lsp_hover_location: String,
     pub lsp_hover_contents: String,
     pub lsp_references_query: String,
     pub lsp_references: Vec<LspLocationRow>,
+    pub diff_full_expanded: bool,
+    pub git_commit_preview_hash: String,
+    pub git_commit_preview_text: String,
+    pub git_commit_preview_truncated: bool,
     pub git_upstream: String,
     pub git_ahead: usize,
     pub git_behind: usize,
@@ -1249,6 +1279,7 @@ pub struct ToolsStore {
     pub browser_allow_localhost: bool,
     pub browser_binary_hint: String,
     pub browser_inspector_subtab: String,
+    pub browser_console_input: String,
     pub browser_console_logs: Vec<BrowserConsoleRow>,
     pub browser_network_logs: Vec<BrowserNetworkRow>,
     pub subagent_worktree_diff_id: String,
@@ -1358,10 +1389,17 @@ impl ToolsStore {
             workspace_search_file_glob: String::new(),
             files_find_open_seq: 0,
             lsp_status_label: String::from("语言服务：未检测"),
+            selected_file_outline: Vec::new(),
+            lsp_completions_path: String::new(),
+            lsp_completions: Vec::new(),
             lsp_hover_location: String::new(),
             lsp_hover_contents: String::new(),
             lsp_references_query: String::new(),
             lsp_references: Vec::new(),
+            diff_full_expanded: false,
+            git_commit_preview_hash: String::new(),
+            git_commit_preview_text: String::new(),
+            git_commit_preview_truncated: false,
             git_upstream: String::new(),
             git_ahead: 0,
             git_behind: 0,
@@ -1387,6 +1425,7 @@ impl ToolsStore {
             browser_allow_localhost: false,
             browser_binary_hint: String::new(),
             browser_inspector_subtab: String::from("details"),
+            browser_console_input: String::new(),
             browser_console_logs: Vec::new(),
             browser_network_logs: Vec::new(),
             subagent_worktree_diff_id: String::new(),

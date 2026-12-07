@@ -62,11 +62,24 @@ pub struct McpServerExtra {
     pub prompt_count: usize,
     pub resource_tags: Vec<String>,
     pub prompt_tags: Vec<String>,
+    pub resource_items: Vec<(String, String)>,
+    pub prompt_items: Vec<(String, String)>,
     pub stderr_tail: Vec<String>,
     pub timeout_ms: u64,
     pub auth_header: String,
     pub auth_scheme: String,
     pub has_oauth: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct McpElicitationFieldRow {
+    pub name: String,
+    pub title: String,
+    pub field_type: String,
+    pub description: String,
+    pub required: bool,
+    pub enum_options: Vec<String>,
+    pub default_value: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -76,6 +89,9 @@ pub struct McpElicitationRow {
     pub request_id_json: String,
     pub message: String,
     pub schema_preview: String,
+    pub fields: Vec<McpElicitationFieldRow>,
+    pub target_task_id: String,
+    pub received_at_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -99,6 +115,8 @@ pub struct SkillParseWarningRow {
 pub struct HookRuleExtra {
     pub matcher_kind: String,
     pub timeout_ms: u64,
+    pub cwd: String,
+    pub env_text: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Store)]
@@ -463,6 +481,7 @@ pub struct SettingsStore {
     pub expanded_mcp_catalog: Vec<String>,
     pub mcp_elicitations: Vec<McpElicitationRow>,
     pub mcp_elicitation_inputs: BTreeMap<String, String>,
+    pub mcp_elicitation_field_values: BTreeMap<String, BTreeMap<String, String>>,
     pub draft_mcp_editing_name: String,
     pub draft_mcp_editing_scope: String,
     pub draft_mcp_scope: String,
@@ -497,8 +516,11 @@ pub struct SettingsStore {
     pub draft_hook_matcher_kind: String,
     pub draft_hook_command: String,
     pub draft_hook_args: String,
+    pub draft_hook_cwd: String,
+    pub draft_hook_env: String,
     pub draft_hook_timeout_ms: String,
     pub draft_hook_test_tool: String,
+    pub draft_hook_test_input: String,
     pub draft_hook_test_execute: bool,
     pub hook_dry_run_summary: String,
     pub hook_dry_run_ok: bool,
@@ -636,6 +658,7 @@ impl SettingsStore {
             expanded_mcp_catalog: Vec::new(),
             mcp_elicitations: Vec::new(),
             mcp_elicitation_inputs: BTreeMap::new(),
+            mcp_elicitation_field_values: BTreeMap::new(),
             draft_mcp_editing_name: String::new(),
             draft_mcp_editing_scope: String::from("global"),
             draft_mcp_scope: String::from("global"),
@@ -670,8 +693,11 @@ impl SettingsStore {
             draft_hook_matcher_kind: String::from("glob"),
             draft_hook_command: String::new(),
             draft_hook_args: String::new(),
+            draft_hook_cwd: String::new(),
+            draft_hook_env: String::new(),
             draft_hook_timeout_ms: String::from("10000"),
             draft_hook_test_tool: String::new(),
+            draft_hook_test_input: String::new(),
             draft_hook_test_execute: false,
             hook_dry_run_summary: String::new(),
             hook_dry_run_ok: false,

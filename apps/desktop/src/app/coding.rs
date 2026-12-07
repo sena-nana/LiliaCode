@@ -12,14 +12,14 @@ use nana_ui_platform::WindowId;
 
 use crate::messages::{CodingMsg, DesktopMessage, GitRefreshPayload, ShellMsg};
 use crate::store::{
-    DiffFileRow, GitBranchDetailRow, GitConflictEntryRow, GitLogEntryRow, GitRemoteBranchRow,
-    GitStashEntryRow, GitStatusEntryRow, GitWorktreeRow, LspDiagnosticRow, LspLocationRow,
-    OpenFileTab, ShellStoreStoreFields, StashedProjectTabs, ToolsStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkspaceFileEntryRow, WorkspaceSearchHitRow,
-    WORKSPACE_SEARCH_MAX_FILE_BYTES, WORKSPACE_SEARCH_PAGE_SIZE,
-    diff_file_rows_from_result_with_truncated, extract_subagent_role_from_summary,
-    git_detailed_status_entries_from_snapshot_with_truncated, git_detailed_status_summary_text,
-    parse_unified_diff_to_rows, trajectory_rows_from_view,
+    DiffFileRow, FileOutlineRow, GitBranchDetailRow, GitConflictEntryRow, GitLogEntryRow,
+    GitRemoteBranchRow, GitStashEntryRow, GitStatusEntryRow, GitWorktreeRow,
+    LspCompletionOptionRow, LspDiagnosticRow, LspLocationRow, OpenFileTab, ShellStoreStoreFields,
+    StashedProjectTabs, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkspaceFileEntryRow, WorkspaceSearchHitRow, WORKSPACE_SEARCH_MAX_FILE_BYTES,
+    WORKSPACE_SEARCH_PAGE_SIZE, diff_file_rows_from_result_with_truncated,
+    extract_subagent_role_from_summary, git_detailed_status_entries_from_snapshot_with_truncated,
+    git_detailed_status_summary_text, parse_unified_diff_to_rows, trajectory_rows_from_view,
 };
 
 use super::file_dialog::FileDialogPurpose;
@@ -427,6 +427,11 @@ impl LiliaDesktopApp {
                             conflict_disk_hash: 0,
                         });
                     }
+                    let outline = if readonly {
+                        Vec::new()
+                    } else {
+                        compute_file_outline_rows(&rel_path, &content)
+                    };
                     store.tools().open_files().set(tabs);
                     store.tools().open_files_project_id().set(project_id.clone());
                     store.tools().selected_file_path().set(rel_path);
@@ -435,6 +440,9 @@ impl LiliaDesktopApp {
                     store.tools().selected_file_dirty().set(false);
                     store.tools().selected_file_readonly().set(readonly);
                     store.tools().selected_file_language().set(language);
+                    store.tools().selected_file_outline().set(outline);
+                    store.tools().lsp_completions_path().set(String::new());
+                    store.tools().lsp_completions().set(Vec::new());
                     store.tools().selected_file_is_image().set(false);
                     store.tools().selected_file_image_slot().set(String::new());
                     store.tools().selected_file_image_size().set(None);
@@ -1026,6 +1034,114 @@ impl LiliaDesktopApp {
             CodingMsg::LspRefreshDiagnostics(path) => {
                 self.lsp_refresh_diagnostics_with_ctx(window_id, cx, context, &path)
             }
+            CodingMsg::LspSyncUnsavedBuffer => {
+                self.sync_active_buffer_to_lsp(window_id, cx, context)
+            }
+            CodingMsg::LspRequestCompletion { path, cursor } => {
+                let (line, character) =
+                    cursor.unwrap_or_else(|| self.resolve_live_editor_cursor(window_id, cx));
+                self.lsp_completion_with_ctx(window_id, cx, context, &path, line, character)
+            }
+            CodingMsg::LspCompletionsLoaded {
+                project_id,
+                path,
+                items,
+            } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    if store.shell().active_project_id().get_untracked() == project_id
+                        && store.tools().selected_file_path().get_untracked() == path
+                    {
+                        store.tools().lsp_completions_path().set(path);
+                        store.tools().lsp_completions().set(items);
+                        cx.flush_reactive()?;
+                    }
+                }
+                Ok(())
+            }
+            CodingMsg::LspDiagnosticsPushed { path, diagnostics } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    let norm_target = path.trim().replace('\\', "/");
+                    let mut merged: Vec<LspDiagnosticRow> = store
+                        .tools()
+                        .lsp_diagnostics()
+                        .get_untracked()
+                        .into_iter()
+                        .filter(|row| row.path.trim().replace('\\', "/") != norm_target)
+                        .collect();
+                    merged.extend(diagnostics);
+                    merged.truncate(200);
+                    if store.tools().lsp_diagnostics().get_untracked() != merged {
+                        store.tools().lsp_diagnostics().set(merged);
+                        cx.flush_reactive()?;
+                    }
+                }
+                Ok(())
+            }
+            CodingMsg::WorkspaceFilesWatchTriggered => {
+                self.refresh_workspace_files_with_ctx(window_id, cx, context)
+            }
+            CodingMsg::ExpandFullDiff => self.expand_full_diff_with_ctx(window_id, cx, context),
+            CodingMsg::FullDiffLoaded {
+                project_id,
+                files,
+                truncated,
+                staged_files,
+                staged_truncated,
+            } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    if store.shell().active_project_id().get_untracked() == project_id {
+                        store.tools().diff_files().set(files);
+                        store.tools().git_diff_truncated().set(truncated);
+                        store.tools().staged_diff_files().set(staged_files);
+                        store.tools().staged_diff_truncated().set(staged_truncated);
+                        store.tools().diff_full_expanded().set(true);
+                        cx.flush_reactive()?;
+                    }
+                }
+                Ok(())
+            }
+            CodingMsg::InspectGitCommit(hash) => {
+                self.inspect_git_commit_with_ctx(window_id, cx, context, &hash)
+            }
+            CodingMsg::GitCommitInspected {
+                project_id,
+                hash,
+                content,
+                truncated,
+                error,
+            } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    if store.shell().active_project_id().get_untracked() == project_id {
+                        if let Some(err) = error {
+                            self.show_toast(store, "warning", format!("读取提交详情失败：{err}"));
+                        } else {
+                            store.tools().git_commit_preview_hash().set(hash);
+                            store.tools().git_commit_preview_text().set(content);
+                            store
+                                .tools()
+                                .git_commit_preview_truncated()
+                                .set(truncated);
+                        }
+                        cx.flush_reactive()?;
+                        self.sync_window_toast(window_id, cx)?;
+                    }
+                }
+                Ok(())
+            }
+            CodingMsg::ClearGitCommitPreview => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    store.tools().git_commit_preview_hash().set(String::new());
+                    store.tools().git_commit_preview_text().set(String::new());
+                    store.tools().git_commit_preview_truncated().set(false);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
             CodingMsg::LspDefinitionLoaded {
                 project_id,
                 locations,
@@ -1417,8 +1533,14 @@ impl LiliaDesktopApp {
             && !store.tools().selected_file_is_image().get_untracked())
         .then(|| store.tools().selected_file_path().get_untracked())
         .filter(|path| !path.trim().is_empty());
+        let root_for_watch = self.active_workspace_root(store)?;
+        if let Some(ref dir) = root_for_watch
+            && dir.is_dir()
+        {
+            self.ensure_workspace_watcher(dir, context);
+        }
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
-            let root = self.active_workspace_root(store)?;
+            let root = root_for_watch;
             let lsp_manager = self.harness_read().lsp_manager();
             std::thread::spawn(move || {
                 let files = match root.as_deref() {
@@ -1643,6 +1765,11 @@ impl LiliaDesktopApp {
                             WorkspaceSandbox::new(&root)
                                 .ok()
                                 .map(|sandbox| {
+                                    let _ = lsp_manager.sync_open_document(
+                                        &sandbox,
+                                        &trimmed,
+                                        &content,
+                                    );
                                     let status =
                                         describe_lsp_status(&lsp_manager, &sandbox, &trimmed);
                                     let diags = if !readonly {
@@ -2085,7 +2212,15 @@ impl LiliaDesktopApp {
             if !store.tools().selected_file_dirty().get_untracked() {
                 store.tools().selected_file_dirty().set(true);
             }
+            let content = store.tools().selected_file_content().get_untracked();
+            let outline = compute_file_outline_rows(&path, &content);
+            store.tools().selected_file_outline().set(outline);
+            if !store.tools().lsp_completions().get_untracked().is_empty() {
+                store.tools().lsp_completions().set(Vec::new());
+            }
             Self::sync_active_tab_into_open_files(store);
+            self.lsp_sync_at =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(350));
             cx.flush_reactive()?;
         }
         Ok(())
@@ -4300,6 +4435,14 @@ impl LiliaDesktopApp {
             .tools()
             .selected_file_disk_conflict()
             .set(tab.conflict_detected);
+        let outline = if tab.readonly || tab.is_image {
+            Vec::new()
+        } else {
+            compute_file_outline_rows(&tab.path, &tab.content)
+        };
+        store.tools().selected_file_outline().set(outline);
+        store.tools().lsp_completions_path().set(String::new());
+        store.tools().lsp_completions().set(Vec::new());
         store.tools().lsp_hover_location().set(String::new());
         store.tools().lsp_hover_contents().set(String::new());
     }
@@ -4315,6 +4458,9 @@ impl LiliaDesktopApp {
         store.tools().selected_file_image_slot().set(String::new());
         store.tools().selected_file_image_size().set(None);
         store.tools().selected_file_disk_conflict().set(false);
+        store.tools().selected_file_outline().set(Vec::new());
+        store.tools().lsp_completions_path().set(String::new());
+        store.tools().lsp_completions().set(Vec::new());
         store.tools().lsp_hover_location().set(String::new());
         store.tools().lsp_hover_contents().set(String::new());
     }
@@ -4533,6 +4679,15 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         Self::remove_tab_from_open_files(store, rel_path);
+        if let Ok(Some(root)) = self.active_workspace_root(store) {
+            let lsp_manager = self.harness_read().lsp_manager();
+            let rel_owned = rel_path.trim().replace('\\', "/");
+            std::thread::spawn(move || {
+                if let Ok(sandbox) = WorkspaceSandbox::new(&root) {
+                    let _ = lsp_manager.close_document(&sandbox, &rel_owned);
+                }
+            });
+        }
         cx.flush_reactive()?;
         Ok(())
     }
@@ -4576,6 +4731,15 @@ impl LiliaDesktopApp {
             }
         }
         Self::remove_tab_from_open_files(store, rel_path);
+        if let Ok(Some(root)) = self.active_workspace_root(store) {
+            let lsp_manager = self.harness_read().lsp_manager();
+            let rel_owned = rel_path.trim().replace('\\', "/");
+            std::thread::spawn(move || {
+                if let Ok(sandbox) = WorkspaceSandbox::new(&root) {
+                    let _ = lsp_manager.close_document(&sandbox, &rel_owned);
+                }
+            });
+        }
         cx.flush_reactive()?;
         self.sync_window_toast(window_id, cx)?;
         Ok(())
@@ -5001,6 +5165,8 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let location_label = format!("{trimmed}:{}:{}", line + 1, character + 1);
+        let in_memory_content = (store.tools().selected_file_path().get_untracked() == trimmed)
+            .then(|| store.tools().selected_file_content().get_untracked());
         let lsp_manager = self.harness_read().lsp_manager();
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             std::thread::spawn(move || {
@@ -5008,7 +5174,13 @@ impl LiliaDesktopApp {
                     .map_err(|e| e.to_string())
                     .and_then(|sandbox| {
                         lsp_manager
-                            .hover(&sandbox, &trimmed, line, character)
+                            .hover_with_content(
+                                &sandbox,
+                                &trimmed,
+                                in_memory_content.as_deref(),
+                                line,
+                                character,
+                            )
                             .map_err(|e| e.to_string())
                     });
                 let (contents, error) = match res {
@@ -5032,7 +5204,13 @@ impl LiliaDesktopApp {
             .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))
             .and_then(|sandbox| {
                 lsp_manager
-                    .hover(&sandbox, &trimmed, line, character)
+                    .hover_with_content(
+                        &sandbox,
+                        &trimmed,
+                        in_memory_content.as_deref(),
+                        line,
+                        character,
+                    )
                     .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))
             })?;
         let contents = hover.map(|h| h.contents).unwrap_or_default();
@@ -5235,6 +5413,320 @@ impl LiliaDesktopApp {
                 store.tools().lsp_diagnostics().set(rows);
             }
         }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(super) fn sync_active_buffer_to_lsp(
+        &mut self,
+        window_id: WindowId,
+        _cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.tools().selected_file_readonly().get_untracked()
+            || store.tools().selected_file_is_image().get_untracked()
+        {
+            return Ok(());
+        }
+        let rel_path = store.tools().selected_file_path().get_untracked();
+        if rel_path.trim().is_empty() {
+            return Ok(());
+        }
+        let content = store.tools().selected_file_content().get_untracked();
+        let Some(root) = self.active_workspace_root(store)? else {
+            return Ok(());
+        };
+        let lsp_manager = self.harness_read().lsp_manager();
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            std::thread::spawn(move || {
+                if let Ok(sandbox) = WorkspaceSandbox::new(&root) {
+                    let _ = lsp_manager.notify_document_changed(&sandbox, &rel_path, &content);
+                    if let Ok(diags) = lsp_manager.diagnostics_with_content(
+                        &sandbox,
+                        Some(&rel_path),
+                        Some(&content),
+                    ) {
+                        let rows = diags
+                            .into_iter()
+                            .flat_map(lsp_file_diagnostics_to_rows)
+                            .collect();
+                        dispatch_ctx.dispatch(
+                            CodingMsg::LspDiagnosticsPushed {
+                                path: rel_path,
+                                diagnostics: rows,
+                            }
+                            .into(),
+                        );
+                    }
+                }
+            });
+        } else if let Ok(sandbox) = WorkspaceSandbox::new(&root) {
+            let _ = lsp_manager.notify_document_changed(&sandbox, &rel_path, &content);
+        }
+        Ok(())
+    }
+
+    fn lsp_completion_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        path: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let active_project = store.shell().active_project_id().get_untracked();
+        let trimmed = path.trim().replace('\\', "/");
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let Some(root) = self.active_workspace_root(store)? else {
+            return Ok(());
+        };
+        let in_memory_content = (store.tools().selected_file_path().get_untracked() == trimmed)
+            .then(|| store.tools().selected_file_content().get_untracked());
+        let lsp_manager = self.harness_read().lsp_manager();
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            std::thread::spawn(move || {
+                let items = WorkspaceSandbox::new(&root)
+                    .ok()
+                    .and_then(|sandbox| {
+                        lsp_manager
+                            .completion(
+                                &sandbox,
+                                &trimmed,
+                                in_memory_content.as_deref(),
+                                line,
+                                character,
+                            )
+                            .ok()
+                    })
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take(24)
+                    .map(|item| LspCompletionOptionRow {
+                        label: item.label,
+                        detail: item.detail.unwrap_or_default(),
+                        kind: lsp_completion_kind_label(item.kind),
+                        insert_text: item.insert_text.unwrap_or_default(),
+                    })
+                    .collect();
+                dispatch_ctx.dispatch(
+                    CodingMsg::LspCompletionsLoaded {
+                        project_id: active_project,
+                        path: trimmed,
+                        items,
+                    }
+                    .into(),
+                );
+            });
+            return Ok(());
+        }
+        let items: Vec<LspCompletionOptionRow> = WorkspaceSandbox::new(&root)
+            .ok()
+            .and_then(|sandbox| {
+                lsp_manager
+                    .completion(
+                        &sandbox,
+                        &trimmed,
+                        in_memory_content.as_deref(),
+                        line,
+                        character,
+                    )
+                    .ok()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .take(24)
+            .map(|item| LspCompletionOptionRow {
+                label: item.label,
+                detail: item.detail.unwrap_or_default(),
+                kind: lsp_completion_kind_label(item.kind),
+                insert_text: item.insert_text.unwrap_or_default(),
+            })
+            .collect();
+        store.tools().lsp_completions_path().set(trimmed);
+        store.tools().lsp_completions().set(items);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(super) fn ensure_workspace_watcher(
+        &mut self,
+        root: &Path,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) {
+        let Ok(canonical) = std::fs::canonicalize(root) else {
+            return;
+        };
+        if self
+            .workspace_watcher
+            .as_ref()
+            .is_some_and(|(watched, _)| watched == &canonical)
+        {
+            return;
+        }
+        self.workspace_watcher = None;
+        let dirty = std::sync::Arc::clone(&self.workspace_watch_dirty);
+        let ctx_opt = context.cloned();
+        use notify::Watcher as _;
+        let watcher_res = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            let Ok(event) = res else {
+                return;
+            };
+            let ignored = !event.paths.is_empty()
+                && event.paths.iter().all(|p| {
+                    p.components().any(|c| {
+                        let s = c.as_os_str().to_string_lossy();
+                        s == ".git" || s == "target" || s == "node_modules"
+                    })
+                });
+            if ignored {
+                return;
+            }
+            if matches!(
+                event.kind,
+                notify::EventKind::Create(_)
+                    | notify::EventKind::Modify(_)
+                    | notify::EventKind::Remove(_)
+            ) && !dirty.swap(true, std::sync::atomic::Ordering::AcqRel)
+                && let Some(ref dispatch_ctx) = ctx_opt
+            {
+                dispatch_ctx.dispatch(CodingMsg::WorkspaceFilesWatchTriggered.into());
+            }
+        });
+        if let Ok(mut watcher) = watcher_res
+            && watcher
+                .watch(&canonical, notify::RecursiveMode::Recursive)
+                .is_ok()
+        {
+            self.workspace_watcher = Some((canonical, watcher));
+        }
+    }
+
+    fn expand_full_diff_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<(), DesktopError> {
+        const EXPANDED_DIFF_LIMIT: usize = 4 * 1024 * 1024;
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let project_id = store.shell().active_project_id().get_untracked();
+        if project_id.is_empty() {
+            return Ok(());
+        }
+        let parsed_project = ProjectId::new(&project_id).map_err(HarnessError::from)?;
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                let unstaged = guard
+                    .workspace_git_diff_unstaged_with_limit(&parsed_project, EXPANDED_DIFF_LIMIT)
+                    .ok();
+                let staged = guard
+                    .workspace_git_diff_staged_with_limit(&parsed_project, EXPANDED_DIFF_LIMIT)
+                    .ok();
+                drop(guard);
+                let (files, truncated) = unstaged
+                    .map(|d| diff_file_rows_from_result_with_truncated(&d))
+                    .unwrap_or_default();
+                let (staged_files, staged_truncated) = staged
+                    .map(|d| diff_file_rows_from_result_with_truncated(&d))
+                    .unwrap_or_default();
+                dispatch_ctx.dispatch(
+                    CodingMsg::FullDiffLoaded {
+                        project_id,
+                        files,
+                        truncated,
+                        staged_files,
+                        staged_truncated,
+                    }
+                    .into(),
+                );
+            });
+            return Ok(());
+        }
+        let guard = self.harness_read();
+        let unstaged = guard
+            .workspace_git_diff_unstaged_with_limit(&parsed_project, EXPANDED_DIFF_LIMIT)
+            .map_err(DesktopError::Harness)?;
+        let staged = guard
+            .workspace_git_diff_staged_with_limit(&parsed_project, EXPANDED_DIFF_LIMIT)
+            .map_err(DesktopError::Harness)?;
+        drop(guard);
+        let (files, truncated) = diff_file_rows_from_result_with_truncated(&unstaged);
+        let (staged_files, staged_truncated) =
+            diff_file_rows_from_result_with_truncated(&staged);
+        store.tools().diff_files().set(files);
+        store.tools().git_diff_truncated().set(truncated);
+        store.tools().staged_diff_files().set(staged_files);
+        store.tools().staged_diff_truncated().set(staged_truncated);
+        store.tools().diff_full_expanded().set(true);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    fn inspect_git_commit_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        hash: &str,
+    ) -> Result<(), DesktopError> {
+        const COMMIT_PREVIEW_LIMIT: usize = 256 * 1024;
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let project_id = store.shell().active_project_id().get_untracked();
+        if project_id.is_empty() || hash.trim().is_empty() {
+            return Ok(());
+        }
+        let parsed_project = ProjectId::new(&project_id).map_err(HarnessError::from)?;
+        let hash_owned = hash.trim().to_owned();
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                let res = guard
+                    .workspace_git_show_commit(&parsed_project, &hash_owned, COMMIT_PREVIEW_LIMIT)
+                    .map_err(|e| e.to_string());
+                drop(guard);
+                let (content, truncated, error) = match res {
+                    Ok((c, trunc)) => (c, trunc, None),
+                    Err(e) => (String::new(), false, Some(e)),
+                };
+                dispatch_ctx.dispatch(
+                    CodingMsg::GitCommitInspected {
+                        project_id,
+                        hash: hash_owned,
+                        content,
+                        truncated,
+                        error,
+                    }
+                    .into(),
+                );
+            });
+            return Ok(());
+        }
+        let (content, truncated) = self
+            .harness_read()
+            .workspace_git_show_commit(&parsed_project, &hash_owned, COMMIT_PREVIEW_LIMIT)?;
+        store.tools().git_commit_preview_hash().set(hash_owned);
+        store.tools().git_commit_preview_text().set(content);
+        store.tools().git_commit_preview_truncated().set(truncated);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -6301,27 +6793,66 @@ fn collect_lsp_diagnostic_rows(
     });
     let mut rows = Vec::new();
     for file in files {
-        let path_label = file.path.unwrap_or_else(|| file.uri.clone());
-        for diag in file.diagnostics {
+        rows.extend(lsp_file_diagnostics_to_rows(file));
+        if rows.len() >= 200 {
+            rows.truncate(200);
+            return Some(rows);
+        }
+    }
+    Some(rows)
+}
+
+pub(super) fn lsp_file_diagnostics_to_rows(
+    file: lilia_harness::LspFileDiagnostics,
+) -> Vec<LspDiagnosticRow> {
+    let path_label = file.path.unwrap_or_else(|| file.uri.clone());
+    file.diagnostics
+        .into_iter()
+        .take(200)
+        .map(|diag| {
             let severity = match diag.severity {
                 Some(1) => String::from("错误"),
                 Some(2) => String::from("警告"),
                 Some(3) => String::from("提示"),
                 _ => String::from("建议"),
             };
-            rows.push(LspDiagnosticRow {
+            LspDiagnosticRow {
                 path: path_label.clone(),
                 line: diag.range.start.line.saturating_add(1),
                 character: diag.range.start.character.saturating_add(1),
+                end_line: diag.range.end.line.saturating_add(1),
+                end_character: diag.range.end.character.saturating_add(1),
                 severity,
                 message: diag.message,
-            });
-            if rows.len() >= 200 {
-                return Some(rows);
             }
-        }
+        })
+        .collect()
+}
+
+fn compute_file_outline_rows(rel_path: &str, content: &str) -> Vec<FileOutlineRow> {
+    lilia_harness::extract_file_outline(rel_path, content)
+        .into_iter()
+        .take(32)
+        .map(|entry| FileOutlineRow {
+            name: entry.name,
+            kind: format!("{:?}", entry.kind),
+            line: entry.line.max(1) as u32,
+        })
+        .collect()
+}
+
+fn lsp_completion_kind_label(kind: Option<u32>) -> String {
+    match kind {
+        Some(2 | 3) => String::from("函数"),
+        Some(5 | 6) => String::from("变量"),
+        Some(7 | 22 | 23) => String::from("类型"),
+        Some(8) => String::from("接口"),
+        Some(9) => String::from("模块"),
+        Some(10) => String::from("属性"),
+        Some(13 | 20) => String::from("枚举"),
+        Some(14) => String::from("关键字"),
+        _ => String::from("补全"),
     }
-    Some(rows)
 }
 
 #[cfg(test)]

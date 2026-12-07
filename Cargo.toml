@@ -47,8 +47,10 @@ uuid = { version = "1.26", features = ["v4", "serde"] }
 url = "2.5.8"
 vt100 = "0.18.1"
 tokio = { version = "1.53", features = ["rt", "rt-multi-thread", "macros", "net", "time", "io-util", "sync", "fs"] }
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls", "socks"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+notify = "8"
+getrandom = "0.2"
 
 # LiliaCode v2 crates
 lilia-contracts = { path = "crates/lilia-contracts" }
@@ -67,29 +69,29 @@ lilia-plugin-web = { path = "crates/plugins/lilia-plugin-web" }
 lilia-plugin-workspace = { path = "crates/plugins/lilia-plugin-workspace" }
 
 # Mutsuki (pinned immutable Git revision)
-mutsuki-runtime-contracts = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-runtime-contracts" }
-mutsuki-runtime-core = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-runtime-core" }
-mutsuki-runtime-host = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-runtime-host" }
-mutsuki-runtime-sdk = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-runtime-sdk" }
-mutsuki-plugin-api = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-plugin-api" }
-mutsuki-plugin-host = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-plugin-host" }
-mutsuki-service-runtime = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-service-runtime" }
-mutsuki-agent-contracts = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-agent-contracts" }
-mutsuki-agent-services = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-agent-services" }
-mutsuki-agent-local-engine = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-agent-local-engine" }
-mutsuki-agent-sdk = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-agent-sdk" }
-mutsuki-agent-ext-api = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-agent-ext-api" }
-mutsuki-agent-bundle = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-agent-bundle" }
-mutsuki-agent-adapter-api = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-agent-adapter-api" }
-mutsuki-agent-adapter-openai = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-agent-adapter-openai" }
-mutsuki-agent-adapter-anthropic = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-agent-adapter-anthropic" }
-mutsuki-agent-client = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-agent-client" }
-mutsuki-agent-testkit = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "fc64a570337a558ac982489af66710f8d1a5721b", package = "mutsuki-agent-testkit" }
+mutsuki-runtime-contracts = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-runtime-contracts" }
+mutsuki-runtime-core = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-runtime-core" }
+mutsuki-runtime-host = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-runtime-host" }
+mutsuki-runtime-sdk = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-runtime-sdk" }
+mutsuki-plugin-api = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-plugin-api" }
+mutsuki-plugin-host = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-plugin-host" }
+mutsuki-service-runtime = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-service-runtime" }
+mutsuki-agent-contracts = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-agent-contracts" }
+mutsuki-agent-services = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-agent-services" }
+mutsuki-agent-local-engine = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-agent-local-engine" }
+mutsuki-agent-sdk = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-agent-sdk" }
+mutsuki-agent-ext-api = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-agent-ext-api" }
+mutsuki-agent-bundle = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-agent-bundle" }
+mutsuki-agent-adapter-api = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-agent-adapter-api" }
+mutsuki-agent-adapter-openai = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-agent-adapter-openai" }
+mutsuki-agent-adapter-anthropic = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-agent-adapter-anthropic" }
+mutsuki-agent-client = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-agent-client" }
+mutsuki-agent-testkit = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-agent-testkit" }
 
 # NanaUI (pinned immutable Git revision)
-nana-ui = { git = "https://github.com/sena-nana/NanaUI.git", rev = "dd2c8b755bf70260331e772b79884c1117920710", features = ["full", "icons-tabler", "view-macro"] }
-nana-ui-platform = { git = "https://github.com/sena-nana/NanaUI.git", rev = "dd2c8b755bf70260331e772b79884c1117920710", package = "nana-ui-platform" }
-nana-ui-devtools = { git = "https://github.com/sena-nana/NanaUI.git", rev = "dd2c8b755bf70260331e772b79884c1117920710", features = ["offscreen", "headless-host"] }
+nana-ui = { git = "https://github.com/sena-nana/NanaUI.git", rev = "9f21dcc9ccad1808ef91d40ee4790c7397580a21", features = ["full", "icons-tabler", "view-macro"] }
+nana-ui-platform = { git = "https://github.com/sena-nana/NanaUI.git", rev = "9f21dcc9ccad1808ef91d40ee4790c7397580a21", package = "nana-ui-platform" }
+nana-ui-devtools = { git = "https://github.com/sena-nana/NanaUI.git", rev = "9f21dcc9ccad1808ef91d40ee4790c7397580a21", features = ["offscreen", "headless-host"] }
 
 [profile.dev]
 debug = "line-tables-only"

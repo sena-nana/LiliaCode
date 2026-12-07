@@ -655,12 +655,43 @@ fn v2_openai_cache_policy_propagates_key_tool_order_and_surfaces_cache_metrics()
         }
     })]);
 
+    let mut cache_descriptor =
+        mutsuki_agent_adapter_openai::OpenAiCompatibleAdapter::default_descriptor();
+    let cap = cache_descriptor.capability.clone();
+    let cache_adapter: Arc<dyn mutsuki_agent_adapter_api::ModelProtocolAdapter> = Arc::new(
+        mutsuki_agent_adapter_openai::OpenAiCompatibleAdapter::new(
+            cache_descriptor.clone(),
+            Arc::new(TestCredentialBroker),
+        )
+        .expect("openai adapter"),
+    );
+    cache_descriptor.capability = cap.clone();
+    let provider_cfg = LiliaProviderConfig::Adapter {
+        descriptor: mutsuki_agent_contracts::ProviderInstanceDescriptor {
+            provider_id: "lilia.provider.default".into(),
+            adapter_id: cache_descriptor.adapter_id,
+            endpoint,
+            credential: CredentialRef {
+                credential_id: "test-key".into(),
+                revision: 1,
+            },
+            models: std::collections::BTreeMap::from([("gpt-4o".into(), cap)]),
+            headers: std::collections::BTreeMap::new(),
+            compatibility: std::collections::BTreeMap::from([
+                ("supports_prompt_cache_key".into(), json!(true)),
+            ]),
+            remote_execution_allowed: false,
+        },
+        adapter: cache_adapter,
+        set_as_default: true,
+    };
+
     let runtime = LiliaHarnessRuntime::open_with_options(
         LiliaDataPaths::from_home(&home),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(workspace.clone()),
-            providers: vec![openai_provider(endpoint)],
+            providers: vec![provider_cfg],
             default_provider_id: Some("lilia.provider.default".into()),
             ..Default::default()
         },

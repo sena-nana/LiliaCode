@@ -1405,6 +1405,43 @@ pub fn git_log(
     Ok(entries)
 }
 
+/// Returns bounded commit metadata, `--stat`, and patch diff for revision `rev`.
+pub fn git_show_commit(
+    sandbox: &WorkspaceSandbox,
+    rev: &str,
+    max_bytes: usize,
+) -> Result<(String, bool), CodingError> {
+    let trimmed = rev.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(CodingError::InvalidInput(format!(
+            "invalid commit revision `{rev}`"
+        )));
+    }
+    if !is_inside_work_tree(sandbox)? {
+        return Ok((String::new(), false));
+    }
+    let output = run_git_bounded(
+        sandbox,
+        &["show", "--stat", "--patch", trimmed],
+        max_bytes.max(1024),
+    )?;
+    if !output.status.success() && !output.stdout_truncated {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(CodingError::GitFailed {
+            command: format!("git show --stat --patch {trimmed}"),
+            code: output.status.code(),
+            stderr,
+        });
+    }
+    Ok((
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        output.stdout_truncated,
+    ))
+}
+
 fn validate_remote_name(remote: &str) -> Result<String, CodingError> {
     let trimmed = remote.trim();
     if trimmed.is_empty()

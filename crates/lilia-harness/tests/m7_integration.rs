@@ -1047,6 +1047,10 @@ fn mode_switch_on_existing_task_updates_tools_sent_in_http_requests_including_br
 
     // Turn 2 (Code): existing task now receives Code + Browser + PTC + Terminal + Interaction tools!
     let code_tools = &tool_lists[1];
+    assert!(
+        !code_tools.iter().any(|t| t == "submit_plan"),
+        "`submit_plan` must be scoped strictly to plan_mode == true"
+    );
     for expected in [
         "ask_user",
         "browser.act",
@@ -1055,7 +1059,6 @@ fn mode_switch_on_existing_task_updates_tools_sent_in_http_requests_including_br
         "coding.apply_patch",
         "coding.git_status",
         "run_tool_program",
-        "submit_plan",
         "terminal.exec",
         "workspace.write_file",
     ] {

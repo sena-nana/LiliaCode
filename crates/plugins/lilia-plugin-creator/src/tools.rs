@@ -447,13 +447,36 @@ impl CreatorContextRunner {
             .and_then(Value::as_str)
             .filter(|value| !value.trim().is_empty())
             .unwrap_or("1");
-        let items = collect_context_items(&self.config, source_version).map_err(|err| {
+        let mut items = collect_context_items(&self.config, source_version).map_err(|err| {
             runtime_failure(
                 CONTEXT_PLUGIN_ID,
                 &task.task_id,
                 AgentError::new(err.code(), err.to_string()),
             )
         })?;
+
+        let query_text = request
+            .query
+            .as_deref()
+            .or_else(|| request.input.get("query").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_ascii_lowercase);
+        if let Some(q) = query_text {
+            let filtered: Vec<_> = items
+                .iter()
+                .filter(|item| {
+                    item.item_id == "creator:plugins_runtime"
+                        || item.item_id.to_ascii_lowercase().contains(&q)
+                        || item.category.to_ascii_lowercase().contains(&q)
+                        || item.summary.to_ascii_lowercase().contains(&q)
+                })
+                .cloned()
+                .collect();
+            if !filtered.is_empty() {
+                items = filtered;
+            }
+        }
 
         let summary = items
             .iter()

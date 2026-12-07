@@ -58,8 +58,8 @@ pub use domain_views::{
 pub use engine::{
     DEFAULT_MAX_WORKSPACE_READ_BYTES, DEFAULT_TURN_TIMEOUT_SECS, LiliaAgentEngine,
     LiliaAgentEngineConfig, LiliaProviderConfig, LiveTerminalChunk, ReasoningEffort,
-    SessionStreamHandle, TaskModelOverridesState, TaskModelSettingsRegistry,
-    TerminalStreamSubscription,
+    SessionStreamHandle, TaskDurableStream, TaskLiveStream, TaskModelOverridesState,
+    TaskModelSettingsRegistry, TaskSessionTracker, TaskStreamHandle, TerminalStreamSubscription,
 };
 pub use lilia_contracts::{
     BrowserControl, BrowserHostDecision, BrowserHostRequest, BrowserHostRequestKind,
@@ -70,17 +70,18 @@ pub use lilia_contracts::{
 pub use lilia_plugin_browser::{
     BrowserArtifactStore, BrowserBackend, BrowserBackendOutcome, BrowserConsoleLogEntry,
     BrowserError, BrowserHostDecisionReceipt, BrowserMouseButton, BrowserNetworkLogEntry,
-    BrowserPointerEventKind, BrowserSessionManager, BrowserSurfaceKeyInput,
-    BrowserSurfacePointerInput, BrowserSurfaceWheelInput, CdpBrowserBackend, CdpBrowserConfig,
-    UnavailableBrowserBackend, discover_chromium_executable, map_surface_uv_to_viewport,
-    redact_url,
+    BrowserPointerEventKind, BrowserScreencastFrame, BrowserSessionManager,
+    BrowserSurfaceCompositionInput, BrowserSurfaceKeyInput, BrowserSurfacePointerInput,
+    BrowserSurfaceWheelInput, CdpBrowserBackend, CdpBrowserConfig, UnavailableBrowserBackend,
+    discover_chromium_executable, map_surface_uv_to_viewport, redact_url,
 };
 pub use lilia_plugin_coding::{
     DiffFile, DiffHunk, DiffLine, GitBranchDetail, GitBranchInfo, GitCommitResult, GitConflictSide,
     GitDetailedStatusSnapshot, GitDiffResult, GitLogEntry, GitRemoteBranchInfo, GitStashEntry,
-    GitStatusEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, LspDiagnostic,
-    LspFileDiagnostics, LspHoverResult, LspLocation, LspManager, LspPosition, LspRange,
-    LspServerConfig, SymbolEntry, SymbolKind, WorktreeInfo,
+    GitStatusEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, LspCompletionItem,
+    LspDiagnostic, LspFileDiagnostics, LspHoverResult, LspLocation, LspManager, LspPosition,
+    LspRange, LspServerConfig, SymbolEntry, SymbolKind, WorktreeInfo, extract_file_outline,
+    git_show_commit,
 };
 pub use lilia_plugin_creator::{
     CreatorPluginRuntime, LoadedPluginSnapshot, PluginDeleteReceipt, PluginReloadReceipt,
@@ -99,10 +100,11 @@ pub use lilia_plugin_extensions::{
 pub use lilia_plugin_mcp::{
     ClaudeImportOptions, ClaudeImportReport, InMemoryCredentialResolver, KeyringCredentialResolver,
     McpConfigScope, McpConfigStore, McpCredentialResolver, McpElicitationRequest, McpError,
-    McpManager, McpOAuthConfig, McpOAuthTokenSet, McpPromptDefinition, McpResourceDefinition,
-    McpServerConfig, McpServerStatus, McpTransportConfig, TOOL_GET_PROMPT, TOOL_LIST_PROMPTS,
-    TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE, delete_oauth_tokens, delete_server_auth_token,
-    persist_oauth_tokens, read_oauth_tokens, read_server_auth_token, run_oauth_pkce_login,
+    McpManager, McpOAuthConfig, McpOAuthDiscovery, McpOAuthTokenSet, McpPromptDefinition,
+    McpResourceDefinition, McpServerConfig, McpServerStatus, McpTransportConfig, TOOL_GET_PROMPT,
+    TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE, delete_oauth_tokens,
+    delete_server_auth_token, discover_oauth_metadata, persist_oauth_tokens, read_oauth_tokens,
+    read_server_auth_token, run_oauth_pkce_login, scoped_oauth_credential_key, store_oauth_tokens,
     store_server_auth_token,
 };
 pub use lilia_plugin_ptc::{
@@ -181,19 +183,23 @@ pub use provider_config::{
     rename_provider_profile, resolve_provider_credential, save_provider_profile,
     set_default_provider_profile, store_provider_secret, test_provider_connection,
 };
-pub use remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer};
+pub use remote_bridge::{
+    AttachedServiceInfo, HarnessRemoteCommandHandler, RemoteBridgeServer,
+    detect_running_lilia_service,
+};
 pub use runtime::{
     HarnessError, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaHarnessStatus, LiliaTurnExecutor,
     UserPluginLoadDiagnostic,
 };
 pub use session_store::SqliteSessionPersistence;
 pub use subagent::{
-    SUBAGENT_CANCEL_TOOL_NAME, SUBAGENT_LIST_TOOL_NAME, SUBAGENT_PLUGIN_ID,
-    SUBAGENT_SPAWN_TOOL_NAME, SUBAGENT_TOOL_PROTOCOL, SessionWorkspaceOverrides,
-    SubagentExecutionMode, SubagentExecutionResult, SubagentManager, SubagentNode, SubagentRecord,
-    SubagentRunOutcome, SubagentSpawnRequest, SubagentTaskSpec, SubagentTranscriptEntry,
-    SubagentWorktreeDiff, SubagentWorktreeMergeResult, intersect_delegation_policy,
-    project_subagent_tree,
+    CustomAgentDefinition, SUBAGENT_CANCEL_TOOL_NAME, SUBAGENT_LIST_TOOL_NAME,
+    SUBAGENT_PLUGIN_ID, SUBAGENT_SPAWN_TOOL_NAME, SUBAGENT_TOOL_PROTOCOL,
+    SessionWorkspaceOverrides, SubagentApprovalBroker, SubagentExecutionMode,
+    SubagentExecutionResult, SubagentLiveSubscription, SubagentLiveUpdate, SubagentManager,
+    SubagentNode, SubagentRecord, SubagentRunOutcome, SubagentSpawnRequest, SubagentTaskSpec,
+    SubagentTranscriptEntry, SubagentWorktreeDiff, SubagentWorktreeMergeResult,
+    discover_custom_agents, intersect_delegation_policy, project_subagent_tree,
 };
 pub use task_bridge::{LiliaTaskBridge, PreparedTaskTurn};
 pub use terminal::{
@@ -202,7 +208,7 @@ pub use terminal::{
     parse_ansi_to_grid_snapshot,
 };
 pub use timeline_projection::{TimelineStepKind, project_trajectory_to_timeline_events};
-pub use trajectory::{LiliaTrajectoryView, pending_approvals_from_events};
+pub use trajectory::{LiliaTrajectoryView, RecalledMemoryRef, pending_approvals_from_events};
 
 #[cfg(test)]
 mod tests {

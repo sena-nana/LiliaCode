@@ -297,12 +297,11 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
             })
             .collect();
         rows.sort_by_key(|project| {
-            let pinned_rank = if pinned_project_ids.iter().any(|id| id == &project.id) {
+            if pinned_project_ids.iter().any(|id| id == &project.id) {
                 0usize
             } else {
                 1usize
-            };
-            pinned_rank
+            }
         });
         rows
     });

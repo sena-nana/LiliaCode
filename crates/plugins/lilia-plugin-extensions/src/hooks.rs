@@ -349,23 +349,18 @@ impl HookConfigStore {
             Ok(())
         };
 
-        if scope == HookScope::Project
-            && let Some(root) = self.workspace_root.as_deref()
+        for claude_path in
+            claude_settings_paths_for_scope(scope, &self.lilia_home, self.workspace_root.as_deref())
         {
-            for claude_path in [
-                root.join(".claude").join("settings.json"),
-                root.join(".claude").join("settings.local.json"),
-            ] {
-                if claude_path.exists() {
-                    for mut rule in import_claude_settings_hooks(&claude_path, HookScope::Project)? {
-                        if removed_ext.contains(rule.id.as_str()) {
-                            continue;
-                        }
-                        if disabled_ext.contains(rule.id.as_str()) {
-                            rule.enabled = false;
-                        }
-                        insert_rule(rule)?;
+            if claude_path.exists() {
+                for mut rule in import_claude_settings_hooks(&claude_path, scope)? {
+                    if removed_ext.contains(rule.id.as_str()) {
+                        continue;
                     }
+                    if disabled_ext.contains(rule.id.as_str()) {
+                        rule.enabled = false;
+                    }
+                    insert_rule(rule)?;
                 }
             }
         }
@@ -451,20 +446,24 @@ impl HookConfigStore {
         Ok(imported)
     }
 
-    fn load_external_claude_hooks(&self, scope: HookScope) -> Result<Vec<HookRule>, ExtensionsError> {
-        if scope != HookScope::Project {
-            return Ok(Vec::new());
-        }
-        let Some(root) = self.workspace_root.as_deref() else {
-            return Ok(Vec::new());
-        };
-        let mut out = Vec::new();
-        for claude_path in [
-            root.join(".claude").join("settings.json"),
-            root.join(".claude").join("settings.local.json"),
-        ] {
+    /// Explicitly imports Claude Code hooks from `~/.claude/settings{,.local}.json` into Global scope.
+    pub fn import_user_claude_settings(&self) -> Result<Vec<HookRule>, ExtensionsError> {
+        let mut imported = Vec::new();
+        for claude_path in user_claude_settings_paths() {
             if claude_path.exists() {
-                out.extend(import_claude_settings_hooks(&claude_path, HookScope::Project)?);
+                imported.extend(self.import_claude_settings(&claude_path, HookScope::Global)?);
+            }
+        }
+        Ok(imported)
+    }
+
+    fn load_external_claude_hooks(&self, scope: HookScope) -> Result<Vec<HookRule>, ExtensionsError> {
+        let mut out = Vec::new();
+        for claude_path in
+            claude_settings_paths_for_scope(scope, &self.lilia_home, self.workspace_root.as_deref())
+        {
+            if claude_path.exists() {
+                out.extend(import_claude_settings_hooks(&claude_path, scope)?);
             }
         }
         Ok(out)
@@ -1291,6 +1290,42 @@ impl HookEngine {
         }
 
         Ok(outcome)
+    }
+}
+
+/// Returns user-profile `~/.claude/settings.json` and `settings.local.json` paths for explicit import.
+pub fn user_claude_settings_paths() -> Vec<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|home| {
+            vec![
+                home.join(".claude").join("settings.json"),
+                home.join(".claude").join("settings.local.json"),
+            ]
+        })
+        .unwrap_or_default()
+}
+
+fn claude_settings_paths_for_scope(
+    scope: HookScope,
+    lilia_home: &Path,
+    workspace_root: Option<&Path>,
+) -> Vec<PathBuf> {
+    match scope {
+        HookScope::Project => workspace_root
+            .map(|root| {
+                vec![
+                    root.join(".claude").join("settings.json"),
+                    root.join(".claude").join("settings.local.json"),
+                ]
+            })
+            .unwrap_or_default(),
+        HookScope::Global => vec![
+            lilia_home.join(".claude").join("settings.json"),
+            lilia_home.join(".claude").join("settings.local.json"),
+        ],
     }
 }
 

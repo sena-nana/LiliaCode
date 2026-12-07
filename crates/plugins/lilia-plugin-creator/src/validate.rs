@@ -277,26 +277,36 @@ pub fn validate_user_plugin_with_options(
     if errors.is_empty()
         && options.run_conformance_check
         && let Some(manifest) = &parsed_manifest
-        && resolve_plugin_entrypoint(&plugin_dir, manifest).is_some()
     {
-        match run_process_conformance_check(&plugin_dir, manifest) {
-            Ok(report) => {
-                conformance_passed = true;
-                discovered_tools = report.listed_tools;
-                checks.push("conformance:handshake:ok".to_owned());
-                checks.push("conformance:tools_list:ok".to_owned());
-                if let Some(probe) = report.probe_tool {
-                    checks.push(format!("conformance:tool_probe:{probe}:ok"));
+        if resolve_plugin_entrypoint(&plugin_dir, manifest).is_some() {
+            match run_process_conformance_check(&plugin_dir, manifest) {
+                Ok(report) => {
+                    conformance_passed = true;
+                    discovered_tools = report.listed_tools;
+                    checks.push("conformance:handshake:ok".to_owned());
+                    checks.push("conformance:tools_list:ok".to_owned());
+                    if let Some(probe) = report.probe_tool {
+                        checks.push(format!("conformance:tool_probe:{probe}:ok"));
+                    }
+                }
+                Err(CreatorError::ValidationFailed {
+                    errors: conf_errs, ..
+                }) => {
+                    errors.extend(conf_errs);
+                }
+                Err(err) => {
+                    errors.push(format!("conformance probe failed: {err}"));
                 }
             }
-            Err(CreatorError::ValidationFailed {
-                errors: conf_errs, ..
-            }) => {
-                errors.extend(conf_errs);
-            }
-            Err(err) => {
-                errors.push(format!("conformance probe failed: {err}"));
-            }
+        } else if (plugin_kind == UserPluginKind::Process
+            || (!plugin_dir.join("src/main.rs").is_file() && manifest.entrypoint.is_none()))
+            && (!manifest.tools.is_empty()
+                || !manifest.context_providers.is_empty()
+                || manifest.kind == UserPluginKind::Process)
+        {
+            errors.push(
+                "conformance failed: plugin has no runnable entrypoint (`src/main.rs` binary or `manifest.entrypoint`)".to_owned(),
+            );
         }
     }
 

@@ -637,6 +637,7 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
             project_path: Some(workspace.path().to_path_buf()),
             mode: Some(String::from("code")),
             new_task_title: Some(String::from("CLI Handoff Task")),
+            prompt: None,
             import_legacy_path: None,
         },
     )
@@ -2071,7 +2072,7 @@ fn settings_wave2_permissions_and_custom_profile_extended_fields() {
     let home = tempfile::tempdir().expect("temp home");
     let workspace = tempfile::tempdir().expect("temp workspace");
     let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
-    let _ = runtime.set_active_workspace_root(Some(workspace.path().to_path_buf()));
+    runtime.set_active_workspace_root(Some(workspace.path().to_path_buf()));
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1391).expect("valid doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -2197,7 +2198,7 @@ fn settings_wave2_memory_task_scope_and_project_filter() {
     let task_a = runtime
         .create_task(Some(&project_a.id), "Task A")
         .expect("task a");
-    let _ = runtime.set_active_workspace_root(Some(workspace.path().to_path_buf()));
+    runtime.set_active_workspace_root(Some(workspace.path().to_path_buf()));
 
     let global_mem = runtime
         .save_memory(SaveMemoryInput {
@@ -2289,7 +2290,7 @@ fn settings_wave2_skills_toggle_warnings_scope_delete_and_frontmatter() {
     let project = runtime
         .create_project("Skill Workspace", Some(&workspace.path().to_string_lossy()))
         .expect("create project");
-    let _ = runtime.set_active_workspace_root(Some(workspace.path().to_path_buf()));
+    runtime.set_active_workspace_root(Some(workspace.path().to_path_buf()));
 
     let global_skill_dir = home.path().join("skills").join("review-skill");
     std::fs::create_dir_all(&global_skill_dir).expect("create global skill dir");
@@ -2402,7 +2403,7 @@ fn settings_wave2_hooks_dry_run_and_scope_update_no_duplicate() {
     let project = runtime
         .create_project("Hook Workspace", Some(&workspace.path().to_string_lossy()))
         .expect("create project");
-    let _ = runtime.set_active_workspace_root(Some(workspace.path().to_path_buf()));
+    runtime.set_active_workspace_root(Some(workspace.path().to_path_buf()));
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1394).expect("valid doc id");
     let mut document = RuntimeDocument::new(doc_id);

@@ -216,6 +216,7 @@ pub fn project_trajectory_to_timeline_events(
         .unwrap_or(0)
         .saturating_add(1);
 
+    let tool_citations_by_call = collect_tool_citations_by_call(messages);
     let mut alloc_seq = |seq: Option<u64>| -> u64 {
         if let Some(s) = seq {
             next_synthetic_seq = next_synthetic_seq.max(s.saturating_add(1));
@@ -306,6 +307,7 @@ pub fn project_trajectory_to_timeline_events(
                         agent_session,
                         group_idx,
                         &items,
+                        trajectory.map(|v| &v.recalled_memories_by_turn),
                         &mut covered_reply,
                         &mut alloc_seq,
                     );
@@ -323,6 +325,7 @@ pub fn project_trajectory_to_timeline_events(
                         &pending_action_ids,
                         &settled_turns,
                         &interrupted_turns,
+                        &tool_citations_by_call,
                         &mut alloc_seq,
                     );
                     if !steps.is_empty() {
@@ -369,15 +372,17 @@ pub fn project_trajectory_to_timeline_events(
                 }
                 if !trimmed.is_empty() {
                     let seq = alloc_seq(None);
-                    out.push(build_reply_projection(
-                        format!("msg-reply-{index}"),
+                    let empty_memories: &[crate::RecalledMemoryRef] = &[];
+                    out.push(build_reply_projection(ReplyProjectionArgs {
+                        id: format!("msg-reply-{index}"),
                         task_id,
                         agent_session,
-                        seq,
-                        None,
-                        &content,
-                        false,
-                    ));
+                        sequence: seq,
+                        turn_id: None,
+                        content: &content,
+                        projected: false,
+                        recalled_memories: empty_memories,
+                    }));
                 }
             }
             AgentRole::Tool => {
@@ -526,15 +531,28 @@ fn build_user_projection(
     }
 }
 
-fn build_reply_projection(
+struct ReplyProjectionArgs<'a> {
     id: String,
-    task_id: &TaskId,
-    agent_session: &AgentSessionRef,
+    task_id: &'a TaskId,
+    agent_session: &'a AgentSessionRef,
     sequence: u64,
     turn_id: Option<String>,
-    content: &str,
+    content: &'a str,
     projected: bool,
-) -> TimelineProjectionEvent {
+    recalled_memories: &'a [crate::RecalledMemoryRef],
+}
+
+fn build_reply_projection(args: ReplyProjectionArgs<'_>) -> TimelineProjectionEvent {
+    let ReplyProjectionArgs {
+        id,
+        task_id,
+        agent_session,
+        sequence,
+        turn_id,
+        content,
+        projected,
+        recalled_memories,
+    } = args;
     let limits = &timeline_contract().display_text_limits;
     let has_text = !content.trim().is_empty();
     let summary_text = single_line_summary(content, limits.summary);
@@ -548,6 +566,9 @@ fn build_reply_projection(
     payload.insert(String::from("canCopy"), json!(has_text));
     payload.insert(String::from("canBranch"), json!(false));
     payload.insert(String::from("keyNode"), json!(true));
+    if !recalled_memories.is_empty() {
+        payload.insert(String::from("recalledMemories"), json!(recalled_memories));
+    }
 
     TimelineProjectionEvent {
         id: ProjectionEventId::new(id),
@@ -632,6 +653,7 @@ fn project_assistant_group(
     agent_session: &AgentSessionRef,
     group_idx: usize,
     items: &[TrajItemView<'_>],
+    recalled_by_turn: Option<&std::collections::BTreeMap<String, Vec<crate::RecalledMemoryRef>>>,
     covered_reply: &mut HashMap<String, usize>,
     alloc_seq: &mut impl FnMut(Option<u64>) -> u64,
 ) -> Vec<TimelineProjectionEvent> {
@@ -656,15 +678,22 @@ fn project_assistant_group(
             *covered_reply.entry(trimmed).or_default() += 1;
             let id = stable_item_id("reply", group_idx, last.0, last.1);
             let seq = alloc_seq(last.1.sequence);
-            return vec![build_reply_projection(
+            let recalled = last
+                .1
+                .turn_id
+                .and_then(|tid| recalled_by_turn.and_then(|m| m.get(tid)))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            return vec![build_reply_projection(ReplyProjectionArgs {
                 id,
                 task_id,
                 agent_session,
-                seq,
-                last.1.turn_id.map(str::to_owned),
-                last.1.summary,
-                true,
-            )];
+                sequence: seq,
+                turn_id: last.1.turn_id.map(str::to_owned),
+                content: last.1.summary,
+                projected: true,
+                recalled_memories: recalled,
+            })];
         }
     }
 
@@ -675,15 +704,21 @@ fn project_assistant_group(
             *covered_reply.entry(trimmed).or_default() += 1;
             let id = stable_item_id("reply", group_idx, item_idx, item);
             let seq = alloc_seq(item.sequence);
-            build_reply_projection(
+            let recalled = item
+                .turn_id
+                .and_then(|tid| recalled_by_turn.and_then(|m| m.get(tid)))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            build_reply_projection(ReplyProjectionArgs {
                 id,
                 task_id,
                 agent_session,
-                seq,
-                item.turn_id.map(str::to_owned),
-                item.summary,
-                true,
-            )
+                sequence: seq,
+                turn_id: item.turn_id.map(str::to_owned),
+                content: item.summary,
+                projected: true,
+                recalled_memories: recalled,
+            })
         })
         .collect()
 }
@@ -699,6 +734,7 @@ fn project_process_group(
     pending_action_ids: &HashSet<&str>,
     settled_turns: &HashSet<&str>,
     interrupted_turns: &HashSet<&str>,
+    tool_citations_by_call: &HashMap<String, String>,
     alloc_seq: &mut impl FnMut(Option<u64>) -> u64,
 ) -> Vec<TimelineProjectionEvent> {
     let mut merged: Vec<(usize, &TrajItemView<'_>, Option<&TrajItemView<'_>>)> = Vec::new();
@@ -736,13 +772,24 @@ fn project_process_group(
             .or(first.turn_id)
             .map(str::to_owned);
 
-        let (detail, markdown) = build_step_detail_and_markdown(
+        let (detail, mut markdown) = build_step_detail_and_markdown(
             kind,
             source_id,
             first,
             second,
             inferred_tool.as_deref(),
         );
+        if let Some(cid) = first.call_id
+            && let Some(citations_md) = tool_citations_by_call.get(cid)
+        {
+            if markdown.is_empty() {
+                markdown = citations_md.clone();
+            } else {
+                markdown.push_str("\n\n");
+                markdown.push_str(citations_md);
+            }
+            markdown = truncate_timeline_text(&markdown, timeline_contract().display_text_limits.detail);
+        }
         out.push(build_step_projection(StepProjectionArgs {
             id,
             task_id,
@@ -919,6 +966,61 @@ fn effective_message_content(message: &AgentMessage) -> String {
     String::new()
 }
 
+fn collect_tool_citations_by_call(messages: &[AgentMessage]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for msg in messages {
+        if msg.role != AgentRole::Tool {
+            continue;
+        }
+        let Some(call_id) = msg
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("call_id"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<JsonValue>(msg.content.trim()) else {
+            continue;
+        };
+        let Some(citations) = val.get("citations").and_then(JsonValue::as_array) else {
+            continue;
+        };
+        let mut lines = Vec::new();
+        for c in citations.iter().take(6) {
+            let Some(url) = c
+                .get("url")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            else {
+                continue;
+            };
+            let title = c
+                .get("title")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or(url)
+                .replace(['[', ']', '\r', '\n'], " ");
+            let snippet = c
+                .get("snippet")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" — {}", truncate_timeline_text(s, 120)))
+                .unwrap_or_default();
+            lines.push(format!("- [{title}]({url}){snippet}"));
+        }
+        if !lines.is_empty() {
+            map.insert(call_id.to_owned(), format!("引用来源：\n{}", lines.join("\n")));
+        }
+    }
+    map
+}
+
 fn single_line_summary(text: &str, max_chars: usize) -> String {
     let first_line = text
         .lines()
@@ -1030,5 +1132,67 @@ mod tests {
         assert!(!projected[0].projected);
         assert_eq!(projected[0].kind, "user_message");
         assert_eq!(projected[1].kind, "assistant_message");
+    }
+
+    #[test]
+    fn projects_recalled_memories_from_memory_context_injection() {
+        let task_id = TaskId::new("task-mem").unwrap();
+        let session = AgentSessionRef::new("sess-mem").unwrap();
+        let events = vec![
+            AgentEventEnvelope {
+                session_id: "sess-mem".into(),
+                sequence: 1,
+                meta: AgentEventMeta::new("e1", "test"),
+                event: AgentEvent::UserMessage {
+                    turn_id: "t1".into(),
+                    content: "Check WAL settings".into(),
+                    metadata: None,
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "sess-mem".into(),
+                sequence: 2,
+                meta: AgentEventMeta::new("e2", "test"),
+                event: AgentEvent::ContextInjected {
+                    turn_id: "t1".into(),
+                    text: "Relevant saved memories:\n- [project] SQLite WAL: Enable synchronous NORMAL".into(),
+                    provenance: ContextProvenance::new(
+                        "lilia.context.memory",
+                        "memory",
+                        "mem-1",
+                        "1",
+                    ),
+                    placement: mutsuki_agent_contracts::ContextInjectionPlacement::Trailing,
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "sess-mem".into(),
+                sequence: 3,
+                meta: AgentEventMeta::new("e3", "test"),
+                event: AgentEvent::FinalResponse {
+                    turn_id: "t1".into(),
+                    summary: "WAL is configured.".into(),
+                    result: None,
+                },
+            },
+        ];
+        let view = LiliaTrajectoryView::from_events("sess-mem", &events);
+        let projected = project_trajectory_to_timeline_events(
+            &task_id,
+            &session,
+            &[
+                AgentMessage::user("Check WAL settings"),
+                AgentMessage::assistant("WAL is configured."),
+            ],
+            Some(&view),
+        );
+        let reply = projected
+            .iter()
+            .find(|e| e.kind == "assistant_message")
+            .expect("reply event");
+        assert_eq!(
+            reply.payload["recalledMemories"],
+            json!([{ "scope": "project", "title": "SQLite WAL" }])
+        );
     }
 }

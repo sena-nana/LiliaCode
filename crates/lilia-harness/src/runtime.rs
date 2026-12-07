@@ -86,7 +86,7 @@ use crate::domain_views::{DomainSummary, read_domain_summary_with_memories};
 use crate::engine::{
     DEFAULT_MAX_WORKSPACE_READ_BYTES, DEFAULT_TURN_TIMEOUT_SECS, LiliaAgentEngine,
     LiliaAgentEngineConfig, LiliaProviderConfig, ReasoningEffort, SessionStreamHandle,
-    TerminalStreamSubscription,
+    TaskStreamHandle, TerminalStreamSubscription,
 };
 use crate::memory_service::{MemoryRecord, MemoryScope, MemoryService, SaveMemoryInput};
 use crate::mode::{LiliaMode, LiliaModeCapabilities, LiliaProfileSpec};
@@ -108,11 +108,15 @@ use crate::provider_config::{
     set_default_provider_profile as update_default_provider_profile, store_provider_secret,
     test_provider_connection as probe_provider_connection,
 };
-use crate::remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer, SharedHarnessMode};
+use crate::remote_bridge::{
+    AttachedServiceInfo, HarnessRemoteCommandHandler, RemoteBridgeServer, SharedHarnessMode,
+    detect_running_lilia_service,
+};
 use crate::session_store::SqliteSessionPersistence;
 use crate::subagent::{
-    SessionWorkspaceOverrides, SubagentExecutionResult, SubagentNode, SubagentSpawnRequest,
-    SubagentWorktreeDiff, SubagentWorktreeMergeResult,
+    SessionWorkspaceOverrides, SubagentApprovalBroker, SubagentExecutionResult,
+    SubagentLiveSubscription, SubagentNode, SubagentSpawnRequest, SubagentWorktreeDiff,
+    SubagentWorktreeMergeResult,
 };
 use crate::task_bridge::{LiliaTaskBridge, PreparedTaskTurn};
 use crate::terminal::LiliaPtyTerminalService;
@@ -469,10 +473,10 @@ impl LiliaHarnessRuntime {
         for custom in &custom_profiles {
             engine.set_profile_spec_settings(&custom.spec);
         }
-        if let Some(perm) = active_spec.default_permission_mode {
-            if let Ok(mut guard) = shared_mode.lock() {
-                guard.default_permission_mode = perm.as_agent_mode();
-            }
+        if let Some(perm) = active_spec.default_permission_mode
+            && let Ok(mut guard) = shared_mode.lock()
+        {
+            guard.default_permission_mode = perm.as_agent_mode();
         }
 
         let runtime = Self {
@@ -541,16 +545,14 @@ impl LiliaHarnessRuntime {
                         &manifest,
                     )
                     .is_some()
-                    {
-                        if let Err(err) = runtime
+                        && let Err(err) = runtime
                             .reload_user_plugin_live(&plugin.plugin_id, &ReloadOptions::default())
-                        {
-                            boot_diagnostics.push(UserPluginLoadDiagnostic {
-                                plugin_id: plugin.plugin_id,
-                                stage: "load".to_owned(),
-                                error: err.to_string(),
-                            });
-                        }
+                    {
+                        boot_diagnostics.push(UserPluginLoadDiagnostic {
+                            plugin_id: plugin.plugin_id,
+                            stage: "load".to_owned(),
+                            error: err.to_string(),
+                        });
                     }
                 }
             }
@@ -592,21 +594,20 @@ impl LiliaHarnessRuntime {
                 if let Ok(Some(task_id)) = self.product_store.find_task_id_by_session(&sid)
                     && seen.insert(task_id.clone())
                     && let Ok(mut task) = self.product_store.get_task(&task_id)
-                {
-                    if !matches!(
+                    && !matches!(
                         task.status,
                         ProductTaskStatus::Done | ProductTaskStatus::Cancelled
-                    ) {
-                        if let Ok(expected) = ExpectedRevision::new(task.revision.get()) {
-                            task.status = ProductTaskStatus::Blocked;
-                            task.blocked_reason = Some(reason.clone());
-                            task.updated_at = now_ms;
-                            let _ = self
-                                .product_store
-                                .update_entity(ProductEntity::Task(task), expected);
-                        }
-                        recovered_task_ids.push(task_id);
+                    )
+                {
+                    if let Ok(expected) = ExpectedRevision::new(task.revision.get()) {
+                        task.status = ProductTaskStatus::Blocked;
+                        task.blocked_reason = Some(reason.clone());
+                        task.updated_at = now_ms;
+                        let _ = self
+                            .product_store
+                            .update_entity(ProductEntity::Task(task), expected);
                     }
+                    recovered_task_ids.push(task_id);
                 }
             }
         }
@@ -799,6 +800,9 @@ impl LiliaHarnessRuntime {
             guard.default_permission_mode = effective_default_perm;
         }
         self.active_profile = compiled;
+        if mode == LiliaMode::Minimal {
+            self.engine.suspend_idle_subsystems_for_minimal();
+        }
         Ok(())
     }
 
@@ -1117,6 +1121,45 @@ impl LiliaHarnessRuntime {
             .import_claude_desktop_config(path, scope)?;
         let _ = self.sync_mcp_tools_into_profiles()?;
         Ok(imported)
+    }
+
+    pub fn import_claude_desktop_mcp_config_with_report(
+        &self,
+        path: &Path,
+        scope: McpConfigScope,
+    ) -> Result<(crate::ClaudeImportReport, Vec<McpServerStatus>), HarnessError> {
+        let mut report = self
+            .engine
+            .mcp_manager()
+            .config_store()
+            .import_claude_desktop_config_with_options(
+                path,
+                scope,
+                crate::ClaudeImportOptions::default(),
+                &KeyringCredentialResolver,
+            )?;
+        let mut connect_statuses = Vec::new();
+        for server in &report.imported {
+            if server.enabled {
+                match self.engine.mcp_manager().connect_server(&server.name) {
+                    Ok(status) => connect_statuses.push(status),
+                    Err(err) => {
+                        if let Ok(all) = self.engine.mcp_manager().list_servers()
+                            && let Some(status) = all.into_iter().find(|s| s.name == server.name)
+                        {
+                            connect_statuses.push(status);
+                        } else {
+                            report.warnings.push(format!(
+                                "failed connecting imported MCP server `{}`: {err}",
+                                server.name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let _ = self.sync_mcp_tools_into_profiles()?;
+        Ok((report, connect_statuses))
     }
 
     pub fn pending_mcp_elicitations(&self) -> Vec<McpElicitationRequest> {
@@ -1532,6 +1575,19 @@ impl LiliaHarnessRuntime {
         self.engine.permission_modes().remove_rule(rule_id)
     }
 
+    pub fn task_provider_override(&self, task_id: &TaskId) -> Option<String> {
+        self.task_bridge().task_provider_override(task_id)
+    }
+
+    pub fn set_task_provider_override(
+        &self,
+        task_id: &TaskId,
+        provider_id: Option<&str>,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge()
+            .set_task_provider_override(task_id, provider_id)
+    }
+
     pub fn task_model_override(&self, task_id: &TaskId) -> Option<String> {
         self.task_bridge().task_model_override(task_id)
     }
@@ -1555,6 +1611,45 @@ impl LiliaHarnessRuntime {
     ) -> Result<(), HarnessError> {
         self.task_bridge()
             .set_task_reasoning_effort(task_id, effort)
+    }
+
+    pub fn task_temperature_override(&self, task_id: &TaskId) -> Option<f32> {
+        self.task_bridge().task_temperature_override(task_id)
+    }
+
+    pub fn set_task_temperature_override(
+        &self,
+        task_id: &TaskId,
+        temperature: Option<f32>,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge()
+            .set_task_temperature_override(task_id, temperature)
+    }
+
+    pub fn task_max_output_tokens_override(&self, task_id: &TaskId) -> Option<u32> {
+        self.task_bridge().task_max_output_tokens_override(task_id)
+    }
+
+    pub fn set_task_max_output_tokens_override(
+        &self,
+        task_id: &TaskId,
+        max_tokens: Option<u32>,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge()
+            .set_task_max_output_tokens_override(task_id, max_tokens)
+    }
+
+    pub fn task_thinking_budget_override(&self, task_id: &TaskId) -> Option<u64> {
+        self.task_bridge().task_thinking_budget_override(task_id)
+    }
+
+    pub fn set_task_thinking_budget_override(
+        &self,
+        task_id: &TaskId,
+        budget: Option<u64>,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge()
+            .set_task_thinking_budget_override(task_id, budget)
     }
 
     pub fn allow_tool_for_session(
@@ -1652,6 +1747,10 @@ impl LiliaHarnessRuntime {
         session_id: &str,
     ) -> Result<SessionStreamHandle, HarnessError> {
         self.engine.subscribe_session_stream(session_id)
+    }
+
+    pub fn subscribe_task_stream(&self, task_id: &TaskId) -> Result<TaskStreamHandle, HarnessError> {
+        self.task_bridge().subscribe_task_stream(task_id)
     }
 
     pub fn summarize_messages_with_model_override(
@@ -1939,8 +2038,16 @@ impl LiliaHarnessRuntime {
         &self,
         project_id: &ProjectId,
     ) -> Result<GitDiffResult, HarnessError> {
+        self.workspace_git_diff_staged_with_limit(project_id, DEFAULT_MAX_DIFF_BYTES)
+    }
+
+    pub fn workspace_git_diff_staged_with_limit(
+        &self,
+        project_id: &ProjectId,
+        max_bytes: usize,
+    ) -> Result<GitDiffResult, HarnessError> {
         let sandbox = self.project_workspace_sandbox(project_id)?;
-        lilia_plugin_coding::git_diff_staged(&sandbox, DEFAULT_MAX_DIFF_BYTES)
+        lilia_plugin_coding::git_diff_staged(&sandbox, max_bytes)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
@@ -1948,8 +2055,27 @@ impl LiliaHarnessRuntime {
         &self,
         project_id: &ProjectId,
     ) -> Result<GitDiffResult, HarnessError> {
+        self.workspace_git_diff_unstaged_with_limit(project_id, DEFAULT_MAX_DIFF_BYTES)
+    }
+
+    pub fn workspace_git_diff_unstaged_with_limit(
+        &self,
+        project_id: &ProjectId,
+        max_bytes: usize,
+    ) -> Result<GitDiffResult, HarnessError> {
         let sandbox = self.project_workspace_sandbox(project_id)?;
-        lilia_plugin_coding::git_diff_unstaged(&sandbox, DEFAULT_MAX_DIFF_BYTES)
+        lilia_plugin_coding::git_diff_unstaged(&sandbox, max_bytes)
+            .map_err(|err| HarnessError::Agent(err.to_string()))
+    }
+
+    pub fn workspace_git_show_commit(
+        &self,
+        project_id: &ProjectId,
+        rev: &str,
+        max_bytes: usize,
+    ) -> Result<(String, bool), HarnessError> {
+        let sandbox = self.project_workspace_sandbox(project_id)?;
+        lilia_plugin_coding::git_show_commit(&sandbox, rev, max_bytes)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
@@ -2377,6 +2503,14 @@ impl LiliaHarnessRuntime {
         self.engine.subscribe_terminal_stream()
     }
 
+    pub fn subscribe_subagent_live(&self) -> SubagentLiveSubscription {
+        self.engine.subscribe_subagent_live()
+    }
+
+    pub fn set_subagent_approval_broker(&self, broker: Option<Arc<dyn SubagentApprovalBroker>>) {
+        self.engine.set_subagent_approval_broker(broker);
+    }
+
     pub fn pty_sessions(&self) -> Arc<PtySessionManager> {
         self.engine.pty_sessions()
     }
@@ -2753,6 +2887,79 @@ impl LiliaHarnessRuntime {
         Ok(self.engine.browser_sessions().set_viewport(width, height)?)
     }
 
+    pub fn browser_set_viewport_with_scale(
+        &self,
+        width: u32,
+        height: u32,
+        device_scale_factor: f64,
+    ) -> Result<(u32, u32), HarnessError> {
+        Ok(self.engine.browser_sessions().set_viewport_with_scale(
+            width,
+            height,
+            device_scale_factor,
+        )?)
+    }
+
+    pub fn browser_start_screencast(&self, scope: &BrowserScope) -> Result<(), HarnessError> {
+        Ok(self.engine.browser_sessions().start_screencast(scope)?)
+    }
+
+    pub fn browser_stop_screencast(&self, scope: &BrowserScope) -> Result<(), HarnessError> {
+        Ok(self.engine.browser_sessions().stop_screencast(scope)?)
+    }
+
+    pub fn browser_take_latest_screencast_frame(
+        &self,
+        scope: &BrowserScope,
+    ) -> Result<Option<crate::BrowserScreencastFrame>, HarnessError> {
+        Ok(self
+            .engine
+            .browser_sessions()
+            .take_latest_screencast_frame(scope)?)
+    }
+
+    pub fn browser_evaluate_console(
+        &self,
+        scope: &BrowserScope,
+        expression: &str,
+    ) -> Result<BrowserConsoleLogEntry, HarnessError> {
+        Ok(self
+            .engine
+            .browser_sessions()
+            .evaluate_console(scope, expression)?)
+    }
+
+    pub fn browser_host_composition(
+        &self,
+        scope: &BrowserScope,
+        input: crate::BrowserSurfaceCompositionInput,
+    ) -> Result<BrowserState, HarnessError> {
+        Ok(self
+            .engine
+            .browser_sessions()
+            .host_surface_composition(scope, input)?)
+    }
+
+    pub fn read_mcp_resource(
+        &self,
+        server_name: &str,
+        uri: &str,
+    ) -> Result<serde_json::Value, HarnessError> {
+        Ok(self.engine.mcp_manager().read_resource(server_name, uri)?)
+    }
+
+    pub fn get_mcp_prompt(
+        &self,
+        server_name: &str,
+        name: &str,
+        arguments: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, HarnessError> {
+        Ok(self
+            .engine
+            .mcp_manager()
+            .get_prompt(server_name, name, arguments)?)
+    }
+
     pub fn browser_viewport(&self) -> (u32, u32) {
         self.engine.browser_sessions().viewport()
     }
@@ -2901,6 +3108,10 @@ impl LiliaHarnessRuntime {
     pub fn start_lan_remote_bridge(&self) -> Result<RemoteBridgeServer, HarnessError> {
         let handler: Arc<dyn RemoteCommandHandler> = self.remote_handler();
         RemoteBridgeServer::start_lan(Arc::clone(&self.remote_manager), handler)
+    }
+
+    pub fn detect_running_service(&self) -> Option<AttachedServiceInfo> {
+        detect_running_lilia_service(self.paths.home())
     }
 
     pub async fn start_remote_bridge_async(
@@ -3190,6 +3401,10 @@ impl LiliaTurnExecutor {
         self.engine.subscribe_session_stream(session_id)
     }
 
+    pub fn subscribe_task_stream(&self, task_id: &TaskId) -> Result<TaskStreamHandle, HarnessError> {
+        self.task_bridge().subscribe_task_stream(task_id)
+    }
+
     pub fn summarize_messages_with_model_override(
         &self,
         profile_id: &str,
@@ -3312,6 +3527,19 @@ impl LiliaTurnExecutor {
         self.engine.permission_modes().remove_rule(rule_id)
     }
 
+    pub fn task_provider_override(&self, task_id: &TaskId) -> Option<String> {
+        self.task_bridge().task_provider_override(task_id)
+    }
+
+    pub fn set_task_provider_override(
+        &self,
+        task_id: &TaskId,
+        provider_id: Option<&str>,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge()
+            .set_task_provider_override(task_id, provider_id)
+    }
+
     pub fn task_model_override(&self, task_id: &TaskId) -> Option<String> {
         self.task_bridge().task_model_override(task_id)
     }
@@ -3335,6 +3563,45 @@ impl LiliaTurnExecutor {
     ) -> Result<(), HarnessError> {
         self.task_bridge()
             .set_task_reasoning_effort(task_id, effort)
+    }
+
+    pub fn task_temperature_override(&self, task_id: &TaskId) -> Option<f32> {
+        self.task_bridge().task_temperature_override(task_id)
+    }
+
+    pub fn set_task_temperature_override(
+        &self,
+        task_id: &TaskId,
+        temperature: Option<f32>,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge()
+            .set_task_temperature_override(task_id, temperature)
+    }
+
+    pub fn task_max_output_tokens_override(&self, task_id: &TaskId) -> Option<u32> {
+        self.task_bridge().task_max_output_tokens_override(task_id)
+    }
+
+    pub fn set_task_max_output_tokens_override(
+        &self,
+        task_id: &TaskId,
+        max_tokens: Option<u32>,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge()
+            .set_task_max_output_tokens_override(task_id, max_tokens)
+    }
+
+    pub fn task_thinking_budget_override(&self, task_id: &TaskId) -> Option<u64> {
+        self.task_bridge().task_thinking_budget_override(task_id)
+    }
+
+    pub fn set_task_thinking_budget_override(
+        &self,
+        task_id: &TaskId,
+        budget: Option<u64>,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge()
+            .set_task_thinking_budget_override(task_id, budget)
     }
 
     pub fn allow_tool_for_session(
@@ -3468,6 +3735,14 @@ impl LiliaTurnExecutor {
 
     pub fn subscribe_terminal_stream(&self) -> TerminalStreamSubscription {
         self.engine.subscribe_terminal_stream()
+    }
+
+    pub fn subscribe_subagent_live(&self) -> SubagentLiveSubscription {
+        self.engine.subscribe_subagent_live()
+    }
+
+    pub fn set_subagent_approval_broker(&self, broker: Option<Arc<dyn SubagentApprovalBroker>>) {
+        self.engine.set_subagent_approval_broker(broker);
     }
 
     pub fn pty_sessions(&self) -> Arc<PtySessionManager> {
@@ -3638,6 +3913,79 @@ impl LiliaTurnExecutor {
         Ok(self.engine.browser_sessions().set_viewport(width, height)?)
     }
 
+    pub fn browser_set_viewport_with_scale(
+        &self,
+        width: u32,
+        height: u32,
+        device_scale_factor: f64,
+    ) -> Result<(u32, u32), HarnessError> {
+        Ok(self.engine.browser_sessions().set_viewport_with_scale(
+            width,
+            height,
+            device_scale_factor,
+        )?)
+    }
+
+    pub fn browser_start_screencast(&self, scope: &BrowserScope) -> Result<(), HarnessError> {
+        Ok(self.engine.browser_sessions().start_screencast(scope)?)
+    }
+
+    pub fn browser_stop_screencast(&self, scope: &BrowserScope) -> Result<(), HarnessError> {
+        Ok(self.engine.browser_sessions().stop_screencast(scope)?)
+    }
+
+    pub fn browser_take_latest_screencast_frame(
+        &self,
+        scope: &BrowserScope,
+    ) -> Result<Option<crate::BrowserScreencastFrame>, HarnessError> {
+        Ok(self
+            .engine
+            .browser_sessions()
+            .take_latest_screencast_frame(scope)?)
+    }
+
+    pub fn browser_evaluate_console(
+        &self,
+        scope: &BrowserScope,
+        expression: &str,
+    ) -> Result<BrowserConsoleLogEntry, HarnessError> {
+        Ok(self
+            .engine
+            .browser_sessions()
+            .evaluate_console(scope, expression)?)
+    }
+
+    pub fn browser_host_composition(
+        &self,
+        scope: &BrowserScope,
+        input: crate::BrowserSurfaceCompositionInput,
+    ) -> Result<BrowserState, HarnessError> {
+        Ok(self
+            .engine
+            .browser_sessions()
+            .host_surface_composition(scope, input)?)
+    }
+
+    pub fn read_mcp_resource(
+        &self,
+        server_name: &str,
+        uri: &str,
+    ) -> Result<serde_json::Value, HarnessError> {
+        Ok(self.engine.mcp_manager().read_resource(server_name, uri)?)
+    }
+
+    pub fn get_mcp_prompt(
+        &self,
+        server_name: &str,
+        name: &str,
+        arguments: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, HarnessError> {
+        Ok(self
+            .engine
+            .mcp_manager()
+            .get_prompt(server_name, name, arguments)?)
+    }
+
     pub fn browser_viewport(&self) -> (u32, u32) {
         self.engine.browser_sessions().viewport()
     }
@@ -3794,5 +4142,59 @@ mod tests {
             resolved_after.root(),
             std::fs::canonicalize(main_ws.path()).expect("canon main")
         );
+    }
+
+    #[test]
+    fn task_stream_handle_follows_session_rebind_and_interrupted_turn_preserves_call_id() {
+        let temp = tempfile::tempdir().expect("temp home");
+        let ws = temp.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let runtime =
+            LiliaHarnessRuntime::open_in_dir(temp.path(), LiliaMode::Standard).expect("open runtime");
+        let project = runtime.create_project("proj", Some(ws.to_string_lossy().as_ref())).expect("proj");
+        let task = runtime.create_task(Some(&project.id), "stream test").expect("task");
+
+        // Ensure initial bound session & subscribe via TaskStreamHandle.
+        let s1 = runtime.ensure_task_session(&task.id).expect("s1");
+        let mut stream = runtime.subscribe_task_stream(&task.id).expect("subscribe task stream");
+        assert_eq!(stream.tracker.current_session_id(), s1.session_id);
+        assert!(stream.tracker.matches_session(Some(&s1.session_id)));
+
+        // Rebind task onto a compacted/new session mid-turn and append an event there.
+        let s2 = runtime
+            .engine()
+            .create_session("lilia.profile.standard", Some("stream test".into()))
+            .expect("s2");
+        runtime.engine().record_task_session_binding(&task.id, &s2.session_id, 0);
+        assert!(stream.tracker.matches_session(Some(&s2.session_id)));
+        runtime
+            .engine()
+            .append_session_history(
+                &s2.session_id,
+                Vec::new(),
+                vec![mutsuki_agent_contracts::AgentEventEnvelope {
+                    session_id: s2.session_id.clone(),
+                    sequence: 1,
+                    meta: mutsuki_agent_contracts::AgentEventMeta::new("ev-1", "test")
+                        .with_turn("turn-rebind"),
+                    event: mutsuki_agent_contracts::AgentEvent::FinalResponse {
+                        turn_id: "turn-rebind".into(),
+                        summary: "rebound ok".into(),
+                        result: None,
+                    },
+                }],
+                false,
+            )
+            .expect("append event on s2");
+
+        let received = stream
+            .durable
+            .next_timeout(Duration::from_millis(500))
+            .expect("next_timeout")
+            .expect("expected rebound event");
+        assert!(received.iter().any(|env| matches!(
+            &env.event,
+            mutsuki_agent_contracts::AgentEvent::FinalResponse { summary, .. } if summary == "rebound ok"
+        )));
     }
 }

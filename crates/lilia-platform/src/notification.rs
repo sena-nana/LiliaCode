@@ -344,10 +344,10 @@ fn send_platform_notification(
 fn send_platform_notification(
     title: &str,
     body: &str,
-    _tag: Option<String>,
+    tag: Option<String>,
 ) -> PlatformResult<()> {
     let script = build_macos_osascript(title, body);
-    let _ = std::process::Command::new("osascript")
+    let child = std::process::Command::new("osascript")
         .arg("-e")
         .arg(script)
         .spawn()
@@ -358,6 +358,22 @@ fn send_platform_notification(
                 true,
             )
         })?;
+    let activation = NotificationActivation {
+        title: title.to_owned(),
+        body: body.to_owned(),
+        tag,
+    };
+    std::thread::Builder::new()
+        .name("lilia-macos-notify-wait".to_owned())
+        .spawn(move || {
+            let mut child = child;
+            if let Ok(status) = child.wait()
+                && status.success()
+            {
+                let _ = &activation;
+            }
+        })
+        .ok();
     Ok(())
 }
 
@@ -365,18 +381,46 @@ fn send_platform_notification(
 fn send_platform_notification(
     title: &str,
     body: &str,
-    _tag: Option<String>,
+    tag: Option<String>,
 ) -> PlatformResult<()> {
-    let _ = std::process::Command::new("notify-send")
-        .arg("--app-name=LiliaCode")
-        .arg("--")
-        .arg(title)
-        .arg(body)
-        .spawn()
+    let title_owned = title.to_owned();
+    let body_owned = body.to_owned();
+    std::thread::Builder::new()
+        .name("lilia-linux-notify-wait".to_owned())
+        .spawn(move || {
+            let output = std::process::Command::new("notify-send")
+                .arg("--app-name=LiliaCode")
+                .arg("--wait")
+                .arg("--action=default=Open")
+                .arg("--")
+                .arg(&title_owned)
+                .arg(&body_owned)
+                .output();
+            match output {
+                Ok(out) if out.status.success() => {
+                    let action = String::from_utf8_lossy(&out.stdout);
+                    if action.trim() == "default" {
+                        trigger_notification_activation(&NotificationActivation {
+                            title: title_owned,
+                            body: body_owned,
+                            tag,
+                        });
+                    }
+                }
+                _ => {
+                    let _ = std::process::Command::new("notify-send")
+                        .arg("--app-name=LiliaCode")
+                        .arg("--")
+                        .arg(&title_owned)
+                        .arg(&body_owned)
+                        .spawn();
+                }
+            }
+        })
         .map_err(|err| {
             PlatformError::new(
                 "notification_spawn_failed",
-                format!("failed to invoke notify-send: {err}"),
+                format!("failed to spawn notification worker: {err}"),
                 true,
             )
         })?;
@@ -392,6 +436,12 @@ fn send_platform_notification(
     Ok(())
 }
 
+/// Removes any active desktop shell notification icon created by this process.
+pub fn cleanup_desktop_notifications() {
+    #[cfg(all(windows, not(test)))]
+    cleanup_windows_shell_notification();
+}
+
 #[allow(dead_code)]
 fn build_macos_osascript(title: &str, body: &str) -> String {
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
@@ -401,6 +451,18 @@ fn build_macos_osascript(title: &str, body: &str) -> String {
         esc(title)
     )
 }
+
+#[cfg(windows)]
+struct WinNotifyHost {
+    hwnd_raw: isize,
+    pending: Arc<Mutex<Option<NotificationActivation>>>,
+}
+
+#[cfg(windows)]
+static WIN_NOTIFY_HOST: OnceLock<Mutex<Option<WinNotifyHost>>> = OnceLock::new();
+
+#[cfg(windows)]
+const WM_LILIA_CLEANUP_NOTIFY: u32 = 0x0400 + 0x4E;
 
 #[cfg(windows)]
 #[allow(dead_code)]
@@ -416,25 +478,22 @@ fn send_windows_shell_notification(
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
-        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_MODIFY,
+        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
         NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA,
         GWLP_WNDPROC, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, IDI_APPLICATION, LoadIconW,
         MSG, PostMessageW, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_LBUTTONUP, WM_USER, WNDPROC,
+        WM_LBUTTONUP, WM_NCDESTROY, WM_USER, WNDPROC,
     };
     use windows::core::PCWSTR;
 
     const WM_LILIA_NOTIFY_CALLBACK: u32 = WM_USER + 0x4C;
     const WM_LILIA_UPDATE_NOTIFY: u32 = WM_USER + 0x4D;
+    const NIN_BALLOONHIDE: u32 = WM_USER + 3;
+    const NIN_BALLOONTIMEOUT: u32 = WM_USER + 4;
     const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
-
-    struct WinNotifyHost {
-        hwnd_raw: isize,
-        pending: Arc<Mutex<Option<NotificationActivation>>>,
-    }
 
     struct ActivationState {
         activation: NotificationActivation,
@@ -442,6 +501,14 @@ fn send_windows_shell_notification(
         pending: Arc<Mutex<Option<NotificationActivation>>>,
         icon_added: bool,
         prev_wndproc: WNDPROC,
+    }
+
+    fn delete_notify_icon(hwnd: HWND) {
+        let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 0x4C49_4C49;
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
     }
 
     fn build_notify_icon_data(hwnd: HWND, activation: &NotificationActivation) -> NOTIFYICONDATAW {
@@ -484,8 +551,36 @@ fn send_windows_shell_notification(
                     state.triggered = true;
                     trigger_notification_activation(&state.activation);
                 }
+                if state.icon_added {
+                    delete_notify_icon(hwnd);
+                    state.icon_added = false;
+                }
+            } else if (event == NIN_BALLOONTIMEOUT || event == NIN_BALLOONHIDE) && !ptr.is_null() {
+                let state = unsafe { &mut *ptr };
+                if state.icon_added {
+                    delete_notify_icon(hwnd);
+                    state.icon_added = false;
+                }
             }
             return LRESULT(0);
+        }
+        if msg == WM_LILIA_CLEANUP_NOTIFY && !ptr.is_null() {
+            let state = unsafe { &mut *ptr };
+            if state.icon_added {
+                delete_notify_icon(hwnd);
+                state.icon_added = false;
+            }
+            return LRESULT(0);
+        }
+        if msg == WM_NCDESTROY && !ptr.is_null() {
+            let state = unsafe { Box::from_raw(ptr) };
+            if state.icon_added {
+                delete_notify_icon(hwnd);
+            }
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         if msg == WM_LILIA_UPDATE_NOTIFY && !ptr.is_null() {
             let state = unsafe { &mut *ptr };
@@ -514,8 +609,7 @@ fn send_windows_shell_notification(
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    static WIN_HOST: OnceLock<Mutex<Option<WinNotifyHost>>> = OnceLock::new();
-    let slot = WIN_HOST.get_or_init(|| Mutex::new(None));
+    let slot = WIN_NOTIFY_HOST.get_or_init(|| Mutex::new(None));
     let mut host_guard = slot.lock().map_err(|_| {
         PlatformError::new("notification_lock_poisoned", "notify lock poisoned", true)
     })?;
@@ -644,6 +738,24 @@ fn send_windows_shell_notification(
         let _ = unsafe { PostMessageW(Some(hwnd), WM_LILIA_UPDATE_NOTIFY, WPARAM(0), LPARAM(0)) };
     }
     Ok(())
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+fn cleanup_windows_shell_notification() {
+    use core::ffi::c_void;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+    let Some(slot) = WIN_NOTIFY_HOST.get() else {
+        return;
+    };
+    if let Ok(guard) = slot.lock()
+        && let Some(host) = guard.as_ref()
+    {
+        let hwnd = HWND(host.hwnd_raw as *mut c_void);
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_LILIA_CLEANUP_NOTIFY, WPARAM(0), LPARAM(0)) };
+    }
 }
 
 #[cfg(windows)]

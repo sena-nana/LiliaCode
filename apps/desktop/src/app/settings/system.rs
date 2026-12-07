@@ -25,11 +25,14 @@ impl LiliaDesktopApp {
             let remote_bridge = std::sync::Arc::clone(&self.remote_bridge);
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                let res = (|| -> Result<(RemoteControlStatus, bool), String> {
+                let res = (|| -> Result<(RemoteControlStatus, bool, Option<String>), String> {
                     let current = guard.remote_status().map_err(|e| e.to_string())?;
                     let next_enabled = !current.host_enabled;
+                    let attached = next_enabled
+                        .then(|| guard.detect_running_service())
+                        .flatten();
                     let mut bridge_guard = remote_bridge.lock().unwrap_or_else(|e| e.into_inner());
-                    if next_enabled && bridge_guard.is_none() {
+                    if next_enabled && bridge_guard.is_none() && attached.is_none() {
                         *bridge_guard =
                             Some(guard.start_lan_remote_bridge().map_err(|e| e.to_string())?);
                     }
@@ -39,22 +42,29 @@ impl LiliaDesktopApp {
                     if !next_enabled {
                         bridge_guard.take();
                     }
-                    Ok((status, next_enabled))
+                    Ok((
+                        status,
+                        next_enabled,
+                        attached.map(|svc| format!("{} (PID {})", svc.bridge_url, svc.pid)),
+                    ))
                 })();
                 let fallback_status = guard.remote_status().ok();
                 drop(guard);
                 let msg = match res {
-                    Ok((status, next_enabled)) => SettingsMsg::RemoteSynced {
+                    Ok((status, next_enabled, attached_note)) => SettingsMsg::RemoteSynced {
                         status: Some(status),
                         keep_awake_changed: None,
                         host_enabled_changed: Some(next_enabled),
                         toast: Some((
                             "info",
-                            String::from(if next_enabled {
-                                "已启用远程控制"
+                            if next_enabled {
+                                match attached_note {
+                                    Some(note) => format!("已附着到后台服务：{note}"),
+                                    None => String::from("已启用远程控制"),
+                                }
                             } else {
-                                "已停用远程控制"
-                            }),
+                                String::from("已停用远程控制")
+                            },
                         )),
                         error: None,
                     },
@@ -72,7 +82,10 @@ impl LiliaDesktopApp {
         }
         let current = self.harness_read().remote_status()?;
         let next_enabled = !current.host_enabled;
-        if next_enabled {
+        let attached = next_enabled
+            .then(|| self.harness_read().detect_running_service())
+            .flatten();
+        if next_enabled && attached.is_none() {
             let mut bridge_guard = self.remote_bridge.lock().unwrap_or_else(|e| e.into_inner());
             if bridge_guard.is_none() {
                 let bridge = self.harness_read().start_lan_remote_bridge()?;

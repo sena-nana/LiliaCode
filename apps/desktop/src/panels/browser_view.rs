@@ -169,6 +169,16 @@ pub(crate) fn map_host_surface_event_to_browser_msg(
         HostSurfaceEvent::TextInput { text } if !text.is_empty() => {
             Some(TerminalBrowserMsg::BrowserSurfaceText(text.clone()))
         }
+        HostSurfaceEvent::CompositionUpdate { preedit, .. } => {
+            Some(TerminalBrowserMsg::BrowserSurfaceComposition {
+                preedit: preedit.clone(),
+                is_end: false,
+            })
+        }
+        HostSurfaceEvent::CompositionEnd => Some(TerminalBrowserMsg::BrowserSurfaceComposition {
+            preedit: String::new(),
+            is_end: true,
+        }),
         _ => None,
     }
 }
@@ -1188,13 +1198,60 @@ fn build_browser_console_pane(store: Store<WorkbenchStore>) -> impl IntoView {
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
+        widget(
+            Stack::bar(0.0)
+                .gap_step(SpacingStep::Xs)
+                .align(AlignSpec::Center)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((
+            text_input()
+                .label("控制台表达式")
+                .placeholder("输入 JS 表达式按 Enter 执行...")
+                .model(tools.browser_console_input())
+                .on_cx(move |_, _: &TextSubmitted, cx| {
+                    let expr = tools.browser_console_input().get_untracked();
+                    if !expr.trim().is_empty() {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            TerminalBrowserMsg::BrowserEvaluateConsole(expr),
+                        ));
+                    }
+                })
+                .flex_grow(1.0)
+                .min_width(LengthSpec::Px(0.0)),
+            widget(
+                Button::new("运行")
+                    .kind(ButtonKind::Subtle),
+            )
+            .disabled(move || {
+                !tools.browser_available().get()
+                    || tools.browser_console_input().get().trim().is_empty()
+            })
+            .on_cx(move |_, _: &Activate, cx| {
+                let expr = tools.browser_console_input().get_untracked();
+                if !expr.trim().is_empty() {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        TerminalBrowserMsg::BrowserEvaluateConsole(expr),
+                    ));
+                }
+            }),
+        )),
         when(
             move || tools.browser_console_logs().is_empty(),
             || empty_state("暂无控制台日志").compact(true),
         ),
         tools
             .browser_console_logs()
-            .keyed(|entry| format!("{}:{}:{}", entry.timestamp_ms, entry.level, entry.text))
+            .keyed(|entry| {
+                format!(
+                    "{}:{}:{}:{}:{}",
+                    entry.timestamp_ms,
+                    entry.level,
+                    entry.url,
+                    entry.line.unwrap_or(0),
+                    entry.text
+                )
+            })
             .each(|entry| {
                 let level = entry.level().get_untracked();
                 let url = entry.url().get_untracked();
@@ -1261,6 +1318,9 @@ fn build_browser_network_pane(store: Store<WorkbenchStore>) -> impl IntoView {
                 let failed = entry.failed().get_untracked();
                 let mime = entry.mime_type().get_untracked();
                 let err_txt = entry.error_text().get_untracked();
+                let req_headers = entry.request_headers().get_untracked();
+                let resp_headers = entry.response_headers().get_untracked();
+                let header_summary = format_network_headers_hint(&req_headers, &resp_headers);
                 let status_label = if failed {
                     if err_txt.is_empty() {
                         String::from("失败")
@@ -1280,38 +1340,80 @@ fn build_browser_network_pane(store: Store<WorkbenchStore>) -> impl IntoView {
                     StatusTone::Neutral
                 };
                 widget(
-                    Stack::bar(0.0)
-                        .gap_step(SpacingStep::Xs)
-                        .wrap(true)
-                        .align(AlignSpec::Center)
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Xxs)
                         .min_width(LengthSpec::Px(0.0)),
                 )
                 .children((
-                    status_badge(Arc::<str>::from(method))
-                        .tone(StatusTone::Info)
-                        .compact(true),
-                    status_badge(Arc::<str>::from(status_label))
-                        .tone(tone)
-                        .compact(true),
                     widget(
-                        Text::new("")
-                            .role(TypeRole::Hint)
-                            .color(SemanticColorRole::Text)
-                            .truncating(),
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .wrap(true)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
                     )
-                    .flex_grow(1.0)
-                    .flex_shrink(1.0)
-                    .min_width(LengthSpec::Px(0.0))
-                    .value(move || entry.url().get()),
-                    (!mime.is_empty()).then(|| {
-                        status_badge(Arc::<str>::from(mime))
-                            .tone(StatusTone::Neutral)
-                            .compact(true)
+                    .children((
+                        status_badge(Arc::<str>::from(method))
+                            .tone(StatusTone::Info)
+                            .compact(true),
+                        status_badge(Arc::<str>::from(status_label))
+                            .tone(tone)
+                            .compact(true),
+                        widget(
+                            Text::new("")
+                                .role(TypeRole::Hint)
+                                .color(SemanticColorRole::Text)
+                                .truncating(),
+                        )
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0))
+                        .value(move || entry.url().get()),
+                        (!mime.is_empty()).then(|| {
+                            status_badge(Arc::<str>::from(mime))
+                                .tone(StatusTone::Neutral)
+                                .compact(true)
+                        }),
+                    )),
+                    (!header_summary.is_empty()).then(|| {
+                        widget(
+                            Text::new(header_summary)
+                                .role(TypeRole::Hint)
+                                .color(SemanticColorRole::Muted)
+                                .truncating(),
+                        )
+                        .min_width(LengthSpec::Px(0.0))
                     }),
                 ))
             })
             .container(widget(Stack::column(0.0).gap_step(SpacingStep::Xs))),
     ))
+}
+
+fn format_network_headers_hint(
+    req_headers: &[(String, String)],
+    resp_headers: &[(String, String)],
+) -> String {
+    let mut parts = Vec::new();
+    if !req_headers.is_empty() {
+        let preview = req_headers
+            .iter()
+            .take(3)
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("Req: {preview}"));
+    }
+    if !resp_headers.is_empty() {
+        let preview = resp_headers
+            .iter()
+            .take(3)
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("Resp: {preview}"));
+    }
+    parts.join(" | ")
 }
 
 fn host_surface_event_bounds(event: &HostSurfaceEvent) -> Option<(f32, f32)> {

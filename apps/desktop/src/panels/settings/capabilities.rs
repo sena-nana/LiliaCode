@@ -17,8 +17,9 @@ use crate::messages::{ConversationMsg, PendingConfirmAction, SettingsMsg, ShellM
 use crate::panels::outlined_item_card;
 use crate::store::{
     HookRuleRowStoreFields, McpElicitationRowStoreFields, McpServerRowStoreFields,
-    SettingsStoreStoreFields, SkillDetailRowStoreFields, SkillParseWarningRowStoreFields,
-    UserPluginRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    SettingsStoreStoreFields, ShellStoreStoreFields, SkillDetailRowStoreFields,
+    SkillParseWarningRowStoreFields, UserPluginRowStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
@@ -93,10 +94,21 @@ pub(crate) fn build_mcp_elicitation_section(
     store: Store<WorkbenchStore>,
     accept_prefix: &'static str,
     decline_prefix: &'static str,
+    only_active_task: bool,
 ) -> impl IntoView {
     let settings = store.settings();
+    let shell = store.shell();
     when(
-        move || !settings.mcp_elicitations().is_empty(),
+        move || {
+            let active_task = shell.active_task_id().get();
+            settings.mcp_elicitations().with(|rows| {
+                rows.iter().any(|row| {
+                    !only_active_task
+                        || row.target_task_id.is_empty()
+                        || row.target_task_id == active_task
+                })
+            })
+        },
         move || {
             widget(list_section_column()).children((
                 section_heading("待处理的 MCP 交互请求"),
@@ -104,9 +116,18 @@ pub(crate) fn build_mcp_elicitation_section(
                     .mcp_elicitations()
                     .keyed(|row| row.key.clone())
                     .each(move |row| {
+                        let target_task = row.target_task_id().get_untracked();
+                        let active_task = shell.active_task_id().get_untracked();
+                        let visible = !only_active_task
+                            || target_task.is_empty()
+                            || target_task == active_task;
+                        if !visible {
+                            return None;
+                        }
                         let key_val = row.key().get_untracked();
                         let server_val = row.server_name().get_untracked();
                         let req_id_val = row.request_id_json().get_untracked();
+                        let fields = row.fields().get_untracked();
                         let key_input = key_val.clone();
                         let key_read = key_val.clone();
                         let key_accept = key_val.clone();
@@ -115,9 +136,171 @@ pub(crate) fn build_mcp_elicitation_section(
                         let key_decline = key_val.clone();
                         let srv_decline = server_val.clone();
                         let id_decline = req_id_val.clone();
+                        let key_cancel = key_val.clone();
+                        let srv_cancel = server_val.clone();
+                        let id_cancel = req_id_val.clone();
                         let accept_target = format!("{accept_prefix}{key_val}");
                         let decline_target = format!("{decline_prefix}{key_val}");
-                        widget(outlined_item_card(SpacingStep::Xs)).children((
+                        let has_fields = !fields.is_empty();
+                        let field_views: Vec<_> = fields
+                            .into_iter()
+                            .map(|field| {
+                                let field_name = field.name.clone();
+                                let req_label = if field.required { " *" } else { "" };
+                                let label_text = format!("{}{}", field.title, req_label);
+                                let key_for_field = key_val.clone();
+                                let fname_read = field_name.clone();
+                                let fname_write = field_name.clone();
+                                let default_val = field.default_value.clone();
+                                let control = if !field.enum_options.is_empty() {
+                                    let option_buttons: Vec<_> = field
+                                        .enum_options
+                                        .into_iter()
+                                        .map(|opt| {
+                                            let key_opt = key_for_field.clone();
+                                            let key_opt_write = key_for_field.clone();
+                                            let fname_opt = field_name.clone();
+                                            let fname_selected = field_name.clone();
+                                            let opt_label = opt.clone();
+                                            let opt_val = opt.clone();
+                                            let opt_cmp = opt.clone();
+                                            let def_cmp = default_val.clone();
+                                            segmented_option(opt_label)
+                                                .selected(move || {
+                                                    settings.mcp_elicitation_field_values().with(
+                                                        |all| {
+                                                            all.get(&key_opt)
+                                                                .and_then(|m| m.get(&fname_selected))
+                                                                .map(|v| v == &opt_cmp)
+                                                                .unwrap_or_else(|| {
+                                                                    def_cmp == opt_cmp
+                                                                })
+                                                        },
+                                                    )
+                                                })
+                                                .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
+                                                    cx.dispatch_program_all(
+                                                        crate::messages::DesktopMessage::from(
+                                                            SettingsMsg::SetMcpElicitationField {
+                                                                key: key_opt_write.clone(),
+                                                                field: fname_opt.clone(),
+                                                                value: opt_val.clone(),
+                                                            },
+                                                        ),
+                                                    );
+                                                })
+                                        })
+                                        .collect();
+                                    segmented()
+                                        .label(field.title.clone())
+                                        .children(option_buttons)
+                                        .into_any()
+                                } else if field.field_type == "boolean" {
+                                    let key_true = key_for_field.clone();
+                                    let key_true_sel = key_for_field.clone();
+                                    let fname_true = field_name.clone();
+                                    let fname_true_sel = field_name.clone();
+                                    let def_true = default_val.clone();
+                                    let key_false = key_for_field.clone();
+                                    let key_false_sel = key_for_field.clone();
+                                    let fname_false = field_name.clone();
+                                    let fname_false_sel = field_name.clone();
+                                    let def_false = default_val.clone();
+                                    segmented()
+                                        .label(field.title.clone())
+                                        .children((
+                                            segmented_option("是")
+                                                .selected(move || {
+                                                    settings.mcp_elicitation_field_values().with(
+                                                        |all| {
+                                                            all.get(&key_true_sel)
+                                                                .and_then(|m| m.get(&fname_true_sel))
+                                                                .map(|v| v == "true")
+                                                                .unwrap_or_else(|| {
+                                                                    def_true == "true"
+                                                                })
+                                                        },
+                                                    )
+                                                })
+                                                .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
+                                                    cx.dispatch_program_all(
+                                                        crate::messages::DesktopMessage::from(
+                                                            SettingsMsg::SetMcpElicitationField {
+                                                                key: key_true.clone(),
+                                                                field: fname_true.clone(),
+                                                                value: String::from("true"),
+                                                            },
+                                                        ),
+                                                    );
+                                                }),
+                                            segmented_option("否")
+                                                .selected(move || {
+                                                    settings.mcp_elicitation_field_values().with(
+                                                        |all| {
+                                                            all.get(&key_false_sel)
+                                                                .and_then(|m| {
+                                                                    m.get(&fname_false_sel)
+                                                                })
+                                                                .map(|v| v == "false")
+                                                                .unwrap_or_else(|| {
+                                                                    def_false == "false"
+                                                                })
+                                                        },
+                                                    )
+                                                })
+                                                .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
+                                                    cx.dispatch_program_all(
+                                                        crate::messages::DesktopMessage::from(
+                                                            SettingsMsg::SetMcpElicitationField {
+                                                                key: key_false.clone(),
+                                                                field: fname_false.clone(),
+                                                                value: String::from("false"),
+                                                            },
+                                                        ),
+                                                    );
+                                                }),
+                                        ))
+                                        .into_any()
+                                } else {
+                                    let placeholder = if field.description.is_empty() {
+                                        format!("输入 {} ({})", field.title, field.field_type)
+                                    } else {
+                                        field.description.clone()
+                                    };
+                                    let key_text = key_for_field.clone();
+                                    let key_write = key_for_field.clone();
+                                    let def_text = default_val.clone();
+                                    widget(TextInput::new("").placeholder(placeholder))
+                                        .value(move || {
+                                            settings.mcp_elicitation_field_values().with(|all| {
+                                                all.get(&key_text)
+                                                    .and_then(|m| m.get(&fname_read))
+                                                    .cloned()
+                                                    .unwrap_or_else(|| def_text.clone())
+                                            })
+                                        })
+                                        .on_cx(move |_, ev: &nana_ui::runtime::TextChanged, cx| {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    SettingsMsg::SetMcpElicitationField {
+                                                        key: key_write.clone(),
+                                                        field: fname_write.clone(),
+                                                        value: ev.value.to_string(),
+                                                    },
+                                                ),
+                                            );
+                                        })
+                                        .into_any()
+                                };
+                                widget(Stack::column(0.0).gap_step(SpacingStep::Xxs))
+                                    .children((
+                                        text(label_text)
+                                            .foreground(Some(SemanticColorRole::Text)),
+                                        control,
+                                    ))
+                            })
+                            .collect();
+                        Some(widget(outlined_item_card(SpacingStep::Xs)).children((
                             widget(settings_item_header()).children((
                                 text(row.server_name()).foreground(Some(SemanticColorRole::Text)),
                                 widget(Stack::spacer()),
@@ -126,34 +309,42 @@ pub(crate) fn build_mcp_elicitation_section(
                                     .compact(true),
                             )),
                             text(row.message()).foreground(Some(SemanticColorRole::Muted)),
-                            when(
-                                move || !row.schema_preview().get().trim().is_empty(),
-                                move || {
-                                    widget(
-                                        TextArea::new("")
-                                            .read_only(true)
-                                            .auto_grow(2, 5)
-                                            .accessible_name("MCP 请求结构"),
-                                    )
-                                    .value(row.schema_preview())
-                                },
-                            ),
-                            widget(
-                                TextInput::new("")
-                                    .placeholder("可选响应内容（JSON 对象或文本，留空直接确认）"),
-                            )
-                            .value(move || {
-                                settings
-                                    .mcp_elicitation_inputs()
-                                    .with(|m| m.get(&key_read).cloned().unwrap_or_default())
-                            })
-                            .on_cx(move |_, ev: &nana_ui::runtime::TextChanged, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    SettingsMsg::SetMcpElicitationInput {
-                                        key: key_input.clone(),
-                                        value: ev.value.to_string(),
+                            (!has_fields).then(|| {
+                                when(
+                                    move || !row.schema_preview().get().trim().is_empty(),
+                                    move || {
+                                        widget(
+                                            TextArea::new("")
+                                                .read_only(true)
+                                                .auto_grow(2, 5)
+                                                .accessible_name("MCP 请求结构"),
+                                        )
+                                        .value(row.schema_preview())
                                     },
-                                ));
+                                )
+                            }),
+                            has_fields.then(|| {
+                                widget(Stack::column(0.0).gap_step(SpacingStep::Xs))
+                                    .children(field_views)
+                            }),
+                            (!has_fields).then(|| {
+                                widget(
+                                    TextInput::new("")
+                                        .placeholder("可选响应内容（JSON 对象或文本，留空直接确认）"),
+                                )
+                                .value(move || {
+                                    settings
+                                        .mcp_elicitation_inputs()
+                                        .with(|m| m.get(&key_read).cloned().unwrap_or_default())
+                                })
+                                .on_cx(move |_, ev: &nana_ui::runtime::TextChanged, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        SettingsMsg::SetMcpElicitationInput {
+                                            key: key_input.clone(),
+                                            value: ev.value.to_string(),
+                                        },
+                                    ));
+                                })
                             }),
                             widget(settings_row_actions_bar()).children((
                                 bind_target_dynamic(
@@ -184,8 +375,22 @@ pub(crate) fn build_mcp_elicitation_section(
                                         },
                                     ));
                                 }),
+                                widget(Button::new("取消").kind(ButtonKind::Subtle)).on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                SettingsMsg::RespondMcpElicitation {
+                                                    key: key_cancel.clone(),
+                                                    server_name: srv_cancel.clone(),
+                                                    request_id_json: id_cancel.clone(),
+                                                    action: String::from("cancel"),
+                                                },
+                                            ),
+                                        );
+                                    },
+                                ),
                             )),
-                        ))
+                        )))
                     }),
             ))
         },
@@ -198,6 +403,7 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
         store,
         target_ids::SETTINGS_MCP_ELICITATION_ACCEPT_PREFIX,
         target_ids::SETTINGS_MCP_ELICITATION_DECLINE_PREFIX,
+        false,
     );
 
     let import_card = settings_group(
@@ -1678,6 +1884,24 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
                             )),
                     ),
                     group_row_on_line(
+                        settings_row("工作目录（可选 cwd）")
+                            .stacked(true)
+                            .control(
+                                text_input()
+                                    .placeholder("默认使用当前工作区根目录")
+                                    .model(settings.draft_hook_cwd()),
+                            ),
+                    ),
+                    group_row_on_line(
+                        settings_row("环境变量（可选 KEY=VALUE）")
+                            .stacked(true)
+                            .control(
+                                widget(TextArea::new("").auto_grow(2, 4))
+                                    .placeholder("每行一条，例如：NODE_ENV=production")
+                                    .model(settings.draft_hook_env()),
+                            ),
+                    ),
+                    group_row_on_line(
                         settings_row("超时时间（毫秒）")
                             .stacked(true)
                             .error(move || {
@@ -1765,6 +1989,9 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
                                             );
                                         }),
                                     )),
+                                    widget(TextArea::new("").auto_grow(2, 4))
+                                        .placeholder("可选样例 tool_input JSON（如 {\"command\":\"git status\"}）")
+                                        .model(settings.draft_hook_test_input()),
                                     dynamic(
                                         move || {
                                             (

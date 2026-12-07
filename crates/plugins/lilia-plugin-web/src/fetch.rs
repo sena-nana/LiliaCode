@@ -66,10 +66,21 @@ impl Default for WebFetchLimits {
 }
 
 /// Fetches a web resource via HTTP(S) GET with SSRF protection, redirect validation,
-/// bounded streaming byte capture, timeout enforcement, and HTML-to-Markdown extraction.
+/// bounded streaming byte capture, timeout enforcement, and HTML/PDF extraction.
 pub fn fetch_url(
     request: &WebFetchRequest,
     limits: WebFetchLimits,
+) -> Result<WebFetchResult, WebError> {
+    fetch_url_with_browser_fallback(request, limits, None)
+}
+
+/// Optional browser-rendering callback invoked when HTML looks like a sparse JS shell.
+pub type BrowserRenderFallback<'a> = &'a (dyn Fn(&str) -> Result<String, WebError> + Send + Sync);
+
+pub fn fetch_url_with_browser_fallback(
+    request: &WebFetchRequest,
+    limits: WebFetchLimits,
+    browser_fallback: Option<BrowserRenderFallback<'_>>,
 ) -> Result<WebFetchResult, WebError> {
     if limits.max_bytes == 0 {
         return Err(WebError::InvalidInput(
@@ -166,7 +177,10 @@ pub fn fetch_url(
 
     let ct_lower = content_type.to_ascii_lowercase();
     let is_html = ct_lower.contains("text/html") || ct_lower.contains("application/xhtml+xml");
+    let is_pdf = ct_lower.contains("application/pdf")
+        || final_url.path().to_ascii_lowercase().ends_with(".pdf");
     let is_text_like = is_html
+        || is_pdf
         || ct_lower.starts_with("text/")
         || ct_lower.contains("application/json")
         || ct_lower.contains("application/xml")
@@ -191,17 +205,37 @@ pub fn fetch_url(
     let truncated = raw_bytes.len() > max_bytes;
     if truncated {
         raw_bytes.truncate(max_bytes);
-        trim_incomplete_utf8_tail(&mut raw_bytes);
+        if !is_pdf {
+            trim_incomplete_utf8_tail(&mut raw_bytes);
+        }
     }
     let bytes_read = raw_bytes.len();
-    let raw_text = String::from_utf8_lossy(&raw_bytes).into_owned();
-
-    let (title, content) = if is_html && extract_markdown {
-        let extracted = html_to_markdown(&raw_text, Some(&final_url));
-        (extracted.title, extracted.markdown)
+    let (title, mut content) = if is_pdf || raw_bytes.starts_with(b"%PDF-") {
+        extract_pdf_document_text(&raw_bytes)
     } else {
-        (None, raw_text)
+        let raw_text = String::from_utf8_lossy(&raw_bytes).into_owned();
+        if is_html && extract_markdown {
+            let extracted = html_to_markdown(&raw_text, Some(&final_url));
+            let mut title = extracted.title;
+            let mut md = extracted.markdown;
+            if looks_like_spa_shell(&raw_text, &md)
+                && let Some(render) = browser_fallback
+                && let Ok(rendered) = render(final_url.as_str())
+                && !rendered.trim().is_empty()
+            {
+                if title.is_none() {
+                    title = Some(final_url.as_str().to_owned());
+                }
+                md = rendered;
+            }
+            (title, md)
+        } else {
+            (None, raw_text)
+        }
     };
+    if is_pdf && content.trim().is_empty() {
+        content = String::from("[PDF document contained no extractable uncompressed text operators]");
+    }
 
     let final_url_str = final_url.to_string();
     let citation_title = title
@@ -255,6 +289,102 @@ fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
             bytes.pop();
         } else {
             break;
+        }
+    }
+}
+
+fn looks_like_spa_shell(raw_html: &str, markdown: &str) -> bool {
+    if markdown.split_whitespace().count() >= 25 {
+        return false;
+    }
+    let lower = raw_html.to_ascii_lowercase();
+    lower.contains("<script")
+        && (lower.contains("id=\"root\"")
+            || lower.contains("id='root'")
+            || lower.contains("id=\"app\"")
+            || lower.contains("__next_data__")
+            || lower.contains("enable javascript"))
+}
+
+fn extract_pdf_document_text(bytes: &[u8]) -> (Option<String>, String) {
+    let raw = String::from_utf8_lossy(bytes);
+    let title = extract_pdf_literal_after_key(&raw, "/Title");
+    let mut fragments = Vec::new();
+    let mut rest = raw.as_ref();
+    while let Some(bt_idx) = rest.find("BT") {
+        let after_bt = &rest[bt_idx + 2..];
+        let Some(et_idx) = after_bt.find("ET") else {
+            break;
+        };
+        let block = &after_bt[..et_idx];
+        extract_pdf_paren_strings(block, &mut fragments);
+        rest = &after_bt[et_idx + 2..];
+    }
+    if fragments.is_empty() {
+        extract_pdf_paren_strings(&raw, &mut fragments);
+    }
+    let joined = fragments
+        .into_iter()
+        .filter(|s| s.chars().any(|c| !c.is_whitespace()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cleaned = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+    (title, cleaned)
+}
+
+fn extract_pdf_literal_after_key(raw: &str, key: &str) -> Option<String> {
+    let idx = raw.find(key)?;
+    let tail = raw[idx + key.len()..].trim_start();
+    if !tail.starts_with('(') {
+        return None;
+    }
+    let mut out = Vec::new();
+    extract_pdf_paren_strings(tail, &mut out);
+    out.into_iter().next().filter(|s| !s.trim().is_empty())
+}
+
+fn extract_pdf_paren_strings(block: &str, out: &mut Vec<String>) {
+    let bytes = block.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            i += 1;
+            let mut depth = 1usize;
+            let mut buf = Vec::new();
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'\\' if i + 1 < bytes.len() => {
+                        i += 1;
+                        match bytes[i] {
+                            b'n' => buf.push(b'\n'),
+                            b'r' => buf.push(b'\r'),
+                            b't' => buf.push(b'\t'),
+                            b'(' | b')' | b'\\' => buf.push(bytes[i]),
+                            other => buf.push(other),
+                        }
+                    }
+                    b'(' => {
+                        depth += 1;
+                        buf.push(b'(');
+                    }
+                    b')' => {
+                        depth -= 1;
+                        if depth > 0 {
+                            buf.push(b')');
+                        }
+                    }
+                    other => buf.push(other),
+                }
+                i += 1;
+            }
+            if let Ok(text) = String::from_utf8(buf) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_owned());
+                }
+            }
+        } else {
+            i += 1;
         }
     }
 }

@@ -11,11 +11,11 @@ use nana_ui_platform::WindowId;
 
 use crate::messages::{DesktopMessage, SettingsMsg};
 use crate::store::{
-    ContextProviderRow, RuntimeScopeRow, RuntimeToolRow, SettingsSection, SettingsStoreStoreFields,
-    ShellStoreStoreFields, TelemetrySnapshot, UserPluginRow, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkbenchTab, context_provider_rows_from_introspection,
-    runtime_scope_rows_from_introspection, runtime_tool_rows_from_introspection,
-    user_plugin_rows_from_summaries,
+    ContextProviderRow, ConversationStoreStoreFields, RuntimeScopeRow, RuntimeToolRow,
+    SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, TelemetrySnapshot,
+    UserPluginRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    context_provider_rows_from_introspection, runtime_scope_rows_from_introspection,
+    runtime_tool_rows_from_introspection, user_plugin_rows_from_summaries,
 };
 
 use super::file_dialog::FileDialogPurpose;
@@ -641,6 +641,18 @@ impl LiliaDesktopApp {
                 }
                 Ok(())
             }
+            SettingsMsg::SetMcpElicitationField { key, field, value } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .mcp_elicitation_field_values()
+                        .update(|map| {
+                            map.entry(key).or_default().insert(field, value);
+                        });
+                }
+                Ok(())
+            }
             SettingsMsg::RespondMcpElicitation {
                 key,
                 server_name,
@@ -693,6 +705,9 @@ impl LiliaDesktopApp {
                     settings.mcp_elicitation_inputs().update(|m| {
                         m.remove(&key);
                     });
+                    settings.mcp_elicitation_field_values().update(|m| {
+                        m.remove(&key);
+                    });
                     if let Some(err) = error {
                         self.show_toast(store, "error", err);
                     } else {
@@ -717,6 +732,7 @@ impl LiliaDesktopApp {
                 elicitations,
                 introspection,
                 count,
+                diagnostics,
                 error,
             } => {
                 if let Some(session) = self.windows.get(&window_id) {
@@ -733,6 +749,12 @@ impl LiliaDesktopApp {
                     let _ = self.sync_extensions_config_lightweight(store);
                     if let Some(err) = error {
                         self.show_toast(store, "error", err);
+                    } else if let Some(diag) = diagnostics {
+                        self.show_toast(
+                            store,
+                            if count > 0 { "success" } else { "info" },
+                            diag,
+                        );
                     } else {
                         self.show_toast(
                             store,
@@ -1079,10 +1101,49 @@ impl LiliaDesktopApp {
         &mut self,
         _window_id: WindowId,
         store: Store<WorkbenchStore>,
-        elicitations: Vec<crate::store::McpElicitationRow>,
+        mut elicitations: Vec<crate::store::McpElicitationRow>,
     ) {
         let settings = store.settings();
         let prev = settings.mcp_elicitations().get_untracked();
+        let running_task = {
+            let active = store.shell().active_task_id().get_untracked();
+            let generating = store.conversation().generating_task_ids().get_untracked();
+            if !active.is_empty() && generating.iter().any(|id| id == &active) {
+                active
+            } else {
+                generating.last().cloned().unwrap_or_default()
+            }
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut timed_out = Vec::new();
+        for row in &mut elicitations {
+            if let Some(existing) = prev.iter().find(|p| p.key == row.key) {
+                row.received_at_ms = existing.received_at_ms;
+                row.target_task_id = existing.target_task_id.clone();
+            } else if !running_task.is_empty() && row.target_task_id.is_empty() {
+                row.target_task_id = running_task.clone();
+            }
+            if row.received_at_ms > 0 && now_ms.saturating_sub(row.received_at_ms) >= 180_000 {
+                timed_out.push((row.server_name.clone(), row.request_id_json.clone()));
+            }
+        }
+        if !timed_out.is_empty() {
+            elicitations.retain(|row| {
+                row.received_at_ms == 0 || now_ms.saturating_sub(row.received_at_ms) < 180_000
+            });
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                for (srv, id_json) in timed_out {
+                    if let Ok(req_id) = serde_json::from_str::<serde_json::Value>(&id_json) {
+                        let _ = guard.respond_mcp_elicitation(&srv, req_id, "cancel", None);
+                    }
+                }
+            });
+        }
         if prev != elicitations {
             let prev_keys: std::collections::HashSet<&str> =
                 prev.iter().map(|r| r.key.as_str()).collect();

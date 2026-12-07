@@ -7,7 +7,7 @@ pub(crate) mod turn;
 pub(crate) mod workbench;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
@@ -239,6 +239,8 @@ pub struct LiliaDesktopApp {
     last_submitted_draft: Option<(String, String, Vec<ComposerAttachmentRow>)>,
     confirm_close_bypass: bool,
     close_to_tray_toast_shown: bool,
+    content_zoom: f32,
+    pending_window_commands: Vec<WindowCommand>,
     pub(super) window_focused: bool,
     pub(super) window_hidden: bool,
     remote_bridge: Arc<std::sync::Mutex<Option<RemoteBridgeServer>>>,
@@ -251,6 +253,7 @@ pub struct LiliaDesktopApp {
     layout_prefs: WorkspaceLayoutPrefs,
     viewport_width_px: f32,
     window_size: (f32, f32),
+    pub(super) window_scale_factor: f64,
     pending_toasts: VecDeque<(String, String)>,
     pending_confirm_action: Option<PendingConfirmAction>,
     file_dialogs: file_dialog::PendingFileDialogs,
@@ -260,6 +263,11 @@ pub struct LiliaDesktopApp {
     pub(super) pending_stream_deltas: HashMap<String, PendingStreamDelta>,
     pub(super) last_stream_flush: Option<Instant>,
     pub(super) stream_flush_at: Option<Instant>,
+    pub(super) draft_persist_at: Option<Instant>,
+    pub(super) lsp_sync_at: Option<Instant>,
+    pub(super) workspace_watcher: Option<(PathBuf, notify::RecommendedWatcher)>,
+    pub(super) workspace_watch_dirty: Arc<AtomicBool>,
+    pub(super) workspace_watch_flush_at: Option<Instant>,
     pub(super) pending_cli_prompts: VecDeque<String>,
     pub(super) interrupted_banner_dismissed: bool,
     attachment_cleanup_handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -326,6 +334,21 @@ impl LiliaDesktopApp {
         let cleanup_task_ids: Vec<TaskId> =
             existing_tasks_list.iter().map(|t| t.id.clone()).collect();
         let cleanup_home = home.clone();
+        let initial_att_files: HashSet<std::path::PathBuf> = {
+            let att_root = crate::composer::attachments_dir(&cleanup_home);
+            if att_root.is_dir() {
+                std::fs::read_dir(&att_root)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_file())
+                    .collect()
+            } else {
+                HashSet::new()
+            }
+        };
         let max_queue_seq = persisted_drafts
             .queued_prompts
             .values()
@@ -354,6 +377,7 @@ impl LiliaDesktopApp {
         let remote_bridge = if harness
             .remote_status()
             .is_ok_and(|status| status.host_enabled)
+            && harness.detect_running_service().is_none()
         {
             harness.start_lan_remote_bridge().ok()
         } else {
@@ -382,6 +406,7 @@ impl LiliaDesktopApp {
                     &cleanup_home,
                     &cleanup_draft_snapshot,
                     &removed_draft_paths,
+                    Some(&initial_att_files),
                     |file_name| history_refs.contains_file(file_name, None),
                 );
             })
@@ -406,6 +431,8 @@ impl LiliaDesktopApp {
             last_submitted_draft: None,
             confirm_close_bypass: false,
             close_to_tray_toast_shown: false,
+            content_zoom: 1.0,
+            pending_window_commands: Vec::new(),
             window_focused: true,
             window_hidden: false,
             remote_bridge: Arc::new(std::sync::Mutex::new(remote_bridge)),
@@ -418,6 +445,7 @@ impl LiliaDesktopApp {
             layout_prefs,
             viewport_width_px: DEFAULT_WINDOW_WIDTH,
             window_size: (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
+            window_scale_factor: 1.0,
             pending_toasts: VecDeque::new(),
             pending_confirm_action: None,
             file_dialogs: file_dialog::PendingFileDialogs::default(),
@@ -427,6 +455,11 @@ impl LiliaDesktopApp {
             pending_stream_deltas: HashMap::new(),
             last_stream_flush: None,
             stream_flush_at: None,
+            draft_persist_at: None,
+            lsp_sync_at: None,
+            workspace_watcher: None,
+            workspace_watch_dirty: Arc::new(AtomicBool::new(false)),
+            workspace_watch_flush_at: None,
             pending_cli_prompts: VecDeque::new(),
             interrupted_banner_dismissed: false,
             attachment_cleanup_handle: std::sync::Mutex::new(attachment_cleanup_handle),
@@ -1033,6 +1066,25 @@ impl LiliaDesktopApp {
         Ok(Vec::new())
     }
 
+    pub(super) fn window_has_active_work(&self, id: WindowId) -> bool {
+        self.windows.get(&id).is_some_and(|session| {
+            !session
+                .store
+                .conversation()
+                .generating_task_ids()
+                .get_untracked()
+                .is_empty()
+                || session.store.tools().selected_file_dirty().get_untracked()
+                || session
+                    .store
+                    .tools()
+                    .open_files()
+                    .get_untracked()
+                    .iter()
+                    .any(|tab| tab.dirty)
+        })
+    }
+
     pub(crate) fn handle_close_requested(
         &mut self,
         id: WindowId,
@@ -1088,15 +1140,7 @@ impl LiliaDesktopApp {
                 ..RuntimeProgramUpdate::default()
             };
         }
-        let has_active_work = self.windows.get(&id).is_some_and(|session| {
-            !session
-                .store
-                .conversation()
-                .generating_task_ids()
-                .get_untracked()
-                .is_empty()
-                || session.store.tools().selected_file_dirty().get_untracked()
-        });
+        let has_active_work = self.window_has_active_work(id);
         if has_active_work
             && let Some(cx) = cx
             && self
@@ -1454,6 +1498,7 @@ pub(crate) fn cleanup_orphaned_attachment_files<F>(
     home: &Path,
     state: &PersistedDraftsState,
     removed_paths: &[String],
+    initial_files: Option<&HashSet<std::path::PathBuf>>,
     is_referenced_in_history: F,
 ) where
     F: Fn(&str) -> bool,
@@ -1495,6 +1540,11 @@ pub(crate) fn cleanup_orphaned_attachment_files<F>(
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_file() {
+                continue;
+            }
+            if let Some(allowed) = initial_files
+                && !allowed.contains(&path)
+            {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -1642,7 +1692,12 @@ impl ApplicationState for LiliaDesktopApp {
             terminal_service.set_wakeup_sink(None);
             terminal_service.close_all();
             self.harness_read().shutdown_browser();
+            self.harness_read()
+                .lsp_manager()
+                .set_diagnostics_callback(None);
+            self.workspace_watcher = None;
             self.shutdown_tray_and_keep_awake();
+            lilia_platform::cleanup_desktop_notifications();
         }
         self.windows.remove(&id);
         self.host_textures.remove(&id);
@@ -1713,6 +1768,23 @@ impl ApplicationState for LiliaDesktopApp {
             self.start_system_tray(window_id, Some(context), cfg!(test));
             self.kick_initial_background_sync(window_id, context);
             self.sync_browser_poll_schedule(window_id);
+            let lsp_ctx = context.clone();
+            self.harness_read()
+                .lsp_manager()
+                .set_diagnostics_callback(Some(Arc::new(move |file_diag| {
+                    let path = file_diag
+                        .path
+                        .clone()
+                        .unwrap_or_else(|| file_diag.uri.clone());
+                    let rows = coding::lsp_file_diagnostics_to_rows(file_diag);
+                    lsp_ctx.dispatch(
+                        CodingMsg::LspDiagnosticsPushed {
+                            path,
+                            diagnostics: rows,
+                        }
+                        .into(),
+                    );
+                })));
             let cli_prompts = take_cli_prompts(self.harness_read().paths().home());
             for prompt in cli_prompts {
                 self.pending_cli_prompts.push_back(prompt);
@@ -1776,7 +1848,17 @@ impl ApplicationState for LiliaDesktopApp {
         {
             context.dispatch(ShellMsg::SystemAppearanceChanged(*appearance).into());
         }
+        if let WindowEvent::Ready { geometry, .. } = event {
+            let scale = f64::from(geometry.scale_factor);
+            if scale.is_finite() {
+                self.window_scale_factor = scale.clamp(1.0, 3.0);
+            }
+        }
         if let WindowEvent::Resized { geometry, .. } = event {
+            let scale = f64::from(geometry.scale_factor);
+            if scale.is_finite() {
+                self.window_scale_factor = scale.clamp(1.0, 3.0);
+            }
             let prev = self.window_size;
             self.set_viewport_size(geometry.logical_size.0, geometry.logical_size.1);
             if self.window_size != prev {
@@ -1814,7 +1896,11 @@ impl ApplicationState for LiliaDesktopApp {
                 ) {
                     Ok(true) => {
                         let _ = self.sync_window_toast(id, cx);
-                        return Ok(RuntimeProgramUpdate::redraw(id));
+                        let mut update = RuntimeProgramUpdate::redraw(id);
+                        update
+                            .window_commands
+                            .append(&mut self.pending_window_commands);
+                        return Ok(update);
                     }
                     Ok(false) => {}
                     Err(err) => {
@@ -1946,7 +2032,12 @@ impl ApplicationState for LiliaDesktopApp {
                     let terminal_visible = active_tab == WorkbenchTab::Terminal
                         || (!active_tab.is_full_page()
                             && shell.inspector_visible().get_untracked()
-                            && effective_right_panel(session.store) == WorkbenchTab::Terminal);
+                            && (effective_right_panel(session.store) == WorkbenchTab::Terminal
+                                || session
+                                    .store
+                                    .tools()
+                                    .right_terminal_dock_open()
+                                    .get_untracked()));
                     let modal_blocking = shell.confirm_open().get_untracked()
                         || shell.command_palette_open().get_untracked()
                         || session
@@ -1998,6 +2089,23 @@ impl ApplicationState for LiliaDesktopApp {
                         }
                     };
                     if lines != 0 {
+                        let alt_screen = self.windows.get(&id).and_then(|session| {
+                            let screen = session.store.tools().pty_screen().get_untracked();
+                            screen
+                                .alternate_screen
+                                .then(|| session.store.tools().active_pty_id().get_untracked())
+                        });
+                        if let Some(active_id) = alt_screen.filter(|s| !s.is_empty()) {
+                            let seq = if lines > 0 { "\x1b[A" } else { "\x1b[B" };
+                            let count = lines.unsigned_abs().clamp(1, 5);
+                            let mut payload = String::with_capacity(seq.len() * count);
+                            for _ in 0..count {
+                                payload.push_str(seq);
+                            }
+                            let terminal_service = self.harness_read().terminal_service();
+                            let _ = terminal_service.write_input(&active_id, payload.as_bytes());
+                            return Ok(RuntimeProgramUpdate::redraw(id));
+                        }
                         let _ = self.pty_scrollback_step(id, cx, lines);
                         return Ok(RuntimeProgramUpdate::redraw(id));
                     }
@@ -2013,6 +2121,9 @@ impl ApplicationState for LiliaDesktopApp {
             self.automation_tick_at,
             self.timestamp_refresh_at,
             self.stream_flush_at,
+            self.draft_persist_at,
+            self.lsp_sync_at,
+            self.workspace_watch_flush_at,
             self.pending_sidebar_search.as_ref().map(|(_, _, at)| *at),
             self.browser_poll_at,
         ]
@@ -2039,6 +2150,36 @@ impl ApplicationState for LiliaDesktopApp {
                     .is_ok()
             {
                 needs_redraw = true;
+            }
+        }
+        if self.draft_persist_at.is_some_and(|deadline| now >= deadline) {
+            self.draft_persist_at = None;
+            self.persist_drafts_sync();
+        }
+        if self.lsp_sync_at.is_some_and(|deadline| now >= deadline) {
+            self.lsp_sync_at = None;
+            if let Some(window) = windows.get_mut(&WindowId::PRIMARY) {
+                let _ = self.sync_active_buffer_to_lsp(
+                    WindowId::PRIMARY,
+                    window.document.context_mut(),
+                    Some(context),
+                );
+            }
+        }
+        if self.workspace_watch_dirty.swap(false, Ordering::AcqRel) {
+            self.workspace_watch_flush_at = Some(now + Duration::from_millis(350));
+        }
+        if self
+            .workspace_watch_flush_at
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.workspace_watch_flush_at = None;
+            if let Some(window) = windows.get_mut(&WindowId::PRIMARY) {
+                let _ = self.refresh_workspace_files_with_ctx(
+                    WindowId::PRIMARY,
+                    window.document.context_mut(),
+                    Some(context),
+                );
             }
         }
         if self
@@ -2103,7 +2244,7 @@ impl ApplicationState for LiliaDesktopApp {
                 })
             {
                 self.trigger_browser_dirty_capture(WindowId::PRIMARY, context);
-                self.browser_poll_at = Some(now + Duration::from_millis(250));
+                self.browser_poll_at = Some(now + Duration::from_millis(50));
             } else {
                 self.browser_poll_at = None;
             }
@@ -2152,6 +2293,9 @@ impl ApplicationState for LiliaDesktopApp {
             Ok(window_commands) => update.window_commands = window_commands,
             Err(err) => self.record_error_status(window_id, cx, &err),
         }
+        update
+            .window_commands
+            .append(&mut self.pending_window_commands);
         update
             .window_commands
             .extend(self.take_file_dialog_commands());

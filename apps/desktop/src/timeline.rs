@@ -250,6 +250,12 @@ impl StepKind {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RecalledMemoryPill {
+    pub scope: String,
+    pub title: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct TimelineEntryRow {
     pub id: String,
@@ -269,6 +275,7 @@ pub struct TimelineEntryRow {
     pub turn_id: Option<String>,
     pub checkpoint_turn_id: Option<String>,
     pub checkpoint_file_count: usize,
+    pub recalled_memories: Vec<RecalledMemoryPill>,
 }
 
 impl TimelineEntryRow {
@@ -366,6 +373,7 @@ impl TimelineEntryRow {
             turn_id: None,
             checkpoint_turn_id: None,
             checkpoint_file_count: 0,
+            recalled_memories: Vec::new(),
         }
     }
 
@@ -390,6 +398,7 @@ impl TimelineEntryRow {
             turn_id: None,
             checkpoint_turn_id: None,
             checkpoint_file_count: 0,
+            recalled_memories: Vec::new(),
         }
     }
 
@@ -424,6 +433,7 @@ impl TimelineEntryRow {
             turn_id: None,
             checkpoint_turn_id: None,
             checkpoint_file_count: 0,
+            recalled_memories: Vec::new(),
         }
     }
 }
@@ -540,6 +550,30 @@ fn timeline_entry_from_projection_event(
     let is_error_step = role_kind == "step" && StepKind::from_key(step_kind) == StepKind::Error;
     let is_user_row = role_kind == "user";
 
+    let recalled_memories: Vec<RecalledMemoryPill> = payload
+        .and_then(|map| map.get("recalledMemories"))
+        .and_then(|val| val.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    let title = obj.get("title")?.as_str()?.trim().to_owned();
+                    if title.is_empty() {
+                        return None;
+                    }
+                    let scope = obj
+                        .get("scope")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("global")
+                        .trim()
+                        .to_owned();
+                    Some(RecalledMemoryPill { scope, title })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     TimelineEntryRow {
         id,
         role_kind: role_kind.to_owned(),
@@ -561,6 +595,7 @@ fn timeline_entry_from_projection_event(
         turn_id: event.turn_id.clone(),
         checkpoint_turn_id: None,
         checkpoint_file_count: 0,
+        recalled_memories,
     }
 }
 
@@ -684,6 +719,7 @@ fn build_group_row(steps: &[TimelineEntryRow], expanded_ids: &HashSet<String>) -
         turn_id: None,
         checkpoint_turn_id: None,
         checkpoint_file_count: 0,
+        recalled_memories: Vec::new(),
     }
 }
 

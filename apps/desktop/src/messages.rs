@@ -80,6 +80,7 @@ pub struct TaskSelectionPayload {
     pub task_id: String,
     pub plan_mode: bool,
     pub permission_mode: String,
+    pub task_provider_override: Option<String>,
     pub task_model_override: Option<String>,
     pub task_reasoning_effort: String,
     pub messages: Vec<lilia_harness::AgentMessage>,
@@ -158,6 +159,7 @@ pub enum ShellMsg {
     ProjectFolderOpened {
         result: Result<String, String>,
         pending_new_task_title: Option<String>,
+        pending_prompt: Option<String>,
     },
     TaskSelectionLoaded(Box<TaskSelectionPayload>),
     ViewportResized {
@@ -630,6 +632,38 @@ pub enum CodingMsg {
         cursor: Option<(u32, u32)>,
     },
     LspRefreshDiagnostics(String),
+    LspSyncUnsavedBuffer,
+    LspRequestCompletion {
+        path: String,
+        cursor: Option<(u32, u32)>,
+    },
+    LspCompletionsLoaded {
+        project_id: String,
+        path: String,
+        items: Vec<crate::store::LspCompletionOptionRow>,
+    },
+    LspDiagnosticsPushed {
+        path: String,
+        diagnostics: Vec<crate::store::LspDiagnosticRow>,
+    },
+    WorkspaceFilesWatchTriggered,
+    ExpandFullDiff,
+    FullDiffLoaded {
+        project_id: String,
+        files: Vec<crate::store::DiffFileRow>,
+        truncated: bool,
+        staged_files: Vec<crate::store::DiffFileRow>,
+        staged_truncated: bool,
+    },
+    InspectGitCommit(String),
+    GitCommitInspected {
+        project_id: String,
+        hash: String,
+        content: String,
+        truncated: bool,
+        error: Option<String>,
+    },
+    ClearGitCommitPreview,
     LspDefinitionLoaded {
         project_id: String,
         locations: Vec<crate::store::LspLocationRow>,
@@ -795,6 +829,10 @@ pub enum TerminalBrowserMsg {
         meta: bool,
     },
     BrowserSurfaceText(String),
+    BrowserSurfaceComposition {
+        preedit: String,
+        is_end: bool,
+    },
     BrowserSurfaceInputFinished {
         scope: BrowserScope,
         result: Result<lilia_harness::BrowserState, String>,
@@ -830,6 +868,19 @@ pub enum TerminalBrowserMsg {
         tab_key: String,
         artifact_path: String,
         page_version: u64,
+    },
+    BrowserScreencastFrameDecoded {
+        tab_key: String,
+        seq: u64,
+        slot: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    BrowserEvaluateConsole(String),
+    BrowserConsoleEvaluated {
+        scope: BrowserScope,
+        entry: Result<lilia_harness::BrowserConsoleLogEntry, String>,
     },
     OpenBrowserImagePreview,
     CloseBrowserImagePreview,
@@ -1046,6 +1097,11 @@ pub enum SettingsMsg {
         key: String,
         value: String,
     },
+    SetMcpElicitationField {
+        key: String,
+        field: String,
+        value: String,
+    },
     RespondMcpElicitation {
         key: String,
         server_name: String,
@@ -1071,6 +1127,7 @@ pub enum SettingsMsg {
         elicitations: Vec<crate::store::McpElicitationRow>,
         introspection: Option<lilia_harness::RuntimeIntrospection>,
         count: usize,
+        diagnostics: Option<String>,
         error: Option<String>,
     },
     ToggleSkillEnabled {

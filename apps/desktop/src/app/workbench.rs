@@ -8,6 +8,7 @@ use lilia_harness::{
     ProductTask, Project, ProjectId, ReasoningEffort, TaskId, WorkspaceSandbox,
 };
 use nana_ui::RuntimeProgramContext;
+use nana_ui::command::CONTEXT_SURFACE_INPUT;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{
     ActionId, AppContext, CONTEXT_MODAL, CONTEXT_TEXT_INPUT, CapturedStroke, Entity, KeyContext,
@@ -241,6 +242,7 @@ impl LiliaDesktopApp {
             ShellMsg::ProjectFolderOpened {
                 result,
                 pending_new_task_title,
+                pending_prompt,
             } => {
                 let Some(session) = self.windows.get(&window_id) else {
                     return Ok(window_commands);
@@ -264,6 +266,14 @@ impl LiliaDesktopApp {
                                 cx.flush_reactive()?;
                                 self.sync_window_toast(window_id, cx)?;
                             }
+                        }
+                        if let Some(prompt) = pending_prompt
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.pending_cli_prompts.push_back(prompt.to_owned());
+                            self.apply_pending_cli_prompt(window_id, cx, context, prompt)?;
                         }
                     }
                     Err(err) => {
@@ -1362,7 +1372,7 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         path: &str,
     ) -> Result<(), DesktopError> {
-        self.open_project_folder_with_new_task(window_id, cx, path, None)
+        self.open_project_folder_with_new_task(window_id, cx, path, None, None)
     }
 
     fn open_project_folder_with_new_task(
@@ -1371,6 +1381,7 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         path: &str,
         pending_new_task_title: Option<String>,
+        pending_prompt: Option<String>,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
@@ -1394,6 +1405,7 @@ impl LiliaDesktopApp {
                     ShellMsg::ProjectFolderOpened {
                         result: res,
                         pending_new_task_title,
+                        pending_prompt,
                     }
                     .into(),
                 );
@@ -1412,7 +1424,23 @@ impl LiliaDesktopApp {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return self.create_launch_task_in_project(window_id, cx, &project_id, title);
+            self.create_launch_task_in_project(window_id, cx, &project_id, title)?;
+            if let Some(prompt) = pending_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.pending_cli_prompts.push_back(prompt.to_owned());
+            }
+            return Ok(());
+        }
+
+        if let Some(prompt) = pending_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.pending_cli_prompts.push_back(prompt.to_owned());
         }
 
         let next_task = tasks
@@ -2441,6 +2469,42 @@ impl LiliaDesktopApp {
                 }
                 Ok(true)
             }
+            ParsedSlashCommand::McpPrompt { server, name, args } => {
+                let args_val = (!args.trim().is_empty())
+                    .then(|| serde_json::json!({ "input": args.trim() }));
+                if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+                    let harness = self.harness_arc();
+                    let label = format!("mcp:{server}:{name}");
+                    std::thread::spawn(move || {
+                        let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                        let loaded = guard.get_mcp_prompt(&server, &name, args_val);
+                        drop(guard);
+                        if let Ok(val) = loaded {
+                            let prompt = crate::composer::format_mcp_prompt_value(&val, &label);
+                            dispatch_ctx.dispatch(
+                                ConversationMsg::SkillPromptLoaded {
+                                    skill_name: label,
+                                    prompt,
+                                }
+                                .into(),
+                            );
+                        }
+                    });
+                    return Ok(true);
+                }
+                let val = self.harness_read().get_mcp_prompt(&server, &name, args_val)?;
+                let prompt =
+                    crate::composer::format_mcp_prompt_value(&val, &format!("mcp:{server}:{name}"));
+                if let Some(ctx) = context {
+                    self.start_async_submit_prompt(window_id, cx, ctx, Some(prompt), false)?;
+                } else {
+                    store.conversation().draft_prompt().set(prompt);
+                    self.show_toast(store, "info", format!("已载入 MCP 提示 `{server}:{name}`"));
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                }
+                Ok(true)
+            }
         }
     }
 
@@ -2825,6 +2889,9 @@ impl LiliaDesktopApp {
                     return false;
                 }
                 let doc_ctx = cx.document_key_context(s.document, KeyContext::new(["workbench"]));
+                if doc_ctx.contains(CONTEXT_SURFACE_INPUT) {
+                    return false;
+                }
                 if doc_ctx.contains(CONTEXT_TEXT_INPUT) {
                     let composer_node = s
                         .targets
@@ -2951,7 +3018,13 @@ impl LiliaDesktopApp {
             }
         }
 
+        let surface_input_focused = self.windows.get(&window_id).is_some_and(|s| {
+            cx.document_key_context(s.document, KeyContext::new(["workbench"]))
+                .contains(CONTEXT_SURFACE_INPUT)
+        });
+
         if !modal_open
+            && !surface_input_focused
             && !primary
             && !key.modifiers.alt
             && key.modifiers.shift
@@ -2959,6 +3032,26 @@ impl LiliaDesktopApp {
         {
             self.cycle_composer_mode_or_plan(window_id, cx)?;
             return Ok(true);
+        }
+
+        if !modal_open && primary && !key.modifiers.alt {
+            let next_zoom = match logical {
+                "=" | "+" => Some(((self.content_zoom + 0.1) * 10.0).round() / 10.0),
+                "-" if !key.modifiers.shift => {
+                    Some(((self.content_zoom - 0.1) * 10.0).round() / 10.0)
+                }
+                "0" if !key.modifiers.shift => Some(1.0),
+                _ => None,
+            };
+            if let Some(zoom) = next_zoom.map(|z| z.clamp(0.5, 2.0)) {
+                self.content_zoom = zoom;
+                self.pending_window_commands
+                    .push(WindowCommand::SetContentZoom {
+                        id: window_id,
+                        zoom,
+                    });
+                return Ok(true);
+            }
         }
 
         if !modal_open && !primary && !key.modifiers.alt && logical == "Enter" && key.modifiers.shift
@@ -3320,18 +3413,34 @@ impl LiliaDesktopApp {
                 self.dispatch_window_action(window_id, cx, &action_id)?;
             }
         }
+        let request_prompt = request.prompt.take();
         if let Some(project_path) = request.project_path.take() {
             let path_str = project_path.to_string_lossy().into_owned();
-            // Chain `--new-task` after project open finishes so the task binds to the opened project.
+            // Chain `--new-task` and `--prompt` after project open finishes so the task binds to the opened project.
             let pending_title = request.new_task_title.take();
-            self.open_project_folder_with_new_task(window_id, cx, &path_str, pending_title)?;
-        } else if let Some(title) = request.new_task_title.take() {
-            let trimmed = title.trim();
-            if !trimmed.is_empty()
-                && let Some(session) = self.windows.get(&window_id)
+            self.open_project_folder_with_new_task(
+                window_id,
+                cx,
+                &path_str,
+                pending_title,
+                request_prompt,
+            )?;
+        } else {
+            if let Some(title) = request.new_task_title.take() {
+                let trimmed = title.trim();
+                if !trimmed.is_empty()
+                    && let Some(session) = self.windows.get(&window_id)
+                {
+                    let current_project = session.store.shell().active_project_id().get_untracked();
+                    self.create_launch_task_in_project(window_id, cx, &current_project, trimmed)?;
+                }
+            }
+            if let Some(prompt) = request_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
-                let current_project = session.store.shell().active_project_id().get_untracked();
-                self.create_launch_task_in_project(window_id, cx, &current_project, trimmed)?;
+                self.pending_cli_prompts.push_back(prompt.to_owned());
             }
         }
         if let Some(import_path) = request.import_legacy_path.take()
@@ -3524,9 +3633,18 @@ impl LiliaDesktopApp {
             initial.conversation.permission_mode =
                 lilia_permission_mode_key(guard.task_lilia_permission_mode(&parsed_task))
                     .to_owned();
+            initial.conversation.task_provider_override =
+                guard.task_provider_override(&parsed_task);
             initial.conversation.task_model_override = guard.task_model_override(&parsed_task);
             initial.conversation.task_reasoning_effort =
                 reasoning_effort_key(guard.task_reasoning_effort(&parsed_task)).to_owned();
+            initial.conversation.task_temperature_override = guard
+                .task_temperature_override(&parsed_task)
+                .map(|t| format!("{t:.2}"));
+            initial.conversation.task_max_output_tokens_override =
+                guard.task_max_output_tokens_override(&parsed_task);
+            initial.conversation.task_thinking_budget_override =
+                guard.task_thinking_budget_override(&parsed_task);
             if let Ok(interactions) = guard.task_pending_interactions(&parsed_task) {
                 let (ask_rows, plan_rows) = interaction_rows_from_requests(&interactions);
                 initial.conversation.pending_ask_users = ask_rows;
@@ -3713,6 +3831,7 @@ impl LiliaDesktopApp {
         let (
             plan_enabled,
             permission_mode,
+            task_provider_override,
             task_model_override,
             task_reasoning_effort,
             interactions,
@@ -3724,6 +3843,7 @@ impl LiliaDesktopApp {
                 guard.is_task_plan_mode(&parsed_task),
                 lilia_permission_mode_key(guard.task_lilia_permission_mode(&parsed_task))
                     .to_owned(),
+                guard.task_provider_override(&parsed_task),
                 guard.task_model_override(&parsed_task),
                 reasoning_effort_key(guard.task_reasoning_effort(&parsed_task)).to_owned(),
                 guard
@@ -3735,6 +3855,7 @@ impl LiliaDesktopApp {
             (
                 false,
                 String::from("ask"),
+                None,
                 None,
                 String::from("auto"),
                 Vec::new(),
@@ -3779,6 +3900,7 @@ impl LiliaDesktopApp {
             &active_task_id,
             plan_enabled,
             &permission_mode,
+            task_provider_override.as_deref(),
             task_model_override.as_deref(),
             &task_reasoning_effort,
             &interactions,
@@ -3820,6 +3942,7 @@ impl LiliaDesktopApp {
         active_task_id: &str,
         plan_enabled: bool,
         permission_mode: &str,
+        task_provider_override: Option<&str>,
         task_model_override: Option<&str>,
         task_reasoning_effort: &str,
         interactions: &[InteractionRequest],
@@ -3988,6 +4111,21 @@ impl LiliaDesktopApp {
                 .conversation()
                 .permission_mode()
                 .set(permission_mode.to_owned());
+        }
+        let next_provider_override = task_provider_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if store
+            .conversation()
+            .task_provider_override()
+            .get_untracked()
+            != next_provider_override
+        {
+            store
+                .conversation()
+                .task_provider_override()
+                .set(next_provider_override);
         }
         let next_model_override = task_model_override
             .map(str::trim)
@@ -4233,6 +4371,7 @@ impl LiliaDesktopApp {
         let (
             plan_enabled,
             permission_mode,
+            task_provider_override,
             task_model_override,
             task_reasoning_effort,
             interactions,
@@ -4244,6 +4383,7 @@ impl LiliaDesktopApp {
                 guard.is_task_plan_mode(&parsed_task),
                 lilia_permission_mode_key(guard.task_lilia_permission_mode(&parsed_task))
                     .to_owned(),
+                guard.task_provider_override(&parsed_task),
                 guard.task_model_override(&parsed_task),
                 reasoning_effort_key(guard.task_reasoning_effort(&parsed_task)).to_owned(),
                 guard
@@ -4255,6 +4395,7 @@ impl LiliaDesktopApp {
             (
                 false,
                 String::from("ask"),
+                None,
                 None,
                 String::from("auto"),
                 Vec::new(),
@@ -4278,6 +4419,7 @@ impl LiliaDesktopApp {
             &active_task_id,
             plan_enabled,
             &permission_mode,
+            task_provider_override.as_deref(),
             task_model_override.as_deref(),
             &task_reasoning_effort,
             &interactions,
@@ -4360,6 +4502,7 @@ impl LiliaDesktopApp {
             let (
                 plan_mode,
                 permission_mode,
+                task_provider_override,
                 task_model_override,
                 task_reasoning_effort,
                 interactions,
@@ -4371,6 +4514,7 @@ impl LiliaDesktopApp {
                     guard.is_task_plan_mode(&parsed_task),
                     lilia_permission_mode_key(guard.task_lilia_permission_mode(&parsed_task))
                         .to_owned(),
+                    guard.task_provider_override(&parsed_task),
                     guard.task_model_override(&parsed_task),
                     reasoning_effort_key(guard.task_reasoning_effort(&parsed_task)).to_owned(),
                     guard
@@ -4382,6 +4526,7 @@ impl LiliaDesktopApp {
                 (
                     false,
                     String::from("ask"),
+                    None,
                     None,
                     String::from("auto"),
                     Vec::new(),
@@ -4403,6 +4548,7 @@ impl LiliaDesktopApp {
                     task_id,
                     plan_mode,
                     permission_mode,
+                    task_provider_override,
                     task_model_override,
                     task_reasoning_effort,
                     messages,
@@ -4441,6 +4587,7 @@ impl LiliaDesktopApp {
             &payload.task_id,
             payload.plan_mode,
             &payload.permission_mode,
+            payload.task_provider_override.as_deref(),
             payload.task_model_override.as_deref(),
             &payload.task_reasoning_effort,
             &payload.interactions,
@@ -5244,6 +5391,27 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let current_draft = store.conversation().draft_prompt().get_untracked();
+        if current_draft.contains('\n') {
+            let caret = session
+                .targets
+                .mounted_node_id(cx.world(), crate::target_ids::COMPOSER_INPUT)
+                .and_then(|nid| {
+                    cx.read(
+                        Entity::<nana_ui::runtime::TextArea>::from_stable_id(nid),
+                        |ta| ta.state.selection.focus.min(ta.state.value.len()),
+                    )
+                    .ok()
+                });
+            if let Some(pos) = caret {
+                let pos = pos.min(current_draft.len());
+                if up && current_draft[..pos].contains('\n') {
+                    return Ok(false);
+                }
+                if !up && current_draft[pos..].contains('\n') {
+                    return Ok(false);
+                }
+            }
+        }
         if let Some(idx) = self.prompt_history_cursor
             && self
                 .prompt_history

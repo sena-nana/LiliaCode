@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use lilia_harness::{
     AgentEvent, AskUserAnswer, ContextCompactionReport, HarnessError, InteractionRequest,
     LiveTerminalChunk, ModelStreamEvent, PermissionDecision, PermissionDecisionKind,
-    PermissionRule, PermissionRuleAction, ReasoningEffort, SessionStreamHandle, TaskId,
+    PermissionRule, PermissionRuleAction, ReasoningEffort, TaskId, TaskStreamHandle,
     TerminalStreamKind, approve_plan_resolution, build_ask_user_resolution,
     cancel_interaction_resolution, parse_ask_user_form, parse_plan_submission,
     reject_plan_with_feedback_resolution,
@@ -18,8 +18,8 @@ use nana_ui::runtime::{AppContext, DiffHunk, DiffLine, Entity, NativeMarkdown, O
 use nana_ui_platform::WindowId;
 
 use crate::composer::{
-    attachments_to_content_parts, expand_workspace_mentions, format_prompt_with_attachments,
-    parse_slash_command,
+    attachments_to_content_parts, expand_prompt_mentions_with_mcp, format_mcp_resource_value,
+    format_prompt_with_attachments, parse_slash_command,
 };
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg, TerminalBrowserMsg};
 use crate::store::{
@@ -443,6 +443,7 @@ impl LiliaDesktopApp {
             }
             ConversationMsg::ResetPromptHistoryCursor => {
                 self.prompt_history_cursor = None;
+                self.draft_persist_at = Some(Instant::now() + Duration::from_millis(800));
                 Ok(())
             }
             ConversationMsg::AllowToolForSession {
@@ -622,11 +623,20 @@ impl LiliaDesktopApp {
         };
 
         let workspace_root = self.active_workspace_root(store)?;
-        let expanded_prompt = expand_workspace_mentions(&prompt, workspace_root.as_deref());
         let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
-        let _result = self
-            .harness_read()
-            .run_task_prompt(&parsed_task, &expanded_prompt)?;
+        let guard = self.harness_read();
+        let expanded_prompt = expand_prompt_mentions_with_mcp(
+            &prompt,
+            workspace_root.as_deref(),
+            |server, uri| {
+                guard
+                    .read_mcp_resource(server, uri)
+                    .map(|val| format_mcp_resource_value(&val))
+                    .map_err(|e| e.to_string())
+            },
+        );
+        let _result = guard.run_task_prompt(&parsed_task, &expanded_prompt)?;
+        drop(guard);
         self.record_prompt_history(&prompt);
         store.conversation().draft_prompt().set(String::new());
         self.task_drafts.remove(&task_id);
@@ -879,8 +889,15 @@ impl LiliaDesktopApp {
             task_id.to_owned(),
             "正在发送排队消息...",
             move |exec, tid| {
-                let expanded_raw =
-                    expand_workspace_mentions(&trimmed_raw, workspace_root.as_deref());
+                let expanded_raw = expand_prompt_mentions_with_mcp(
+                    &trimmed_raw,
+                    workspace_root.as_deref(),
+                    |server, uri| {
+                        exec.read_mcp_resource(server, uri)
+                            .map(|val| format_mcp_resource_value(&val))
+                            .map_err(|e| e.to_string())
+                    },
+                );
                 let effective_prompt = format_prompt_with_attachments(&expanded_raw, &attachments);
                 exec.run_task_prompt_with_parts(tid, &effective_prompt, parts)
             },
@@ -929,13 +946,23 @@ impl LiliaDesktopApp {
             }
         }
         let workspace_root = self.workspace_root_for_task(task_id);
-        let expanded_raw = expand_workspace_mentions(&trimmed_raw, workspace_root.as_deref());
-        let effective_prompt = format_prompt_with_attachments(&expanded_raw, &item.attachments);
-        let parts = attachments_to_content_parts(&item.attachments);
         let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
-        let run_res =
-            self.harness_read()
-                .run_task_prompt_with_parts(&parsed_task, &effective_prompt, parts);
+        let run_res = {
+            let guard = self.harness_read();
+            let expanded_raw = expand_prompt_mentions_with_mcp(
+                &trimmed_raw,
+                workspace_root.as_deref(),
+                |server, uri| {
+                    guard
+                        .read_mcp_resource(server, uri)
+                        .map(|val| format_mcp_resource_value(&val))
+                        .map_err(|e| e.to_string())
+                },
+            );
+            let effective_prompt = format_prompt_with_attachments(&expanded_raw, &item.attachments);
+            let parts = attachments_to_content_parts(&item.attachments);
+            guard.run_task_prompt_with_parts(&parsed_task, &effective_prompt, parts)
+        };
         if let Err(err) = run_res {
             self.queued_prompts
                 .entry(task_id.to_owned())
@@ -2083,8 +2110,12 @@ impl LiliaDesktopApp {
             let stop_flag = Arc::new(AtomicBool::new(false));
             let term_sub = turn_executor.subscribe_terminal_stream();
             let mut forwarder_handles = Vec::new();
-            if let Ok(stream) = turn_executor.subscribe_session_stream(&target_session_id) {
-                let SessionStreamHandle { durable, live } = stream;
+            let task_stream = turn_executor.subscribe_task_stream(&parsed_task).ok();
+            let session_tracker = task_stream.as_ref().map(|stream| stream.tracker.clone());
+            if let Some(stream) = task_stream {
+                let TaskStreamHandle {
+                    mut durable, live, ..
+                } = stream;
                 let live_stop = Arc::clone(&stop_flag);
                 let live_ctx = dispatch_ctx.clone();
                 let live_task_id = task_id.clone();
@@ -2126,6 +2157,8 @@ impl LiliaDesktopApp {
                 let durable_stop = Arc::clone(&stop_flag);
                 let durable_ctx = dispatch_ctx.clone();
                 let durable_task_id = task_id.clone();
+                let mut subagent_live = turn_executor.subscribe_subagent_live();
+                let subagent_tracker = session_tracker.clone();
                 forwarder_handles.push(std::thread::spawn(move || {
                     let forward_durable = |envelopes: Vec<lilia_harness::AgentEventEnvelope>| {
                         for env in envelopes {
@@ -2191,12 +2224,39 @@ impl LiliaDesktopApp {
                                         .into(),
                                     );
                                 }
+                                AgentEvent::SubAgentStatus { status, .. } => {
+                                    durable_ctx.dispatch(
+                                        ConversationMsg::StreamStatusNote {
+                                            task_id: durable_task_id.clone(),
+                                            note: status.summary,
+                                        }
+                                        .into(),
+                                    );
+                                }
                                 _ => {}
                             }
                         }
                     };
+                    let drain_subagent_live = |rx: &mut lilia_harness::SubagentLiveSubscription| {
+                        while let Some(up) = rx.try_recv() {
+                            let matches = subagent_tracker
+                                .as_ref()
+                                .map(|t| t.matches_session(Some(&up.parent_session_id)))
+                                .unwrap_or(true);
+                            if matches && !up.node.summary.trim().is_empty() {
+                                durable_ctx.dispatch(
+                                    ConversationMsg::StreamStatusNote {
+                                        task_id: durable_task_id.clone(),
+                                        note: up.node.summary,
+                                    }
+                                    .into(),
+                                );
+                            }
+                        }
+                    };
                     while !durable_stop.load(Ordering::Acquire) {
-                        match durable.next_timeout(Duration::from_secs(1)) {
+                        drain_subagent_live(&mut subagent_live);
+                        match durable.next_timeout(Duration::from_millis(200)) {
                             Ok(Some(envelopes)) => {
                                 forward_durable(envelopes);
                                 while let Ok(Some(more)) = durable.next_timeout(Duration::ZERO) {
@@ -2207,6 +2267,7 @@ impl LiliaDesktopApp {
                             Err(_) => break,
                         }
                     }
+                    drain_subagent_live(&mut subagent_live);
                     while let Ok(Some(more)) = durable.next_timeout(Duration::ZERO) {
                         forward_durable(more);
                     }
@@ -2216,13 +2277,19 @@ impl LiliaDesktopApp {
             let term_stop = Arc::clone(&stop_flag);
             let term_ctx = dispatch_ctx.clone();
             let term_session_id = target_session_id.clone();
+            let term_tracker = session_tracker;
             forwarder_handles.push(std::thread::spawn(move || {
                 let forward_terminal = |chunk: LiveTerminalChunk| {
-                    if chunk
-                        .session_id
-                        .as_deref()
-                        .is_some_and(|sid| sid != term_session_id)
-                    {
+                    let matches = term_tracker
+                        .as_ref()
+                        .map(|t| t.matches_session(chunk.session_id.as_deref()))
+                        .unwrap_or_else(|| {
+                            !chunk
+                                .session_id
+                                .as_deref()
+                                .is_some_and(|sid| sid != term_session_id)
+                        });
+                    if !matches {
                         return;
                     }
                     if chunk.text.is_empty() {
@@ -2480,8 +2547,15 @@ impl LiliaDesktopApp {
                 task_id,
                 "正在重新生成...",
                 move |exec, tid| {
-                    let expanded_raw =
-                        expand_workspace_mentions(&trimmed_raw, workspace_root.as_deref());
+                    let expanded_raw = expand_prompt_mentions_with_mcp(
+                        &trimmed_raw,
+                        workspace_root.as_deref(),
+                        |server, uri| {
+                            exec.read_mcp_resource(server, uri)
+                                .map(|val| format_mcp_resource_value(&val))
+                                .map_err(|e| e.to_string())
+                        },
+                    );
                     let effective_prompt =
                         format_prompt_with_attachments(&expanded_raw, &attachments);
                     let prepared = exec.prepare_edit_session_with_parts(
@@ -2502,8 +2576,15 @@ impl LiliaDesktopApp {
                 task_id,
                 "正在连接模型...",
                 move |exec, tid| {
-                    let expanded_raw =
-                        expand_workspace_mentions(&trimmed_raw, workspace_root.as_deref());
+                    let expanded_raw = expand_prompt_mentions_with_mcp(
+                        &trimmed_raw,
+                        workspace_root.as_deref(),
+                        |server, uri| {
+                            exec.read_mcp_resource(server, uri)
+                                .map(|val| format_mcp_resource_value(&val))
+                                .map_err(|e| e.to_string())
+                        },
+                    );
                     let effective_prompt =
                         format_prompt_with_attachments(&expanded_raw, &attachments);
                     exec.run_task_prompt_with_parts(tid, &effective_prompt, parts)
@@ -3483,13 +3564,12 @@ impl LiliaDesktopApp {
             && !has_error
             && !self.pending_cli_prompts.is_empty()
             && self.harness_read().has_registered_provider()
+            && let Some(next_cli) = self.pending_cli_prompts.front().cloned()
         {
-            if let Some(next_cli) = self.pending_cli_prompts.front().cloned() {
-                if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
-                    dispatch_ctx.dispatch(ShellMsg::ApplyPendingCliPrompt(next_cli).into());
-                } else {
-                    let _ = self.apply_pending_cli_prompt(window_id, cx, None, &next_cli);
-                }
+            if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
+                dispatch_ctx.dispatch(ShellMsg::ApplyPendingCliPrompt(next_cli).into());
+            } else {
+                let _ = self.apply_pending_cli_prompt(window_id, cx, None, &next_cli);
             }
         }
         self.sync_breadcrumb(window_id, cx)?;
@@ -3510,7 +3590,32 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let task_id = store.shell().active_task_id().get_untracked();
-        if let Some(pid) = provider_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let cleaned_provider = provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let cleaned_model = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Ok(parsed_task) = TaskId::new(&task_id) {
+            let override_res = {
+                let guard = self.harness_read();
+                guard
+                    .set_task_provider_override(&parsed_task, cleaned_provider.as_deref())
+                    .and_then(|_| {
+                        guard.set_task_model_override(&parsed_task, cleaned_model.as_deref())
+                    })
+            };
+            if let Err(err) = override_res {
+                self.show_toast(store, "danger", err.to_string());
+                self.sync_window_toast(window_id, cx)?;
+                cx.flush_reactive()?;
+                return Ok(());
+            }
+        } else if let Some(pid) = cleaned_provider.as_deref() {
             let res = self.harness_read().set_default_provider_profile(pid);
             if let Err(err) = res {
                 self.show_toast(store, "danger", err.to_string());
@@ -3519,15 +3624,10 @@ impl LiliaDesktopApp {
                 return Ok(());
             }
         }
-        let cleaned_model = model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if let Ok(parsed_task) = TaskId::new(&task_id) {
-            self.harness_read()
-                .set_task_model_override(&parsed_task, cleaned_model.as_deref())?;
-        }
+        store
+            .conversation()
+            .task_provider_override()
+            .set(cleaned_provider);
         store
             .conversation()
             .task_model_override()
@@ -3619,12 +3719,12 @@ impl LiliaDesktopApp {
         conv.search_active_index().set(0);
         cx.flush_reactive()?;
         if let Some(session) = self.windows.get(&window_id)
-            && let Some(composer_node) = session
+            && let Some(search_node) = session
                 .targets
-                .mounted_node_id(cx.world(), crate::target_ids::COMPOSER_INPUT)
+                .mounted_node_id(cx.world(), crate::target_ids::CONVERSATION_SEARCH_INPUT)
         {
             let doc = session.document;
-            let _ = cx.focus_node(doc, composer_node);
+            let _ = cx.focus_node(doc, search_node);
         }
         Ok(())
     }
@@ -3643,12 +3743,12 @@ impl LiliaDesktopApp {
         conv.search_active_index().set(0);
         cx.flush_reactive()?;
         if let Some(session) = self.windows.get(&window_id)
-            && let Some(composer_node) = session
+            && let Some(search_node) = session
                 .targets
-                .mounted_node_id(cx.world(), crate::target_ids::COMPOSER_INPUT)
+                .mounted_node_id(cx.world(), crate::target_ids::CONVERSATION_SEARCH_INPUT)
         {
             let doc = session.document;
-            let _ = cx.focus_node(doc, composer_node);
+            let _ = cx.focus_node(doc, search_node);
         }
         Ok(())
     }
@@ -3670,12 +3770,12 @@ impl LiliaDesktopApp {
         conv.search_active_index().set(0);
         cx.flush_reactive()?;
         if let Some(session) = self.windows.get(&window_id)
-            && let Some(composer_node) = session
+            && let Some(search_node) = session
                 .targets
-                .mounted_node_id(cx.world(), crate::target_ids::COMPOSER_INPUT)
+                .mounted_node_id(cx.world(), crate::target_ids::CONVERSATION_SEARCH_INPUT)
         {
             let doc = session.document;
-            let _ = cx.focus_node(doc, composer_node);
+            let _ = cx.focus_node(doc, search_node);
         }
         Ok(())
     }
@@ -4858,10 +4958,10 @@ pub(crate) fn write_artifact_preview_file(
         .unwrap_or(0);
     let seq = PREVIEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let file_path = previews_dir.join(format!("preview-{ts}-{seq}.{ext}"));
-    let content = if ext == "svg" {
-        source.to_owned()
-    } else if source.to_ascii_lowercase().contains("<html")
-        || source.to_ascii_lowercase().contains("<!doctype")
+    let lower_source = source.to_ascii_lowercase();
+    let content = if ext == "svg"
+        || lower_source.contains("<html")
+        || lower_source.contains("<!doctype")
     {
         source.to_owned()
     } else {

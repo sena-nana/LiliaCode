@@ -1,8 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::process::Command;
+use std::io::Read;
 use std::time::Duration;
 
 pub const DEFAULT_GITHUB_RELEASES_API: &str =
@@ -436,153 +434,38 @@ fn parse_json(input: &str) -> Result<JsonValue, ()> {
 }
 
 fn default_http_get_json(url: &str) -> Result<String, String> {
-    if let Some(rest) = url.strip_prefix("http://") {
-        return plain_http_get(rest);
-    }
-    if !url.starts_with("https://") {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(format!("unsupported update check URL scheme: {url}"));
     }
-    // Use system `curl` for TLS HTTPS without pulling extra TLS crates into `lilia-platform`.
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "--silent",
-        "--show-error",
-        "--fail",
-        "--location",
-        "--connect-timeout",
-        "5",
-        "--max-time",
-        "8",
-        "-H",
-        "Accept: application/vnd.github+json",
-        "-H",
-        "User-Agent: LiliaCode-UpdateCheck/0.1",
-        url,
-    ]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(Duration::from_secs(8))
+        .user_agent("LiliaCode-UpdateCheck/0.1")
+        .build()
+        .map_err(|err| format!("failed to build update check client: {err}"))?;
+    let resp = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .map_err(|err| format!("update check request failed: {err}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP error: {status}"));
     }
-    let output = cmd
-        .output()
-        .map_err(|err| format!("failed to invoke curl for update check: {err}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "update check request failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    if output.stdout.len() > MAX_UPDATE_RESPONSE_BYTES {
+    let mut raw = Vec::new();
+    resp.take((MAX_UPDATE_RESPONSE_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|err| format!("failed reading HTTP response: {err}"))?;
+    if raw.len() > MAX_UPDATE_RESPONSE_BYTES {
         return Err("update check response exceeded 1 MiB cap".to_owned());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-fn plain_http_get(host_and_path: &str) -> Result<String, String> {
-    let (authority, path) = match host_and_path.split_once('/') {
-        Some((auth, p)) => (auth, format!("/{p}")),
-        None => (host_and_path, "/".to_owned()),
-    };
-    let addr_spec = if authority.contains(':') {
-        authority.to_owned()
-    } else {
-        format!("{authority}:80")
-    };
-    let sock_addr = addr_spec
-        .to_socket_addrs()
-        .map_err(|err| format!("failed resolving `{addr_spec}`: {err}"))?
-        .next()
-        .ok_or_else(|| format!("no address resolved for `{addr_spec}`"))?;
-    let mut stream = TcpStream::connect_timeout(&sock_addr, CONNECT_TIMEOUT)
-        .map_err(|err| format!("failed connecting to `{addr_spec}`: {err}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/vnd.github+json\r\nUser-Agent: LiliaCode-UpdateCheck/0.1\r\nConnection: close\r\n\r\n"
-    );
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|err| format!("failed sending HTTP request: {err}"))?;
-
-    let mut raw = Vec::new();
-    let mut chunk_buf = [0u8; 8192];
-    loop {
-        let n = stream
-            .read(&mut chunk_buf)
-            .map_err(|err| format!("failed reading HTTP response: {err}"))?;
-        if n == 0 {
-            break;
-        }
-        if raw.len() + n > MAX_UPDATE_RESPONSE_BYTES {
-            return Err("HTTP response exceeded 1 MiB limit".to_owned());
-        }
-        raw.extend_from_slice(&chunk_buf[..n]);
-    }
-
-    let head_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "invalid HTTP response framing".to_owned())?;
-    let head = std::str::from_utf8(&raw[..head_end])
-        .map_err(|_| "non-UTF8 HTTP response headers".to_owned())?;
-    let body_bytes = &raw[head_end + 4..];
-
-    let status_line = head.lines().next().unwrap_or("");
-    let status_code = status_line.split_whitespace().nth(1).unwrap_or("");
-    if status_code != "200" {
-        return Err(format!("HTTP error: {status_line}"));
-    }
-
-    let is_chunked = head.lines().any(|line| {
-        line.split_once(':').is_some_and(|(k, v)| {
-            k.trim().eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-        })
-    });
-
-    let decoded = if is_chunked {
-        decode_http_chunked_body(body_bytes)?
-    } else {
-        body_bytes.to_vec()
-    };
-
-    String::from_utf8(decoded).map_err(|_| "HTTP response body is not valid UTF-8".to_owned())
-}
-
-fn decode_http_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut cursor = 0usize;
-    loop {
-        let line_rel = raw[cursor..]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or_else(|| "invalid chunked encoding: missing chunk size CRLF".to_owned())?;
-        let size_line = std::str::from_utf8(&raw[cursor..cursor + line_rel])
-            .map_err(|_| "invalid chunked encoding: non-UTF8 size".to_owned())?;
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| format!("invalid chunked size `{hex_part}`"))?;
-        cursor += line_rel + 2;
-        if chunk_len == 0 {
-            break;
-        }
-        if cursor + chunk_len + 2 > raw.len() {
-            return Err("invalid chunked encoding: truncated chunk payload".to_owned());
-        }
-        out.extend_from_slice(&raw[cursor..cursor + chunk_len]);
-        if &raw[cursor + chunk_len..cursor + chunk_len + 2] != b"\r\n" {
-            return Err("invalid chunked encoding: missing chunk trailer CRLF".to_owned());
-        }
-        cursor += chunk_len + 2;
-    }
-    Ok(out)
+    String::from_utf8(raw).map_err(|_| "HTTP response body is not valid UTF-8".to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::net::TcpListener;
 
     #[test]

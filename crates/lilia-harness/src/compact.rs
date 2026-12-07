@@ -286,24 +286,31 @@ pub fn build_deterministic_summary(messages: &[AgentMessage], max_chars: usize) 
 
     for msg in messages {
         let trimmed = msg.content.trim();
-        if trimmed.is_empty() && msg.role != AgentRole::Tool {
+        let parts_desc = summarize_message_parts(&msg.parts);
+        if trimmed.is_empty() && parts_desc.is_none() && msg.role != AgentRole::Tool {
             continue;
         }
+        let body = match (trimmed.is_empty(), parts_desc.as_deref()) {
+            (false, Some(p)) => format!("{trimmed} [{p}]"),
+            (false, None) => trimmed.to_owned(),
+            (true, Some(p)) => format!("[{p}]"),
+            (true, None) => String::new(),
+        };
         match msg.role {
             AgentRole::System => {
                 if msg.name.as_deref() == Some(COMPACTION_MESSAGE_NAME) {
-                    lines.push(format!("Prior Summary: {}", condense_line(trimmed, 320)));
+                    lines.push(format!("Prior Summary: {}", condense_line(&body, 320)));
                 }
             }
             AgentRole::User => {
                 turn_num += 1;
                 lines.push(format!(
                     "- Turn {turn_num} User: {}",
-                    condense_line(trimmed, 220)
+                    condense_line(&body, 220)
                 ));
             }
             AgentRole::Assistant => {
-                lines.push(format!("  Assistant: {}", condense_line(trimmed, 160)));
+                lines.push(format!("  Assistant: {}", condense_line(&body, 160)));
             }
             AgentRole::Tool => {
                 if let Some(name) = msg.name.as_deref()
@@ -358,7 +365,8 @@ pub fn build_model_compaction_prompt_bounded(
             AgentRole::Tool => "Tool",
         };
         let snippet = condense_line(msg.content.trim(), 600);
-        if !snippet.is_empty() {
+        let parts_desc = summarize_message_parts(&msg.parts);
+        if !snippet.is_empty() || parts_desc.is_some() {
             let mut line = String::from(role);
             if let Some(name) = msg.name.as_deref() {
                 line.push('(');
@@ -367,6 +375,14 @@ pub fn build_model_compaction_prompt_bounded(
             }
             line.push_str(": ");
             line.push_str(&snippet);
+            if let Some(p) = parts_desc {
+                if !snippet.is_empty() {
+                    line.push(' ');
+                }
+                line.push('[');
+                line.push_str(&p);
+                line.push(']');
+            }
             rendered_lines.push(line);
         }
     }
@@ -530,8 +546,17 @@ pub fn estimate_messages_tokens(messages: &[AgentMessage]) -> u64 {
                     mutsuki_agent_contracts::AgentContentPart::Document { size_bytes, .. } => {
                         size_bytes.unwrap_or(0).min(128 * 1024).div_ceil(4)
                     }
-                    mutsuki_agent_contracts::AgentContentPart::Image { .. }
-                    | mutsuki_agent_contracts::AgentContentPart::Audio { .. }
+                    mutsuki_agent_contracts::AgentContentPart::Image { width, height, .. } => {
+                        match (width, height) {
+                            (Some(w), Some(h)) if *w > 0 && *h > 0 => {
+                                let tiles = ((*w as u64).div_ceil(512) * (*h as u64).div_ceil(512))
+                                    .max(1);
+                                tiles.saturating_mul(170).saturating_add(85).clamp(256, 2_048)
+                            }
+                            _ => 512,
+                        }
+                    }
+                    mutsuki_agent_contracts::AgentContentPart::Audio { .. }
                     | mutsuki_agent_contracts::AgentContentPart::RemoteUrl { .. } => 256,
                 })
                 .sum();
@@ -547,6 +572,41 @@ pub fn estimate_messages_tokens(messages: &[AgentMessage]) -> u64 {
                 .saturating_add(4)
         })
         .sum()
+}
+
+fn summarize_message_parts(
+    parts: &[mutsuki_agent_contracts::AgentContentPart],
+) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
+    let labels: Vec<String> = parts
+        .iter()
+        .map(|part| match part {
+            mutsuki_agent_contracts::AgentContentPart::Image { mime_type, .. } => {
+                format!("image:{mime_type}")
+            }
+            mutsuki_agent_contracts::AgentContentPart::Document {
+                filename,
+                mime_type,
+                ..
+            } => format!(
+                "doc:{}:{}",
+                filename.as_deref().unwrap_or("file"),
+                mime_type
+            ),
+            mutsuki_agent_contracts::AgentContentPart::Audio { mime_type, .. } => {
+                format!("audio:{mime_type}")
+            }
+            mutsuki_agent_contracts::AgentContentPart::RemoteUrl { url, .. } => {
+                format!("url:{}", condense_line(url, 48))
+            }
+            mutsuki_agent_contracts::AgentContentPart::Text { text } => {
+                format!("text:{}", condense_line(text, 48))
+            }
+        })
+        .collect();
+    Some(format!("attachments: {}", labels.join(", ")))
 }
 
 fn condense_line(text: &str, max_chars: usize) -> String {

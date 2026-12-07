@@ -60,13 +60,14 @@ fn validate_cron_timezone_error(raw: &str) -> Option<&'static str> {
         return None;
     }
     let bytes = trimmed.as_bytes();
-    if bytes.len() == 6 && matches!(bytes[0], b'+' | b'-') && bytes[3] == b':' {
-        if let (Ok(h), Ok(m)) = (trimmed[1..3].parse::<u8>(), trimmed[4..6].parse::<u8>())
-            && h <= 14
-            && m < 60
-        {
-            return None;
-        }
+    if bytes.len() == 6
+        && matches!(bytes[0], b'+' | b'-')
+        && bytes[3] == b':'
+        && let (Ok(h), Ok(m)) = (trimmed[1..3].parse::<u8>(), trimmed[4..6].parse::<u8>())
+        && h <= 14
+        && m < 60
+    {
+        return None;
     }
     Some("时区格式无效，请输入 local、UTC 或 ±HH:MM（如 +08:00）")
 }

@@ -20,7 +20,7 @@ use crate::tools::{
     TOOL_GET_PROMPT, TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE,
     builtin_tool_descriptors, descriptor_for_mcp_tool, parse_mcp_tool_name, tool_side_effect,
 };
-use crate::transport::ElicitationCallback;
+use crate::transport::{ElicitationCallback, ToolsChangedCallback};
 
 const DEFAULT_STDERR_TAIL_LINES: usize = 50;
 const MAX_MANAGER_ELICITATIONS: usize = 256;
@@ -67,6 +67,7 @@ pub struct McpManager {
     last_stderr_tails: Mutex<BTreeMap<String, Vec<String>>>,
     elicitations: Arc<Mutex<VecDeque<McpElicitationRequest>>>,
     elicitation_callback: Arc<Mutex<Option<ElicitationCallback>>>,
+    tools_changed_callback: Arc<Mutex<Option<ToolsChangedCallback>>>,
 }
 
 impl McpManager {
@@ -86,6 +87,13 @@ impl McpManager {
             last_stderr_tails: Mutex::new(BTreeMap::new()),
             elicitations: Arc::new(Mutex::new(VecDeque::new())),
             elicitation_callback: Arc::new(Mutex::new(None)),
+            tools_changed_callback: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn set_tools_changed_callback(&self, cb: ToolsChangedCallback) {
+        if let Ok(mut guard) = self.tools_changed_callback.lock() {
+            *guard = Some(cb);
         }
     }
 
@@ -166,6 +174,36 @@ impl McpManager {
     }
 
     pub fn remove_server(&self, scope: McpConfigScope, name: &str) -> Result<bool, McpError> {
+        let trimmed = name.trim();
+        if let Ok(list) = self.config_store().load_scope(scope)
+            && let Some(existing) = list.into_iter().find(|s| s.name == trimmed)
+        {
+            if let crate::config::McpTransportConfig::Http {
+                auth_credential_key: Some(key),
+                ..
+            } = existing.transport
+            {
+                let _ = crate::config::delete_server_auth_token(&key);
+            }
+            if let Some(oauth) = existing.oauth {
+                if let Some(key) = oauth
+                    .token_credential_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = crate::config::delete_oauth_tokens(key);
+                }
+                if let Some(key) = oauth
+                    .refresh_credential_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = crate::config::delete_server_auth_token(key);
+                }
+            }
+        }
         let removed = self.config_store().remove_server(scope, name)?;
         if removed {
             let _ = self.disconnect_server(name);
@@ -233,6 +271,7 @@ impl McpManager {
             let server_name_tools = config.name.clone();
             let client_weak = Arc::downgrade(&client);
             let conns_ref = Arc::clone(&self.connections);
+            let tools_cb_slot = Arc::clone(&self.tools_changed_callback);
             client.set_tools_changed_callback(Arc::new(move || {
                 let Some(client_arc) = client_weak.upgrade() else {
                     return;
@@ -242,16 +281,36 @@ impl McpManager {
                 }
                 let server = server_name_tools.clone();
                 let conns = Arc::clone(&conns_ref);
+                let cb_slot = Arc::clone(&tools_cb_slot);
                 let _ = std::thread::Builder::new()
                     .name(format!("mcp-tools-refresh-{server}"))
                     .spawn(move || {
                         let _ = client_arc.take_tools_list_changed();
-                        if let Ok(tools) = client_arc.list_tools()
-                            && let Ok(mut guard) = conns.lock()
-                            && let Some(entry) = guard.get_mut(&server)
-                            && Arc::ptr_eq(&entry.client, &client_arc)
+                        let updated = if let Ok(tools) = client_arc.list_tools() {
+                            let resources = client_arc.list_resources().ok();
+                            let prompts = client_arc.list_prompts().ok();
+                            let mut changed = false;
+                            if let Ok(mut guard) = conns.lock()
+                                && let Some(entry) = guard.get_mut(&server)
+                                && Arc::ptr_eq(&entry.client, &client_arc)
+                            {
+                                entry.tools = tools;
+                                if let Some(res) = resources {
+                                    entry.resources = res;
+                                }
+                                if let Some(prm) = prompts {
+                                    entry.prompts = prm;
+                                }
+                                changed = true;
+                            }
+                            changed
+                        } else {
+                            false
+                        };
+                        if updated
+                            && let Some(cb) = cb_slot.lock().ok().and_then(|g| g.clone())
                         {
-                            entry.tools = tools;
+                            cb();
                         }
                     });
             }));

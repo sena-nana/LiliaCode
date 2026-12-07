@@ -229,13 +229,20 @@ fn validate_exec_inputs(
             path: request.program.clone(),
         }));
     }
-    // Relative paths with subdirectories (other than bare executable names) must stay inside sandbox.
-    if !prog_path.is_absolute()
-        && (trimmed_prog.contains('/') || trimmed_prog.contains('\\'))
-        && !trimmed_prog.starts_with("./")
-        && !trimmed_prog.starts_with(".\\")
-    {
-        let _ = sandbox.resolve_existing(trimmed_prog)?;
+    // Relative paths with subdirectories (including `./...`) must stay inside the workspace sandbox.
+    if !prog_path.is_absolute() && (trimmed_prog.contains('/') || trimmed_prog.contains('\\')) {
+        let mut resolved = sandbox.resolve_existing(trimmed_prog);
+        #[cfg(windows)]
+        if resolved.is_err() && prog_path.extension().is_none() {
+            for ext in ["exe", "cmd", "bat", "com"] {
+                let candidate = format!("{trimmed_prog}.{ext}");
+                if let Ok(path) = sandbox.resolve_existing(&candidate) {
+                    resolved = Ok(path);
+                    break;
+                }
+            }
+        }
+        resolved?;
     }
     for (idx, arg) in request.args.iter().enumerate() {
         if arg.contains('\0') {
@@ -667,18 +674,17 @@ fn build_exec_command(
     #[cfg(windows)]
     {
         if let Some(shim_target) = resolve_windows_cmd_shim(program, cwd, env) {
-            if shim_target.contains('&')
-                || shim_target.contains('|')
-                || shim_target.contains('<')
-                || shim_target.contains('>')
-                || shim_target.contains('^')
-                || shim_target.contains('\r')
-                || shim_target.contains('\n')
-                || shim_target.contains('\0')
-            {
+            if has_unsafe_cmd_metachars(&shim_target) {
                 return Err(TerminalError::InvalidInput(
                     "Windows batch shim path contains unsafe shell metacharacters".into(),
                 ));
+            }
+            for (idx, arg) in args.iter().enumerate() {
+                if has_unsafe_cmd_metachars(arg) {
+                    return Err(TerminalError::InvalidInput(format!(
+                        "args[{idx}] contains unsafe cmd.exe shell metacharacters for batch shim execution"
+                    )));
+                }
             }
             let comspec = env
                 .iter()
@@ -698,6 +704,16 @@ fn build_exec_command(
     let mut cmd = Command::new(program);
     cmd.args(args);
     Ok(cmd)
+}
+
+#[cfg(windows)]
+fn has_unsafe_cmd_metachars(value: &str) -> bool {
+    value.chars().any(|ch| {
+        matches!(
+            ch,
+            '&' | '|' | '<' | '>' | '^' | '%' | '!' | '\r' | '\n' | '\0'
+        )
+    })
 }
 
 #[cfg(windows)]

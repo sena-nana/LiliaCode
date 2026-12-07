@@ -28,6 +28,8 @@ pub struct WorkspaceCheckpointSummary {
     pub session_id: String,
     pub created_at_unix_ms: u64,
     pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncated_files: Vec<String>,
 }
 
 /// Outcome of restoring a workspace to its pre-turn checkpoint state.
@@ -40,6 +42,13 @@ pub struct CheckpointRestoreResult {
     pub reverted_turns: Vec<String>,
     #[serde(default)]
     pub affected_files: Vec<String>,
+}
+
+/// Pre-execution workspace snapshot used to capture file mutations caused by `terminal.exec`.
+#[derive(Clone, Debug, Default)]
+pub struct WorkspaceExecSnapshot {
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub truncated_files: Vec<String>,
 }
 
 /// Planned per-file action when previewing a checkpoint restore.
@@ -101,7 +110,14 @@ struct TurnCheckpointManifest {
     #[serde(default)]
     sequence: u64,
     files: BTreeMap<String, PreTurnFileState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    truncated_files: Vec<String>,
 }
+
+const REDO_MANIFEST_FILE_NAME: &str = "redo.json";
+const REDO_BLOBS_DIR_NAME: &str = "redo_blobs";
+const MAX_EXEC_SNAPSHOT_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_EXEC_SNAPSHOT_FILES: usize = 4096;
 
 /// Durable code-level workspace checkpoint store persisted under
 /// `$LILIA_HOME/checkpoints/<session_id>/<turn_id>/manifest.json` + content blobs.
@@ -319,6 +335,7 @@ impl WorkspaceCheckpointStore {
                 created_at_unix_ms: now_unix_ms(),
                 sequence: CHECKPOINT_MANIFEST_SEQ.fetch_add(1, Ordering::Relaxed),
                 files: BTreeMap::new(),
+                truncated_files: Vec::new(),
             },
         };
 
@@ -385,12 +402,13 @@ impl WorkspaceCheckpointStore {
         let manifests = self.load_sorted_session_manifests(session_id)?;
         Ok(manifests
             .into_iter()
-            .filter(|manifest| !manifest.files.is_empty())
+            .filter(|manifest| !manifest.files.is_empty() || !manifest.truncated_files.is_empty())
             .map(|manifest| WorkspaceCheckpointSummary {
                 turn_id: manifest.turn_id,
                 session_id: manifest.session_id,
                 created_at_unix_ms: manifest.created_at_unix_ms,
                 files: manifest.files.keys().cloned().collect(),
+                truncated_files: manifest.truncated_files,
             })
             .collect())
     }
@@ -483,12 +501,38 @@ impl WorkspaceCheckpointStore {
         turn_id: &str,
         lsp_manager: Option<&LspManager>,
     ) -> Result<CheckpointRestoreResult, HarnessError> {
+        self.restore_checkpoint_files(sandbox, session_id, turn_id, None, lsp_manager)
+    }
+
+    /// Restores either all affected files (`only_paths == None`) or a specific subset of files
+    /// (`only_paths == Some(...)`) back to their state prior to `turn_id`, saving a forward Redo
+    /// snapshot before mutating the workspace.
+    pub fn restore_checkpoint_files(
+        &self,
+        sandbox: &WorkspaceSandbox,
+        session_id: &str,
+        turn_id: &str,
+        only_paths: Option<&[String]>,
+        lsp_manager: Option<&LspManager>,
+    ) -> Result<CheckpointRestoreResult, HarnessError> {
         let session_id = validate_id("session_id", session_id)?;
         let turn_id = validate_id("turn_id", turn_id)?;
         let _guard = self.lock_io()?;
 
-        let (reverted_turns, plan, dir_removals) =
+        let (reverted_turns, mut plan, mut dir_removals) =
             self.build_cascading_restore_plan(sandbox, session_id, turn_id)?;
+
+        if let Some(filter_paths) = only_paths {
+            let allow: BTreeSet<String> = filter_paths
+                .iter()
+                .map(|p| p.trim().replace('\\', "/"))
+                .filter(|p| !p.is_empty())
+                .collect();
+            plan.retain(|rel, _| allow.contains(&rel.replace('\\', "/")));
+            dir_removals.retain(|rel| allow.contains(&rel.replace('\\', "/")));
+        }
+
+        self.save_redo_snapshot_locked(sandbox, session_id, turn_id, &plan)?;
 
         // Phase 2: Execute validated net restores atomically within the sandbox jail.
         let mut restored_files = Vec::new();
@@ -571,6 +615,274 @@ impl WorkspaceCheckpointStore {
             reverted_turns,
             affected_files: affected_set.into_iter().collect(),
         })
+    }
+
+    /// Re-applies the workspace state captured immediately prior to the most recent checkpoint restore.
+    pub fn redo_last_restore(
+        &self,
+        sandbox: &WorkspaceSandbox,
+        session_id: &str,
+        lsp_manager: Option<&LspManager>,
+    ) -> Result<CheckpointRestoreResult, HarnessError> {
+        let session_id = validate_id("session_id", session_id)?;
+        let _guard = self.lock_io()?;
+        let session_dir = self.session_dir(session_id)?;
+        let redo_path = session_dir.join(REDO_MANIFEST_FILE_NAME);
+        let bytes = fs::read(&redo_path).map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                HarnessError::Agent(format!("no redo snapshot available for session `{session_id}`"))
+            } else {
+                HarnessError::Io(err)
+            }
+        })?;
+        let manifest: TurnCheckpointManifest = serde_json::from_slice(&bytes)?;
+        let mut restored_files = Vec::new();
+        let mut removed_files = Vec::new();
+        let mut affected_set = BTreeSet::new();
+        for (rel_path, state) in &manifest.files {
+            validate_checkpoint_rel_path(rel_path)?;
+            match state {
+                PreTurnFileState::Existed { bytes_blob, .. } => {
+                    let blob_name = bytes_blob
+                        .strip_prefix(&format!("{REDO_BLOBS_DIR_NAME}/"))
+                        .unwrap_or(bytes_blob);
+                    let blob_path = session_dir.join(REDO_BLOBS_DIR_NAME).join(blob_name);
+                    let file_bytes = fs::read(&blob_path)?;
+                    let written = sandbox
+                        .write_atomic(rel_path, &file_bytes)
+                        .map_err(|err| HarnessError::Agent(err.to_string()))?;
+                    if let Some(lsp) = lsp_manager
+                        && lsp.has_active_client_for_path(sandbox, &written.path)
+                    {
+                        let _ = lsp.notify_document_saved(sandbox, &written.path);
+                    }
+                    affected_set.insert(written.path.clone());
+                    restored_files.push(written.path);
+                }
+                PreTurnFileState::DidNotExist => {
+                    let target = sandbox
+                        .resolve_for_write(rel_path)
+                        .map_err(|err| HarnessError::Agent(err.to_string()))?;
+                    if let Ok(meta) = fs::symlink_metadata(&target)
+                        && !meta.file_type().is_symlink()
+                        && meta.is_file()
+                    {
+                        fs::remove_file(&target)?;
+                        affected_set.insert(rel_path.clone());
+                        removed_files.push(rel_path.clone());
+                    }
+                }
+                PreTurnFileState::ExistedDir | PreTurnFileState::DidNotExistDir => {}
+            }
+        }
+        let _ = fs::remove_file(&redo_path);
+        let _ = fs::remove_dir_all(session_dir.join(REDO_BLOBS_DIR_NAME));
+        Ok(CheckpointRestoreResult {
+            turn_id: manifest.turn_id,
+            restored_files,
+            removed_files,
+            reverted_turns: Vec::new(),
+            affected_files: affected_set.into_iter().collect(),
+        })
+    }
+
+    pub fn record_truncated_paths(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        truncated: &[String],
+    ) -> Result<(), HarnessError> {
+        if truncated.is_empty() {
+            return Ok(());
+        }
+        let session_id = validate_id("session_id", session_id)?;
+        let turn_id = validate_id("turn_id", turn_id)?;
+        let _guard = self.lock_io()?;
+        let turn_dir = self.turn_dir(session_id, turn_id)?;
+        fs::create_dir_all(&turn_dir)?;
+        let mut manifest = read_manifest_if_exists(&turn_dir)?.unwrap_or(TurnCheckpointManifest {
+            version: MANIFEST_VERSION,
+            session_id: session_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            created_at_unix_ms: now_unix_ms(),
+            sequence: CHECKPOINT_MANIFEST_SEQ.fetch_add(1, Ordering::Relaxed),
+            files: BTreeMap::new(),
+            truncated_files: Vec::new(),
+        });
+        for item in truncated {
+            if !manifest.truncated_files.contains(item) {
+                manifest.truncated_files.push(item.clone());
+            }
+        }
+        let encoded = serde_json::to_vec_pretty(&manifest)?;
+        write_file_atomic(&turn_dir.join(MANIFEST_FILE_NAME), &encoded)?;
+        Ok(())
+    }
+
+    /// Captures a bounded snapshot of workspace files before `terminal.exec` runs.
+    pub fn capture_workspace_exec_snapshot(sandbox: &WorkspaceSandbox) -> WorkspaceExecSnapshot {
+        let mut out = WorkspaceExecSnapshot::default();
+        let mut stack = vec![sandbox.root().to_path_buf()];
+        let mut total_bytes = 0usize;
+        while let Some(dir) = stack.pop() {
+            if out.files.len() >= MAX_EXEC_SNAPSHOT_FILES {
+                break;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if out.files.len() >= MAX_EXEC_SNAPSHOT_FILES {
+                    out.truncated_files
+                        .push("workspace_exec_snapshot:max_files_limit".to_owned());
+                    break;
+                }
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if matches!(
+                    name.as_str(),
+                    ".git" | "target" | "node_modules" | ".lilia" | "agent-debug-runs"
+                ) {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if meta.is_file()
+                    && let Ok(rel) = sandbox.relative_path(&path)
+                    && validate_checkpoint_rel_path(&rel).is_ok()
+                {
+                    if meta.len() > MAX_CHECKPOINT_FILE_BYTES
+                        || total_bytes.saturating_add(meta.len() as usize)
+                            > MAX_EXEC_SNAPSHOT_TOTAL_BYTES
+                    {
+                        out.truncated_files.push(rel);
+                        continue;
+                    }
+                    if let Ok(bytes) = fs::read(&path) {
+                        total_bytes = total_bytes.saturating_add(bytes.len());
+                        out.files.insert(rel, bytes);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Diffs post-execution workspace state against `pre` and records first-touch snapshots for
+    /// any modified, created, or deleted files during `terminal.exec`.
+    pub fn commit_terminal_exec_delta(
+        &self,
+        sandbox: &WorkspaceSandbox,
+        session_id: &str,
+        turn_id: &str,
+        pre: &WorkspaceExecSnapshot,
+    ) -> Result<(), HarnessError> {
+        let post = Self::capture_workspace_exec_snapshot(sandbox);
+        for (rel, pre_bytes) in &pre.files {
+            if self.has_file_entry(session_id, turn_id, rel).unwrap_or(false) {
+                continue;
+            }
+            let changed = match post.files.get(rel) {
+                Some(post_bytes) => post_bytes != pre_bytes,
+                None => !sandbox.root().join(rel).exists(),
+            };
+            if changed {
+                let sha256 = sha256_hex(pre_bytes);
+                let _ = self.record_staged_snapshot(
+                    session_id,
+                    turn_id,
+                    StagedFileSnapshot {
+                        rel_path: rel.clone(),
+                        pre_state: StagedPreState::Existed {
+                            bytes: pre_bytes.clone(),
+                            sha256,
+                        },
+                    },
+                );
+            }
+        }
+        for rel in post.files.keys() {
+            if !pre.files.contains_key(rel)
+                && !pre.truncated_files.contains(rel)
+                && !self.has_file_entry(session_id, turn_id, rel).unwrap_or(false)
+            {
+                let _ = self.record_staged_snapshot(
+                    session_id,
+                    turn_id,
+                    StagedFileSnapshot {
+                        rel_path: rel.clone(),
+                        pre_state: StagedPreState::DidNotExist,
+                    },
+                );
+            }
+        }
+        let mut combined_truncated = pre.truncated_files.clone();
+        for item in post.truncated_files {
+            if !combined_truncated.contains(&item) {
+                combined_truncated.push(item);
+            }
+        }
+        self.record_truncated_paths(session_id, turn_id, &combined_truncated)
+    }
+
+    fn save_redo_snapshot_locked(
+        &self,
+        sandbox: &WorkspaceSandbox,
+        session_id: &str,
+        turn_id: &str,
+        plan: &BTreeMap<String, Option<Vec<u8>>>,
+    ) -> Result<(), HarnessError> {
+        let session_dir = self.session_dir(session_id)?;
+        let redo_blobs_dir = session_dir.join(REDO_BLOBS_DIR_NAME);
+        let _ = fs::remove_dir_all(&redo_blobs_dir);
+        fs::create_dir_all(&redo_blobs_dir)?;
+        let mut files = BTreeMap::new();
+        for rel_path in plan.keys() {
+            let current_path = sandbox.root().join(rel_path);
+            match fs::symlink_metadata(&current_path) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                    if meta.len() <= MAX_CHECKPOINT_FILE_BYTES
+                        && let Ok(bytes) = fs::read(&current_path)
+                    {
+                        let sha256 = sha256_hex(&bytes);
+                        let blob_name = format!("{sha256}.bin");
+                        let blob_path = redo_blobs_dir.join(&blob_name);
+                        if !blob_path.exists() {
+                            write_file_atomic(&blob_path, &bytes)?;
+                        }
+                        files.insert(
+                            rel_path.clone(),
+                            PreTurnFileState::Existed {
+                                bytes_blob: format!("{REDO_BLOBS_DIR_NAME}/{blob_name}"),
+                                sha256,
+                            },
+                        );
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    files.insert(rel_path.clone(), PreTurnFileState::DidNotExist);
+                }
+                _ => {}
+            }
+        }
+        let manifest = TurnCheckpointManifest {
+            version: MANIFEST_VERSION,
+            session_id: session_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            created_at_unix_ms: now_unix_ms(),
+            sequence: CHECKPOINT_MANIFEST_SEQ.fetch_add(1, Ordering::Relaxed),
+            files,
+            truncated_files: Vec::new(),
+        };
+        let encoded = serde_json::to_vec_pretty(&manifest)?;
+        write_file_atomic(&session_dir.join(REDO_MANIFEST_FILE_NAME), &encoded)?;
+        Ok(())
     }
 
     fn load_sorted_session_manifests(
@@ -1217,6 +1529,7 @@ mod tests {
             created_at_unix_ms: 1,
             sequence: 1,
             files,
+            truncated_files: Vec::new(),
         };
         fs::write(
             turn_dir.join(MANIFEST_FILE_NAME),
@@ -1279,5 +1592,60 @@ mod tests {
             "base\n"
         );
         assert!(!workspace.path().join("b.txt").exists());
+    }
+
+    #[test]
+    fn terminal_exec_delta_subset_restore_and_redo_work() {
+        let home = tempfile::tempdir().expect("temp home");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let sandbox = WorkspaceSandbox::new(workspace.path()).expect("sandbox");
+        let store = WorkspaceCheckpointStore::from_lilia_home(home.path());
+
+        sandbox.write_atomic("keep.txt", b"v1\n").expect("seed keep");
+        sandbox.write_atomic("edit.txt", b"v1\n").expect("seed edit");
+
+        let pre_snap = WorkspaceCheckpointStore::capture_workspace_exec_snapshot(&sandbox);
+        sandbox.write_atomic("edit.txt", b"v2\n").expect("mutate edit");
+        sandbox
+            .write_atomic("keep.txt", b"v2\n")
+            .expect("mutate keep");
+        sandbox
+            .write_atomic("created.txt", b"new\n")
+            .expect("create file");
+        store
+            .commit_terminal_exec_delta(&sandbox, "sess-exec", "turn-exec", &pre_snap)
+            .expect("commit delta");
+
+        // Partial restore only reverts edit.txt & created.txt, leaving keep.txt untouched.
+        let subset = vec!["edit.txt".to_owned(), "created.txt".to_owned()];
+        let restored = store
+            .restore_checkpoint_files(&sandbox, "sess-exec", "turn-exec", Some(&subset), None)
+            .expect("subset restore");
+        assert_eq!(restored.restored_files, vec!["edit.txt"]);
+        assert_eq!(restored.removed_files, vec!["created.txt"]);
+        assert_eq!(
+            fs::read_to_string(workspace.path().join("edit.txt")).unwrap(),
+            "v1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.path().join("keep.txt")).unwrap(),
+            "v2\n"
+        );
+        assert!(!workspace.path().join("created.txt").exists());
+
+        // Redo brings back v2 on edit.txt and recreates created.txt!
+        let redone = store
+            .redo_last_restore(&sandbox, "sess-exec", None)
+            .expect("redo");
+        assert!(redone.restored_files.contains(&"edit.txt".to_owned()));
+        assert!(redone.restored_files.contains(&"created.txt".to_owned()));
+        assert_eq!(
+            fs::read_to_string(workspace.path().join("edit.txt")).unwrap(),
+            "v2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.path().join("created.txt")).unwrap(),
+            "new\n"
+        );
     }
 }

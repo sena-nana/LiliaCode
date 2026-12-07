@@ -97,7 +97,14 @@ pub fn prepare_file_attachment(
 
     let header = read_header_magic_bytes(source_path)?;
     let mut mime_type = detect_mime_type_from_header(source_path, &header).to_owned();
-    let stored_size_bytes = if is_text_attachment_mime(&mime_type) {
+    let office_kind = detect_office_extension(source_path);
+    let stored_size_bytes = if let Some(kind) = office_kind {
+        let extracted = extract_office_document_text(source_path, kind, MAX_INLINE_TEXT_ATTACHMENT_BYTES)?;
+        let bytes = extracted.as_bytes();
+        fs::write(&stored_path, bytes)?;
+        mime_type = String::from("text/plain");
+        bytes.len() as u64
+    } else if is_text_attachment_mime(&mime_type) {
         let (override_mime, written_bytes) =
             normalize_and_store_text_attachment(source_path, &stored_path, size_bytes)?;
         if let Some(m) = override_mime {
@@ -114,7 +121,8 @@ pub fn prepare_file_attachment(
         "image/png" | "image/jpeg" | "image/gif" | "image/webp"
     );
     let (width, height) = if is_image {
-        detect_image_dimensions_from_header(&header)
+        detect_image_dimensions_from_file(source_path)
+            .or_else(|| detect_image_dimensions_from_header(&header))
             .map_or((None, None), |(w, h)| (Some(w), Some(h)))
     } else {
         (None, None)
@@ -194,6 +202,16 @@ pub fn attachments_to_content_parts(
             let size_bytes = item.size_bytes();
             let mime_type = item.mime_type().to_owned();
             let is_image = item.is_image() && mime_type != "image/svg+xml";
+            if !att.path.is_empty() && !Path::new(&att.path).exists() {
+                return AgentContentPart::Text {
+                    text: format!(
+                        "[Missing attachment `{}` ({}, {}); original file was removed]",
+                        att.name,
+                        mime_type,
+                        format_attachment_size(size_bytes)
+                    ),
+                };
+            }
             if !is_image && !is_supported_document_mime(&mime_type) {
                 return AgentContentPart::Text {
                     text: format!(
@@ -454,6 +472,29 @@ pub fn detect_mime_type_from_header(path: &Path, header: &[u8]) -> &'static str 
         return "application/pdf";
     }
 
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        file_name.as_str(),
+        "makefile"
+            | "gnumakefile"
+            | "dockerfile"
+            | "rakefile"
+            | "gemfile"
+            | "cmakelists.txt"
+            | ".gitignore"
+            | ".gitattributes"
+            | ".editorconfig"
+            | ".dockerignore"
+            | "cargo.lock"
+    ) || file_name.starts_with(".env")
+    {
+        return "text/plain";
+    }
+
     match path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -466,15 +507,177 @@ pub fn detect_mime_type_from_header(path: &Path, header: &[u8]) -> &'static str 
         Some("webp") => "image/webp",
         Some("svg") => "text/plain",
         Some("pdf") => "application/pdf",
-        Some("json") => "application/json",
-        Some("md" | "markdown") => "text/markdown",
+        Some("json" | "jsonl" | "jsonc") => "application/json",
+        Some("md" | "markdown" | "mdx") => "text/markdown",
         Some(
-            "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "kt" | "c" | "cpp" | "h"
-            | "hpp" | "toml" | "yaml" | "yml" | "xml" | "html" | "css" | "sh" | "ps1" | "sql"
-            | "txt" | "csv" | "log",
+            "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "pyi" | "go" | "java"
+            | "kt" | "kts" | "c" | "cpp" | "cc" | "cxx" | "h" | "hpp" | "hh" | "cs" | "fs"
+            | "rb" | "php" | "swift" | "lua" | "zig" | "dart" | "r" | "scala" | "clj"
+            | "ex" | "exs" | "erl" | "hs" | "ml" | "vue" | "svelte" | "astro" | "toml"
+            | "yaml" | "yml" | "xml" | "html" | "htm" | "css" | "scss" | "sass" | "less"
+            | "sh" | "bash" | "zsh" | "fish" | "ps1" | "psm1" | "bat" | "cmd" | "sql"
+            | "proto" | "graphql" | "gql" | "env" | "ini" | "cfg" | "conf" | "properties"
+            | "tf" | "tfvars" | "hcl" | "nix" | "gradle" | "cmake" | "diff" | "patch"
+            | "txt" | "csv" | "tsv" | "log" | "lock",
         ) => "text/plain",
+        _ if is_likely_utf8_text(header) => "text/plain",
         _ => "application/octet-stream",
     }
+}
+
+fn is_likely_utf8_text(sample: &[u8]) -> bool {
+    if sample.is_empty() || sample.contains(&0) {
+        return false;
+    }
+    let valid_len = match std::str::from_utf8(sample) {
+        Ok(_) => sample.len(),
+        Err(err) => {
+            // Allow trailing incomplete multibyte UTF-8 sequence at sniff boundary.
+            if err.error_len().is_some() {
+                return false;
+            }
+            err.valid_up_to()
+        }
+    };
+    let text = match std::str::from_utf8(&sample[..valid_len]) {
+        Ok(t) => t,
+        Err(_) => return false,
+    };
+    !text
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+}
+
+#[derive(Clone, Copy)]
+enum OfficeFormat {
+    Docx,
+    Xlsx,
+    Pptx,
+}
+
+fn detect_office_extension(path: &Path) -> Option<OfficeFormat> {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("docx") => Some(OfficeFormat::Docx),
+        Some("xlsx") => Some(OfficeFormat::Xlsx),
+        Some("pptx") => Some(OfficeFormat::Pptx),
+        _ => None,
+    }
+}
+
+fn extract_office_document_text(
+    source_path: &Path,
+    format: OfficeFormat,
+    max_bytes: usize,
+) -> Result<String, HarnessError> {
+    let file = fs::File::open(source_path)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|err| {
+        HarnessError::Agent(format!(
+            "无法解析 Office 文档 {}: {err}",
+            source_path.display()
+        ))
+    })?;
+    let mut target_entries: Vec<String> = Vec::new();
+    for idx in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(idx) {
+            let name = entry.name().to_owned();
+            let wanted = match format {
+                OfficeFormat::Docx => name == "word/document.xml",
+                OfficeFormat::Xlsx => {
+                    name == "xl/sharedStrings.xml"
+                        || (name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml"))
+                }
+                OfficeFormat::Pptx => {
+                    name.starts_with("ppt/slides/slide") && name.ends_with(".xml")
+                }
+            };
+            if wanted {
+                target_entries.push(name);
+            }
+        }
+    }
+    target_entries.sort();
+    let mut out = String::new();
+    for entry_name in target_entries {
+        let Ok(mut entry) = archive.by_name(&entry_name) else {
+            continue;
+        };
+        let mut xml = String::new();
+        let mut limited = (&mut entry).take((2 * 1024 * 1024) as u64);
+        if limited.read_to_string(&mut xml).is_err() {
+            continue;
+        }
+        let plain = strip_xml_tags_to_text(&xml);
+        if !plain.trim().is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&format!("[{entry_name}]\n{plain}"));
+        }
+        if out.len() >= max_bytes {
+            break;
+        }
+    }
+    if out.trim().is_empty() {
+        out = String::from("[Office 文档未包含可提取的纯文本内容]");
+    }
+    if out.len() > max_bytes {
+        let mut cut = max_bytes;
+        while cut > 0 && !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push_str(TEXT_TRUNCATION_MARKER);
+    }
+    Ok(out)
+}
+
+fn strip_xml_tags_to_text(xml: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    let mut tag_buf = String::new();
+    for ch in xml.chars() {
+        if ch == '<' {
+            in_tag = true;
+            tag_buf.clear();
+            continue;
+        }
+        if in_tag {
+            if ch == '>' {
+                in_tag = false;
+                let tag = tag_buf.trim();
+                if tag.starts_with("/w:p")
+                    || tag.starts_with("/a:p")
+                    || tag.starts_with("/row")
+                    || tag.starts_with("w:br")
+                    || tag.starts_with("w:cr")
+                {
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                } else if (tag.starts_with("/w:tc")
+                    || tag.starts_with("/c")
+                    || tag.starts_with("w:tab"))
+                    && !out.ends_with([' ', '\t', '\n'])
+                {
+                    out.push('\t');
+                }
+            } else {
+                tag_buf.push(ch);
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
 }
 
 fn detect_png_dimensions(header: &[u8]) -> Option<(u32, u32)> {
@@ -486,6 +689,89 @@ fn detect_png_dimensions(header: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+fn detect_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 30 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    match &bytes[12..16] {
+        b"VP8X" if bytes.len() >= 30 => {
+            let w = 1 + u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]);
+            let h = 1 + u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]);
+            Some((w, h))
+        }
+        b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2F => {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            Some((w, h))
+        }
+        b"VP8 " if bytes.len() >= 30 && bytes[23..26] == [0x9D, 0x01, 0x2A] => {
+            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
+fn detect_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 3 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && seg_len >= 7 && i + 7 <= bytes.len() {
+            let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
+        i += seg_len;
+    }
+    None
+}
+
+pub fn detect_image_dimensions_from_file(path: &Path) -> Option<(u32, u32)> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0usize;
+    while total < buf.len() {
+        let n = file.read(&mut buf[total..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    detect_image_dimensions_from_header(&buf[..total])
+}
+
 pub fn detect_image_dimensions_from_header(header: &[u8]) -> Option<(u32, u32)> {
     if let Some(dimensions) = detect_png_dimensions(header) {
         return Some(dimensions);
@@ -495,7 +781,10 @@ pub fn detect_image_dimensions_from_header(header: &[u8]) -> Option<(u32, u32)> 
         let h = u16::from_le_bytes([header[8], header[9]]) as u32;
         return Some((w, h));
     }
-    None
+    if let Some(dimensions) = detect_webp_dimensions(header) {
+        return Some(dimensions);
+    }
+    detect_jpeg_dimensions(header)
 }
 
 fn sanitize_filename(name: &str) -> String {

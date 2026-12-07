@@ -1211,4 +1211,44 @@ mod tests {
         assert!(!out_b.cancelled);
         assert_eq!(out_b.exit_code, Some(0));
     }
+
+    #[test]
+    fn relative_program_cannot_escape_sandbox_and_cmd_shim_blocks_metachars() {
+        let outer = tempdir().expect("outer");
+        let ws = outer.path().join("ws");
+        fs::create_dir_all(&ws).expect("create ws");
+        let sandbox = WorkspaceSandbox::new(&ws).expect("sandbox");
+        let config = TerminalPluginConfig::new(&ws);
+
+        let escape_req = TerminalExecRequest {
+            program: "./../evil_bin".into(),
+            args: vec![],
+            cwd: None,
+            timeout_ms: Some(2_000),
+            max_output_bytes: None,
+        };
+        assert!(
+            run_sandboxed_command(&sandbox, &config, &escape_req).is_err(),
+            "relative program path escaping sandbox must be rejected"
+        );
+
+        #[cfg(windows)]
+        {
+            let shim_path = ws.join("echo_arg.cmd");
+            fs::write(&shim_path, "@echo off\r\necho %1\r\n").expect("write shim");
+            let unsafe_req = TerminalExecRequest {
+                program: "./echo_arg".into(),
+                args: vec!["safe & echo INJECTED".into()],
+                cwd: None,
+                timeout_ms: Some(2_000),
+                max_output_bytes: None,
+            };
+            let err = run_sandboxed_command(&sandbox, &config, &unsafe_req)
+                .expect_err(".cmd shim must reject shell metacharacters in args");
+            assert!(
+                err.to_string().contains("metacharacters") || err.to_string().contains("rejected"),
+                "unexpected error: {err}"
+            );
+        }
+    }
 }

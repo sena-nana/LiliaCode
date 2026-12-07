@@ -41,6 +41,10 @@ pub struct RemoteBridgeConfig {
     pub dispatch_rate_limit_per_window: usize,
     pub rate_limit_window: Duration,
     pub shutdown_drain_timeout: Duration,
+    /// When `true`, refuses non-loopback HTTP binds unless `behind_tls_proxy` is enabled.
+    pub require_tls_for_lan: bool,
+    /// Explicitly indicates TLS is terminated by a reverse proxy/tunnel in front of the bridge.
+    pub behind_tls_proxy: bool,
 }
 
 impl Default for RemoteBridgeConfig {
@@ -51,7 +55,72 @@ impl Default for RemoteBridgeConfig {
             dispatch_rate_limit_per_window: DEFAULT_DISPATCH_RATE_LIMIT_PER_MIN,
             rate_limit_window: DEFAULT_RATE_LIMIT_WINDOW,
             shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
+            require_tls_for_lan: false,
+            behind_tls_proxy: false,
         }
+    }
+}
+
+/// Parsed Server-Sent Event frame emitted by `GET /events`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SseFrame {
+    pub id: Option<u64>,
+    pub event: String,
+    pub data: String,
+}
+
+/// Parses one complete SSE event block (separated by `\n\n` or `\r\n\r\n`).
+pub fn parse_sse_frame(block: &str) -> Option<SseFrame> {
+    let mut id: Option<u64> = None;
+    let mut event = String::from("message");
+    let mut data_lines: Vec<String> = Vec::new();
+    for raw_line in block.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("id:") {
+            id = rest.trim().parse::<u64>().ok();
+        } else if let Some(rest) = line.strip_prefix("event:") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                event = trimmed.to_owned();
+            }
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.trim_start().to_owned());
+        }
+    }
+    if data_lines.is_empty() && id.is_none() {
+        return None;
+    }
+    Some(SseFrame {
+        id,
+        event,
+        data: data_lines.join("\n"),
+    })
+}
+
+/// Incrementally extracts completed [`SseFrame`] entries from a buffered SSE stream.
+pub fn parse_sse_stream_chunk(buf: &mut String, incoming: &str) -> Vec<SseFrame> {
+    buf.push_str(&incoming.replace("\r\n", "\n"));
+    let mut frames = Vec::new();
+    while let Some(idx) = buf.find("\n\n") {
+        let block = buf[..idx].to_owned();
+        buf.drain(..idx + 2);
+        if let Some(frame) = parse_sse_frame(&block) {
+            frames.push(frame);
+        }
+    }
+    frames
+}
+
+/// Detects the primary non-loopback local IPv4 address using a non-transmitting UDP route probe.
+pub fn detect_lan_ipv4() -> Option<std::net::Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+        _ => None,
     }
 }
 
@@ -163,6 +232,16 @@ impl RemoteBridgeHandle {
         format!("http://{}", self.local_addr)
     }
 
+    /// Returns a LAN-routable HTTP base URL (resolving `0.0.0.0` via [`detect_lan_ipv4`]).
+    pub fn lan_bridge_url(&self) -> String {
+        if self.local_addr.ip().is_unspecified() {
+            let ip = detect_lan_ipv4().unwrap_or(std::net::Ipv4Addr::LOCALHOST);
+            format!("http://{ip}:{}", self.local_addr.port())
+        } else {
+            self.bridge_url()
+        }
+    }
+
     /// Returns the number of currently active in-flight HTTP/SSE connection tasks.
     pub fn active_connections(&self) -> usize {
         self.active_connections.load(Ordering::Acquire)
@@ -202,6 +281,11 @@ pub async fn start_bridge_with_config(
     handler: Arc<dyn RemoteCommandHandler>,
     config: RemoteBridgeConfig,
 ) -> Result<RemoteBridgeHandle, RemoteError> {
+    if config.require_tls_for_lan && !config.behind_tls_proxy && !addr.ip().is_loopback() {
+        return Err(RemoteError::invalid_request(format!(
+            "refusing unencrypted LAN remote bridge on `{addr}` when `require_tls_for_lan` is set without `behind_tls_proxy`"
+        )));
+    }
     handler.on_bridge_attached(&manager);
 
     let listener = TcpListener::bind(addr)
@@ -1009,5 +1093,119 @@ mod tests {
             response.contains("HTTP/1.1 200 OK") && response.contains("drained"),
             "expected drained 200 OK response, got: {response}"
         );
+    }
+
+    #[tokio::test]
+    async fn tls_guard_blocks_unencrypted_lan_and_sse_parser_handles_events_and_reconnect() {
+        struct NoopHandler;
+        impl RemoteCommandHandler for NoopHandler {
+            fn handle(
+                &self,
+                _device_id: &str,
+                _request: serde_json::Value,
+            ) -> Result<serde_json::Value, RemoteError> {
+                Ok(serde_json::json!({ "ok": true }))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = Arc::new(RemoteControlManager::open_in_dir(dir.path()).unwrap());
+        manager.set_host_enabled(true).unwrap();
+
+        let err = start_bridge_with_config(
+            SocketAddr::from(([0, 0, 0, 0], 0)),
+            Arc::clone(&manager),
+            Arc::new(NoopHandler),
+            RemoteBridgeConfig {
+                require_tls_for_lan: true,
+                behind_tls_proxy: false,
+                ..RemoteBridgeConfig::default()
+            },
+        )
+        .await
+        .err()
+        .expect("unencrypted 0.0.0.0 must be rejected when require_tls_for_lan is set");
+        assert!(err.to_string().contains("refusing unencrypted LAN remote bridge"));
+
+        let lan_handle = start_bridge_with_config(
+            SocketAddr::from(([0, 0, 0, 0], 0)),
+            Arc::clone(&manager),
+            Arc::new(NoopHandler),
+            RemoteBridgeConfig {
+                require_tls_for_lan: true,
+                behind_tls_proxy: true,
+                ..RemoteBridgeConfig::default()
+            },
+        )
+        .await
+        .expect("behind_tls_proxy allows 0.0.0.0 bind");
+        assert!(!lan_handle.lan_bridge_url().contains("0.0.0.0"));
+        lan_handle.shutdown().await;
+
+        let handle = start_bridge(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Arc::clone(&manager),
+            Arc::new(NoopHandler),
+        )
+        .await
+        .expect("loopback bridge");
+        let base_url = handle.bridge_url();
+        let addr = handle.local_addr();
+        let client = reqwest::Client::new();
+        let ticket = manager.start_pairing(&base_url).unwrap();
+        let pair_json: serde_json::Value = client
+            .post(format!("{base_url}/pair"))
+            .json(&serde_json::json!({
+                "ticketId": ticket.ticket_id,
+                "challenge": ticket.challenge,
+                "deviceName": "SSE Probe",
+                "protocolVersion": 1,
+                "androidEndpoint": { "endpointId": "dev-sse" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bearer = pair_json["authToken"].as_str().unwrap().to_owned();
+
+        let ev1 = manager.publish_event("task.updated", Some("t1".into()), None, serde_json::json!({ "seq": 1 }));
+        let _ev2 = manager.publish_event("turn.completed", Some("t1".into()), None, serde_json::json!({ "seq": 2 }));
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer}\r\nLast-Event-ID: {}\r\nConnection: keep-alive\r\n\r\n",
+            ev1.id
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw_buf = [0u8; 4096];
+        let mut text = String::new();
+        let mut parsed = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && parsed.is_empty() {
+            if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(250), stream.read(&mut raw_buf)).await {
+                if n == 0 {
+                    break;
+                }
+                let chunk = String::from_utf8_lossy(&raw_buf[..n]);
+                let body_part = if text.is_empty() {
+                    if let Some((_, b)) = chunk.split_once("\r\n\r\n") {
+                        b.to_owned()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    chunk.into_owned()
+                };
+                parsed.extend(parse_sse_stream_chunk(&mut text, &body_part));
+            }
+        }
+        assert!(
+            parsed.iter().any(|f| f.event == "turn.completed"),
+            "expected replayed turn.completed frame after Last-Event-ID, got: {parsed:?}"
+        );
+        drop(stream);
+        handle.shutdown().await;
     }
 }

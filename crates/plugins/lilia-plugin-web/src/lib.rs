@@ -9,8 +9,8 @@ use std::sync::{Arc, RwLock};
 
 pub use error::WebError;
 pub use fetch::{
-    DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_MAX_FETCH_BYTES, WebCitation, WebFetchLimits, WebFetchRequest,
-    WebFetchResult, fetch_url,
+    BrowserRenderFallback, DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_MAX_FETCH_BYTES, WebCitation,
+    WebFetchLimits, WebFetchRequest, WebFetchResult, fetch_url, fetch_url_with_browser_fallback,
 };
 pub use html::{
     ExtractedHtml, decode_html_entities, html_fragment_to_plain_text, html_to_markdown,
@@ -29,6 +29,9 @@ pub use tools::{
     WebToolProtocol, WebToolRunner, execute_tool_request, tool_descriptors, tools_plugin,
 };
 
+/// Optional headless browser rendering fallback invoked for sparse JS-shell pages.
+pub type WebBrowserFallback = Arc<dyn Fn(&str) -> Result<String, WebError> + Send + Sync>;
+
 /// Configuration for the LiliaCode `lilia-plugin-web` Mutsuki tools plugin.
 #[derive(Clone)]
 pub struct WebPluginConfig {
@@ -37,6 +40,7 @@ pub struct WebPluginConfig {
     search: Arc<RwLock<WebSearchConfig>>,
     credentials: Arc<dyn WebCredentialResolver>,
     ssrf_policy: SsrfPolicy,
+    browser_fallback: Option<WebBrowserFallback>,
 }
 
 impl Default for WebPluginConfig {
@@ -64,7 +68,17 @@ impl WebPluginConfig {
             search: Arc::new(RwLock::new(WebSearchConfig::default())),
             credentials: Arc::new(KeyringWebCredentialResolver),
             ssrf_policy: SsrfPolicy::strict(),
+            browser_fallback: None,
         }
+    }
+
+    pub fn with_browser_fallback(mut self, fallback: WebBrowserFallback) -> Self {
+        self.browser_fallback = Some(fallback);
+        self
+    }
+
+    pub fn browser_fallback(&self) -> Option<&WebBrowserFallback> {
+        self.browser_fallback.as_ref()
     }
 
     pub fn with_search_config(mut self, search: WebSearchConfig) -> Self {

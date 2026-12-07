@@ -10,16 +10,16 @@ use lilia_contracts::{
 use lilia_plugin_extensions::HookDecisionKind;
 use lilia_storage::ProductRepository;
 use mutsuki_agent_contracts::{
-    AGENT_MESSAGE_CONTEXT_INJECTIONS_META, AgentContentPart, AgentEvent, AgentEventEnvelope,
-    AgentEventMeta, AgentMessage, AgentPermissionMode, AgentRole, AgentRunRequest, AgentRunResult,
-    AgentRunStatus, AgentSession, AgentToolListRequest, ApprovalDenialPolicy,
-    ContextInjectionPlacement, ContextProvenance, InteractionRequest, InteractionResolution,
-    PermissionDecision, PermissionDecisionKind, PermissionRequest, ToolSideEffect,
+    AGENT_MESSAGE_CONTEXT_INJECTIONS_META, AGENT_MESSAGE_CONTEXT_PLACEMENT_META,
+    AgentContentPart, AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentMessage,
+    AgentPermissionMode, AgentRole, AgentRunRequest, AgentRunResult, AgentRunStatus, AgentSession,
+    AgentToolListRequest, ApprovalDenialPolicy, ContextInjectionPlacement, ContextProvenance,
+    InteractionRequest, InteractionResolution, PermissionDecision, PermissionDecisionKind,
+    PermissionRequest, ToolSideEffect,
 };
 
 const DEFAULT_CODING_MAX_STEPS: u32 = 24;
 const MAX_TRANSIENT_TURN_RETRIES: usize = 2;
-const AUTO_COMPACT_TOKEN_THRESHOLD: u64 = 100_000;
 const MAX_SESSION_AUTO_APPROVAL_ROUNDS: usize = 32;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -34,9 +34,9 @@ use crate::compact::{
     estimate_messages_tokens, estimate_prompt_overhead_tokens,
     partition_session_for_compaction_with_force,
 };
-use crate::engine::{LiliaAgentEngine, ReasoningEffort};
+use crate::engine::{LiliaAgentEngine, ReasoningEffort, TaskStreamHandle};
 use crate::permission_mode::{
-    LiliaPermissionMode, PermissionRuleAction, extract_command_and_path_from_args,
+    LiliaPermissionMode, PermissionRuleAction, extract_command_and_paths_from_args,
     is_safe_bypass_command,
 };
 use crate::plan_mode::{plan_profile_id_for, resolution_approves_plan};
@@ -159,6 +159,23 @@ impl<'a> LiliaTaskBridge<'a> {
         self.engine.permission_modes().set_lilia_mode(task_id, mode)
     }
 
+    pub fn task_provider_override(&self, task_id: &TaskId) -> Option<String> {
+        self.engine
+            .task_overrides()
+            .provider_override(task_id.as_str())
+    }
+
+    pub fn set_task_provider_override(
+        &self,
+        task_id: &TaskId,
+        provider_id: Option<&str>,
+    ) -> Result<(), HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        self.engine
+            .task_overrides()
+            .set_provider_override(task_id.as_str(), provider_id)
+    }
+
     pub fn task_model_override(&self, task_id: &TaskId) -> Option<String> {
         self.engine
             .task_overrides()
@@ -193,9 +210,95 @@ impl<'a> LiliaTaskBridge<'a> {
             .set_reasoning_effort(task_id.as_str(), effort)
     }
 
+    pub fn task_temperature_override(&self, task_id: &TaskId) -> Option<f32> {
+        self.engine
+            .task_overrides()
+            .temperature_override(task_id.as_str())
+    }
+
+    pub fn set_task_temperature_override(
+        &self,
+        task_id: &TaskId,
+        temperature: Option<f32>,
+    ) -> Result<(), HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        self.engine
+            .task_overrides()
+            .set_temperature_override(task_id.as_str(), temperature)
+    }
+
+    pub fn task_max_output_tokens_override(&self, task_id: &TaskId) -> Option<u32> {
+        self.engine
+            .task_overrides()
+            .max_output_tokens_override(task_id.as_str())
+    }
+
+    pub fn set_task_max_output_tokens_override(
+        &self,
+        task_id: &TaskId,
+        max_tokens: Option<u32>,
+    ) -> Result<(), HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        self.engine
+            .task_overrides()
+            .set_max_output_tokens_override(task_id.as_str(), max_tokens)
+    }
+
+    pub fn task_thinking_budget_override(&self, task_id: &TaskId) -> Option<u64> {
+        self.engine
+            .task_overrides()
+            .thinking_budget_override(task_id.as_str())
+    }
+
+    pub fn set_task_thinking_budget_override(
+        &self,
+        task_id: &TaskId,
+        budget: Option<u64>,
+    ) -> Result<(), HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        self.engine
+            .task_overrides()
+            .set_thinking_budget_override(task_id.as_str(), budget)
+    }
+
+    fn effective_provider_for_task(&self, task_id: &TaskId, profile_id: &str) -> Option<String> {
+        self.task_provider_override(task_id)
+            .or_else(|| self.engine.effective_provider_for_profile(profile_id))
+    }
+
     fn effective_model_for_task(&self, task_id: &TaskId, profile_id: &str) -> Option<String> {
         self.task_model_override(task_id)
             .or_else(|| self.engine.effective_model_for_profile(profile_id))
+    }
+
+    fn apply_task_request_overrides(
+        &self,
+        task_id: &TaskId,
+        profile_id: &str,
+        reasoning_effort: ReasoningEffort,
+        request: &mut AgentRunRequest,
+    ) {
+        request.provider_hint = self.effective_provider_for_task(task_id, profile_id);
+        request.model = self.effective_model_for_task(task_id, profile_id);
+        let mut meta = match request.metadata.take() {
+            Some(serde_json::Value::Object(obj)) => obj,
+            _ => serde_json::Map::new(),
+        };
+        if let Some(effort_val) = reasoning_effort.metadata_value() {
+            meta.insert("reasoningEffort".into(), serde_json::json!(effort_val));
+        }
+        if let Some(temp) = self.task_temperature_override(task_id) {
+            meta.insert("temperature".into(), serde_json::json!(temp));
+        }
+        if let Some(max_tok) = self.task_max_output_tokens_override(task_id) {
+            meta.insert("max_output_tokens".into(), serde_json::json!(max_tok));
+        }
+        if let Some(budget) = self.task_thinking_budget_override(task_id) {
+            meta.insert("thinking_budget_tokens".into(), serde_json::json!(budget));
+        }
+        if !meta.is_empty() {
+            request.metadata = Some(serde_json::Value::Object(meta));
+        }
     }
 
     pub fn allow_tool_for_session(
@@ -277,6 +380,15 @@ impl<'a> LiliaTaskBridge<'a> {
         Ok(())
     }
 
+    pub fn subscribe_task_stream(&self, task_id: &TaskId) -> Result<TaskStreamHandle, HarnessError> {
+        let session = self.ensure_task_session(task_id)?;
+        let baseline = session.events.last().map_or(0, |e| e.sequence);
+        self.engine
+            .record_task_session_binding(task_id, &session.session_id, baseline);
+        self.engine
+            .subscribe_task_stream(task_id, &session.session_id)
+    }
+
     pub fn ensure_task_session(&self, task_id: &TaskId) -> Result<AgentSession, HarnessError> {
         let task = self.product_store.get_task(task_id)?;
         let target_profile_id = self.effective_profile_id_for_task(task_id);
@@ -298,6 +410,9 @@ impl<'a> LiliaTaskBridge<'a> {
                     revision: ProductRevision::INITIAL,
                 };
                 self.product_store.replace_binding_for_task(replacement)?;
+                let baseline = migrated.events.last().map_or(0, |e| e.sequence);
+                self.engine
+                    .record_task_session_binding(&task.id, &migrated.session_id, baseline);
                 return Ok(migrated);
             }
             let session = self
@@ -312,6 +427,8 @@ impl<'a> LiliaTaskBridge<'a> {
                 revision: ProductRevision::INITIAL,
             };
             self.product_store.replace_binding_for_task(replacement)?;
+            self.engine
+                .record_task_session_binding(&task.id, &session.session_id, 0);
             return Ok(session);
         }
 
@@ -411,7 +528,11 @@ impl<'a> LiliaTaskBridge<'a> {
         let mut events = Vec::with_capacity(cleaned.len());
         for text in cleaned {
             seq = seq.saturating_add(1);
-            messages.push(AgentMessage::system(text.clone()));
+            let mut hook_msg = AgentMessage::system(text.clone());
+            hook_msg.metadata = Some(serde_json::json!({
+                AGENT_MESSAGE_CONTEXT_PLACEMENT_META: ContextInjectionPlacement::Trailing.as_str(),
+            }));
+            messages.push(hook_msg);
             events.push(AgentEventEnvelope {
                 session_id: session_id.to_owned(),
                 sequence: seq,
@@ -429,7 +550,7 @@ impl<'a> LiliaTaskBridge<'a> {
                         event_label,
                         event_label,
                     ),
-                    placement: ContextInjectionPlacement::Prefix,
+                    placement: ContextInjectionPlacement::Trailing,
                 },
             });
         }
@@ -481,12 +602,12 @@ impl<'a> LiliaTaskBridge<'a> {
         }
     }
 
-    fn fire_turn_end_hooks(
+    fn fire_turn_end_hooks_with_stop_feedback(
         &self,
         session_id: &str,
         turn_id: &str,
         status: &AgentRunStatus,
-    ) -> Result<Vec<String>, HarnessError> {
+    ) -> Result<(Vec<String>, Option<String>), HarnessError> {
         let ws = self.engine.resolve_effective_workspace(Some(session_id));
         let hooks = match self.engine.hook_engine(ws.as_deref()) {
             Ok(engine) => engine,
@@ -549,7 +670,7 @@ impl<'a> LiliaTaskBridge<'a> {
                     "TurnEnd",
                     notices.clone(),
                 );
-                Ok(notices)
+                Ok((notices, None))
             }
             HookDecisionKind::Allow => {
                 if let Some(reason) = outcome
@@ -587,6 +708,22 @@ impl<'a> LiliaTaskBridge<'a> {
                 {
                     notices.push(reason.to_owned());
                 }
+                if *status == AgentRunStatus::Completed
+                    && stop_outcome.decision == HookDecisionKind::Deny
+                {
+                    let reason = format_hook_denial_reason(
+                        stop_outcome.reason,
+                        &notices,
+                        "stop blocked by lifecycle hook",
+                    );
+                    let _ = self.record_hook_notices_in_session(
+                        session_id,
+                        turn_id,
+                        "Stop",
+                        vec![reason.clone()],
+                    );
+                    return Ok((notices, Some(reason)));
+                }
                 if matches!(
                     stop_outcome.decision,
                     HookDecisionKind::Deny | HookDecisionKind::Ask
@@ -615,9 +752,20 @@ impl<'a> LiliaTaskBridge<'a> {
                     "TurnEnd",
                     notices.clone(),
                 );
-                Ok(notices)
+                Ok((notices, None))
             }
         }
+    }
+
+    fn fire_turn_end_hooks(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        status: &AgentRunStatus,
+    ) -> Result<Vec<String>, HarnessError> {
+        let (notices, _) =
+            self.fire_turn_end_hooks_with_stop_feedback(session_id, turn_id, status)?;
+        Ok(notices)
     }
 
     fn fire_notification_hook(&self, session_id: &str, message: &str) {
@@ -738,19 +886,16 @@ impl<'a> LiliaTaskBridge<'a> {
         if !effective_prompt.trim().is_empty() {
             let _ = self.auto_title_task_if_default(task_id, &effective_prompt);
         }
-        let effective_provider = self
-            .engine
-            .effective_provider_for_profile(&session.profile_id);
+        let effective_provider = self.effective_provider_for_task(task_id, &session.profile_id);
         let effective_model = self.effective_model_for_task(task_id, &session.profile_id);
         let context_window = self.engine.effective_context_window_for_provider(
             effective_provider.as_deref(),
             effective_model.as_deref(),
         );
-        let dynamic_compact_threshold = ((context_window as f64) * 0.80)
+        let dynamic_compact_threshold = ((context_window as f64) * 0.78)
             .round()
-            .max(8_192.0)
-            .min((AUTO_COMPACT_TOKEN_THRESHOLD as f64).max((context_window as f64) * 0.80))
-            as u64;
+            .min(context_window.saturating_sub(2048) as f64)
+            .max(1024.0) as u64;
 
         let profile_tools = self.engine.tools_for_profile(&session.profile_id);
         let profile_instructions: Vec<String> = self
@@ -759,7 +904,11 @@ impl<'a> LiliaTaskBridge<'a> {
             .into_iter()
             .map(|inj| inj.text)
             .collect();
+        let incoming_message = AgentMessage::user(&effective_prompt).with_parts(parts.clone());
         let estimated_context_tokens = estimate_messages_tokens(&session.messages)
+            .saturating_add(estimate_messages_tokens(std::slice::from_ref(
+                &incoming_message,
+            )))
             .saturating_add(estimate_prompt_overhead_tokens(
                 &profile_instructions,
                 &profile_tools,
@@ -780,19 +929,29 @@ impl<'a> LiliaTaskBridge<'a> {
             session = self.ensure_task_session(task_id)?;
         }
 
+        let mut effective_parts = parts;
         let permission_mode = self.effective_mutsuki_permission_mode_for_task(task_id);
         let reasoning_effort = self.task_reasoning_effort(task_id);
         let mut auto_compacted_on_overflow = false;
+        let mut stop_continuations = 0usize;
 
         loop {
-            let mut user_message = AgentMessage::user(&effective_prompt).with_parts(parts.clone());
+            let mut user_message =
+                AgentMessage::user(&effective_prompt).with_parts(effective_parts.clone());
             let prefix_injections = self.engine.profile_system_injections(&session.profile_id);
+            let mut meta_map = serde_json::Map::new();
             if !prefix_injections.is_empty()
                 && let Ok(encoded) = serde_json::to_value(prefix_injections)
             {
-                user_message.metadata = Some(serde_json::json!({
-                    AGENT_MESSAGE_CONTEXT_INJECTIONS_META: encoded,
-                }));
+                meta_map.insert(AGENT_MESSAGE_CONTEXT_INJECTIONS_META.into(), encoded);
+            }
+            if !effective_parts.is_empty()
+                && let Ok(encoded_parts) = serde_json::to_value(&effective_parts)
+            {
+                meta_map.insert("attachment_parts".into(), encoded_parts);
+            }
+            if !meta_map.is_empty() {
+                user_message.metadata = Some(serde_json::Value::Object(meta_map));
             }
             let pre_turn_session_id = session.session_id.clone();
             let pre_turn_seq = session.next_event_sequence;
@@ -819,13 +978,12 @@ impl<'a> LiliaTaskBridge<'a> {
                     request.permission_mode = permission_mode;
                     request.approval_denial_policy = ApprovalDenialPolicy::ContinueWithToolError;
                     request.stream = true;
-                    request.provider_hint = self.engine.effective_provider_for_profile(&profile_id);
-                    request.model = self.effective_model_for_task(task_id, &profile_id);
-                    if let Some(effort_val) = reasoning_effort.metadata_value() {
-                        request.metadata = Some(serde_json::json!({
-                            "reasoningEffort": effort_val
-                        }));
-                    }
+                    self.apply_task_request_overrides(
+                        task_id,
+                        &profile_id,
+                        reasoning_effort,
+                        &mut request,
+                    );
                     request
                 },
             );
@@ -844,7 +1002,35 @@ impl<'a> LiliaTaskBridge<'a> {
                         self.maybe_auto_extract_memories(task_id, &effective_prompt, &result);
                     }
                     self.notify_turn_status_if_needed(&active_session_id, &result.status);
-                    self.apply_terminal_turn_end_hooks(&active_session_id, &turn_id, &mut result)?;
+                    if result.status == AgentRunStatus::Completed {
+                        let (notices, stop_feedback) = self
+                            .fire_turn_end_hooks_with_stop_feedback(
+                                &active_session_id,
+                                &turn_id,
+                                &result.status,
+                            )?;
+                        for notice in notices {
+                            result.messages.push(AgentMessage::system(notice));
+                        }
+                        if let Some(feedback) = stop_feedback {
+                            if stop_continuations < 3 {
+                                stop_continuations += 1;
+                                effective_prompt = format!(
+                                    "Hook feedback:\n{feedback}\n\nPlease address this feedback before finishing."
+                                );
+                                effective_parts.clear();
+                                session = self.ensure_task_session(task_id)?;
+                                continue;
+                            }
+                            return Err(HarnessError::Agent(feedback));
+                        }
+                    } else {
+                        self.apply_terminal_turn_end_hooks(
+                            &active_session_id,
+                            &turn_id,
+                            &mut result,
+                        )?;
+                    }
                     return Ok(result);
                 }
                 Err(err @ HarnessError::Cancelled { .. }) => {
@@ -1047,11 +1233,11 @@ impl<'a> LiliaTaskBridge<'a> {
                     .as_ref()
                     .and_then(|sess| find_tool_call_input_in_session(sess, &req.action_id))
                     .unwrap_or(serde_json::Value::Null);
-                let (cmd, path) = extract_command_and_path_from_args(&tool_input);
-                let rule_decision = self.engine.permission_modes().evaluate_rule(
+                let (cmd, paths) = extract_command_and_paths_from_args(&tool_input);
+                let rule_decision = self.engine.permission_modes().evaluate_rule_for_paths(
                     &req.tool,
                     cmd.as_deref(),
-                    path.as_deref(),
+                    &paths,
                 );
                 let session_allowed = self
                     .engine
@@ -1062,26 +1248,24 @@ impl<'a> LiliaTaskBridge<'a> {
                     Some(PermissionRuleAction::Allow) => Some(PermissionDecisionKind::Approved),
                     Some(PermissionRuleAction::Ask) => None,
                     None => {
-                        if session_allowed {
+                        if req.tool == "terminal.exec"
+                            && !cmd.as_deref().is_some_and(is_safe_bypass_command)
+                        {
+                            None
+                        } else if session_allowed {
                             Some(PermissionDecisionKind::Approved)
                         } else if lilia_mode == LiliaPermissionMode::AutoEdit {
                             (req.side_effect == ToolSideEffect::WorkspaceWrite)
                                 .then_some(PermissionDecisionKind::Approved)
                         } else if lilia_mode == LiliaPermissionMode::Bypass {
-                            if req.tool == "terminal.exec" {
-                                cmd.as_deref()
-                                    .is_some_and(is_safe_bypass_command)
-                                    .then_some(PermissionDecisionKind::Approved)
-                            } else {
-                                Some(PermissionDecisionKind::Approved)
-                            }
+                            Some(PermissionDecisionKind::Approved)
                         } else {
                             None
                         }
                     }
                 };
 
-                if rule_decision != Some(PermissionRuleAction::Deny) && auto_kind.is_none() {
+                if rule_decision != Some(PermissionRuleAction::Deny) {
                     let outcome = perm_hooks.run_permission_request(
                         Some(session_id),
                         Some(&req.turn_id),
@@ -1107,13 +1291,14 @@ impl<'a> LiliaTaskBridge<'a> {
                             }
                             HookDecisionKind::Allow => {
                                 if let Some(modified) = outcome.modified_input {
-                                    let (mod_cmd, mod_path) =
-                                        extract_command_and_path_from_args(&modified);
-                                    let mod_rule = self.engine.permission_modes().evaluate_rule(
-                                        &req.tool,
-                                        mod_cmd.as_deref(),
-                                        mod_path.as_deref(),
-                                    );
+                                    let (mod_cmd, mod_paths) =
+                                        extract_command_and_paths_from_args(&modified);
+                                    let mod_rule =
+                                        self.engine.permission_modes().evaluate_rule_for_paths(
+                                            &req.tool,
+                                            mod_cmd.as_deref(),
+                                            &mod_paths,
+                                        );
                                     match mod_rule {
                                         Some(PermissionRuleAction::Deny) => {
                                             staged_denial_reasons.push((
@@ -1137,7 +1322,6 @@ impl<'a> LiliaTaskBridge<'a> {
                                                 == LiliaPermissionMode::Bypass
                                                 && req.tool == "terminal.exec"
                                                 && mod_rule != Some(PermissionRuleAction::Allow)
-                                                && !session_allowed
                                                 && !mod_cmd
                                                     .as_deref()
                                                     .is_some_and(is_safe_bypass_command);
@@ -1150,7 +1334,9 @@ impl<'a> LiliaTaskBridge<'a> {
                                     auto_kind = Some(PermissionDecisionKind::Approved);
                                 }
                             }
-                            HookDecisionKind::Ask => {}
+                            HookDecisionKind::Ask => {
+                                auto_kind = None;
+                            }
                         }
                     }
                 }
@@ -1517,6 +1703,15 @@ impl<'a> LiliaTaskBridge<'a> {
             revision: ProductRevision::INITIAL,
         };
         self.product_store.replace_binding_for_task(replacement)?;
+        let baseline = replacement_session
+            .events
+            .last()
+            .map_or(0, |e| e.sequence);
+        self.engine.record_task_session_binding(
+            &task.id,
+            &replacement_session.session_id,
+            baseline,
+        );
 
         Ok(PreparedTaskTurn {
             task_id: task.id,
@@ -1657,12 +1852,24 @@ impl<'a> LiliaTaskBridge<'a> {
                 .permission_modes()
                 .set_mode(&new_task.id, source_perm);
         }
+        if let Some(provider_override) = self.task_provider_override(task_id) {
+            let _ = self.set_task_provider_override(&new_task.id, Some(&provider_override));
+        }
         if let Some(model_override) = self.task_model_override(task_id) {
             let _ = self.set_task_model_override(&new_task.id, Some(&model_override));
         }
         let reasoning_effort = self.task_reasoning_effort(task_id);
         if reasoning_effort != ReasoningEffort::Auto {
             let _ = self.set_task_reasoning_effort(&new_task.id, reasoning_effort);
+        }
+        if let Some(temp) = self.task_temperature_override(task_id) {
+            let _ = self.set_task_temperature_override(&new_task.id, Some(temp));
+        }
+        if let Some(max_tok) = self.task_max_output_tokens_override(task_id) {
+            let _ = self.set_task_max_output_tokens_override(&new_task.id, Some(max_tok));
+        }
+        if let Some(budget) = self.task_thinking_budget_override(task_id) {
+            let _ = self.set_task_thinking_budget_override(&new_task.id, Some(budget));
         }
         if let Some(session) = forked_session {
             let binding = AgentSessionBinding {
@@ -1837,6 +2044,8 @@ impl<'a> LiliaTaskBridge<'a> {
         let _ = self
             .engine
             .clone_checkpoints_to_session(&source.session_id, &compacted_session.session_id);
+        self.engine
+            .migrate_active_session_skills(&source.session_id, &compacted_session.session_id);
 
         let replacement = AgentSessionBinding {
             binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
@@ -1847,6 +2056,9 @@ impl<'a> LiliaTaskBridge<'a> {
             revision: ProductRevision::INITIAL,
         };
         self.product_store.replace_binding_for_task(replacement)?;
+        let baseline = compacted_session.events.last().map_or(0, |e| e.sequence);
+        self.engine
+            .record_task_session_binding(&task.id, &compacted_session.session_id, baseline);
 
         Ok(ContextCompactionReport {
             task_id: task.id,
@@ -2393,6 +2605,8 @@ pub(crate) fn parse_retry_after_duration(message: &str) -> Option<Duration> {
         "retry-after=",
         "retry_after:",
         "retry_after=",
+        "retry_after_ms:",
+        "retry_after_ms=",
         "retry after ",
         "retry in ",
     ] {

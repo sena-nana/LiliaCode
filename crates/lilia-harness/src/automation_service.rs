@@ -462,12 +462,23 @@ impl AutomationService {
             return Ok(false);
         }
         let db = self.product_store.db();
-        let guard = db.lock();
-        let deleted = guard
+        let mut guard = db.lock();
+        let tx = guard
+            .transaction()
+            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+        let _ = tx
+            .execute(
+                "DELETE FROM automation_run_logs WHERE automation_id = ?1",
+                params![target],
+            )
+            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+        let deleted = tx
             .execute(
                 "DELETE FROM product_entities WHERE kind = 'workflow' AND id = ?1",
                 params![target],
             )
+            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+        tx.commit()
             .map_err(|err| HarnessError::Persistence(err.to_string()))?;
         Ok(deleted > 0)
     }
@@ -1774,6 +1785,11 @@ mod tests {
         assert!(
             svc.list_automations()
                 .expect("list after delete")
+                .is_empty()
+        );
+        assert!(
+            svc.list_automation_runs(Some("auto-nightly"))
+                .expect("cascade deletes run logs")
                 .is_empty()
         );
     }

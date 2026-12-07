@@ -1,8 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mutsuki_agent_contracts::{
-    AgentEvent, AgentEventEnvelope, AgentMessage, AgentUsage, PermissionRequest, SessionTrajectory,
-    SessionTrajectoryGroup, TrajectoryMetrics, derive_model_messages, project_session_trajectory,
+    AgentEvent, AgentEventEnvelope, AgentMessage, AgentRole, AgentUsage, PermissionRequest,
+    SessionTrajectory, SessionTrajectoryGroup, TrajectoryMetrics, derive_model_messages,
+    project_session_trajectory,
 };
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +11,12 @@ use crate::pricing::{
     effective_context_window, estimate_usage_cost_usd_for_protocol,
     input_tokens_exclude_cache_for_protocol,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RecalledMemoryRef {
+    pub scope: String,
+    pub title: String,
+}
 
 /// UI-friendly summary projection over Mutsuki's append-only [`SessionTrajectory`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,6 +45,8 @@ pub struct LiliaTrajectoryView {
     pub settled_turn_ids: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub interrupted_turn_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recalled_memories_by_turn: BTreeMap<String, Vec<RecalledMemoryRef>>,
 }
 
 impl LiliaTrajectoryView {
@@ -57,6 +66,7 @@ impl LiliaTrajectoryView {
             subagent_cost_usd: None,
             settled_turn_ids: BTreeSet::new(),
             interrupted_turn_ids: BTreeSet::new(),
+            recalled_memories_by_turn: BTreeMap::new(),
         }
     }
 
@@ -65,6 +75,7 @@ impl LiliaTrajectoryView {
         let last_sequence = events.iter().map(|env| env.sequence).max();
         let pending_approvals = pending_approvals_from_events(events);
         let (settled_turn_ids, interrupted_turn_ids) = turn_settlement_from_events(events);
+        let recalled_memories_by_turn = recalled_memories_from_events(events);
         Self {
             session_id: trajectory.session_id,
             total_events: events.len(),
@@ -80,6 +91,7 @@ impl LiliaTrajectoryView {
             subagent_cost_usd: None,
             settled_turn_ids,
             interrupted_turn_ids,
+            recalled_memories_by_turn,
         }
     }
 
@@ -290,4 +302,121 @@ fn turn_settlement_from_events(events: &[AgentEventEnvelope]) -> (BTreeSet<Strin
         }
     }
     (settled, interrupted)
+}
+
+/// Serializes session events into JSON Lines (JSONL) suitable for external audit/replay.
+pub fn export_trajectory_jsonl(events: &[AgentEventEnvelope]) -> String {
+    let mut out = String::new();
+    for env in events {
+        if let Ok(line) = serde_json::to_string(env) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn recalled_memories_from_events(
+    events: &[AgentEventEnvelope],
+) -> BTreeMap<String, Vec<RecalledMemoryRef>> {
+    let mut by_turn: BTreeMap<String, Vec<RecalledMemoryRef>> = BTreeMap::new();
+    for env in events {
+        let AgentEvent::ContextInjected {
+            turn_id,
+            text,
+            provenance,
+            ..
+        } = &env.event
+        else {
+            continue;
+        };
+        if provenance.provider_id != "lilia.context.memory" && provenance.source_kind != "memory" {
+            continue;
+        }
+        let target_turn = if !turn_id.trim().is_empty() {
+            turn_id.trim().to_owned()
+        } else if let Some(tid) = env.meta.turn_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            tid.trim().to_owned()
+        } else {
+            continue;
+        };
+        let entry = by_turn.entry(target_turn).or_default();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_prefix("- [") else {
+                continue;
+            };
+            let Some((scope, tail)) = rest.split_once("] ") else {
+                continue;
+            };
+            let Some((title, _content)) = tail.split_once(':') else {
+                continue;
+            };
+            let scope = scope.trim().to_owned();
+            let title = title.trim().to_owned();
+            if scope.is_empty() || title.is_empty() {
+                continue;
+            }
+            let item = RecalledMemoryRef { scope, title };
+            if !entry.contains(&item) {
+                entry.push(item);
+            }
+        }
+        if entry.is_empty() {
+            by_turn.remove(&if !turn_id.trim().is_empty() {
+                turn_id.trim().to_owned()
+            } else {
+                env.meta.turn_id.clone().unwrap_or_default()
+            });
+        }
+    }
+    by_turn
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionReplayStep {
+    pub sequence: u64,
+    pub turn_id: Option<String>,
+    pub kind: String,
+    pub messages_so_far: Vec<AgentMessage>,
+}
+
+/// Reconstructs deterministic message-level replay snapshots step by step from session events.
+pub fn replay_session_steps(events: &[AgentEventEnvelope]) -> Vec<SessionReplayStep> {
+    let mut steps = Vec::with_capacity(events.len());
+    let mut accumulated: Vec<AgentMessage> = Vec::new();
+    for idx in 0..events.len() {
+        let prefix = &events[..=idx];
+        let env = &events[idx];
+        match &env.event {
+            AgentEvent::UserMessage { content, metadata, .. } => {
+                accumulated.push(AgentMessage {
+                    role: AgentRole::User,
+                    content: content.clone(),
+                    name: None,
+                    metadata: metadata.clone(),
+                    parts: Vec::new(),
+                });
+            }
+            AgentEvent::FinalResponse { summary, .. } if !summary.trim().is_empty() => {
+                accumulated.push(AgentMessage::assistant(summary.clone()));
+            }
+            _ => {}
+        }
+        let kind = serde_json::to_value(&env.event)
+            .ok()
+            .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(ToOwned::to_owned))
+            .unwrap_or_else(|| "event".to_owned());
+        let messages_so_far = match env.meta.turn_id.as_deref() {
+            Some(tid) => derive_model_messages(prefix, tid, &accumulated),
+            None => accumulated.clone(),
+        };
+        steps.push(SessionReplayStep {
+            sequence: env.sequence,
+            turn_id: env.meta.turn_id.clone(),
+            kind,
+            messages_so_far,
+        });
+    }
+    steps
 }

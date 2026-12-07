@@ -483,7 +483,10 @@ impl LiliaProfileSpec {
             plugins.push(AgentProfilePlugin {
                 plugin_id: "lilia.plugin.ptc".to_owned(),
                 generation: 1,
-                tools: vec!["run_tool_program".to_owned()],
+                tools: vec![
+                    "run_tool_program".to_owned(),
+                    "ptc.read_artifact".to_owned(),
+                ],
                 services: vec!["lilia.service.ptc".to_owned()],
             });
         }
@@ -591,13 +594,14 @@ impl LiliaProfileSpec {
             });
         }
         if plan_mode || self.mode != LiliaMode::Minimal {
+            let mut interaction_tools = vec![ASK_USER_TOOL_NAME.to_owned()];
+            if plan_mode {
+                interaction_tools.push(SUBMIT_PLAN_TOOL_NAME.to_owned());
+            }
             plugins.push(AgentProfilePlugin {
                 plugin_id: "lilia.plugin.interaction".to_owned(),
                 generation: 1,
-                tools: sort_tool_ids(vec![
-                    ASK_USER_TOOL_NAME.to_owned(),
-                    SUBMIT_PLAN_TOOL_NAME.to_owned(),
-                ]),
+                tools: sort_tool_ids(interaction_tools),
                 services: Vec::new(),
             });
         }

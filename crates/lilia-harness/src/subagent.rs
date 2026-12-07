@@ -32,14 +32,14 @@ use mutsuki_runtime_sdk::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
 use uuid::Uuid;
 
 use lilia_storage::SqliteProductStore;
 use crate::HarnessError;
 use crate::context_cache::LiliaContextPrefixOrder;
 use crate::engine::{ReasoningEffort, TaskModelSettingsRegistry, resolve_task_id_for_session};
-use crate::permission_mode::{extract_command_and_path_from_args, is_safe_bypass_command};
+use crate::permission_mode::{extract_command_and_paths_from_args, is_safe_bypass_command};
 use crate::plan_mode::PLAN_PROFILE_SUFFIX;
 
 pub const SUBAGENT_PLUGIN_ID: &str = "lilia.plugin.subagent";
@@ -183,6 +183,228 @@ pub struct SubagentRecord {
     pub summary: String,
 }
 
+/// UI-friendly live status update pushed whenever a child subagent queues, steps, or finishes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentLiveUpdate {
+    pub parent_session_id: String,
+    pub node: SubagentNode,
+}
+
+/// Non-blocking subscription handle for live subagent updates without requiring callers to depend on tokio.
+pub struct SubagentLiveSubscription(broadcast::Receiver<SubagentLiveUpdate>);
+
+impl SubagentLiveSubscription {
+    pub fn try_recv(&mut self) -> Option<SubagentLiveUpdate> {
+        loop {
+            match self.0.try_recv() {
+                Ok(ev) => return Some(ev),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+/// Optional interactive approval passthrough for child subagents executing approval-gated tools.
+pub trait SubagentApprovalBroker: Send + Sync {
+    fn request_approval(
+        &self,
+        parent_session_id: &str,
+        subagent_id: &str,
+        request: &PermissionRequest,
+    ) -> Option<PermissionDecisionKind>;
+}
+
+/// Custom subagent definition parsed from `.claude/agents/*.md`, `.lilia/agents/*.md`, or
+/// `$LILIA_HOME/agents/*.md`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomAgentDefinition {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub system_prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    pub path: PathBuf,
+}
+
+/// Discovers custom Markdown agent definitions under `$LILIA_HOME/agents/`,
+/// `<workspace>/.claude/agents/`, and `<workspace>/.lilia/agents/`.
+pub fn discover_custom_agents(
+    lilia_home: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> Vec<CustomAgentDefinition> {
+    let mut dirs = Vec::new();
+    if let Some(home) = lilia_home {
+        dirs.push(home.join("agents"));
+    }
+    if let Some(ws) = workspace_root {
+        dirs.push(ws.join(".claude").join("agents"));
+        dirs.push(ws.join(".lilia").join("agents"));
+    }
+
+    let mut by_key: BTreeMap<String, CustomAgentDefinition> = BTreeMap::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|res| res.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            })
+            .collect();
+        paths.sort();
+        for path in paths {
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if let Some(def) = parse_custom_agent_markdown(&path, &raw) {
+                by_key.insert(def.name.to_ascii_lowercase(), def);
+            }
+        }
+    }
+    by_key.into_values().collect()
+}
+
+fn parse_custom_agent_markdown(path: &Path, raw: &str) -> Option<CustomAgentDefinition> {
+    let normalized = raw.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut allowed_tools: Vec<String> = Vec::new();
+    let mut model: Option<String> = None;
+    let mut max_steps: Option<u32> = None;
+    let mut permission_mode: Option<String> = None;
+    let mut body = trimmed.to_owned();
+
+    if let Some(rest) = trimmed.strip_prefix("---\n")
+        && let Some(end_idx) = rest.find("\n---")
+    {
+        let fm = &rest[..end_idx];
+        body = rest[end_idx + 4..].trim().to_owned();
+        let mut in_tools_list = false;
+        for line in fm.lines() {
+            let line_trimmed = line.trim();
+            if line_trimmed.is_empty() || line_trimmed.starts_with('#') {
+                continue;
+            }
+            if in_tools_list && let Some(item) = line_trimmed.strip_prefix('-') {
+                let tool = unquote_yaml(item.trim());
+                if !tool.is_empty() {
+                    allowed_tools.push(tool);
+                }
+                continue;
+            }
+            in_tools_list = false;
+            let Some((raw_key, raw_val)) = line_trimmed.split_once(':') else {
+                continue;
+            };
+            let key = raw_key.trim().to_ascii_lowercase();
+            let val = raw_val.trim();
+            match key.as_str() {
+                "name" => {
+                    let parsed = unquote_yaml(val);
+                    if !parsed.is_empty() {
+                        name = Some(parsed);
+                    }
+                }
+                "description" => {
+                    let parsed = unquote_yaml(val);
+                    if !parsed.is_empty() {
+                        description = Some(parsed);
+                    }
+                }
+                "tools" | "allowed-tools" | "allowed_tools" => {
+                    if val.is_empty() {
+                        in_tools_list = true;
+                    } else {
+                        let inner = val.trim_start_matches('[').trim_end_matches(']');
+                        for part in inner.split(',') {
+                            let tool = unquote_yaml(part.trim());
+                            if !tool.is_empty() {
+                                allowed_tools.push(tool);
+                            }
+                        }
+                    }
+                }
+                "model" => {
+                    let parsed = unquote_yaml(val);
+                    if !parsed.is_empty() {
+                        model = Some(parsed);
+                    }
+                }
+                "max_steps" | "maxsteps" | "max-steps" => {
+                    if let Ok(steps) = unquote_yaml(val).parse::<u32>()
+                        && steps > 0
+                    {
+                        max_steps = Some(steps);
+                    }
+                }
+                "permissionmode" | "permission_mode" | "permission-mode" => {
+                    let parsed = unquote_yaml(val);
+                    if !parsed.is_empty() {
+                        permission_mode = Some(parsed);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let fallback_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let final_name = name.unwrap_or(fallback_name);
+    let system_prompt = if !body.is_empty() {
+        body
+    } else {
+        description.clone().unwrap_or_default()
+    };
+    if system_prompt.is_empty() {
+        return None;
+    }
+
+    Some(CustomAgentDefinition {
+        name: final_name,
+        description,
+        system_prompt,
+        allowed_tools,
+        model,
+        max_steps,
+        permission_mode,
+        path: path.to_path_buf(),
+    })
+}
+
+fn unquote_yaml(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].trim().to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// UI-friendly projection of a delegated child agent run observed in session events.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentNode {
@@ -281,7 +503,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                         "description": "Execution mode: single agent_as_tool or concurrent parallel fan-out"
                     },
                     "prompt": { "type": "string", "description": "Task prompt for single child subagent" },
-                    "role": { "type": "string", "description": "Optional specialist role label (e.g. reviewer, researcher)" },
+                    "role": { "type": "string", "description": "Specialist role label (built-in like reviewer/researcher or custom agent name from .claude/agents/*.md or .lilia/agents/*.md)" },
                     "tasks": {
                         "type": "array",
                         "description": "List of child tasks to execute concurrently in parallel mode",
@@ -461,8 +683,12 @@ pub struct SubagentManager {
     worktree_git_lock: Arc<Mutex<()>>,
     product_store: Option<Arc<SqliteProductStore>>,
     task_overrides: Option<Arc<TaskModelSettingsRegistry>>,
-    active_session_skills: Option<Arc<Mutex<HashMap<String, Vec<String>>>>>,
+    active_session_skills: Option<ActiveSessionSkillsMap>,
+    live_tx: broadcast::Sender<SubagentLiveUpdate>,
+    approval_broker: RwLock<Option<Arc<dyn SubagentApprovalBroker>>>,
 }
+
+type ActiveSessionSkillsMap = Arc<Mutex<HashMap<String, Vec<String>>>>;
 
 impl SubagentManager {
     #[allow(clippy::too_many_arguments)]
@@ -476,6 +702,7 @@ impl SubagentManager {
         terminal_execution_tracker: Arc<TerminalExecutionTracker>,
         turn_timeout: Duration,
     ) -> Self {
+        let (live_tx, _) = broadcast::channel(128);
         Self {
             client,
             sessions,
@@ -499,6 +726,49 @@ impl SubagentManager {
             product_store: None,
             task_overrides: None,
             active_session_skills: None,
+            live_tx,
+            approval_broker: RwLock::new(None),
+        }
+    }
+
+    pub fn subscribe_live(&self) -> SubagentLiveSubscription {
+        SubagentLiveSubscription(self.live_tx.subscribe())
+    }
+
+    pub fn with_approval_broker(self, broker: Arc<dyn SubagentApprovalBroker>) -> Self {
+        self.set_approval_broker(Some(broker));
+        self
+    }
+
+    pub fn set_approval_broker(&self, broker: Option<Arc<dyn SubagentApprovalBroker>>) {
+        if let Ok(mut guard) = self.approval_broker.write() {
+            *guard = broker;
+        }
+    }
+
+    pub fn discover_custom_agents(&self, parent_session_id: &str) -> Vec<CustomAgentDefinition> {
+        let ws = self
+            .resolve_parent_workspace_sandbox(parent_session_id)
+            .map(|s| s.root().to_path_buf());
+        discover_custom_agents(self.lilia_home.as_deref(), ws.as_deref())
+    }
+
+    fn emit_live_update(&self, parent_session_id: &str, subagent_id: &str) {
+        let Ok(guard) = self.entries.lock() else {
+            return;
+        };
+        if let Some(entry) = guard.get(subagent_id) {
+            let _ = self.live_tx.send(SubagentLiveUpdate {
+                parent_session_id: parent_session_id.to_owned(),
+                node: SubagentNode {
+                    subagent_id: entry.record.subagent_id.clone(),
+                    child_session_id: Some(entry.record.child_session_id.clone()),
+                    parent_event_id: entry.parent_event_id.clone(),
+                    status: entry.record.status.clone(),
+                    summary: entry.record.summary.clone(),
+                    event_count: entry.event_count.max(1),
+                },
+            });
         }
     }
 
@@ -753,10 +1023,18 @@ impl SubagentManager {
                 }
             }
 
-            // Conflict pre-check 2: dry-run `git apply --check` before modifying parent workspace.
+            // Conflict pre-check 2: exact `git apply --check`, with 3-way merge fallback if
+            // parent edited a different region of the same file cleanly.
             if !diff_bytes.is_empty() {
-                run_git_apply(parent_sandbox.root(), &diff_bytes, true)?;
-                run_git_apply(parent_sandbox.root(), &diff_bytes, false)?;
+                if run_git_apply(parent_sandbox.root(), &diff_bytes, true).is_ok() {
+                    run_git_apply(parent_sandbox.root(), &diff_bytes, false)?;
+                } else {
+                    run_git_apply_3way_safe(
+                        parent_sandbox.root(),
+                        &diff_bytes,
+                        &changed_tracked,
+                    )?;
+                }
                 for p in changed_tracked
                     .into_iter()
                     .chain(status.staged)
@@ -1139,8 +1417,47 @@ impl SubagentManager {
                     .collect()
             });
             let mut runs = Vec::with_capacity(results.len());
-            for item in results {
-                runs.push(item?);
+            let mut first_err: Option<HarnessError> = None;
+            let mut any_ok = false;
+            for (idx, item) in results.into_iter().enumerate() {
+                match item {
+                    Ok(run) => {
+                        any_ok = true;
+                        runs.push(run);
+                    }
+                    Err(err) => {
+                        let role = task_specs
+                            .get(idx)
+                            .and_then(|s| s.role.as_deref())
+                            .map(str::trim)
+                            .filter(|r| !r.is_empty())
+                            .unwrap_or("worker")
+                            .to_owned();
+                        runs.push(SubagentRunOutcome {
+                            subagent_id: format!("sub-failed-{}", idx + 1),
+                            child_session_id: String::new(),
+                            role,
+                            status: SubAgentRunStatus::Failed,
+                            summary: err.to_string(),
+                            output: String::new(),
+                            effective_budget: parent_budget.clone(),
+                            effective_scope: DelegationScope {
+                                allowed_tools: Vec::new(),
+                                allowed_permissions: Vec::new(),
+                                inherit_conversation: false,
+                                inherit_knowledge: false,
+                            },
+                            worktree_path: None,
+                            worktree_diff_summary: None,
+                        });
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if !any_ok && let Some(err) = first_err {
+                return Err(err);
             }
             Ok(SubagentExecutionResult {
                 mode: SubagentExecutionMode::Parallel,
@@ -1198,13 +1515,29 @@ impl SubagentManager {
             .filter(|r| !r.is_empty())
             .unwrap_or("worker")
             .to_owned();
+        let custom_agent = self
+            .discover_custom_agents(parent_session_id)
+            .into_iter()
+            .find(|def| def.name.eq_ignore_ascii_case(&role));
 
-        let requested_tools = if spec.allowed_tools.is_empty() {
-            parent_scope.allowed_tools.clone()
-        } else {
+        let requested_tools = if !spec.allowed_tools.is_empty() {
             spec.allowed_tools.clone()
+        } else if let Some(def) = &custom_agent
+            && !def.allowed_tools.is_empty()
+        {
+            def.allowed_tools.clone()
+        } else {
+            parent_scope.allowed_tools.clone()
         };
-        let requested_permissions = if spec.read_only || parent_plan_mode {
+        let custom_read_only = custom_agent.as_ref().is_some_and(|def| {
+            def.permission_mode.as_deref().is_some_and(|mode| {
+                matches!(
+                    mode.trim().to_ascii_lowercase().as_str(),
+                    "plan" | "readonly" | "read_only" | "read-only" | "dontask"
+                )
+            })
+        });
+        let requested_permissions = if spec.read_only || parent_plan_mode || custom_read_only {
             vec!["read".to_owned()]
         } else {
             vec!["read".to_owned(), "write".to_owned()]
@@ -1214,7 +1547,11 @@ impl SubagentManager {
             max_total_tokens: spec.max_total_tokens,
             max_cost_microunits: None,
             deadline_unix_ms: None,
-            max_child_steps: Some(spec.max_steps.unwrap_or(DEFAULT_SUBAGENT_MAX_STEPS)),
+            max_child_steps: Some(
+                spec.max_steps
+                    .or_else(|| custom_agent.as_ref().and_then(|d| d.max_steps))
+                    .unwrap_or(DEFAULT_SUBAGENT_MAX_STEPS),
+            ),
         };
         let requested_scope = DelegationScope {
             allowed_tools: requested_tools,
@@ -1236,8 +1573,15 @@ impl SubagentManager {
                 && tool != SUBAGENT_CANCEL_TOOL_NAME
         });
 
-        let child_profile =
-            derive_child_profile(parent_profile, &subagent_id, &role, &effective_scope);
+        let child_profile = derive_child_profile(
+            parent_profile,
+            &subagent_id,
+            &role,
+            custom_agent
+                .as_ref()
+                .map(|d| d.system_prompt.as_str()),
+            &effective_scope,
+        );
         let _profile_cleanup =
             ChildToolProfileCleanupGuard::new(self.tools.clone(), child_profile.clone());
         self.tools.configure_profile(&child_profile);
@@ -1350,7 +1694,13 @@ impl SubagentManager {
 
         let default_provider = self.model.default_provider();
         let provider_hint = (!default_provider.trim().is_empty()).then_some(default_provider);
-        let model_name = parent_model_override
+        let model_name = custom_agent
+            .as_ref()
+            .and_then(|def| def.model.as_deref())
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("inherit"))
+            .map(str::to_owned)
+            .or(parent_model_override)
             .or_else(|| {
                 provider_hint.as_deref().and_then(|pid| {
                     self.provider_models
@@ -1848,7 +2198,11 @@ impl SubagentManager {
                 && let Some(entry) = guard.get_mut(subagent_id)
             {
                 entry.record.summary = step_label.clone();
+                if step > 0 {
+                    entry.event_count += 1;
+                }
             }
+            self.emit_live_update(parent_session_id, subagent_id);
             if step > 0 {
                 self.record_parent_status(
                     parent_session_id,
@@ -2059,29 +2413,6 @@ impl SubagentManager {
                         )
                     }
                     Some(descriptor)
-                        if descriptor.requires_approval
-                            && !subagent_tool_auto_approved(
-                                descriptor,
-                                &tool_call.input,
-                                isolated_worktree,
-                                write_permitted,
-                                child_permission_mode,
-                            ) =>
-                    {
-                        let err = AgentError::new(
-                            "agent.permission.read_only",
-                            format!(
-                                "tool `{}` requires interactive approval and cannot run unattended in subagent",
-                                tool_call.name
-                            ),
-                        );
-                        (
-                            serde_json::to_string(&err).unwrap_or_else(|_| err.message.clone()),
-                            true,
-                            Some(err),
-                        )
-                    }
-                    Some(descriptor)
                         if !write_permitted
                             && matches!(
                                 descriptor.side_effect,
@@ -2136,14 +2467,84 @@ impl SubagentManager {
                         } else {
                             Ok(tool_call.input.clone())
                         };
-                        match effective_input {
-                            Err(err) => (
+                        let broker_approval = if let Ok(ref eff_in) = effective_input
+                            && descriptor.requires_approval
+                            && !subagent_tool_auto_approved(
+                                descriptor,
+                                eff_in,
+                                isolated_worktree,
+                                write_permitted,
+                                child_permission_mode,
+                            ) {
+                            let broker = self
+                                .approval_broker
+                                .read()
+                                .ok()
+                                .and_then(|g| g.clone());
+                            let perm_req = PermissionRequest {
+                                session_id: child_session_id.to_owned(),
+                                turn_id: turn_id.clone(),
+                                action_id: tool_call.call_id.clone(),
+                                tool: tool_call.name.clone(),
+                                side_effect: descriptor.side_effect,
+                                summary: format!("Subagent ({role}) requests tool `{}`", tool_call.name),
+                                version: 1,
+                            };
+                            match broker.and_then(|b| {
+                                b.request_approval(parent_session_id, subagent_id, &perm_req)
+                            }) {
+                                Some(PermissionDecisionKind::Approved) => Ok(Some(AgentToolApproval {
+                                    request: perm_req,
+                                    decision: PermissionDecision {
+                                        session_id: child_session_id.to_owned(),
+                                        turn_id: turn_id.clone(),
+                                        action_id: tool_call.call_id.clone(),
+                                        version: 1,
+                                        decision: PermissionDecisionKind::Approved,
+                                    },
+                                })),
+                                Some(_) => {
+                                    Err(AgentError::new(
+                                        "agent.permission.denied",
+                                        format!(
+                                            "tool `{}` approval was denied by parent",
+                                            tool_call.name
+                                        ),
+                                    ))
+                                }
+                                None => Err(AgentError::new(
+                                    "agent.permission.read_only",
+                                    format!(
+                                        "tool `{}` requires interactive approval and cannot run unattended in subagent",
+                                        tool_call.name
+                                    ),
+                                )),
+                            }
+                        } else {
+                            Ok(None)
+                        };
+                        match (effective_input, broker_approval) {
+                            (Err(err), _) | (_, Err(err)) => (
                                 serde_json::to_string(&err).unwrap_or_else(|_| err.message.clone()),
                                 true,
                                 Some(err),
                             ),
-                            Ok(effective_input) => {
-                                let approval = if descriptor.requires_approval
+                            (Ok(effective_input), Ok(broker_approval)) => {
+                                let tool_live = format!(
+                                    "Step {}/{max_steps}: running {role} -> {}",
+                                    step + 1,
+                                    tool_call.name
+                                );
+                                if let Ok(mut guard) = self.entries.lock()
+                                    && let Some(entry) = guard.get_mut(subagent_id)
+                                {
+                                    entry.record.summary = tool_live;
+                                    entry.event_count += 1;
+                                }
+                                self.emit_live_update(parent_session_id, subagent_id);
+                                let approval = if let Some(approved) = broker_approval {
+                                    Some(approved)
+                                } else if descriptor.requires_approval
                                     && subagent_tool_auto_approved(
                                         descriptor,
                                         &effective_input,
@@ -2456,6 +2857,7 @@ impl SubagentManager {
         summary: &str,
         defer_parent_persist: bool,
     ) {
+        self.emit_live_update(parent_session_id, child_run_id);
         let pending = PendingParentStatus {
             parent_turn_id: parent_turn_id.map(str::to_owned),
             parent_event_id: parent_event_id.map(str::to_owned),
@@ -2720,8 +3122,8 @@ fn subagent_tool_auto_approved(
         return true;
     }
     if descriptor.name == "terminal.exec" {
-        let (cmd, path) = extract_command_and_path_from_args(input);
-        let cwd_safe = path.as_deref().is_none_or(|p| {
+        let (cmd, paths) = extract_command_and_paths_from_args(input);
+        let cwd_safe = paths.iter().all(|p| {
             let candidate = Path::new(p);
             !candidate.is_absolute() && !p.contains("..")
         });
@@ -2955,6 +3357,86 @@ fn run_git_apply(parent_root: &Path, diff_bytes: &[u8], check_only: bool) -> Res
     Ok(())
 }
 
+fn run_git_apply_3way_safe(
+    parent_root: &Path,
+    diff_bytes: &[u8],
+    tracked_paths: &[String],
+) -> Result<(), HarnessError> {
+    let mut snapshots: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    for rel in tracked_paths {
+        let abs = parent_root.join(rel);
+        let backup = std::fs::read(&abs).ok();
+        snapshots.push((abs, backup));
+    }
+
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["apply", "--3way", "--whitespace=nowarn", "-"])
+        .current_dir(parent_root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(HarnessError::Io)?;
+    let stdin = child.stdin.take();
+    let (apply_out, write_res) = std::thread::scope(|s| {
+        let writer = stdin.map(|mut pipe| {
+            s.spawn(move || -> std::io::Result<()> {
+                use std::io::Write;
+                pipe.write_all(diff_bytes)?;
+                pipe.flush()?;
+                Ok(())
+            })
+        });
+        let output = child.wait_with_output();
+        let write_result = match writer {
+            Some(handle) => match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err(std::io::Error::other("git apply stdin writer thread panicked")),
+            },
+            None => Ok(()),
+        };
+        (output, write_result)
+    });
+    let apply_out = apply_out.map_err(HarnessError::Io)?;
+    if apply_out.status.success() {
+        write_res.map_err(HarnessError::Io)?;
+        return Ok(());
+    }
+
+    // Roll back any conflict markers or unmerged index state so failed merges never leave dirty state.
+    if !tracked_paths.is_empty() {
+        let mut reset_cmd = std::process::Command::new("git");
+        reset_cmd.args(["reset", "--mixed", "--quiet", "--"]);
+        for rel in tracked_paths {
+            reset_cmd.arg(rel);
+        }
+        let _ = reset_cmd.current_dir(parent_root).output();
+    }
+    for (abs, backup) in snapshots {
+        match backup {
+            Some(bytes) => {
+                if let Some(parent) = abs.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&abs, bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(&abs);
+            }
+        }
+    }
+
+    let stderr = String::from_utf8_lossy(&apply_out.stderr);
+    let stdout = String::from_utf8_lossy(&apply_out.stdout);
+    let detail = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    Err(HarnessError::Agent(format!(
+        "worktree 3-way merge conflict: {detail}"
+    )))
+}
+
 fn summarize_workspace_context(sandbox: &WorkspaceSandbox) -> String {
     let mut parts = vec![format!("Root: {}", sandbox.root().display())];
     if let Ok(status) = git_status(sandbox)
@@ -3039,6 +3521,7 @@ fn derive_child_profile(
     parent: &AgentRuntimeProfile,
     subagent_id: &str,
     role: &str,
+    custom_system_prompt: Option<&str>,
     effective_scope: &DelegationScope,
 ) -> AgentRuntimeProfile {
     let allowed: BTreeSet<&str> = effective_scope
@@ -3051,6 +3534,11 @@ fn derive_child_profile(
     child.system_instructions.push(format!(
         "You are an isolated child subagent (`{role}`). Focus strictly on the assigned subtask and return a concise, verified answer."
     ));
+    if let Some(custom_prompt) = custom_system_prompt
+        && !custom_prompt.trim().is_empty()
+    {
+        child.system_instructions.push(custom_prompt.trim().to_owned());
+    }
     for plugin in &mut child.plugins {
         plugin.tools.retain(|tool| allowed.contains(tool.as_str()));
     }
@@ -3201,5 +3689,112 @@ mod tests {
         assert_eq!(scope.allowed_permissions, vec!["read"]);
         assert!(scope.inherit_conversation);
         assert!(!scope.inherit_knowledge);
+    }
+
+    #[test]
+    fn discover_custom_agents_parses_frontmatter_and_priority() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        let ws = temp.path().join("workspace");
+        std::fs::create_dir_all(home.join("agents")).expect("home agents dir");
+        std::fs::create_dir_all(ws.join(".claude").join("agents")).expect("claude agents dir");
+        std::fs::create_dir_all(ws.join(".lilia").join("agents")).expect("lilia agents dir");
+
+        std::fs::write(
+            home.join("agents").join("reviewer.md"),
+            "---\nname: reviewer\ntools: workspace.read_file\n---\nHome reviewer prompt",
+        )
+        .expect("write home reviewer");
+        std::fs::write(
+            ws.join(".claude").join("agents").join("reviewer.md"),
+            "---\nname: reviewer\ndescription: Security auditor\ntools: workspace.read_file, coding.git_diff\nmodel: claude-sonnet-4-6\nmax_steps: 4\npermissionMode: readOnly\n---\nFocus on security and edge cases.",
+        )
+        .expect("write claude reviewer");
+        std::fs::write(
+            ws.join(".lilia").join("agents").join("builder.md"),
+            "---\ntools:\n  - workspace.read_file\n  - terminal.exec\n---\nBuild and test changes.",
+        )
+        .expect("write lilia builder");
+
+        let defs = discover_custom_agents(Some(&home), Some(&ws));
+        assert_eq!(defs.len(), 2);
+        let reviewer = defs.iter().find(|d| d.name == "reviewer").expect("reviewer");
+        assert_eq!(reviewer.description.as_deref(), Some("Security auditor"));
+        assert_eq!(
+            reviewer.allowed_tools,
+            vec!["workspace.read_file", "coding.git_diff"]
+        );
+        assert_eq!(reviewer.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(reviewer.max_steps, Some(4));
+        assert_eq!(reviewer.permission_mode.as_deref(), Some("readOnly"));
+        assert_eq!(reviewer.system_prompt, "Focus on security and edge cases.");
+
+        let builder = defs.iter().find(|d| d.name == "builder").expect("builder");
+        assert_eq!(builder.allowed_tools, vec!["workspace.read_file", "terminal.exec"]);
+        assert_eq!(builder.system_prompt, "Build and test changes.");
+    }
+
+    #[test]
+    fn three_way_apply_merges_disjoint_parent_edits_and_rolls_back_conflicts() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@lilia.local"]);
+        run_git(&["config", "user.name", "Test"]);
+        let file = repo.join("notes.txt");
+        std::fs::write(&file, "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n")
+            .expect("write base");
+        run_git(&["add", "notes.txt"]);
+        run_git(&["commit", "-m", "base"]);
+
+        // Create child diff changing line9 while parent advances and changes line1 cleanly.
+        std::fs::write(&file, "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9-child\n")
+            .expect("write child");
+        let child_diff = run_git(&["diff", "--binary", "HEAD"]);
+        run_git(&["checkout", "--", "notes.txt"]);
+        std::fs::write(&file, "line1-parent\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n")
+            .expect("write parent");
+        run_git(&["add", "notes.txt"]);
+        run_git(&["commit", "-m", "parent edit"]);
+
+        run_git_apply_3way_safe(&repo, &child_diff, &[String::from("notes.txt")])
+            .expect("disjoint 3-way merge should succeed");
+        let merged = std::fs::read_to_string(&file).expect("read merged");
+        assert!(merged.contains("line1-parent"));
+        assert!(merged.contains("line9-child"));
+
+        // Now test conflicting edit on line1 -> should error and leave parent intact without markers.
+        run_git(&["checkout", "--", "notes.txt"]);
+        std::fs::write(&file, "line1-parent\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n")
+            .expect("reset parent");
+        let conflict_diff = {
+            std::fs::write(&file, "line1-child\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n")
+                .expect("write conflict");
+            let d = run_git(&["diff", "--binary", "HEAD"]);
+            std::fs::write(&file, "line1-parent-changed\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n")
+                .expect("write parent conflict");
+            d
+        };
+        let err = run_git_apply_3way_safe(&repo, &conflict_diff, &[String::from("notes.txt")])
+            .expect_err("overlapping conflict should fail");
+        assert!(err.to_string().contains("conflict"));
+        let preserved = std::fs::read_to_string(&file).expect("read after rollback");
+        assert!(preserved.starts_with("line1-parent-changed"));
+        assert!(!preserved.contains("<<<<<<<"));
     }
 }

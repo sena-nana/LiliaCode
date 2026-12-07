@@ -20,6 +20,7 @@ use mutsuki_runtime_contracts::{
 use mutsuki_runtime_sdk::{
     PluginBuilder, ProtocolSpec, Runner, RuntimeResult, SdkProtocol, map_work_batch_entries,
 };
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -204,6 +205,8 @@ pub struct SkillDescriptor {
     pub path: PathBuf,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<String>,
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
     #[serde(default = "default_true")]
@@ -465,15 +468,21 @@ impl SkillRegistry {
             return None;
         }
         let skill = self.get(cmd_token)?.clone();
-        let expanded_prompt = if rest.is_empty() {
+        let skill_dir = skill
+            .path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (rendered_body, consumed_args) = expand_skill_placeholders(&skill.body, rest, &skill_dir);
+        let expanded_prompt = if rest.is_empty() || consumed_args {
             format!(
                 "Apply skill `{}` ({}):\n\n{}",
-                skill.name, skill.description, skill.body
+                skill.name, skill.description, rendered_body
             )
         } else {
             format!(
                 "Apply skill `{}` ({}):\n\n{}\n\n---\nUser request:\n{}",
-                skill.name, skill.description, skill.body, rest
+                skill.name, skill.description, rendered_body, rest
             )
         };
         Some(SlashSkillInvocation {
@@ -590,6 +599,7 @@ pub fn parse_skill_markdown(
         .unwrap_or_else(|| format!("/{name}"));
 
     let allowed_tools = extract_allowed_tools(&mut fields, &mut arrays);
+    let scripts = discover_skill_scripts(path.parent());
 
     Ok(SkillDescriptor {
         name,
@@ -598,10 +608,118 @@ pub fn parse_skill_markdown(
         scope,
         path: path.to_path_buf(),
         allowed_tools,
+        scripts,
         metadata: fields,
         enabled: true,
         body: body.trim().to_owned(),
     })
+}
+
+fn tokenize_skill_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = raw.chars().peekable();
+    let mut has_token = false;
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            has_token = true;
+        } else if in_double {
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            } else if ch == '"' {
+                in_double = false;
+            } else {
+                current.push(ch);
+            }
+            has_token = true;
+        } else if ch.is_whitespace() {
+            if has_token {
+                args.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+        } else if ch == '\'' {
+            in_single = true;
+            has_token = true;
+        } else if ch == '"' {
+            in_double = true;
+            has_token = true;
+        } else {
+            current.push(ch);
+            has_token = true;
+        }
+    }
+    if has_token {
+        args.push(current);
+    }
+    args
+}
+
+fn expand_skill_placeholders(body: &str, rest: &str, skill_dir: &str) -> (String, bool) {
+    let positional = tokenize_skill_args(rest);
+    let mut out = body.replace("${CLAUDE_SKILL_DIR}", skill_dir);
+    let mut consumed = out.contains("$ARGUMENTS") || out.contains("${ARGUMENTS}");
+    if out.contains("${ARGUMENTS}") {
+        out = out.replace("${ARGUMENTS}", rest);
+    }
+    if out.contains("$ARGUMENTS") {
+        out = out.replace("$ARGUMENTS", rest);
+    }
+    for idx in 1..=9usize {
+        let placeholder = format!("${idx}");
+        let braced = format!("${{{idx}}}");
+        let val = positional.get(idx - 1).map(String::as_str).unwrap_or("");
+        if out.contains(&braced) {
+            consumed = true;
+            out = out.replace(&braced, val);
+        }
+        if out.contains(&placeholder) {
+            consumed = true;
+            out = out.replace(&placeholder, val);
+        }
+    }
+    (out, consumed)
+}
+
+fn discover_skill_scripts(skill_dir: Option<&Path>) -> Vec<String> {
+    let Some(base) = skill_dir else {
+        return Vec::new();
+    };
+    let scripts_root = base.join("scripts");
+    if !scripts_root.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    collect_skill_scripts_recursive(base, &scripts_root, 0, &mut out);
+    out.sort();
+    out
+}
+
+fn collect_skill_scripts_recursive(base: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_skill_scripts_recursive(base, &path, depth + 1, out);
+        } else if path.is_file()
+            && let Ok(rel) = path.strip_prefix(base)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
 }
 
 fn validate_skill_name(name: &str) -> Result<String, ExtensionsError> {
@@ -1253,6 +1371,56 @@ fn unquote_yaml_scalar(val: &str) -> String {
     }
 }
 
+/// Callback invoked when `skills.load` loads a skill for a session (`session_id`, `skill`).
+pub type SkillLoadedCallback = Arc<dyn Fn(Option<&str>, &SkillDescriptor) + Send + Sync>;
+
+/// Watches configured skill directories (`$LILIA_HOME/skills` and workspace skill roots)
+/// and fires `on_change` whenever `SKILL.md` or `scripts/` files change on disk.
+pub struct SkillDirectoryWatcher {
+    _watcher: RecommendedWatcher,
+}
+
+impl SkillDirectoryWatcher {
+    pub fn watch<F>(
+        lilia_home: Option<&Path>,
+        workspace_root: Option<&Path>,
+        on_change: F,
+    ) -> Result<Self, ExtensionsError>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(event) = res
+                && matches!(
+                    event.kind,
+                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                )
+            {
+                on_change();
+            }
+        })
+        .map_err(|err| ExtensionsError::InvalidSkill {
+            path: PathBuf::from("skills"),
+            reason: format!("failed initializing skill watcher: {err}"),
+        })?;
+        let mut roots = Vec::new();
+        if let Some(home) = lilia_home {
+            roots.push(home.join("skills"));
+        }
+        if let Some(ws) = workspace_root {
+            roots.push(ws.join(".claude").join("skills"));
+            roots.push(ws.join(".lilia").join("skills"));
+            roots.push(ws.join(".agents").join("skills"));
+        }
+        for root in roots {
+            if root.exists() {
+                let _ = watcher.watch(&root, RecursiveMode::Recursive);
+            }
+        }
+        Ok(Self { _watcher: watcher })
+    }
+}
+
 /// Configuration for the Mutsuki `lilia.context.skills` context provider plugin.
 #[derive(Clone)]
 pub struct SkillsContextConfig {
@@ -1260,6 +1428,7 @@ pub struct SkillsContextConfig {
     pub workspace_root: Option<PathBuf>,
     pub max_summary_bytes: usize,
     resolver: Option<Arc<dyn WorkspaceResolver>>,
+    on_skill_loaded: Option<SkillLoadedCallback>,
 }
 
 impl std::fmt::Debug for SkillsContextConfig {
@@ -1280,11 +1449,17 @@ impl SkillsContextConfig {
             workspace_root,
             max_summary_bytes: DEFAULT_MAX_SKILLS_SUMMARY_BYTES,
             resolver: None,
+            on_skill_loaded: None,
         }
     }
 
     pub fn with_resolver(mut self, resolver: Arc<dyn WorkspaceResolver>) -> Self {
         self.resolver = Some(resolver);
+        self
+    }
+
+    pub fn with_on_skill_loaded(mut self, callback: SkillLoadedCallback) -> Self {
+        self.on_skill_loaded = Some(callback);
         self
     }
 
@@ -1422,6 +1597,9 @@ impl SkillsToolRunner {
                 AgentError::new("agent.permission.denied", err.to_string()),
             ));
         }
+        if let Some(cb) = &self.config.on_skill_loaded {
+            cb(request.session_id.as_deref(), skill);
+        }
         let output = json!({
             "name": skill.name,
             "description": skill.description,
@@ -1429,6 +1607,7 @@ impl SkillsToolRunner {
             "scope": skill.scope,
             "path": skill.path.to_string_lossy(),
             "allowed_tools": skill.allowed_tools,
+            "scripts": skill.scripts,
             "metadata": skill.metadata,
             "body": skill.body,
         });
@@ -1628,9 +1807,14 @@ pub fn collect_skill_context_items(
         }
         if let Some(skill) = registry.get(&name) {
             let body = truncate_utf8(&skill.body, max_summary_bytes);
+            let scripts_note = if skill.scripts.is_empty() {
+                String::new()
+            } else {
+                format!("\nAvailable scripts: {}", skill.scripts.join(", "))
+            };
             let summary = format!(
-                "Active skill `{}` ({}):\n{}",
-                skill.name, skill.description, body
+                "Active skill `{}` ({}):{}\n{}",
+                skill.name, skill.description, scripts_note, body
             );
             items.push(build_context_item(
                 &format!("skills:active:{}", skill.name),

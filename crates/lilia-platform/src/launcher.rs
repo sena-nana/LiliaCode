@@ -28,6 +28,7 @@ pub struct LaunchRequest {
     pub project_path: Option<PathBuf>,
     pub mode: Option<String>,
     pub new_task_title: Option<String>,
+    pub prompt: Option<String>,
     pub import_legacy_path: Option<PathBuf>,
 }
 
@@ -37,6 +38,7 @@ impl LaunchRequest {
         self.project_path.is_none()
             && self.mode.is_none()
             && self.new_task_title.is_none()
+            && self.prompt.is_none()
             && self.import_legacy_path.is_none()
     }
 }
@@ -616,11 +618,12 @@ fn encode_ipc_request_line(token: &str, req: &LaunchRequest) -> String {
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned());
     format!(
-        "{{\"token\":{},\"project_path\":{},\"mode\":{},\"new_task_title\":{},\"import_legacy_path\":{}}}\n",
+        "{{\"token\":{},\"project_path\":{},\"mode\":{},\"new_task_title\":{},\"prompt\":{},\"import_legacy_path\":{}}}\n",
         json_escape(token),
         encode_opt_str(project_path.as_deref()),
         encode_opt_str(req.mode.as_deref()),
         encode_opt_str(req.new_task_title.as_deref()),
+        encode_opt_str(req.prompt.as_deref()),
         encode_opt_str(import_legacy_path.as_deref()),
     )
 }
@@ -673,6 +676,11 @@ fn parse_ipc_request_line(raw: &str) -> Result<(String, LaunchRequest), ()> {
         Some(JsonScalar::Null) | None => None,
         _ => return Err(()),
     };
+    let prompt = match fields.get("prompt") {
+        Some(JsonScalar::String(v)) => Some(v.clone()),
+        Some(JsonScalar::Null) | None => None,
+        _ => return Err(()),
+    };
     let import_legacy_path = match fields.get("import_legacy_path") {
         Some(JsonScalar::String(v)) => Some(PathBuf::from(v)),
         Some(JsonScalar::Null) | None => None,
@@ -684,6 +692,7 @@ fn parse_ipc_request_line(raw: &str) -> Result<(String, LaunchRequest), ()> {
             project_path,
             mode,
             new_task_title,
+            prompt,
             import_legacy_path,
         },
     ))
@@ -1081,6 +1090,7 @@ mod tests {
             project_path: Some(PathBuf::from(r"C:\Work\Initial Project")),
             mode: Some("standard".to_string()),
             new_task_title: None,
+            prompt: None,
             import_legacy_path: None,
         };
 
@@ -1122,6 +1132,7 @@ mod tests {
             project_path: Some(PathBuf::from(r"C:\Work\Second Repo")),
             mode: Some("code".to_string()),
             new_task_title: Some("Fix \"quotes\" & \\path\\".to_string()),
+            prompt: Some("Review this diff".to_string()),
             import_legacy_path: Some(PathBuf::from(r"C:\Legacy\lilia.db")),
         };
         let second = acquire_single_instance_with_handler(&home, forwarded_req.clone(), |_| {

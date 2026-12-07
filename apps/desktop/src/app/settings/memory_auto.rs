@@ -1317,11 +1317,13 @@ mod tests {
         assert_eq!(automation_run_row_from_record(&failed).status, "失败");
         assert_eq!(automation_run_row_from_record(&completed).status, "已完成");
 
-        let (w_title, w_body) = automation_tick_notification_content(&[waiting.clone()]);
+        let (w_title, w_body) =
+            automation_tick_notification_content(std::slice::from_ref(&waiting));
         assert!(w_title.contains("等待审批"));
         assert!(w_body.contains("Need tool permission"));
 
-        let (f_title, f_body) = automation_tick_notification_content(&[failed.clone()]);
+        let (f_title, f_body) =
+            automation_tick_notification_content(std::slice::from_ref(&failed));
         assert!(f_title.contains("失败"));
         assert!(f_body.contains("timeout"));
 

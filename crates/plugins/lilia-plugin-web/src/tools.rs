@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 
 use crate::WebPluginConfig;
 use crate::error::WebError;
-use crate::fetch::{WebFetchRequest, fetch_url};
+use crate::fetch::{WebFetchRequest, fetch_url_with_browser_fallback};
 use crate::search::{WebSearchProviderKind, WebSearchRequest, search_web};
 
 /// Mutsuki plugin ID for LiliaCode web fetch and web search tools.
@@ -155,7 +155,10 @@ pub fn execute_tool_request(
                 timeout_ms: optional_positive_u64(input, "timeout_ms")?,
                 extract_markdown: optional_bool(input, "extract_markdown")?,
             };
-            let result = fetch_url(&req, config.fetch_limits()).map_err(web_to_agent_error)?;
+            let fallback = config.browser_fallback().map(|arc| arc.as_ref());
+            let result =
+                fetch_url_with_browser_fallback(&req, config.fetch_limits(), fallback)
+                    .map_err(web_to_agent_error)?;
             serialize_tool_output(result)
         }
         WEB_SEARCH_TOOL_NAME | "web.search" => {

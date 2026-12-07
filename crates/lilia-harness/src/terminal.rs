@@ -10,7 +10,7 @@ use lilia_contracts::{
 };
 use lilia_plugin_terminal::{PtySessionInfo, PtySessionManager, TerminalError};
 
-pub const DEFAULT_TERMINAL_SCROLLBACK_ROWS: usize = 400;
+pub const DEFAULT_TERMINAL_SCROLLBACK_ROWS: usize = 5000;
 const MAX_ONE_SHOT_ANSI_BYTES: usize = 64 * 1024;
 
 /// Clamps terminal dimensions to safe UI/PTY bounds (`cols: 20..=240`, `rows: 6..=120`).

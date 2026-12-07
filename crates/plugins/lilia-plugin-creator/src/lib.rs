@@ -1472,4 +1472,107 @@ fn main() {
             report.errors
         );
     }
+
+    #[test]
+    fn conformance_rejects_lib_only_tools_and_runtime_auto_respawns_dead_child() {
+        let dir = tempdir().expect("tempdir");
+        let plugins_root = dir.path().join("plugins");
+        let cfg = test_runtime_config(&plugins_root);
+
+        // 1. Lib-only plugin declaring tools without src/main.rs or entrypoint must be rejected on conformance.
+        let lib_only_dir = plugins_root.join("lib-only");
+        fs::create_dir_all(lib_only_dir.join("src")).expect("lib-only src");
+        fs::write(
+            lib_only_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "plugin_id": "lib-only",
+                "name": "Lib Only",
+                "version": "1.0.0",
+                "description": "No binary",
+                "kind": "rust_crate",
+                "protocol_id": "lilia.user.lib_only.tool/execute@1",
+                "tools": ["lib.fake"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            lib_only_dir.join("Cargo.toml"),
+            "[package]\nname = \"lib_only\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(lib_only_dir.join("src/lib.rs"), "pub fn ping() {}\n").unwrap();
+
+        let report = validate_user_plugin_with_options(
+            &plugins_root,
+            "lib-only",
+            &ValidationOptions {
+                run_build_check: false,
+                run_conformance_check: true,
+                build_timeout_ms: 10_000,
+            },
+        )
+        .expect("validate report");
+        assert!(!report.valid);
+        assert!(
+            report.errors.iter().any(|e| e.contains("no runnable entrypoint")),
+            "expected no runnable entrypoint error, got: {:?}",
+            report.errors
+        );
+
+        let err = reload_user_plugin_live(
+            &cfg,
+            "lib-only",
+            &ReloadOptions {
+                run_build_check: false,
+                run_conformance_check: true,
+            },
+        )
+        .expect_err("lib-only live reload with tools must fail conformance");
+        assert!(err.to_string().contains("no runnable entrypoint"));
+
+        // 2. Process plugin auto-respawns cleanly if its child process died unexpectedly.
+        let req = ScaffoldPluginRequest::new("respawn-proc", "Respawn Proc", "Respawn test")
+            .with_kind(UserPluginKind::Process)
+            .with_tool_name("calc.add");
+        scaffold_user_plugin(&plugins_root, &req).expect("scaffold");
+        let proc_dir = plugins_root.join("respawn-proc");
+        let bin_name = format!("respawn_bin{}", std::env::consts::EXE_SUFFIX);
+        let bin_path = proc_dir.join(&bin_name);
+        compile_user_plugin_binary(&bin_path, "respawn-proc", "1.0.0", 7);
+        fs::write(
+            proc_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "plugin_id": "respawn-proc",
+                "name": "Respawn Proc",
+                "version": "1.0.0",
+                "description": "Respawn test",
+                "kind": "process",
+                "protocol_id": "lilia.user.respawn.tool/execute@1",
+                "tools": ["calc.add"],
+                "entrypoint": { "command": format!("./{bin_name}"), "args": [] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        reload_user_plugin_live(&cfg, "respawn-proc", &ReloadOptions::default())
+            .expect("live reload respawn-proc");
+
+        // Simulate child crash by closing its stdin/killing child cleanly via client shutdown.
+        let old_client = cfg.runtime.loaded_plugins()[0].plugin_id.clone();
+        assert_eq!(old_client, "respawn-proc");
+        // Access runtime execution first, then kill child process directly via shutdown on cloned client.
+        let initial = cfg
+            .runtime
+            .execute_user_tool("calc.add", json!({}))
+            .expect("initial call succeeds");
+        assert_eq!(initial["sum"], 7);
+        cfg.runtime.shutdown_plugin_process_for_test("respawn-proc");
+        let recovered = cfg
+            .runtime
+            .execute_user_tool("calc.add", json!({}))
+            .expect("auto-respawn must recover tool execution");
+        assert_eq!(recovered["sum"], 7);
+        cfg.runtime.shutdown_all();
+    }
 }

@@ -1,25 +1,24 @@
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use reqwest::Method;
-use reqwest::Url;
-use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::{Client, Method, Url};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 
 use crate::HarnessError;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
-const STREAM_BUF_BYTES: usize = 8 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(120);
+const UPSTREAM_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Returns `true` when `endpoint` is a plain `http://` URL targeting a non-loopback host
 /// (e.g., a LAN IP or hostname), which Mutsuki's built-in HTTP adapters reject unless bridged
@@ -43,17 +42,19 @@ fn is_loopback_host(host: Option<&str>) -> bool {
 }
 
 /// Lightweight local loopback HTTP/1.1 streaming reverse proxy (`127.0.0.1:0`) backed by
-/// `reqwest::blocking::Client`.
+/// async `reqwest::Client`.
 ///
-/// Enables Mutsuki's strict HTTPS/loopback adapters to route through configured `http://` /
-/// `https://` proxies AND non-loopback `http://` LAN endpoints,
-/// while streaming SSE chunks incrementally via `Transfer-Encoding: chunked` and cancelling
-/// upstream reads when the client disconnects.
+/// Enables Mutsuki's strict HTTPS/loopback adapters to route through configured `http://`,
+/// `https://`, or `socks5://`/`socks5h://` proxies AND non-loopback `http://` LAN endpoints,
+/// while streaming SSE chunks incrementally via `Transfer-Encoding: chunked` with per-chunk
+/// idle timeout (no total request duration cap) and graceful retirement for in-flight streams.
 pub struct LocalProxyBridge {
     addr: SocketAddr,
     local_endpoint: String,
-    shutdown: Arc<AtomicBool>,
-    accept_thread: Option<JoinHandle<()>>,
+    accept_shutdown: Arc<AtomicBool>,
+    stream_abort: Arc<AtomicBool>,
+    accept_notify: Arc<Notify>,
+    driver_thread: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for LocalProxyBridge {
@@ -102,7 +103,6 @@ impl LocalProxyBridge {
 
         let mut client_builder = Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(UPSTREAM_READ_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none());
         if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
             crate::provider_config::validate_proxy_url(raw_proxy)?;
@@ -117,17 +117,21 @@ impl LocalProxyBridge {
             HarnessError::Agent(format!("failed building proxy HTTP client: {err}"))
         })?;
 
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        listener.set_nonblocking(true)?;
-        let addr = listener.local_addr()?;
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        std_listener.set_nonblocking(true)?;
+        let addr = std_listener.local_addr()?;
         let local_endpoint = if upstream_base_path.is_empty() {
             format!("http://{addr}")
         } else {
             format!("http://{addr}{upstream_base_path}")
         };
 
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_accept = Arc::clone(&shutdown);
+        let accept_shutdown = Arc::new(AtomicBool::new(false));
+        let stream_abort = Arc::new(AtomicBool::new(false));
+        let accept_notify = Arc::new(Notify::new());
+        let accept_shutdown_loop = Arc::clone(&accept_shutdown);
+        let stream_abort_loop = Arc::clone(&stream_abort);
+        let accept_notify_loop = Arc::clone(&accept_notify);
         let target_cfg = Arc::new(UpstreamTarget {
             origin: upstream_origin,
             base_path: upstream_base_path,
@@ -135,46 +139,93 @@ impl LocalProxyBridge {
             client,
         });
 
-        let accept_thread = thread::Builder::new()
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let driver_thread = thread::Builder::new()
             .name(format!("lilia-proxy-bridge-{}", addr.port()))
             .spawn(move || {
-                loop {
-                    if shutdown_accept.load(Ordering::Acquire) {
-                        break;
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err.to_string()));
+                        return;
                     }
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            if shutdown_accept.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let _ = stream.set_nonblocking(false);
-                            let target = Arc::clone(&target_cfg);
-                            let conn_shutdown = Arc::clone(&shutdown_accept);
-                            let _ = thread::Builder::new()
-                                .name("lilia-proxy-conn".into())
-                                .spawn(move || {
-                                    let _ = handle_connection(stream, &target, &conn_shutdown);
-                                });
+                };
+                rt.block_on(async move {
+                    let listener = match TcpListener::from_std(std_listener) {
+                        Ok(l) => l,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(err.to_string()));
+                            return;
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(10));
+                    };
+                    let _ = ready_tx.send(Ok(()));
+                    let mut inflight = Vec::new();
+                    loop {
+                        if accept_shutdown_loop.load(Ordering::Acquire) {
+                            break;
                         }
-                        Err(_) => {
-                            if shutdown_accept.load(Ordering::Acquire) {
-                                break;
+                        tokio::select! {
+                            _ = accept_notify_loop.notified() => {
+                                if accept_shutdown_loop.load(Ordering::Acquire) {
+                                    break;
+                                }
                             }
-                            thread::sleep(Duration::from_millis(10));
+                            accepted = listener.accept() => {
+                                match accepted {
+                                    Ok((stream, _)) => {
+                                        if accept_shutdown_loop.load(Ordering::Acquire) {
+                                            break;
+                                        }
+                                        let target = Arc::clone(&target_cfg);
+                                        let abort = Arc::clone(&stream_abort_loop);
+                                        inflight.retain(|h: &tokio::task::JoinHandle<()>| !h.is_finished());
+                                        inflight.push(tokio::spawn(async move {
+                                            let _ = handle_connection(stream, &target, &abort).await;
+                                        }));
+                                    }
+                                    Err(_) => {
+                                        tokio::time::sleep(Duration::from_millis(10)).await;
+                                    }
+                                }
+                            }
                         }
                     }
-                }
+                    if !stream_abort_loop.load(Ordering::Acquire) {
+                        for handle in inflight {
+                            let _ = handle.await;
+                        }
+                    }
+                });
             })?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => return Err(HarnessError::Agent(msg)),
+            Err(_) => {
+                return Err(HarnessError::Agent(
+                    "proxy bridge driver thread exited before ready".into(),
+                ));
+            }
+        }
 
         Ok(Self {
             addr,
             local_endpoint,
-            shutdown,
-            accept_thread: Some(accept_thread),
+            accept_shutdown,
+            stream_abort,
+            accept_notify,
+            driver_thread: Some(driver_thread),
         })
+    }
+
+    /// Stops accepting new connections while letting already-active SSE streams drain naturally.
+    pub fn retire(&self) {
+        self.accept_shutdown.store(true, Ordering::Release);
+        self.accept_notify.notify_waiters();
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -192,9 +243,10 @@ impl LocalProxyBridge {
 
 impl Drop for LocalProxyBridge {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(50));
-        if let Some(handle) = self.accept_thread.take() {
+        self.stream_abort.store(true, Ordering::Release);
+        self.accept_shutdown.store(true, Ordering::Release);
+        self.accept_notify.notify_waiters();
+        if let Some(handle) = self.driver_thread.take() {
             let _ = handle.join();
         }
     }
@@ -279,21 +331,24 @@ fn merge_query_strings(base: Option<&str>, incoming: Option<&str>) -> Option<Str
     }
 }
 
-fn handle_connection(
+async fn handle_connection(
     mut stream: TcpStream,
     target: &UpstreamTarget,
-    shutdown: &AtomicBool,
+    stream_abort: &AtomicBool,
 ) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(SOCKET_READ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT));
-    let cloned = stream.try_clone()?;
-    let mut reader = BufReader::new(cloned);
+    let (read_half, mut write_half) = stream.split();
+    let mut reader = BufReader::new(read_half);
 
-    let parsed = match read_http_request(&mut reader, &mut stream) {
-        Ok(Some(req)) => req,
-        Ok(None) => return Ok(()),
-        Err(err) => {
+    let parsed = match tokio::time::timeout(
+        SOCKET_READ_TIMEOUT,
+        read_http_request(&mut reader, &mut write_half),
+    )
+    .await
+    {
+        Ok(Ok(Some(req))) => req,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(err)) => {
             if matches!(
                 err.kind(),
                 std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
@@ -304,17 +359,19 @@ fn handle_connection(
                 } else {
                     (400, "Bad Request")
                 };
-                let _ = write_simple_error(&mut stream, code, reason, &msg);
+                let _ = write_simple_error(&mut write_half, code, reason, &msg).await;
             }
             return Err(err);
         }
+        Err(_) => return Ok(()),
     };
     let (method_str, raw_target, headers, body) = parsed;
 
     let method = match Method::from_bytes(method_str.as_bytes()) {
         Ok(m) => m,
         Err(_) => {
-            return write_simple_error(&mut stream, 400, "Bad Request", "invalid HTTP method");
+            return write_simple_error(&mut write_half, 400, "Bad Request", "invalid HTTP method")
+                .await;
         }
     };
     let is_head = method == Method::HEAD;
@@ -325,15 +382,27 @@ fn handle_connection(
         req_builder = req_builder.body(body);
     }
 
-    let mut upstream_resp = match req_builder.send() {
-        Ok(resp) => resp,
-        Err(err) => {
+    let mut upstream_resp = match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, req_builder.send())
+        .await
+    {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => {
             return write_simple_error(
-                &mut stream,
+                &mut write_half,
                 502,
                 "Bad Gateway",
                 &format!("upstream proxy request failed: {err}"),
-            );
+            )
+            .await;
+        }
+        Err(_) => {
+            return write_simple_error(
+                &mut write_half,
+                504,
+                "Gateway Timeout",
+                "upstream proxy response headers timed out",
+            )
+            .await;
         }
     };
 
@@ -364,39 +433,53 @@ fn handle_connection(
         || (100..200).contains(&status.as_u16());
     if no_body {
         header_block.push_str("Connection: close\r\n\r\n");
-        stream.write_all(header_block.as_bytes())?;
-        stream.flush()?;
+        tokio::time::timeout(
+            SOCKET_WRITE_TIMEOUT,
+            write_half.write_all(header_block.as_bytes()),
+        )
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout"))??;
+        write_half.flush().await?;
         return Ok(());
     }
 
     header_block.push_str("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
-    stream.write_all(header_block.as_bytes())?;
-    stream.flush()?;
+    tokio::time::timeout(
+        SOCKET_WRITE_TIMEOUT,
+        write_half.write_all(header_block.as_bytes()),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout"))??;
+    write_half.flush().await?;
 
-    let mut buf = [0u8; STREAM_BUF_BYTES];
     loop {
-        if shutdown.load(Ordering::Acquire) {
+        if stream_abort.load(Ordering::Acquire) {
             break;
         }
-        match upstream_resp.read(&mut buf) {
-            Ok(0) => {
-                let _ = stream.write_all(b"0\r\n\r\n");
-                let _ = stream.flush();
+        match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream_resp.chunk()).await {
+            Ok(Ok(None)) => {
+                let _ = write_half.write_all(b"0\r\n\r\n").await;
+                let _ = write_half.flush().await;
                 break;
             }
-            Ok(n) => {
-                let chunk_hdr = format!("{n:x}\r\n");
-                if stream.write_all(chunk_hdr.as_bytes()).is_err()
-                    || stream.write_all(&buf[..n]).is_err()
-                    || stream.write_all(b"\r\n").is_err()
-                    || stream.flush().is_err()
+            Ok(Ok(Some(chunk))) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let chunk_hdr = format!("{:x}\r\n", chunk.len());
+                if tokio::time::timeout(SOCKET_WRITE_TIMEOUT, async {
+                    write_half.write_all(chunk_hdr.as_bytes()).await?;
+                    write_half.write_all(&chunk).await?;
+                    write_half.write_all(b"\r\n").await?;
+                    write_half.flush().await
+                })
+                .await
+                .is_err()
                 {
-                    // Client disconnected or cancelled the stream: drop `upstream_resp` promptly.
                     break;
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Ok(Err(_)) | Err(_) => break,
         }
     }
     Ok(())
@@ -404,17 +487,13 @@ fn handle_connection(
 
 type ParsedHttpRequest = (String, String, HeaderMap, Vec<u8>);
 
-fn read_line_bounded(
-    reader: &mut impl BufRead,
+async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
     max_bytes: usize,
 ) -> std::io::Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
-        let available = match reader.fill_buf() {
-            Ok(b) => b,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        };
+        let available = reader.fill_buf().await?;
         if available.is_empty() {
             if buf.is_empty() {
                 return Ok(None);
@@ -449,11 +528,11 @@ fn read_line_bounded(
     }
 }
 
-fn read_http_request(
-    reader: &mut BufReader<TcpStream>,
-    writer: &mut TcpStream,
+async fn read_http_request<R: tokio::io::AsyncBufRead + Unpin, W: AsyncWriteExt + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
 ) -> std::io::Result<Option<ParsedHttpRequest>> {
-    let Some(request_line) = read_line_bounded(reader, MAX_HEADER_BYTES)? else {
+    let Some(request_line) = read_line_bounded(reader, MAX_HEADER_BYTES).await? else {
         return Ok(None);
     };
     let trimmed_line = request_line.trim_end_matches(['\r', '\n']);
@@ -475,7 +554,7 @@ fn read_http_request(
                 "HTTP request headers exceed maximum allowed size",
             ));
         }
-        let Some(line) = read_line_bounded(reader, remaining)? else {
+        let Some(line) = read_line_bounded(reader, remaining).await? else {
             break;
         };
         header_bytes += line.len();
@@ -524,15 +603,15 @@ fn read_http_request(
     }
 
     if expect_100 {
-        writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
-        writer.flush()?;
+        writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+        writer.flush().await?;
     }
 
     let body = if is_chunked {
-        read_chunked_body(reader)?
+        read_chunked_body(reader).await?
     } else if let Some(len) = content_length {
         let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf)?;
+        reader.read_exact(&mut buf).await?;
         buf
     } else {
         Vec::new()
@@ -558,10 +637,12 @@ fn read_http_request(
     Ok(Some((method.to_owned(), target.to_owned(), headers, body)))
 }
 
-fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> std::io::Result<Vec<u8>> {
+async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
-        let Some(size_line) = read_line_bounded(reader, MAX_HEADER_BYTES)? else {
+        let Some(size_line) = read_line_bounded(reader, MAX_HEADER_BYTES).await? else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "premature EOF while reading chunk size",
@@ -578,7 +659,7 @@ fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> std::io::Result<Vec<u
         })?;
         if size == 0 {
             loop {
-                let Some(trailer) = read_line_bounded(reader, MAX_HEADER_BYTES)? else {
+                let Some(trailer) = read_line_bounded(reader, MAX_HEADER_BYTES).await? else {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "premature EOF while reading chunk trailers",
@@ -603,10 +684,10 @@ fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> std::io::Result<Vec<u
             ));
         }
         let mut chunk = vec![0u8; size];
-        reader.read_exact(&mut chunk)?;
+        reader.read_exact(&mut chunk).await?;
         out.extend_from_slice(&chunk);
         let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf)?;
+        reader.read_exact(&mut crlf).await?;
         if crlf != *b"\r\n" {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -646,8 +727,8 @@ fn is_hop_by_hop_header(lower_name: &str, connection_tokens: &HashSet<String>) -
     ) || connection_tokens.contains(lower_name)
 }
 
-fn write_simple_error(
-    stream: &mut TcpStream,
+async fn write_simple_error<W: AsyncWriteExt + Unpin>(
+    stream: &mut W,
     code: u16,
     reason: &str,
     message: &str,
@@ -656,26 +737,33 @@ fn write_simple_error(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}",
         message.len()
     );
-    stream.write_all(resp.as_bytes())?;
-    stream.flush()
+    stream.write_all(resp.as_bytes()).await?;
+    stream.flush().await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
     use std::time::Instant;
 
     #[test]
-    fn proxy_bridge_rejects_socks_preserves_query_disables_redirects_and_bounds_body() {
-        // 1. Reject socks proxy URLs upfront.
-        let err = LocalProxyBridge::start(
+    fn proxy_bridge_supports_socks_preserves_query_disables_redirects_and_bounds_body() {
+        // 1. Accept socks5:// / socks5h:// and reject unsupported schemes upfront.
+        let socks_bridge = LocalProxyBridge::start(
             "http://127.0.0.1:9999/v1",
             Some("socks5://127.0.0.1:1080"),
         )
-        .err()
-        .expect("socks5 proxy should be rejected");
-        assert!(err.to_string().to_lowercase().contains("socks"));
+        .expect("socks5 proxy should be supported");
+        drop(socks_bridge);
+
+        let err = LocalProxyBridge::start(
+            "http://127.0.0.1:9999/v1",
+            Some("ftp://127.0.0.1:21"),
+        )
+        .expect_err("unsupported proxy scheme should be rejected");
+        assert!(err.to_string().contains("socks5://"));
 
         // 2. IPv6 formatting helper must not double-bracket `[::1]`.
         let bridge_v6 =
@@ -690,7 +778,7 @@ mod tests {
         );
 
         // 3. Preserve upstream query params, disable redirects, and enforce body size / chunked EOF.
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind upstream");
+        let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind upstream");
         let port = listener.local_addr().unwrap().port();
         let seen_targets = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen_srv = Arc::clone(&seen_targets);
@@ -727,7 +815,7 @@ mod tests {
         )
         .expect("start bridge");
 
-        let client = Client::builder()
+        let client = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
@@ -744,7 +832,7 @@ mod tests {
         assert_eq!(redir.status().as_u16(), 302);
 
         // Oversized Content-Length (>32 MiB) -> 413 Payload Too Large.
-        let mut raw_oversize = TcpStream::connect(bridge.local_addr()).unwrap();
+        let mut raw_oversize = StdTcpStream::connect(bridge.local_addr()).unwrap();
         write!(
             raw_oversize,
             "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
@@ -756,7 +844,7 @@ mod tests {
         assert!(status_buf.contains("413"), "got: {status_buf}");
 
         // Premature chunked EOF -> 400 Bad Request (never forwarded as complete).
-        let mut raw_chunked = TcpStream::connect(bridge.local_addr()).unwrap();
+        let mut raw_chunked = StdTcpStream::connect(bridge.local_addr()).unwrap();
         write!(
             raw_chunked,
             "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"

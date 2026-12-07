@@ -63,7 +63,12 @@ impl McpEventHub {
     fn handle_incoming_line(&self, trimmed: &str) -> Option<JsonRpcResponse> {
         let val: Value = serde_json::from_str(trimmed).ok()?;
         if let Some(method) = val.get("method").and_then(Value::as_str) {
-            if method == "notifications/tools/list_changed" {
+            if matches!(
+                method,
+                "notifications/tools/list_changed"
+                    | "notifications/resources/list_changed"
+                    | "notifications/prompts/list_changed"
+            ) {
                 self.tools_list_changed.store(true, Ordering::Release);
                 let cb = self.tools_changed_cb.lock().ok().and_then(|g| g.clone());
                 if let Some(callback) = cb {
@@ -698,6 +703,8 @@ pub struct StreamableHttpTransport {
     credentials: Arc<dyn McpCredentialResolver>,
     legacy_sse: bool,
     legacy_state: Mutex<Option<LegacySseSession>>,
+    sse_listen_started: AtomicBool,
+    sse_closed: Arc<AtomicBool>,
     session_id: Mutex<Option<String>>,
     next_id: AtomicU64,
     events: Arc<McpEventHub>,
@@ -730,6 +737,8 @@ impl StreamableHttpTransport {
             credentials,
             legacy_sse: false,
             legacy_state: Mutex::new(None),
+            sse_listen_started: AtomicBool::new(false),
+            sse_closed: Arc::new(AtomicBool::new(false)),
             session_id: Mutex::new(None),
             next_id: AtomicU64::new(1),
             events: Arc::new(McpEventHub::new(None)),
@@ -765,11 +774,86 @@ impl StreamableHttpTransport {
         if let Ok(mut guard) = self.session_id.lock() {
             *guard = None;
         }
+        self.sse_closed.store(true, Ordering::Release);
         if let Ok(mut legacy) = self.legacy_state.lock()
             && let Some(session) = legacy.take()
         {
             session.closed.store(true, Ordering::Release);
         }
+    }
+
+    fn maybe_start_streamable_sse_listener(&self, endpoint: &str) {
+        if self.sse_closed.load(Ordering::Acquire)
+            || self
+                .sse_listen_started
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return;
+        }
+        let Ok(mut headers) = self.build_headers() else {
+            return;
+        };
+        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        let endpoint_owned = endpoint.to_owned();
+        let closed = Arc::clone(&self.sse_closed);
+        let events = Arc::clone(&self.events);
+        let _ = std::thread::Builder::new()
+            .name("mcp-streamable-sse".to_owned())
+            .spawn(move || {
+                let Ok(client) = reqwest::blocking::Client::builder()
+                    .connect_timeout(Duration::from_secs(10))
+                    .build()
+                else {
+                    return;
+                };
+                let Ok(resp) = client.get(&endpoint_owned).headers(headers).send() else {
+                    return;
+                };
+                let status = resp.status();
+                let is_sse = resp
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+                if !status.is_success() || !is_sse {
+                    return;
+                }
+                let mut reader = BufReader::new(resp);
+                let mut raw_line = String::new();
+                let mut data_lines: Vec<String> = Vec::new();
+                loop {
+                    if closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    raw_line.clear();
+                    let read_bytes = match reader.read_line(&mut raw_line) {
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                    let line = raw_line.trim_end_matches(&['\r', '\n'][..]);
+                    if read_bytes == 0 || line.is_empty() {
+                        if !data_lines.is_empty() {
+                            let payload = data_lines.join("\n");
+                            data_lines.clear();
+                            let trimmed = payload.trim();
+                            if !trimmed.is_empty() && trimmed != "[DONE]" {
+                                let _ = events.handle_incoming_line(trimmed);
+                            }
+                        }
+                        if read_bytes == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    if line.starts_with(':') {
+                        continue;
+                    }
+                    if let Some(rest) = line.strip_prefix("data:") {
+                        data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+                    }
+                }
+            });
     }
 
     fn active_legacy_session(&self) -> Option<LegacySseSession> {
@@ -1163,7 +1247,7 @@ impl McpTransport for StreamableHttpTransport {
             )));
         }
 
-        if content_type.contains("text/event-stream") {
+        let result = if content_type.contains("text/event-stream") {
             let parsed =
                 read_sse_jsonrpc_response(response, id, timeout, method, Some(&self.events))?;
             unwrap_jsonrpc_response(parsed)
@@ -1177,7 +1261,11 @@ impl McpTransport for StreamableHttpTransport {
                 ))
             })?;
             unwrap_jsonrpc_response(parsed)
+        };
+        if result.is_ok() && method == "initialize" {
+            self.maybe_start_streamable_sse_listener(&endpoint);
         }
+        result
     }
 
     fn send_notification(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
@@ -1284,6 +1372,7 @@ impl McpTransport for StreamableHttpTransport {
     }
 
     fn shutdown(&self) -> Result<(), McpError> {
+        self.sse_closed.store(true, Ordering::Release);
         let session = self
             .session_id
             .lock()
@@ -1304,6 +1393,17 @@ impl McpTransport for StreamableHttpTransport {
             let _ = client.delete(&endpoint).headers(headers).send();
         }
         Ok(())
+    }
+}
+
+impl Drop for StreamableHttpTransport {
+    fn drop(&mut self) {
+        self.sse_closed.store(true, Ordering::Release);
+        if let Ok(mut legacy) = self.legacy_state.lock()
+            && let Some(sse) = legacy.take()
+        {
+            sse.closed.store(true, Ordering::Release);
+        }
     }
 }
 

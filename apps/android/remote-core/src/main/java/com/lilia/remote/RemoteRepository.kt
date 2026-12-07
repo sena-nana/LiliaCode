@@ -2,7 +2,15 @@ package com.lilia.remote
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import java.security.KeyStore
+import java.util.Base64
 import java.util.UUID
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -12,11 +20,77 @@ interface RemoteDeviceStore {
     fun markActivePcSeen(pc: SavedPc, now: Long = System.currentTimeMillis()): SavedPc
 }
 
+internal interface TokenCipher {
+    fun encrypt(plain: String): String
+    fun decrypt(stored: String): String
+}
+
+internal object PassThroughTokenCipher : TokenCipher {
+    override fun encrypt(plain: String): String = plain
+    override fun decrypt(stored: String): String = stored
+}
+
+internal class AndroidKeystoreTokenCipher : TokenCipher {
+    override fun encrypt(plain: String): String {
+        if (plain.isEmpty() || plain.startsWith(PREFIX)) return plain
+        return runCatching {
+            val key = getOrCreateKey() ?: return plain
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val ivB64 = Base64.getEncoder().encodeToString(cipher.iv)
+            val ctB64 = Base64.getEncoder().encodeToString(
+                cipher.doFinal(plain.toByteArray(Charsets.UTF_8)),
+            )
+            "$PREFIX$ivB64:$ctB64"
+        }.getOrDefault(plain)
+    }
+
+    override fun decrypt(stored: String): String {
+        if (stored.isEmpty() || !stored.startsWith(PREFIX)) return stored
+        return runCatching {
+            val payload = stored.removePrefix(PREFIX)
+            val sep = payload.indexOf(':')
+            if (sep <= 0) return ""
+            val iv = Base64.getDecoder().decode(payload.substring(0, sep))
+            val ct = Base64.getDecoder().decode(payload.substring(sep + 1))
+            val key = getOrCreateKey() ?: return ""
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8)
+        }.getOrDefault("")
+    }
+
+    private fun getOrCreateKey(): SecretKey? {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        gen.init(
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build(),
+        )
+        return gen.generateKey()
+    }
+
+    companion object {
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val KEY_ALIAS = "lilia_remote_token_v1"
+        private const val PREFIX = "enc:v1:"
+    }
+}
+
 class RemoteRepository internal constructor(
     private val prefs: RemotePreferences,
+    private val tokenCipher: TokenCipher = PassThroughTokenCipher,
 ) : RemoteDeviceStore {
     constructor(context: Context) : this(
         AndroidRemotePreferences(context.getSharedPreferences("lilia_remote", Context.MODE_PRIVATE)),
+        AndroidKeystoreTokenCipher(),
     )
 
     override fun deviceEndpointId(): String {
@@ -64,8 +138,8 @@ class RemoteRepository internal constructor(
         )
         val updatedSavedPcs = upsertSavedPc(savedPcs(), pc)
         prefs.edit {
-            putSavedPcList(updatedSavedPcs)
-            putActivePc(pc)
+            putSavedPcList(updatedSavedPcs, tokenCipher)
+            putActivePc(pc, tokenCipher)
             remove("active.taskId")
         }
         return pc
@@ -77,8 +151,8 @@ class RemoteRepository internal constructor(
         val updated = selected.copy(lastActiveAt = now)
         val updatedSavedPcs = upsertSavedPc(saved, updated)
         prefs.edit {
-            putSavedPcList(updatedSavedPcs)
-            putActivePc(updated)
+            putSavedPcList(updatedSavedPcs, tokenCipher)
+            putActivePc(updated, tokenCipher)
         }
         return updated
     }
@@ -89,8 +163,8 @@ class RemoteRepository internal constructor(
         val updated = current.copy(lastActiveAt = now)
         val updatedSavedPcs = upsertSavedPc(savedPcs(), updated)
         prefs.edit {
-            putSavedPcList(updatedSavedPcs)
-            putActivePc(updated)
+            putSavedPcList(updatedSavedPcs, tokenCipher)
+            putActivePc(updated, tokenCipher)
         }
         return updated
     }
@@ -108,7 +182,7 @@ class RemoteRepository internal constructor(
         }
         val active = activePc()
         prefs.edit {
-            putSavedPcList(remaining)
+            putSavedPcList(remaining, tokenCipher)
             if (active != null && activePcConnectionMatches(active, pc)) {
                 clearActivePcFields()
                 remove("active.taskId")
@@ -127,7 +201,7 @@ class RemoteRepository internal constructor(
             }
         val protocolVersion = prefs.getInt("active.protocolVersion", 1)
         val lastActiveAt = prefs.getLong("active.lastActiveAt", 0L)
-        val authToken = prefs.getString("active.authToken", null).orEmpty()
+        val authToken = tokenCipher.decrypt(prefs.getString("active.authToken", null).orEmpty())
         return SavedPc(
             endpointId = endpointId,
             displayName = displayName,
@@ -156,7 +230,7 @@ class RemoteRepository internal constructor(
                             pairingUri = item.optString("pairingUri", ""),
                             bridgeUrl = bridgeUrl,
                             lastActiveAt = item.optLong("lastActiveAt", 0L),
-                            authToken = item.optString("authToken", ""),
+                            authToken = tokenCipher.decrypt(item.optString("authToken", "")),
                         ),
                     )
                 }
@@ -172,14 +246,14 @@ private fun upsertSavedPc(savedPcs: List<SavedPc>, pc: SavedPc): List<SavedPc> =
     (savedPcs.filterNot { activePcConnectionMatches(it, pc) } + pc)
         .sortedByDescending { it.lastActiveAt }
 
-private fun RemotePreferencesEditor.putActivePc(pc: SavedPc) {
+private fun RemotePreferencesEditor.putActivePc(pc: SavedPc, tokenCipher: TokenCipher) {
     putString("active.endpointId", pc.endpointId)
     putString("active.displayName", pc.displayName)
     putString("active.pairingUri", pc.pairingUri)
     putString("active.bridgeUrl", pc.bridgeUrl)
     putInt("active.protocolVersion", pc.protocolVersion)
     putLong("active.lastActiveAt", pc.lastActiveAt)
-    putString("active.authToken", pc.authToken)
+    putString("active.authToken", tokenCipher.encrypt(pc.authToken))
 }
 
 private fun RemotePreferencesEditor.clearActivePcFields() {
@@ -192,7 +266,10 @@ private fun RemotePreferencesEditor.clearActivePcFields() {
     remove("active.authToken")
 }
 
-private fun RemotePreferencesEditor.putSavedPcList(savedPcs: List<SavedPc>) {
+private fun RemotePreferencesEditor.putSavedPcList(
+    savedPcs: List<SavedPc>,
+    tokenCipher: TokenCipher,
+) {
     val array = JSONArray()
     savedPcs.forEach { pc ->
         array.put(
@@ -203,7 +280,7 @@ private fun RemotePreferencesEditor.putSavedPcList(savedPcs: List<SavedPc>) {
                 .put("pairingUri", pc.pairingUri)
                 .put("bridgeUrl", pc.bridgeUrl)
                 .put("lastActiveAt", pc.lastActiveAt)
-                .put("authToken", pc.authToken),
+                .put("authToken", tokenCipher.encrypt(pc.authToken)),
         )
     }
     putString("saved.pcs", array.toString())

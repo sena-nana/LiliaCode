@@ -10,9 +10,9 @@ pub use artifacts::{
 };
 pub use backend::{
     BrowserBackend, BrowserBackendOutcome, BrowserConsoleLogEntry, BrowserError,
-    BrowserMouseButton, BrowserNetworkLogEntry, BrowserPointerEventKind, BrowserSurfaceKeyInput,
-    BrowserSurfacePointerInput, BrowserSurfaceWheelInput, UnavailableBrowserBackend,
-    map_surface_uv_to_viewport, redact_url,
+    BrowserMouseButton, BrowserNetworkLogEntry, BrowserPointerEventKind, BrowserScreencastFrame,
+    BrowserSurfaceCompositionInput, BrowserSurfaceKeyInput, BrowserSurfacePointerInput,
+    BrowserSurfaceWheelInput, UnavailableBrowserBackend, map_surface_uv_to_viewport, redact_url,
 };
 pub use cdp_backend::{
     CdpBrowserBackend, CdpBrowserConfig, DEFAULT_COMMAND_TIMEOUT_MS, DEFAULT_VIEWPORT_HEIGHT,
@@ -2140,8 +2140,13 @@ mod tests {
             }),
         ];
 
-        let (console, network, host_reqs, dl_guid, popup_tid) =
-            cdp_backend::test_ingest_cdp_events_into_tab(scope.clone(), "tid-1", "sid-1", events);
+        let cdp_backend::TestCdpIngestResult {
+            console_logs: console,
+            network_logs: network,
+            host_requests: host_reqs,
+            download_guid: dl_guid,
+            new_window_target_id: popup_tid,
+        } = cdp_backend::test_ingest_cdp_events_into_tab(scope.clone(), "tid-1", "sid-1", events);
         assert_eq!(console.len(), 1);
         assert_eq!(console[0].level, "warning");
         assert_eq!(console[0].text, "deprecated 42");

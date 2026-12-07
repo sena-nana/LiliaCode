@@ -300,6 +300,34 @@ impl PermissionModeRegistry {
         }
     }
 
+    pub fn evaluate_rule_for_paths(
+        &self,
+        tool_name: &str,
+        command: Option<&str>,
+        paths: &[String],
+    ) -> Option<PermissionRuleAction> {
+        if paths.is_empty() {
+            return self.evaluate_rule(tool_name, command, None);
+        }
+        let mut saw_ask = false;
+        let mut saw_allow = false;
+        for path in paths {
+            match self.evaluate_rule(tool_name, command, Some(path.as_str())) {
+                Some(PermissionRuleAction::Deny) => return Some(PermissionRuleAction::Deny),
+                Some(PermissionRuleAction::Ask) => saw_ask = true,
+                Some(PermissionRuleAction::Allow) => saw_allow = true,
+                None => {}
+            }
+        }
+        if saw_ask {
+            Some(PermissionRuleAction::Ask)
+        } else if saw_allow {
+            Some(PermissionRuleAction::Allow)
+        } else {
+            None
+        }
+    }
+
     pub fn allow_tool_for_session(
         &self,
         task_id: &TaskId,
@@ -381,7 +409,7 @@ impl PermissionModeRegistry {
     }
 }
 
-pub fn extract_command_and_path_from_args(args: &Value) -> (Option<String>, Option<String>) {
+pub fn extract_command_and_paths_from_args(args: &Value) -> (Option<String>, Vec<String>) {
     let command = args
         .get("command")
         .or_else(|| args.get("cmd"))
@@ -406,17 +434,32 @@ pub fn extract_command_and_path_from_args(args: &Value) -> (Option<String>, Opti
             }
             Some(joined)
         });
-    let path = args
-        .get("path")
-        .or_else(|| args.get("file_path"))
-        .or_else(|| args.get("target_path"))
-        .or_else(|| args.get("relative_path"))
-        .or_else(|| args.get("cwd"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(ToOwned::to_owned);
-    (command, path)
+    let mut paths = Vec::new();
+    for key in [
+        "path",
+        "file_path",
+        "target_path",
+        "relative_path",
+        "cwd",
+        "from",
+        "to",
+    ] {
+        if let Some(val) = args
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            && !paths.iter().any(|existing| existing == val)
+        {
+            paths.push(val.to_owned());
+        }
+    }
+    (command, paths)
+}
+
+pub fn extract_command_and_path_from_args(args: &Value) -> (Option<String>, Option<String>) {
+    let (command, paths) = extract_command_and_paths_from_args(args);
+    (command, paths.into_iter().next())
 }
 
 fn contains_chain_or_subshell(text: &str) -> bool {
@@ -558,11 +601,9 @@ fn tokenize_segment(segment: &str) -> Vec<String> {
     let mut in_double = false;
     let mut chars = segment.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\\' && !in_single {
-            if let Some(next) = chars.next() {
-                current.push(next);
-                continue;
-            }
+        if ch == '\\' && !in_single && let Some(next) = chars.next() {
+            current.push(next);
+            continue;
         }
         if ch == '\'' && !in_double {
             in_single = !in_single;
@@ -692,7 +733,7 @@ fn is_dangerous_segment(tokens: &[String]) -> bool {
     if matches!(
         cmd,
         "sudo" | "su" | "doas" | "shutdown" | "reboot" | "halt" | "poweroff" | "fdisk" | "parted"
-            | "diskpart" | "format" | "mkfs"
+            | "diskpart" | "format" | "mkfs" | "chmod" | "chown" | "truncate"
     ) || cmd.starts_with("mkfs.")
     {
         return true;
@@ -727,7 +768,7 @@ fn is_dangerous_segment(tokens: &[String]) -> bool {
                 has_root_or_wildcard = true;
             }
         }
-        if (recursive && force) || (recursive && has_root_or_wildcard) {
+        if recursive || (force && has_root_or_wildcard) {
             return true;
         }
     }
@@ -742,7 +783,7 @@ fn is_dangerous_segment(tokens: &[String]) -> bool {
         }
     }
 
-    if cmd == "rmdir"
+    if matches!(cmd, "rmdir" | "rd")
         && args
             .iter()
             .any(|a| a == "/s" || a == "/q" || a.contains("/s"))
@@ -753,7 +794,7 @@ fn is_dangerous_segment(tokens: &[String]) -> bool {
     if matches!(cmd, "remove-item" | "ri") {
         let recurse = args.iter().any(|a| a == "-recurse" || a == "-r");
         let force = args.iter().any(|a| a == "-force" || a == "-fo");
-        if recurse && force {
+        if recurse || force {
             return true;
         }
     }
@@ -761,6 +802,42 @@ fn is_dangerous_segment(tokens: &[String]) -> bool {
     if matches!(cmd, "python" | "python3" | "py")
         && args.iter().any(|a| has_short_c_flag(a))
     {
+        return true;
+    }
+
+    if matches!(cmd, "node" | "nodejs" | "bun")
+        && args
+            .iter()
+            .any(|a| a == "-e" || a == "--eval" || a == "-p" || a == "--print")
+    {
+        return true;
+    }
+
+    if cmd == "deno" && args.first().is_some_and(|a| a == "eval") {
+        return true;
+    }
+
+    if matches!(cmd, "perl" | "ruby")
+        && args
+            .iter()
+            .any(|a| a == "-e" || a == "-E" || (a.starts_with("-e") && a.len() > 2))
+    {
+        return true;
+    }
+
+    if cmd == "php" && args.iter().any(|a| a == "-r" || a == "--run") {
+        return true;
+    }
+
+    if cmd == "find"
+        && args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-delete"))
+    {
+        return true;
+    }
+
+    if cmd == "xargs" {
         return true;
     }
 
@@ -779,9 +856,20 @@ fn is_dangerous_segment(tokens: &[String]) -> bool {
     }
 
     if matches!(cmd, "pwsh" | "powershell")
-        && args
+        && args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-c" | "-command" | "-e" | "-ec" | "-en" | "-enc" | "-encodedcommand"
+            )
+        })
+    {
+        return true;
+    }
+
+    if matches!(cmd, "iex" | "invoke-expression")
+        || args
             .iter()
-            .any(|a| matches!(a.as_str(), "-c" | "-command" | "-enc" | "-encodedcommand"))
+            .any(|a| a == "iex" || a == "invoke-expression")
     {
         return true;
     }
@@ -801,10 +889,16 @@ fn is_dangerous_segment(tokens: &[String]) -> bool {
             return true;
         }
         if sub == "clean"
-            && sub_args.iter().any(|a| {
-                a.starts_with('-') && a.contains('f') && (a.contains('d') || a.contains('x'))
-            })
+            && sub_args
+                .iter()
+                .any(|a| (a.starts_with('-') && a.contains('f')) || a == "--force")
         {
+            return true;
+        }
+        if sub == "checkout" && sub_args.iter().any(|a| a == "--" || a == ".") {
+            return true;
+        }
+        if sub == "restore" && !sub_args.is_empty() {
             return true;
         }
     }
@@ -1432,5 +1526,41 @@ mod tests {
         let long_path = "a".repeat(40);
         assert!(!glob_matches("*a*a*a*a*a*a*a*b", &long_path));
         assert!(started.elapsed() < std::time::Duration::from_millis(50));
+
+        // Multi-path extraction checks both `from` and `to` (plus `cwd`, `file_path`, etc.).
+        registry
+            .upsert_rule(PermissionRule {
+                id: "deny-env".into(),
+                tool: "*".into(),
+                command_prefix: None,
+                path_glob: Some("**/.env".into()),
+                action: PermissionRuleAction::Deny,
+                enabled: true,
+            })
+            .expect("add deny-env");
+        let (cmd, paths) = extract_command_and_paths_from_args(&serde_json::json!({
+            "from": "notes/ok.txt",
+            "to": "src/../.env",
+        }));
+        assert_eq!(cmd, None);
+        assert_eq!(paths, vec!["notes/ok.txt", "src/../.env"]);
+        assert_eq!(
+            registry.evaluate_rule_for_paths("workspace.rename_path", cmd.as_deref(), &paths),
+            Some(PermissionRuleAction::Deny)
+        );
+
+        for dangerous in [
+            "node -e \"require('fs').rmSync('x', {recursive:true})\"",
+            "perl -e 'unlink glob \"*\"'",
+            "find . -name '*.tmp' -delete",
+            "ls | xargs rm",
+            "powershell -enc ZQBjAGgAbwA=",
+            "git checkout -- .",
+        ] {
+            assert!(
+                !is_safe_bypass_command(dangerous),
+                "expected dangerous bypass check to reject `{dangerous}`"
+            );
+        }
     }
 }

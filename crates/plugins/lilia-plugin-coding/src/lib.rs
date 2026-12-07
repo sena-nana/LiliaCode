@@ -25,7 +25,8 @@ pub use git::{
     git_branch_delete, git_checkout_branch, git_commit, git_commit_with_options, git_diff,
     git_diff_bounded, git_diff_staged, git_diff_unstaged, git_discard_file, git_fetch,
     git_list_branch_details, git_list_branches, git_list_remote_branches, git_log, git_merge_abort,
-    git_pull, git_push, git_rebase_continue, git_resolve_conflict, git_revert_hunk, git_stage_all,
+    git_pull, git_push, git_rebase_continue, git_resolve_conflict, git_revert_hunk, git_show_commit,
+    git_stage_all,
     git_stage_file, git_stage_hunk, git_stash_apply, git_stash_drop, git_stash_list,
     git_stash_pop, git_stash_push, git_stash_show, git_status, git_status_detailed,
     git_unstage_all, git_unstage_file, git_unstage_hunk, git_worktree_add, git_worktree_add_under,
@@ -34,14 +35,14 @@ pub use git::{
 };
 pub use index::{
     CodeIndexResult, DEFAULT_MAX_INDEX_FILE_BYTES, DEFAULT_MAX_INDEX_RESULTS, IndexCacheStats,
-    SymbolEntry, SymbolIndexCache, SymbolKind, global_index_cache_stats, index_symbols,
-    index_symbols_bounded, index_symbols_with_cache,
+    SymbolEntry, SymbolIndexCache, SymbolKind, extract_file_outline, global_index_cache_stats,
+    index_symbols, index_symbols_bounded, index_symbols_with_cache,
 };
 pub use lsp::{
-    DEFAULT_LSP_TIMEOUT_MS, LSP_CONFIG_FILE_NAME, LspClient, LspConfigStore, LspDiagnostic,
-    LspFileDiagnostics, LspHoverResult, LspLocation, LspManager, LspPosition, LspRange,
-    LspServerConfig, default_lsp_server_configs, file_uri_to_path, path_to_file_uri,
-    read_lsp_message, write_lsp_message,
+    DEFAULT_LSP_TIMEOUT_MS, DiagnosticsCallback, LSP_CONFIG_FILE_NAME, LspClient,
+    LspCompletionItem, LspConfigStore, LspDiagnostic, LspFileDiagnostics, LspHoverResult,
+    LspLocation, LspManager, LspPosition, LspRange, LspServerConfig, default_lsp_server_configs,
+    file_uri_to_path, path_to_file_uri, read_lsp_message, write_lsp_message,
 };
 pub use tools::{
     CODING_TOOL_PROTOCOL, CONTEXT_PLUGIN_ID, CONTEXT_PROVIDER_ID, CodingContextRunner,
@@ -1374,6 +1375,14 @@ pub async fn start_engine() {}
         );
 
         // 6. Cold-start workDoneProgress / $/progress delays diagnostics past 1200ms without returning empty
+        let pushed_diags = std::sync::Arc::new(std::sync::Mutex::new(Vec::<LspFileDiagnostics>::new()));
+        let pushed_ref = std::sync::Arc::clone(&pushed_diags);
+        lsp_manager.set_diagnostics_callback(Some(std::sync::Arc::new(move |diag| {
+            if let Ok(mut guard) = pushed_ref.lock() {
+                guard.push(diag);
+            }
+        })));
+
         fs::write(workspace.path().join("src/slow.rs"), "pub fn slow() {}\n").unwrap();
         let slow_diags = lsp_manager
             .diagnostics(&sandbox, Some("src/slow.rs"))
@@ -1384,6 +1393,46 @@ pub async fn start_engine() {}
             slow_diags[0].diagnostics[0].message,
             "cold-start indexing diagnostic"
         );
+        assert!(
+            pushed_diags
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|d| d.path.as_deref() == Some("src/slow.rs")),
+            "diagnostics push callback must receive publishDiagnostics events"
+        );
+
+        // 7. In-memory sync + completion + hover_with_content without touching disk + Tree-sitter outline
+        let unsaved = "pub fn live_buf() -> i32 { helper() }\nfn helper() -> i32 { 7 }\n";
+        lsp_manager
+            .sync_open_document(&sandbox, "src/slow.rs", unsaved)
+            .expect("sync open unsaved buffer");
+        lsp_manager
+            .notify_document_changed(&sandbox, "src/slow.rs", &format!("{unsaved}// edited\n"))
+            .expect("notify changed unsaved buffer");
+        let completions = lsp_manager
+            .completion(&sandbox, "src/slow.rs", Some(unsaved), 0, 27)
+            .expect("completion");
+        assert!(completions.iter().any(|c| c.label == "helper_fn"));
+        let hover = lsp_manager
+            .hover_with_content(&sandbox, "src/slow.rs", Some(unsaved), 0, 27)
+            .expect("hover_with_content")
+            .expect("hover result");
+        assert!(hover.contents.contains("fn helper() -> i32"));
+        let outline = extract_file_outline("src/slow.rs", unsaved);
+        assert!(outline.iter().any(|s| s.name == "live_buf"));
+        assert!(outline.iter().any(|s| s.name == "helper"));
+
+        let missing_cfg = LspServerConfig {
+            language_id: "nonexistent".into(),
+            command: "definitely_missing_lsp_binary_xyz_123".into(),
+            args: Vec::new(),
+            extensions: vec!["xyz".into()],
+            enabled: true,
+            timeout_ms: 1000,
+            initialization_options: None,
+        };
+        assert!(!lsp_manager.is_server_available(&missing_cfg));
 
         lsp_manager.shutdown_all();
     }
@@ -1637,6 +1686,12 @@ fn main() {
             if let Some(id) = extract_id(&msg) {
                 write_frame(&mut stdout, &format!(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"```rust\\nfn helper() -> i32\\n```\"}}}}}}"
+                ));
+            }
+        } else if msg.contains("\"method\":\"textDocument/completion\"") {
+            if let Some(id) = extract_id(&msg) {
+                write_frame(&mut stdout, &format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"label\":\"helper_fn\",\"kind\":3,\"detail\":\"fn() -> i32\"}}]}}"
                 ));
             }
         } else if msg.contains("\"method\":\"shutdown\"") {

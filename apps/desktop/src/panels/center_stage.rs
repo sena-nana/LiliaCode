@@ -25,7 +25,8 @@ use nana_ui::{ButtonKind, CardKind};
 
 use crate::actions::action_id_for_mode;
 use crate::composer::{
-    active_mention_query, format_attachment_size, match_workspace_mentions, matching_slash_commands,
+    active_mention_query, format_attachment_size, match_mcp_resource_mentions,
+    match_workspace_mentions, matching_mcp_prompt_commands, matching_slash_commands,
 };
 use crate::messages::{ConversationMsg, SettingsMsg, ShellMsg};
 use crate::panels::{
@@ -310,6 +311,7 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
             store,
             target_ids::CENTER_MCP_ELICITATION_ACCEPT_PREFIX,
             target_ids::CENTER_MCP_ELICITATION_DECLINE_PREFIX,
+            true,
         ),
         build_composer_block(store),
     ));
@@ -1326,11 +1328,10 @@ fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                         &item.summary().get(),
                                         None,
                                     );
-                                let label = match cmd_prefix.or(path_glob) {
+                                match cmd_prefix.or(path_glob) {
                                     Some(scope) => format!("始终允许: {scope}"),
                                     None => String::from("始终允许此类操作"),
-                                };
-                                label
+                                }
                             })
                             .on_cx(move |_, _: &Activate, cx| {
                                 let tool_name = item.tool().get_untracked();
@@ -2087,13 +2088,18 @@ fn mode_hint_zh(mode: LiliaMode) -> &'static str {
 
 fn model_chip_label(store: Store<WorkbenchStore>) -> String {
     let conv = store.conversation();
-    if let Some(override_model) = conv
+    let override_provider = conv
+        .task_provider_override()
+        .get()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let override_model = conv
         .task_model_override()
         .get()
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-    {
-        return override_model;
+        .filter(|s| !s.is_empty());
+    if let Some(model) = override_model {
+        return model;
     }
     let shell = store.shell();
     let settings = store.settings();
@@ -2104,9 +2110,10 @@ fn model_chip_label(store: Store<WorkbenchStore>) -> String {
         return String::from("配置模型");
     }
     let providers = settings.providers().get();
-    let model = providers
-        .iter()
-        .find(|provider| provider.is_default)
+    let model = override_provider
+        .as_deref()
+        .and_then(|pid| providers.iter().find(|p| p.id == pid))
+        .or_else(|| providers.iter().find(|provider| provider.is_default))
         .or_else(|| providers.first())
         .map(|provider| provider.model.trim().to_owned())
         .filter(|model| !model.is_empty());
@@ -2526,10 +2533,11 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                 shell.providers_initialized().get(),
                 settings.providers().get(),
                 conv.provider_models().get(),
+                conv.task_provider_override().get(),
                 conv.task_model_override().get(),
             )
         },
-        move |(initialized, providers, provider_models, active_override)| {
+        move |(initialized, providers, provider_models, active_provider_override, active_override)| {
             if providers.is_empty() {
                 if !initialized {
                     return widget(
@@ -2588,7 +2596,10 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                 }
                 let has_override = active_override
                     .as_deref()
-                    .is_some_and(|m| !m.trim().is_empty());
+                    .is_some_and(|m| !m.trim().is_empty())
+                    || active_provider_override
+                        .as_deref()
+                        .is_some_and(|p| !p.trim().is_empty());
                 bind_target(
                     widget(
                         ActionMenu::new()
@@ -2638,11 +2649,15 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                                 } else {
                                     format!("{}（备选模型）", provider.label)
                                 };
+                                let provider_selected = match active_provider_override.as_deref() {
+                                    Some(pid) if !pid.trim().is_empty() => pid.trim() == provider.id,
+                                    _ => provider.is_default,
+                                };
                                 let is_selected = match active_override.as_deref() {
                                     Some(ov) if !ov.trim().is_empty() => {
-                                        provider.is_default && ov.trim() == model_name
+                                        provider_selected && ov.trim() == model_name
                                     }
-                                    _ => provider.is_default && model_name == provider.model,
+                                    _ => provider_selected && model_name == provider.model,
                                 };
                                 let model_msg = model_name.clone();
                                 menu.add(bind_target(
@@ -2870,6 +2885,7 @@ fn build_composer_completions(
     selection: TextSelection,
     skills: &[ComposerSkillRow],
     files: &[WorkspaceFileEntryRow],
+    mcp_extras: &std::collections::BTreeMap<String, crate::store::McpServerExtra>,
 ) -> Arc<[TextCompletion]> {
     if selection.anchor != selection.focus {
         return Arc::from([]);
@@ -2879,13 +2895,22 @@ fn build_composer_completions(
         return Arc::from([]);
     }
     let prefix = &source[..caret];
-    let slash_matches = matching_slash_commands(prefix, skills, 8);
+    let mut slash_matches = matching_slash_commands(prefix, skills, 8);
+    let mcp_slash = matching_mcp_prompt_commands(prefix, mcp_extras, 4);
+    if !mcp_slash.is_empty() {
+        if prefix.starts_with("/mcp:") {
+            slash_matches = mcp_slash;
+        } else {
+            slash_matches.extend(mcp_slash);
+            slash_matches.truncate(10);
+        }
+    }
     if !slash_matches.is_empty() {
         let items: Vec<TextCompletion> = slash_matches
             .into_iter()
             .map(|cmd| {
-                let is_skill = cmd.category == "技能";
-                let insert_text = if is_skill {
+                let needs_trailing_space = matches!(cmd.category.as_str(), "技能" | "MCP");
+                let insert_text = if needs_trailing_space {
                     format!("{} ", cmd.command)
                 } else {
                     cmd.command.clone()
@@ -2910,31 +2935,51 @@ fn build_composer_completions(
     }
 
     if let Some(mention) = active_mention_query(prefix) {
+        let mut items: Vec<TextCompletion> = Vec::new();
+        if mention.query.starts_with("mcp:") {
+            let mcp_res = match_mcp_resource_mentions(mcp_extras, &mention.query, 8);
+            for cand in mcp_res {
+                let edit = TextCompletionEdit {
+                    snippet: None,
+                    variables: Default::default(),
+                    source: Arc::clone(source),
+                    caret,
+                    range: mention.start_byte..caret,
+                    text: format!("{} ", crate::composer::format_mention_token(&cand.token)),
+                    additional: Vec::new(),
+                    stops: Vec::new(),
+                };
+                let mut item = TextCompletion::new(cand.name, format!("MCP:{}", cand.server_name));
+                item.detail = cand.uri;
+                item.edit = Some(edit);
+                items.push(item);
+            }
+            if !items.is_empty() {
+                return Arc::from(items);
+            }
+        }
         let candidates = match_workspace_mentions(files, &mention.query, 8);
         if !candidates.is_empty() {
-            let items: Vec<TextCompletion> = candidates
-                .into_iter()
-                .map(|cand| {
-                    let edit = TextCompletionEdit {
-                        snippet: None,
-                        variables: Default::default(),
-                        source: Arc::clone(source),
-                        caret,
-                        range: mention.start_byte..caret,
-                        text: format!("{} ", crate::composer::format_mention_token(&cand.path)),
-                        additional: Vec::new(),
-                        stops: Vec::new(),
-                    };
-                    let mut item = TextCompletion::new(cand.name, "文件");
-                    item.detail = if cand.parent_path.is_empty() {
-                        cand.path
-                    } else {
-                        cand.parent_path
-                    };
-                    item.edit = Some(edit);
-                    item
-                })
-                .collect();
+            items.extend(candidates.into_iter().map(|cand| {
+                let edit = TextCompletionEdit {
+                    snippet: None,
+                    variables: Default::default(),
+                    source: Arc::clone(source),
+                    caret,
+                    range: mention.start_byte..caret,
+                    text: format!("{} ", crate::composer::format_mention_token(&cand.path)),
+                    additional: Vec::new(),
+                    stops: Vec::new(),
+                };
+                let mut item = TextCompletion::new(cand.name, "文件");
+                item.detail = if cand.parent_path.is_empty() {
+                    cand.path
+                } else {
+                    cand.parent_path
+                };
+                item.edit = Some(edit);
+                item
+            }));
             return Arc::from(items);
         }
     }
@@ -3178,12 +3223,13 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
         let draft = conv.draft_prompt().get();
         let skills = conv.discovered_skills().get();
         let files = tools.workspace_files().get();
+        let mcp_extras = store.settings().mcp_extras().get();
         let (source, selection) = if ta.state.value.as_str() == draft.as_str() {
             (Arc::from(ta.state.value.as_str()), ta.state.selection)
         } else {
             (Arc::from(draft.as_str()), TextSelection::caret(draft.len()))
         };
-        ta.completions = build_composer_completions(&source, selection, &skills, &files);
+        ta.completions = build_composer_completions(&source, selection, &skills, &files, &mcp_extras);
     })
     .model(conv.draft_prompt())
     .on_cx(move |_, _: &TextChanged, cx| {

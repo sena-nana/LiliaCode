@@ -597,6 +597,8 @@ pub(crate) struct LoadedUserPlugin {
     pub version: String,
     pub generation: u64,
     pub scope_id: String,
+    pub plugin_dir: PathBuf,
+    pub entrypoint: Option<UserPluginEntrypoint>,
     pub client: Option<Arc<ProcessPluginClient>>,
     pub descriptors: Vec<AgentToolDescriptor>,
     pub context_providers: Vec<String>,
@@ -772,7 +774,8 @@ impl CreatorPluginRuntime {
             .cloned()
     }
 
-    /// Executes a tool exposed by a dynamically loaded user plugin.
+    /// Executes a tool exposed by a dynamically loaded user plugin, auto-respawning the child
+    /// process once if its pipe/transport failed unexpectedly.
     pub fn execute_user_tool(
         &self,
         tool_name: &str,
@@ -789,21 +792,81 @@ impl CreatorPluginRuntime {
                 ))
             })?
         };
-        let client = {
+        let client = self.get_plugin_client(&plugin_id)?;
+        match client.call_tool(tool_name, arguments.clone()) {
+            Ok(val) => Ok(val),
+            Err(CreatorError::Runtime(_)) => {
+                if let Ok(fresh) = self.respawn_plugin_client(&plugin_id) {
+                    return fresh.call_tool(tool_name, arguments);
+                }
+                Err(CreatorError::Runtime(format!(
+                    "user plugin `{plugin_id}` child process exited during `{tool_name}` and could not recover"
+                )))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn get_plugin_client(&self, plugin_id: &str) -> Result<Arc<ProcessPluginClient>, CreatorError> {
+        let plugins = self
+            .plugins
+            .lock()
+            .map_err(|_| CreatorError::Runtime("plugins mutex poisoned".into()))?;
+        let entry = plugins.get(plugin_id).ok_or_else(|| {
+            CreatorError::Runtime(format!("user plugin `{plugin_id}` is not loaded"))
+        })?;
+        entry.client.clone().ok_or_else(|| {
+            CreatorError::Runtime(format!(
+                "user plugin `{plugin_id}` has no runnable process backend"
+            ))
+        })
+    }
+
+    fn respawn_plugin_client(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Arc<ProcessPluginClient>, CreatorError> {
+        let (plugin_dir, entrypoint, old_client) = {
             let plugins = self
                 .plugins
                 .lock()
                 .map_err(|_| CreatorError::Runtime("plugins mutex poisoned".into()))?;
-            let entry = plugins.get(&plugin_id).ok_or_else(|| {
+            let entry = plugins.get(plugin_id).ok_or_else(|| {
                 CreatorError::Runtime(format!("user plugin `{plugin_id}` is not loaded"))
             })?;
-            entry.client.clone().ok_or_else(|| {
+            let entrypoint = entry.entrypoint.clone().ok_or_else(|| {
                 CreatorError::Runtime(format!(
-                    "user plugin `{plugin_id}` has no runnable process backend"
+                    "user plugin `{plugin_id}` has no entrypoint for respawn"
                 ))
-            })?
+            })?;
+            (entry.plugin_dir.clone(), entrypoint, entry.client.clone())
         };
-        client.call_tool(tool_name, arguments)
+        if let Some(old) = old_client {
+            old.shutdown();
+        }
+        let fresh = Arc::new(ProcessPluginClient::spawn(
+            plugin_id,
+            &plugin_dir,
+            &entrypoint,
+        )?);
+        if let Err(err) = fresh.handshake() {
+            fresh.shutdown();
+            return Err(err);
+        }
+        let mut plugins = self
+            .plugins
+            .lock()
+            .map_err(|_| CreatorError::Runtime("plugins mutex poisoned".into()))?;
+        if let Some(entry) = plugins.get_mut(plugin_id) {
+            entry.client = Some(Arc::clone(&fresh));
+            Ok(fresh)
+        } else {
+            drop(plugins);
+            fresh.shutdown();
+            Err(CreatorError::Runtime(format!(
+                "user plugin `{plugin_id}` was unloaded during respawn"
+            )))
+        }
     }
 
     /// Returns the list of active context provider IDs declared by loaded user plugins.
@@ -832,21 +895,15 @@ impl CreatorPluginRuntime {
                 ))
             })?
         };
-        let client = {
-            let plugins = self
-                .plugins
-                .lock()
-                .map_err(|_| CreatorError::Runtime("plugins mutex poisoned".into()))?;
-            let entry = plugins.get(&plugin_id).ok_or_else(|| {
-                CreatorError::Runtime(format!("user plugin `{plugin_id}` is not loaded"))
-            })?;
-            entry.client.clone().ok_or_else(|| {
-                CreatorError::Runtime(format!(
-                    "user plugin `{plugin_id}` has no runnable process backend"
-                ))
-            })?
+        let client = self.get_plugin_client(&plugin_id)?;
+        let raw = match client.collect_context(provider_id, input.clone(), query) {
+            Ok(val) => val,
+            Err(CreatorError::Runtime(_)) => {
+                let fresh = self.respawn_plugin_client(&plugin_id)?;
+                fresh.collect_context(provider_id, input, query)?
+            }
+            Err(err) => return Err(err),
         };
-        let raw = client.collect_context(provider_id, input, query)?;
         let summary = match &raw {
             Value::String(text) => text.clone(),
             Value::Object(map) => map
@@ -979,6 +1036,16 @@ impl CreatorPluginRuntime {
             for tool in removed {
                 retired.insert(tool);
             }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shutdown_plugin_process_for_test(&self, plugin_id: &str) {
+        if let Ok(plugins) = self.plugins.lock()
+            && let Some(entry) = plugins.get(plugin_id)
+            && let Some(client) = &entry.client
+        {
+            client.shutdown();
         }
     }
 }

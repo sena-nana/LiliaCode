@@ -404,6 +404,54 @@ impl CdpConnection {
         }
     }
 
+    pub(crate) fn send_command_no_wait(
+        &mut self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<(), BrowserError> {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let mut payload = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Some(sid) = session_id {
+            payload["sessionId"] = Value::String(sid.to_owned());
+        }
+        let encoded = serde_json::to_string(&payload)?;
+        self.ws.send_text(&encoded)
+    }
+
+    pub(crate) fn poll_events(&mut self, max_wait: Duration) -> Result<usize, BrowserError> {
+        let deadline = Instant::now() + max_wait.max(Duration::from_millis(2));
+        let mut received = 0usize;
+        for _ in 0..64 {
+            let now = Instant::now();
+            if now >= deadline && received > 0 {
+                break;
+            }
+            let frame_deadline = if received == 0 {
+                deadline
+            } else {
+                Instant::now() + Duration::from_millis(1)
+            };
+            let Some(raw) = self.ws.read_text_until(frame_deadline)? else {
+                break;
+            };
+            let msg: Value = serde_json::from_str(&raw)?;
+            if msg.get("method").is_some() {
+                if self.events.len() >= 256 {
+                    self.events.pop_front();
+                }
+                self.events.push_back(msg);
+                received += 1;
+            }
+        }
+        Ok(received)
+    }
+
     pub(crate) fn drain_events(&mut self) -> Vec<Value> {
         self.events.drain(..).collect()
     }

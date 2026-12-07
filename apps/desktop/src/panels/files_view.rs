@@ -9,14 +9,14 @@ use nana_ui::runtime::view::{
     status_badge, text_input, tree_view, use_context, when, widget,
 };
 use nana_ui::runtime::{
-    AccessibilityRole, Activate, AlignSpec, Button, Card, ContentFit, ControlSize,
+    AccessibilityRole, Activate, AlignSpec, Button, Card, CodeEditing, ContentFit, ControlSize,
     Entity, FileTab, FileTabEvent, FindReplaceBar, FindReplaceEvent, HighlightRequest, IconButton,
     LengthSpec, ListItem, ListItemRole, OverflowSpec, PathText, ScrollAxes, ScrollView,
     SegmentedOptionChosen, SelectionGesture, SelectionState, SemanticColorRole, SplitPane,
-    SplitPaneModel, Stack, StatusTone, Text, TextArea, TextChanged, TextDiagnosticSeverity,
-    TextDiagnosticSpan, TextMatchSpan, TextSearchOptions, TextSelection, TextSubmitted,
-    TextureSlotName, Toolbar, TreeNode, TreeSelectionRequested, TreeViewEvent, find_matches,
-    replace_all_matches,
+    SplitPaneModel, Stack, StatusTone, Text, TextArea, TextChanged, TextCompletion,
+    TextCompletionEdit, TextDiagnosticSeverity, TextDiagnosticSpan, TextMatchSpan,
+    TextSearchOptions, TextSelection, TextSubmitted, TextureSlotName, Toolbar, TreeNode,
+    TreeSelectionRequested, TreeViewEvent, find_matches, replace_all_matches,
 };
 use nana_ui::theme::{
     HAIRLINE, RadiusTier, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
@@ -1507,6 +1507,47 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                 )),
             ));
 
+            let ext = selected_path.rsplit('.').next().unwrap_or("");
+            let code_editing = CodeEditing::for_extension(ext);
+            let outline_strip = when(
+                move || !tools.selected_file_outline().is_empty(),
+                move || {
+                    let outline_items = tools.selected_file_outline().get();
+                    let outline_path = tools.selected_file_path().get_untracked();
+                    let chips: Vec<_> = outline_items
+                        .into_iter()
+                        .take(16)
+                        .map(|sym| {
+                            let jump_path = outline_path.clone();
+                            let jump_line = sym.line;
+                            let chip_label = format!("{} · {}", sym.name, sym.line);
+                            widget(
+                                Button::new(chip_label)
+                                    .kind(ButtonKind::Text)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    CodingMsg::OpenWorkspaceFileAt {
+                                        path: jump_path.clone(),
+                                        line: jump_line,
+                                        character: 1,
+                                    },
+                                ));
+                            })
+                        })
+                        .collect();
+                    widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingStep::Xxs)
+                            .wrap(true)
+                            .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children(chips)
+                },
+            );
             let content_body = if *is_image {
                 let image_view = when(
                     move || !tools.selected_file_image_slot().get().is_empty(),
@@ -1571,6 +1612,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                     .read_only(is_readonly)
                     .line_numbers(true)
                     .code_editor(true)
+                    .code_editing(Some(code_editing))
                     .occurrence_highlight(true);
                 if !language.is_empty() {
                     editor.highlight = Some(HighlightRequest::highlight(language.as_str()));
@@ -1754,6 +1796,51 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                     if ta.diagnostics.as_ref() != next_diags.as_ref() {
                         ta.diagnostics = next_diags;
                     }
+                    let next_completions: Arc<[TextCompletion]> =
+                        if tools.lsp_completions_path().get() == diag_path {
+                            let caret = ta.state.selection.focus.min(ta.state.value.len());
+                            let source = Arc::<str>::from(ta.state.value.as_str());
+                            let word_start = source[..caret]
+                                .char_indices()
+                                .rev()
+                                .take_while(|&(_, ch)| ch.is_alphanumeric() || ch == '_')
+                                .last()
+                                .map(|(idx, _)| idx)
+                                .unwrap_or(caret);
+                            let items: Vec<TextCompletion> = tools
+                                .lsp_completions()
+                                .get()
+                                .into_iter()
+                                .map(|opt| {
+                                    let insert = if opt.insert_text.is_empty() {
+                                        opt.label.clone()
+                                    } else {
+                                        opt.insert_text.clone()
+                                    };
+                                    let mut c = TextCompletion::new(opt.label, opt.kind);
+                                    c.detail = opt.detail;
+                                    c.edit = Some(TextCompletionEdit {
+                                        snippet: None,
+                                        variables: Default::default(),
+                                        source: Arc::clone(&source),
+                                        caret,
+                                        range: word_start..caret,
+                                        text: insert,
+                                        additional: Vec::new(),
+                                        stops: Vec::new(),
+                                    });
+                                    c
+                                })
+                                .collect();
+                            Arc::from(items)
+                        } else {
+                            Arc::from([])
+                        };
+                    if ta.completions.len() != next_completions.len()
+                        || !next_completions.is_empty()
+                    {
+                        ta.completions = next_completions;
+                    }
 
                     let query = find_query.get();
                     let expanded = find_expanded.get();
@@ -1836,19 +1923,38 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                     };
                     let entity = Entity::<TextArea>::from_stable_id(id);
                     let _ = cx.on_view_key(entity, move |ta, key: &KeyInput| {
-                        if key.state == KeyState::Pressed && key.logical.0.as_ref() == "F12" {
-                            let offset = ta.state.selection.focus.min(ta.state.value.len());
-                            let (line, character) =
-                                byte_offset_to_lsp_position(ta.state.value.as_ref(), offset);
-                            if let Some(ref d) = key_dispatcher {
-                                d.dispatch(
-                                    CodingMsg::LspGotoDefinition {
-                                        path: key_path.clone(),
-                                        cursor: Some((line, character)),
-                                    }
-                                    .into(),
-                                );
-                                return true;
+                        if key.state == KeyState::Pressed {
+                            let logical = key.logical.0.as_ref();
+                            if logical == "F12" {
+                                let offset = ta.state.selection.focus.min(ta.state.value.len());
+                                let (line, character) =
+                                    byte_offset_to_lsp_position(ta.state.value.as_ref(), offset);
+                                if let Some(ref d) = key_dispatcher {
+                                    d.dispatch(
+                                        CodingMsg::LspGotoDefinition {
+                                            path: key_path.clone(),
+                                            cursor: Some((line, character)),
+                                        }
+                                        .into(),
+                                    );
+                                    return true;
+                                }
+                            } else if (key.modifiers.control || key.modifiers.meta)
+                                && (logical == " " || logical.eq_ignore_ascii_case("space"))
+                            {
+                                let offset = ta.state.selection.focus.min(ta.state.value.len());
+                                let (line, character) =
+                                    byte_offset_to_lsp_position(ta.state.value.as_ref(), offset);
+                                if let Some(ref d) = key_dispatcher {
+                                    d.dispatch(
+                                        CodingMsg::LspRequestCompletion {
+                                            path: key_path.clone(),
+                                            cursor: Some((line, character)),
+                                        }
+                                        .into(),
+                                    );
+                                    return true;
+                                }
                             }
                         }
                         false
@@ -2243,7 +2349,13 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                     .min_width(LengthSpec::Px(0.0))
                     .min_height(LengthSpec::Px(0.0)),
             )
-            .children((editor_header, divider(), content_body, diagnostics_section))
+            .children((
+                editor_header,
+                divider(),
+                outline_strip,
+                content_body,
+                diagnostics_section,
+            ))
             .into_any()
         },
     )
@@ -2490,7 +2602,18 @@ pub fn map_lsp_diagnostics_for_file(
         .iter()
         .filter(|row| diagnostic_paths_match(&row.path, selected_path))
         .map(|row| {
-            let (offset, length) = lsp_position_to_byte_span(text, row.line, row.character);
+            let (offset, fallback_len) = lsp_position_to_byte_span(text, row.line, row.character);
+            let length = if row.end_line > 0 && row.end_character > 0 {
+                let (end_offset, _) =
+                    lsp_position_to_byte_span(text, row.end_line, row.end_character);
+                if end_offset > offset {
+                    end_offset - offset
+                } else {
+                    fallback_len
+                }
+            } else {
+                fallback_len
+            };
             TextDiagnosticSpan::new(offset, length, diagnostic_severity(&row.severity))
                 .with_message(row.message.clone())
         })

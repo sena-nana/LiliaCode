@@ -10,13 +10,14 @@ pub use client::McpClient;
 pub use config::{
     CREDENTIAL_SERVICE, ClaudeImportOptions, ClaudeImportReport, DEFAULT_MCP_TIMEOUT_MS,
     InMemoryCredentialResolver, KeyringCredentialResolver, MCP_CONFIG_FILE_NAME, McpConfigScope,
-    McpConfigStore, McpCredentialResolver, McpOAuthConfig, McpOAuthTokenSet, McpServerConfig,
-    McpTransportConfig, WORKSPACE_MCP_CONFIG_FILE_NAME, build_oauth_authorize_url,
-    delete_oauth_tokens, delete_server_auth_token, exchange_oauth_authorization_code,
-    expand_env_vars, generate_pkce_challenge, import_claude_desktop_config,
-    parse_claude_desktop_config_with_report, persist_oauth_tokens, read_oauth_tokens,
-    read_server_auth_token, refresh_oauth_token_if_needed, resolve_oauth_access_token,
-    resolve_oauth_token_set, run_oauth_pkce_login, store_oauth_tokens, store_server_auth_token,
+    McpConfigStore, McpCredentialResolver, McpOAuthConfig, McpOAuthDiscovery, McpOAuthTokenSet,
+    McpServerConfig, McpTransportConfig, WORKSPACE_MCP_CONFIG_FILE_NAME,
+    build_oauth_authorize_url, delete_oauth_tokens, delete_server_auth_token,
+    discover_oauth_metadata, exchange_oauth_authorization_code, expand_env_vars,
+    generate_pkce_challenge, import_claude_desktop_config, parse_claude_desktop_config_with_report,
+    persist_oauth_tokens, read_oauth_tokens, read_server_auth_token, refresh_oauth_token_if_needed,
+    resolve_oauth_access_token, resolve_oauth_token_set, run_oauth_pkce_login,
+    scoped_oauth_credential_key, store_oauth_tokens, store_server_auth_token,
     validate_server_name,
 };
 pub use error::McpError;

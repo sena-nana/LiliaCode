@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use lilia_contracts::{
     BrowserHostDecision, BrowserHostRequest, BrowserHostRequestKind, BrowserOperation, BrowserPage,
     BrowserScope,
@@ -139,6 +141,23 @@ pub struct BrowserSurfaceKeyInput {
     pub meta: bool,
 }
 
+/// IME composition update/end event forwarded from a host interactive surface.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserSurfaceCompositionInput {
+    pub preedit: String,
+    pub is_end: bool,
+}
+
+/// In-memory encoded viewport screencast frame streamed over CDP `Page.startScreencast`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserScreencastFrame {
+    pub seq: u64,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Maps normalized surface UV coordinates to viewport pixel coordinates, rejecting non-finite
 /// values and clamping `u`/`v` safely into `[0.0, 1.0]`.
 pub fn map_surface_uv_to_viewport(
@@ -195,6 +214,10 @@ pub struct BrowserNetworkLogEntry {
     pub failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_headers: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_headers: Option<BTreeMap<String, String>>,
 }
 
 impl BrowserBackendOutcome {
@@ -288,6 +311,28 @@ pub trait BrowserBackend: Send + Sync {
         ))
     }
 
+    /// Updates or commits an active IME composition string on the focused element in `scope`.
+    fn dispatch_surface_composition(
+        &self,
+        _scope: &BrowserScope,
+        _input: &BrowserSurfaceCompositionInput,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        Err(BrowserError::InvalidInput(
+            "surface IME composition is not supported by this browser backend".to_owned(),
+        ))
+    }
+
+    /// Evaluates a developer console expression on the page in `scope` and records the result.
+    fn evaluate_console(
+        &self,
+        _scope: &BrowserScope,
+        _expression: &str,
+    ) -> Result<BrowserConsoleLogEntry, BrowserError> {
+        Err(BrowserError::InvalidInput(
+            "browser console evaluation is not supported by this browser backend".to_owned(),
+        ))
+    }
+
     /// Returns the latest plain-text body excerpt observed in `scope`, if captured by the backend.
     fn page_text_excerpt(&self, _scope: &BrowserScope) -> Option<String> {
         None
@@ -332,6 +377,34 @@ pub trait BrowserBackend: Send + Sync {
     /// `Emulation.setDeviceMetricsOverride` across open tabs.
     fn set_viewport(&self, width: u32, height: u32) -> Result<(u32, u32), BrowserError> {
         Ok((width.clamp(320, 3840), height.clamp(240, 2160)))
+    }
+
+    /// Resizes the active browser viewport with an explicit HiDPI `device_scale_factor`.
+    fn set_viewport_with_scale(
+        &self,
+        width: u32,
+        height: u32,
+        _device_scale_factor: f64,
+    ) -> Result<(u32, u32), BrowserError> {
+        self.set_viewport(width, height)
+    }
+
+    /// Starts in-memory CDP screencast streaming for `scope`.
+    fn start_screencast(&self, _scope: &BrowserScope) -> Result<(), BrowserError> {
+        Ok(())
+    }
+
+    /// Stops CDP screencast streaming for `scope`.
+    fn stop_screencast(&self, _scope: &BrowserScope) -> Result<(), BrowserError> {
+        Ok(())
+    }
+
+    /// Drains pending events and returns the latest in-memory screencast frame for `scope`, if any.
+    fn take_latest_screencast_frame(
+        &self,
+        _scope: &BrowserScope,
+    ) -> Result<Option<BrowserScreencastFrame>, BrowserError> {
+        Ok(None)
     }
 
     /// Returns the currently configured `(width, height)` viewport dimensions.

@@ -3271,6 +3271,8 @@ fn stage1_files_readonly_truncated_textarea_and_lsp_diagnostics() {
                 path: String::from("./src/main.rs"),
                 line: 2,
                 character: 9,
+                end_line: 0,
+                end_character: 0,
                 severity: String::from("错误"),
                 message: String::from("未使用的变量"),
             },
@@ -3278,6 +3280,8 @@ fn stage1_files_readonly_truncated_textarea_and_lsp_diagnostics() {
                 path: String::from("src/other.rs"),
                 line: 1,
                 character: 1,
+                end_line: 0,
+                end_character: 0,
                 severity: String::from("警告"),
                 message: String::from("other file"),
             },
@@ -3316,6 +3320,8 @@ fn stage1_files_readonly_truncated_textarea_and_lsp_diagnostics() {
         path: String::from("src/main.rs"),
         line: 2,
         character: 9,
+        end_line: 0,
+        end_character: 0,
         severity: String::from("错误"),
         message: String::from("未使用的变量"),
     }];
@@ -3375,6 +3381,8 @@ fn stage1_files_readonly_truncated_textarea_and_lsp_diagnostics() {
             path: String::from("src/main.rs"),
             line: 1,
             character: 4,
+            end_line: 0,
+            end_character: 0,
             severity: String::from("警告"),
             message: String::from("示例警告"),
         });
@@ -6108,6 +6116,7 @@ fn cli_launch_request_project_and_new_task_binds_and_workspace_state_persists() 
             project_path: Some(proj_dir.path().to_path_buf()),
             new_task_title: Some(String::from("CLI Chained Task")),
             mode: Some(String::from("code")),
+            prompt: None,
             import_legacy_path: None,
         },
     )
@@ -6362,6 +6371,7 @@ fn markdown_link_lightbox_and_stale_task_selection_guard() {
                 task_id: task_a.id.as_str().to_owned(),
                 plan_mode: false,
                 permission_mode: String::from("ask"),
+                task_provider_override: None,
                 task_model_override: None,
                 task_reasoning_effort: String::from("auto"),
                 messages: Vec::new(),
@@ -8618,7 +8628,7 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
     app.submit_prompt(WindowId::PRIMARY, document.context_mut())
         .expect("submit initial turn");
 
-    let hits = crate::app::workbench::search_messages_across_tasks(&*app.harness(), "photon_flux_42");
+    let hits = crate::app::workbench::search_messages_across_tasks(&app.harness(), "photon_flux_42");
     assert!(hits.contains_key(&task_id), "cross-task search must match message body");
 
     // TimelineRetry must regenerate without appending a duplicate user message.
@@ -9512,10 +9522,12 @@ fn wave2_right_terminal_dock_pty_links_and_browser_controls() {
 fn wave2_trajectory_gantt_offsets_provenance_and_cache_hit_ratio() {
     use crate::store::trajectory_rows_from_view;
 
-    let mut metrics = lilia_harness::TrajectoryMetrics::default();
-    metrics.total_events = 3;
-    metrics.turn_count = 1;
-    metrics.cache_hit_ratio = Some(0.625);
+    let mut metrics = lilia_harness::TrajectoryMetrics {
+        total_events: 3,
+        turn_count: 1,
+        cache_hit_ratio: Some(0.625),
+        ..Default::default()
+    };
     metrics.usage.input_tokens = 100;
     metrics.usage.output_tokens = 40;
     metrics.usage.cache_read_tokens = 60;

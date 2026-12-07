@@ -251,6 +251,18 @@ pub struct LspHoverResult {
     pub range: Option<LspRange>,
 }
 
+/// Single completion item parsed from `textDocument/completion`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspCompletionItem {
+    pub label: String,
+    pub kind: Option<u32>,
+    pub detail: Option<String>,
+    pub insert_text: Option<String>,
+}
+
+/// Push callback invoked when an active LSP server publishes diagnostics for a URI.
+pub type DiagnosticsCallback = Arc<dyn Fn(LspFileDiagnostics) + Send + Sync>;
+
 /// Converts a filesystem path into a canonical `file://` URI string.
 pub fn path_to_file_uri(path: &Path) -> Result<String, CodingError> {
     let abs = if path.is_absolute() {
@@ -414,6 +426,14 @@ pub struct LspClient {
 impl LspClient {
     /// Spawns the configured stdio LSP server, runs `initialize`, and sends `initialized`.
     pub fn start(config: &LspServerConfig, workspace_root: &Path) -> Result<Self, CodingError> {
+        Self::start_with_callback(config, workspace_root, Arc::new(Mutex::new(None)))
+    }
+
+    pub fn start_with_callback(
+        config: &LspServerConfig,
+        workspace_root: &Path,
+        diagnostics_callback: Arc<Mutex<Option<DiagnosticsCallback>>>,
+    ) -> Result<Self, CodingError> {
         if !config.enabled {
             return Err(CodingError::Lsp(format!(
                 "LSP server for `{}` is disabled",
@@ -496,10 +516,18 @@ impl LspClient {
             let stdin_reply = Arc::clone(&stdin_arc);
             let stderr_ref = Arc::clone(&stderr_buf);
             let closed_ref = Arc::clone(&closed);
+            let root_for_reader = workspace_root.to_path_buf();
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 while let Ok(Some(msg)) = read_lsp_message(&mut reader) {
-                    handle_incoming_lsp_message(msg, &pending_ref, &diag_ref, &stdin_reply);
+                    handle_incoming_lsp_message(
+                        msg,
+                        &pending_ref,
+                        &diag_ref,
+                        &stdin_reply,
+                        &root_for_reader,
+                        &diagnostics_callback,
+                    );
                 }
                 closed_ref.store(true, Ordering::Release);
                 let stderr_snapshot = stderr_ref
@@ -584,7 +612,8 @@ impl LspClient {
                     },
                     "definition": { "linkSupport": true },
                     "references": {},
-                    "hover": { "contentFormat": ["markdown", "plaintext"] }
+                    "hover": { "contentFormat": ["markdown", "plaintext"] },
+                    "completion": { "completionItem": { "snippetSupport": false } }
                 }
             }
         });
@@ -986,6 +1015,24 @@ impl LspClient {
         Ok(parse_lsp_hover(&result))
     }
 
+    /// Executes `textDocument/completion` at 0-based `(line, character)`.
+    pub fn completion(
+        &self,
+        path: &Path,
+        line: u32,
+        character: u32,
+    ) -> Result<Vec<LspCompletionItem>, CodingError> {
+        let uri = path_to_file_uri(path)?;
+        let result = self.send_request(
+            "textDocument/completion",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+            }),
+        )?;
+        Ok(parse_lsp_completions(&result))
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
@@ -1116,6 +1163,7 @@ pub struct LspManager {
     configs: Mutex<Vec<LspServerConfig>>,
     clients: Mutex<BTreeMap<(PathBuf, String), Arc<LspClient>>>,
     start_lock: Mutex<()>,
+    diagnostics_callback: Arc<Mutex<Option<DiagnosticsCallback>>>,
 }
 
 impl LspManager {
@@ -1124,7 +1172,34 @@ impl LspManager {
             configs: Mutex::new(configs),
             clients: Mutex::new(BTreeMap::new()),
             start_lock: Mutex::new(()),
+            diagnostics_callback: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_diagnostics_callback(&self, cb: Option<DiagnosticsCallback>) {
+        if let Ok(mut guard) = self.diagnostics_callback.lock() {
+            *guard = cb;
+        }
+    }
+
+    /// Checks whether the configured LSP executable (or known fallback binary) exists on `PATH`.
+    pub fn is_server_available(&self, config: &LspServerConfig) -> bool {
+        if !config.enabled {
+            return false;
+        }
+        let (resolved_cmd, _) = resolve_lsp_command_with_fallbacks(config);
+        is_command_available(&resolved_cmd)
+    }
+
+    /// Lists configured LSP servers together with real local binary availability.
+    pub fn available_configs(&self) -> Vec<(LspServerConfig, bool)> {
+        self.configs()
+            .into_iter()
+            .map(|cfg| {
+                let avail = self.is_server_available(&cfg);
+                (cfg, avail)
+            })
+            .collect()
     }
 
     pub fn with_defaults() -> Self {
@@ -1165,6 +1240,17 @@ impl LspManager {
         sandbox: &WorkspaceSandbox,
         path: Option<&str>,
     ) -> Result<Vec<LspFileDiagnostics>, CodingError> {
+        self.diagnostics_with_content(sandbox, path, None)
+    }
+
+    /// Ensures an LSP client is running for `path`, optionally syncing in-memory unsaved `content`,
+    /// and returns diagnostics.
+    pub fn diagnostics_with_content(
+        &self,
+        sandbox: &WorkspaceSandbox,
+        path: Option<&str>,
+        content_override: Option<&str>,
+    ) -> Result<Vec<LspFileDiagnostics>, CodingError> {
         if let Some(raw_path) = path {
             let resolved = match sandbox.resolve_existing(raw_path) {
                 Ok(p) => p,
@@ -1177,12 +1263,19 @@ impl LspManager {
                 }
                 Err(err) => return Err(err.into()),
             };
-            let content = read_lsp_document(sandbox, raw_path)?;
+            let owned_content;
+            let content = match content_override {
+                Some(in_memory) => in_memory,
+                None => {
+                    owned_content = read_lsp_document(sandbox, raw_path)?;
+                    &owned_content
+                }
+            };
             let (client, lang_id, just_started) =
                 self.client_for_file_with_status(sandbox.root(), &resolved)?;
             let target_uri = path_to_file_uri(&resolved)?;
             let uri_gen_before = client.diagnostics_generation_for_uri(&target_uri);
-            let synced = client.ensure_document_synced(&resolved, &lang_id, &content)?;
+            let synced = client.ensure_document_synced(&resolved, &lang_id, content)?;
             if synced || just_started || client.has_active_progress() {
                 let settle_ms = if just_started {
                     INITIAL_DIAGNOSTICS_SETTLE_WAIT_MS
@@ -1263,11 +1356,75 @@ impl LspManager {
         line: u32,
         character: u32,
     ) -> Result<Option<LspHoverResult>, CodingError> {
+        self.hover_with_content(sandbox, path, None, line, character)
+    }
+
+    pub fn hover_with_content(
+        &self,
+        sandbox: &WorkspaceSandbox,
+        path: &str,
+        content_override: Option<&str>,
+        line: u32,
+        character: u32,
+    ) -> Result<Option<LspHoverResult>, CodingError> {
         let resolved = sandbox.resolve_existing(path)?;
-        let content = read_lsp_document(sandbox, path)?;
+        let owned_content;
+        let content = match content_override {
+            Some(in_memory) => in_memory,
+            None => {
+                owned_content = read_lsp_document(sandbox, path)?;
+                &owned_content
+            }
+        };
         let (client, lang_id) = self.client_for_file(sandbox.root(), &resolved)?;
-        client.ensure_document_synced(&resolved, &lang_id, &content)?;
+        client.ensure_document_synced(&resolved, &lang_id, content)?;
         client.hover(&resolved, line, character)
+    }
+
+    /// Requests LSP completion items at `(line, character)` using optional unsaved buffer `content`.
+    pub fn completion(
+        &self,
+        sandbox: &WorkspaceSandbox,
+        path: &str,
+        content_override: Option<&str>,
+        line: u32,
+        character: u32,
+    ) -> Result<Vec<LspCompletionItem>, CodingError> {
+        let resolved = sandbox.resolve_existing(path)?;
+        let owned_content;
+        let content = match content_override {
+            Some(in_memory) => in_memory,
+            None => {
+                owned_content = read_lsp_document(sandbox, path)?;
+                &owned_content
+            }
+        };
+        let (client, lang_id) = self.client_for_file(sandbox.root(), &resolved)?;
+        client.ensure_document_synced(&resolved, &lang_id, content)?;
+        client.completion(&resolved, line, character)
+    }
+
+    /// Synchronizes an editor tab's initial or unsaved buffer with the LSP server (`didOpen`/`didChange`).
+    pub fn sync_open_document(
+        &self,
+        sandbox: &WorkspaceSandbox,
+        path: &str,
+        content: &str,
+    ) -> Result<(), CodingError> {
+        let resolved = sandbox.resolve_existing(path)?;
+        let (client, lang_id) = self.client_for_file(sandbox.root(), &resolved)?;
+        let _ = client.ensure_document_synced(&resolved, &lang_id, content)?;
+        Ok(())
+    }
+
+    /// Pushes in-memory buffer edits to an already-active LSP client (`didChange`), or opens it lazily.
+    pub fn notify_document_changed(
+        &self,
+        sandbox: &WorkspaceSandbox,
+        path: &str,
+        content: &str,
+    ) -> Result<(), CodingError> {
+        self.sync_open_document(sandbox, path, content)
     }
 
     pub fn notify_document_saved(
@@ -1435,7 +1592,11 @@ impl LspManager {
             }
         }
 
-        let started = Arc::new(LspClient::start(&cfg, workspace_root)?);
+        let started = Arc::new(LspClient::start_with_callback(
+            &cfg,
+            workspace_root,
+            Arc::clone(&self.diagnostics_callback),
+        )?);
         let mut guard = self
             .clients
             .lock()
@@ -1597,6 +1758,8 @@ fn handle_incoming_lsp_message(
     pending: &Arc<Mutex<PendingLspMap>>,
     diagnostics: &Arc<(Mutex<DiagnosticsStore>, Condvar)>,
     stdin_reply: &Arc<Mutex<Option<ChildStdin>>>,
+    workspace_root: &Path,
+    diagnostics_callback: &Arc<Mutex<Option<DiagnosticsCallback>>>,
 ) {
     let has_method = msg.get("method").and_then(Value::as_str);
     let has_id = msg.get("id");
@@ -1647,18 +1810,39 @@ fn handle_incoming_lsp_message(
             && let Some(raw_uri) = params.get("uri").and_then(Value::as_str)
         {
             let uri_key = normalize_uri_key(raw_uri);
-            let parsed_diags = params
+            let parsed_diags: Vec<LspDiagnostic> = params
                 .get("diagnostics")
                 .and_then(Value::as_array)
                 .map(|arr| arr.iter().filter_map(parse_lsp_diagnostic).collect())
                 .unwrap_or_default();
             let (lock, cvar) = &**diagnostics;
             if let Ok(mut store) = lock.lock() {
-                store.by_uri.insert(uri_key.clone(), parsed_diags);
+                store.by_uri.insert(uri_key.clone(), parsed_diags.clone());
                 store.generation = store.generation.wrapping_add(1);
-                let uri_gen = store.uri_generations.entry(uri_key).or_insert(0);
+                let uri_gen = store.uri_generations.entry(uri_key.clone()).or_insert(0);
                 *uri_gen = uri_gen.wrapping_add(1);
                 cvar.notify_all();
+            }
+            if let Some(cb) = diagnostics_callback
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+            {
+                let canon_root = std::fs::canonicalize(workspace_root)
+                    .unwrap_or_else(|_| workspace_root.to_path_buf());
+                let rel_or_abs = file_uri_to_path(&uri_key).map(|abs| {
+                    let canon_abs = std::fs::canonicalize(&abs).unwrap_or(abs);
+                    if let Ok(rel) = canon_abs.strip_prefix(&canon_root) {
+                        rel.to_string_lossy().replace('\\', "/")
+                    } else {
+                        canon_abs.to_string_lossy().into_owned()
+                    }
+                });
+                cb(LspFileDiagnostics {
+                    uri: uri_key,
+                    path: rel_or_abs,
+                    diagnostics: parsed_diags,
+                });
             }
         } else if method == "$/progress"
             && let Some(params) = msg.get("params")
@@ -1792,6 +1976,41 @@ fn parse_lsp_hover(val: &Value) -> Option<LspHoverResult> {
     }
     let range = val.get("range").and_then(parse_lsp_range);
     Some(LspHoverResult { contents, range })
+}
+
+fn parse_lsp_completions(val: &Value) -> Vec<LspCompletionItem> {
+    let arr = match val {
+        Value::Array(items) => Some(items),
+        Value::Object(map) => map.get("items").and_then(Value::as_array),
+        _ => None,
+    };
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let label = item.get("label").and_then(Value::as_str)?.to_owned();
+            if label.trim().is_empty() {
+                return None;
+            }
+            let kind = item.get("kind").and_then(Value::as_u64).map(|k| k as u32);
+            let detail = item
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let insert_text = item
+                .get("insertText")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Some(LspCompletionItem {
+                label,
+                kind,
+                detail,
+                insert_text,
+            })
+        })
+        .collect()
 }
 
 fn extract_hover_text(val: &Value) -> String {

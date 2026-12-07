@@ -564,8 +564,7 @@ fn search_duckduckgo_multi(
         }
     };
 
-    let last_err;
-    match search_duckduckgo(query, max_results, timeout, ddg_html_endpoint, ssrf_policy) {
+    let last_err = match search_duckduckgo(query, max_results, timeout, ddg_html_endpoint, ssrf_policy) {
         Ok(resp) if !resp.results.is_empty() => return Ok(resp),
         Ok(empty) => {
             if let Ok(lite_resp) =
@@ -576,8 +575,8 @@ fn search_duckduckgo_multi(
             }
             return Ok(empty);
         }
-        Err(err) => last_err = err,
-    }
+        Err(err) => err,
+    };
 
     match search_duckduckgo(query, max_results, timeout, ddg_lite_endpoint, ssrf_policy) {
         Ok(resp) => Ok(resp),

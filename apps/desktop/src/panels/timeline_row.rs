@@ -18,10 +18,11 @@ use nana_ui::theme::{
     TypeRole,
 };
 
-use crate::messages::ConversationMsg;
+use crate::messages::{ConversationMsg, SettingsMsg};
 use crate::panels::timeline_icon_disc;
 use crate::store::{
-    ConversationStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    ConversationStoreStoreFields, SettingsSection, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkbenchTab,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 use crate::timeline::{
@@ -78,6 +79,7 @@ where
         }
     };
     let match_row_id = row_id.clone();
+    let excerpt_source = row.markdown();
     let match_badge = when(
         move || {
             wb.is_some_and(|w| {
@@ -92,24 +94,71 @@ where
         },
         move || {
             let badge_id = row_id.clone();
+            let badge = status_badge(move || {
+                let is_active = wb.is_some_and(|w| {
+                    let conv = w.conversation();
+                    let matches = conv.search_match_ids().get();
+                    let idx = conv.search_active_index().get();
+                    matches.get(idx).is_some_and(|id| id == &badge_id)
+                });
+                Arc::<str>::from(if is_active { "当前匹配" } else { "匹配项" })
+            })
+            .tone(StatusTone::Info)
+            .compact(true);
+            let excerpt_view = dynamic(
+                move || {
+                    let query = wb
+                        .map(|w| w.conversation().search_query().get())
+                        .unwrap_or_default();
+                    let markdown = excerpt_source.get();
+                    extract_search_excerpt(&markdown, &query)
+                },
+                |excerpt| match excerpt {
+                    Some((before, matched, after)) => widget(
+                        Stack::row(0.0)
+                            .gap(0.0)
+                            .align(AlignSpec::Center)
+                            .shrink(1.0)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        widget(
+                            Text::new(before.clone())
+                                .role(TypeRole::Meta)
+                                .color(SemanticColorRole::Muted)
+                                .truncating(),
+                        ),
+                        widget(
+                            Stack::row(0.0)
+                                .padding_step(SpacingStep::Xxs, SpacingStep::Xxs)
+                                .radius(RadiusTier::Xs)
+                                .surface(SemanticColorRole::AccentSoft)
+                                .border(SemanticColorRole::Accent, HAIRLINE),
+                        )
+                        .children(widget(
+                            Text::new(matched.clone())
+                                .role(TypeRole::Meta)
+                                .color(SemanticColorRole::Accent),
+                        )),
+                        widget(
+                            Text::new(after.clone())
+                                .role(TypeRole::Meta)
+                                .color(SemanticColorRole::Muted)
+                                .truncating(),
+                        ),
+                    ))
+                    .into_any(),
+                    None => widget(Stack::row(0.0)).into_any(),
+                },
+            );
             widget(
                 Stack::row(0.0)
+                    .gap_step(SpacingStep::Xs)
                     .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
-                    .align(AlignSpec::Center),
+                    .align(AlignSpec::Center)
+                    .min_width(LengthSpec::Px(0.0)),
             )
-            .children(
-                status_badge(move || {
-                    let is_active = wb.is_some_and(|w| {
-                        let conv = w.conversation();
-                        let matches = conv.search_match_ids().get();
-                        let idx = conv.search_active_index().get();
-                        matches.get(idx).is_some_and(|id| id == &badge_id)
-                    });
-                    Arc::<str>::from(if is_active { "当前匹配" } else { "匹配项" })
-                })
-                .tone(StatusTone::Info)
-                .compact(true),
-            )
+            .children((badge, excerpt_view))
             .into_any()
         },
     );
@@ -140,6 +189,71 @@ where
         *stack = base;
     })
     .children((match_badge, inner))
+}
+
+fn extract_search_excerpt(markdown: &str, query: &str) -> Option<(String, String, String)> {
+    let trimmed_query = query.trim();
+    if trimmed_query.is_empty() {
+        return None;
+    }
+    let query_lower: Vec<char> = trimmed_query
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect();
+    if query_lower.is_empty() {
+        return None;
+    }
+    for raw_line in markdown.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let char_indices: Vec<(usize, char)> = line.char_indices().collect();
+        let mut match_span: Option<(usize, usize)> = None;
+        'outer: for start_ci in 0..char_indices.len() {
+            let mut q_idx = 0usize;
+            let mut cur_ci = start_ci;
+            while q_idx < query_lower.len() {
+                if cur_ci >= char_indices.len() {
+                    continue 'outer;
+                }
+                let (_, ch) = char_indices[cur_ci];
+                for lc in ch.to_lowercase() {
+                    if q_idx >= query_lower.len() || lc != query_lower[q_idx] {
+                        continue 'outer;
+                    }
+                    q_idx += 1;
+                }
+                cur_ci += 1;
+            }
+            let start_byte = char_indices[start_ci].0;
+            let end_byte = char_indices
+                .get(cur_ci)
+                .map(|(b, _)| *b)
+                .unwrap_or(line.len());
+            match_span = Some((start_byte, end_byte));
+            break;
+        }
+        if let Some((start_byte, end_byte)) = match_span {
+            let prefix_chars: Vec<(usize, char)> = line[..start_byte].char_indices().collect();
+            let before = if prefix_chars.len() > 24 {
+                let cut = prefix_chars[prefix_chars.len() - 24].0;
+                format!("…{}", &line[cut..start_byte])
+            } else {
+                line[..start_byte].to_owned()
+            };
+            let matched = line[start_byte..end_byte].to_owned();
+            let suffix_chars: Vec<(usize, char)> = line[end_byte..].char_indices().collect();
+            let after = if suffix_chars.len() > 32 {
+                let cut = suffix_chars[32].0;
+                format!("{}…", &line[end_byte..end_byte + cut])
+            } else {
+                line[end_byte..].to_owned()
+            };
+            return Some((before, matched, after));
+        }
+    }
+    None
 }
 
 fn entry_frame(gap: impl Into<SpacingStep>) -> Stack {
@@ -713,11 +827,49 @@ where
     )
     .children(markdown_view(row, TimelineRole::Reply));
 
+    let memory_pills = when(
+        move || !row.recalled_memories().get().is_empty(),
+        move || {
+            let dispatcher = use_context::<DesktopDispatcher>();
+            let items = row.recalled_memories().get();
+            let pills: Vec<AnyView> = items
+                .into_iter()
+                .take(4)
+                .map(|mem| {
+                    let dispatcher = dispatcher.clone();
+                    let label = format!("记忆引用：{} ({})", mem.title, mem.scope);
+                    widget(
+                        Button::new(label)
+                            .kind(ButtonKind::Subtle)
+                            .size(ControlSize::Small),
+                    )
+                    .on_cx(move |_, _: &Activate, _cx| {
+                        if let Some(d) = &dispatcher {
+                            d.dispatch(
+                                SettingsMsg::SelectSettingsSection(SettingsSection::Memories)
+                                    .into(),
+                            );
+                        }
+                    })
+                    .into_any()
+                })
+                .collect();
+            widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .padding_step(SpacingStep::Xxs, SpacingStep::Xxs)
+                    .wrap(true),
+            )
+            .children(pills)
+            .into_any()
+        },
+    );
+
     let actions = actions_row(row, reveal, false);
 
     reveal
         .listen(widget(body_column(SpacingStep::Xs).hittable()))
-        .children((body, actions))
+        .children((body, memory_pills, actions))
 }
 
 /// `[rail | body]`, with the 1px rail line behind process steps so

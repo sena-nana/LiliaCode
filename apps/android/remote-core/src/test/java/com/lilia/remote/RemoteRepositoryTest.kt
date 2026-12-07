@@ -225,6 +225,36 @@ class RemoteRepositoryTest {
         assertTrue((RemoteRepository(preferences).activePc()?.lastActiveAt ?: 0L) != 1710000001234L)
     }
 
+    @Test
+    fun pairingTokensAreEncryptedAtRestAndLegacyPlaintextMigratesCleanly() {
+        val preferences = InMemoryRemotePreferences()
+        val fakeCipher = object : TokenCipher {
+            override fun encrypt(plain: String): String =
+                if (plain.isEmpty()) "" else "enc:v1:${plain.reversed()}"
+
+            override fun decrypt(stored: String): String =
+                if (stored.startsWith("enc:v1:")) stored.removePrefix("enc:v1:").reversed() else stored
+        }
+        val repo = RemoteRepository(preferences, fakeCipher)
+        repo.savePairing(ticket(), authToken = "super-secret-token")
+
+        val rawActive = preferences.getString("active.authToken", null).orEmpty()
+        val rawList = preferences.getString("saved.pcs", null).orEmpty()
+        assertTrue(rawActive.startsWith("enc:v1:"))
+        assertTrue(!rawActive.contains("super-secret-token"))
+        assertTrue(!rawList.contains("super-secret-token"))
+
+        assertEquals("super-secret-token", RemoteRepository(preferences, fakeCipher).activePc()?.authToken)
+        assertEquals(
+            "super-secret-token",
+            RemoteRepository(preferences, fakeCipher).savedPcs().first().authToken,
+        )
+
+        // Legacy plaintext entries still decrypt cleanly without forcing re-pairing
+        preferences.edit { putString("active.authToken", "legacy-plain-token") }
+        assertEquals("legacy-plain-token", RemoteRepository(preferences, fakeCipher).activePc()?.authToken)
+    }
+
     private fun ticket(
         endpointId: String = "pc-endpoint",
         pcName: String = "Desk",

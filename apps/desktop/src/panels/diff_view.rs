@@ -763,10 +763,75 @@ fn build_git_log_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .into_any()
             },
         ),
+        when(
+            move || !tools.git_commit_preview_hash().get().is_empty(),
+            move || {
+                let mut card = Card::new()
+                    .kind(CardKind::Outlined)
+                    .border(SemanticColorRole::Border)
+                    .radius(RadiusTier::Md);
+                card.style = card
+                    .style
+                    .clone()
+                    .padding_step(SpacingStep::Md, SpacingStep::Sm);
+                card.style.layout_mut().width = Some(LengthSpec::Fill);
+                widget(card).children(
+                    widget(
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        widget(
+                            Stack::bar(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .align(AlignSpec::Center)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .children((
+                            widget(
+                                Text::new("")
+                                    .role(TypeRole::Hint)
+                                    .weight(TextWeight::Semibold)
+                                    .color(SemanticColorRole::Accent)
+                                    .truncating(),
+                            )
+                            .value(move || {
+                                let hash = tools.git_commit_preview_hash().get();
+                                let short: String = hash.chars().take(8).collect();
+                                if tools.git_commit_preview_truncated().get() {
+                                    format!("提交详情 · {short}（已截断）")
+                                } else {
+                                    format!("提交详情 · {short}")
+                                }
+                            }),
+                            widget(Stack::spacer()),
+                            widget(
+                                IconButton::tool(tabler::X, "关闭提交详情").kind(ButtonKind::Text),
+                            )
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    CodingMsg::ClearGitCommitPreview,
+                                ));
+                            }),
+                        )),
+                        widget(vertical_fill_scroll("提交详情内容")).children(
+                            widget(
+                                Text::new("")
+                                    .role(TypeRole::Meta)
+                                    .color(SemanticColorRole::Text),
+                            )
+                            .value(move || tools.git_commit_preview_text().get()),
+                        ),
+                    )),
+                )
+            },
+        ),
         tools
             .git_log_entries()
             .keyed(|entry| entry.hash.clone())
             .each(|entry| {
+                let commit_hash = entry.hash().get_untracked();
                 widget(outlined_item_card(SpacingStep::Sm)).children((
                     widget(
                         Stack::bar(0.0)
@@ -787,6 +852,17 @@ fn build_git_log_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         .flex_shrink(1.0)
                         .min_width(LengthSpec::Px(0.0))
                         .value(move || entry.subject().get()),
+                        widget(Stack::spacer()),
+                        widget(
+                            Button::new("详情")
+                                .kind(ButtonKind::Text)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::from(
+                                CodingMsg::InspectGitCommit(commit_hash.clone()),
+                            ));
+                        }),
                     )),
                     widget(
                         Text::new("")
@@ -1824,6 +1900,16 @@ fn build_diff_detail_pane(store: Store<WorkbenchStore>) -> impl IntoView {
                     tabler::ALERT_TRIANGLE,
                     StatusTone::Warning,
                     "变更内容较长，已截断显示",
+                )
+                .trailing(
+                    widget(
+                        Button::new("加载完整差异")
+                            .kind(ButtonKind::Subtle)
+                            .size(ControlSize::Small),
+                    )
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::from(CodingMsg::ExpandFullDiff));
+                    }),
                 )
             },
         ),

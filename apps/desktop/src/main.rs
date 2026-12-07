@@ -208,10 +208,13 @@ fn main() -> Result<(), HostedRunError> {
 
     let paths = LiliaDataPaths::resolve();
     if let Some(prompt) = cli_prompt.as_deref() {
-        let _ = liliacode_host::app::enqueue_cli_prompt(paths.home(), prompt);
-        if launch_request.new_task_title.is_none() && launch_request.project_path.is_none() {
-            let preview: String = prompt.chars().take(36).collect();
-            launch_request.new_task_title = Some(preview);
+        let trimmed = prompt.trim();
+        if !trimmed.is_empty() {
+            launch_request.prompt = Some(trimmed.to_owned());
+            if launch_request.new_task_title.is_none() && launch_request.project_path.is_none() {
+                let preview: String = trimmed.chars().take(36).collect();
+                launch_request.new_task_title = Some(preview);
+            }
         }
     }
     let _single_instance_guard = match acquire_single_instance(paths.home(), launch_request.clone())
@@ -313,6 +316,7 @@ mod tests {
                     mode: Some("code".to_string()),
                     new_task_title: Some("Implement remote SSE".to_string()),
                     import_legacy_path: Some(cwd.join("backup/lilia.db")),
+                    prompt: None,
                 },
                 prompt: Some("Check build status".to_string()),
             }
@@ -327,6 +331,7 @@ mod tests {
                     mode: None,
                     new_task_title: None,
                     import_legacy_path: None,
+                    prompt: None,
                 },
                 prompt: None,
             }
@@ -352,6 +357,7 @@ mod tests {
                     mode: Some("creator".to_string()),
                     new_task_title: Some("Build plugin".to_string()),
                     import_legacy_path: Some(cwd.join("old.db")),
+                    prompt: None,
                 },
                 prompt: Some("Summarize repo".to_string()),
             }

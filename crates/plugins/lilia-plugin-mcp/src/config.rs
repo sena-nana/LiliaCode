@@ -124,6 +124,105 @@ pub fn delete_server_auth_token(credential_key: &str) -> Result<(), McpError> {
     delete_secret(credential_key).map_err(|err| McpError::Credential(err.to_string()))
 }
 
+/// OAuth 2.0 / PKCE metadata discovered via `.well-known/oauth-protected-resource` or
+/// `.well-known/oauth-authorization-server`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthDiscovery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes_supported: Vec<String>,
+}
+
+/// Computes a collision-resistant OAuth credential key scoped to both `server_name` and an
+/// optional endpoint/issuer hint (falling back to `mcp.oauth.<server>` if no hint is given).
+pub fn scoped_oauth_credential_key(server_name: &str, scope_hint: Option<&str>) -> String {
+    let clean_server = sanitize_server_name(server_name);
+    let hint = scope_hint.map(str::trim).filter(|s| !s.is_empty());
+    match hint {
+        Some(h) => {
+            let digest = sha256_bytes(h.as_bytes());
+            format!(
+                "mcp.oauth.{clean_server}.{:02x}{:02x}{:02x}{:02x}",
+                digest[0], digest[1], digest[2], digest[3]
+            )
+        }
+        None => format!("mcp.oauth.{clean_server}"),
+    }
+}
+
+/// Discovers OAuth 2.1 metadata for an HTTP MCP server from `.well-known/oauth-protected-resource`
+/// and `.well-known/oauth-authorization-server`.
+pub fn discover_oauth_metadata(endpoint: &str) -> Result<McpOAuthDiscovery, McpError> {
+    let base = Url::parse(endpoint.trim()).map_err(|err| {
+        McpError::InvalidConfig(format!("invalid MCP endpoint URL for OAuth discovery: {err}"))
+    })?;
+    let origin = base.origin().ascii_serialization();
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|err| {
+            McpError::Transport(format!("failed building OAuth discovery client: {err}"))
+        })?;
+
+    let mut auth_server_origin = origin.clone();
+    let protected_url = format!("{origin}/.well-known/oauth-protected-resource");
+    if let Ok(resp) = client.get(&protected_url).send()
+        && resp.status().is_success()
+        && let Ok(val) = resp.json::<serde_json::Value>()
+        && let Some(first_server) = val
+            .get("authorization_servers")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        auth_server_origin = first_server.trim_end_matches('/').to_owned();
+    }
+
+    let as_url = format!("{auth_server_origin}/.well-known/oauth-authorization-server");
+    let resp = client.get(&as_url).send().map_err(|err| {
+        McpError::Transport(format!("OAuth metadata discovery failed for `{as_url}`: {err}"))
+    })?;
+    if !resp.status().is_success() {
+        return Err(McpError::Transport(format!(
+            "OAuth metadata endpoint `{as_url}` returned HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    let payload: serde_json::Value = resp.json().map_err(|err| {
+        McpError::Protocol(format!("invalid OAuth metadata JSON from `{as_url}`: {err}"))
+    })?;
+    Ok(McpOAuthDiscovery {
+        authorization_endpoint: payload
+            .get("authorization_endpoint")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        token_endpoint: payload
+            .get("token_endpoint")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        scopes_supported: payload
+            .get("scopes_supported")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
+
 /// OAuth 2.0 / PKCE metadata attached to an HTTP/SSE MCP server configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpOAuthConfig {
@@ -471,8 +570,27 @@ where
     let clean_server = server_name.trim();
     validate_server_name(clean_server)?;
 
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|err| {
-        McpError::Transport(format!("failed binding OAuth loopback callback: {err}"))
+    let parsed_redirect = oauth
+        .redirect_uri
+        .as_deref()
+        .and_then(|u| Url::parse(u.trim()).ok());
+    let bind_host = parsed_redirect
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .filter(|h| *h == "127.0.0.1" || *h == "localhost")
+        .unwrap_or("127.0.0.1")
+        .to_owned();
+    let explicit_port = parsed_redirect
+        .as_ref()
+        .and_then(|u| u.port())
+        .filter(|p| *p != 0);
+    let bind_addr = explicit_port
+        .map(|p| format!("127.0.0.1:{p}"))
+        .unwrap_or_else(|| "127.0.0.1:0".to_owned());
+    let listener = TcpListener::bind(&bind_addr).map_err(|err| {
+        McpError::Transport(format!(
+            "failed binding OAuth loopback callback `{bind_addr}`: {err}"
+        ))
     })?;
     let addr = listener.local_addr().map_err(|err| {
         McpError::Transport(format!("failed reading OAuth loopback address: {err}"))
@@ -483,17 +601,19 @@ where
         ))
     })?;
 
-    let callback_path = oauth
-        .redirect_uri
-        .as_deref()
-        .and_then(|u| Url::parse(u).ok())
+    let callback_path = parsed_redirect
+        .as_ref()
         .map(|u| u.path().to_owned())
         .filter(|p| !p.is_empty() && p != "/")
         .unwrap_or_else(|| "/callback".to_owned());
-    let redirect_uri = format!("http://127.0.0.1:{}{}", addr.port(), callback_path);
+    let redirect_uri = format!("http://{bind_host}:{}{}", addr.port(), callback_path);
 
-    let state = random_base64url_token(16);
-    let verifier = oauth.use_pkce.then(|| random_base64url_token(32));
+    let state = random_base64url_token(16)?;
+    let verifier = if oauth.use_pkce {
+        Some(random_base64url_token(32)?)
+    } else {
+        None
+    };
     let challenge = verifier.as_deref().map(generate_pkce_challenge);
 
     let mut effective_oauth = oauth.clone();
@@ -604,7 +724,15 @@ where
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("mcp.oauth.{clean_server}"));
+        .unwrap_or_else(|| {
+            scoped_oauth_credential_key(
+                clean_server,
+                effective_oauth
+                    .auth_url
+                    .as_deref()
+                    .or(effective_oauth.token_url.as_deref()),
+            )
+        });
     persist_oauth_tokens(oauth, &token_key, &tokens, credentials)?;
     Ok(tokens)
 }
@@ -694,25 +822,16 @@ fn parse_oauth_token_response(
     })
 }
 
-fn random_base64url_token(byte_len: usize) -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-
-    let mut out = Vec::with_capacity(byte_len);
-    let mut counter = 0u64;
-    while out.len() < byte_len {
-        let state = RandomState::new();
-        let mut hasher = state.build_hasher();
-        hasher.write_u64(counter);
-        if let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) {
-            hasher.write_u128(dur.as_nanos());
-        }
-        let digest = sha256_bytes(&hasher.finish().to_le_bytes());
-        out.extend_from_slice(&digest);
-        counter = counter.wrapping_add(1);
+fn random_base64url_token(byte_len: usize) -> Result<String, McpError> {
+    let mut out = vec![0u8; byte_len];
+    if !out.is_empty() {
+        getrandom::getrandom(&mut out).map_err(|err| {
+            McpError::Credential(format!(
+                "system CSPRNG unavailable for OAuth PKCE token: {err}"
+            ))
+        })?;
     }
-    out.truncate(byte_len);
-    base64url_encode_no_pad(&out)
+    Ok(base64url_encode_no_pad(&out))
 }
 
 fn read_http_request_target(stream: &mut std::net::TcpStream) -> Option<String> {
@@ -1622,7 +1741,7 @@ fn looks_like_raw_secret(value: &str) -> bool {
 
 fn sanitize_url_for_validation(raw: &str) -> String {
     let expanded = expand_env_vars(raw);
-    let candidate = if expanded.trim().is_empty() && raw.trim().starts_with("${") {
+    if expanded.trim().is_empty() && raw.trim().starts_with("${") {
         "https://placeholder.invalid".to_owned()
     } else {
         let mut out = String::with_capacity(expanded.len());
@@ -1645,8 +1764,7 @@ fn sanitize_url_for_validation(raw: &str) -> String {
         }
         out.push_str(rest);
         out
-    };
-    candidate
+    }
 }
 
 fn read_config_file(path: &Path) -> Result<McpConfigFile, McpError> {
@@ -1810,7 +1928,7 @@ fn sha256_bytes(input: &[u8]) -> [u8; 32] {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([

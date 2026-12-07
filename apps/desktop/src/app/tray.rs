@@ -4,7 +4,7 @@ use nana_ui::{MenuEntry, RuntimeProgramContext, Tray, TraySupport};
 use nana_ui_platform::WindowId;
 use nana_ui_platform::host::WindowCommand;
 
-use crate::messages::{DesktopMessage, ShellMsg};
+use crate::messages::{DesktopMessage, PendingConfirmAction, ShellMsg};
 use crate::store::{ShellStoreStoreFields, WorkbenchStoreStoreFields};
 
 use super::{DesktopError, LiliaDesktopApp};
@@ -246,6 +246,29 @@ impl LiliaDesktopApp {
                 Ok(Vec::new())
             }
             TrayEvent::Quit => {
+                if self.window_has_active_work(window_id)
+                    && self
+                        .request_confirm(
+                            window_id,
+                            cx,
+                            PendingConfirmAction::ConfirmCloseWindow(window_id),
+                        )
+                        .is_ok()
+                {
+                    self.window_hidden = false;
+                    return Ok(vec![
+                        WindowCommand::SetSkipTaskbar {
+                            id: window_id,
+                            skip_taskbar: false,
+                        },
+                        WindowCommand::SetMinimized {
+                            id: window_id,
+                            minimized: false,
+                        },
+                        WindowCommand::Focus(window_id),
+                    ]);
+                }
+                self.confirm_close_bypass = true;
                 self.shutdown_tray_and_keep_awake();
                 Ok(vec![WindowCommand::Close(window_id)])
             }

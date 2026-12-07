@@ -241,47 +241,10 @@ pub fn index_symbols_with_cache(
                 cached.symbols.clone()
             } else {
                 cache.stats.misses += 1;
-                let parsed = match file_language(&rel_path) {
-                    Some(Language::Rust) => extract_tree_sitter_symbols(
-                        &rel_path,
-                        text,
-                        tree_sitter_rust::LANGUAGE.into(),
-                        Language::Rust,
-                    ),
-                    Some(Language::TypeScript) => extract_tree_sitter_symbols(
-                        &rel_path,
-                        text,
-                        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-                        Language::TypeScript,
-                    ),
-                    Some(Language::Tsx) => extract_tree_sitter_symbols(
-                        &rel_path,
-                        text,
-                        tree_sitter_typescript::LANGUAGE_TSX.into(),
-                        Language::Tsx,
-                    ),
-                    Some(Language::JavaScript) => extract_tree_sitter_symbols(
-                        &rel_path,
-                        text,
-                        tree_sitter_javascript::LANGUAGE.into(),
-                        Language::JavaScript,
-                    ),
-                    Some(Language::Python) => extract_tree_sitter_symbols(
-                        &rel_path,
-                        text,
-                        tree_sitter_python::LANGUAGE.into(),
-                        Language::Python,
-                    ),
-                    Some(Language::Go) => extract_tree_sitter_symbols(
-                        &rel_path,
-                        text,
-                        tree_sitter_go::LANGUAGE.into(),
-                        Language::Go,
-                    ),
-                    Some(Language::Markdown) => extract_markdown_headings(&rel_path, text),
-                    Some(Language::Toml) => extract_toml_sections(&rel_path, text),
-                    None => continue,
-                };
+                if file_language(&rel_path).is_none() {
+                    continue;
+                }
+                let parsed = extract_symbols_for_language(&rel_path, text);
                 if cache.entries.len() >= MAX_CACHED_INDEX_FILES
                     && !cache.entries.contains_key(&full_path)
                 {
@@ -326,6 +289,58 @@ pub fn index_symbols_with_cache(
         symbols,
         truncated,
     })
+}
+
+/// Extracts structural outline symbols from an in-memory buffer for `rel_path` without touching disk.
+pub fn extract_file_outline(rel_path: &str, text: &str) -> Vec<SymbolEntry> {
+    if text.len() > DEFAULT_MAX_INDEX_FILE_BYTES || text.as_bytes().contains(&0) {
+        return Vec::new();
+    }
+    extract_symbols_for_language(rel_path, text)
+}
+
+fn extract_symbols_for_language(rel_path: &str, text: &str) -> Vec<SymbolEntry> {
+    match file_language(rel_path) {
+        Some(Language::Rust) => extract_tree_sitter_symbols(
+            rel_path,
+            text,
+            tree_sitter_rust::LANGUAGE.into(),
+            Language::Rust,
+        ),
+        Some(Language::TypeScript) => extract_tree_sitter_symbols(
+            rel_path,
+            text,
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Language::TypeScript,
+        ),
+        Some(Language::Tsx) => extract_tree_sitter_symbols(
+            rel_path,
+            text,
+            tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Language::Tsx,
+        ),
+        Some(Language::JavaScript) => extract_tree_sitter_symbols(
+            rel_path,
+            text,
+            tree_sitter_javascript::LANGUAGE.into(),
+            Language::JavaScript,
+        ),
+        Some(Language::Python) => extract_tree_sitter_symbols(
+            rel_path,
+            text,
+            tree_sitter_python::LANGUAGE.into(),
+            Language::Python,
+        ),
+        Some(Language::Go) => extract_tree_sitter_symbols(
+            rel_path,
+            text,
+            tree_sitter_go::LANGUAGE.into(),
+            Language::Go,
+        ),
+        Some(Language::Markdown) => extract_markdown_headings(rel_path, text),
+        Some(Language::Toml) => extract_toml_sections(rel_path, text),
+        None => Vec::new(),
+    }
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {

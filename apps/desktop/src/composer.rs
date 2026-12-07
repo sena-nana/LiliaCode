@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,9 @@ use lilia_harness::{
     prepare_clipboard_image_attachment, prepare_file_attachment,
 };
 
-use crate::store::{ComposerAttachmentRow, ComposerSkillRow, WorkspaceFileEntryRow};
+use crate::store::{
+    ComposerAttachmentRow, ComposerSkillRow, McpServerExtra, WorkspaceFileEntryRow,
+};
 
 pub use lilia_harness::MAX_ATTACHMENT_BYTES;
 pub const MAX_MENTION_FILE_BYTES: usize = 32 * 1024;
@@ -36,6 +39,14 @@ pub struct MentionCandidate {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpResourceCandidate {
+    pub server_name: String,
+    pub uri: String,
+    pub name: String,
+    pub token: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParsedSlashCommand {
     Plan,
     Compact,
@@ -43,6 +54,7 @@ pub enum ParsedSlashCommand {
     Clear,
     Mode(String),
     Skill { name: String, args: String },
+    McpPrompt { server: String, name: String, args: String },
 }
 
 pub fn attachments_dir(home: &Path) -> PathBuf {
@@ -173,7 +185,7 @@ pub fn expand_workspace_mentions(prompt: &str, workspace_root: Option<&Path>) ->
     let mut attached_blocks = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for rel in extract_mention_tokens(trimmed) {
-        if rel.is_empty() || !seen.insert(rel.clone()) {
+        if rel.is_empty() || rel.starts_with("mcp:") || !seen.insert(rel.clone()) {
             continue;
         }
         let Ok(canon_file) = sandbox.resolve_existing(&rel) else {
@@ -218,6 +230,204 @@ pub fn expand_workspace_mentions(prompt: &str, workspace_root: Option<&Path>) ->
     } else {
         format!("{trimmed}\n\n{}", attached_blocks.join("\n\n"))
     }
+}
+
+pub fn format_mcp_resource_value(val: &serde_json::Value) -> String {
+    if let Some(contents) = val.get("contents").and_then(serde_json::Value::as_array) {
+        let parts: Vec<String> = contents
+            .iter()
+            .filter_map(|item| {
+                item.get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        let mime = item
+                            .get("mimeType")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("application/octet-stream");
+                        item.get("blob")
+                            .and_then(serde_json::Value::as_str)
+                            .map(|b| format!("[binary resource mime={mime}, base64_len={}]", b.len()))
+                    })
+            })
+            .collect();
+        if !parts.is_empty() {
+            return parts.join("\n\n");
+        }
+    }
+    serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string())
+}
+
+pub fn format_mcp_prompt_value(val: &serde_json::Value, fallback_name: &str) -> String {
+    if let Some(messages) = val.get("messages").and_then(serde_json::Value::as_array) {
+        let mut rendered = Vec::new();
+        for msg in messages {
+            let role = msg
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("user");
+            let text = match msg.get("content") {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Object(obj)) => obj
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| serde_json::Value::Object(obj.clone()).to_string()),
+                Some(serde_json::Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Some(other) => other.to_string(),
+                None => String::new(),
+            };
+            if !text.trim().is_empty() {
+                rendered.push(format!("[{role}]: {text}"));
+            }
+        }
+        if !rendered.is_empty() {
+            return rendered.join("\n\n");
+        }
+    }
+    format!(
+        "请按照 MCP 提示 `{fallback_name}` 执行：\n\n{}",
+        serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string())
+    )
+}
+
+pub fn expand_prompt_mentions_with_mcp<F>(
+    prompt: &str,
+    workspace_root: Option<&Path>,
+    mut read_mcp_resource: F,
+) -> String
+where
+    F: FnMut(&str, &str) -> Result<String, String>,
+{
+    let base = expand_workspace_mentions(prompt, workspace_root);
+    let trimmed = prompt.trim();
+    let mut mcp_blocks = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for token in extract_mention_tokens(trimmed) {
+        let Some(rest) = token.strip_prefix("mcp:") else {
+            continue;
+        };
+        let Some((server, uri)) = rest.split_once(':') else {
+            continue;
+        };
+        let server = server.trim();
+        let uri = uri.trim();
+        if server.is_empty() || uri.is_empty() || !seen.insert(format!("{server}:{uri}")) {
+            continue;
+        }
+        if let Ok(raw_text) = read_mcp_resource(server, uri) {
+            let trimmed_res = raw_text.trim();
+            if trimmed_res.is_empty() {
+                continue;
+            }
+            let (snippet, truncated) = if trimmed_res.len() > MAX_MENTION_FILE_BYTES {
+                let mut end = MAX_MENTION_FILE_BYTES;
+                while end > 0 && !trimmed_res.is_char_boundary(end) {
+                    end -= 1;
+                }
+                (&trimmed_res[..end], true)
+            } else {
+                (trimmed_res, false)
+            };
+            let suffix = if truncated { "\n[... truncated]" } else { "" };
+            mcp_blocks.push(format!(
+                "<mcp-resource server=\"{server}\" uri=\"{uri}\">\n{snippet}{suffix}\n</mcp-resource>"
+            ));
+        }
+    }
+    if mcp_blocks.is_empty() {
+        base
+    } else if base.is_empty() {
+        mcp_blocks.join("\n\n")
+    } else {
+        format!("{base}\n\n{}", mcp_blocks.join("\n\n"))
+    }
+}
+
+pub fn match_mcp_resource_mentions(
+    mcp_extras: &BTreeMap<String, McpServerExtra>,
+    query: &str,
+    limit: usize,
+) -> Vec<McpResourceCandidate> {
+    let clean_query = query.trim();
+    let mcp_needle = clean_query
+        .strip_prefix("mcp:")
+        .unwrap_or(clean_query)
+        .to_ascii_lowercase();
+    let mut out = Vec::new();
+    for (scope_key, extra) in mcp_extras {
+        let server_name = scope_key
+            .split_once("::")
+            .map(|(_, name)| name)
+            .unwrap_or(scope_key.as_str());
+        for (uri, name) in &extra.resource_items {
+            let token = format!("mcp:{server_name}:{uri}");
+            let haystack = format!("{server_name} {uri} {name}").to_ascii_lowercase();
+            if !mcp_needle.is_empty() && !haystack.contains(&mcp_needle) {
+                continue;
+            }
+            out.push(McpResourceCandidate {
+                server_name: server_name.to_owned(),
+                uri: uri.clone(),
+                name: if name.trim().is_empty() {
+                    uri.clone()
+                } else {
+                    name.clone()
+                },
+                token,
+            });
+            if out.len() >= limit {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+pub fn matching_mcp_prompt_commands(
+    draft: &str,
+    mcp_extras: &BTreeMap<String, McpServerExtra>,
+    limit: usize,
+) -> Vec<SlashCommandCandidate> {
+    let Some(raw_query) = active_slash_query(draft) else {
+        return Vec::new();
+    };
+    let needle = raw_query.trim().to_ascii_lowercase();
+    let mut out = Vec::new();
+    for (scope_key, extra) in mcp_extras {
+        let server_name = scope_key
+            .split_once("::")
+            .map(|(_, name)| name)
+            .unwrap_or(scope_key.as_str());
+        for (prompt_name, desc) in &extra.prompt_items {
+            let command = format!("/mcp:{server_name}:{prompt_name}");
+            let cmd_lower = command.trim_start_matches('/').to_ascii_lowercase();
+            if !needle.is_empty()
+                && !cmd_lower.contains(&needle)
+                && !desc.to_ascii_lowercase().contains(&needle)
+            {
+                continue;
+            }
+            out.push(SlashCommandCandidate {
+                label: command.clone(),
+                command,
+                description: if desc.trim().is_empty() {
+                    format!("MCP 服务 `{server_name}` 提示模板")
+                } else {
+                    desc.clone()
+                },
+                category: String::from("MCP"),
+            });
+            if out.len() >= limit {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 pub fn active_mention_query(draft: &str) -> Option<MentionQuery> {
@@ -372,13 +582,26 @@ pub fn parse_slash_command(input: &str, skills: &[ComposerSkillRow]) -> Option<P
         "fork" => Some(ParsedSlashCommand::Fork),
         "clear" => Some(ParsedSlashCommand::Clear),
         "mode" if !rest.is_empty() => Some(ParsedSlashCommand::Mode(rest.to_ascii_lowercase())),
-        other => skills
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(other))
-            .map(|skill| ParsedSlashCommand::Skill {
-                name: skill.name.clone(),
-                args: rest.to_owned(),
-            }),
+        other => {
+            if let Some(mcp_rest) = other.strip_prefix("mcp:")
+                && let Some((server, name)) = mcp_rest.split_once(':')
+                && !server.trim().is_empty()
+                && !name.trim().is_empty()
+            {
+                return Some(ParsedSlashCommand::McpPrompt {
+                    server: server.trim().to_owned(),
+                    name: name.trim().to_owned(),
+                    args: rest.to_owned(),
+                });
+            }
+            skills
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(other))
+                .map(|skill| ParsedSlashCommand::Skill {
+                    name: skill.name.clone(),
+                    args: rest.to_owned(),
+                })
+        }
     }
 }
 

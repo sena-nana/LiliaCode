@@ -3274,6 +3274,13 @@ fn decode_json<T: DeserializeOwned>(value: &str) -> rusqlite::Result<T> {
     serde_json::from_str(value).map_err(invalid_id)
 }
 
+fn current_unix_ms_i64() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Barrier};
@@ -4732,11 +4739,4 @@ mod tests {
         assert!(archived.archived);
         assert!(store.get_task(&task.id).unwrap().archived);
     }
-}
-
-fn current_unix_ms_i64() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }

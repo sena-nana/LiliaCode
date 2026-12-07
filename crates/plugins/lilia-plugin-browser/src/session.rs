@@ -12,8 +12,9 @@ use lilia_contracts::{
 use crate::artifacts::BrowserArtifactStore;
 use crate::backend::{
     BrowserBackend, BrowserBackendOutcome, BrowserConsoleLogEntry, BrowserError,
-    BrowserNetworkLogEntry, BrowserSurfaceKeyInput, BrowserSurfacePointerInput,
-    BrowserSurfaceWheelInput, UnavailableBrowserBackend, redact_url,
+    BrowserNetworkLogEntry, BrowserScreencastFrame, BrowserSurfaceCompositionInput,
+    BrowserSurfaceKeyInput, BrowserSurfacePointerInput, BrowserSurfaceWheelInput,
+    UnavailableBrowserBackend, redact_url,
 };
 use crate::cdp_backend::CdpBrowserBackend;
 
@@ -189,6 +190,58 @@ impl BrowserSessionManager {
     pub fn set_viewport(&self, width: u32, height: u32) -> Result<(u32, u32), BrowserError> {
         let _reg = self.inner.lock().expect("browser session mutex poisoned");
         self.backend.set_viewport(width, height)
+    }
+
+    /// Resizes the browser viewport with an explicit HiDPI scale factor.
+    pub fn set_viewport_with_scale(
+        &self,
+        width: u32,
+        height: u32,
+        device_scale_factor: f64,
+    ) -> Result<(u32, u32), BrowserError> {
+        let _reg = self.inner.lock().expect("browser session mutex poisoned");
+        self.backend
+            .set_viewport_with_scale(width, height, device_scale_factor)
+    }
+
+    /// Starts live in-memory screencast streaming for `scope`.
+    pub fn start_screencast(&self, scope: &BrowserScope) -> Result<(), BrowserError> {
+        validate_scope(scope)?;
+        let _reg = self.inner.lock().expect("browser session mutex poisoned");
+        self.backend.start_screencast(scope)
+    }
+
+    /// Stops live screencast streaming for `scope`.
+    pub fn stop_screencast(&self, scope: &BrowserScope) -> Result<(), BrowserError> {
+        validate_scope(scope)?;
+        let _reg = self.inner.lock().expect("browser session mutex poisoned");
+        self.backend.stop_screencast(scope)
+    }
+
+    /// Polls and returns the latest in-memory screencast frame for `scope`, if any.
+    pub fn take_latest_screencast_frame(
+        &self,
+        scope: &BrowserScope,
+    ) -> Result<Option<BrowserScreencastFrame>, BrowserError> {
+        validate_scope(scope)?;
+        let _reg = self.inner.lock().expect("browser session mutex poisoned");
+        self.backend.take_latest_screencast_frame(scope)
+    }
+
+    /// Evaluates a JavaScript expression in `scope`'s console and logs the result.
+    pub fn evaluate_console(
+        &self,
+        scope: &BrowserScope,
+        expression: &str,
+    ) -> Result<BrowserConsoleLogEntry, BrowserError> {
+        validate_scope(scope)?;
+        if expression.trim().is_empty() {
+            return Err(BrowserError::InvalidInput(
+                "console expression must not be empty".to_owned(),
+            ));
+        }
+        let _reg = self.inner.lock().expect("browser session mutex poisoned");
+        self.backend.evaluate_console(scope, expression)
     }
 
     /// Returns the currently configured `(width, height)` viewport dimensions.
@@ -722,6 +775,17 @@ impl BrowserSessionManager {
             ));
         }
         self.execute_host_surface(scope, |backend| backend.dispatch_surface_text(scope, text))
+    }
+
+    /// Trusted host interactive surface IME composition update/end event.
+    pub fn host_surface_composition(
+        &self,
+        scope: &BrowserScope,
+        input: BrowserSurfaceCompositionInput,
+    ) -> Result<BrowserState, BrowserError> {
+        self.execute_host_surface(scope, |backend| {
+            backend.dispatch_surface_composition(scope, &input)
+        })
     }
 
     fn execute_host_surface<F>(

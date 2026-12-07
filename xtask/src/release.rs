@@ -221,17 +221,16 @@ fn ensure_debug_markers_absent(path: &Path) -> Result {
                 error,
             )
         })?;
-    for marker in [b"LILIA_AGENT_DEBUG".as_slice()] {
-        if bytes.windows(marker.len()).any(|window| window == marker) {
-            return Err(XtaskError::failure(
-                "release_contains_debug_marker",
-                format!(
-                    "{} contains {}",
-                    path.display(),
-                    String::from_utf8_lossy(marker)
-                ),
-            ));
-        }
+    let marker = b"LILIA_AGENT_DEBUG".as_slice();
+    if bytes.windows(marker.len()).any(|window| window == marker) {
+        return Err(XtaskError::failure(
+            "release_contains_debug_marker",
+            format!(
+                "{} contains {}",
+                path.display(),
+                String::from_utf8_lossy(marker)
+            ),
+        ));
     }
     let digest = Sha256::digest(&bytes);
     println!("release binary sha256: {}", hex::encode(digest));

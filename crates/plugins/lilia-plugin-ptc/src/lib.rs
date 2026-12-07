@@ -8,13 +8,13 @@ pub use evaluator::{
     DEFAULT_MAX_PARALLEL_CALLS, DEFAULT_MAX_STACK_BYTES, DEFAULT_MAX_STEPS,
     DEFAULT_SCRIPT_TIMEOUT_MS, PtcAllowedToolsResolver, PtcDispatchFuture, PtcError,
     PtcEvalOptions, PtcExecutionResult, PtcHookDecision, PtcPluginConfig, PtcToolDispatcher,
-    PtcToolHook, evaluate_program, is_forbidden_ptc_tool,
+    PtcToolHook, evaluate_program, is_forbidden_ptc_tool, read_ptc_artifact,
 };
 pub use program::{PtcCallSpec, PtcProgram, PtcStep};
 pub use sandbox::{PtcScriptProgram, evaluate_script};
 pub use tools::{
-    PLUGIN_ID, PTC_TOOL_NAME, PTC_TOOL_PROTOCOL, PtcExecutionInput, PtcToolProtocol,
-    TOOLS_RUNNER_ID, tool_descriptors, tools_plugin, tools_runner,
+    PLUGIN_ID, PTC_READ_ARTIFACT_TOOL_NAME, PTC_TOOL_NAME, PTC_TOOL_PROTOCOL, PtcExecutionInput,
+    PtcToolProtocol, TOOLS_RUNNER_ID, tool_descriptors, tools_plugin, tools_runner,
 };
 
 #[cfg(test)]
@@ -401,8 +401,8 @@ mod tests {
         .expect_err("unknown tool rejected");
         assert!(matches!(err, PtcError::UnknownTool { .. }));
 
-        // WorkspaceWrite, ExternalWrite, ExternalRead without approval
-        for tool in ["workspace.write_file", "terminal.exec", "web.fetch"] {
+        // WorkspaceWrite and ExternalWrite require explicit approval; ExternalRead is auto-allowed
+        for tool in ["workspace.write_file", "terminal.exec"] {
             let prog = PtcProgram {
                 steps: vec![PtcStep::Call {
                     id: "s1".into(),
@@ -424,6 +424,27 @@ mod tests {
             assert!(matches!(err, PtcError::ApprovalRequired { .. }));
             assert_eq!(err.code(), "agent.approval_required");
         }
+        let ext_read_prog = PtcProgram {
+            steps: vec![PtcStep::Call {
+                id: "ext1".into(),
+                tool: "web.fetch".into(),
+                input: json!({ "url": "https://example.com" }),
+            }],
+            max_steps: None,
+            max_parallel_calls: None,
+            max_output_bytes: None,
+        };
+        assert!(
+            block_on_ready(evaluate_program(
+                &ext_read_prog,
+                &registry,
+                &dispatcher,
+                &PtcPluginConfig::new(),
+                &PtcEvalOptions::default(),
+            ))
+            .is_ok(),
+            "ExternalRead tools without requires_approval must execute without blocking"
+        );
 
         // Rejected decision is blocked
         let write_prog = PtcProgram {
@@ -728,7 +749,11 @@ mod tests {
             registry.register(desc).expect("register workspace tool");
         }
         for desc in tool_descriptors() {
-            assert_eq!(desc.name, PTC_TOOL_NAME);
+            assert!(
+                desc.name == PTC_TOOL_NAME || desc.name == PTC_READ_ARTIFACT_TOOL_NAME,
+                "unexpected PTC descriptor: {}",
+                desc.name
+            );
             assert_eq!(desc.side_effect, ToolSideEffect::WorkspaceRead);
             assert!(!desc.requires_approval);
             assert_eq!(
@@ -1520,5 +1545,94 @@ mod tests {
             serde_json::from_value(result.output.expect("output")).unwrap();
         assert_eq!(ptc_out.parallel_batches, 1);
         assert_eq!(ptc_out.tool_calls_executed, 2);
+    }
+
+    #[test]
+    fn settled_promises_artifact_reader_stack_and_error_logs_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let artifacts_dir = dir.path().join("artifacts");
+        fs::create_dir_all(&artifacts_dir).expect("artifacts dir");
+        fs::write(artifacts_dir.join("spilled.txt"), "hello spilled artifact world")
+            .expect("write artifact");
+        fs::write(dir.path().join("secret.txt"), "outside").expect("write outside");
+
+        let registry = ToolRegistry::default();
+        let mut ok_desc = AgentToolDescriptor::new("echo.ok", "test.ok/1", "echo ok");
+        ok_desc.execution = mutsuki_agent_contracts::AgentToolExecution::Routed;
+        ok_desc.side_effect = ToolSideEffect::None;
+        let mut fail_desc = AgentToolDescriptor::new("echo.fail", "test.fail/1", "echo fail");
+        fail_desc.execution = mutsuki_agent_contracts::AgentToolExecution::Routed;
+        fail_desc.side_effect = ToolSideEffect::None;
+        registry.register(ok_desc).unwrap();
+        registry.register(fail_desc).unwrap();
+
+        struct SettledDispatcher;
+        impl PtcToolDispatcher for SettledDispatcher {
+            fn call_tool<'a>(
+                &'a self,
+                descriptor: &'a AgentToolDescriptor,
+                _request: AgentToolExecuteRequest,
+            ) -> PtcDispatchFuture<'a> {
+                Box::pin(async move {
+                    if descriptor.name == "echo.fail" {
+                        Err(AgentError::new("echo.boom", "intentional boom"))
+                    } else {
+                        Ok(json!({ "ok": true }))
+                    }
+                })
+            }
+        }
+
+        let cfg = PtcPluginConfig::new().with_artifacts_dir(&artifacts_dir);
+        let prog = PtcScriptProgram::new(
+            r#"
+            const slice = readArtifact("spilled.txt", { offset: 6, max_bytes: 7 });
+            const settled = await Promise.allSettled([
+                tools.async.echo.ok({}),
+                tools.async.echo.fail({})
+            ]);
+            console.log("settled-check");
+            return { slice: slice.content, settled: settled.map(s => s.status) };
+            "#,
+        );
+        let res = block_on_ready(evaluate_script(
+            &prog,
+            &registry,
+            &SettledDispatcher,
+            &cfg,
+            &PtcEvalOptions::default(),
+        ))
+        .expect("Promise.allSettled + readArtifact must succeed");
+        assert_eq!(res.final_output["slice"], json!("spilled"));
+        assert_eq!(
+            res.final_output["settled"],
+            json!(["fulfilled", "rejected"])
+        );
+        assert_eq!(res.logs, vec!["settled-check"]);
+
+        // Traversal outside artifacts_dir must fail cleanly via top-level helper too
+        let esc = read_ptc_artifact(Some(&artifacts_dir), "../secret.txt", 0, 64);
+        assert!(esc.is_err());
+
+        // Script failure preserves console.log and stack trace
+        let err_prog = PtcScriptProgram::new(
+            r#"
+            console.log("before crash");
+            function boom() { throw new Error("kaboom"); }
+            boom();
+            "#,
+        );
+        let err = block_on_ready(evaluate_script(
+            &err_prog,
+            &registry,
+            &SettledDispatcher,
+            &cfg,
+            &PtcEvalOptions::default(),
+        ))
+        .expect_err("script error expected");
+        let text = err.to_string();
+        assert!(text.contains("kaboom"));
+        assert!(text.contains("boom"));
+        assert!(text.contains("before crash"));
     }
 }

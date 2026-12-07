@@ -160,9 +160,64 @@ pub fn validate_and_resolve_parsed_url(
     Ok(resolved)
 }
 
-/// Optional explicit proxy env var (`LILIA_HTTP_PROXY`) for corporate/LAN environments.
-/// Defaults to `.no_proxy()` when unset so implicit OS/env proxies cannot bypass SSRF checks.
+/// Optional explicit proxy env var (`LILIA_HTTP_PROXY`) alongside standard
+/// `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` (honoring `NO_PROXY`).
+/// Defaults to `.no_proxy()` when unset so implicit OS proxies cannot bypass SSRF checks.
 pub const OPT_IN_PROXY_ENV_VAR: &str = "LILIA_HTTP_PROXY";
+
+fn read_nonempty_env(keys: &[&str]) -> Option<(String, String)> {
+    for key in keys {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(((*key).to_owned(), trimmed.to_owned()));
+            }
+        }
+    }
+    None
+}
+
+fn is_host_excluded_by_no_proxy(target_url: &Url) -> bool {
+    let Some(host) = target_url.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    let Some((_, no_proxy_raw)) = read_nonempty_env(&["NO_PROXY", "no_proxy"]) else {
+        return false;
+    };
+    for token in no_proxy_raw.split(',') {
+        let pat = token.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat == "*" {
+            return true;
+        }
+        let pat_host = pat
+            .split(':')
+            .next()
+            .unwrap_or(pat.as_str())
+            .trim_start_matches('.');
+        if host == pat_host || (!pat_host.is_empty() && host.ends_with(&format!(".{pat_host}"))) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_proxy_for_url(target_url: &Url) -> Option<(String, String)> {
+    if let Some(explicit) = read_nonempty_env(&[OPT_IN_PROXY_ENV_VAR]) {
+        return Some(explicit);
+    }
+    if is_host_excluded_by_no_proxy(target_url) {
+        return None;
+    }
+    let keys: &[&str] = if target_url.scheme() == "https" {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    read_nonempty_env(keys)
+}
 
 pub(crate) fn build_ssrf_http_client(
     timeout: Duration,
@@ -173,24 +228,23 @@ pub(crate) fn build_ssrf_http_client(
         .timeout(timeout)
         .redirect(Policy::none());
 
-    if let Some(proxy_raw) = std::env::var(OPT_IN_PROXY_ENV_VAR)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-    {
+    if let Some((env_key, proxy_raw)) = resolve_proxy_for_url(target_url) {
         let proxy_url = Url::parse(&proxy_raw).map_err(|err| {
             WebError::InvalidUrl(format!(
-                "invalid `{OPT_IN_PROXY_ENV_VAR}` proxy URL `{proxy_raw}`: {err}"
+                "invalid `{env_key}` proxy URL `{proxy_raw}`: {err}"
             ))
         })?;
-        if !matches!(proxy_url.scheme(), "http" | "https") {
+        if !matches!(
+            proxy_url.scheme(),
+            "http" | "https" | "socks5" | "socks5h"
+        ) {
             return Err(WebError::InvalidUrl(format!(
-                "`{OPT_IN_PROXY_ENV_VAR}` must use http or https scheme"
+                "`{env_key}` must use http, https, socks5, or socks5h scheme"
             )));
         }
         let proxy = reqwest::Proxy::all(proxy_url.as_str()).map_err(|err| WebError::Http {
             status: None,
-            message: format!("failed configuring `{OPT_IN_PROXY_ENV_VAR}` proxy: {err}"),
+            message: format!("failed configuring `{env_key}` proxy: {err}"),
         })?;
         builder = builder.proxy(proxy);
     } else {

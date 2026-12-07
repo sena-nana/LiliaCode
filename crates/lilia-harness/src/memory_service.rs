@@ -187,11 +187,19 @@ impl MemoryService {
                 .execute_batch(MEMORIES_SCHEMA)
                 .map_err(|err| HarnessError::Persistence(err.to_string()))?;
             ensure_memory_columns(&guard)?;
+            ensure_memory_fts_table(&guard)?;
         }
         Ok(Self {
             product_store,
             structured_extractor: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub fn has_structured_extractor(&self) -> bool {
+        self.structured_extractor
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
     }
 
     pub fn set_structured_extractor(&self, extractor: Option<StructuredMemoryExtractor>) {
@@ -432,6 +440,7 @@ impl MemoryService {
                 ],
             )
             .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+        sync_memory_fts_row(&guard, &id, &title, &content, &tags_json);
 
         Ok(MemoryRecord {
             id,
@@ -492,6 +501,10 @@ impl MemoryService {
                 params![target],
             )
             .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+        let _ = guard.execute(
+            "DELETE FROM product_memories_fts WHERE id = ?1",
+            params![target],
+        );
         Ok(affected > 0)
     }
 
@@ -537,6 +550,8 @@ impl MemoryService {
         let limit = limit.max(1);
         let all = self.list_memories(None, None)?;
         let query_tokens = tokenize(query);
+        let fts_scores = self.query_fts_bm25_scores(&query_tokens);
+        let now_ms = now_unix_ms();
 
         let mut scored: Vec<(i64, u64, MemoryRecord)> = all
             .into_iter()
@@ -552,24 +567,38 @@ impl MemoryService {
                 }
             })
             .filter_map(|rec| {
-                let mut score: i64 = match rec.scope {
+                let mut relevance_score: i64 = match rec.scope {
                     MemoryScope::Task => 15,
                     MemoryScope::Project => 10,
                     MemoryScope::Global => 5,
                 };
                 if rec.source == MemorySource::Manual {
-                    score += 10;
+                    relevance_score += 10;
                 }
                 if !query_tokens.is_empty() {
                     let haystack = format!("{} {} {}", rec.title, rec.content, rec.tags.join(" "));
                     let mem_tokens = tokenize(&haystack);
                     let overlap = query_tokens.intersection(&mem_tokens).count() as i64;
-                    score += overlap * 25;
-                    if score < min_score {
+                    let fts_bonus = fts_scores.get(&rec.id).copied().unwrap_or(0);
+                    relevance_score += overlap * 25 + fts_bonus;
+                    if relevance_score < min_score {
                         return None;
                     }
                 }
-                Some((score, rec.updated_at_ms, rec))
+                let recency_ref = rec.last_accessed_at.unwrap_or(rec.updated_at_ms);
+                let age_ms = now_ms.saturating_sub(recency_ref);
+                let recency_bonus = if age_ms <= 3_600_000 {
+                    12
+                } else if age_ms <= 86_400_000 {
+                    8
+                } else if age_ms <= 7 * 86_400_000 {
+                    4
+                } else {
+                    0
+                };
+                let hit_bonus = (((rec.hit_count + 1) as f64).ln() * 6.0).round() as i64;
+                let total_score = relevance_score + recency_bonus + hit_bonus;
+                Some((total_score, rec.updated_at_ms, rec))
             })
             .collect();
 
@@ -583,6 +612,43 @@ impl MemoryService {
             scored.into_iter().take(limit).map(|(_, _, r)| r).collect();
         self.record_memory_hits(&mut selected);
         Ok(selected)
+    }
+
+    fn query_fts_bm25_scores(&self, query_tokens: &BTreeSet<String>) -> std::collections::HashMap<String, i64> {
+        let mut out = std::collections::HashMap::new();
+        if query_tokens.is_empty() {
+            return out;
+        }
+        let match_expr = query_tokens
+            .iter()
+            .take(12)
+            .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        if match_expr.is_empty() {
+            return out;
+        }
+        let db = self.product_store.db();
+        let guard = db.lock();
+        let Ok(mut stmt) = guard.prepare(
+            "SELECT id, bm25(product_memories_fts, 2.0, 1.0, 1.5) AS rank
+             FROM product_memories_fts
+             WHERE product_memories_fts MATCH ?1
+             LIMIT 64",
+        ) else {
+            return out;
+        };
+        let Ok(rows) = stmt.query_map(params![match_expr], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+        }) else {
+            return out;
+        };
+        for row in rows.flatten() {
+            // SQLite bm25() returns negative scores where more-negative means stronger match.
+            let boost = ((-row.1).clamp(0.0, 20.0) * 5.0).round() as i64 + 10;
+            out.insert(row.0, boost);
+        }
+        out
     }
 
     fn record_memory_hits(&self, records: &mut [MemoryRecord]) {
@@ -652,12 +718,15 @@ impl MemoryService {
     }
 }
 
+pub type StructuredMemoryExtractorFn<'a> =
+    &'a dyn Fn(&str, &str) -> Result<Vec<ExtractedMemoryCandidate>, HarnessError>;
+
 /// Runs an optional structured extractor first, falling back to heuristic
 /// [`extract_memories_from_turn`] if absent, errored, or empty.
 pub fn extract_memories_from_turn_with_extractor(
     user_prompt: &str,
     assistant_reply: &str,
-    extractor: Option<&dyn Fn(&str, &str) -> Result<Vec<ExtractedMemoryCandidate>, HarnessError>>,
+    extractor: Option<StructuredMemoryExtractorFn<'_>>,
 ) -> Vec<ExtractedMemoryCandidate> {
     if let Some(cb) = extractor
         && let Ok(items) = cb(user_prompt, assistant_reply)
@@ -1738,6 +1807,40 @@ impl Runner for MemoryContextRunner {
     }
 }
 
+fn ensure_memory_fts_table(conn: &rusqlite::Connection) -> Result<(), HarnessError> {
+    if conn
+        .execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS product_memories_fts
+             USING fts5(id UNINDEXED, title, content, tags, tokenize='unicode61');
+             INSERT INTO product_memories_fts(id, title, content, tags)
+             SELECT id, title, content, tags_json
+             FROM product_memories
+             WHERE id NOT IN (SELECT id FROM product_memories_fts);",
+        )
+        .is_err()
+    {
+        // Tolerate SQLite builds without FTS5; search_relevant_memories falls back to token scoring.
+    }
+    Ok(())
+}
+
+fn sync_memory_fts_row(
+    conn: &rusqlite::Connection,
+    id: &str,
+    title: &str,
+    content: &str,
+    tags_json: &str,
+) {
+    let _ = conn.execute(
+        "DELETE FROM product_memories_fts WHERE id = ?1",
+        params![id],
+    );
+    let _ = conn.execute(
+        "INSERT INTO product_memories_fts (id, title, content, tags) VALUES (?1, ?2, ?3, ?4)",
+        params![id, title, content, tags_json],
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2274,5 +2377,68 @@ mod tests {
                 .iter()
                 .any(|m| m.id == rust_mem.id)
         );
+    }
+
+    #[test]
+    fn fts5_bm25_and_hit_count_recency_boost_rank_relevant_memories_higher() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(SqliteProductStore::open(temp.path().join("product.db")).unwrap());
+        let svc = MemoryService::new(store).unwrap();
+
+        let alpha = svc
+            .save_memory(SaveMemoryInput {
+                id: None,
+                scope: MemoryScope::Project,
+                project_id: Some("p-fts".into()),
+                task_id: None,
+                title: "Database pooling strategy".into(),
+                content: "Always reuse sqlite WAL connection pool across async workers".into(),
+                tags: vec!["sqlite".into(), "pooling".into()],
+                source: MemorySource::AutoExtracted,
+            })
+            .unwrap();
+        let beta = svc
+            .save_memory(SaveMemoryInput {
+                id: None,
+                scope: MemoryScope::Project,
+                project_id: Some("p-fts".into()),
+                task_id: None,
+                title: "Database pooling convention".into(),
+                content: "Keep sqlite WAL pool max connections bounded to eight".into(),
+                tags: vec!["sqlite".into(), "pooling".into()],
+                source: MemorySource::AutoExtracted,
+            })
+            .unwrap();
+        let unrelated = svc
+            .save_memory(SaveMemoryInput {
+                id: None,
+                scope: MemoryScope::Project,
+                project_id: Some("p-fts".into()),
+                task_id: None,
+                title: "Font choice".into(),
+                content: "Prefer JetBrains Mono in editor".into(),
+                tags: vec!["ui".into()],
+                source: MemorySource::AutoExtracted,
+            })
+            .unwrap();
+
+        // Hit `beta` several times so hit_count + recency pushes it ahead of `alpha`.
+        for _ in 0..4 {
+            let _ = svc
+                .search_relevant_memories(Some("p-fts"), "bounded eight connections", 1)
+                .unwrap();
+        }
+        let ranked = svc
+            .search_relevant_memories(Some("p-fts"), "sqlite WAL pooling", 5)
+            .unwrap();
+        assert!(ranked.iter().all(|r| r.id != unrelated.id));
+        assert_eq!(ranked[0].id, beta.id);
+        assert!(ranked.iter().any(|r| r.id == alpha.id));
+
+        assert!(svc.delete_memory(&alpha.id).unwrap());
+        let after_del = svc
+            .search_relevant_memories(Some("p-fts"), "sqlite WAL pooling", 5)
+            .unwrap();
+        assert!(!after_del.iter().any(|r| r.id == alpha.id));
     }
 }

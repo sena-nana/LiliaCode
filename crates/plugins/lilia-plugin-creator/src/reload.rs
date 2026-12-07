@@ -246,6 +246,8 @@ pub fn reload_user_plugin_live(
         version: manifest.version.clone(),
         generation: next_generation,
         scope_id: new_scope_id.as_str().to_owned(),
+        plugin_dir: plugin_dir.clone(),
+        entrypoint: resolve_plugin_entrypoint(&plugin_dir, &manifest),
         client: candidate_client,
         descriptors,
         context_providers: manifest.context_providers.clone(),
@@ -442,7 +444,20 @@ fn prepare_candidate_runtime(
         return Ok((Some(client), listed));
     }
 
-    // Non-process Rust crate metadata-only descriptors (if declared)
+    if run_conformance
+        && (!manifest.tools.is_empty()
+            || !manifest.context_providers.is_empty()
+            || manifest.kind == crate::manifest::UserPluginKind::Process)
+    {
+        return Err(CreatorError::ValidationFailed {
+            plugin_id: manifest.plugin_id.clone(),
+            errors: vec![
+                "plugin has no runnable entrypoint (`src/main.rs` binary or `manifest.entrypoint`)".to_owned(),
+            ],
+        });
+    }
+
+    // Non-process Rust crate metadata-only descriptors (when conformance disabled)
     let specs = if !discovered.is_empty() {
         discovered.to_vec()
     } else if !manifest.tool_specs.is_empty() {

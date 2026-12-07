@@ -17,8 +17,9 @@ use serde_json::{Value, json};
 
 use crate::backend::{
     BrowserBackend, BrowserBackendOutcome, BrowserConsoleLogEntry, BrowserError,
-    BrowserMouseButton, BrowserNetworkLogEntry, BrowserPointerEventKind, BrowserSurfaceKeyInput,
-    BrowserSurfacePointerInput, BrowserSurfaceWheelInput, map_surface_uv_to_viewport, redact_url,
+    BrowserMouseButton, BrowserNetworkLogEntry, BrowserPointerEventKind, BrowserScreencastFrame,
+    BrowserSurfaceCompositionInput, BrowserSurfaceKeyInput, BrowserSurfacePointerInput,
+    BrowserSurfaceWheelInput, map_surface_uv_to_viewport, redact_url,
 };
 use crate::cdp_ws::CdpConnection;
 
@@ -224,6 +225,7 @@ struct PendingHostAction {
     download_url: Option<String>,
     download_guid: Option<String>,
     upload_target_id: Option<String>,
+    upload_backend_node_id: Option<i64>,
     new_window_url: Option<String>,
     new_window_target_id: Option<String>,
 }
@@ -238,6 +240,9 @@ impl PendingHostAction {
         }
         if let Some(target_id) = other.upload_target_id {
             self.upload_target_id = Some(target_id);
+        }
+        if let Some(backend_node_id) = other.upload_backend_node_id {
+            self.upload_backend_node_id = Some(backend_node_id);
         }
         if let Some(url) = other.new_window_url {
             self.new_window_url = Some(url);
@@ -255,6 +260,10 @@ struct CdpTab {
     last_page: Option<BrowserPage>,
     dirty: bool,
     last_capture_at: Option<Instant>,
+    screencast_active: bool,
+    latest_screencast_frame: Option<BrowserScreencastFrame>,
+    screencast_seq: u64,
+    pressed_buttons: u8,
     pending_host: PendingHostAction,
     console_logs: VecDeque<BrowserConsoleLogEntry>,
     network_logs: VecDeque<BrowserNetworkLogEntry>,
@@ -272,6 +281,10 @@ impl CdpTab {
             last_page: None,
             dirty: false,
             last_capture_at: None,
+            screencast_active: false,
+            latest_screencast_frame: None,
+            screencast_seq: 0,
+            pressed_buttons: 0,
             pending_host: PendingHostAction::default(),
             console_logs: VecDeque::with_capacity(64),
             network_logs: VecDeque::with_capacity(64),
@@ -324,6 +337,7 @@ pub struct CdpBrowserBackend {
     allow_localhost: AtomicBool,
     viewport_width: AtomicU32,
     viewport_height: AtomicU32,
+    device_scale_factor_bits: AtomicU32,
     state: Mutex<BackendState>,
 }
 
@@ -333,12 +347,14 @@ impl CdpBrowserBackend {
         let allow_localhost = AtomicBool::new(config.allow_localhost);
         let viewport_width = AtomicU32::new(config.viewport_width.clamp(320, 3840));
         let viewport_height = AtomicU32::new(config.viewport_height.clamp(240, 2160));
+        let device_scale_factor_bits = AtomicU32::new(1.0f32.to_bits());
         Self {
             config,
             headless,
             allow_localhost,
             viewport_width,
             viewport_height,
+            device_scale_factor_bits,
             state: Mutex::new(BackendState::default()),
         }
     }
@@ -386,6 +402,17 @@ impl CdpBrowserBackend {
             self.viewport_width.load(Ordering::Acquire),
             self.viewport_height.load(Ordering::Acquire),
         )
+    }
+
+    fn current_device_scale_factor(&self) -> f64 {
+        let dpr = f64::from(f32::from_bits(
+            self.device_scale_factor_bits.load(Ordering::Acquire),
+        ));
+        if dpr.is_finite() {
+            dpr.clamp(1.0, 3.0)
+        } else {
+            1.0
+        }
     }
 
     fn current_allow_localhost(&self) -> bool {
@@ -546,11 +573,17 @@ impl CdpBrowserBackend {
             .send_command(Some(&session_id), "Network.enable", json!({}), timeout);
         let _ = browser.conn.send_command(
             Some(&session_id),
+            "Page.setInterceptFileChooserDialog",
+            json!({ "enabled": true }),
+            timeout,
+        );
+        let _ = browser.conn.send_command(
+            Some(&session_id),
             "Emulation.setDeviceMetricsOverride",
             json!({
                 "width": viewport_w,
                 "height": viewport_h,
-                "deviceScaleFactor": 1,
+                "deviceScaleFactor": self.current_device_scale_factor(),
                 "mobile": false
             }),
             timeout,
@@ -820,6 +853,7 @@ impl BrowserBackend for CdpBrowserBackend {
             download_guid,
             download_url,
             upload_target_id,
+            upload_backend_node_id,
             new_window_url,
             new_window_target_id,
         ) = {
@@ -836,17 +870,20 @@ impl BrowserBackend for CdpBrowserBackend {
                     None,
                     None,
                     None,
+                    None,
                 ),
                 BrowserHostRequestKind::Upload { .. } => (
                     tab.session_id.clone(),
                     None,
                     None,
                     tab.pending_host.upload_target_id.take(),
+                    tab.pending_host.upload_backend_node_id.take(),
                     None,
                     None,
                 ),
                 BrowserHostRequestKind::NewWindow { .. } => (
                     tab.session_id.clone(),
+                    None,
                     None,
                     None,
                     None,
@@ -931,13 +968,20 @@ impl BrowserBackend for CdpBrowserBackend {
                 Ok(None)
             }
             BrowserHostDecision::Upload { paths } => {
-                let target_id = upload_target_id.ok_or_else(|| {
-                    BrowserError::BackendFailure(
+                if upload_backend_node_id.is_none() && upload_target_id.is_none() {
+                    return Err(BrowserError::BackendFailure(
                         "no pending file input target associated with host request".to_owned(),
-                    )
-                })?;
+                    ));
+                }
                 let browser = self.ensure_browser_locked(&mut guard)?;
-                set_file_input_files(&mut browser.conn, &session_id, &target_id, paths, timeout)?;
+                set_file_input_files_with_node(
+                    &mut browser.conn,
+                    &session_id,
+                    upload_backend_node_id,
+                    upload_target_id.as_deref(),
+                    paths,
+                    timeout,
+                )?;
                 Ok(None)
             }
             BrowserHostDecision::NewWindow { target_scope } => {
@@ -1125,7 +1169,75 @@ impl BrowserBackend for CdpBrowserBackend {
         self.current_allow_localhost()
     }
 
+    fn dispatch_surface_composition(
+        &self,
+        scope: &BrowserScope,
+        input: &BrowserSurfaceCompositionInput,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        let input = input.clone();
+        self.run_with_recovery(scope, |guard| {
+            self.dispatch_surface_composition_locked(guard, scope, &input)
+        })
+    }
+
+    fn evaluate_console(
+        &self,
+        scope: &BrowserScope,
+        expression: &str,
+    ) -> Result<BrowserConsoleLogEntry, BrowserError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
+        let timeout = self.config.command_timeout;
+        let session_id = self.ensure_tab_session_locked(&mut guard, scope)?;
+        let entry = {
+            let browser = self.ensure_browser_locked(&mut guard)?;
+            let wrapped = expression.trim();
+            let result = browser.conn.send_command(
+                Some(&session_id),
+                "Runtime.evaluate",
+                json!({
+                    "expression": wrapped,
+                    "includeCommandLineAPI": true,
+                    "returnByValue": true,
+                    "awaitPromise": true,
+                }),
+                timeout,
+            )?;
+            let (level, text) = if let Some(exc) = result.get("exceptionDetails") {
+                ("error".to_owned(), format_exception_details(exc))
+            } else {
+                let formatted = result
+                    .get("result")
+                    .map(format_cdp_remote_object)
+                    .unwrap_or_else(|| String::from("undefined"));
+                ("info".to_owned(), formatted)
+            };
+            BrowserConsoleLogEntry {
+                level,
+                text,
+                url: None,
+                line: None,
+                timestamp_ms: 0,
+            }
+        };
+        if let Some(tab) = guard.tabs.get_mut(scope) {
+            tab.push_console_log(entry.clone());
+        }
+        Ok(entry)
+    }
+
     fn set_viewport(&self, width: u32, height: u32) -> Result<(u32, u32), BrowserError> {
+        self.set_viewport_with_scale(width, height, self.current_device_scale_factor())
+    }
+
+    fn set_viewport_with_scale(
+        &self,
+        width: u32,
+        height: u32,
+        device_scale_factor: f64,
+    ) -> Result<(u32, u32), BrowserError> {
         if width == 0 || height == 0 {
             return Err(BrowserError::InvalidInput(
                 "browser viewport width and height must be greater than zero".to_owned(),
@@ -1133,42 +1245,145 @@ impl BrowserBackend for CdpBrowserBackend {
         }
         let clamped_w = width.clamp(320, 3840);
         let clamped_h = height.clamp(240, 2160);
+        let clamped_dpr = if device_scale_factor.is_finite() {
+            device_scale_factor.clamp(1.0, 3.0)
+        } else {
+            1.0
+        };
         self.viewport_width.store(clamped_w, Ordering::Release);
         self.viewport_height.store(clamped_h, Ordering::Release);
+        self.device_scale_factor_bits
+            .store((clamped_dpr as f32).to_bits(), Ordering::Release);
 
         let mut guard = self
             .state
             .lock()
             .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
         let timeout = self.config.command_timeout;
-        let session_ids: Vec<(BrowserScope, String)> = guard
+        let session_ids: Vec<(BrowserScope, String, bool)> = guard
             .tabs
             .iter()
-            .map(|(scope, tab)| (scope.clone(), tab.session_id.clone()))
+            .map(|(scope, tab)| (scope.clone(), tab.session_id.clone(), tab.screencast_active))
             .collect();
         if !session_ids.is_empty()
             && let Some(browser) = guard.browser.as_mut()
         {
-            for (_, sid) in &session_ids {
+            for (_, sid, screencast_on) in &session_ids {
                 let _ = browser.conn.send_command(
                     Some(sid),
                     "Emulation.setDeviceMetricsOverride",
                     json!({
                         "width": clamped_w,
                         "height": clamped_h,
-                        "deviceScaleFactor": 1,
+                        "deviceScaleFactor": clamped_dpr,
                         "mobile": false
                     }),
                     timeout,
                 );
+                if *screencast_on {
+                    let _ = browser.conn.send_command(
+                        Some(sid),
+                        "Page.startScreencast",
+                        json!({
+                            "format": "jpeg",
+                            "quality": 82,
+                            "maxWidth": ((clamped_w as f64) * clamped_dpr).round() as u32,
+                            "maxHeight": ((clamped_h as f64) * clamped_dpr).round() as u32,
+                            "everyNthFrame": 1,
+                        }),
+                        timeout,
+                    );
+                }
             }
         }
-        for (scope, _) in session_ids {
+        for (scope, _, _) in session_ids {
             if let Some(tab) = guard.tabs.get_mut(&scope) {
                 tab.dirty = true;
             }
         }
         Ok((clamped_w, clamped_h))
+    }
+
+    fn start_screencast(&self, scope: &BrowserScope) -> Result<(), BrowserError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
+        let already_active = guard.tabs.get(scope).is_some_and(|t| t.screencast_active);
+        if already_active {
+            return Ok(());
+        }
+        let session_id = self.ensure_tab_session_locked(&mut guard, scope)?;
+        let (w, h) = self.current_viewport();
+        let dpr = self.current_device_scale_factor();
+        let timeout = self.config.command_timeout;
+        {
+            let browser = self.ensure_browser_locked(&mut guard)?;
+            browser.conn.send_command(
+                Some(&session_id),
+                "Page.startScreencast",
+                json!({
+                    "format": "jpeg",
+                    "quality": 82,
+                    "maxWidth": ((w as f64) * dpr).round() as u32,
+                    "maxHeight": ((h as f64) * dpr).round() as u32,
+                    "everyNthFrame": 1,
+                }),
+                timeout,
+            )?;
+        }
+        if let Some(tab) = guard.tabs.get_mut(scope) {
+            tab.screencast_active = true;
+        }
+        Ok(())
+    }
+
+    fn stop_screencast(&self, scope: &BrowserScope) -> Result<(), BrowserError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
+        let Some((session_id, was_active)) = guard
+            .tabs
+            .get(scope)
+            .map(|t| (t.session_id.clone(), t.screencast_active))
+        else {
+            return Ok(());
+        };
+        if !was_active {
+            return Ok(());
+        }
+        let timeout = self.config.command_timeout;
+        if let Some(browser) = guard.browser.as_mut() {
+            let _ = browser.conn.send_command(
+                Some(&session_id),
+                "Page.stopScreencast",
+                json!({}),
+                timeout,
+            );
+        }
+        if let Some(tab) = guard.tabs.get_mut(scope) {
+            tab.screencast_active = false;
+        }
+        Ok(())
+    }
+
+    fn take_latest_screencast_frame(
+        &self,
+        scope: &BrowserScope,
+    ) -> Result<Option<BrowserScreencastFrame>, BrowserError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| BrowserError::BackendFailure("browser backend mutex poisoned".into()))?;
+        if let Some(browser) = guard.browser.as_mut() {
+            let _ = browser.conn.poll_events(Duration::from_millis(4));
+        }
+        Self::process_cdp_events_locked(&mut guard);
+        let Some(tab) = guard.tabs.get_mut(scope) else {
+            return Ok(None);
+        };
+        Ok(tab.latest_screencast_frame.take())
     }
 
     fn viewport(&self) -> (u32, u32) {
@@ -1284,13 +1499,24 @@ impl CdpBrowserBackend {
         };
         let events = browser.conn.drain_events();
         let staging_dir = browser.download_staging_dir.clone();
-        ingest_cdp_events(
+        let acks = ingest_cdp_events(
             events,
             &mut guard.tabs,
             &mut guard.completed_downloads,
             guard.active_scope.as_ref(),
             Some(staging_dir.as_path()),
         );
+        if !acks.is_empty()
+            && let Some(browser) = guard.browser.as_mut()
+        {
+            for (cdp_session_id, frame_sid) in acks {
+                let _ = browser.conn.send_command_no_wait(
+                    Some(&cdp_session_id),
+                    "Page.screencastFrameAck",
+                    json!({ "sessionId": frame_sid }),
+                );
+            }
+        }
     }
 
     fn refresh_surface_outcome_locked(
@@ -1300,16 +1526,22 @@ impl CdpBrowserBackend {
         session_id: &str,
         timeout: Duration,
     ) -> Result<BrowserBackendOutcome, BrowserError> {
+        let screencast_on = guard.tabs.get(scope).is_some_and(|t| t.screencast_active);
         let (mut page, excerpt, screenshot_bytes) = {
             let browser = self.ensure_browser_locked(guard)?;
             let conn = &mut browser.conn;
+            let _ = conn.poll_events(Duration::from_millis(2));
             let (page, excerpt) = inspect_page(conn, session_id, timeout)?;
-            let screenshot_bytes = capture_surface_screenshot(conn, session_id, timeout)?;
+            let screenshot_bytes = if screencast_on {
+                None
+            } else {
+                Some(capture_surface_screenshot(conn, session_id, timeout)?)
+            };
             (page, excerpt, screenshot_bytes)
         };
         Self::process_cdp_events_locked(guard);
         self.enforce_post_navigation_ssrf_locked(guard, scope, session_id, &page)?;
-        page.screenshot_bytes = Some(screenshot_bytes);
+        page.screenshot_bytes = screenshot_bytes;
         if !page.url.trim().is_empty() {
             guard.last_urls.insert(scope.clone(), page.url.clone());
         }
@@ -1319,8 +1551,10 @@ impl CdpBrowserBackend {
             let mut cached = page.clone();
             cached.screenshot_bytes = None;
             tab.last_page = Some(cached);
-            tab.dirty = false;
-            tab.last_capture_at = Some(Instant::now());
+            if !screencast_on {
+                tab.dirty = false;
+                tab.last_capture_at = Some(Instant::now());
+            }
             host_requests.append(&mut tab.queued_host_requests);
         }
         Ok(BrowserBackendOutcome::with_host_requests(
@@ -1339,12 +1573,23 @@ impl CdpBrowserBackend {
         let session_id = self.ensure_tab_session_locked(guard, scope)?;
         let (vw, vh) = self.current_viewport();
         let (x, y) = map_surface_uv_to_viewport(input.u, input.v, vw, vh)?;
-        let button_str = match input.button {
-            BrowserMouseButton::Left => "left",
-            BrowserMouseButton::Middle => "middle",
-            BrowserMouseButton::Right => "right",
+        let (button_str, button_mask) = match input.button {
+            BrowserMouseButton::Left => ("left", 1u8),
+            BrowserMouseButton::Middle => ("middle", 4u8),
+            BrowserMouseButton::Right => ("right", 2u8),
         };
         let click_count = input.click_count.max(1);
+        let screencast_on = guard.tabs.get(scope).is_some_and(|t| t.screencast_active);
+        let buttons = if let Some(tab) = guard.tabs.get_mut(scope) {
+            match input.kind {
+                BrowserPointerEventKind::Down => tab.pressed_buttons |= button_mask,
+                BrowserPointerEventKind::Up => tab.pressed_buttons &= !button_mask,
+                BrowserPointerEventKind::Move => {}
+            }
+            tab.pressed_buttons
+        } else {
+            0
+        };
         {
             let browser = self.ensure_browser_locked(guard)?;
             let conn = &mut browser.conn;
@@ -1357,6 +1602,7 @@ impl CdpBrowserBackend {
                             "type": "mouseMoved",
                             "x": x,
                             "y": y,
+                            "buttons": buttons,
                             "pointerType": "mouse"
                         }),
                         timeout,
@@ -1366,7 +1612,7 @@ impl CdpBrowserBackend {
                     conn.send_command(
                         Some(&session_id),
                         "Input.dispatchMouseEvent",
-                        json!({ "type": "mouseMoved", "x": x, "y": y }),
+                        json!({ "type": "mouseMoved", "x": x, "y": y, "buttons": buttons }),
                         timeout,
                     )?;
                     conn.send_command(
@@ -1377,6 +1623,7 @@ impl CdpBrowserBackend {
                             "x": x,
                             "y": y,
                             "button": button_str,
+                            "buttons": buttons,
                             "clickCount": click_count,
                         }),
                         timeout,
@@ -1395,14 +1642,16 @@ impl CdpBrowserBackend {
                             "x": x,
                             "y": y,
                             "button": button_str,
+                            "buttons": buttons,
                             "clickCount": click_count,
                         }),
                         timeout,
                     )?;
+                    let wait_ms = if screencast_on { 15 } else { 250 };
                     let _ = conn.wait_for_event(
                         &session_id,
                         "Page.loadEventFired",
-                        Duration::from_millis(250),
+                        Duration::from_millis(wait_ms),
                     );
                     let cur_url = eval_json(conn, &session_id, "location.href", timeout)?
                         .as_str()
@@ -1489,16 +1738,53 @@ impl CdpBrowserBackend {
         let key = input.key.trim();
         let modifiers = cdp_key_modifiers(input.alt, input.ctrl, input.meta, input.shift);
         Self::process_cdp_events_locked(guard);
+        let screencast_on = guard.tabs.get(scope).is_some_and(|t| t.screencast_active);
         {
             let browser = self.ensure_browser_locked(guard)?;
             let conn = &mut browser.conn;
             dispatch_key_press_with_modifiers(conn, &session_id, key, modifiers, timeout)?;
             if key == "Enter" {
+                let wait_ms = if screencast_on { 15 } else { 250 };
                 let _ = conn.wait_for_event(
                     &session_id,
                     "Page.loadEventFired",
-                    Duration::from_millis(250),
+                    Duration::from_millis(wait_ms),
                 );
+            }
+        }
+        self.refresh_surface_outcome_locked(guard, scope, &session_id, timeout)
+    }
+
+    fn dispatch_surface_composition_locked(
+        &self,
+        guard: &mut BackendState,
+        scope: &BrowserScope,
+        input: &BrowserSurfaceCompositionInput,
+    ) -> Result<BrowserBackendOutcome, BrowserError> {
+        let timeout = self.config.command_timeout;
+        let session_id = self.ensure_tab_session_locked(guard, scope)?;
+        {
+            let browser = self.ensure_browser_locked(guard)?;
+            let conn = &mut browser.conn;
+            if input.is_end {
+                let _ = conn.send_command(
+                    Some(&session_id),
+                    "Input.imeSetComposition",
+                    json!({ "text": "", "selectionStart": 0, "selectionEnd": 0 }),
+                    timeout,
+                );
+            } else {
+                let len = input.preedit.chars().count();
+                conn.send_command(
+                    Some(&session_id),
+                    "Input.imeSetComposition",
+                    json!({
+                        "text": input.preedit,
+                        "selectionStart": len,
+                        "selectionEnd": len,
+                    }),
+                    timeout,
+                )?;
             }
         }
         self.refresh_surface_outcome_locked(guard, scope, &session_id, timeout)
@@ -2029,7 +2315,7 @@ pub fn validate_navigation_url_with_policy(
 
     let is_localhost_name = host_lower == "localhost" || host_lower.ends_with(".localhost");
     if is_localhost_name {
-        if allow_localhost && host_lower == "localhost" {
+        if allow_localhost {
             return Ok(());
         }
         return Err(BrowserError::InvalidInput(format!(
@@ -2704,7 +2990,20 @@ fn dispatch_key_press_with_modifiers(
         "End" => ("End", "End", 35, None),
         "PageUp" => ("PageUp", "PageUp", 33, None),
         "PageDown" => ("PageDown", "PageDown", 34, None),
+        "Insert" => ("Insert", "Insert", 45, None),
         "Space" | " " => (" ", "Space", 32, Some(" ")),
+        "F1" => ("F1", "F1", 112, None),
+        "F2" => ("F2", "F2", 113, None),
+        "F3" => ("F3", "F3", 114, None),
+        "F4" => ("F4", "F4", 115, None),
+        "F5" => ("F5", "F5", 116, None),
+        "F6" => ("F6", "F6", 117, None),
+        "F7" => ("F7", "F7", 118, None),
+        "F8" => ("F8", "F8", 119, None),
+        "F9" => ("F9", "F9", 120, None),
+        "F10" => ("F10", "F10", 121, None),
+        "F11" => ("F11", "F11", 122, None),
+        "F12" => ("F12", "F12", 123, None),
         other => {
             let vk = other
                 .chars()
@@ -2718,6 +3017,17 @@ fn dispatch_key_press_with_modifiers(
 
     let has_shortcut_modifier = (modifiers & (1 | 2 | 4)) != 0;
     let effective_text = if has_shortcut_modifier { None } else { text };
+    let edit_cmd = if (modifiers & (2 | 4)) != 0 && (modifiers & (1 | 8)) == 0 {
+        match key_name.to_ascii_lowercase().as_str() {
+            "c" => Some("copy"),
+            "v" => Some("paste"),
+            "x" => Some("cut"),
+            "a" => Some("selectAll"),
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     let mut down = json!({
         "type": "rawKeyDown",
@@ -2727,6 +3037,9 @@ fn dispatch_key_press_with_modifiers(
         "windowsVirtualKeyCode": vk,
         "nativeVirtualKeyCode": vk,
     });
+    if let Some(cmd) = edit_cmd {
+        down["commands"] = json!([cmd]);
+    }
     if let Some(t) = effective_text {
         down["text"] = Value::String(t.to_owned());
         down["unmodifiedText"] = Value::String(t.to_owned());
@@ -2815,13 +3128,28 @@ fn fetch_bytes_in_session(
     })
 }
 
-fn set_file_input_files(
+fn set_file_input_files_with_node(
     conn: &mut CdpConnection,
     session_id: &str,
-    target_id: &str,
+    backend_node_id: Option<i64>,
+    target_id: Option<&str>,
     paths: &[String],
     timeout: Duration,
 ) -> Result<(), BrowserError> {
+    if let Some(bnid) = backend_node_id {
+        conn.send_command(
+            Some(session_id),
+            "DOM.setFileInputFiles",
+            json!({ "backendNodeId": bnid, "files": paths }),
+            timeout,
+        )?;
+        return Ok(());
+    }
+    let Some(target_id) = target_id else {
+        return Err(BrowserError::BackendFailure(
+            "no file input node or target id provided".into(),
+        ));
+    };
     let doc = conn.send_command(
         Some(session_id),
         "DOM.getDocument",
@@ -2872,13 +3200,49 @@ fn set_file_input_files(
     Ok(())
 }
 
+fn format_exception_details(exc: &Value) -> String {
+    let text = exc
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("Uncaught exception");
+    let desc = exc
+        .get("exception")
+        .and_then(|e| e.get("description"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    match desc {
+        Some(d) => format!("{text}: {d}"),
+        None => text.to_owned(),
+    }
+}
+
+fn extract_header_map(headers_val: Option<&Value>) -> Option<BTreeMap<String, String>> {
+    let obj = headers_val?.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    let mut map = BTreeMap::new();
+    for (k, v) in obj {
+        let lower = k.to_ascii_lowercase();
+        if matches!(lower.as_str(), "authorization" | "cookie" | "set-cookie" | "x-api-key") {
+            map.insert(k.clone(), String::from("<redacted>"));
+        } else if let Some(s) = v.as_str() {
+            map.insert(k.clone(), s.to_owned());
+        } else {
+            map.insert(k.clone(), v.to_string());
+        }
+    }
+    (!map.is_empty()).then_some(map)
+}
+
 fn ingest_cdp_events(
     events: Vec<Value>,
     tabs: &mut BTreeMap<BrowserScope, CdpTab>,
     completed_downloads: &mut BTreeMap<String, bool>,
     active_scope: Option<&BrowserScope>,
     download_staging_dir: Option<&Path>,
-) {
+) -> Vec<(String, u64)> {
+    let mut screencast_acks = Vec::new();
     for ev in events {
         let Some(method) = ev.get("method").and_then(Value::as_str) else {
             continue;
@@ -2887,6 +3251,75 @@ fn ingest_cdp_events(
         let params = ev.get("params").unwrap_or(&Value::Null);
 
         match method {
+            "Page.screencastFrame" => {
+                let Some(tab) = find_tab_by_session_mut(tabs, session_id) else {
+                    continue;
+                };
+                if let Some(frame_sid) = params.get("sessionId").and_then(Value::as_u64) {
+                    screencast_acks.push((tab.session_id.clone(), frame_sid));
+                }
+                let Some(data_b64) = params.get("data").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Ok(bytes) = BASE64.decode(data_b64)
+                    && !bytes.is_empty()
+                {
+                    let meta = params.get("metadata").unwrap_or(&Value::Null);
+                    let width = meta
+                        .get("deviceWidth")
+                        .and_then(Value::as_f64)
+                        .map(|v| v.max(1.0) as u32)
+                        .unwrap_or(0);
+                    let height = meta
+                        .get("deviceHeight")
+                        .and_then(Value::as_f64)
+                        .map(|v| v.max(1.0) as u32)
+                        .unwrap_or(0);
+                    tab.screencast_seq = tab.screencast_seq.saturating_add(1);
+                    tab.latest_screencast_frame = Some(BrowserScreencastFrame {
+                        seq: tab.screencast_seq,
+                        mime_type: String::from("image/jpeg"),
+                        bytes,
+                        width,
+                        height,
+                    });
+                }
+            }
+            "Page.fileChooserOpened" => {
+                let Some(tab) = find_tab_by_session_mut(tabs, session_id) else {
+                    continue;
+                };
+                let multiple = params.get("mode").and_then(Value::as_str) == Some("selectMultiple");
+                let backend_node_id = params.get("backendNodeId").and_then(Value::as_i64);
+                tab.pending_host.upload_backend_node_id = backend_node_id;
+                tab.queued_host_requests
+                    .push(BrowserHostRequestKind::Upload { multiple });
+            }
+            "Runtime.exceptionThrown" => {
+                let Some(tab) = find_tab_by_session_mut(tabs, session_id) else {
+                    continue;
+                };
+                let exc = params.get("exceptionDetails").unwrap_or(&Value::Null);
+                let text = format_exception_details(exc);
+                let url = exc
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(redact_url);
+                let line = exc.get("lineNumber").and_then(Value::as_u64);
+                let timestamp_ms = params
+                    .get("timestamp")
+                    .and_then(Value::as_f64)
+                    .map(|t| t.max(0.0) as u64)
+                    .unwrap_or(0);
+                tab.push_console_log(BrowserConsoleLogEntry {
+                    level: String::from("error"),
+                    text,
+                    url,
+                    line,
+                    timestamp_ms,
+                });
+            }
             "Runtime.consoleAPICalled" => {
                 let Some(tab) = find_tab_by_session_mut(tabs, session_id) else {
                     continue;
@@ -2973,6 +3406,8 @@ fn ingest_cdp_events(
                         mime_type: None,
                         failed: false,
                         error_text: None,
+                        request_headers: extract_header_map(req.get("headers")),
+                        response_headers: None,
                     },
                 );
             }
@@ -2993,6 +3428,7 @@ fn ingest_cdp_events(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
+                let resp_headers = extract_header_map(resp.get("headers"));
                 let mut entry = tab.in_flight_requests.remove(request_id).unwrap_or_else(|| {
                     BrowserNetworkLogEntry {
                         request_id: request_id.to_owned(),
@@ -3006,10 +3442,13 @@ fn ingest_cdp_events(
                         mime_type: None,
                         failed: false,
                         error_text: None,
+                        request_headers: None,
+                        response_headers: None,
                     }
                 });
                 entry.status = status;
                 entry.mime_type = mime_type;
+                entry.response_headers = resp_headers;
                 tab.push_network_log(entry);
             }
             "Network.loadingFailed" => {
@@ -3033,6 +3472,8 @@ fn ingest_cdp_events(
                         mime_type: None,
                         failed: true,
                         error_text: None,
+                        request_headers: None,
+                        response_headers: None,
                     }
                 });
                 entry.failed = true;
@@ -3154,6 +3595,7 @@ fn ingest_cdp_events(
             _ => {}
         }
     }
+    screencast_acks
 }
 
 fn find_tab_by_session_mut<'a>(
@@ -3290,11 +3732,10 @@ pub(crate) fn extract_origin(raw_url: &str) -> Option<String> {
     let (scheme, default_port, rest) = if let Some(after) = lower.strip_prefix("https://") {
         let len = trimmed.len() - after.len();
         ("https", Some(443u16), &trimmed[len..])
-    } else if let Some(after) = lower.strip_prefix("http://") {
+    } else {
+        let after = lower.strip_prefix("http://")?;
         let len = trimmed.len() - after.len();
         ("http", Some(80u16), &trimmed[len..])
-    } else {
-        return None;
     };
     let authority_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
@@ -3365,18 +3806,21 @@ pub(crate) fn build_scroll_restore_script(scroll_x: f64, scroll_y: f64) -> Strin
 }
 
 #[cfg(test)]
+pub(crate) struct TestCdpIngestResult {
+    pub(crate) console_logs: Vec<BrowserConsoleLogEntry>,
+    pub(crate) network_logs: Vec<BrowserNetworkLogEntry>,
+    pub(crate) host_requests: Vec<BrowserHostRequestKind>,
+    pub(crate) download_guid: Option<String>,
+    pub(crate) new_window_target_id: Option<String>,
+}
+
+#[cfg(test)]
 pub(crate) fn test_ingest_cdp_events_into_tab(
     scope: BrowserScope,
     target_id: &str,
     session_id: &str,
     events: Vec<Value>,
-) -> (
-    Vec<BrowserConsoleLogEntry>,
-    Vec<BrowserNetworkLogEntry>,
-    Vec<BrowserHostRequestKind>,
-    Option<String>,
-    Option<String>,
-) {
+) -> TestCdpIngestResult {
     let mut tabs = BTreeMap::new();
     tabs.insert(
         scope.clone(),
@@ -3385,11 +3829,11 @@ pub(crate) fn test_ingest_cdp_events_into_tab(
     let mut completed = BTreeMap::new();
     ingest_cdp_events(events, &mut tabs, &mut completed, Some(&scope), None);
     let tab = tabs.remove(&scope).unwrap();
-    (
-        tab.console_logs.into_iter().collect(),
-        tab.network_logs.into_iter().collect(),
-        tab.queued_host_requests,
-        tab.pending_host.download_guid,
-        tab.pending_host.new_window_target_id,
-    )
+    TestCdpIngestResult {
+        console_logs: tab.console_logs.into_iter().collect(),
+        network_logs: tab.network_logs.into_iter().collect(),
+        host_requests: tab.queued_host_requests,
+        download_guid: tab.pending_host.download_guid,
+        new_window_target_id: tab.pending_host.new_window_target_id,
+    }
 }

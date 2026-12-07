@@ -178,14 +178,13 @@ impl LiliaProviderProfile {
 pub(crate) fn validate_proxy_url(raw: &str) -> Result<(), HarnessError> {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("socks") {
+    if !(lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("socks5://")
+        || lower.starts_with("socks5h://"))
+    {
         return Err(HarnessError::Agent(format!(
-            "proxy_url `{trimmed}` uses SOCKS, which is not supported because reqwest/socks is not enabled; use an http:// or https:// proxy instead"
-        )));
-    }
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        return Err(HarnessError::Agent(format!(
-            "proxy_url `{trimmed}` must start with http:// or https://"
+            "proxy_url `{trimmed}` must start with http://, https://, socks5://, or socks5h://"
         )));
     }
     let parsed = reqwest::Url::parse(trimmed).map_err(|err| {

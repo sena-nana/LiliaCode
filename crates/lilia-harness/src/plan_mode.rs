@@ -218,10 +218,25 @@ pub fn approve_plan_resolution(
     request: &InteractionRequest,
     note: Option<String>,
 ) -> InteractionResolution {
+    approve_edited_plan_resolution(request, None, note)
+}
+
+/// Builds an [`InteractionResolution`] approving a submitted plan, optionally carrying
+/// user-edited plan markdown back to the execution model.
+pub fn approve_edited_plan_resolution(
+    request: &InteractionRequest,
+    edited_plan: Option<String>,
+    note: Option<String>,
+) -> InteractionResolution {
     let mut payload = json!({
         "decision": "approved",
         "approved": true,
     });
+    if let Some(edited) = edited_plan.filter(|p| !p.trim().is_empty())
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("edited_plan".into(), Value::String(edited));
+    }
     if let Some(note) = note.filter(|n| !n.trim().is_empty())
         && let Some(obj) = payload.as_object_mut()
     {

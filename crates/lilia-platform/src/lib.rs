@@ -24,7 +24,7 @@ pub use credential::{
 };
 pub use error::{PlatformError, PlatformResult};
 pub use notification::{
-    NotificationActivation, NotificationActivationCallback,
+    NotificationActivation, NotificationActivationCallback, cleanup_desktop_notifications,
     register_notification_activation_callback, register_notification_focus_ipc,
     send_desktop_notification, send_desktop_notification_with_tag,
     trigger_notification_activation,
