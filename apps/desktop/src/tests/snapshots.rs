@@ -4081,8 +4081,7 @@ impl nana_ui::ApplicationState for PreseededDesktopApp {
         let home = TEST_HOME_OVERRIDE
             .with(|slot| slot.borrow_mut().take())
             .expect("TEST_HOME_OVERRIDE must be set");
-        let runtime =
-            lilia_harness::LiliaHarnessRuntime::open_in_dir(&home, LiliaMode::Standard)?;
+        let runtime = lilia_harness::LiliaHarnessRuntime::open_in_dir(&home, LiliaMode::Standard)?;
         let inner = crate::app::LiliaDesktopApp::from_harness(runtime)?;
         Ok(Self { inner })
     }
@@ -4286,11 +4285,15 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
             )
             .expect("save provider");
 
-        let t1 = runtime.create_task(None, "One Turn Interrupted").expect("t1");
+        let t1 = runtime
+            .create_task(None, "One Turn Interrupted")
+            .expect("t1");
         runtime
             .run_task_prompt(&t1.id, "single turn prompt")
             .expect("t1 turn 1");
-        let t2 = runtime.create_task(None, "Two Turn Interrupted").expect("t2");
+        let t2 = runtime
+            .create_task(None, "Two Turn Interrupted")
+            .expect("t2");
         runtime
             .run_task_prompt(&t2.id, "first turn prompt")
             .expect("t2 turn 1");
@@ -4352,7 +4355,10 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
                     .harness_read()
                     .task_messages(tid)
                     .expect("task_messages");
-                if msgs.last().is_some_and(|m| m.content.contains("assistant reply")) {
+                if msgs
+                    .last()
+                    .is_some_and(|m| m.content.contains("assistant reply"))
+                {
                     return msgs;
                 }
             }
@@ -4363,7 +4369,11 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
 
     host.update(ShellMsg::ResumeInterruptedTask(task_one_id.as_str().to_owned()).into());
     let t1_msgs = wait_until_idle(&mut host, &task_one_id);
-    assert_eq!(t1_msgs.len(), 2, "1-turn resumed task must keep [User1, Assistant1]");
+    assert_eq!(
+        t1_msgs.len(),
+        2,
+        "1-turn resumed task must keep [User1, Assistant1]"
+    );
     assert_eq!(t1_msgs[0].content, "single turn prompt");
     assert_eq!(t1_msgs[1].content, "assistant reply 3");
     assert!(

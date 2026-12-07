@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use lilia_harness::{
     AgentContentPart, WorkspaceSandbox, attachments_dir as harness_attachments_dir,
@@ -9,6 +10,7 @@ use lilia_harness::{
     format_prompt_with_attachments as harness_format_prompt_with_attachments,
     prepare_clipboard_image_attachment, prepare_file_attachment,
 };
+use nana_ui::runtime::{TextCompletion, TextCompletionEdit, TextSelection};
 
 use crate::store::{
     ComposerAttachmentRow, ComposerSkillRow, McpServerExtra, WorkspaceFileEntryRow,
@@ -58,8 +60,15 @@ pub enum ParsedSlashCommand {
     Model(String),
     Effort(String),
     Permissions(String),
-    Skill { name: String, args: String },
-    McpPrompt { server: String, name: String, args: String },
+    Skill {
+        name: String,
+        args: String,
+    },
+    McpPrompt {
+        server: String,
+        name: String,
+        args: String,
+    },
 }
 
 pub fn attachments_dir(home: &Path) -> PathBuf {
@@ -140,7 +149,8 @@ fn extract_mention_tokens(text: &str) -> Vec<String> {
             };
             if valid_boundary {
                 let after_idx = i + 1;
-                if after_idx < bytes.len() && (bytes[after_idx] == b'"' || bytes[after_idx] == b'\'')
+                if after_idx < bytes.len()
+                    && (bytes[after_idx] == b'"' || bytes[after_idx] == b'\'')
                 {
                     let quote = bytes[after_idx];
                     let start = after_idx + 1;
@@ -159,7 +169,8 @@ fn extract_mention_tokens(text: &str) -> Vec<String> {
                         .find(|(_, ch)| ch.is_whitespace())
                         .map(|(idx, _)| idx)
                         .unwrap_or(rest.len());
-                    let rel = rest[..end_offset].trim_end_matches([',', '.', ';', ':', ')', ']', '}']);
+                    let rel =
+                        rest[..end_offset].trim_end_matches([',', '.', ';', ':', ')', ']', '}']);
                     if !rel.is_empty() {
                         tokens.push(rel.to_owned());
                     }
@@ -252,7 +263,9 @@ pub fn format_mcp_resource_value(val: &serde_json::Value) -> String {
                             .unwrap_or("application/octet-stream");
                         item.get("blob")
                             .and_then(serde_json::Value::as_str)
-                            .map(|b| format!("[binary resource mime={mime}, base64_len={}]", b.len()))
+                            .map(|b| {
+                                format!("[binary resource mime={mime}, base64_len={}]", b.len())
+                            })
                     })
             })
             .collect();
@@ -779,4 +792,111 @@ fn fuzzy_path_score(path: &str, name: &str, needle: &str) -> Option<i32> {
         }
     }
     None
+}
+
+pub fn build_composer_completions(
+    source: &Arc<str>,
+    selection: TextSelection,
+    skills: &[ComposerSkillRow],
+    files: &[WorkspaceFileEntryRow],
+    mcp_extras: &BTreeMap<String, McpServerExtra>,
+) -> Arc<[TextCompletion]> {
+    if selection.anchor != selection.focus {
+        return Arc::from([]);
+    }
+    let caret = selection.focus;
+    if caret > source.len() || !source.is_char_boundary(caret) {
+        return Arc::from([]);
+    }
+    let prefix = &source[..caret];
+    let mut slash_matches = matching_slash_commands(prefix, skills, 8);
+    let mcp_slash = matching_mcp_prompt_commands(prefix, mcp_extras, 4);
+    if !mcp_slash.is_empty() {
+        if prefix.starts_with("/mcp:") {
+            slash_matches = mcp_slash;
+        } else {
+            slash_matches.extend(mcp_slash);
+            slash_matches.truncate(10);
+        }
+    }
+    if !slash_matches.is_empty() {
+        let items: Vec<TextCompletion> = slash_matches
+            .into_iter()
+            .map(|cmd| {
+                let needs_trailing_space = matches!(cmd.category.as_str(), "技能" | "MCP");
+                let insert_text = if needs_trailing_space {
+                    format!("{} ", cmd.command)
+                } else {
+                    cmd.command.clone()
+                };
+                let edit = TextCompletionEdit {
+                    snippet: None,
+                    variables: Default::default(),
+                    source: Arc::clone(source),
+                    caret,
+                    range: 0..caret,
+                    text: insert_text,
+                    additional: Vec::new(),
+                    stops: Vec::new(),
+                };
+                let mut item = TextCompletion::new(cmd.command, cmd.category);
+                item.detail = cmd.description;
+                item.edit = Some(edit);
+                item
+            })
+            .collect();
+        return Arc::from(items);
+    }
+
+    if let Some(mention) = active_mention_query(prefix) {
+        let mut items: Vec<TextCompletion> = Vec::new();
+        if mention.query.starts_with("mcp:") {
+            let mcp_res = match_mcp_resource_mentions(mcp_extras, &mention.query, 8);
+            for cand in mcp_res {
+                let edit = TextCompletionEdit {
+                    snippet: None,
+                    variables: Default::default(),
+                    source: Arc::clone(source),
+                    caret,
+                    range: mention.start_byte..caret,
+                    text: format!("{} ", format_mention_token(&cand.token)),
+                    additional: Vec::new(),
+                    stops: Vec::new(),
+                };
+                let mut item = TextCompletion::new(cand.name, format!("MCP:{}", cand.server_name));
+                item.detail = cand.uri;
+                item.edit = Some(edit);
+                items.push(item);
+            }
+            if !items.is_empty() {
+                return Arc::from(items);
+            }
+        }
+        let candidates = match_workspace_mentions(files, &mention.query, 8);
+        if !candidates.is_empty() {
+            items.extend(candidates.into_iter().map(|cand| {
+                let edit = TextCompletionEdit {
+                    snippet: None,
+                    variables: Default::default(),
+                    source: Arc::clone(source),
+                    caret,
+                    range: mention.start_byte..caret,
+                    text: format!("{} ", format_mention_token(&cand.path)),
+                    additional: Vec::new(),
+                    stops: Vec::new(),
+                };
+                let mut item = TextCompletion::new(cand.name, "文件");
+                item.detail = if cand.parent_path.is_empty() {
+                    cand.path
+                } else {
+                    cand.parent_path
+                };
+                item.edit = Some(edit);
+                item
+            }));
+            return Arc::from(items);
+        }
+    }
+
+    Arc::from([])
 }

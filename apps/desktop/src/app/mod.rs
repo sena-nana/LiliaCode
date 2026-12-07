@@ -20,8 +20,8 @@ use lilia_storage::LiliaDataPaths;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{
     ActionRegistry, AppContext, Breadcrumb, CommandPalette, ConfirmDialog, DesktopShell, Dialog,
-    DocumentId, Entity, FrameworkError, ImageViewer, Keymap, KeymapState, MountedView,
-    SplitPane, StableNodeId, Toast, ToastDismissed, ToastStack, ToastTone,
+    DocumentId, Entity, FrameworkError, ImageViewer, Keymap, KeymapState, MountedView, OverlayHost,
+    Panel, SplitPane, StableNodeId, Toast, ToastDismissed, ToastStack, ToastTone,
 };
 use nana_ui::settings::AppearanceSettings;
 use nana_ui::theme::{
@@ -43,9 +43,9 @@ use crate::messages::{
     CodingMsg, DesktopMessage, PendingConfirmAction, SettingsMsg, ShellMsg, TerminalBrowserMsg,
 };
 use crate::store::{
-    ComposerAttachmentRow, ConversationStoreStoreFields, QueuedPromptItem,
-    ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
-    WorkbenchTab, WorkspaceLayoutPrefs, current_unix_ms, effective_right_panel,
+    ComposerAttachmentRow, ConversationStoreStoreFields, QueuedPromptItem, ShellStoreStoreFields,
+    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    WorkspaceLayoutPrefs, current_unix_ms, effective_right_panel,
 };
 use crate::view::{mount_workbench_view_with_handles, place_toast_stack, toast_tone_from_str};
 
@@ -112,6 +112,10 @@ pub struct WindowSession {
     pub mounted: MountedView,
     pub breadcrumb: Entity<Breadcrumb>,
     pub shell: Entity<DesktopShell>,
+    pub floating_left_host: Entity<OverlayHost>,
+    pub floating_left_panel: Entity<Panel>,
+    pub floating_right_host: Entity<OverlayHost>,
+    pub floating_right_panel: Entity<Panel>,
     pub toast_stack: Entity<ToastStack>,
     pub active_toasts: Vec<Entity<Toast>>,
     pub toast_viewport_size: (f32, f32),
@@ -323,7 +327,9 @@ impl LiliaDesktopApp {
         }
         for archived_id in &layout_prefs.archived_task_ids {
             if let Ok(tid) = lilia_harness::TaskId::new(archived_id)
-                && existing_tasks_list.iter().any(|t| t.id == tid && !t.archived)
+                && existing_tasks_list
+                    .iter()
+                    .any(|t| t.id == tid && !t.archived)
             {
                 let _ = harness.product_store().set_task_archived(&tid, true);
             }
@@ -763,6 +769,10 @@ impl LiliaDesktopApp {
                 mounted: handles.mounted,
                 breadcrumb: handles.breadcrumb,
                 shell: handles.shell,
+                floating_left_host: handles.floating_left_host,
+                floating_left_panel: handles.floating_left_panel,
+                floating_right_host: handles.floating_right_host,
+                floating_right_panel: handles.floating_right_panel,
                 toast_stack: handles.toast_stack,
                 active_toasts: Vec::new(),
                 toast_viewport_size,
@@ -813,6 +823,11 @@ impl LiliaDesktopApp {
                 toast = toast.timeout(Duration::from_secs(4));
             }
             let entity = cx.push_toast(session.toast_stack, toast)?;
+            if let Some(close_id) = cx.toast_close_button(entity) {
+                session
+                    .targets
+                    .register(crate::target_ids::TOAST_DISMISS, close_id);
+            }
             let toast_id = entity.stable_id();
             cx.on(entity, move |_, _: &ToastDismissed, view_cx| {
                 view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
@@ -834,8 +849,14 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
         if let Some(session) = self.windows.get_mut(&window_id) {
+            for entity in session.active_toasts.drain(..) {
+                if let Some(close_id) = cx.toast_close_button(entity) {
+                    session
+                        .targets
+                        .unregister(crate::target_ids::TOAST_DISMISS, close_id);
+                }
+            }
             cx.clear_toasts(session.toast_stack)?;
-            session.active_toasts.clear();
             if session.store.shell().toast_visible().get_untracked() {
                 session.store.shell().toast_visible().set(false);
             }
@@ -857,7 +878,21 @@ impl LiliaDesktopApp {
                 .position(|item| item.stable_id() == toast_id)
             {
                 let entity = session.active_toasts.remove(pos);
+                if let Some(close_id) = cx.toast_close_button(entity) {
+                    session
+                        .targets
+                        .unregister(crate::target_ids::TOAST_DISMISS, close_id);
+                }
                 let _ = cx.remove_toast(session.toast_stack, entity)?;
+                if let Some(next_close) = session
+                    .active_toasts
+                    .last()
+                    .and_then(|item| cx.toast_close_button(*item))
+                {
+                    session
+                        .targets
+                        .register(crate::target_ids::TOAST_DISMISS, next_close);
+                }
             }
             let has_toasts = !session.active_toasts.is_empty();
             if session.store.shell().toast_visible().get_untracked() != has_toasts {
@@ -1227,10 +1262,7 @@ impl LiliaDesktopApp {
         self.stream_flush_at.is_some()
     }
 
-    pub(super) fn queue_pending_provider_init_action(
-        &mut self,
-        action: PendingProviderInitAction,
-    ) {
+    pub(super) fn queue_pending_provider_init_action(&mut self, action: PendingProviderInitAction) {
         self.pending_provider_init_actions.push(action);
     }
 
@@ -1266,7 +1298,13 @@ impl LiliaDesktopApp {
                     clear_draft,
                 } => {
                     if let Some(ctx) = self.dispatch_context_for(wid, context) {
-                        self.start_async_submit_prompt(wid, cx, &ctx, override_prompt, clear_draft)?;
+                        self.start_async_submit_prompt(
+                            wid,
+                            cx,
+                            &ctx,
+                            override_prompt,
+                            clear_draft,
+                        )?;
                     } else {
                         self.submit_prompt(wid, cx)?;
                     }
@@ -2021,8 +2059,9 @@ impl ApplicationState for LiliaDesktopApp {
                     let mut dock_changed = false;
 
                     if sidebar_visible
-                        && let Ok(extent) =
-                            cx.read(shell_entity, |s| s.model.region_extent(&RegionId::Resources))
+                        && let Ok(extent) = cx.read(shell_entity, |s| {
+                            s.model.region_extent(&RegionId::Resources)
+                        })
                     {
                         let width = extent
                             .clamp(
@@ -2038,8 +2077,10 @@ impl ApplicationState for LiliaDesktopApp {
                     }
 
                     if inspector_visible
-                        && let Ok(extent) =
-                            cx.read(shell_entity, |s| s.model.region_extent(&RegionId::Inspector))
+                        && shell_store.inspector_pinned().get_untracked()
+                        && let Ok(extent) = cx.read(shell_entity, |s| {
+                            s.model.region_extent(&RegionId::Inspector)
+                        })
                     {
                         let width = extent
                             .clamp(
@@ -2057,9 +2098,10 @@ impl ApplicationState for LiliaDesktopApp {
                     if inspector_visible
                         && tools_store.right_terminal_dock_open().get_untracked()
                         && let Some(node_id) = dock_node_id
-                        && let Ok(size) = cx.read(Entity::<SplitPane>::from_stable_id(node_id), |s| {
-                            s.model.size()
-                        })
+                        && let Ok(size) = cx
+                            .read(Entity::<SplitPane>::from_stable_id(node_id), |s| {
+                                s.model.size()
+                            })
                     {
                         let height = size.clamp(140.0, 520.0).round() as u32;
                         if height > 0
@@ -2079,18 +2121,17 @@ impl ApplicationState for LiliaDesktopApp {
                         }
                     }
 
-                    let (should_persist, should_sync_browser) = if matches!(
-                        pointer.phase,
-                        PointerPhase::Up
-                    ) && let Some(session) = self.windows.get_mut(&id)
-                    {
-                        (
-                            std::mem::take(&mut session.layout_resize_dirty),
-                            std::mem::take(&mut session.inspector_resize_dirty),
-                        )
-                    } else {
-                        (false, false)
-                    };
+                    let (should_persist, should_sync_browser) =
+                        if matches!(pointer.phase, PointerPhase::Up)
+                            && let Some(session) = self.windows.get_mut(&id)
+                        {
+                            (
+                                std::mem::take(&mut session.layout_resize_dirty),
+                                std::mem::take(&mut session.inspector_resize_dirty),
+                            )
+                        } else {
+                            (false, false)
+                        };
 
                     if should_persist {
                         self.persist_workspace_layout_prefs(id);
@@ -2219,10 +2260,7 @@ impl ApplicationState for LiliaDesktopApp {
         context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
         let mut needs_redraw = false;
-        if self
-            .stream_flush_at
-            .is_some_and(|deadline| now >= deadline)
-        {
+        if self.stream_flush_at.is_some_and(|deadline| now >= deadline) {
             self.stream_flush_at = None;
             if let Some(window) = windows.get_mut(&WindowId::PRIMARY)
                 && self
@@ -2232,7 +2270,10 @@ impl ApplicationState for LiliaDesktopApp {
                 needs_redraw = true;
             }
         }
-        if self.draft_persist_at.is_some_and(|deadline| now >= deadline) {
+        if self
+            .draft_persist_at
+            .is_some_and(|deadline| now >= deadline)
+        {
             self.draft_persist_at = None;
             self.persist_drafts_sync();
         }
@@ -2310,10 +2351,7 @@ impl ApplicationState for LiliaDesktopApp {
             });
             let _ = win_id;
         }
-        if self
-            .browser_poll_at
-            .is_some_and(|deadline| now >= deadline)
-        {
+        if self.browser_poll_at.is_some_and(|deadline| now >= deadline) {
             if self.is_browser_panel_visible(WindowId::PRIMARY)
                 && self.windows.get(&WindowId::PRIMARY).is_some_and(|s| {
                     !s.store
@@ -2422,7 +2460,12 @@ impl LiliaDesktopApp {
                 }
                 self.handle_settings_message(window_id, cx, context, msg)?;
                 if let Some(provider_ready) = synced_ready {
-                    self.drain_pending_provider_init_actions(window_id, cx, context, provider_ready)?;
+                    self.drain_pending_provider_init_actions(
+                        window_id,
+                        cx,
+                        context,
+                        provider_ready,
+                    )?;
                 }
             }
             #[cfg(debug_assertions)]
@@ -2430,6 +2473,7 @@ impl LiliaDesktopApp {
         }
         self.sync_browser_poll_schedule(window_id);
         self.sync_window_toast(window_id, cx)?;
+        self.sync_floating_panel_overlays(window_id, cx)?;
         Ok(window_commands)
     }
 }

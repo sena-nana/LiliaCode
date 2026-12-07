@@ -1182,12 +1182,27 @@ fn part2_mcp_hooks_skills_and_web_search_management_cards() {
     // Flush unified Settings sections for Capabilities, Permissions, and Advanced subtabs cleanly
     for (section, cap_sub, adv_sub) in [
         (crate::store::SettingsSection::Permissions, None, None),
-        (crate::store::SettingsSection::Capabilities, Some("mcp"), None),
-        (crate::store::SettingsSection::Capabilities, Some("skills"), None),
+        (
+            crate::store::SettingsSection::Capabilities,
+            Some("mcp"),
+            None,
+        ),
+        (
+            crate::store::SettingsSection::Capabilities,
+            Some("skills"),
+            None,
+        ),
         (crate::store::SettingsSection::Advanced, None, Some("hooks")),
-        (crate::store::SettingsSection::Advanced, None, Some("extensions")),
+        (
+            crate::store::SettingsSection::Advanced,
+            None,
+            Some("extensions"),
+        ),
     ] {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         if let Some(sub) = cap_sub {
             store.settings().capabilities_subtab().set(sub.to_owned());
         }
@@ -2118,22 +2133,32 @@ fn settings_wave2_permissions_and_custom_profile_extended_fields() {
         .expect("mount window");
 
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         let settings = store.settings();
-        settings.draft_permission_tool().set(String::from("terminal.exec"));
+        settings
+            .draft_permission_tool()
+            .set(String::from("terminal.exec"));
         settings
             .draft_permission_command_prefix()
             .set(String::from("cargo test"));
         settings
             .draft_permission_path_glob()
             .set(String::from("crates/**"));
-        settings.draft_permission_action().set(String::from("allow"));
+        settings
+            .draft_permission_action()
+            .set(String::from("allow"));
         settings.draft_permission_enabled().set(true);
     }
     app.add_permission_rule_action(WindowId::PRIMARY, document.context_mut())
         .expect("add rule");
     let rule_id = {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         let rules = store.settings().permission_rules().get_untracked();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].tool_pattern, "terminal.exec");
@@ -2146,11 +2171,23 @@ fn settings_wave2_permissions_and_custom_profile_extended_fields() {
     app.edit_permission_rule_action(WindowId::PRIMARY, document.context_mut(), &rule_id)
         .expect("edit rule");
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         let settings = store.settings();
-        assert_eq!(settings.draft_editing_permission_rule_id().get_untracked(), rule_id);
-        assert_eq!(settings.draft_permission_command_prefix().get_untracked(), "cargo test");
-        assert_eq!(settings.draft_permission_path_glob().get_untracked(), "crates/**");
+        assert_eq!(
+            settings.draft_editing_permission_rule_id().get_untracked(),
+            rule_id
+        );
+        assert_eq!(
+            settings.draft_permission_command_prefix().get_untracked(),
+            "cargo test"
+        );
+        assert_eq!(
+            settings.draft_permission_path_glob().get_untracked(),
+            "crates/**"
+        );
         settings
             .draft_permission_command_prefix()
             .set(String::from("cargo clippy"));
@@ -2160,7 +2197,10 @@ fn settings_wave2_permissions_and_custom_profile_extended_fields() {
     app.toggle_permission_rule_action(WindowId::PRIMARY, document.context_mut(), &rule_id, false)
         .expect("disable rule");
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         let rules = store.settings().permission_rules().get_untracked();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].command_prefix, "cargo clippy");
@@ -2169,11 +2209,16 @@ fn settings_wave2_permissions_and_custom_profile_extended_fields() {
     }
 
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         let settings = store.settings();
         settings.draft_profile_name().set(String::from("ops-guard"));
         settings.draft_profile_base_mode().set(String::from("code"));
-        settings.draft_profile_model_id().set(String::from("gpt-4o"));
+        settings
+            .draft_profile_model_id()
+            .set(String::from("gpt-4o"));
         settings
             .draft_profile_instructions()
             .set(String::from("Prefer minimal patches."));
@@ -2193,7 +2238,10 @@ fn settings_wave2_permissions_and_custom_profile_extended_fields() {
     app.edit_custom_profile_action(WindowId::PRIMARY, document.context_mut(), "ops-guard")
         .expect("edit expanded custom profile");
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         let settings = store.settings();
         assert_eq!(
             settings.draft_profile_tool_allowlist().get_untracked(),
@@ -2205,7 +2253,9 @@ fn settings_wave2_permissions_and_custom_profile_extended_fields() {
         );
         assert_eq!(settings.draft_profile_max_steps().get_untracked(), "18");
         assert_eq!(
-            settings.draft_profile_default_permission_mode().get_untracked(),
+            settings
+                .draft_profile_default_permission_mode()
+                .get_untracked(),
             "auto_edit"
         );
         let extras = settings.custom_profile_extras().get_untracked();
@@ -2220,7 +2270,10 @@ fn settings_wave2_memory_task_scope_and_project_filter() {
     use lilia_harness::{MemoryScope, MemorySource, SaveMemoryInput};
 
     assert_eq!(crate::panels::settings::scope_label_zh("task"), "任务");
-    assert_eq!(crate::panels::settings::scope_label_zh("project"), "当前项目");
+    assert_eq!(
+        crate::panels::settings::scope_label_zh("project"),
+        "当前项目"
+    );
     assert_eq!(crate::panels::settings::scope_label_zh("global"), "全局");
 
     let home = tempfile::tempdir().expect("temp home");
@@ -2282,16 +2335,19 @@ fn settings_wave2_memory_task_scope_and_project_filter() {
         .expect("mount window");
 
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         store
             .shell()
             .active_project_id()
             .set(project_a.id.to_string());
+        store.shell().active_task_id().set(task_a.id.to_string());
         store
-            .shell()
-            .active_task_id()
-            .set(task_a.id.to_string());
-        store.settings().draft_memory_scope().set(String::from("task"));
+            .settings()
+            .draft_memory_scope()
+            .set(String::from("task"));
         store
             .settings()
             .draft_memory_title()
@@ -2304,7 +2360,10 @@ fn settings_wave2_memory_task_scope_and_project_filter() {
     app.save_memory_action(WindowId::PRIMARY, document.context_mut())
         .expect("save task memory");
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         app.sync_active_project_memory_ids(store);
         let active_ids = store.settings().active_project_memory_ids().get_untracked();
         assert!(active_ids.contains(&proj_a_mem.id));
@@ -2338,7 +2397,11 @@ fn settings_wave2_skills_toggle_warnings_scope_delete_and_frontmatter() {
     )
     .expect("write global skill");
 
-    let ws_skill_dir = workspace.path().join(".lilia").join("skills").join("review-skill");
+    let ws_skill_dir = workspace
+        .path()
+        .join(".lilia")
+        .join("skills")
+        .join("review-skill");
     std::fs::create_dir_all(&ws_skill_dir).expect("create workspace skill dir");
     std::fs::write(
         ws_skill_dir.join("SKILL.md"),
@@ -2346,7 +2409,11 @@ fn settings_wave2_skills_toggle_warnings_scope_delete_and_frontmatter() {
     )
     .expect("write workspace skill");
 
-    let broken_skill_dir = workspace.path().join(".lilia").join("skills").join("broken-skill");
+    let broken_skill_dir = workspace
+        .path()
+        .join(".lilia")
+        .join("skills")
+        .join("broken-skill");
     std::fs::create_dir_all(&broken_skill_dir).expect("create broken skill dir");
     std::fs::write(
         broken_skill_dir.join("SKILL.md"),
@@ -2361,22 +2428,34 @@ fn settings_wave2_skills_toggle_warnings_scope_delete_and_frontmatter() {
         .expect("mount window");
 
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         store
             .shell()
             .active_project_id()
             .set(project.id.to_string());
     }
     app.sync_extensions_config(
-        app.window_session(WindowId::PRIMARY).expect("session").store,
+        app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store,
     )
     .expect("sync extensions config");
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         let warnings = store.settings().skill_warnings().get_untracked();
         assert!(!warnings.is_empty());
         let details = store.settings().skill_details().get_untracked();
-        assert!(details.iter().any(|s| s.name == "review-skill" && s.enabled));
+        assert!(
+            details
+                .iter()
+                .any(|s| s.name == "review-skill" && s.enabled)
+        );
     }
 
     app.toggle_skill_enabled_action(
@@ -2387,9 +2466,16 @@ fn settings_wave2_skills_toggle_warnings_scope_delete_and_frontmatter() {
     )
     .expect("disable skill");
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         let details = store.settings().skill_details().get_untracked();
-        assert!(details.iter().any(|s| s.name == "review-skill" && !s.enabled));
+        assert!(
+            details
+                .iter()
+                .any(|s| s.name == "review-skill" && !s.enabled)
+        );
         assert!(
             !store
                 .conversation()
@@ -2411,12 +2497,21 @@ fn settings_wave2_skills_toggle_warnings_scope_delete_and_frontmatter() {
     assert!(global_skill_dir.join("SKILL.md").exists());
 
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         let settings = store.settings();
-        settings.draft_editing_skill_name().set(String::from("review-skill"));
-        settings.draft_editing_skill_scope().set(String::from("global"));
+        settings
+            .draft_editing_skill_name()
+            .set(String::from("review-skill"));
+        settings
+            .draft_editing_skill_scope()
+            .set(String::from("global"));
         settings.draft_skill_scope().set(String::from("global"));
-        settings.draft_skill_name().set(String::from("review-skill"));
+        settings
+            .draft_skill_name()
+            .set(String::from("review-skill"));
         settings
             .draft_skill_description()
             .set(String::from("Updated global review"));
@@ -2449,7 +2544,10 @@ fn settings_wave2_hooks_dry_run_and_scope_update_no_duplicate() {
         .expect("mount window");
 
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         store
             .shell()
             .active_project_id()
@@ -2462,9 +2560,7 @@ fn settings_wave2_hooks_dry_run_and_scope_update_no_duplicate() {
         settings
             .draft_hook_matcher_kind()
             .set(String::from("regex"));
-        settings
-            .draft_hook_matcher()
-            .set(String::from("^deploy.*"));
+        settings.draft_hook_matcher().set(String::from("^deploy.*"));
         settings.draft_hook_command().set(String::from("echo ok"));
         settings.draft_hook_timeout_ms().set(String::from("4500"));
         settings.draft_hook_scope().set(String::from("global"));
@@ -2472,7 +2568,10 @@ fn settings_wave2_hooks_dry_run_and_scope_update_no_duplicate() {
     app.save_hook_rule(WindowId::PRIMARY, document.context_mut())
         .expect("save hook");
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         let rules = store.settings().hook_rules().get_untracked();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].event, "UserPromptSubmit");
@@ -2489,7 +2588,10 @@ fn settings_wave2_hooks_dry_run_and_scope_update_no_duplicate() {
     )
     .expect("edit hook");
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         store
             .settings()
             .draft_hook_test_tool()
@@ -2498,16 +2600,25 @@ fn settings_wave2_hooks_dry_run_and_scope_update_no_duplicate() {
     app.test_hook_dry_run_action(WindowId::PRIMARY, document.context_mut())
         .expect("dry run hook");
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         assert!(store.settings().hook_dry_run_ok().get_untracked());
         let output = store.settings().hook_dry_run_summary().get_untracked();
         assert!(output.contains("命中"));
-        store.settings().draft_hook_scope().set(String::from("project"));
+        store
+            .settings()
+            .draft_hook_scope()
+            .set(String::from("project"));
     }
     app.save_hook_rule(WindowId::PRIMARY, document.context_mut())
         .expect("move hook scope");
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         let rules = store.settings().hook_rules().get_untracked();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].scope, "project");
@@ -2534,7 +2645,10 @@ fn settings_wave2_remote_and_follow_system_theme_actions() {
         .expect("mount window");
 
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         store
             .settings()
             .draft_remote_pc_name()
@@ -2562,11 +2676,11 @@ fn settings_wave2_remote_and_follow_system_theme_actions() {
     .expect("enable follow system theme");
     document.flush(viewport, &mut shaper).expect("layout");
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
-        assert_eq!(
-            store.shell().remote_pc_name().get_untracked(),
-            "Studio-PC"
-        );
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
+        assert_eq!(store.shell().remote_pc_name().get_untracked(), "Studio-PC");
         assert_eq!(
             store.settings().remote_configured_port().get_untracked(),
             48888
@@ -2582,7 +2696,10 @@ fn settings_wave2_remote_and_follow_system_theme_actions() {
     )
     .expect("os light change");
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         assert_eq!(store.shell().theme_preference().get_untracked(), "system");
         assert_eq!(store.shell().theme_name().get_untracked(), "light");
     }
@@ -2594,10 +2711,15 @@ fn settings_wave2_remote_and_follow_system_theme_actions() {
         DesktopMessage::from(ShellMsg::SystemAppearanceChanged(SystemAppearance::Dark)),
     )
     .expect("os dark change");
-    document.flush(viewport, &mut shaper).expect("layout after os change");
+    document
+        .flush(viewport, &mut shaper)
+        .expect("layout after os change");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.shell().theme_preference().get_untracked(), "system");
+        assert_eq!(
+            session.store.shell().theme_preference().get_untracked(),
+            "system"
+        );
         assert_eq!(session.store.shell().theme_name().get_untracked(), "dark");
         let sec_id = session
             .targets
@@ -2622,10 +2744,15 @@ fn settings_wave2_remote_and_follow_system_theme_actions() {
         DesktopMessage::from(ShellMsg::SetThemePreference(String::from("light"))),
     )
     .expect("switch to explicit light");
-    document.flush(viewport, &mut shaper).expect("layout after light");
+    document
+        .flush(viewport, &mut shaper)
+        .expect("layout after light");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.shell().theme_preference().get_untracked(), "light");
+        assert_eq!(
+            session.store.shell().theme_preference().get_untracked(),
+            "light"
+        );
         let sec_id = session
             .targets
             .mounted_node_id(
@@ -2642,4 +2769,3 @@ fn settings_wave2_remote_and_follow_system_theme_actions() {
         assert_eq!(theme_id, "nana.light");
     }
 }
-

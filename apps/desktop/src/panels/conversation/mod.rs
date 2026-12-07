@@ -1,0 +1,358 @@
+mod composer;
+mod interaction_cards;
+mod live_stream;
+mod timeline;
+mod welcome;
+
+use nana_ui::ButtonKind;
+use nana_ui::icons_tabler as tabler;
+use nana_ui::runtime::view::{
+    IntoView, Store, StoreList, StorePath, callout, dynamic, when, widget,
+};
+use nana_ui::runtime::{
+    Activate, AlignSpec, Button, ControlSize, JustifySpec, LengthSpec, NativeMarkdown,
+    RichTextEvent, SemanticColorRole, Stack, StatusTone, Text, ViewContext,
+};
+use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole};
+
+use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
+use crate::panels::{CHAT_CONTENT_MAX_WIDTH, build_settings_view};
+use crate::store::{
+    ConversationStoreStoreFields, InterruptedTaskRowStoreFields, LiveTaskStreamState,
+    LiveToolCallRow, SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields,
+    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+};
+use crate::target_ids::{self, bind_target};
+
+use self::composer::build_composer_block;
+use self::interaction_cards::{
+    build_approval_section, build_ask_user_section, build_plan_review_section,
+};
+use self::timeline::build_message_timeline;
+use self::welcome::build_welcome_header;
+
+pub(crate) fn is_active_task_generating(store: Store<WorkbenchStore>) -> bool {
+    let active_task = store.shell().active_task_id().get();
+    !active_task.is_empty()
+        && store
+            .conversation()
+            .generating_task_ids()
+            .get()
+            .iter()
+            .any(|id| id == &active_task)
+}
+
+pub(crate) fn active_live_stream(store: Store<WorkbenchStore>) -> Option<LiveTaskStreamState> {
+    let active_task = store.shell().active_task_id().get();
+    if active_task.is_empty() {
+        return None;
+    }
+    store
+        .conversation()
+        .live_streams()
+        .get()
+        .get(&active_task)
+        .cloned()
+}
+
+pub(crate) fn is_active_stream_visible(store: Store<WorkbenchStore>) -> bool {
+    let active_task = store.shell().active_task_id().get();
+    if active_task.is_empty() {
+        return false;
+    }
+    let conv = store.conversation();
+    let generating = conv
+        .generating_task_ids()
+        .get()
+        .iter()
+        .any(|id| id == &active_task);
+    let handing_off = conv
+        .live_streams()
+        .get()
+        .get(&active_task)
+        .is_some_and(|s| s.handing_off);
+    generating || handing_off
+}
+
+pub(crate) fn active_live_tools(store: Store<WorkbenchStore>) -> Vec<LiveToolCallRow> {
+    active_live_stream(store)
+        .map(|s| s.live_tools)
+        .unwrap_or_default()
+}
+
+pub(crate) fn active_project_name(store: Store<WorkbenchStore>) -> Option<String> {
+    let shell = store.shell();
+    let project_id = shell.active_project_id().get();
+    if project_id.is_empty() {
+        return None;
+    }
+    shell
+        .projects()
+        .get()
+        .into_iter()
+        .find(|row| row.id == project_id)
+        .map(|row| row.name)
+}
+
+pub(crate) fn artifact_kind_for_language(lang_label: &str) -> Option<&'static str> {
+    match lang_label.trim().to_ascii_lowercase().as_str() {
+        "html" | "htm" => Some("html"),
+        "svg" => Some("svg"),
+        "mermaid" => Some("mermaid"),
+        _ => None,
+    }
+}
+
+pub(crate) fn dispatch_markdown_event(
+    ev: &RichTextEvent,
+    cx: &mut ViewContext<'_, NativeMarkdown>,
+) {
+    match ev {
+        RichTextEvent::LinkActivated(url) => {
+            cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::ActivateMarkdownLink(
+                url.to_string(),
+            )));
+        }
+        RichTextEvent::ImageActivated(image) => {
+            cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::OpenMarkdownImage {
+                source: image.source.clone(),
+                alt: image.alt.clone(),
+            }));
+        }
+        RichTextEvent::DiagramActivated(diagram) => {
+            cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::OpenMarkdownDiagram {
+                source: diagram.source.to_string(),
+            }));
+        }
+        RichTextEvent::CodeCopyRequested { source, .. } => {
+            cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::CopyMarkdownCode(
+                source.to_string(),
+            )));
+        }
+        RichTextEvent::CodePreviewRequested {
+            language, source, ..
+        } => {
+            let lang = language.as_deref().unwrap_or("");
+            if let Some(kind) = artifact_kind_for_language(lang) {
+                let msg = if kind == "mermaid" {
+                    ConversationMsg::OpenArtifactPreview {
+                        title: format!("{} 产物预览", kind.to_uppercase()),
+                        kind: kind.to_owned(),
+                        source: source.to_string(),
+                    }
+                } else {
+                    ConversationMsg::OpenArtifactInBrowser {
+                        kind: kind.to_owned(),
+                        source: source.to_string(),
+                    }
+                };
+                cx.dispatch_program_all(DesktopMessage::from(msg));
+            }
+        }
+        RichTextEvent::SelectionChanged(_) => {}
+    }
+}
+
+pub fn build_center_stage(store: Store<WorkbenchStore>) -> impl IntoView {
+    dynamic(
+        move || store.shell().active_tab().get() == WorkbenchTab::Settings,
+        move |is_settings| {
+            if *is_settings {
+                build_settings_view(store).into_any()
+            } else {
+                build_conversation_canvas(store).into_any()
+            }
+        },
+    )
+    .grow()
+}
+
+fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
+    let conv = store.conversation();
+    let top_stage = dynamic(
+        move || conv.timeline_entries().is_empty() && !is_active_stream_visible(store),
+        move |is_empty| {
+            if *is_empty {
+                widget(
+                    Stack::fill_column(0.0)
+                        .gap_step(SpacingStep::Xl)
+                        .align(AlignSpec::Center)
+                        .justify(JustifySpec::Center)
+                        .width(LengthSpec::Percent(100.0))
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children(build_welcome_header(store))
+                .into_any()
+            } else {
+                build_message_timeline(store).into_any()
+            }
+        },
+    )
+    .grow();
+
+    let shell = store.shell();
+    let settings = store.settings();
+    let interrupted_banner = when(
+        move || !shell.interrupted_tasks().is_empty(),
+        move || {
+            let tasks_view = shell
+                .interrupted_tasks()
+                .keyed(|row| row.task_id.clone())
+                .each(|row| {
+                    let tid = row.task_id().get_untracked();
+                    let resume_target = target_ids::interrupted_recovery_resume_target_id(&tid);
+                    widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Sm)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        widget(
+                            Text::new("")
+                                .role(TypeRole::Hint)
+                                .color(SemanticColorRole::Text)
+                                .truncating(),
+                        )
+                        .flex_shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0))
+                        .value(row.title()),
+                        widget(Stack::spacer()),
+                        bind_target(
+                            widget(
+                                Button::new("继续恢复")
+                                    .kind(ButtonKind::Primary)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    ShellMsg::ResumeInterruptedTask(tid.clone()),
+                                ));
+                            }),
+                            resume_target,
+                        ),
+                    ))
+                })
+                .container(widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .width(LengthSpec::Fill)
+                        .min_width(LengthSpec::Px(0.0)),
+                ));
+
+            let header = widget(
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .align(AlignSpec::Center)
+                    .width(LengthSpec::Fill)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                widget(
+                    Text::new("检测到上次中断未完成的会话")
+                        .role(TypeRole::Hint)
+                        .weight(TextWeight::Semibold)
+                        .color(SemanticColorRole::Warning),
+                ),
+                widget(Stack::spacer()),
+                bind_target(
+                    widget(
+                        Button::new("忽略")
+                            .kind(ButtonKind::Text)
+                            .size(ControlSize::Small),
+                    )
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::from(
+                            ShellMsg::DismissInterruptedTasksBanner,
+                        ));
+                    }),
+                    target_ids::INTERRUPTED_RECOVERY_DISMISS,
+                ),
+            ));
+
+            bind_target(
+                widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Sm)
+                        .padding_step(SpacingStep::Md, SpacingStep::Sm)
+                        .surface(SemanticColorRole::Subtle)
+                        .border(SemanticColorRole::Warning, HAIRLINE)
+                        .radius(RadiusTier::Md)
+                        .width(LengthSpec::Fill)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((header, tasks_view)),
+                target_ids::INTERRUPTED_RECOVERY_BANNER,
+            )
+        },
+    );
+
+    let provider_warning_banner = when(
+        move || {
+            shell.providers_initialized().get()
+                && !settings.provider_ready().get()
+                && !conv.timeline_entries().is_empty()
+        },
+        move || {
+            callout(
+                tabler::ALERT_TRIANGLE,
+                StatusTone::Warning,
+                "尚未配置模型服务，无法继续发送或重试",
+            )
+            .trailing(bind_target(
+                widget(
+                    Button::new("前往设置")
+                        .kind(ButtonKind::Primary)
+                        .size(ControlSize::Small)
+                        .icon(tabler::KEY),
+                )
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(
+                        SettingsMsg::SelectSettingsSection(SettingsSection::Providers),
+                    ));
+                }),
+                target_ids::PROVIDER_MISSING_BANNER_CTA,
+            ))
+        },
+    );
+
+    let body = widget(
+        Stack::fill_column(0.0)
+            .gap_step(SpacingStep::Xl)
+            .width(LengthSpec::Percent(100.0))
+            .max_width(CHAT_CONTENT_MAX_WIDTH)
+            .min_width(LengthSpec::Px(0.0))
+            .with_layout(|layout| {
+                layout.margin_left = Some(LengthSpec::Auto);
+                layout.margin_right = Some(LengthSpec::Auto);
+            }),
+    )
+    .children((
+        interrupted_banner,
+        provider_warning_banner,
+        top_stage,
+        build_approval_section(store),
+        build_plan_review_section(store),
+        build_ask_user_section(store),
+        crate::panels::settings::capabilities::build_mcp_elicitation_section(
+            store,
+            target_ids::CENTER_MCP_ELICITATION_ACCEPT_PREFIX,
+            target_ids::CENTER_MCP_ELICITATION_DECLINE_PREFIX,
+            true,
+        ),
+        build_composer_block(store),
+    ));
+
+    bind_target(
+        widget(
+            Stack::fill_column(0.0)
+                .grow(1.0)
+                .shrink(1.0)
+                .padding_step(SpacingStep::PageTight, SpacingStep::Xxxl)
+                .min_width(LengthSpec::Px(0.0))
+                .hittable(),
+        )
+        .children(body),
+        target_ids::CHAT_DROP_ZONE,
+    )
+}

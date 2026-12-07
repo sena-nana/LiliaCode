@@ -5,27 +5,26 @@ use nana_ui::ButtonKind;
 use nana_ui::Icon;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    AnyView, El, IntoView, Signal, Store, StorePath, disclosure_toggle, dynamic, signal,
+    El, IntoView, RevealState, Store, StorePath, disclosure_toggle, dynamic, reveal_within, signal,
     status_badge, use_context, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, DiffLayout, DiffReviewActions, DiffView,
-    FocusWithinChanged, IconButton, IconGlyph, JustifySpec, LengthSpec, MarkdownBlock,
-    NativeMarkdown, NodeStyle, PointerHoverChanged, PositionSpec, RichTextEvent, ScrollAxes,
-    ScrollView, SemanticColorRole, Stack, StatusTone, Text,
+    Activate, AlignSpec, Button, Chip, ControlSize, DiffHunk, DiffLayout, DiffReviewActions,
+    DiffView, IconButton, IconGlyph, JustifySpec, LengthSpec, NativeMarkdown, NodeStyle,
+    PositionSpec, ScrollAxes, ScrollView, SemanticColorRole, Stack, StatusTone, Text,
 };
 use nana_ui::theme::{
     BorderWidth, HAIRLINE, RadiusTier, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken,
-    TypeRole,
+    TypeRole, space,
 };
 
-use crate::messages::{ConversationMsg, SettingsMsg};
+use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg};
 use crate::panels::timeline_icon_disc;
 use crate::store::{
     ConversationStoreStoreFields, SettingsSection, WorkbenchStore, WorkbenchStoreStoreFields,
     WorkbenchTab,
 };
-use crate::target_ids::{self, bind_target, bind_target_dynamic};
+use crate::target_ids::{self, bind_target};
 use crate::timeline::{
     StepKind, TimelineEntryRow, TimelineEntryRowStoreFields, TimelineRole, TimelineTone,
 };
@@ -33,34 +32,6 @@ use crate::view::DesktopDispatcher;
 
 /// Widest a user bubble grows before it wraps.
 pub(crate) const BUBBLE_MAX_WIDTH: f32 = 620.0;
-
-#[derive(Clone, Copy)]
-struct Reveal {
-    hovered: Signal<bool>,
-    focused: Signal<bool>,
-}
-
-impl Reveal {
-    fn new() -> Self {
-        Self {
-            hovered: signal(false),
-            focused: signal(false),
-        }
-    }
-
-    fn shown(self) -> bool {
-        self.hovered.get() || self.focused.get()
-    }
-
-    fn listen<C: nana_ui::runtime::ComponentView>(self, row: El<C>) -> El<C> {
-        row.on(move |event: &PointerHoverChanged| {
-            self.hovered.set_if_changed(event.hovered);
-        })
-        .on(move |event: &FocusWithinChanged| {
-            self.focused.set_if_changed(event.focused);
-        })
-    }
-}
 
 pub fn build_timeline_row<P>(row: P) -> impl IntoView
 where
@@ -102,7 +73,11 @@ where
                     let idx = conv.search_active_index().get();
                     matches.get(idx).is_some_and(|id| id == &badge_id)
                 });
-                Arc::<str>::from(if is_active { "当前匹配" } else { "匹配项" })
+                Arc::<str>::from(if is_active {
+                    "当前匹配"
+                } else {
+                    "匹配项"
+                })
             })
             .tone(StatusTone::Info)
             .compact(true);
@@ -197,10 +172,7 @@ fn extract_search_excerpt(markdown: &str, query: &str) -> Option<(String, String
     if trimmed_query.is_empty() {
         return None;
     }
-    let query_lower: Vec<char> = trimmed_query
-        .chars()
-        .flat_map(char::to_lowercase)
-        .collect();
+    let query_lower: Vec<char> = trimmed_query.chars().flat_map(char::to_lowercase).collect();
     if query_lower.is_empty() {
         return None;
     }
@@ -305,455 +277,49 @@ fn apply_inline_images_to_md(
 }
 
 fn attach_markdown_events(view: El<NativeMarkdown>) -> El<NativeMarkdown> {
-    view.on_cx(|_, ev: &RichTextEvent, cx| match ev {
-        RichTextEvent::LinkActivated(url) => {
-            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                ConversationMsg::ActivateMarkdownLink(url.to_string()),
-            ));
-        }
-        RichTextEvent::ImageActivated(image) => {
-            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                ConversationMsg::OpenMarkdownImage {
-                    source: image.source.clone(),
-                    alt: image.alt.clone(),
-                },
-            ));
-        }
-        RichTextEvent::DiagramActivated(diagram) => {
-            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                ConversationMsg::OpenMarkdownDiagram {
-                    source: diagram.source.to_string(),
-                },
-            ));
-        }
-        RichTextEvent::SelectionChanged(_) => {}
-    })
-}
-
-fn artifact_kind_for_language(lang_label: &str) -> Option<&'static str> {
-    match lang_label.trim().to_ascii_lowercase().as_str() {
-        "html" | "htm" => Some("html"),
-        "svg" => Some("svg"),
-        "mermaid" => Some("mermaid"),
-        _ => None,
-    }
-}
-
-fn render_code_block_header_actions<F>(
-    lang_label: String,
-    source_fn: F,
-    copy_target_id: String,
-    preview_target_id: String,
-) -> AnyView
-where
-    F: Fn() -> String + Clone + Send + 'static,
-{
-    let copy_source_fn = source_fn.clone();
-    let copy_btn = bind_target_dynamic(
-        widget(row_action(tabler::COPY, "复制代码")).on_cx(move |_, _: &Activate, cx| {
-            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                ConversationMsg::CopyMarkdownCode(copy_source_fn()),
-            ));
-        }),
-        copy_target_id,
-    );
-    let preview_kind = artifact_kind_for_language(&lang_label);
-    let preview_btn = preview_kind.map(|kind| {
-        let preview_source_fn = source_fn.clone();
-        if kind == "mermaid" {
-            let title = format!("{} 产物预览", lang_label.to_uppercase());
-            bind_target_dynamic(
-                widget(row_action(tabler::EYE, "预览产物")).on_cx(move |_, _: &Activate, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                        ConversationMsg::OpenArtifactPreview {
-                            title: title.clone(),
-                            kind: kind.to_owned(),
-                            source: preview_source_fn(),
-                        },
-                    ));
-                }),
-                preview_target_id,
-            )
-        } else {
-            bind_target_dynamic(
-                widget(row_action(tabler::WORLD, "在浏览器中预览")).on_cx(
-                    move |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            ConversationMsg::OpenArtifactInBrowser {
-                                kind: kind.to_owned(),
-                                source: preview_source_fn(),
-                            },
-                        ));
-                    },
-                ),
-                preview_target_id,
-            )
-        }
-    });
-
-    let header = widget(
-        Stack::bar(0.0)
-            .gap_step(SpacingStep::Xxs)
-            .align(AlignSpec::Center)
-            .width(LengthSpec::Fill)
-            .min_width(LengthSpec::Px(0.0)),
-    );
-    if let Some(preview_btn) = preview_btn {
-        header
-            .children((
-                widget(
-                    Text::new(lang_label)
-                        .role(TypeRole::Meta)
-                        .color(SemanticColorRole::Muted),
-                ),
-                widget(Stack::spacer()),
-                preview_btn,
-                copy_btn,
-            ))
-            .into_any()
-    } else {
-        header
-            .children((
-                widget(
-                    Text::new(lang_label)
-                        .role(TypeRole::Meta)
-                        .color(SemanticColorRole::Muted),
-                ),
-                widget(Stack::spacer()),
-                copy_btn,
-            ))
-            .into_any()
-    }
-}
-
-fn render_code_block_card(
-    language: Option<String>,
-    source: String,
-    code_style: NodeStyle,
-    scope_key: &str,
-) -> AnyView {
-    let lang_label = language
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("code")
-        .to_owned();
-    let copy_target_id = target_ids::markdown_code_copy_target_id(scope_key);
-    let preview_target_id = target_ids::markdown_artifact_preview_target_id(scope_key);
-    let header_source = source.clone();
-    let header = render_code_block_header_actions(
-        lang_label,
-        move || header_source.clone(),
-        copy_target_id,
-        preview_target_id,
-    );
-
-    let code_md = attach_markdown_events(widget(
-        NativeMarkdown::from_blocks([MarkdownBlock::Code { language, source }]).style(code_style),
-    ));
-
-    widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Xxs)
-            .width(LengthSpec::Fill)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((header, code_md))
-    .into_any()
-}
-
-fn render_markdown_block_list(
-    blocks: &[MarkdownBlock],
-    block_style: &NodeStyle,
-    imgs: &BTreeMap<String, (String, u32, u32)>,
-    scope_prefix: &str,
-) -> Vec<AnyView> {
-    let mut children: Vec<AnyView> = Vec::new();
-    let mut prose_blocks: Vec<MarkdownBlock> = Vec::new();
-    let mut code_block_idx = 0usize;
-
-    let flush_prose = |prose: &mut Vec<MarkdownBlock>, out: &mut Vec<AnyView>| {
-        if prose.is_empty() {
-            return;
-        }
-        let mut md = NativeMarkdown::from_blocks(std::mem::take(prose)).style(block_style.clone());
-        apply_inline_images_to_md(&mut md, imgs);
-        out.push(attach_markdown_events(widget(md)).into_any());
-    };
-
-    for block in blocks {
-        match block {
-            MarkdownBlock::Code { language, source } => {
-                flush_prose(&mut prose_blocks, &mut children);
-                let mut code_style = block_style.clone();
-                code_style.layout_mut().width = Some(LengthSpec::Fill);
-                let scope_key = format!("{scope_prefix}.{code_block_idx}");
-                code_block_idx += 1;
-                children.push(render_code_block_card(
-                    language.clone(),
-                    source.clone(),
-                    code_style,
-                    &scope_key,
-                ));
-            }
-            other => prose_blocks.push(other.clone()),
-        }
-    }
-    flush_prose(&mut prose_blocks, &mut children);
-    children
+    view.on_cx(|_, ev, cx| crate::panels::conversation::dispatch_markdown_event(ev, cx))
 }
 
 pub(crate) fn render_markdown_content<S>(
     source: S,
     style: NodeStyle,
     wb: Option<Store<WorkbenchStore>>,
-    scope_id: impl Into<String>,
+    _scope_id: impl Into<String>,
 ) -> impl IntoView
 where
     S: Fn() -> String + Clone + Send + 'static,
 {
-    let parse_cache: Arc<std::sync::Mutex<(String, Arc<Vec<MarkdownBlock>>)>> =
-        Arc::new(std::sync::Mutex::new((String::new(), Arc::new(Vec::new()))));
-    let cached_blocks = move |src: &str| -> Arc<Vec<MarkdownBlock>> {
-        let mut guard = parse_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.0 != src {
-            let parsed = NativeMarkdown::parse(src);
-            guard.0 = src.to_owned();
-            guard.1 = Arc::new(parsed.blocks().to_vec());
+    let initial = source();
+    let mut last_source = initial.clone();
+    let mut last_images = wb
+        .map(|w| w.conversation().inline_markdown_images().get_untracked())
+        .unwrap_or_default();
+    let mut initial_md = NativeMarkdown::parse(&initial)
+        .code_actions(true)
+        .copy_label("复制")
+        .preview_label("预览")
+        .style(style);
+    apply_inline_images_to_md(&mut initial_md, &last_images);
+    attach_markdown_events(widget(initial_md).bind(move |md| {
+        let next = source();
+        let imgs = wb
+            .map(|w| w.conversation().inline_markdown_images().get())
+            .unwrap_or_default();
+        if next != last_source {
+            let mut parsed = NativeMarkdown::parse(&next)
+                .code_actions(true)
+                .copy_label("复制")
+                .preview_label("预览")
+                .style(md.style.clone());
+            apply_inline_images_to_md(&mut parsed, &imgs);
+            *md = parsed;
+            last_source = next;
+            last_images = imgs;
+        } else if imgs != last_images {
+            apply_inline_images_to_md(md, &imgs);
+            last_images = imgs;
         }
-        Arc::clone(&guard.1)
-    };
-    let cached_has_code = cached_blocks.clone();
-    let cached_settled = cached_blocks.clone();
-    let cached_tail_key = cached_blocks.clone();
-    let cached_tail_header = cached_blocks.clone();
-    let cached_tail_init = cached_blocks.clone();
-    let cached_tail_bind = cached_blocks.clone();
-    let cached_tail_prose_init = cached_blocks.clone();
-    let cached_tail_prose_bind = cached_blocks;
-
-    let has_code_source = source.clone();
-    let source_no_code = source.clone();
-    let source_with_code = source;
-    let style_no_code = style.clone();
-    let style_with_code = style;
-    let scope_prefix: String = scope_id.into();
-
-    dynamic(
-        move || {
-            let src = has_code_source();
-            cached_has_code(&src)
-                .iter()
-                .any(|block| matches!(block, MarkdownBlock::Code { .. }))
-        },
-        move |has_code| {
-            if !*has_code {
-                let source_fn = source_no_code.clone();
-                let initial = source_fn();
-                let mut last_source = initial.clone();
-                let mut last_images = wb
-                    .map(|w| w.conversation().inline_markdown_images().get_untracked())
-                    .unwrap_or_default();
-                let mut initial_md = NativeMarkdown::parse(&initial).style(style_no_code.clone());
-                apply_inline_images_to_md(&mut initial_md, &last_images);
-                attach_markdown_events(widget(initial_md).bind(move |md| {
-                    let next = source_fn();
-                    let imgs = wb
-                        .map(|w| w.conversation().inline_markdown_images().get())
-                        .unwrap_or_default();
-                    if next != last_source {
-                        let mut parsed = NativeMarkdown::parse(&next).style(md.style.clone());
-                        apply_inline_images_to_md(&mut parsed, &imgs);
-                        *md = parsed;
-                        last_source = next;
-                        last_images = imgs;
-                    } else if imgs != last_images {
-                        apply_inline_images_to_md(md, &imgs);
-                        last_images = imgs;
-                    }
-                }))
-                .into_any()
-            } else {
-                // Split settled prefix blocks from the trailing streaming block so
-                // appended tokens never destroy/rebuild already-settled blocks/code cards.
-                let source_settled = source_with_code.clone();
-                let source_tail = source_with_code.clone();
-                let settled_style = style_with_code.clone();
-                let tail_style = style_with_code.clone();
-                let settled_scope = scope_prefix.clone();
-                let tail_scope = scope_prefix.clone();
-                let settled_blocks_fn = cached_settled.clone();
-                let tail_key_blocks_fn = cached_tail_key.clone();
-                let tail_header_blocks_fn = cached_tail_header.clone();
-                let tail_init_blocks_fn = cached_tail_init.clone();
-                let tail_bind_blocks_fn = cached_tail_bind.clone();
-                let tail_prose_init_fn = cached_tail_prose_init.clone();
-                let tail_prose_bind_fn = cached_tail_prose_bind.clone();
-
-                let settled_view = dynamic(
-                    move || {
-                        let src = source_settled();
-                        let blocks = settled_blocks_fn(&src);
-                        let prefix_len = blocks.len().saturating_sub(1);
-                        let imgs = wb
-                            .map(|w| w.conversation().inline_markdown_images().get())
-                            .unwrap_or_default();
-                        (prefix_len, imgs)
-                    },
-                    {
-                        let settled_blocks_render = cached_settled.clone();
-                        let source_settled_render = source_with_code.clone();
-                        move |(prefix_len, imgs): &(usize, std::collections::BTreeMap<String, (String, u32, u32)>)| {
-                            let prefix_len: usize = *prefix_len;
-                            if prefix_len == 0 {
-                                return widget(Stack::column(0.0)).into_any();
-                            }
-                            let src = source_settled_render();
-                            let blocks = settled_blocks_render(&src);
-                            let safe_len = prefix_len.min(blocks.len());
-                            let prefix_blocks = &blocks[..safe_len];
-                            let children = render_markdown_block_list(
-                                prefix_blocks,
-                                &settled_style,
-                                imgs,
-                                &settled_scope,
-                            );
-                            let is_shrink = settled_style.layout.width == Some(LengthSpec::Shrink);
-                            let col = if is_shrink {
-                                Stack::column(0.0)
-                                    .gap_step(SpacingStep::Sm)
-                                    .width(LengthSpec::Shrink)
-                                    .min_width(LengthSpec::Px(0.0))
-                            } else {
-                                Stack::column(0.0)
-                                    .gap_step(SpacingStep::Sm)
-                                    .width(LengthSpec::Fill)
-                                    .min_width(LengthSpec::Px(0.0))
-                            };
-                            widget(col).children(children).into_any()
-                        }
-                    },
-                );
-
-                let tail_source_key = source_tail.clone();
-                let tail_view = dynamic(
-                    move || {
-                        let src = tail_source_key();
-                        let blocks = tail_key_blocks_fn(&src);
-                        let tail_idx = blocks.len().saturating_sub(1);
-                        match blocks.last() {
-                            Some(MarkdownBlock::Code { language, .. }) => {
-                                (true, language.clone(), tail_idx)
-                            }
-                            Some(_) => (false, None, tail_idx),
-                            None => (false, None, 0),
-                        }
-                    },
-                    move |(is_code, code_lang, tail_idx)| {
-                        let src_for_bind = source_tail.clone();
-                        let src_for_header = source_tail.clone();
-                        let block_style = tail_style.clone();
-                        if *is_code {
-                            let lang_opt = code_lang.clone();
-                            let lang_label = lang_opt
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("code")
-                                .to_owned();
-                            let scope_key = format!("{tail_scope}.tail-{tail_idx}");
-                            let copy_target_id = target_ids::markdown_code_copy_target_id(&scope_key);
-                            let preview_target_id =
-                                target_ids::markdown_artifact_preview_target_id(&scope_key);
-                            let header_blocks = tail_header_blocks_fn.clone();
-                            let header = render_code_block_header_actions(
-                                lang_label,
-                                move || {
-                                    let blocks = header_blocks(&src_for_header());
-                                    match blocks.last() {
-                                        Some(MarkdownBlock::Code { source, .. }) => source.clone(),
-                                        _ => String::new(),
-                                    }
-                                },
-                                copy_target_id,
-                                preview_target_id,
-                            );
-                            let mut code_style = block_style.clone();
-                            code_style.layout_mut().width = Some(LengthSpec::Fill);
-                            let initial_tail = tail_init_blocks_fn(&src_for_bind())
-                                .last()
-                                .cloned()
-                                .into_iter()
-                                .collect::<Vec<_>>();
-                            let bind_blocks = tail_bind_blocks_fn.clone();
-                            let code_md = attach_markdown_events(
-                                widget(
-                                    NativeMarkdown::from_blocks(initial_tail)
-                                        .style(code_style.clone()),
-                                )
-                                .bind(move |md| {
-                                    let blocks = bind_blocks(&src_for_bind());
-                                    if let Some(last) = blocks.last() {
-                                        *md = NativeMarkdown::from_blocks([last.clone()])
-                                            .style(code_style.clone());
-                                    }
-                                }),
-                            );
-                            widget(
-                                Stack::column(0.0)
-                                    .gap_step(SpacingStep::Xxs)
-                                    .width(LengthSpec::Fill)
-                                    .min_width(LengthSpec::Px(0.0)),
-                            )
-                            .children((header, code_md))
-                            .into_any()
-                        } else {
-                            let initial_src = src_for_bind();
-                            let initial_last = tail_prose_init_fn(&initial_src)
-                                .last()
-                                .cloned()
-                                .into_iter()
-                                .collect::<Vec<_>>();
-                            let mut initial_md =
-                                NativeMarkdown::from_blocks(initial_last).style(block_style.clone());
-                            if let Some(wb_store) = wb {
-                                let imgs = wb_store.conversation().inline_markdown_images().get_untracked();
-                                apply_inline_images_to_md(&mut initial_md, &imgs);
-                            }
-                            let bind_prose = tail_prose_bind_fn.clone();
-                            attach_markdown_events(widget(initial_md).bind(move |md| {
-                                let blocks = bind_prose(&src_for_bind());
-                                let last_block =
-                                    blocks.last().cloned().into_iter().collect::<Vec<_>>();
-                                let mut next =
-                                    NativeMarkdown::from_blocks(last_block).style(block_style.clone());
-                                if let Some(wb_store) = wb {
-                                    let imgs = wb_store.conversation().inline_markdown_images().get();
-                                    apply_inline_images_to_md(&mut next, &imgs);
-                                }
-                                *md = next;
-                            }))
-                            .into_any()
-                        }
-                    },
-                );
-
-                let is_shrink = style_with_code.layout.width == Some(LengthSpec::Shrink);
-                let col = if is_shrink {
-                    Stack::column(0.0)
-                        .gap_step(SpacingStep::Sm)
-                        .width(LengthSpec::Shrink)
-                        .min_width(LengthSpec::Px(0.0))
-                } else {
-                    Stack::column(0.0)
-                        .gap_step(SpacingStep::Sm)
-                        .width(LengthSpec::Fill)
-                        .min_width(LengthSpec::Px(0.0))
-                };
-                widget(col).children((settled_view, tail_view)).into_any()
-            }
-        },
-    )
+    }))
 }
 
 fn markdown_view<P>(row: P, role: TimelineRole) -> impl IntoView
@@ -785,7 +351,7 @@ fn user_row<P>(row: P) -> impl IntoView
 where
     P: StorePath<Value = TimelineEntryRow> + TimelineEntryRowStoreFields,
 {
-    let reveal = Reveal::new();
+    let reveal = RevealState::new();
     let bubble = Stack::column(0.0)
         .padding_step(SpacingStep::Xl, SpacingStep::Md)
         .surface(SemanticColorRole::AccentSoft)
@@ -828,7 +394,7 @@ fn reply_body<P>(row: P) -> impl IntoView
 where
     P: StorePath<Value = TimelineEntryRow> + TimelineEntryRowStoreFields,
 {
-    let reveal = Reveal::new();
+    let reveal = RevealState::new();
     let body = widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
@@ -841,29 +407,25 @@ where
         move || {
             let dispatcher = use_context::<DesktopDispatcher>();
             let items = row.recalled_memories().get();
-            let pills: Vec<AnyView> = items
+            let pills: Vec<_> = items
                 .into_iter()
                 .take(4)
                 .map(|mem| {
                     let dispatcher = dispatcher.clone();
                     let label = format!("记忆引用：{} ({})", mem.title, mem.scope);
-                    widget(
-                        Button::new(label)
-                            .kind(ButtonKind::Subtle)
-                            .size(ControlSize::Small),
+                    widget(Chip::new(label).size(ControlSize::Small)).on_cx(
+                        move |_, _: &Activate, _cx| {
+                            if let Some(d) = &dispatcher {
+                                d.dispatch(SettingsMsg::SetMemoryAutoSubtab("memories").into());
+                                d.dispatch(
+                                    SettingsMsg::SelectSettingsSection(
+                                        SettingsSection::MemoryAutomations,
+                                    )
+                                    .into(),
+                                );
+                            }
+                        },
                     )
-                    .on_cx(move |_, _: &Activate, _cx| {
-                        if let Some(d) = &dispatcher {
-                            d.dispatch(SettingsMsg::SetMemoryAutoSubtab("memories").into());
-                            d.dispatch(
-                                SettingsMsg::SelectSettingsSection(
-                                    SettingsSection::MemoryAutomations,
-                                )
-                                .into(),
-                            );
-                        }
-                    })
-                    .into_any()
                 })
                 .collect();
             widget(
@@ -969,7 +531,7 @@ fn step_body<P>(row: P) -> impl IntoView
 where
     P: StorePath<Value = TimelineEntryRow> + TimelineEntryRowStoreFields,
 {
-    let reveal = Reveal::new();
+    let reveal = RevealState::new();
     let dispatcher = use_context::<DesktopDispatcher>();
     let initial_role = TimelineRole::from_parts(
         &row.role_kind().get_untracked(),
@@ -1086,45 +648,41 @@ where
         },
     );
 
+    let keep_inspect_visible = matches!(
+        initial_role,
+        TimelineRole::Step(StepKind::Edit | StepKind::FileChange | StepKind::Read)
+    );
     let inspect = bind_target(
-        widget(row_action(tabler::LAYOUT_SIDEBAR_RIGHT, "在侧栏查看"))
-            .visible(move || {
-                let role = TimelineRole::from_parts(&row.role_kind().get(), &row.step_kind().get());
-                inspect_target_tab(role).is_some()
-            })
-            .bind(move |button| {
-                let role = TimelineRole::from_parts(&row.role_kind().get(), &row.step_kind().get());
-                let keep_visible = matches!(
-                    role,
-                    TimelineRole::Step(StepKind::Edit | StepKind::FileChange | StepKind::Read)
-                );
-                let opacity = if keep_visible || reveal.shown() {
-                    1.0
-                } else {
-                    0.0
-                };
-                button.style.layout_mut().opacity = Some(opacity);
-            })
-            .on_cx(move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                    ConversationMsg::TimelineInspect(inspect_id.clone()),
-                ));
-            }),
+        reveal_within(
+            reveal,
+            widget(row_action(tabler::LAYOUT_SIDEBAR_RIGHT, "在侧栏查看"))
+                .visible(move || {
+                    let role =
+                        TimelineRole::from_parts(&row.role_kind().get(), &row.step_kind().get());
+                    inspect_target_tab(role).is_some()
+                })
+                .on_cx(move |_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(
+                        ConversationMsg::TimelineInspect(inspect_id.clone()),
+                    ));
+                }),
+            move || keep_inspect_visible,
+        ),
         inspect_target,
     );
 
     let copy = bind_target(
-        widget(row_action(tabler::COPY, "复制"))
-            .visible(move || row.can_copy().get())
-            .bind(move |button| {
-                let opacity = if reveal.shown() { 1.0 } else { 0.0 };
-                button.style.layout_mut().opacity = Some(opacity);
-            })
-            .on_cx(move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                    ConversationMsg::TimelineCopy(copy_id.clone()),
-                ));
-            }),
+        reveal_within(
+            reveal,
+            widget(row_action(tabler::COPY, "复制"))
+                .visible(move || row.can_copy().get())
+                .on_cx(move |_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::TimelineCopy(
+                        copy_id.clone(),
+                    )));
+                }),
+            || false,
+        ),
         copy_target,
     );
 
@@ -1162,7 +720,7 @@ where
         let md_for_diff = row;
         let inline_hunks = move || {
             let md = md_for_diff.markdown().get();
-            crate::app::turn::parse_unified_diff_to_hunks(&md)
+            DiffHunk::parse_unified(&md)
         };
         dynamic(
             move || !inline_hunks().is_empty(),
@@ -1176,7 +734,7 @@ where
                                 layout.width = Some(LengthSpec::Fill);
                                 layout.min_width = Some(LengthSpec::Px(0.0));
                                 layout.min_height = Some(LengthSpec::Px(0.0));
-                                layout.max_height = Some(LengthSpec::Px(220.0));
+                                layout.max_height = Some(LengthSpec::Px(space::XXXL * 14.0));
                                 layout.allow_shrink = true;
                             }),
                     )
@@ -1246,7 +804,7 @@ pub(crate) fn row_action(icon: Icon, label: &'static str) -> IconButton {
 }
 
 /// Actions keep their layout space and reveal on hover/focus so text never shifts.
-fn actions_row<P>(row: P, reveal: Reveal, trailing: bool) -> impl IntoView
+fn actions_row<P>(row: P, reveal: RevealState, trailing: bool) -> impl IntoView
 where
     P: StorePath<Value = TimelineEntryRow> + TimelineEntryRowStoreFields,
 {
@@ -1385,30 +943,26 @@ where
     if trailing {
         bar = bar.justify(JustifySpec::End);
     }
-    widget(bar)
-        .visible(move || {
-            row.can_copy().get()
-                || row.can_branch().get()
-                || can_retry()
-                || can_regenerate()
-                || can_edit()
-                || can_restore_checkpoint()
-        })
-        .bind(move |bar| {
-            let opacity = if is_last_reply_row() || reveal.shown() {
-                1.0
-            } else {
-                0.0
-            };
-            bar.layout_mut().opacity = Some(opacity);
-        })
-        .children((
-            quote,
-            copy,
-            edit,
-            retry,
-            regenerate,
-            fork,
-            restore_checkpoint,
-        ))
+    reveal_within(
+        reveal,
+        widget(bar)
+            .visible(move || {
+                row.can_copy().get()
+                    || row.can_branch().get()
+                    || can_retry()
+                    || can_regenerate()
+                    || can_edit()
+                    || can_restore_checkpoint()
+            })
+            .children((
+                quote,
+                copy,
+                edit,
+                retry,
+                regenerate,
+                fork,
+                restore_checkpoint,
+            )),
+        is_last_reply_row,
+    )
 }

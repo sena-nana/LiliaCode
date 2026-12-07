@@ -1,20 +1,18 @@
 use std::sync::Arc;
 
-use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
-use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
     IntoView, Store, StoreList, StorePath, callout, dynamic, group_row_on_line, settings_group,
     settings_row, status_badge, switch, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, BrowseRequested, Button, ControlSize, LengthSpec, PathField, PathText,
-    QrCode, SemanticColorRole, Stack, StatusTone, TextChanged, ToggleChanged,
+    Activate, AlignSpec, BrowseRequested, LengthSpec, PathField, QrCode, SemanticColorRole, Stack,
+    StatusTone, TextChanged, ToggleChanged,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep};
 
 use crate::messages::{PendingConfirmAction, SettingsMsg, ShellMsg};
-use crate::panels::outlined_item_card;
+use crate::panels::surface_item_card;
 use crate::store::{
     ContextProviderRowStoreFields, ConversationStoreStoreFields, MigrationRunRowStoreFields,
     RemoteDeviceRowStoreFields, RuntimeScopeRowStoreFields, RuntimeToolRowStoreFields,
@@ -206,9 +204,8 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     .error(move || {
                         let raw = settings.draft_remote_port().get();
                         let trimmed = raw.trim();
-                        (!trimmed.is_empty()
-                            && !trimmed.parse::<u16>().is_ok_and(|p| p > 0))
-                        .then(|| Arc::from("端口必须为 1 到 65535 之间的整数"))
+                        (!trimmed.is_empty() && !trimmed.parse::<u16>().is_ok_and(|p| p > 0))
+                            .then(|| Arc::from("端口必须为 1 到 65535 之间的整数"))
                     })
                     .control(
                         widget(
@@ -232,7 +229,13 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                             .children(bind_target(
                                 text_input()
                                     .placeholder("默认 41478")
-                                    .model(settings.draft_remote_port()),
+                                    .model(settings.draft_remote_port())
+                                    .bind(move |inp| {
+                                        let raw = settings.draft_remote_port().get();
+                                        let trimmed = raw.trim();
+                                        inp.invalid = !trimmed.is_empty()
+                                            && !trimmed.parse::<u16>().is_ok_and(|p| p > 0);
+                                    }),
                                 target_ids::SETTINGS_REMOTE_PORT_INPUT,
                             )),
                             bind_target(
@@ -364,7 +367,7 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                 let revoke_target =
                     format!("{}{}", target_ids::SETTINGS_REMOTE_REVOKE_PREFIX, id_val);
 
-                widget(outlined_item_card(SpacingStep::Xs)).children(
+                widget(surface_item_card(SpacingStep::Xs)).children(
                     widget(
                         Stack::bar(0.0)
                             .gap_step(SpacingStep::Sm)
@@ -538,7 +541,7 @@ pub(super) fn build_legacy_import_card(store: Store<WorkbenchStore>) -> impl Int
             .migration_runs()
             .keyed(|run| run.run_id.clone())
             .each(|run| {
-                widget(outlined_item_card(SpacingStep::Xs)).children((
+                widget(surface_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
                         text(move || nana_ui::path::display_path(run.source_path().get(), false))
                             .foreground(Some(SemanticColorRole::Text)),
@@ -695,7 +698,7 @@ pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoVie
             .runtime_scopes()
             .keyed(|scope| scope.scope_id.clone())
             .each(|scope| {
-                widget(outlined_item_card(SpacingStep::Xs)).children(
+                widget(surface_item_card(SpacingStep::Xs)).children(
                     widget(
                         Stack::bar(0.0)
                             .gap_step(SpacingStep::Sm)
@@ -770,244 +773,67 @@ pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoVie
         ],
     );
 
-    let about_card = settings_group(
-        Some(String::from("关于与诊断目录")),
-        vec![
-            group_row_on_line(
-                settings_row("应用版本")
-                    .hint("当前安装的 LiliaCode 桌面端版本")
-                    .control(
-                        status_badge(Arc::<str>::from(format!("v{}", env!("CARGO_PKG_VERSION"))))
-                            .tone(StatusTone::Neutral)
-                            .compact(true),
-                    ),
-            ),
-            group_row_on_line(
-                settings_row("数据与诊断目录")
-                    .hint("包含本地会话数据、扩展配置与运行日志")
-                    .stacked(true)
-                    .control(
-                        widget(
-                            Stack::bar(0.0)
-                                .gap_step(SpacingRole::Buttons)
-                                .wrap(true)
-                                .align(AlignSpec::Center)
-                                .min_width(LengthSpec::Px(0.0)),
-                        )
-                        .children((
-                            widget(PathText::new(""))
-                                .value(move || {
-                                    let raw = settings.lilia_home_path().get();
-                                    if raw.trim().is_empty() {
-                                        Arc::<str>::from("默认数据目录")
+    let keyring_card = settings_group(
+        Some(String::from("系统钥匙串健康诊断")),
+        vec![group_row_on_line(
+            settings_row("凭据存储健康状态")
+                .hint("用于安全存储模型服务密钥与 MCP 认证令牌")
+                .stacked(true)
+                .control(
+                    widget(
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        when(
+                            move || !settings.keyring_checked().get(),
+                            || {
+                                callout(
+                                    tabler::INFO_CIRCLE,
+                                    StatusTone::Info,
+                                    "尚未完成系统钥匙串探测，可点击下方按钮检测。",
+                                )
+                                .quiet()
+                            },
+                        ),
+                        when(
+                            move || {
+                                settings.keyring_checked().get()
+                                    && settings.keyring_available().get()
+                            },
+                            move || {
+                                callout(tabler::SHIELD_CHECK, StatusTone::Success, move || {
+                                    let backend = settings.keyring_backend().get();
+                                    if backend.is_empty() {
+                                        String::from("系统钥匙串工作正常")
                                     } else {
-                                        Arc::<str>::from(display_path(&raw, false))
+                                        format!("系统钥匙串工作正常（后端：{backend}）")
                                     }
                                 })
-                                .flex_shrink(1.0)
-                                .min_width(LengthSpec::Px(0.0)),
-                            widget(Stack::spacer()),
+                                .quiet()
+                            },
+                        ),
+                        when(
+                            move || {
+                                settings.keyring_checked().get()
+                                    && !settings.keyring_available().get()
+                            },
+                            move || {
+                                callout(tabler::ALERT_TRIANGLE, StatusTone::Warning, move || {
+                                    let backend = settings.keyring_backend().get();
+                                    let err = settings.keyring_error().get();
+                                    if err.is_empty() {
+                                        format!("系统钥匙串不可用（{backend}）")
+                                    } else {
+                                        format!("系统钥匙串不可用（{backend}）：{err}")
+                                    }
+                                })
+                                .quiet()
+                            },
+                        ),
+                        widget(settings_footer_bar()).children(
                             bind_target(
-                                widget(
-                                    Button::new("打开数据目录")
-                                        .kind(ButtonKind::Subtle)
-                                        .size(ControlSize::Small)
-                                        .icon(tabler::FOLDER_OPEN),
-                                )
-                                .on_cx(|_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        SettingsMsg::OpenLiliaHomeDir,
-                                    ));
-                                }),
-                                target_ids::SETTINGS_ABOUT_OPEN_HOME,
-                            ),
-                        )),
-                    ),
-            ),
-        ],
-    );
-
-    let system_card = settings_group(
-        Some(String::from("系统集成、更新与凭据诊断")),
-        vec![
-            group_row_on_line(
-                settings_row("开机自动启动")
-                    .hint("登录系统后自动在后台启动 LiliaCode")
-                    .error(move || {
-                        let err = settings.autostart_error().get();
-                        (!err.trim().is_empty()).then(|| Arc::from(err))
-                    })
-                    .control(bind_target(
-                        switch("")
-                            .checked(move || settings.autostart_enabled().get())
-                            .on_cx(move |_, ev: &ToggleChanged, cx| {
-                                if ev.checked != settings.autostart_enabled().get_untracked() {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        SettingsMsg::ToggleAutostart(ev.checked),
-                                    ));
-                                }
-                            }),
-                        target_ids::SETTINGS_SYSTEM_AUTOSTART,
-                    )),
-            ),
-            group_row_on_line(
-                settings_row("应用更新")
-                    .hint(move || {
-                        let msg = if settings.update_checking().get() {
-                            String::from("正在向 GitHub Releases 查询最新版本...")
-                        } else if !settings.update_error().get().trim().is_empty() {
-                            format!("更新检查失败：{}", settings.update_error().get())
-                        } else if settings.update_checked().get() {
-                            if settings.update_available().get() {
-                                format!(
-                                    "发现新版本 v{}（当前 v{}）",
-                                    settings.update_latest_version().get(),
-                                    env!("CARGO_PKG_VERSION")
-                                )
-                            } else {
-                                format!("当前已是最新版本 v{}", env!("CARGO_PKG_VERSION"))
-                            }
-                        } else {
-                            format!("当前版本 v{}，点击检查是否有新版本", env!("CARGO_PKG_VERSION"))
-                        };
-                        Some(Arc::from(msg))
-                    })
-                    .stacked(true)
-                    .control(
-                        widget(
-                            Stack::bar(0.0)
-                                .gap_step(SpacingRole::Buttons)
-                                .wrap(true)
-                                .align(AlignSpec::Center)
-                                .min_width(LengthSpec::Px(0.0)),
-                        )
-                        .children((
-                            status_badge(move || {
-                                if settings.update_checking().get() {
-                                    Arc::from("检查中...")
-                                } else if !settings.update_error().get().trim().is_empty() {
-                                    Arc::from("检查失败")
-                                } else if settings.update_checked().get()
-                                    && settings.update_available().get()
-                                {
-                                    Arc::from(format!(
-                                        "新版本 v{}",
-                                        settings.update_latest_version().get()
-                                    ))
-                                } else if settings.update_checked().get() {
-                                    Arc::from("已是最新")
-                                } else {
-                                    Arc::from(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                }
-                            })
-                            .tone(move || {
-                                if settings.update_checking().get() {
-                                    StatusTone::Info
-                                } else if !settings.update_error().get().trim().is_empty() {
-                                    StatusTone::Warning
-                                } else if settings.update_checked().get()
-                                    && settings.update_available().get()
-                                {
-                                    StatusTone::Info
-                                } else if settings.update_checked().get() {
-                                    StatusTone::Success
-                                } else {
-                                    StatusTone::Neutral
-                                }
-                            })
-                            .compact(true),
-                            widget(Stack::spacer()),
-                            bind_target(
-                                subtle_small_button("检查更新"),
-                                target_ids::SETTINGS_SYSTEM_CHECK_UPDATES,
-                            )
-                            .disabled(move || settings.update_checking().get())
-                            .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    SettingsMsg::CheckForUpdates,
-                                ));
-                            }),
-                            when(
-                                move || {
-                                    settings.update_available().get()
-                                        && !settings.update_release_url().get().trim().is_empty()
-                                },
-                                move || {
-                                    bind_target(
-                                        primary_small_button("前往下载"),
-                                        target_ids::SETTINGS_SYSTEM_OPEN_RELEASE,
-                                    )
-                                    .on_cx(move |_, _: &Activate, cx| {
-                                        let url = settings.update_release_url().get_untracked();
-                                        cx.dispatch_program_all(
-                                            crate::messages::DesktopMessage::from(
-                                                SettingsMsg::OpenUpdateReleaseUrl(url),
-                                            ),
-                                        );
-                                    })
-                                },
-                            ),
-                        )),
-                    ),
-            ),
-            group_row_on_line(
-                settings_row("系统钥匙串健康诊断")
-                    .hint("用于安全存储模型服务密钥与 MCP 认证令牌")
-                    .stacked(true)
-                    .control(
-                        widget(
-                            Stack::column(0.0)
-                                .gap_step(SpacingStep::Xs)
-                                .min_width(LengthSpec::Px(0.0)),
-                        )
-                        .children((
-                            when(
-                                move || !settings.keyring_checked().get(),
-                                || {
-                                    callout(
-                                        tabler::INFO_CIRCLE,
-                                        StatusTone::Info,
-                                        "尚未完成系统钥匙串探测，可点击下方按钮检测。",
-                                    )
-                                    .quiet()
-                                },
-                            ),
-                            when(
-                                move || {
-                                    settings.keyring_checked().get()
-                                        && settings.keyring_available().get()
-                                },
-                                move || {
-                                    callout(tabler::SHIELD_CHECK, StatusTone::Success, move || {
-                                        let backend = settings.keyring_backend().get();
-                                        if backend.is_empty() {
-                                            String::from("系统钥匙串工作正常")
-                                        } else {
-                                            format!("系统钥匙串工作正常（后端：{backend}）")
-                                        }
-                                    })
-                                    .quiet()
-                                },
-                            ),
-                            when(
-                                move || {
-                                    settings.keyring_checked().get()
-                                        && !settings.keyring_available().get()
-                                },
-                                move || {
-                                    callout(tabler::ALERT_TRIANGLE, StatusTone::Warning, move || {
-                                        let backend = settings.keyring_backend().get();
-                                        let err = settings.keyring_error().get();
-                                        if err.is_empty() {
-                                            format!("系统钥匙串不可用（{backend}）")
-                                        } else {
-                                            format!("系统钥匙串不可用（{backend}）：{err}")
-                                        }
-                                    })
-                                    .quiet()
-                                },
-                            ),
-                            widget(settings_footer_bar()).children(bind_target(
                                 subtle_small_button("重新检测钥匙串"),
                                 target_ids::SETTINGS_SYSTEM_REFRESH_KEYRING,
                             )
@@ -1015,18 +841,17 @@ pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoVie
                                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                     SettingsMsg::RefreshKeyringStatus,
                                 ));
-                            })),
-                        )),
-                    ),
-            ),
-        ],
+                            }),
+                        ),
+                    )),
+                ),
+        )],
     );
 
     widget(settings_section_column()).children((
-        about_card,
-        system_card,
         cache_card,
         runtime_card,
+        keyring_card,
         scopes_section,
         capabilities_card,
     ))

@@ -9,7 +9,7 @@ use nana_ui::runtime::view::{
     status_badge, text_input, tree_view, use_context, when, widget,
 };
 use nana_ui::runtime::{
-    AccessibilityRole, ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Card, CodeEditing,
+    AccessibilityRole, ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Chip, CodeEditing,
     ContentFit, ControlSize, Entity, FileTab, FileTabEvent, FindReplaceBar, FindReplaceEvent,
     HighlightRequest, IconButton, LengthSpec, ListItem, ListItemRole, OverflowSpec, PathText,
     PopoverPlacement, ScrollAxes, ScrollView, SegmentedOptionChosen, SelectionGesture,
@@ -20,16 +20,18 @@ use nana_ui::runtime::{
     replace_all_matches,
 };
 use nana_ui::theme::{
-    HAIRLINE, RadiusTier, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
+    HAIRLINE, RadiusTier, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
+    space,
 };
-use nana_ui::{ButtonKind, CardKind, KeyInput, KeyState, SplitAxis};
+use nana_ui::{ButtonKind, KeyInput, KeyState, SplitAxis};
 
 use crate::messages::{CodingMsg, DesktopMessage, PendingConfirmAction, ShellMsg};
-use crate::panels::vertical_fill_scroll;
+use crate::panels::surface_item_card;
 use crate::store::{
-    LspDiagnosticRow, LspDiagnosticRowStoreFields, LspLocationRowStoreFields, OpenFileTabStoreFields,
-    ShellStoreStoreFields, ToolsStoreStoreFields, WORKSPACE_SEARCH_PAGE_SIZE, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkspaceFileEntryRow, WorkspaceSearchHitRowStoreFields,
+    LspDiagnosticRow, LspDiagnosticRowStoreFields, LspLocationRowStoreFields,
+    OpenFileTabStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields,
+    WORKSPACE_SEARCH_PAGE_SIZE, WorkbenchStore, WorkbenchStoreStoreFields, WorkspaceFileEntryRow,
+    WorkspaceSearchHitRowStoreFields,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 use crate::view::DesktopDispatcher;
@@ -37,7 +39,6 @@ use crate::view::DesktopDispatcher;
 const WIDE_FILES_THRESHOLD_PX: u32 = 520;
 const WIDE_TREE_WIDTH_PX: f32 = 224.0;
 const COMPACT_TREE_HEIGHT_PX: f32 = 210.0;
-const EDITOR_MIN_HEIGHT_PX: f32 = 220.0;
 
 pub fn language_for_path(path: &str) -> Option<&'static str> {
     let ext = path.rsplit('.').next()?.to_ascii_lowercase();
@@ -91,12 +92,6 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
             })
             .flex_shrink(1.0)
             .min_width(LengthSpec::Px(0.0)),
-        status_badge(move || {
-            let count = tools.workspace_files().len();
-            Arc::from(format!("{count} 项"))
-        })
-        .tone(StatusTone::Neutral)
-        .compact(true),
         widget(Stack::spacer()),
         bind_target(
             widget(
@@ -465,7 +460,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 let tree_content = widget(
                     Stack::column(0.0)
                         .width(LengthSpec::Fill)
-                        .padding_step(SpacingStep::Xl, SpacingStep::Sm)
+                        .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
                         .min_width(LengthSpec::Px(0.0)),
                 )
                 .children((
@@ -507,14 +502,15 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 .children((
                     filter_header,
                     divider(),
-                    widget(vertical_fill_scroll("工作区文件树")).children(tree_content),
+                    widget(ScrollView::fill(ScrollAxes::Vertical).label("工作区文件树"))
+                        .children(tree_content),
                 ))
             };
 
             let editor_el = build_file_editor(store);
             let sidebar_mode_bar = widget(
                 Stack::bar(0.0)
-                    .padding_step(SpacingStep::Lg, SpacingStep::Xs)
+                    .padding_step(SpacingStep::Xxxl, SpacingStep::Xs)
                     .align(AlignSpec::Center)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -610,7 +606,7 @@ fn build_workspace_content_search_pane(
     let search_bar = widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Xs)
-            .padding_step(SpacingStep::Lg, SpacingStep::Sm)
+            .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -682,14 +678,8 @@ fn build_workspace_content_search_pane(
         )
         .children((
             bind_target(
-                widget(Button::new("Aa 区分大小写").size(ControlSize::Small))
-                    .bind(move |btn| {
-                        btn.kind = if tools.workspace_search_case_sensitive().get() {
-                            ButtonKind::Primary
-                        } else {
-                            ButtonKind::Subtle
-                        };
-                    })
+                widget(Chip::new("Aa 区分大小写").size(ControlSize::Small))
+                    .selected(move || tools.workspace_search_case_sensitive().get())
                     .on_cx(|_, _: &Activate, cx| {
                         cx.dispatch_program_all(DesktopMessage::from(
                             CodingMsg::ToggleWorkspaceSearchCaseSensitive,
@@ -698,14 +688,8 @@ fn build_workspace_content_search_pane(
                 target_ids::FILES_SEARCH_CASE_TOGGLE,
             ),
             bind_target(
-                widget(Button::new(".* 正则").size(ControlSize::Small))
-                    .bind(move |btn| {
-                        btn.kind = if tools.workspace_search_use_regex().get() {
-                            ButtonKind::Primary
-                        } else {
-                            ButtonKind::Subtle
-                        };
-                    })
+                widget(Chip::new(".* 正则").size(ControlSize::Small))
+                    .selected(move || tools.workspace_search_use_regex().get())
                     .on_cx(|_, _: &Activate, cx| {
                         cx.dispatch_program_all(DesktopMessage::from(
                             CodingMsg::ToggleWorkspaceSearchUseRegex,
@@ -720,26 +704,24 @@ fn build_workspace_content_search_pane(
                         layout.allow_shrink = true;
                     }),
             )
-            .children(
-                bind_target(
-                    text_input()
-                        .label("文件通配符过滤")
-                        .placeholder("路径过滤（如 *.rs）")
-                        .model(tools.workspace_search_file_glob())
-                        .on_cx(move |_, _: &TextSubmitted, cx| {
-                            let q = query_sig.get_untracked().trim().to_owned();
-                            if !q.is_empty() {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    CodingMsg::SearchWorkspaceContent {
-                                        query: q,
-                                        offset: 0,
-                                    },
-                                ));
-                            }
-                        }),
-                    target_ids::FILES_SEARCH_GLOB_INPUT,
-                ),
-            ),
+            .children(bind_target(
+                text_input()
+                    .label("文件通配符过滤")
+                    .placeholder("路径过滤（如 *.rs）")
+                    .model(tools.workspace_search_file_glob())
+                    .on_cx(move |_, _: &TextSubmitted, cx| {
+                        let q = query_sig.get_untracked().trim().to_owned();
+                        if !q.is_empty() {
+                            cx.dispatch_program_all(DesktopMessage::from(
+                                CodingMsg::SearchWorkspaceContent {
+                                    query: q,
+                                    offset: 0,
+                                },
+                            ));
+                        }
+                    }),
+                target_ids::FILES_SEARCH_GLOB_INPUT,
+            )),
         )),
         when(
             move || tools.workspace_search_loading().get(),
@@ -956,7 +938,8 @@ fn build_workspace_content_search_pane(
     .children((
         search_bar,
         divider(),
-        widget(vertical_fill_scroll("工作区内容搜索结果")).children(hits_body),
+        widget(ScrollView::fill(ScrollAxes::Vertical).label("工作区内容搜索结果"))
+            .children(hits_body),
         pagination_bar,
     ))
 }
@@ -1069,31 +1052,31 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                         let target_id = target_ids::files_tab_target_id(&tab_path);
                         bind_target_dynamic(
                             widget(FileTab::new(base_name.clone()).close_label("关闭标签"))
-                            .bind(move |ft| {
-                                let dirty = tab.dirty().get();
-                                let conflict = tab.conflict_detected().get();
-                                let mut label = base_name.clone();
-                                if dirty {
-                                    label.push_str(" *");
-                                }
-                                if conflict {
-                                    label.push_str(" !");
-                                }
-                                ft.label = Arc::from(label);
-                                ft.selected = tools.selected_file_path().get() == active_check;
-                            })
-                            .on_cx(move |_, event: &FileTabEvent, cx| match event {
-                                FileTabEvent::Activate => {
-                                    cx.dispatch_program_all(DesktopMessage::from(
-                                        CodingMsg::ActivateWorkspaceTab(activate_path.clone()),
-                                    ));
-                                }
-                                FileTabEvent::Close => {
-                                    cx.dispatch_program_all(DesktopMessage::from(
-                                        CodingMsg::CloseWorkspaceTab(close_path.clone()),
-                                    ));
-                                }
-                            }),
+                                .bind(move |ft| {
+                                    let dirty = tab.dirty().get();
+                                    let conflict = tab.conflict_detected().get();
+                                    let mut label = base_name.clone();
+                                    if dirty {
+                                        label.push_str(" *");
+                                    }
+                                    if conflict {
+                                        label.push_str(" !");
+                                    }
+                                    ft.label = Arc::from(label);
+                                    ft.selected = tools.selected_file_path().get() == active_check;
+                                })
+                                .on_cx(move |_, event: &FileTabEvent, cx| match event {
+                                    FileTabEvent::Activate => {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            CodingMsg::ActivateWorkspaceTab(activate_path.clone()),
+                                        ));
+                                    }
+                                    FileTabEvent::Close => {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            CodingMsg::CloseWorkspaceTab(close_path.clone()),
+                                        ));
+                                    }
+                                }),
                             target_id,
                         )
                     })
@@ -1113,76 +1096,70 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
             let pending_path = tools.pending_close_dirty_tab().get();
             let save_path = pending_path.clone();
             let discard_path = pending_path.clone();
-            let mut card = Card::new()
-                .kind(CardKind::Outlined)
-                .border(SemanticColorRole::Warning)
-                .radius(RadiusTier::Md);
-            card.style = card.style.clone().padding_step(SpacingStep::Md, SpacingStep::Sm);
-            card.style.layout_mut().width = Some(LengthSpec::Fill);
-            widget(card).children(
-                widget(
-                    Stack::bar(0.0)
-                        .gap_step(SpacingStep::Xs)
-                        .wrap(true)
-                        .align(AlignSpec::Center),
-                )
-                .children((
+            let actions = widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingRole::Buttons)
+                    .align(AlignSpec::Center),
+            )
+            .children((
+                bind_target(
                     widget(
-                        Text::new(format!(
-                            "文件 {} 有未保存的修改：",
-                            display_path(&pending_path, false)
-                        ))
-                        .role(TypeRole::Hint)
-                        .weight(TextWeight::Medium)
-                        .color(SemanticColorRole::Warning),
-                    ),
-                    widget(Stack::spacer()),
-                    bind_target(
-                        widget(
-                            Button::new("保存并关闭")
-                                .kind(ButtonKind::Primary)
-                                .size(ControlSize::Small),
-                        )
-                        .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::from(
-                                CodingMsg::ConfirmCloseDirtyTab {
-                                    path: save_path.clone(),
-                                    save: true,
-                                },
-                            ));
-                        }),
-                        target_ids::FILES_DIRTY_TAB_SAVE,
-                    ),
-                    bind_target(
-                        widget(
-                            Button::new("放弃更改")
-                                .kind(ButtonKind::Subtle)
-                                .size(ControlSize::Small),
-                        )
-                        .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::from(
-                                CodingMsg::ConfirmCloseDirtyTab {
-                                    path: discard_path.clone(),
-                                    save: false,
-                                },
-                            ));
-                        }),
-                        target_ids::FILES_DIRTY_TAB_DISCARD,
-                    ),
-                    bind_target(
-                        widget(
-                            Button::new("取消")
-                                .kind(ButtonKind::Text)
-                                .size(ControlSize::Small),
-                        )
-                        .on_cx(|_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::from(
-                                CodingMsg::CancelCloseDirtyTab,
-                            ));
-                        }),
-                        target_ids::FILES_DIRTY_TAB_CANCEL,
-                    ),
-                )),
+                        Button::new("取消")
+                            .kind(ButtonKind::Text)
+                            .size(ControlSize::Small),
+                    )
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::from(
+                            CodingMsg::CancelCloseDirtyTab,
+                        ));
+                    }),
+                    target_ids::FILES_DIRTY_TAB_CANCEL,
+                ),
+                bind_target(
+                    widget(
+                        Button::new("放弃更改")
+                            .kind(ButtonKind::Subtle)
+                            .size(ControlSize::Small),
+                    )
+                    .on_cx(move |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::from(
+                            CodingMsg::ConfirmCloseDirtyTab {
+                                path: discard_path.clone(),
+                                save: false,
+                            },
+                        ));
+                    }),
+                    target_ids::FILES_DIRTY_TAB_DISCARD,
+                ),
+                bind_target(
+                    widget(
+                        Button::new("保存并关闭")
+                            .kind(ButtonKind::Primary)
+                            .size(ControlSize::Small),
+                    )
+                    .on_cx(move |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::from(
+                            CodingMsg::ConfirmCloseDirtyTab {
+                                path: save_path.clone(),
+                                save: true,
+                            },
+                        ));
+                    }),
+                    target_ids::FILES_DIRTY_TAB_SAVE,
+                ),
+            ));
+            widget(
+                Stack::row(0.0)
+                    .padding_step(SpacingStep::Xxxl, SpacingStep::Xs)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children(
+                callout(
+                    tabler::ALERT_TRIANGLE,
+                    StatusTone::Warning,
+                    format!("文件 {} 有未保存的修改", display_path(&pending_path, false)),
+                )
+                .actions(actions),
             )
         },
     );
@@ -1193,65 +1170,57 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
             let active = tools.selected_file_path().get();
             let reload_path = active.clone();
             let overwrite_path = active;
-            let mut card = Card::new()
-                .kind(CardKind::Outlined)
-                .border(SemanticColorRole::Warning)
-                .radius(RadiusTier::Md);
-            card.style = card.style.clone().padding_step(SpacingStep::Md, SpacingStep::Sm);
-            card.style.layout_mut().width = Some(LengthSpec::Fill);
-            widget(card).children(
-                widget(
-                    Stack::bar(0.0)
-                        .gap_step(SpacingStep::Xs)
-                        .wrap(true)
-                        .align(AlignSpec::Center),
+            let actions = widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingRole::Buttons)
+                    .align(AlignSpec::Center),
+            )
+            .children((
+                bind_target(
+                    widget(
+                        Button::new("加载最新")
+                            .kind(ButtonKind::Subtle)
+                            .size(ControlSize::Small),
+                    )
+                    .on_cx(move |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::from(
+                            CodingMsg::ResolveWorkspaceFileConflict {
+                                path: reload_path.clone(),
+                                overwrite: false,
+                            },
+                        ));
+                    }),
+                    target_ids::FILES_CONFLICT_RELOAD,
+                ),
+                bind_target(
+                    widget(
+                        Button::new("保留并覆盖")
+                            .kind(ButtonKind::Primary)
+                            .size(ControlSize::Small),
+                    )
+                    .on_cx(move |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::from(
+                            CodingMsg::ResolveWorkspaceFileConflict {
+                                path: overwrite_path.clone(),
+                                overwrite: true,
+                            },
+                        ));
+                    }),
+                    target_ids::FILES_CONFLICT_OVERWRITE,
+                ),
+            ));
+            widget(
+                Stack::row(0.0)
+                    .padding_step(SpacingStep::Xxxl, SpacingStep::Xs)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children(
+                callout(
+                    tabler::ALERT_TRIANGLE,
+                    StatusTone::Warning,
+                    "磁盘文件已更新：外部修改与当前未保存草稿存在差异",
                 )
-                .children((
-                    widget(
-                        Text::new("磁盘文件已更新：")
-                            .role(TypeRole::Hint)
-                            .weight(TextWeight::Semibold)
-                            .color(SemanticColorRole::Warning),
-                    ),
-                    widget(
-                        Text::new("外部修改与当前未保存草稿存在差异")
-                            .role(TypeRole::Hint)
-                            .color(SemanticColorRole::Muted),
-                    ),
-                    widget(Stack::spacer()),
-                    bind_target(
-                        widget(
-                            Button::new("加载最新")
-                                .kind(ButtonKind::Subtle)
-                                .size(ControlSize::Small),
-                        )
-                        .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::from(
-                                CodingMsg::ResolveWorkspaceFileConflict {
-                                    path: reload_path.clone(),
-                                    overwrite: false,
-                                },
-                            ));
-                        }),
-                        target_ids::FILES_CONFLICT_RELOAD,
-                    ),
-                    bind_target(
-                        widget(
-                            Button::new("保留并覆盖")
-                                .kind(ButtonKind::Primary)
-                                .size(ControlSize::Small),
-                        )
-                        .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::from(
-                                CodingMsg::ResolveWorkspaceFileConflict {
-                                    path: overwrite_path.clone(),
-                                    overwrite: true,
-                                },
-                            ));
-                        }),
-                        target_ids::FILES_CONFLICT_OVERWRITE,
-                    ),
-                )),
+                .actions(actions),
             )
         },
     );
@@ -1369,8 +1338,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                     .children((
                         bind_target(
                             widget(
-                                ActionMenuItem::new("转到定义 (F12)")
-                                    .leading(tabler::ARROW_RIGHT),
+                                ActionMenuItem::new("转到定义 (F12)").leading(tabler::ARROW_RIGHT),
                             )
                             .on_cx(move |_, _: &Activate, cx| {
                                 cx.dispatch_program_all(DesktopMessage::from(
@@ -1383,36 +1351,40 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                             target_ids::FILES_LSP_DEFINITION,
                         ),
                         bind_target(
-                            widget(ActionMenuItem::new("类型悬停信息").leading(tabler::INFO_CIRCLE))
-                                .on_cx(move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(DesktopMessage::from(
-                                        CodingMsg::LspHover {
-                                            path: lsp_hover_path.clone(),
-                                            cursor: None,
-                                        },
-                                    ));
-                                }),
+                            widget(
+                                ActionMenuItem::new("类型悬停信息").leading(tabler::INFO_CIRCLE),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    CodingMsg::LspHover {
+                                        path: lsp_hover_path.clone(),
+                                        cursor: None,
+                                    },
+                                ));
+                            }),
                             target_ids::FILES_LSP_HOVER,
                         ),
                         bind_target(
-                            widget(ActionMenuItem::new("查找引用").leading(tabler::SEARCH))
-                                .on_cx(move |_, _: &Activate, cx| {
+                            widget(ActionMenuItem::new("查找引用").leading(tabler::SEARCH)).on_cx(
+                                move |_, _: &Activate, cx| {
                                     cx.dispatch_program_all(DesktopMessage::from(
                                         CodingMsg::LspFindReferences {
                                             path: lsp_refs_path.clone(),
                                             cursor: None,
                                         },
                                     ));
-                                }),
+                                },
+                            ),
                             target_ids::FILES_LSP_REFERENCES,
                         ),
                         bind_target(
-                            widget(ActionMenuItem::new("刷新诊断").leading(tabler::REFRESH))
-                                .on_cx(move |_, _: &Activate, cx| {
+                            widget(ActionMenuItem::new("刷新诊断").leading(tabler::REFRESH)).on_cx(
+                                move |_, _: &Activate, cx| {
                                     cx.dispatch_program_all(DesktopMessage::from(
                                         CodingMsg::LspRefreshDiagnostics(lsp_diag_path.clone()),
                                     ));
-                                }),
+                                },
+                            ),
                             target_ids::FILES_LSP_REFRESH_DIAGS,
                         ),
                     ))
@@ -1536,7 +1508,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                             .width(LengthSpec::Fill)
                             .height(LengthSpec::Fill)
                             .min_width(LengthSpec::Px(0.0))
-                            .min_height(LengthSpec::Px(EDITOR_MIN_HEIGHT_PX)),
+                            .min_height(LengthSpec::Px(space::XXXL * 14.0)),
                             target_ids::FILES_IMAGE_PREVIEW,
                         )
                     },
@@ -1553,7 +1525,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                 widget(
                     Stack::fill_column(0.0)
                         .gap_step(SpacingStep::Sm)
-                        .padding_step(SpacingStep::Xl, SpacingStep::Lg)
+                        .padding_step(SpacingStep::Xxxl, SpacingStep::Lg)
                         .min_width(LengthSpec::Px(0.0))
                         .min_height(LengthSpec::Px(0.0)),
                 )
@@ -1561,10 +1533,10 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                     widget(
                         Stack::fill_column(0.0)
                             .surface(SemanticColorRole::Subtle)
-                            .border(SemanticColorRole::Border, HAIRLINE)
-                            .radius(RadiusTier::Md)
+                            .border(SemanticColorRole::BorderSoft, HAIRLINE)
+                            .radius(RadiusTier::Lg)
                             .min_width(LengthSpec::Px(0.0))
-                            .min_height(LengthSpec::Px(EDITOR_MIN_HEIGHT_PX))
+                            .min_height(LengthSpec::Px(space::XXXL * 14.0))
                             .with_layout(|layout| {
                                 layout.overflow_x = OverflowSpec::Hidden;
                                 layout.overflow_y = OverflowSpec::Hidden;
@@ -1595,7 +1567,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                     layout.width = Some(LengthSpec::Fill);
                     layout.height = Some(LengthSpec::Fill);
                     layout.min_width = Some(LengthSpec::Px(0.0));
-                    layout.min_height = Some(LengthSpec::Px(EDITOR_MIN_HEIGHT_PX));
+                    layout.min_height = Some(LengthSpec::Px(space::XXXL * 14.0));
                     layout.flex_grow = Some(1.0);
                     layout.flex_shrink = Some(1.0);
                     layout.text_ext.font_family = Some(String::from("monospace"));
@@ -1622,7 +1594,8 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                                 Arc::from("")
                             } else {
                                 let count = tools.selected_file_content().with(|content| {
-                                    find_matches(content, &query, TextSearchOptions::default()).len()
+                                    find_matches(content, &query, TextSearchOptions::default())
+                                        .len()
                                 });
                                 if count == 0 {
                                     Arc::from("无匹配")
@@ -1659,7 +1632,8 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                                 }
                                 let forward = matches!(event, FindReplaceEvent::Next);
                                 let count = tools.selected_file_content().with(|content| {
-                                    find_matches(content, &query, TextSearchOptions::default()).len()
+                                    find_matches(content, &query, TextSearchOptions::default())
+                                        .len()
                                 });
                                 if count == 0 {
                                     return;
@@ -1865,7 +1839,8 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                             EditorJumpTarget::LineCol {
                                 line, character, ..
                             } => {
-                                let (offset, len) = lsp_position_to_byte_span(text, line, character);
+                                let (offset, len) =
+                                    lsp_position_to_byte_span(text, line, character);
                                 Some(TextSelection::new(offset, offset.saturating_add(len)))
                             }
                         };
@@ -1962,177 +1937,155 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                 let hover_bar = when(
                     move || !tools.lsp_hover_contents().get().trim().is_empty(),
                     move || {
-                        let mut card = Card::new()
-                            .kind(CardKind::Outlined)
-                            .border(SemanticColorRole::Border)
-                            .radius(RadiusTier::Md);
-                        card.style = card.style.clone().padding_step(SpacingStep::Md, SpacingStep::Sm);
-                        card.style.layout_mut().width = Some(LengthSpec::Fill);
-                        widget(card).children(
-                            widget(Stack::column(0.0).gap_step(SpacingStep::Xxs).width(LengthSpec::Fill))
-                                .children((
-                                    widget(
-                                        Stack::bar(0.0)
-                                            .gap_step(SpacingStep::Xs)
-                                            .align(AlignSpec::Center)
-                                            .min_width(LengthSpec::Px(0.0)),
-                                    )
-                                    .children((
-                                        widget(
-                                            Text::new("")
-                                                .role(TypeRole::Hint)
-                                                .weight(TextWeight::Semibold)
-                                                .color(SemanticColorRole::Accent)
-                                                .truncating(),
-                                        )
-                                        .flex_shrink(1.0)
-                                        .min_width(LengthSpec::Px(0.0))
-                                        .value(move || {
-                                            format!("符号说明 · {}", tools.lsp_hover_location().get())
-                                        }),
-                                        widget(Stack::spacer()),
-                                        widget(
-                                            IconButton::tool(tabler::X, "关闭悬停说明")
-                                                .kind(ButtonKind::Text),
-                                        )
-                                        .on_cx(|_, _: &Activate, cx| {
-                                            cx.dispatch_program_all(DesktopMessage::from(
-                                                CodingMsg::ClearLspHover,
-                                            ));
-                                        }),
-                                    )),
-                                    widget(
-                                        ScrollView::new(ScrollAxes::Vertical)
-                                            .label("悬停文档内容")
-                                            .with_layout(|layout| {
-                                                layout.width = Some(LengthSpec::Fill);
-                                                layout.theme.max_height = Some(
-                                                    ThemeExpr::from(ThemeToken::Control(
-                                                        ControlSize::Large,
-                                                    ))
-                                                    .scaled(5.0),
-                                                );
-                                            }),
-                                    )
-                                    .children(
-                                        widget(
-                                            Text::new("")
-                                                .role(TypeRole::Meta)
-                                                .color(SemanticColorRole::Text)
-                                                .width(LengthSpec::Fill),
-                                        )
-                                        .value(move || tools.lsp_hover_contents().get()),
-                                    ),
-                                )),
-                        )
+                        widget(surface_item_card(SpacingStep::Xxs)).children((
+                            widget(
+                                Stack::bar(0.0)
+                                    .gap_step(SpacingStep::Xs)
+                                    .align(AlignSpec::Center)
+                                    .min_width(LengthSpec::Px(0.0)),
+                            )
+                            .children((
+                                widget(
+                                    Text::new("")
+                                        .role(TypeRole::Hint)
+                                        .weight(TextWeight::Semibold)
+                                        .color(SemanticColorRole::Accent)
+                                        .truncating(),
+                                )
+                                .flex_shrink(1.0)
+                                .min_width(LengthSpec::Px(0.0))
+                                .value(move || {
+                                    format!("符号说明 · {}", tools.lsp_hover_location().get())
+                                }),
+                                widget(Stack::spacer()),
+                                widget(
+                                    IconButton::tool(tabler::X, "关闭悬停说明")
+                                        .kind(ButtonKind::Text),
+                                )
+                                .on_cx(|_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        CodingMsg::ClearLspHover,
+                                    ));
+                                }),
+                            )),
+                            widget(
+                                ScrollView::new(ScrollAxes::Vertical)
+                                    .label("悬停文档内容")
+                                    .with_layout(|layout| {
+                                        layout.width = Some(LengthSpec::Fill);
+                                        layout.theme.max_height = Some(
+                                            ThemeExpr::from(ThemeToken::Control(
+                                                ControlSize::Large,
+                                            ))
+                                            .scaled(5.0),
+                                        );
+                                    }),
+                            )
+                            .children(
+                                widget(
+                                    Text::new("")
+                                        .role(TypeRole::Meta)
+                                        .color(SemanticColorRole::Text)
+                                        .width(LengthSpec::Fill),
+                                )
+                                .value(move || tools.lsp_hover_contents().get()),
+                            ),
+                        ))
                     },
                 );
 
                 let refs_section = when(
                     move || !tools.lsp_references().is_empty(),
                     move || {
-                        let mut card = Card::new()
-                            .kind(CardKind::Outlined)
-                            .border(SemanticColorRole::Border)
-                            .radius(RadiusTier::Md);
-                        card.style = card.style.clone().padding_step(SpacingStep::Md, SpacingStep::Sm);
-                        card.style.layout_mut().width = Some(LengthSpec::Fill);
-                        widget(card).children(
-                            widget(Stack::column(0.0).gap_step(SpacingStep::Xs).width(LengthSpec::Fill))
-                                .children((
-                                    widget(
-                                        Stack::bar(0.0)
-                                            .gap_step(SpacingStep::Xs)
-                                            .align(AlignSpec::Center)
-                                            .min_width(LengthSpec::Px(0.0)),
-                                    )
-                                    .children((
-                                        widget(
-                                            Text::new("")
-                                                .role(TypeRole::Hint)
-                                                .weight(TextWeight::Semibold)
-                                                .color(SemanticColorRole::Text)
-                                                .truncating(),
+                        widget(surface_item_card(SpacingStep::Xs)).children((
+                            widget(
+                                Stack::bar(0.0)
+                                    .gap_step(SpacingStep::Xs)
+                                    .align(AlignSpec::Center)
+                                    .min_width(LengthSpec::Px(0.0)),
+                            )
+                            .children((
+                                widget(
+                                    Text::new("")
+                                        .role(TypeRole::Hint)
+                                        .weight(TextWeight::Semibold)
+                                        .color(SemanticColorRole::Text)
+                                        .truncating(),
+                                )
+                                .flex_shrink(1.0)
+                                .min_width(LengthSpec::Px(0.0))
+                                .value(move || tools.lsp_references_query().get()),
+                                widget(Stack::spacer()),
+                                widget(
+                                    IconButton::tool(tabler::X, "关闭引用列表")
+                                        .kind(ButtonKind::Text),
+                                )
+                                .on_cx(|_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        CodingMsg::ClearLspReferences,
+                                    ));
+                                }),
+                            )),
+                            widget(
+                                ScrollView::new(ScrollAxes::Vertical)
+                                    .label("符号引用列表")
+                                    .with_layout(|layout| {
+                                        layout.width = Some(LengthSpec::Fill);
+                                        layout.theme.max_height = Some(
+                                            ThemeExpr::from(ThemeToken::Control(
+                                                ControlSize::Large,
+                                            ))
+                                            .scaled(4.0),
+                                        );
+                                    }),
+                            )
+                            .children(
+                                tools
+                                    .lsp_references()
+                                    .keyed(|loc| {
+                                        format!("{}:{}:{}", loc.path, loc.line, loc.character)
+                                    })
+                                    .each(move |loc| {
+                                        let path = loc.path().get_untracked();
+                                        let line = loc.line().get_untracked();
+                                        let character = loc.character().get_untracked();
+                                        let preview = loc.preview().get_untracked();
+                                        let tid = format!(
+                                            "{}{preview}",
+                                            target_ids::FILES_LSP_REF_PREFIX
+                                        );
+                                        bind_target_dynamic(
+                                            widget(
+                                                ListItem::new(preview)
+                                                    .role(ListItemRole::Button)
+                                                    .size(ControlSize::Small),
+                                            )
+                                            .on_cx(
+                                                move |_, _: &Activate, cx| {
+                                                    cx.dispatch_program_all(DesktopMessage::from(
+                                                        CodingMsg::OpenWorkspaceFileAt {
+                                                            path: path.clone(),
+                                                            line: line.saturating_add(1),
+                                                            character: character.saturating_add(1),
+                                                        },
+                                                    ));
+                                                },
+                                            ),
+                                            tid,
                                         )
-                                        .flex_shrink(1.0)
-                                        .min_width(LengthSpec::Px(0.0))
-                                        .value(move || tools.lsp_references_query().get()),
-                                        widget(Stack::spacer()),
-                                        widget(
-                                            IconButton::tool(tabler::X, "关闭引用列表")
-                                                .kind(ButtonKind::Text),
-                                        )
-                                        .on_cx(|_, _: &Activate, cx| {
-                                            cx.dispatch_program_all(DesktopMessage::from(
-                                                CodingMsg::ClearLspReferences,
-                                            ));
-                                        }),
+                                    })
+                                    .container(widget(
+                                        Stack::column(0.0).gap_step(SpacingStep::Xxs),
                                     )),
-                                    widget(
-                                        ScrollView::new(ScrollAxes::Vertical)
-                                            .label("符号引用列表")
-                                            .with_layout(|layout| {
-                                                layout.width = Some(LengthSpec::Fill);
-                                                layout.theme.max_height = Some(
-                                                    ThemeExpr::from(ThemeToken::Control(
-                                                        ControlSize::Large,
-                                                    ))
-                                                    .scaled(4.0),
-                                                );
-                                            }),
-                                    )
-                                    .children(
-                                        tools
-                                            .lsp_references()
-                                            .keyed(|loc| {
-                                                format!(
-                                                    "{}:{}:{}",
-                                                    loc.path, loc.line, loc.character
-                                                )
-                                            })
-                                            .each(move |loc| {
-                                                let path = loc.path().get_untracked();
-                                                let line = loc.line().get_untracked();
-                                                let character = loc.character().get_untracked();
-                                                let preview = loc.preview().get_untracked();
-                                                let tid = format!(
-                                                    "{}{preview}",
-                                                    target_ids::FILES_LSP_REF_PREFIX
-                                                );
-                                                bind_target_dynamic(
-                                                    widget(
-                                                        ListItem::new(preview)
-                                                            .role(ListItemRole::Button)
-                                                            .size(ControlSize::Small),
-                                                    )
-                                                    .on_cx(move |_, _: &Activate, cx| {
-                                                        cx.dispatch_program_all(
-                                                            DesktopMessage::from(
-                                                                CodingMsg::OpenWorkspaceFileAt {
-                                                                    path: path.clone(),
-                                                                    line: line.saturating_add(1),
-                                                                    character: character
-                                                                        .saturating_add(1),
-                                                                },
-                                                            ),
-                                                        );
-                                                    }),
-                                                    tid,
-                                                )
-                                            })
-                                            .container(widget(
-                                                Stack::column(0.0).gap_step(SpacingStep::Xxs),
-                                            )),
-                                    ),
-                                )),
-                        )
+                            ),
+                        ))
                     },
                 );
 
                 widget(
                     Stack::fill_column(0.0)
                         .gap_step(SpacingStep::Sm)
-                        .padding_step(SpacingStep::Xl, SpacingStep::Lg)
+                        .padding_step(SpacingStep::Xxxl, SpacingStep::Lg)
                         .min_width(LengthSpec::Px(0.0))
                         .min_height(LengthSpec::Px(0.0)),
                 )
@@ -2210,12 +2163,15 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                                         String::from("显示全部文件")
                                     }
                                 })
-                                .on_cx(move |_, _: &Activate, cx| {
-                                    let next = !tools.files_show_all_diagnostics().get_untracked();
-                                    cx.dispatch_program_all(DesktopMessage::from(
-                                        CodingMsg::SetFilesShowAllDiagnostics(next),
-                                    ));
-                                }),
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        let next =
+                                            !tools.files_show_all_diagnostics().get_untracked();
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            CodingMsg::SetFilesShowAllDiagnostics(next),
+                                        ));
+                                    },
+                                ),
                                 target_ids::FILES_DIAGNOSTICS_SCOPE,
                             ),
                         )),
@@ -2576,20 +2532,22 @@ pub fn map_lsp_diagnostics_for_file(
         .iter()
         .filter(|row| diagnostic_paths_match(&row.path, selected_path))
         .map(|row| {
-            let (offset, fallback_len) = lsp_position_to_byte_span(text, row.line, row.character);
-            let length = if row.end_line > 0 && row.end_character > 0 {
-                let (end_offset, _) =
-                    lsp_position_to_byte_span(text, row.end_line, row.end_character);
-                if end_offset > offset {
-                    end_offset - offset
-                } else {
-                    fallback_len
-                }
+            if row.end_line > 0 && row.end_character > 0 {
+                TextDiagnosticSpan::at_utf16_position(
+                    text,
+                    row.line.saturating_sub(1),
+                    row.character.saturating_sub(1),
+                    row.end_line.saturating_sub(1),
+                    row.end_character.saturating_sub(1),
+                    diagnostic_severity(&row.severity),
+                    row.message.clone(),
+                )
             } else {
-                fallback_len
-            };
-            TextDiagnosticSpan::new(offset, length, diagnostic_severity(&row.severity))
-                .with_message(row.message.clone())
+                let (offset, fallback_len) =
+                    lsp_position_to_byte_span(text, row.line, row.character);
+                TextDiagnosticSpan::new(offset, fallback_len, diagnostic_severity(&row.severity))
+                    .with_message(row.message.clone())
+            }
         })
         .collect();
     Arc::from(spans)

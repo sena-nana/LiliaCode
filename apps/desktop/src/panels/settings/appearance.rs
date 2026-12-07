@@ -1,22 +1,50 @@
 use std::sync::{Arc, Mutex};
 
+use nana_ui::ButtonKind;
+use nana_ui::icons_tabler as tabler;
+use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
-    IntoView, Store, StorePath, group_row_on_line, node_ref, on_cleanup, on_mount, segmented,
-    segmented_option, settings_group, settings_row, switch, tag, use_context, widget,
+    IntoView, Store, StorePath, chord, group_row_on_line, node_ref, on_cleanup, on_mount,
+    segmented, segmented_option, settings_group, settings_row, status_badge, switch, use_context,
+    when, widget,
 };
 use nana_ui::runtime::{
-    AppearanceSection, Entity, SegmentedOptionChosen, StableNodeId, ToggleChanged,
+    AboutMetadata, AboutSection, Activate, AlignSpec, AppearanceSection, Button, ControlSize,
+    Entity, LengthSpec, PathText, SegmentedOptionChosen, SemanticColorRole, StableNodeId, Stack,
+    StatusTone, Text, ToggleChanged,
 };
 use nana_ui::settings::{AppearanceEvent, hosted_window_material_modes};
-use nana_ui::theme::{ThemeAppearance, ThemeChoice, ThemeId};
+use nana_ui::theme::{SpacingRole, SpacingStep, ThemeAppearance, ThemeChoice, ThemeId, TypeRole};
 
-use crate::messages::ShellMsg;
+use crate::messages::{SettingsMsg, ShellMsg};
 use crate::store::{
-    ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
 };
 use crate::target_ids::{self, TargetRegistry, bind_target};
 
-use super::settings_section_column;
+use super::{primary_small_button, settings_section_column, subtle_small_button};
+
+fn shortcut_keycaps(keys: &str) -> impl IntoView {
+    let parts: Vec<&str> = keys.split(" / ").collect();
+    widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .align(AlignSpec::Center)
+            .wrap(true),
+    )
+    .with(move |row| {
+        for (idx, part) in parts.iter().enumerate() {
+            if idx > 0 {
+                row.add(widget(
+                    Text::new("/")
+                        .role(TypeRole::Hint)
+                        .color(SemanticColorRole::Muted),
+                ));
+            }
+            row.add(chord(part));
+        }
+    })
+}
 
 fn theme_choices() -> Vec<ThemeChoice> {
     vec![
@@ -40,6 +68,7 @@ fn theme_choices() -> Vec<ThemeChoice> {
 
 pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
+    let settings = store.settings();
     let initial_theme_id = match shell.theme_preference().get_untracked().as_str() {
         "system" => ThemeId::new("lilia.system"),
         "light" => ThemeId::new("nana.light"),
@@ -105,7 +134,8 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
     let appearance_section = widget(
         AppearanceSection::from_theme_id(initial_theme_id.clone(), initial_appearance)
             .with_theme_options(initial_theme_id, theme_choices())
-            .available_materials(hosted_window_material_modes()),
+            .available_materials(hosted_window_material_modes())
+            .raised(true),
     )
     .node_ref(section_ref)
     .bind(move |section| {
@@ -220,9 +250,15 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
     );
 
     const SHORTCUT_ITEMS: &[(&str, &str)] = &[
-        ("打开命令 / 文件快速跳转面板", "Ctrl+K / Ctrl+P / Ctrl+Shift+P"),
+        (
+            "打开命令 / 文件快速跳转面板",
+            "Ctrl+K / Ctrl+P / Ctrl+Shift+P",
+        ),
         ("切换执行模式（询问 / 自动编辑 / 计划）", "Shift+Tab"),
-        ("切换工作台面板（Diff / 文件 / 终端 / 子代理 / 浏览器）", "Ctrl+1 ~ Ctrl+5"),
+        (
+            "切换工作台面板（Diff / 文件 / 终端 / 子代理 / 浏览器）",
+            "Ctrl+1 ~ Ctrl+5",
+        ),
         ("新建会话", "Ctrl+N"),
         ("打开本地项目", "Ctrl+O"),
         ("在对话中搜索", "Ctrl+F"),
@@ -241,9 +277,206 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
         Some(String::from("快捷键一览")),
         SHORTCUT_ITEMS
             .iter()
-            .map(|&(action, keys)| group_row_on_line(settings_row(action).control(tag(keys))))
+            .map(|&(action, keys)| {
+                group_row_on_line(settings_row(action).control(shortcut_keycaps(keys)))
+            })
             .collect(),
     );
 
-    widget(settings_section_column()).children((appearance_section, layout_card, shortcuts_card))
+    let system_and_updates_card = settings_group(
+        Some(String::from("系统与更新")),
+        vec![
+            group_row_on_line(
+                settings_row("开机自动启动")
+                    .hint("登录系统后自动在后台启动 LiliaCode")
+                    .error(move || {
+                        let err = settings.autostart_error().get();
+                        (!err.trim().is_empty()).then(|| Arc::from(err))
+                    })
+                    .control(bind_target(
+                        switch("")
+                            .checked(move || settings.autostart_enabled().get())
+                            .bind(move |sw| {
+                                sw.invalid = !settings.autostart_error().get().trim().is_empty();
+                            })
+                            .on_cx(move |_, ev: &ToggleChanged, cx| {
+                                if ev.checked != settings.autostart_enabled().get_untracked() {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        SettingsMsg::ToggleAutostart(ev.checked),
+                                    ));
+                                }
+                            }),
+                        target_ids::SETTINGS_SYSTEM_AUTOSTART,
+                    )),
+            ),
+            group_row_on_line(
+                settings_row("应用更新")
+                    .hint(move || {
+                        let msg = if settings.update_checking().get() {
+                            String::from("正在向 GitHub Releases 查询最新版本...")
+                        } else if !settings.update_error().get().trim().is_empty() {
+                            format!("更新检查失败：{}", settings.update_error().get())
+                        } else if settings.update_checked().get() {
+                            if settings.update_available().get() {
+                                format!(
+                                    "发现新版本 v{}（当前 v{}）",
+                                    settings.update_latest_version().get(),
+                                    env!("CARGO_PKG_VERSION")
+                                )
+                            } else {
+                                format!("当前已是最新版本 v{}", env!("CARGO_PKG_VERSION"))
+                            }
+                        } else {
+                            format!(
+                                "当前版本 v{}，点击检查是否有新版本",
+                                env!("CARGO_PKG_VERSION")
+                            )
+                        };
+                        Some(Arc::from(msg))
+                    })
+                    .stacked(true)
+                    .control(
+                        widget(
+                            Stack::bar(0.0)
+                                .gap_step(SpacingRole::Buttons)
+                                .wrap(true)
+                                .align(AlignSpec::Center)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .children((
+                            status_badge(move || {
+                                if settings.update_checking().get() {
+                                    Arc::from("检查中...")
+                                } else if !settings.update_error().get().trim().is_empty() {
+                                    Arc::from("检查失败")
+                                } else if settings.update_checked().get()
+                                    && settings.update_available().get()
+                                {
+                                    Arc::from(format!(
+                                        "新版本 v{}",
+                                        settings.update_latest_version().get()
+                                    ))
+                                } else if settings.update_checked().get() {
+                                    Arc::from("已是最新")
+                                } else {
+                                    Arc::from(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                }
+                            })
+                            .tone(move || {
+                                if settings.update_checking().get() {
+                                    StatusTone::Info
+                                } else if !settings.update_error().get().trim().is_empty() {
+                                    StatusTone::Warning
+                                } else if settings.update_checked().get()
+                                    && settings.update_available().get()
+                                {
+                                    StatusTone::Info
+                                } else if settings.update_checked().get() {
+                                    StatusTone::Success
+                                } else {
+                                    StatusTone::Neutral
+                                }
+                            })
+                            .compact(true),
+                            widget(Stack::spacer()),
+                            bind_target(
+                                subtle_small_button("检查更新"),
+                                target_ids::SETTINGS_SYSTEM_CHECK_UPDATES,
+                            )
+                            .disabled(move || settings.update_checking().get())
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::CheckForUpdates,
+                                ));
+                            }),
+                            when(
+                                move || {
+                                    settings.update_available().get()
+                                        && !settings.update_release_url().get().trim().is_empty()
+                                },
+                                move || {
+                                    bind_target(
+                                        primary_small_button("前往下载"),
+                                        target_ids::SETTINGS_SYSTEM_OPEN_RELEASE,
+                                    )
+                                    .on_cx(
+                                        move |_, _: &Activate, cx| {
+                                            let url = settings.update_release_url().get_untracked();
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    SettingsMsg::OpenUpdateReleaseUrl(url),
+                                                ),
+                                            );
+                                        },
+                                    )
+                                },
+                            ),
+                        )),
+                    ),
+            ),
+        ],
+    );
+
+    let about_section = widget(
+        AboutSection::new(
+            AboutMetadata::new("LiliaCode", format!("v{}", env!("CARGO_PKG_VERSION")))
+                .description("面向工程协作的本地原生智能编程桌面端"),
+        )
+        .raised(true),
+    );
+
+    let data_dir_card = settings_group(
+        Some(String::from("数据与诊断目录")),
+        vec![group_row_on_line(
+            settings_row("本地数据目录")
+                .hint("包含本地会话数据、扩展配置与运行日志")
+                .stacked(true)
+                .control(
+                    widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingRole::Buttons)
+                            .wrap(true)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        widget(PathText::new(""))
+                            .value(move || {
+                                let raw = settings.lilia_home_path().get();
+                                if raw.trim().is_empty() {
+                                    Arc::<str>::from("默认数据目录")
+                                } else {
+                                    Arc::<str>::from(display_path(&raw, false))
+                                }
+                            })
+                            .flex_shrink(1.0)
+                            .min_width(LengthSpec::Px(0.0)),
+                        widget(Stack::spacer()),
+                        bind_target(
+                            widget(
+                                Button::new("打开数据目录")
+                                    .kind(ButtonKind::Subtle)
+                                    .size(ControlSize::Small)
+                                    .icon(tabler::FOLDER_OPEN),
+                            )
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::OpenLiliaHomeDir,
+                                ));
+                            }),
+                            target_ids::SETTINGS_ABOUT_OPEN_HOME,
+                        ),
+                    )),
+                ),
+        )],
+    );
+
+    widget(settings_section_column()).children((
+        appearance_section,
+        layout_card,
+        system_and_updates_card,
+        shortcuts_card,
+        about_section,
+        data_dir_card,
+    ))
 }

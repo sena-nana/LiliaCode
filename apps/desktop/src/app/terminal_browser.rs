@@ -649,7 +649,10 @@ impl LiliaDesktopApp {
         let binary_hint = if available {
             String::new()
         } else if let Some(path) = lilia_harness::discover_chromium_executable() {
-            format!("已检测到浏览器路径：{}（请点击重试或检查启动配置）", path.display())
+            format!(
+                "已检测到浏览器路径：{}（请点击重试或检查启动配置）",
+                path.display()
+            )
         } else {
             String::from("未检测到 Chrome 或 Edge 浏览器，请先安装 Microsoft Edge / Google Chrome")
         };
@@ -999,7 +1002,9 @@ impl LiliaDesktopApp {
                 .flatten()
                 .and_then(|tid| guard.task_trajectory(&tid).ok().map(|v| v.session_id));
             if let Some(session_id) = target_session_id.filter(|s| !s.trim().is_empty()) {
-                guard.terminal_execution_tracker().cancel_session(&session_id)
+                guard
+                    .terminal_execution_tracker()
+                    .cancel_session(&session_id)
             } else {
                 0
             }
@@ -1963,9 +1968,8 @@ impl LiliaDesktopApp {
                 let entry = turn_executor
                     .browser_evaluate_console(&scope, &trimmed)
                     .map_err(|err| err.to_string());
-                dispatch_ctx.dispatch(
-                    TerminalBrowserMsg::BrowserConsoleEvaluated { scope, entry }.into(),
-                );
+                dispatch_ctx
+                    .dispatch(TerminalBrowserMsg::BrowserConsoleEvaluated { scope, entry }.into());
             });
             return Ok(());
         }
@@ -2269,6 +2273,7 @@ impl LiliaDesktopApp {
                 store.shell().inspector_visible().set(true);
             }
             cx.flush_reactive()?;
+            self.sync_floating_panel_overlays(window_id, cx)?;
             if store.tools().pty_tabs().is_empty() {
                 let _ = self.pty_auto_spawn_if_needed(window_id, cx, context);
             }
@@ -2506,7 +2511,10 @@ impl LiliaDesktopApp {
             };
             let store = session.store;
             if store.tools().browser_available().get_untracked() {
-                store.tools().browser_address_input().set(trimmed.to_owned());
+                store
+                    .tools()
+                    .browser_address_input()
+                    .set(trimmed.to_owned());
                 if store.shell().active_tab().get_untracked().is_full_page() {
                     store.shell().active_tab().set(WorkbenchTab::Conversation);
                 }
@@ -2519,6 +2527,7 @@ impl LiliaDesktopApp {
                 }
                 self.sync_breadcrumb(window_id, cx)?;
                 cx.flush_reactive()?;
+                self.sync_floating_panel_overlays(window_id, cx)?;
                 return self.browser_host_navigate(window_id, cx, context);
             }
             let _ = open_url_in_system_browser(trimmed);
@@ -2549,6 +2558,7 @@ impl LiliaDesktopApp {
         }
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;
+        self.sync_floating_panel_overlays(window_id, cx)?;
         self.handle_coding_message(
             window_id,
             cx,
@@ -2627,11 +2637,9 @@ impl LiliaDesktopApp {
             });
             return Ok(());
         }
-        let _ = self.harness_read().browser_set_viewport_with_scale(
-            clamped_w,
-            clamped_h,
-            scale_factor,
-        );
+        let _ =
+            self.harness_read()
+                .browser_set_viewport_with_scale(clamped_w, clamped_h, scale_factor);
         if let Some(scope) = active_scope {
             let _ = self
                 .harness_read()
@@ -2741,7 +2749,8 @@ impl LiliaDesktopApp {
             .filter(|(w, h)| *w >= 100.0 && *h >= 100.0)
             .unwrap_or_else(|| {
                 let insp_w = session.store.shell().inspector_width_px().get_untracked() as f32;
-                let w = if session.store.shell().active_tab().get_untracked() == WorkbenchTab::Browser
+                let w = if session.store.shell().active_tab().get_untracked()
+                    == WorkbenchTab::Browser
                 {
                     self.window_size.0.max(320.0)
                 } else {
@@ -2762,10 +2771,7 @@ impl LiliaDesktopApp {
         let active_key = store.tools().active_browser_tab_key().get_untracked();
         let tabs = store.tools().browser_tabs().get_untracked();
         if let Some(tab) = tabs.iter().find(|t| t.key == active_key)
-            && let (Ok(pid), Ok(tid)) = (
-                ProjectId::new(&tab.project_id),
-                TaskId::new(&tab.task_id),
-            )
+            && let (Ok(pid), Ok(tid)) = (ProjectId::new(&tab.project_id), TaskId::new(&tab.task_id))
         {
             let scope = BrowserScope {
                 project_id: pid,
@@ -2829,11 +2835,7 @@ fn compute_pty_search_matches(buffer: &str, query: &str) -> Vec<usize> {
     buffer
         .lines()
         .enumerate()
-        .filter_map(|(idx, line)| {
-            line.to_ascii_lowercase()
-                .contains(&needle)
-                .then_some(idx)
-        })
+        .filter_map(|(idx, line)| line.to_ascii_lowercase().contains(&needle).then_some(idx))
         .collect()
 }
 
@@ -2849,9 +2851,7 @@ fn split_path_with_line_col(raw: &str) -> (String, u32, u32) {
             let col = col_s.parse::<u32>().unwrap_or(1).max(1);
             ((*path).to_owned(), line, col)
         }
-        [line_s, path]
-            if line_s.chars().all(|c| c.is_ascii_digit()) && !path.is_empty() =>
-        {
+        [line_s, path] if line_s.chars().all(|c| c.is_ascii_digit()) && !path.is_empty() => {
             let line = line_s.parse::<u32>().unwrap_or(1).max(1);
             ((*path).to_owned(), line, 1)
         }

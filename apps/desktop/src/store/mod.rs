@@ -310,5 +310,9 @@ pub fn has_blocking_interaction_untracked(store: Store<WorkbenchStore>) -> bool 
     !conv.approvals().get_untracked().is_empty()
         || !conv.pending_plan_reviews().get_untracked().is_empty()
         || !conv.pending_ask_users().get_untracked().is_empty()
-        || !store.settings().mcp_elicitations().get_untracked().is_empty()
+        || !store
+            .settings()
+            .mcp_elicitations()
+            .get_untracked()
+            .is_empty()
 }

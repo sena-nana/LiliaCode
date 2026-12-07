@@ -16,9 +16,9 @@ use crate::app::{DesktopError, LiliaDesktopApp};
 use crate::messages::{DesktopMessage, ProvidersSyncPayload, SettingsMsg};
 use crate::store::{
     ConversationStoreStoreFields, CustomProfileExtra, CustomProfileRow, PermissionRuleRow,
-    ProviderTestStatus, SettingsStoreStoreFields, WebSearchSettingsState, WorkbenchStore,
-    WorkbenchStoreStoreFields, detected_env_rows_from_harness, permission_mode_label_zh,
-    provider_rows_from_profiles,
+    ProviderTestStatus, SettingsEditor, SettingsStoreStoreFields, WebSearchSettingsState,
+    WorkbenchStore, WorkbenchStoreStoreFields, detected_env_rows_from_harness,
+    permission_mode_label_zh, provider_rows_from_profiles,
 };
 
 impl LiliaDesktopApp {
@@ -227,6 +227,7 @@ impl LiliaDesktopApp {
         settings.provider_models_loading().set(false);
         settings.discovered_provider_models().set(Vec::new());
         settings.provider_models_error().set(String::new());
+        settings.active_editor().set(SettingsEditor::None);
     }
 
     pub fn edit_provider_profile(
@@ -276,6 +277,7 @@ impl LiliaDesktopApp {
         settings.provider_models_loading().set(false);
         settings.discovered_provider_models().set(Vec::new());
         settings.provider_models_error().set(String::new());
+        settings.active_editor().set(SettingsEditor::Provider);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -576,6 +578,7 @@ impl LiliaDesktopApp {
         settings.provider_models_loading().set(false);
         settings.discovered_provider_models().set(Vec::new());
         settings.provider_models_error().set(String::new());
+        settings.active_editor().set(SettingsEditor::Provider);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1172,7 +1175,7 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    fn reset_permission_rule_form(store: Store<WorkbenchStore>) {
+    pub(super) fn reset_permission_rule_form(store: Store<WorkbenchStore>) {
         let settings = store.settings();
         settings
             .draft_editing_permission_rule_id()
@@ -1186,6 +1189,7 @@ impl LiliaDesktopApp {
             .draft_permission_action()
             .set(String::from("allow"));
         settings.draft_permission_enabled().set(true);
+        settings.active_editor().set(SettingsEditor::None);
     }
 
     pub(crate) fn add_permission_rule_action(
@@ -1296,6 +1300,7 @@ impl LiliaDesktopApp {
                 PermissionRuleAction::Ask => String::from("ask"),
             });
             settings.draft_permission_enabled().set(rule.enabled);
+            settings.active_editor().set(SettingsEditor::PermissionRule);
             cx.flush_reactive()?;
         }
         Ok(())
@@ -1384,7 +1389,7 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    fn reset_custom_profile_form(store: Store<WorkbenchStore>) {
+    pub(super) fn reset_custom_profile_form(store: Store<WorkbenchStore>) {
         let settings = store.settings();
         settings.draft_editing_profile_name().set(String::new());
         settings.draft_profile_name().set(String::new());
@@ -1403,6 +1408,7 @@ impl LiliaDesktopApp {
         settings
             .draft_profile_default_permission_mode()
             .set(String::new());
+        settings.active_editor().set(SettingsEditor::None);
     }
 
     pub fn set_draft_profile_base_mode_action(
@@ -1453,7 +1459,8 @@ impl LiliaDesktopApp {
         if target.is_empty() {
             return Ok(());
         }
-        let mut list = parse_csv_or_lines(&settings.draft_profile_context_providers().get_untracked());
+        let mut list =
+            parse_csv_or_lines(&settings.draft_profile_context_providers().get_untracked());
         if let Some(pos) = list.iter().position(|item| item == target) {
             list.remove(pos);
         } else {
@@ -1569,24 +1576,21 @@ impl LiliaDesktopApp {
         settings
             .draft_profile_instructions()
             .set(spec.system_instructions.join("\n"));
-        settings.draft_profile_tool_allowlist().set(
-            spec.tool_allowlist
-                .unwrap_or_default()
-                .join(", "),
-        );
+        settings
+            .draft_profile_tool_allowlist()
+            .set(spec.tool_allowlist.unwrap_or_default().join(", "));
         settings
             .draft_profile_context_providers()
             .set(spec.enabled_context_providers.join(", "));
-        settings.draft_profile_max_steps().set(
-            spec.max_steps
-                .map(|v| v.to_string())
-                .unwrap_or_default(),
-        );
+        settings
+            .draft_profile_max_steps()
+            .set(spec.max_steps.map(|v| v.to_string()).unwrap_or_default());
         settings.draft_profile_default_permission_mode().set(
             spec.default_permission_mode
                 .map(|m| m.as_str().to_owned())
                 .unwrap_or_default(),
         );
+        settings.active_editor().set(SettingsEditor::Profile);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1679,7 +1683,9 @@ impl LiliaDesktopApp {
     }
 }
 
-pub(in crate::app) fn custom_profile_extra_from_spec(spec: &LiliaProfileSpec) -> CustomProfileExtra {
+pub(in crate::app) fn custom_profile_extra_from_spec(
+    spec: &LiliaProfileSpec,
+) -> CustomProfileExtra {
     let tool_allowlist_summary = spec
         .tool_allowlist
         .as_ref()

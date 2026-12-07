@@ -97,7 +97,14 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(session.store.shell().projects().len(), 0);
         assert_eq!(session.store.shell().tasks().len(), 1);
-        assert!(session.store.shell().active_project_id().get_untracked().is_empty());
+        assert!(
+            session
+                .store
+                .shell()
+                .active_project_id()
+                .get_untracked()
+                .is_empty()
+        );
     }
 
     let explicit_dir = home.path().join("explicit-project");
@@ -112,8 +119,12 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session.store.shell().active_project_id().get_untracked()
     };
-    app.new_task_in_project(WindowId::PRIMARY, document.context_mut(), &explicit_project_id)
-        .expect("new task in project");
+    app.new_task_in_project(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &explicit_project_id,
+    )
+    .expect("new task in project");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
     let (created_project_id, created_task_id) = {
@@ -3870,15 +3881,21 @@ fn stage2_flat_composer_textarea_has_no_border_and_uses_auto_grow() {
     document
         .context()
         .read(composer_entity, |ta| {
-            assert!(ta.style.border.is_none());
-            assert!(ta.style.interaction.hovered.border.is_none());
-            assert!(ta.style.interaction.focused.border.is_none());
-            assert!(ta.style.interaction.disabled.border.is_none());
-            assert_eq!(ta.style.layout.border_width, Some(0.0));
-            assert!(ta.style.layout.theme.border_width.is_none());
+            assert!(ta.bare, "composer TextArea must enable bare(true)");
             assert_eq!(ta.auto_grow, Some((2, 6)));
         })
         .expect("read composer TextArea");
+    let projected = document
+        .context()
+        .world()
+        .node_style(composer_id)
+        .expect("projected composer TextArea style");
+    assert!(projected.border.is_none());
+    assert!(projected.interaction.hovered.border.is_none());
+    assert!(projected.interaction.focused.border.is_none());
+    assert!(projected.interaction.disabled.border.is_none());
+    assert_eq!(projected.layout.border_width, Some(0.0));
+    assert!(projected.layout.theme.border_width.is_none());
 
     let single_box = document
         .context()
@@ -4125,6 +4142,10 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
         .settings()
         .active_settings_section()
         .set(crate::store::SettingsSection::MemoryAutomations);
+    store
+        .settings()
+        .active_editor()
+        .set(crate::store::SettingsEditor::Automation);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
 
@@ -4151,7 +4172,7 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
     document
         .context()
         .read(prompt_area, |ta| {
-            assert_eq!(ta.auto_grow, Some((2, 5)));
+            assert_eq!(ta.auto_grow, Some((3, 8)));
         })
         .expect("read TextArea auto_grow");
     document
@@ -4221,10 +4242,18 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
         checked_stacked_rows >= 3,
         "expected stacked TextInput/TextArea rows in Automations, got {checked_stacked_rows}"
     );
+    store
+        .settings()
+        .active_editor()
+        .set(crate::store::SettingsEditor::None);
 
     // 3. MCP & Hooks cards render enable/disable toggle buttons, and MCP form mounts Switch
     for (section, cap_sub, adv_sub) in [
-        (crate::store::SettingsSection::Capabilities, Some("mcp"), None),
+        (
+            crate::store::SettingsSection::Capabilities,
+            Some("mcp"),
+            None,
+        ),
         (crate::store::SettingsSection::Advanced, None, Some("hooks")),
     ] {
         if let Some(sub) = cap_sub {
@@ -4246,17 +4275,37 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
             "{section:?} row must render toggle button, got {button_labels:?}"
         );
         if section == crate::store::SettingsSection::Capabilities {
+            store
+                .settings()
+                .active_editor()
+                .set(crate::store::SettingsEditor::Mcp);
+            document.context_mut().flush_reactive().expect("flush");
+            document.flush(viewport, &mut shaper).expect("layout");
             assert!(
                 !find_entities::<Switch>(document.context(), mounted.roots()).is_empty(),
                 "MCP form must mount Switch for requires_approval"
             );
+            store
+                .settings()
+                .active_editor()
+                .set(crate::store::SettingsEditor::None);
         }
     }
 
     // 4. Profiles & Skills use TextArea for multiline instructions/body
-    for (section, cap_sub, adv_sub) in [
-        (crate::store::SettingsSection::Advanced, None, Some("profiles")),
-        (crate::store::SettingsSection::Capabilities, Some("skills"), None),
+    for (section, cap_sub, adv_sub, editor) in [
+        (
+            crate::store::SettingsSection::Advanced,
+            None,
+            Some("profiles"),
+            crate::store::SettingsEditor::Profile,
+        ),
+        (
+            crate::store::SettingsSection::Capabilities,
+            Some("skills"),
+            None,
+            crate::store::SettingsEditor::Skill,
+        ),
     ] {
         if let Some(sub) = cap_sub {
             store.settings().capabilities_subtab().set(sub.to_owned());
@@ -4265,6 +4314,7 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
             store.settings().advanced_subtab().set(sub.to_owned());
         }
         store.settings().active_settings_section().set(section);
+        store.settings().active_editor().set(editor);
         document.context_mut().flush_reactive().expect("flush");
         document.flush(viewport, &mut shaper).expect("layout");
         let areas = find_entities::<TextArea>(document.context(), mounted.roots());
@@ -4272,6 +4322,10 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
             !areas.is_empty(),
             "{section:?} multiline field must use TextArea"
         );
+        store
+            .settings()
+            .active_editor()
+            .set(crate::store::SettingsEditor::None);
     }
 }
 
@@ -4790,6 +4844,10 @@ fn stage3_browser_cleanup_and_localized_copy() {
         .settings()
         .active_settings_section()
         .set(crate::store::SettingsSection::Advanced);
+    store
+        .settings()
+        .active_editor()
+        .set(crate::store::SettingsEditor::Hook);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
     let hook_option_labels: Vec<String> =
@@ -5275,6 +5333,8 @@ fn stage_a_files_find_replace_bar_search_and_replace() {
         session.store.tools().selected_file_truncated().set(false);
     }
     document.context_mut().flush_reactive().expect("flush");
+    app.sync_floating_panel_overlays(WindowId::PRIMARY, document.context_mut())
+        .expect("sync floating panel overlays");
     document.flush(viewport, &mut shaper).expect("layout");
 
     let (find_bar_id, editor_id) = {
@@ -8102,7 +8162,14 @@ fn wave2_cold_start_guard_and_unscoped_new_task_behavior() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(session.store.shell().projects().len(), 0);
         assert_eq!(session.store.shell().tasks().len(), 1);
-        assert!(session.store.shell().active_project_id().get_untracked().is_empty());
+        assert!(
+            session
+                .store
+                .shell()
+                .active_project_id()
+                .get_untracked()
+                .is_empty()
+        );
 
         // Simulate cold start before background provider sync completes.
         session.store.shell().providers_initialized().set(false);
@@ -8165,8 +8232,11 @@ fn wave2_drafts_and_queued_prompts_persist_and_cleanup_orphaned_attachments() {
         let tid = {
             let session = app.window_session(WindowId::PRIMARY).expect("session");
             let tid = session.store.shell().active_task_id().get_untracked();
-            session.store.conversation().composer_attachments().set(vec![
-                crate::store::ComposerAttachmentRow {
+            session
+                .store
+                .conversation()
+                .composer_attachments()
+                .set(vec![crate::store::ComposerAttachmentRow {
                     id: String::from("att-kept"),
                     filename: String::from("kept-note.txt"),
                     mime_type: String::from("text/plain"),
@@ -8175,8 +8245,7 @@ fn wave2_drafts_and_queued_prompts_persist_and_cleanup_orphaned_attachments() {
                     is_image: false,
                     width: None,
                     height: None,
-                },
-            ]);
+                }]);
             session
                 .store
                 .conversation()
@@ -8212,11 +8281,20 @@ fn wave2_drafts_and_queued_prompts_persist_and_cleanup_orphaned_attachments() {
     app2.mount_window(WindowId::PRIMARY, document2.context_mut(), doc2_id)
         .expect("mount2");
 
-    assert!(kept_file.exists(), "draft-referenced attachment must survive cleanup");
-    assert!(!orphan_file.exists(), "orphaned un-sent attachment must be removed");
+    assert!(
+        kept_file.exists(),
+        "draft-referenced attachment must survive cleanup"
+    );
+    assert!(
+        !orphan_file.exists(),
+        "orphaned un-sent attachment must be removed"
+    );
 
     let session2 = app2.window_session(WindowId::PRIMARY).expect("session2");
-    assert_eq!(session2.store.shell().active_task_id().get_untracked(), task_id);
+    assert_eq!(
+        session2.store.shell().active_task_id().get_untracked(),
+        task_id
+    );
     assert_eq!(
         session2.store.conversation().draft_prompt().get_untracked(),
         "persisted draft body"
@@ -8523,11 +8601,35 @@ fn wave2_task_pin_archive_move_project_and_project_pin_archive_persist() {
     let mut document2 = RuntimeDocument::new(doc2_id);
     app2.mount_window(WindowId::PRIMARY, document2.context_mut(), doc2_id)
         .expect("mount2");
-    let shell2 = app2.window_session(WindowId::PRIMARY).unwrap().store.shell();
-    assert!(shell2.pinned_task_ids().get_untracked().contains(&pinned_task_id));
-    assert!(shell2.archived_task_ids().get_untracked().contains(&archived_task_id));
-    assert!(shell2.pinned_project_ids().get_untracked().contains(&proj_b_id));
-    assert!(shell2.archived_project_ids().get_untracked().contains(&proj_a_id));
+    let shell2 = app2
+        .window_session(WindowId::PRIMARY)
+        .unwrap()
+        .store
+        .shell();
+    assert!(
+        shell2
+            .pinned_task_ids()
+            .get_untracked()
+            .contains(&pinned_task_id)
+    );
+    assert!(
+        shell2
+            .archived_task_ids()
+            .get_untracked()
+            .contains(&archived_task_id)
+    );
+    assert!(
+        shell2
+            .pinned_project_ids()
+            .get_untracked()
+            .contains(&proj_b_id)
+    );
+    assert!(
+        shell2
+            .archived_project_ids()
+            .get_untracked()
+            .contains(&proj_a_id)
+    );
     let moved_task = shell2
         .tasks()
         .get_untracked()
@@ -8655,8 +8757,12 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
     app.submit_prompt(WindowId::PRIMARY, document.context_mut())
         .expect("submit initial turn");
 
-    let hits = crate::app::workbench::search_messages_across_tasks(&app.harness(), "photon_flux_42");
-    assert!(hits.contains_key(&task_id), "cross-task search must match message body");
+    let hits =
+        crate::app::workbench::search_messages_across_tasks(&app.harness(), "photon_flux_42");
+    assert!(
+        hits.contains_key(&task_id),
+        "cross-task search must match message body"
+    );
 
     // TimelineRetry must regenerate without appending a duplicate user message.
     let retry_row_id = {
@@ -8681,7 +8787,10 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
     )
     .expect("timeline retry");
     let parsed_tid = lilia_harness::TaskId::new(&task_id).unwrap();
-    let msgs = app.harness().task_messages(&parsed_tid).expect("task messages");
+    let msgs = app
+        .harness()
+        .task_messages(&parsed_tid)
+        .expect("task messages");
     let user_msg_count = msgs
         .iter()
         .filter(|m| m.role == lilia_harness::AgentRole::User)
@@ -8709,7 +8818,9 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
     )
     .expect("set system theme");
     assert_eq!(
-        std::fs::read_to_string(home.path().join("appearance.theme")).unwrap().trim(),
+        std::fs::read_to_string(home.path().join("appearance.theme"))
+            .unwrap()
+            .trim(),
         "system"
     );
     app.process_desktop_message(
@@ -8744,7 +8855,10 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
         .set(String::new());
     app.record_prompt_history("first prompt");
     app.record_prompt_history("second prompt");
-    assert!(app.try_navigate_prompt_history(WindowId::PRIMARY, document.context_mut(), true).unwrap());
+    assert!(
+        app.try_navigate_prompt_history(WindowId::PRIMARY, document.context_mut(), true)
+            .unwrap()
+    );
     assert_eq!(
         app.window_session(WindowId::PRIMARY)
             .unwrap()
@@ -8754,7 +8868,10 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
             .get_untracked(),
         "second prompt"
     );
-    assert!(app.try_navigate_prompt_history(WindowId::PRIMARY, document.context_mut(), true).unwrap());
+    assert!(
+        app.try_navigate_prompt_history(WindowId::PRIMARY, document.context_mut(), true)
+            .unwrap()
+    );
     assert_eq!(
         app.window_session(WindowId::PRIMARY)
             .unwrap()
@@ -8764,7 +8881,10 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
             .get_untracked(),
         "first prompt"
     );
-    assert!(app.try_navigate_prompt_history(WindowId::PRIMARY, document.context_mut(), false).unwrap());
+    assert!(
+        app.try_navigate_prompt_history(WindowId::PRIMARY, document.context_mut(), false)
+            .unwrap()
+    );
     assert_eq!(
         app.window_session(WindowId::PRIMARY)
             .unwrap()
@@ -8775,7 +8895,6 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
         "second prompt"
     );
 }
-
 
 #[test]
 fn wave2_files_multi_tab_dirty_guards_and_project_stash_preservation() {
@@ -8971,7 +9090,13 @@ fn wave2_files_multi_tab_dirty_guards_and_project_stash_preservation() {
     .expect("request close files panel");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.tools().pending_close_panel_confirm().get_untracked());
+        assert!(
+            session
+                .store
+                .tools()
+                .pending_close_panel_confirm()
+                .get_untracked()
+        );
         assert!(session.store.shell().inspector_visible().get_untracked());
     }
     app.process_desktop_message(
@@ -8986,7 +9111,13 @@ fn wave2_files_multi_tab_dirty_guards_and_project_stash_preservation() {
     document.flush(viewport, &mut shaper).expect("layout flush");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(!session.store.tools().pending_close_panel_confirm().get_untracked());
+        assert!(
+            !session
+                .store
+                .tools()
+                .pending_close_panel_confirm()
+                .get_untracked()
+        );
         assert!(!session.store.shell().inspector_visible().get_untracked());
         assert!(!session.store.tools().selected_file_dirty().get_untracked());
     }
@@ -8999,9 +9130,7 @@ fn wave2_files_multi_tab_dirty_guards_and_project_stash_preservation() {
 #[test]
 fn wave2_files_disk_conflict_detection_and_search_pagination_filters() {
     use crate::messages::{CodingMsg, DesktopMessage};
-    use crate::store::{
-        WORKSPACE_SEARCH_MAX_FILE_BYTES, WORKSPACE_SEARCH_PAGE_SIZE, WorkbenchTab,
-    };
+    use crate::store::{WORKSPACE_SEARCH_MAX_FILE_BYTES, WORKSPACE_SEARCH_PAGE_SIZE, WorkbenchTab};
 
     assert_eq!(WORKSPACE_SEARCH_PAGE_SIZE, 50);
     assert_eq!(WORKSPACE_SEARCH_MAX_FILE_BYTES, 256 * 1024);
@@ -9016,8 +9145,7 @@ fn wave2_files_disk_conflict_detection_and_search_pagination_filters() {
     for i in 0..55 {
         rs_lines.push_str(&format!("let item_{i} = \"Needle_{i}\";\n"));
     }
-    std::fs::write(workspace.path().join("src").join("hits.rs"), &rs_lines)
-        .expect("write hits.rs");
+    std::fs::write(workspace.path().join("src").join("hits.rs"), &rs_lines).expect("write hits.rs");
     std::fs::write(workspace.path().join("notes.txt"), "needle in txt\n").expect("write notes.txt");
     let oversized = "needle ".repeat(45_000);
     assert!(oversized.len() > WORKSPACE_SEARCH_MAX_FILE_BYTES);
@@ -9228,8 +9356,8 @@ fn wave2_files_disk_conflict_detection_and_search_pagination_filters() {
 fn wave2_git_conflicts_amend_tracking_stash_and_subagent_diff_view() {
     use crate::messages::{CodingMsg, DesktopMessage};
     use crate::store::{
-        git_detailed_status_entries_from_snapshot_with_truncated,
-        git_detailed_status_summary_text, parse_unified_diff_to_rows,
+        git_detailed_status_entries_from_snapshot_with_truncated, git_detailed_status_summary_text,
+        parse_unified_diff_to_rows,
     };
 
     let detailed = lilia_harness::GitDetailedStatusSnapshot {
@@ -9481,7 +9609,13 @@ fn wave2_right_terminal_dock_pty_links_and_browser_controls() {
     document.flush(viewport, &mut shaper).expect("layout flush");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.tools().right_terminal_dock_open().get_untracked());
+        assert!(
+            session
+                .store
+                .tools()
+                .right_terminal_dock_open()
+                .get_untracked()
+        );
         assert_eq!(
             session.store.shell().active_right_panel().get_untracked(),
             WorkbenchTab::Diff
@@ -9512,7 +9646,9 @@ fn wave2_right_terminal_dock_pty_links_and_browser_controls() {
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(TerminalBrowserMsg::PtySearchQueryChanged(String::from("warn"))),
+        DesktopMessage::from(TerminalBrowserMsg::PtySearchQueryChanged(String::from(
+            "warn",
+        ))),
     )
     .expect("pty search query");
     app.process_desktop_message(
@@ -9618,7 +9754,9 @@ fn wave2_trajectory_gantt_offsets_provenance_and_cache_hit_ratio() {
     assert_eq!(rows[2].span_width_bp, 7_500);
 }
 
-fn spawn_openai_mock_server(replies: Vec<String>) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<String>>) {
+fn spawn_openai_mock_server(
+    replies: Vec<String>,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<String>>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback mock");
     let addr = listener.local_addr().expect("local addr");
@@ -9721,7 +9859,9 @@ fn p0_1_attachment_created_via_prepare_file_attachment_survives_restart() {
                 None,
             )
             .expect("save provider");
-        let task = runtime.create_task(None, "Attachment Turn").expect("create task");
+        let task = runtime
+            .create_task(None, "Attachment Turn")
+            .expect("create task");
         let prepared = runtime
             .prepare_file_attachment(&src_file)
             .expect("prepare_file_attachment");
@@ -9789,7 +9929,9 @@ fn p1_1_mcp_edit_preserves_existing_dot_mcp_json_source_path() {
     )
     .expect("open project");
     app.sync_extensions_config(
-        app.window_session(WindowId::PRIMARY).expect("session").store,
+        app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store,
     )
     .expect("sync extensions");
 
@@ -9801,7 +9943,10 @@ fn p1_1_mcp_edit_preserves_existing_dot_mcp_json_source_path() {
     )
     .expect("edit mcp server");
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         store
             .settings()
             .draft_mcp_args()
@@ -9825,7 +9970,9 @@ fn p1_1_mcp_edit_preserves_existing_dot_mcp_json_source_path() {
         .find(|c| c.name == "repo-helper")
         .expect("find repo-helper");
     assert_eq!(
-        cfg.source_path.as_deref().map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())),
+        cfg.source_path
+            .as_deref()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())),
         Some(canonical_dot_mcp)
     );
 }
@@ -9876,7 +10023,10 @@ fn p1_2_artifact_browser_preview_writes_html_svg_and_keeps_modal_mermaid_only() 
         .into(),
     )
     .expect("dispatch html OpenArtifactPreview");
-    let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+    let store = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store;
     assert!(
         !store.conversation().artifact_preview_open().get_untracked(),
         "HTML must not open the raw-source modal"
@@ -9895,7 +10045,10 @@ fn p1_2_artifact_browser_preview_writes_html_svg_and_keeps_modal_mermaid_only() 
     )
     .expect("dispatch mermaid OpenArtifactPreview");
     assert!(store.conversation().artifact_preview_open().get_untracked());
-    assert_eq!(store.conversation().artifact_preview_kind().get_untracked(), "mermaid");
+    assert_eq!(
+        store.conversation().artifact_preview_kind().get_untracked(),
+        "mermaid"
+    );
 }
 
 #[test]
@@ -9909,7 +10062,10 @@ fn p1_4_providers_synced_error_unblocks_and_queued_submit_runs_when_ready() {
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount");
 
-    let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+    let store = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store;
     // Simulate background sync still in flight (as in RuntimeApplication::build with defer_heavy_io=true)
     store.shell().providers_initialized().set(false);
     assert!(!store.shell().providers_initialized().get_untracked());
@@ -9966,7 +10122,11 @@ fn p1_4_providers_synced_error_unblocks_and_queued_submit_runs_when_ready() {
 
     assert!(store.shell().providers_initialized().get_untracked());
     assert!(
-        store.conversation().draft_prompt().get_untracked().is_empty(),
+        store
+            .conversation()
+            .draft_prompt()
+            .get_untracked()
+            .is_empty(),
         "queued SyncSubmit must auto-dispatch once ProvidersSynced arrives"
     );
     let bodies = server_handle.join().expect("join server");
@@ -9998,10 +10158,8 @@ fn p1_4_providers_synced_error_unblocks_and_queued_submit_runs_when_ready() {
 
 #[test]
 fn p1_5_apply_launch_request_drains_all_queued_cli_prompts_sequentially() {
-    let (addr, server_handle) = spawn_openai_mock_server(vec![
-        String::from("reply one"),
-        String::from("reply two"),
-    ]);
+    let (addr, server_handle) =
+        spawn_openai_mock_server(vec![String::from("reply one"), String::from("reply two")]);
     let home = tempfile::tempdir().expect("temp home");
     let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
     runtime
@@ -10081,7 +10239,10 @@ fn p1_6_pty_open_detected_link_uses_one_based_coords_and_exits_settings() {
     )
     .expect("pty open detected link");
 
-    let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+    let store = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store;
     assert_eq!(
         store.shell().active_tab().get_untracked(),
         crate::store::WorkbenchTab::Conversation
@@ -10110,7 +10271,8 @@ fn p1_6_pty_open_detected_link_uses_one_based_coords_and_exits_settings() {
         .targets
         .mounted_node_id(document.context().world(), crate::target_ids::FILES_EDITOR)
         .expect("FILES_EDITOR mounted");
-    let ta_entity = nana_ui::runtime::Entity::<nana_ui::runtime::TextArea>::from_stable_id(editor_node);
+    let ta_entity =
+        nana_ui::runtime::Entity::<nana_ui::runtime::TextArea>::from_stable_id(editor_node);
     document
         .context_mut()
         .update_component(ta_entity, |ta, _| {
@@ -10143,7 +10305,10 @@ fn p1_7_browser_allow_localhost_persists_across_restart() {
             crate::messages::TerminalBrowserMsg::BrowserToggleAllowLocalhost.into(),
         )
         .expect("toggle allow_localhost");
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         assert!(store.tools().browser_allow_localhost().get_untracked());
         let prefs = app
             .snapshot_workspace_layout_prefs(WindowId::PRIMARY)
@@ -10191,7 +10356,10 @@ fn p1_8_unicode_sidebar_search_and_prompt_history_cursor_reset() {
 
     let hits = crate::app::workbench::search_messages_across_tasks(&runtime, "中文target_token");
     let snippet = hits.get(task.id.as_str()).expect("must match task");
-    assert!(snippet.contains("中文target_token"), "got snippet: {snippet}");
+    assert!(
+        snippet.contains("中文target_token"),
+        "got snippet: {snippet}"
+    );
 
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(9108).expect("doc id");
@@ -10203,7 +10371,10 @@ fn p1_8_unicode_sidebar_search_and_prompt_history_cursor_reset() {
         app.try_navigate_prompt_history(WindowId::PRIMARY, document.context_mut(), true)
             .expect("navigate up")
     );
-    let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+    let store = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store;
     assert_eq!(
         store.conversation().draft_prompt().get_untracked(),
         "older prompt"
@@ -10234,7 +10405,10 @@ fn p1_15_automation_edit_loads_and_clears_timezone() {
         .expect("mount");
 
     {
-        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        let store = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
         store
             .settings()
             .draft_automation_name()
@@ -10259,7 +10433,10 @@ fn p1_15_automation_edit_loads_and_clears_timezone() {
     app.save_automation_action(WindowId::PRIMARY, document.context_mut())
         .expect("save automation with tz");
 
-    let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+    let store = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store;
     let saved_id = store.settings().automations().get_untracked()[0].id.clone();
     assert_eq!(
         store.settings().automations().get_untracked()[0].timezone,
@@ -10269,10 +10446,7 @@ fn p1_15_automation_edit_loads_and_clears_timezone() {
     app.edit_automation_action(WindowId::PRIMARY, document.context_mut(), &saved_id)
         .expect("edit automation");
     assert_eq!(
-        store
-            .settings()
-            .draft_automation_timezone()
-            .get_untracked(),
+        store.settings().draft_automation_timezone().get_untracked(),
         "Asia/Shanghai"
     );
 
@@ -10310,7 +10484,10 @@ fn p2_parse_unified_diff_rejects_plain_prose_bullets_and_select_task_exits_setti
         "plain prose with leading -/+ must not produce fake diff hunks"
     );
     let valid = "@@ -1,2 +1,2 @@\n-old\n+new\n";
-    assert_eq!(crate::app::turn::parse_unified_diff_to_hunks(valid).len(), 1);
+    assert_eq!(
+        crate::app::turn::parse_unified_diff_to_hunks(valid).len(),
+        1
+    );
 
     let home = tempfile::tempdir().expect("temp home");
     let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
@@ -10329,7 +10506,10 @@ fn p2_parse_unified_diff_rejects_plain_prose_bullets_and_select_task_exits_setti
     .expect("open settings");
     app.select_task(WindowId::PRIMARY, document.context_mut(), task.id.as_str())
         .expect("select task from settings");
-    let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+    let store = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store;
     assert_eq!(
         store.shell().active_tab().get_untracked(),
         crate::store::WorkbenchTab::Conversation
@@ -10338,9 +10518,7 @@ fn p2_parse_unified_diff_rejects_plain_prose_bullets_and_select_task_exits_setti
 
 #[test]
 fn wave1_parity_redesign_slash_commands_thinking_and_draft_preservation() {
-    use crate::composer::{
-        ParsedSlashCommand, parse_slash_command, unrecognized_slash_command,
-    };
+    use crate::composer::{ParsedSlashCommand, parse_slash_command, unrecognized_slash_command};
     use crate::timeline::{
         StepKind, TimelineEntryRow, TimelineRole, TimelineTone, fold_consecutive_steps,
     };
@@ -10403,16 +10581,30 @@ fn wave1_parity_redesign_slash_commands_thinking_and_draft_preservation() {
     ];
     let rows = fold_consecutive_steps(raw_steps, &std::collections::HashSet::new());
     assert!(
-        matches!(rows.first().map(TimelineEntryRow::role), Some(TimelineRole::Step(StepKind::Thinking))),
+        matches!(
+            rows.first().map(TimelineEntryRow::role),
+            Some(TimelineRole::Step(StepKind::Thinking))
+        ),
         "Thinking step must stay standalone: {rows:?}"
     );
     assert!(
-        matches!(rows.get(1).map(TimelineEntryRow::role), Some(TimelineRole::Group)),
+        matches!(
+            rows.get(1).map(TimelineEntryRow::role),
+            Some(TimelineRole::Group)
+        ),
         "Adjacent Read steps should still group after standalone Thinking"
     );
     assert_eq!(
-        TimelineEntryRow::step("r1", StepKind::Read, TimelineTone::Settled, "读取", "a.rs", "", false)
-            .inspect_target_tab(),
+        TimelineEntryRow::step(
+            "r1",
+            StepKind::Read,
+            TimelineTone::Settled,
+            "读取",
+            "a.rs",
+            "",
+            false
+        )
+        .inspect_target_tab(),
         Some(crate::store::WorkbenchTab::Files)
     );
 
@@ -10425,7 +10617,10 @@ fn wave1_parity_redesign_slash_commands_thinking_and_draft_preservation() {
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount");
 
-    let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+    let store = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store;
     assert!(store.shell().active_task_id().get_untracked().is_empty());
     store
         .conversation()
@@ -10539,25 +10734,43 @@ fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_
         .tools()
         .active_browser_tab_key()
         .set(String::from("p:t:tab-1"));
-    store.tools().browser_tabs().set(vec![crate::store::BrowserTabRow {
-        key: String::from("p:t:tab-1"),
-        project_id: String::from("p"),
-        task_id: String::from("t"),
-        tab_id: String::from("tab-1"),
-        control_label: String::from("Agent"),
-        is_human_control: false,
-        title: String::from("Demo"),
-        safe_url: String::from("https://example.org"),
-        lifecycle: 1,
-        page_version: 1,
-        target_count: 1,
-        targets: vec![crate::store::BrowserTargetRow {
-            id: String::from("btn-submit"),
-            role: String::from("button"),
-            label: String::from("Submit"),
-        }],
-        screenshot_artifact: String::new(),
-    }]);
+    store
+        .tools()
+        .browser_tabs()
+        .set(vec![crate::store::BrowserTabRow {
+            key: String::from("p:t:tab-1"),
+            project_id: String::from("p"),
+            task_id: String::from("t"),
+            tab_id: String::from("tab-1"),
+            control_label: String::from("Agent"),
+            is_human_control: false,
+            title: String::from("Demo"),
+            safe_url: String::from("https://example.org"),
+            lifecycle: 1,
+            page_version: 1,
+            target_count: 1,
+            targets: vec![crate::store::BrowserTargetRow {
+                id: String::from("btn-submit"),
+                role: String::from("button"),
+                label: String::from("Submit"),
+            }],
+            screenshot_artifact: String::new(),
+        }]);
+    document.context_mut().flush_reactive().expect("flush");
+    let toggle_id = collect_subtree_ids(document.context().world(), &mounted_roots)
+        .into_iter()
+        .find(|&id| {
+            document
+                .context()
+                .world()
+                .accessibility(id)
+                .is_some_and(|a| a.label.as_deref() == Some("页面交互元素与摘录"))
+        })
+        .expect("browser details DisclosureHeaderButton");
+    document
+        .context_mut()
+        .activate_node(toggle_id)
+        .expect("expand browser details");
     document.context_mut().flush_reactive().expect("flush");
     let chip_node = app
         .window_session(WindowId::PRIMARY)
@@ -10597,7 +10810,10 @@ fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_
     let mut document2 = RuntimeDocument::new(doc_id2);
     app2.mount_window(WindowId::PRIMARY, document2.context_mut(), doc_id2)
         .expect("mount2");
-    let store2 = app2.window_session(WindowId::PRIMARY).expect("session2").store;
+    let store2 = app2
+        .window_session(WindowId::PRIMARY)
+        .expect("session2")
+        .store;
     assert_eq!(
         store2
             .tools()

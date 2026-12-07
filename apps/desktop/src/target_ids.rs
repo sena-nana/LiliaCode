@@ -120,6 +120,9 @@ pub const ASK_USER_SUBMIT_PREFIX: &str = "lilia.ask-user.submit.";
 pub const INSPECTOR: &str = "lilia.task-session.inspector";
 pub const INSPECTOR_TOGGLE: &str = "lilia.task-session.inspector.toggle";
 pub const INSPECTOR_CLOSE: &str = "lilia.task-session.inspector.close";
+pub const INSPECTOR_PIN_TOGGLE: &str = "lilia.workbench.inspector.pin-toggle";
+pub const INSPECTOR_SWITCHER: &str = "lilia.workbench.inspector.switcher";
+pub const TITLEBAR_SIDEBAR_FLOAT: &str = "lilia.workbench.titlebar.sidebar-float";
 
 pub const DIFF_REFRESH: &str = "lilia.diff.refresh";
 pub const DIFF_VIEW_UNSTAGED: &str = "lilia.diff.view.unstaged";
@@ -384,15 +387,11 @@ pub const SETTINGS_MCP_IMPORT_PATH: &str = "lilia.settings.mcp.import-path";
 pub const SETTINGS_MCP_IMPORT_CLAUDE: &str = "lilia.settings.mcp.import-claude";
 pub const SETTINGS_MCP_STDERR_PREFIX: &str = "lilia.settings.mcp.stderr.";
 pub const SETTINGS_MCP_CATALOG_PREFIX: &str = "lilia.settings.mcp.catalog.";
-pub const SETTINGS_MCP_ELICITATION_ACCEPT_PREFIX: &str =
-    "lilia.settings.mcp.elicitation.accept.";
-pub const SETTINGS_MCP_ELICITATION_DECLINE_PREFIX: &str =
-    "lilia.settings.mcp.elicitation.decline.";
+pub const SETTINGS_MCP_ELICITATION_ACCEPT_PREFIX: &str = "lilia.settings.mcp.elicitation.accept.";
+pub const SETTINGS_MCP_ELICITATION_DECLINE_PREFIX: &str = "lilia.settings.mcp.elicitation.decline.";
 pub const SETTINGS_MCP_OAUTH_LOGIN_PREFIX: &str = "lilia.settings.mcp.oauth-login.";
-pub const CENTER_MCP_ELICITATION_ACCEPT_PREFIX: &str =
-    "lilia.center.mcp.elicitation.accept.";
-pub const CENTER_MCP_ELICITATION_DECLINE_PREFIX: &str =
-    "lilia.center.mcp.elicitation.decline.";
+pub const CENTER_MCP_ELICITATION_ACCEPT_PREFIX: &str = "lilia.center.mcp.elicitation.accept.";
+pub const CENTER_MCP_ELICITATION_DECLINE_PREFIX: &str = "lilia.center.mcp.elicitation.decline.";
 pub const SETTINGS_SKILL_TOGGLE_PREFIX: &str = "lilia.settings.skill.toggle.";
 pub const SETTINGS_HOOK_MATCHER_KIND: &str = "lilia.settings.hook.matcher-kind";
 pub const SETTINGS_HOOK_TIMEOUT_MS: &str = "lilia.settings.hook.timeout-ms";
@@ -434,6 +433,15 @@ pub const SETTINGS_REMOTE_REQUIRE_HMAC: &str = "lilia.settings.remote.require-hm
 pub const SETTINGS_REMOTE_COPY_PAIRING_URI: &str = "lilia.settings.remote.copy-pairing-uri";
 pub const SETTINGS_ABOUT_OPEN_HOME: &str = "lilia.settings.about.open-home";
 pub const SETTINGS_MEMORY_CLEAR_FILTER: &str = "lilia.settings.memory.clear-filter";
+pub const SETTINGS_EDITOR_DRAWER: &str = "lilia.settings.editor.drawer";
+pub const SETTINGS_PROVIDER_NEW: &str = "lilia.settings.provider.new";
+pub const SETTINGS_PERMISSION_RULE_NEW: &str = "lilia.settings.permission-rule.new";
+pub const SETTINGS_MCP_NEW: &str = "lilia.settings.mcp.new";
+pub const SETTINGS_SKILL_NEW: &str = "lilia.settings.skill.new";
+pub const SETTINGS_HOOK_NEW: &str = "lilia.settings.hook.new";
+pub const SETTINGS_PROFILE_NEW: &str = "lilia.settings.profile.new";
+pub const SETTINGS_MEMORY_NEW: &str = "lilia.settings.memory.new";
+pub const SETTINGS_AUTOMATION_NEW: &str = "lilia.settings.automation.new";
 
 pub const BROWSER_BACK: &str = "lilia.browser.nav.back";
 pub const BROWSER_FORWARD: &str = "lilia.browser.nav.forward";
@@ -961,8 +969,7 @@ pub fn streaming_tool_jump_target_id(call_id: &str) -> String {
 // === Wave 2 desktop-workbench ===
 pub const INSPECTOR_TERMINAL_DOCK_TOGGLE: &str =
     "lilia.task-session.inspector.terminal-dock-toggle";
-pub const INSPECTOR_TERMINAL_DOCK_SPLIT: &str =
-    "lilia.task-session.inspector.terminal-dock-split";
+pub const INSPECTOR_TERMINAL_DOCK_SPLIT: &str = "lilia.task-session.inspector.terminal-dock-split";
 pub const INSPECTOR_CLOSE_SAVE_ALL: &str = "lilia.task-session.inspector.close-save-all";
 pub const INSPECTOR_CLOSE_KEEP_DRAFT: &str = "lilia.task-session.inspector.close-keep-draft";
 pub const INSPECTOR_CLOSE_CANCEL: &str = "lilia.task-session.inspector.close-cancel";

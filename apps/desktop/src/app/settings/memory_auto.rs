@@ -17,7 +17,7 @@ use crate::app::{DesktopError, LiliaDesktopApp, compute_next_automation_wakeup_f
 use crate::messages::{DesktopMessage, M10SettingsPayload, SettingsMsg};
 use crate::store::{
     AutomationItemRow, AutomationRunRow, ConversationStoreStoreFields, CustomProfileRow,
-    MemoryItemRow, SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore,
+    MemoryItemRow, SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore,
     WorkbenchStoreStoreFields,
 };
 
@@ -302,6 +302,7 @@ impl LiliaDesktopApp {
         settings.draft_memory_title().set(String::new());
         settings.draft_memory_content().set(String::new());
         settings.draft_memory_tags().set(String::new());
+        settings.active_editor().set(SettingsEditor::None);
     }
 
     pub fn edit_memory_action(
@@ -325,6 +326,7 @@ impl LiliaDesktopApp {
             settings.draft_memory_title().set(row.title);
             settings.draft_memory_content().set(row.content);
             settings.draft_memory_tags().set(row.tags_text);
+            settings.active_editor().set(SettingsEditor::Memory);
             cx.flush_reactive()?;
         }
         Ok(())
@@ -411,6 +413,7 @@ impl LiliaDesktopApp {
             .draft_automation_permission_mode()
             .set(String::from("ask"));
         settings.draft_automation_project_id().set(String::new());
+        settings.active_editor().set(SettingsEditor::None);
     }
 
     pub fn save_automation_action(
@@ -560,20 +563,23 @@ impl LiliaDesktopApp {
             .or_else(|| existing.as_ref().and_then(|a| a.project_id.clone()))
             .or_else(|| (!pid.is_empty()).then_some(pid));
 
-        let saved = self.harness_read().automation_service().save_automation_with_timezone(
-            SaveAutomationInput {
-                id: is_editing.then_some(editing_trimmed),
-                name: name.trim().to_owned(),
-                prompt: prompt.trim().to_owned(),
-                interval_secs,
-                cron_expr,
-                permission_mode,
-                project_id: preserved_project_id,
-                task_id: preserved_task_id,
-                enabled: preserved_enabled,
-            },
-            timezone_opt.as_deref(),
-        )?;
+        let saved = self
+            .harness_read()
+            .automation_service()
+            .save_automation_with_timezone(
+                SaveAutomationInput {
+                    id: is_editing.then_some(editing_trimmed),
+                    name: name.trim().to_owned(),
+                    prompt: prompt.trim().to_owned(),
+                    interval_secs,
+                    cron_expr,
+                    permission_mode,
+                    project_id: preserved_project_id,
+                    task_id: preserved_task_id,
+                    enabled: preserved_enabled,
+                },
+                timezone_opt.as_deref(),
+            )?;
         Self::clear_automation_draft(store);
         self.sync_m10_settings_data(store);
         self.refresh_automation_scheduler();
@@ -633,6 +639,7 @@ impl LiliaDesktopApp {
             settings
                 .draft_automation_project_id()
                 .set(spec.project_id.unwrap_or_default());
+            settings.active_editor().set(SettingsEditor::Automation);
             cx.flush_reactive()?;
             return Ok(());
         }
@@ -657,6 +664,7 @@ impl LiliaDesktopApp {
                 .draft_automation_permission_mode()
                 .set(String::from("ask"));
             settings.draft_automation_project_id().set(String::new());
+            settings.active_editor().set(SettingsEditor::Automation);
             cx.flush_reactive()?;
         }
         Ok(())
@@ -1116,10 +1124,8 @@ pub(crate) fn automation_tick_notification_content(
                     || matches!(r.status, ProductWorkflowRunStatus::Failed))
         })
         .collect();
-    let waiting: Vec<&AutomationRunRecord> = runs
-        .iter()
-        .filter(|r| r.is_waiting_approval())
-        .collect();
+    let waiting: Vec<&AutomationRunRecord> =
+        runs.iter().filter(|r| r.is_waiting_approval()).collect();
 
     if !failed.is_empty() && !waiting.is_empty() {
         let detail = failed[0]
@@ -1146,7 +1152,11 @@ pub(crate) fn automation_tick_notification_content(
         let title = if failed.len() == runs.len() {
             String::from("LiliaCode 定时任务执行失败")
         } else {
-            format!("LiliaCode 定时任务部分失败（{} / {} 项）", failed.len(), runs.len())
+            format!(
+                "LiliaCode 定时任务部分失败（{} / {} 项）",
+                failed.len(),
+                runs.len()
+            )
         };
         let body = failed[0]
             .error
@@ -1187,9 +1197,7 @@ pub(crate) fn automation_tick_notification_content(
     (title, body)
 }
 
-pub(crate) fn automation_run_row_from_record(
-    run: &AutomationRunRecord,
-) -> AutomationRunRow {
+pub(crate) fn automation_run_row_from_record(run: &AutomationRunRecord) -> AutomationRunRow {
     let error = run.error.clone().unwrap_or_default();
     let status = if run.is_waiting_approval() {
         String::from("等待审批")
@@ -1322,8 +1330,7 @@ mod tests {
         assert!(w_title.contains("等待审批"));
         assert!(w_body.contains("Need tool permission"));
 
-        let (f_title, f_body) =
-            automation_tick_notification_content(std::slice::from_ref(&failed));
+        let (f_title, f_body) = automation_tick_notification_content(std::slice::from_ref(&failed));
         assert!(f_title.contains("失败"));
         assert!(f_body.contains("timeout"));
 

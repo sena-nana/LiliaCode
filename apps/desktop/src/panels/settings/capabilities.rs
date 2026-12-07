@@ -1,22 +1,24 @@
 use std::sync::Arc;
 
 use nana_ui::ButtonKind;
+use nana_ui::CardKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, callout, dynamic, group_row_on_line, segmented,
+    AnyView, IntoView, Store, StoreList, StorePath, callout, dynamic, group_row_on_line, segmented,
     segmented_option, select, settings_group, settings_row, status_badge, switch, tag, text,
     text_input, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, LengthSpec, SegmentedOptionChosen, SelectChanged,
-    SelectOption, SemanticColorRole, Stack, StatusTone, TextArea, TextInput,
+    Activate, AlignSpec, Button, ControlSize, InteractionRequestCard, LengthSpec,
+    SegmentedOptionChosen, SelectChanged, SelectOption, SemanticColorRole, Stack, StatusTone,
+    TextArea, TextInput,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep};
 
 use crate::messages::{ConversationMsg, PendingConfirmAction, SettingsMsg, ShellMsg};
-use crate::panels::outlined_item_card;
+use crate::panels::surface_item_card;
 use crate::store::{
-    HookRuleRowStoreFields, McpElicitationRowStoreFields, McpServerRowStoreFields,
+    HookRuleRowStoreFields, McpElicitationRowStoreFields, McpServerRowStoreFields, SettingsEditor,
     SettingsStoreStoreFields, ShellStoreStoreFields, SkillDetailRowStoreFields,
     SkillParseWarningRowStoreFields, UserPluginRowStoreFields, WorkbenchStore,
     WorkbenchStoreStoreFields,
@@ -25,9 +27,9 @@ use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
 use super::{
     danger_small_button, is_http_url, is_valid_plugin_id, list_section_column,
-    primary_small_button, reactive_tag, scope_label_zh, section_heading, settings_empty_card,
-    settings_footer_bar, settings_form_footer, settings_item_header, settings_row_actions_bar,
-    settings_section_column, subtle_small_button,
+    primary_small_button, reactive_tag, scope_label_zh, section_header_with_add, section_heading,
+    settings_empty_action_card, settings_empty_card, settings_footer_bar, settings_item_header,
+    settings_row_actions_bar, settings_section_column, subtle_small_button,
 };
 
 fn hook_event_label_zh(event: &str) -> &'static str {
@@ -170,7 +172,9 @@ pub(crate) fn build_mcp_elicitation_section(
                                                     settings.mcp_elicitation_field_values().with(
                                                         |all| {
                                                             all.get(&key_opt)
-                                                                .and_then(|m| m.get(&fname_selected))
+                                                                .and_then(|m| {
+                                                                    m.get(&fname_selected)
+                                                                })
                                                                 .map(|v| v == &opt_cmp)
                                                                 .unwrap_or_else(|| {
                                                                     def_cmp == opt_cmp
@@ -214,7 +218,9 @@ pub(crate) fn build_mcp_elicitation_section(
                                                     settings.mcp_elicitation_field_values().with(
                                                         |all| {
                                                             all.get(&key_true_sel)
-                                                                .and_then(|m| m.get(&fname_true_sel))
+                                                                .and_then(|m| {
+                                                                    m.get(&fname_true_sel)
+                                                                })
                                                                 .map(|v| v == "true")
                                                                 .unwrap_or_else(|| {
                                                                     def_true == "true"
@@ -292,65 +298,65 @@ pub(crate) fn build_mcp_elicitation_section(
                                         })
                                         .into_any()
                                 };
-                                widget(Stack::column(0.0).gap_step(SpacingStep::Xxs))
-                                    .children((
-                                        text(label_text)
-                                            .foreground(Some(SemanticColorRole::Text)),
-                                        control,
-                                    ))
+                                widget(Stack::column(0.0).gap_step(SpacingStep::Xxs)).children((
+                                    text(label_text).foreground(Some(SemanticColorRole::Text)),
+                                    control,
+                                ))
                             })
                             .collect();
-                        Some(widget(outlined_item_card(SpacingStep::Xs)).children((
-                            widget(settings_item_header()).children((
-                                text(row.server_name()).foreground(Some(SemanticColorRole::Text)),
-                                widget(Stack::spacer()),
-                                status_badge("等待确认")
-                                    .tone(StatusTone::Warning)
-                                    .compact(true),
-                            )),
-                            text(row.message()).foreground(Some(SemanticColorRole::Muted)),
-                            (!has_fields).then(|| {
-                                when(
-                                    move || !row.schema_preview().get().trim().is_empty(),
-                                    move || {
-                                        widget(
-                                            TextArea::new("")
-                                                .read_only(true)
-                                                .auto_grow(2, 5)
-                                                .accessible_name("MCP 请求结构"),
-                                        )
-                                        .value(row.schema_preview())
-                                    },
-                                )
-                            }),
-                            has_fields.then(|| {
-                                widget(Stack::column(0.0).gap_step(SpacingStep::Xs))
-                                    .children(field_views)
-                            }),
-                            (!has_fields).then(|| {
-                                widget(
-                                    TextInput::new("")
-                                        .placeholder("可选响应内容（JSON 对象或文本，留空直接确认）"),
-                                )
-                                .value(move || {
-                                    settings
-                                        .mcp_elicitation_inputs()
-                                        .with(|m| m.get(&key_read).cloned().unwrap_or_default())
-                                })
-                                .on_cx(move |_, ev: &nana_ui::runtime::TextChanged, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        SettingsMsg::SetMcpElicitationInput {
-                                            key: key_input.clone(),
-                                            value: ev.value.to_string(),
+                        let srv_title = row.server_name().get_untracked();
+                        let prompt_view =
+                            text(row.message()).foreground(Some(SemanticColorRole::Muted));
+                        let body_view =
+                            widget(
+                                Stack::column(0.0)
+                                    .gap_step(SpacingStep::Xs)
+                                    .min_width(LengthSpec::Px(0.0)),
+                            )
+                            .children((
+                                (!has_fields).then(|| {
+                                    when(
+                                        move || !row.schema_preview().get().trim().is_empty(),
+                                        move || {
+                                            widget(
+                                                TextArea::new("")
+                                                    .read_only(true)
+                                                    .auto_grow(2, 5)
+                                                    .accessible_name("MCP 请求结构"),
+                                            )
+                                            .value(row.schema_preview())
                                         },
-                                    ));
-                                })
-                            }),
-                            widget(settings_row_actions_bar()).children((
-                                bind_target_dynamic(
-                                    primary_small_button("同意并提交"),
-                                    accept_target,
-                                )
+                                    )
+                                }),
+                                has_fields.then(|| {
+                                    widget(Stack::column(0.0).gap_step(SpacingStep::Xs))
+                                        .children(field_views)
+                                }),
+                                (!has_fields).then(|| {
+                                    widget(TextInput::new("").placeholder(
+                                        "可选响应内容（JSON 对象或文本，留空直接确认）",
+                                    ))
+                                    .value(move || {
+                                        settings
+                                            .mcp_elicitation_inputs()
+                                            .with(|m| m.get(&key_read).cloned().unwrap_or_default())
+                                    })
+                                    .on_cx(
+                                        move |_, ev: &nana_ui::runtime::TextChanged, cx| {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    SettingsMsg::SetMcpElicitationInput {
+                                                        key: key_input.clone(),
+                                                        value: ev.value.to_string(),
+                                                    },
+                                                ),
+                                            );
+                                        },
+                                    )
+                                }),
+                            ));
+                        let actions_view = widget(settings_row_actions_bar()).children((
+                            bind_target_dynamic(primary_small_button("同意并提交"), accept_target)
                                 .on_cx(move |_, _: &Activate, cx| {
                                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                         SettingsMsg::RespondMcpElicitation {
@@ -361,11 +367,8 @@ pub(crate) fn build_mcp_elicitation_section(
                                         },
                                     ));
                                 }),
-                                bind_target_dynamic(
-                                    danger_small_button("拒绝"),
-                                    decline_target,
-                                )
-                                .on_cx(move |_, _: &Activate, cx| {
+                            bind_target_dynamic(danger_small_button("拒绝"), decline_target).on_cx(
+                                move |_, _: &Activate, cx| {
                                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                         SettingsMsg::RespondMcpElicitation {
                                             key: key_decline.clone(),
@@ -374,28 +377,42 @@ pub(crate) fn build_mcp_elicitation_section(
                                             action: String::from("decline"),
                                         },
                                     ));
-                                }),
-                                widget(
-                                    Button::new("取消")
-                                        .kind(ButtonKind::Subtle)
-                                        .size(ControlSize::Small),
-                                )
-                                .on_cx(
-                                    move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(
-                                            crate::messages::DesktopMessage::from(
-                                                SettingsMsg::RespondMcpElicitation {
-                                                    key: key_cancel.clone(),
-                                                    server_name: srv_cancel.clone(),
-                                                    request_id_json: id_cancel.clone(),
-                                                    action: String::from("cancel"),
-                                                },
-                                            ),
-                                        );
+                                },
+                            ),
+                            widget(
+                                Button::new("取消")
+                                    .kind(ButtonKind::Subtle)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::RespondMcpElicitation {
+                                        key: key_cancel.clone(),
+                                        server_name: srv_cancel.clone(),
+                                        request_id_json: id_cancel.clone(),
+                                        action: String::from("cancel"),
                                     },
-                                ),
-                            )),
-                        )))
+                                ));
+                            }),
+                        ));
+                        Some(
+                            widget(
+                                InteractionRequestCard::new(format!("MCP 请求 · {srv_title}"))
+                                    .kind(CardKind::Outlined),
+                            )
+                            .bind(move |card| {
+                                let next_title = format!("MCP 请求 · {}", row.server_name().get());
+                                if card.title.as_ref() != next_title {
+                                    card.title = Arc::from(next_title);
+                                }
+                            })
+                            .slot(prompt_view, |card, id| card.prompt(id))
+                            .slot(body_view, |card, id| card.body(id))
+                            .slot(actions_view, |mut card, id| {
+                                card.actions.push(id);
+                                card
+                            }),
+                        )
                     }),
             ))
         },
@@ -415,7 +432,7 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
         Some(String::from("导入外部 MCP 配置")),
         vec![group_row_on_line(
             settings_row("Claude Desktop 配置文件")
-                .hint("导入到上方当前选中的作用域（全局或当前项目），留空自动探测系统默认路径")
+                .hint("导入至当前配置作用域，路径留空时自动探测系统默认配置")
                 .stacked(true)
                 .control(
                     widget(
@@ -438,7 +455,7 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                         )
                         .children(bind_target(
                             text_input()
-                                .placeholder("可选自定义 claude_desktop_config.json 路径")
+                                .placeholder("可选自定义 Claude Desktop 配置文件路径")
                                 .model(settings.draft_mcp_import_path()),
                             target_ids::SETTINGS_MCP_IMPORT_PATH,
                         )),
@@ -457,11 +474,18 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
     );
 
     let list_section = widget(list_section_column()).children((
-        section_heading("已配置的 MCP 服务"),
-        settings_empty_card(
+        section_header_with_add(
+            "已配置的 MCP 服务",
+            "新增 MCP 服务",
+            target_ids::SETTINGS_MCP_NEW,
+            SettingsEditor::Mcp,
+        ),
+        settings_empty_action_card(
             move || settings.mcp_servers().is_empty(),
             "暂未配置 MCP 服务",
-            "在下方添加本地命令或远程 HTTP 工具服务，保存后立即可在对话中调用。",
+            "添加本地命令或远程 HTTP 工具服务，保存后立即可在对话中调用。",
+            "新增 MCP 服务",
+            SettingsEditor::Mcp,
         ),
         settings
             .mcp_servers()
@@ -495,8 +519,11 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                     format!("{}{}", target_ids::SETTINGS_MCP_TOGGLE_PREFIX, name_val);
                 let reconnect_target =
                     format!("{}{}", target_ids::SETTINGS_MCP_RECONNECT_PREFIX, name_val);
-                let oauth_target =
-                    format!("{}{}", target_ids::SETTINGS_MCP_OAUTH_LOGIN_PREFIX, name_val);
+                let oauth_target = format!(
+                    "{}{}",
+                    target_ids::SETTINGS_MCP_OAUTH_LOGIN_PREFIX,
+                    name_val
+                );
                 let edit_target = format!("{}{}", target_ids::SETTINGS_MCP_EDIT_PREFIX, name_val);
                 let delete_target =
                     format!("{}{}", target_ids::SETTINGS_MCP_DELETE_PREFIX, name_val);
@@ -505,7 +532,7 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                 let stderr_target =
                     format!("{}{}", target_ids::SETTINGS_MCP_STDERR_PREFIX, name_val);
 
-                widget(outlined_item_card(SpacingStep::Xs)).children((
+                widget(surface_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
                         text(row.name()).foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
@@ -533,14 +560,9 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                         when(
                             move || !row.tool_names().get().is_empty(),
                             move || {
-                                status_badge(move || {
-                                    Arc::<str>::from(format!(
-                                        "{} 个工具",
-                                        row.tool_names().get().len()
-                                    ))
+                                reactive_tag(move || {
+                                    format!("{} 个工具", row.tool_names().get().len())
                                 })
-                                .tone(StatusTone::Info)
-                                .compact(true)
                             },
                         ),
                         when(
@@ -551,14 +573,12 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                             },
                             move || {
                                 let lookup = extra_key.clone();
-                                status_badge(move || {
+                                reactive_tag(move || {
                                     let count = settings.mcp_extras().with(|m| {
                                         m.get(&lookup).map(|e| e.resource_count).unwrap_or(0)
                                     });
-                                    Arc::<str>::from(format!("{count} 个资源"))
+                                    format!("{count} 个资源")
                                 })
-                                .tone(StatusTone::Neutral)
-                                .compact(true)
                             },
                         ),
                         when(
@@ -572,14 +592,12 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                             },
                             move || {
                                 let lookup = extra_key_prompt.clone();
-                                status_badge(move || {
+                                reactive_tag(move || {
                                     let count = settings.mcp_extras().with(|m| {
                                         m.get(&lookup).map(|e| e.prompt_count).unwrap_or(0)
                                     });
-                                    Arc::<str>::from(format!("{count} 个提示词"))
+                                    format!("{count} 个提示词")
                                 })
-                                .tone(StatusTone::Neutral)
-                                .compact(true)
                             },
                         ),
                         status_badge(move || {
@@ -663,9 +681,7 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                                 resources.iter().take(max_items).cloned().collect();
                             let prompt_slice: Vec<String> =
                                 prompts.iter().take(max_items).cloned().collect();
-                            let hidden = resources
-                                .len()
-                                .saturating_sub(res_slice.len())
+                            let hidden = resources.len().saturating_sub(res_slice.len())
                                 + prompts.len().saturating_sub(prompt_slice.len());
                             widget(
                                 Stack::row(0.0)
@@ -763,16 +779,18 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                                     subtle_small_button("授权登录"),
                                     oauth_target.clone(),
                                 )
-                                .on_cx(move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(
-                                        crate::messages::DesktopMessage::from(
-                                            SettingsMsg::OAuthLoginMcpServer {
-                                                name: oauth_name.clone(),
-                                                scope: oauth_scope.clone(),
-                                            },
-                                        ),
-                                    );
-                                })
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                SettingsMsg::OAuthLoginMcpServer {
+                                                    name: oauth_name.clone(),
+                                                    scope: oauth_scope.clone(),
+                                                },
+                                            ),
+                                        );
+                                    },
+                                )
                             },
                         ),
                         bind_target_dynamic(
@@ -827,13 +845,15 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                                     }),
                                     catalog_target.clone(),
                                 )
-                                .on_cx(move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(
-                                        crate::messages::DesktopMessage::from(
-                                            SettingsMsg::ToggleMcpCatalog(key_toggle.clone()),
-                                        ),
-                                    );
-                                })
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                SettingsMsg::ToggleMcpCatalog(key_toggle.clone()),
+                                            ),
+                                        );
+                                    },
+                                )
                             },
                         ),
                         when(
@@ -869,13 +889,15 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                                     }),
                                     stderr_target.clone(),
                                 )
-                                .on_cx(move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(
-                                        crate::messages::DesktopMessage::from(
-                                            SettingsMsg::ToggleMcpStderr(key_toggle.clone()),
-                                        ),
-                                    );
-                                })
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                SettingsMsg::ToggleMcpStderr(key_toggle.clone()),
+                                            ),
+                                        );
+                                    },
+                                )
                             },
                         ),
                         bind_target_dynamic(subtle_small_button("编辑"), edit_target).on_cx(
@@ -905,324 +927,386 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
             }),
     ));
 
-    let form_card =
-        dynamic(
-            move || !settings.draft_mcp_editing_name().get().trim().is_empty(),
-            move |is_editing| {
-                let is_editing = *is_editing;
-                let scope_pills = bind_target(
-                    segmented().label("配置作用域").children((
-                        segmented_option("全局")
-                            .selected(move || settings.draft_mcp_scope().get() != "project")
-                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    SettingsMsg::SetDraftMcpScope("global"),
-                                ));
-                            }),
-                        segmented_option("当前项目")
-                            .selected(move || settings.draft_mcp_scope().get() == "project")
-                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    SettingsMsg::SetDraftMcpScope("project"),
-                                ));
-                            }),
-                    )),
-                    target_ids::SETTINGS_MCP_SCOPE,
-                );
-                let transport_pills = bind_target(
-                    segmented().label("传输协议").children((
-                        segmented_option("本地命令")
-                            .selected(move || {
-                                !matches!(
-                                    settings.draft_mcp_transport().get().as_str(),
-                                    "http" | "sse"
-                                )
-                            })
-                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    SettingsMsg::SetDraftMcpTransport("stdio"),
-                                ));
-                            }),
-                        segmented_option("远程 HTTP")
-                            .selected(move || settings.draft_mcp_transport().get() == "http")
-                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    SettingsMsg::SetDraftMcpTransport("http"),
-                                ));
-                            }),
-                        segmented_option("SSE")
-                            .selected(move || settings.draft_mcp_transport().get() == "sse")
-                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    SettingsMsg::SetDraftMcpTransport("sse"),
-                                ));
-                            }),
-                    )),
-                    target_ids::SETTINGS_MCP_TRANSPORT,
-                );
+    widget(settings_section_column()).children((elicitation_section, list_section, import_card))
+}
 
-                settings_group(
-                    Some(String::from(if is_editing {
-                        "编辑 MCP 服务"
-                    } else {
-                        "新增 MCP 服务"
-                    })),
-                    vec![
-                    group_row_on_line(
-                        settings_row("服务名称").stacked(true).control(bind_target(
-                            text_input()
-                                .placeholder("服务名称（如 filesystem）")
-                                .model(settings.draft_mcp_name()),
-                            target_ids::SETTINGS_MCP_NAME,
-                        )),
-                    ),
-                    group_row_on_line(settings_row("配置作用域").control(scope_pills)),
-                    group_row_on_line(settings_row("传输协议").control(transport_pills)),
-                    group_row_on_line(
-                        settings_row("启动命令").stacked(true).control(bind_target(
-                            text_input()
-                                .placeholder("可执行命令（如 npx 或 uvx）")
-                                .model(settings.draft_mcp_command()),
-                            target_ids::SETTINGS_MCP_COMMAND,
-                        )),
+pub(super) fn build_mcp_editor_body(store: Store<WorkbenchStore>) -> AnyView {
+    let settings = store.settings();
+    let scope_pills = bind_target(
+        segmented().label("配置作用域").children((
+            segmented_option("全局")
+                .selected(move || settings.draft_mcp_scope().get() != "project")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftMcpScope("global"),
+                    ));
+                }),
+            segmented_option("当前项目")
+                .selected(move || settings.draft_mcp_scope().get() == "project")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftMcpScope("project"),
+                    ));
+                }),
+        )),
+        target_ids::SETTINGS_MCP_SCOPE,
+    );
+    let transport_pills = bind_target(
+        segmented().label("传输协议").children((
+            segmented_option("本地命令")
+                .selected(move || {
+                    !matches!(
+                        settings.draft_mcp_transport().get().as_str(),
+                        "http" | "sse"
                     )
-                    .visible(move || {
-                        !matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
-                    }),
-                    group_row_on_line(
-                        settings_row("命令参数（可选）")
-                            .hint("支持引号包裹含空格路径，如 \"C:\\Program Files\\tool\\app.exe\"")
-                            .stacked(true)
-                            .control(bind_target(
-                            text_input()
-                                .placeholder(
-                                    "如 -y @modelcontextprotocol/server-filesystem .",
-                                )
-                                .model(settings.draft_mcp_args()),
-                            target_ids::SETTINGS_MCP_ARGS,
-                        )),
-                    )
-                    .visible(move || {
-                        !matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
-                    }),
-                    group_row_on_line(
-                        settings_row("工作目录（可选）")
-                            .stacked(true)
-                            .control(bind_target(
-                                text_input()
-                                    .placeholder("留空则继承当前工作区目录")
-                                    .model(settings.draft_mcp_cwd()),
-                                target_ids::SETTINGS_MCP_CWD,
-                            )),
-                    )
-                    .visible(move || {
-                        !matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
-                    }),
-                    group_row_on_line(
-                        settings_row("环境变量（可选，每行 KEY=VALUE）")
-                            .stacked(true)
-                            .control(bind_target(
-                                widget(TextArea::new("").auto_grow(2, 4))
-                                    .placeholder("例如：NODE_ENV=production")
-                                    .model(settings.draft_mcp_env()),
-                                target_ids::SETTINGS_MCP_ENV,
-                            )),
-                    )
-                    .visible(move || {
-                        !matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
-                    }),
-                    group_row_on_line(
-                        settings_row("服务地址")
-                            .stacked(true)
-                            .error(move || {
+                })
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftMcpTransport("stdio"),
+                    ));
+                }),
+            segmented_option("远程 HTTP")
+                .selected(move || settings.draft_mcp_transport().get() == "http")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftMcpTransport("http"),
+                    ));
+                }),
+            segmented_option("SSE")
+                .selected(move || settings.draft_mcp_transport().get() == "sse")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftMcpTransport("sse"),
+                    ));
+                }),
+        )),
+        target_ids::SETTINGS_MCP_TRANSPORT,
+    );
+
+    settings_group(
+        None,
+        vec![
+            group_row_on_line(
+                settings_row("服务名称").stacked(true).control(bind_target(
+                    text_input()
+                        .placeholder("服务名称（如 filesystem）")
+                        .model(settings.draft_mcp_name()),
+                    target_ids::SETTINGS_MCP_NAME,
+                )),
+            ),
+            group_row_on_line(settings_row("配置作用域").control(scope_pills)),
+            group_row_on_line(settings_row("传输协议").control(transport_pills)),
+            group_row_on_line(
+                settings_row("启动命令").stacked(true).control(bind_target(
+                    text_input()
+                        .placeholder("可执行命令（如 npx 或 uvx）")
+                        .model(settings.draft_mcp_command()),
+                    target_ids::SETTINGS_MCP_COMMAND,
+                )),
+            )
+            .visible(move || {
+                !matches!(
+                    settings.draft_mcp_transport().get().as_str(),
+                    "http" | "sse"
+                )
+            }),
+            group_row_on_line(
+                settings_row("命令参数（可选）")
+                    .hint("支持引号包裹含空格路径，如 \"C:\\Program Files\\tool\\app.exe\"")
+                    .stacked(true)
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("如 -y @modelcontextprotocol/server-filesystem .")
+                            .model(settings.draft_mcp_args()),
+                        target_ids::SETTINGS_MCP_ARGS,
+                    )),
+            )
+            .visible(move || {
+                !matches!(
+                    settings.draft_mcp_transport().get().as_str(),
+                    "http" | "sse"
+                )
+            }),
+            group_row_on_line(
+                settings_row("工作目录（可选）")
+                    .stacked(true)
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("留空则继承当前工作区目录")
+                            .model(settings.draft_mcp_cwd()),
+                        target_ids::SETTINGS_MCP_CWD,
+                    )),
+            )
+            .visible(move || {
+                !matches!(
+                    settings.draft_mcp_transport().get().as_str(),
+                    "http" | "sse"
+                )
+            }),
+            group_row_on_line(
+                settings_row("环境变量（可选，每行 KEY=VALUE）")
+                    .stacked(true)
+                    .control(bind_target(
+                        widget(TextArea::new("").auto_grow(2, 4))
+                            .placeholder("例如：NODE_ENV=production")
+                            .model(settings.draft_mcp_env()),
+                        target_ids::SETTINGS_MCP_ENV,
+                    )),
+            )
+            .visible(move || {
+                !matches!(
+                    settings.draft_mcp_transport().get().as_str(),
+                    "http" | "sse"
+                )
+            }),
+            group_row_on_line(
+                settings_row("服务地址")
+                    .stacked(true)
+                    .error(move || {
+                        if !matches!(
+                            settings.draft_mcp_transport().get().as_str(),
+                            "http" | "sse"
+                        ) {
+                            return None;
+                        }
+                        let raw = settings.draft_mcp_url().get();
+                        let trimmed = raw.trim();
+                        (!trimmed.is_empty() && !is_http_url(trimmed))
+                            .then(|| Arc::from("服务地址必须以 http:// 或 https:// 开头"))
+                    })
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("如 https://mcp.example.com/sse")
+                            .model(settings.draft_mcp_url())
+                            .bind(move |inp| {
                                 if !matches!(
                                     settings.draft_mcp_transport().get().as_str(),
                                     "http" | "sse"
                                 ) {
-                                    return None;
+                                    inp.invalid = false;
+                                    return;
                                 }
                                 let raw = settings.draft_mcp_url().get();
                                 let trimmed = raw.trim();
-                                (!trimmed.is_empty() && !is_http_url(trimmed))
-                                    .then(|| Arc::from("服务地址必须以 http:// 或 https:// 开头"))
-                            })
-                            .control(bind_target(
-                                text_input()
-                                    .placeholder("如 https://mcp.example.com/sse")
-                                    .model(settings.draft_mcp_url()),
-                                target_ids::SETTINGS_MCP_URL,
-                            )),
-                    )
-                    .visible(move || {
-                        matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
-                    }),
-                    group_row_on_line(
-                        settings_row("自定义请求头（可选，每行 Key: Value）")
-                            .stacked(true)
-                            .control(bind_target(
-                                widget(TextArea::new("").auto_grow(2, 4))
-                                    .placeholder("例如：X-Workspace: default")
-                                    .model(settings.draft_mcp_headers()),
-                                target_ids::SETTINGS_MCP_HEADERS,
-                            )),
-                    )
-                    .visible(move || {
-                        matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
-                    }),
-                    group_row_on_line(
-                        settings_row("认证令牌（可选）")
-                            .hint("写入系统钥匙串，留空则保留现有令牌")
-                            .stacked(true)
-                            .control(bind_target(
-                                widget(TextInput::new("").secure(true))
-                                    .placeholder("输入认证令牌（可选）")
-                                    .model(settings.draft_mcp_auth_token()),
-                                target_ids::SETTINGS_MCP_AUTH_TOKEN,
-                            )),
-                    )
-                    .visible(move || {
-                        matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
-                    }),
-                    group_row_on_line(
-                        settings_row("认证请求头名（可选）")
-                            .hint("留空默认 Authorization")
-                            .stacked(true)
-                            .control(bind_target(
-                                text_input()
-                                    .placeholder("如 Authorization 或 X-API-Key")
-                                    .model(settings.draft_mcp_auth_header()),
-                                target_ids::SETTINGS_MCP_AUTH_HEADER,
-                            )),
-                    )
-                    .visible(move || {
-                        matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
-                    }),
-                    group_row_on_line(
-                        settings_row("认证方案前缀（可选）")
-                            .hint("留空默认 Bearer（若请求头无需前缀可输入 none 或自定义前缀）")
-                            .stacked(true)
-                            .control(bind_target(
-                                text_input()
-                                    .placeholder("如 Bearer")
-                                    .model(settings.draft_mcp_auth_scheme()),
-                                target_ids::SETTINGS_MCP_AUTH_SCHEME,
-                            )),
-                    )
-                    .visible(move || {
-                        matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
-                    }),
-                    group_row_on_line(
-                        settings_row("请求超时（毫秒）")
-                            .stacked(true)
-                            .error(move || {
+                                inp.invalid = !trimmed.is_empty() && !is_http_url(trimmed);
+                            }),
+                        target_ids::SETTINGS_MCP_URL,
+                    )),
+            )
+            .visible(move || {
+                matches!(
+                    settings.draft_mcp_transport().get().as_str(),
+                    "http" | "sse"
+                )
+            }),
+            group_row_on_line(
+                settings_row("自定义请求头（可选，每行 Key: Value）")
+                    .stacked(true)
+                    .control(bind_target(
+                        widget(TextArea::new("").auto_grow(2, 4))
+                            .placeholder("例如：X-Workspace: default")
+                            .model(settings.draft_mcp_headers()),
+                        target_ids::SETTINGS_MCP_HEADERS,
+                    )),
+            )
+            .visible(move || {
+                matches!(
+                    settings.draft_mcp_transport().get().as_str(),
+                    "http" | "sse"
+                )
+            }),
+            group_row_on_line(
+                settings_row("认证令牌（可选）")
+                    .hint("写入系统钥匙串，留空则保留现有令牌")
+                    .stacked(true)
+                    .control(bind_target(
+                        widget(TextInput::new("").secure(true))
+                            .placeholder("输入认证令牌（可选）")
+                            .model(settings.draft_mcp_auth_token()),
+                        target_ids::SETTINGS_MCP_AUTH_TOKEN,
+                    )),
+            )
+            .visible(move || {
+                matches!(
+                    settings.draft_mcp_transport().get().as_str(),
+                    "http" | "sse"
+                )
+            }),
+            group_row_on_line(
+                settings_row("认证请求头名（可选）")
+                    .hint("留空默认 Authorization")
+                    .stacked(true)
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("如 Authorization 或 X-API-Key")
+                            .model(settings.draft_mcp_auth_header()),
+                        target_ids::SETTINGS_MCP_AUTH_HEADER,
+                    )),
+            )
+            .visible(move || {
+                matches!(
+                    settings.draft_mcp_transport().get().as_str(),
+                    "http" | "sse"
+                )
+            }),
+            group_row_on_line(
+                settings_row("认证方案前缀（可选）")
+                    .hint("留空默认 Bearer（若请求头无需前缀可输入 none 或自定义前缀）")
+                    .stacked(true)
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("如 Bearer")
+                            .model(settings.draft_mcp_auth_scheme()),
+                        target_ids::SETTINGS_MCP_AUTH_SCHEME,
+                    )),
+            )
+            .visible(move || {
+                matches!(
+                    settings.draft_mcp_transport().get().as_str(),
+                    "http" | "sse"
+                )
+            }),
+            group_row_on_line(
+                settings_row("请求超时（毫秒）")
+                    .stacked(true)
+                    .error(move || {
+                        let raw = settings.draft_mcp_timeout_ms().get();
+                        let trimmed = raw.trim();
+                        (!trimmed.is_empty() && !trimmed.parse::<u64>().is_ok_and(|v| v > 0))
+                            .then(|| Arc::from("超时时间必须为大于 0 的整数毫秒"))
+                    })
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("默认 30000")
+                            .model(settings.draft_mcp_timeout_ms())
+                            .bind(move |inp| {
                                 let raw = settings.draft_mcp_timeout_ms().get();
                                 let trimmed = raw.trim();
-                                (!trimmed.is_empty()
-                                    && !trimmed.parse::<u64>().is_ok_and(|v| v > 0))
-                                .then(|| Arc::from("超时时间必须为大于 0 的整数毫秒"))
-                            })
-                            .control(bind_target(
-                                text_input()
-                                    .placeholder("默认 30000")
-                                    .model(settings.draft_mcp_timeout_ms()),
-                                target_ids::SETTINGS_MCP_TIMEOUT_MS,
-                            )),
-                    ),
-                    group_row_on_line(
-                        settings_row("OAuth Client ID（可选）")
-                            .hint("填写后启用 OAuth 2.0 / PKCE 元数据配置")
-                            .stacked(true)
-                            .control(bind_target(
-                                text_input()
-                                    .placeholder("留空不使用 OAuth")
-                                    .model(settings.draft_mcp_oauth_client_id()),
-                                target_ids::SETTINGS_MCP_OAUTH_CLIENT_ID,
-                            )),
-                    )
-                    .visible(move || {
-                        matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
-                    }),
-                    group_row_on_line(
-                        settings_row("OAuth 授权地址（可选）")
-                            .stacked(true)
-                            .control(bind_target(
-                                text_input()
-                                    .placeholder("如 https://auth.example.com/authorize")
-                                    .model(settings.draft_mcp_oauth_auth_url()),
-                                target_ids::SETTINGS_MCP_OAUTH_AUTH_URL,
-                            )),
-                    )
-                    .visible(move || {
-                        matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
-                            && !settings.draft_mcp_oauth_client_id().get().trim().is_empty()
-                    }),
-                    group_row_on_line(
-                        settings_row("OAuth 令牌地址（可选）")
-                            .stacked(true)
-                            .control(bind_target(
-                                text_input()
-                                    .placeholder("如 https://auth.example.com/token")
-                                    .model(settings.draft_mcp_oauth_token_url()),
-                                target_ids::SETTINGS_MCP_OAUTH_TOKEN_URL,
-                            )),
-                    )
-                    .visible(move || {
-                        matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
-                            && !settings.draft_mcp_oauth_client_id().get().trim().is_empty()
-                    }),
-                    group_row_on_line(
-                        settings_row("OAuth 权限范围 Scopes（可选）")
-                            .stacked(true)
-                            .control(bind_target(
-                                text_input()
-                                    .placeholder("空格或逗号分隔，如 read write")
-                                    .model(settings.draft_mcp_oauth_scopes()),
-                                target_ids::SETTINGS_MCP_OAUTH_SCOPES,
-                            )),
-                    )
-                    .visible(move || {
-                        matches!(settings.draft_mcp_transport().get().as_str(), "http" | "sse")
-                            && !settings.draft_mcp_oauth_client_id().get().trim().is_empty()
-                    }),
-                    group_row_on_line(settings_row("调用前需用户确认").control(bind_target(
-                        switch("").model(settings.draft_mcp_requires_approval()),
-                        target_ids::SETTINGS_MCP_REQUIRES_APPROVAL,
-                    ))),
-                ],
+                                inp.invalid = !trimmed.is_empty()
+                                    && !trimmed.parse::<u64>().is_ok_and(|v| v > 0);
+                            }),
+                        target_ids::SETTINGS_MCP_TIMEOUT_MS,
+                    )),
+            ),
+            group_row_on_line(
+                settings_row("OAuth Client ID（可选）")
+                    .hint("填写后启用 OAuth 2.0 / PKCE 元数据配置")
+                    .stacked(true)
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("留空不使用 OAuth")
+                            .model(settings.draft_mcp_oauth_client_id()),
+                        target_ids::SETTINGS_MCP_OAUTH_CLIENT_ID,
+                    )),
+            )
+            .visible(move || {
+                matches!(
+                    settings.draft_mcp_transport().get().as_str(),
+                    "http" | "sse"
                 )
-                .footer(settings_form_footer(
-                    is_editing,
-                    target_ids::SETTINGS_MCP_CANCEL_EDIT,
-                    || SettingsMsg::CancelEditMcpServer.into(),
-                    target_ids::SETTINGS_MCP_SAVE,
-                    "保存 MCP 服务",
-                    move || {
-                        let name = settings.draft_mcp_name().get();
-                        if name.trim().is_empty() {
-                            return true;
-                        }
-                        let timeout_raw = settings.draft_mcp_timeout_ms().get();
-                        let timeout_trimmed = timeout_raw.trim();
-                        if !timeout_trimmed.is_empty()
-                            && !timeout_trimmed.parse::<u64>().is_ok_and(|v| v > 0)
-                        {
-                            return true;
-                        }
-                        if matches!(
-                            settings.draft_mcp_transport().get().as_str(),
-                            "http" | "sse"
-                        ) {
-                            !is_http_url(&settings.draft_mcp_url().get())
-                        } else {
-                            settings.draft_mcp_command().get().trim().is_empty()
-                        }
-                    },
-                    || SettingsMsg::SaveMcpServer.into(),
-                ))
-            },
-        );
+            }),
+            group_row_on_line(
+                settings_row("OAuth 授权地址（可选）")
+                    .stacked(true)
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("如 https://auth.example.com/authorize")
+                            .model(settings.draft_mcp_oauth_auth_url()),
+                        target_ids::SETTINGS_MCP_OAUTH_AUTH_URL,
+                    )),
+            )
+            .visible(move || {
+                matches!(
+                    settings.draft_mcp_transport().get().as_str(),
+                    "http" | "sse"
+                ) && !settings.draft_mcp_oauth_client_id().get().trim().is_empty()
+            }),
+            group_row_on_line(
+                settings_row("OAuth 令牌地址（可选）")
+                    .stacked(true)
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("如 https://auth.example.com/token")
+                            .model(settings.draft_mcp_oauth_token_url()),
+                        target_ids::SETTINGS_MCP_OAUTH_TOKEN_URL,
+                    )),
+            )
+            .visible(move || {
+                matches!(
+                    settings.draft_mcp_transport().get().as_str(),
+                    "http" | "sse"
+                ) && !settings.draft_mcp_oauth_client_id().get().trim().is_empty()
+            }),
+            group_row_on_line(
+                settings_row("OAuth 权限范围（可选）")
+                    .stacked(true)
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("空格或逗号分隔，如 read write")
+                            .model(settings.draft_mcp_oauth_scopes()),
+                        target_ids::SETTINGS_MCP_OAUTH_SCOPES,
+                    )),
+            )
+            .visible(move || {
+                matches!(
+                    settings.draft_mcp_transport().get().as_str(),
+                    "http" | "sse"
+                ) && !settings.draft_mcp_oauth_client_id().get().trim().is_empty()
+            }),
+            group_row_on_line(settings_row("调用前需用户确认").control(bind_target(
+                switch("").model(settings.draft_mcp_requires_approval()),
+                target_ids::SETTINGS_MCP_REQUIRES_APPROVAL,
+            ))),
+        ],
+    )
+    .into_any()
+}
 
-    widget(settings_section_column()).children((elicitation_section, list_section, import_card, form_card))
+pub(super) fn build_mcp_editor_footer(store: Store<WorkbenchStore>) -> AnyView {
+    let settings = store.settings();
+    widget(settings_footer_bar())
+        .children((
+            bind_target(
+                subtle_small_button("取消"),
+                target_ids::SETTINGS_MCP_CANCEL_EDIT,
+            )
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::CancelEditMcpServer,
+                ));
+            }),
+            bind_target(
+                primary_small_button("保存 MCP 服务"),
+                target_ids::SETTINGS_MCP_SAVE,
+            )
+            .disabled(move || {
+                let name = settings.draft_mcp_name().get();
+                if name.trim().is_empty() {
+                    return true;
+                }
+                let timeout_raw = settings.draft_mcp_timeout_ms().get();
+                let timeout_trimmed = timeout_raw.trim();
+                if !timeout_trimmed.is_empty()
+                    && !timeout_trimmed.parse::<u64>().is_ok_and(|v| v > 0)
+                {
+                    return true;
+                }
+                if matches!(
+                    settings.draft_mcp_transport().get().as_str(),
+                    "http" | "sse"
+                ) {
+                    !is_http_url(&settings.draft_mcp_url().get())
+                } else {
+                    settings.draft_mcp_command().get().trim().is_empty()
+                }
+            })
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::SaveMcpServer,
+                ));
+            }),
+        ))
+        .into_any()
 }
 
 pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -1251,11 +1335,18 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
     );
 
     let list_section = widget(list_section_column()).children((
-        section_heading("已发现的技能"),
-        settings_empty_card(
+        section_header_with_add(
+            "已发现的技能",
+            "新增技能",
+            target_ids::SETTINGS_SKILL_NEW,
+            SettingsEditor::Skill,
+        ),
+        settings_empty_action_card(
             move || settings.skill_details().is_empty(),
             "暂未发现可用技能",
-            "在下方创建全局或工作区技能后，即可在对话输入框中通过 `/` 快捷调用。",
+            "创建全局或工作区技能后，即可在对话输入框中通过 `/` 快捷调用。",
+            "新增技能",
+            SettingsEditor::Skill,
         ),
         settings
             .skill_details()
@@ -1280,7 +1371,7 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
                 let delete_target =
                     format!("{}{}", target_ids::SETTINGS_SKILL_DELETE_PREFIX, name_val);
 
-                widget(outlined_item_card(SpacingStep::Xs)).children((
+                widget(surface_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
                         text(move || format!("/{}", skill.name().get()))
                             .foreground(Some(SemanticColorRole::Text)),
@@ -1419,100 +1510,10 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
             }),
     ));
 
-    let form_card = dynamic(
-        move || !settings.draft_editing_skill_name().get().trim().is_empty(),
-        move |is_editing| {
-            let is_editing = *is_editing;
-            let scope_pills = bind_target(
-                segmented().label("技能作用域").children((
-                    segmented_option("全局")
-                        .selected(move || settings.draft_skill_scope().get() != "workspace")
-                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                SettingsMsg::SetDraftSkillScope("global"),
-                            ));
-                        }),
-                    segmented_option("工作区")
-                        .selected(move || settings.draft_skill_scope().get() == "workspace")
-                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                SettingsMsg::SetDraftSkillScope("workspace"),
-                            ));
-                        }),
-                )),
-                target_ids::SETTINGS_SKILL_SCOPE,
-            );
-            settings_group(
-                Some(String::from(if is_editing {
-                    "编辑技能"
-                } else {
-                    "新增技能"
-                })),
-                vec![
-                    group_row_on_line(settings_row("技能作用域").control(scope_pills)),
-                    group_row_on_line(
-                        settings_row("技能名称")
-                            .stacked(true)
-                            .error(move || {
-                                let raw = settings.draft_skill_name().get();
-                                let trimmed = raw.trim();
-                                (!trimmed.is_empty()
-                                    && (trimmed.contains('/')
-                                        || trimmed.contains('\\')
-                                        || trimmed.contains(char::is_whitespace)))
-                                .then(|| Arc::from("技能名称不能包含空白或路径分隔符"))
-                            })
-                            .control(bind_target(
-                                text_input()
-                                    .placeholder("英文短名称（如 code-review）")
-                                    .model(settings.draft_skill_name()),
-                                target_ids::SETTINGS_SKILL_NAME,
-                            )),
-                    ),
-                    group_row_on_line(
-                        settings_row("技能描述").stacked(true).control(bind_target(
-                            text_input()
-                                .placeholder("简短说明技能用途")
-                                .model(settings.draft_skill_description()),
-                            target_ids::SETTINGS_SKILL_DESCRIPTION,
-                        )),
-                    ),
-                    group_row_on_line(
-                        settings_row("技能提示词正文")
-                            .stacked(true)
-                            .control(bind_target(
-                                widget(TextArea::new("").auto_grow(3, 6))
-                                    .placeholder("输入触发该技能时注入的指令正文")
-                                    .model(settings.draft_skill_body()),
-                                target_ids::SETTINGS_SKILL_BODY,
-                            )),
-                    ),
-                ],
-            )
-            .footer(settings_form_footer(
-                is_editing,
-                target_ids::SETTINGS_SKILL_CANCEL_EDIT,
-                || SettingsMsg::CancelEditGlobalSkill.into(),
-                target_ids::SETTINGS_SKILL_SAVE,
-                "保存技能",
-                move || {
-                    let name = settings.draft_skill_name().get();
-                    let trimmed = name.trim();
-                    trimmed.is_empty()
-                        || trimmed.contains('/')
-                        || trimmed.contains('\\')
-                        || trimmed.contains(char::is_whitespace)
-                        || settings.draft_skill_body().get().trim().is_empty()
-                },
-                || SettingsMsg::CreateGlobalSkill.into(),
-            ))
-        },
-    );
-
     let preview_card = when(
         move || !settings.preview_skill_name().get().trim().is_empty(),
         move || {
-            widget(outlined_item_card(SpacingStep::Sm)).children((
+            widget(surface_item_card(SpacingStep::Sm)).children((
                 widget(settings_item_header()).children((
                     text(move || format!("技能内容预览：/{}", settings.preview_skill_name().get()))
                         .foreground(Some(SemanticColorRole::Text)),
@@ -1558,7 +1559,117 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
         },
     );
 
-    widget(settings_section_column()).children((warnings_section, list_section, preview_card, form_card))
+    widget(settings_section_column()).children((warnings_section, list_section, preview_card))
+}
+
+pub(super) fn build_skill_editor_body(store: Store<WorkbenchStore>) -> AnyView {
+    let settings = store.settings();
+    let scope_pills = bind_target(
+        segmented().label("技能作用域").children((
+            segmented_option("全局")
+                .selected(move || settings.draft_skill_scope().get() != "workspace")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftSkillScope("global"),
+                    ));
+                }),
+            segmented_option("工作区")
+                .selected(move || settings.draft_skill_scope().get() == "workspace")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftSkillScope("workspace"),
+                    ));
+                }),
+        )),
+        target_ids::SETTINGS_SKILL_SCOPE,
+    );
+    settings_group(
+        None,
+        vec![
+            group_row_on_line(settings_row("技能作用域").control(scope_pills)),
+            group_row_on_line(
+                settings_row("技能名称")
+                    .stacked(true)
+                    .error(move || {
+                        let raw = settings.draft_skill_name().get();
+                        let trimmed = raw.trim();
+                        (!trimmed.is_empty()
+                            && (trimmed.contains('/')
+                                || trimmed.contains('\\')
+                                || trimmed.contains(char::is_whitespace)))
+                        .then(|| Arc::from("技能名称不能包含空白或路径分隔符"))
+                    })
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("英文短名称（如 code-review）")
+                            .model(settings.draft_skill_name())
+                            .bind(move |inp| {
+                                let raw = settings.draft_skill_name().get();
+                                let trimmed = raw.trim();
+                                inp.invalid = !trimmed.is_empty()
+                                    && (trimmed.contains('/')
+                                        || trimmed.contains('\\')
+                                        || trimmed.contains(char::is_whitespace));
+                            }),
+                        target_ids::SETTINGS_SKILL_NAME,
+                    )),
+            ),
+            group_row_on_line(
+                settings_row("技能描述").stacked(true).control(bind_target(
+                    text_input()
+                        .placeholder("简短说明技能用途")
+                        .model(settings.draft_skill_description()),
+                    target_ids::SETTINGS_SKILL_DESCRIPTION,
+                )),
+            ),
+            group_row_on_line(
+                settings_row("技能提示词正文")
+                    .stacked(true)
+                    .control(bind_target(
+                        widget(TextArea::new("").auto_grow(4, 10))
+                            .placeholder("输入触发该技能时注入的指令正文")
+                            .model(settings.draft_skill_body()),
+                        target_ids::SETTINGS_SKILL_BODY,
+                    )),
+            ),
+        ],
+    )
+    .into_any()
+}
+
+pub(super) fn build_skill_editor_footer(store: Store<WorkbenchStore>) -> AnyView {
+    let settings = store.settings();
+    widget(settings_footer_bar())
+        .children((
+            bind_target(
+                subtle_small_button("取消"),
+                target_ids::SETTINGS_SKILL_CANCEL_EDIT,
+            )
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::CancelEditGlobalSkill,
+                ));
+            }),
+            bind_target(
+                primary_small_button("保存技能"),
+                target_ids::SETTINGS_SKILL_SAVE,
+            )
+            .disabled(move || {
+                let name = settings.draft_skill_name().get();
+                let trimmed = name.trim();
+                trimmed.is_empty()
+                    || trimmed.contains('/')
+                    || trimmed.contains('\\')
+                    || trimmed.contains(char::is_whitespace)
+                    || settings.draft_skill_body().get().trim().is_empty()
+            })
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::CreateGlobalSkill,
+                ));
+            }),
+        ))
+        .into_any()
 }
 
 pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -1583,62 +1694,70 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
         target_ids::SETTINGS_HOOK_SCOPE,
     );
     let import_card = settings_group(
-        Some(String::from("作用域与导入 .claude/settings.json Hooks")),
+        Some(String::from("作用域与导入 Claude 钩子配置")),
         vec![
             group_row_on_line(
                 settings_row("目标配置作用域")
-                    .hint("决定导入 Hooks 与下方新增规则的保存位置")
+                    .hint("决定导入钩子与新增规则的保存位置")
                     .control(scope_pills),
             ),
             group_row_on_line(
-                settings_row("Claude settings.json 路径")
-                .hint("导入到当前选中的作用域（全局默认 ~/.claude/settings.json，当前项目默认 <工作区>/.claude/settings.json）")
-                .stacked(true)
-                .control(
-                    widget(
-                        Stack::bar(0.0)
-                            .gap_step(SpacingRole::Buttons)
-                            .wrap(true)
-                            .align(AlignSpec::Center)
-                            .min_width(LengthSpec::Px(0.0)),
-                    )
-                    .children((
+                settings_row("外部配置文件路径")
+                    .hint("导入到上方当前选中的作用域，留空自动查找默认配置路径")
+                    .stacked(true)
+                    .control(
                         widget(
-                            Stack::row(0.0)
-                                .width(LengthSpec::Px(0.0))
-                                .grow(1.0)
-                                .shrink(1.0)
-                                .min_width(LengthSpec::Px(0.0))
-                                .with_layout(|l| {
-                                    l.allow_shrink = true;
-                                }),
+                            Stack::bar(0.0)
+                                .gap_step(SpacingRole::Buttons)
+                                .wrap(true)
+                                .align(AlignSpec::Center)
+                                .min_width(LengthSpec::Px(0.0)),
                         )
-                        .children(bind_target(
-                            text_input()
-                                .placeholder("留空自动查找默认 .claude/settings.json")
-                                .model(settings.draft_hook_import_path()),
-                            target_ids::SETTINGS_HOOK_IMPORT_PATH,
+                        .children((
+                            widget(
+                                Stack::row(0.0)
+                                    .width(LengthSpec::Px(0.0))
+                                    .grow(1.0)
+                                    .shrink(1.0)
+                                    .min_width(LengthSpec::Px(0.0))
+                                    .with_layout(|l| {
+                                        l.allow_shrink = true;
+                                    }),
+                            )
+                            .children(bind_target(
+                                text_input()
+                                    .placeholder("留空自动查找默认 Claude 设置文件")
+                                    .model(settings.draft_hook_import_path()),
+                                target_ids::SETTINGS_HOOK_IMPORT_PATH,
+                            )),
+                            bind_target(
+                                subtle_small_button("导入 Claude 钩子配置"),
+                                target_ids::SETTINGS_HOOK_IMPORT_CLAUDE,
+                            )
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::ImportClaudeSettingsHooks,
+                                ));
+                            }),
                         )),
-                        bind_target(
-                            subtle_small_button("导入 .claude/settings.json Hooks"),
-                            target_ids::SETTINGS_HOOK_IMPORT_CLAUDE,
-                        )
-                        .on_cx(|_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                SettingsMsg::ImportClaudeSettingsHooks,
-                            ));
-                        }),
-                    )),
-                ),
-        )],
+                    ),
+            ),
+        ],
     );
 
     let list_section = widget(list_section_column()).children((
-        section_heading("已配置的钩子规则"),
-        settings_empty_card(
+        section_header_with_add(
+            "已配置的钩子规则",
+            "新增钩子规则",
+            target_ids::SETTINGS_HOOK_NEW,
+            SettingsEditor::Hook,
+        ),
+        settings_empty_action_card(
             move || settings.hook_rules().is_empty(),
             "暂无钩子规则",
-            "可在下方添加在工具调用或对话生命周期节点自动执行的脚本规则。",
+            "可添加在工具调用或对话生命周期节点自动执行的脚本规则。",
+            "新增钩子规则",
+            SettingsEditor::Hook,
         ),
         settings
             .hook_rules()
@@ -1662,7 +1781,7 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
                 let delete_target =
                     format!("{}{}", target_ids::SETTINGS_HOOK_DELETE_PREFIX, id_val);
 
-                widget(outlined_item_card(SpacingStep::Xs)).children((
+                widget(surface_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
                         text(rule.id()).foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
@@ -1769,296 +1888,312 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
             }),
     ));
 
-    let form_card = dynamic(
-        move || !settings.draft_editing_hook_id().get().trim().is_empty(),
-        move |is_editing| {
-            let is_editing = *is_editing;
-            let matcher_kind_pills = bind_target(
-                segmented().label("匹配模式").children((
-                    segmented_option("通配 (Glob)")
-                        .selected(move || {
-                            !matches!(
-                                settings.draft_hook_matcher_kind().get().as_str(),
-                                "exact" | "regex"
-                            )
-                        })
-                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                SettingsMsg::SetDraftHookMatcherKind("glob"),
-                            ));
-                        }),
-                    segmented_option("精确 (Exact)")
-                        .selected(move || settings.draft_hook_matcher_kind().get() == "exact")
-                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                SettingsMsg::SetDraftHookMatcherKind("exact"),
-                            ));
-                        }),
-                    segmented_option("正则 (Regex)")
-                        .selected(move || settings.draft_hook_matcher_kind().get() == "regex")
-                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                SettingsMsg::SetDraftHookMatcherKind("regex"),
-                            ));
-                        }),
-                )),
-                target_ids::SETTINGS_HOOK_MATCHER_KIND,
-            );
-            let event_select = bind_target(
-                select()
-                    .label("触发事件")
-                    .options(vec![
-                        SelectOption::new("PreToolUse", "工具调用前"),
-                        SelectOption::new("PostToolUse", "工具调用后"),
-                        SelectOption::new("PostToolUseFailure", "工具调用失败"),
-                        SelectOption::new("SessionStart", "会话开始时"),
-                        SelectOption::new("TurnEnd", "轮次结束时"),
-                        SelectOption::new("UserPromptSubmit", "用户提交提示词"),
-                        SelectOption::new("Stop", "停止生成时"),
-                        SelectOption::new("SubagentStart", "子代理启动时"),
-                        SelectOption::new("SubagentStop", "子代理结束时"),
-                        SelectOption::new("Notification", "系统通知时"),
-                        SelectOption::new("PreCompact", "上下文压缩前"),
-                        SelectOption::new("PermissionRequest", "权限请求时"),
-                    ])
-                    .value(move || Some(Arc::from(settings.draft_hook_event().get())))
-                    .on_cx(|_, event: &SelectChanged, cx| {
-                        let static_ev = match event.value.as_ref() {
-                            "PostToolUse" => "PostToolUse",
-                            "PostToolUseFailure" => "PostToolUseFailure",
-                            "SessionStart" => "SessionStart",
-                            "TurnEnd" => "TurnEnd",
-                            "UserPromptSubmit" => "UserPromptSubmit",
-                            "Stop" => "Stop",
-                            "SubagentStart" => "SubagentStart",
-                            "SubagentStop" => "SubagentStop",
-                            "Notification" => "Notification",
-                            "PreCompact" => "PreCompact",
-                            "PermissionRequest" => "PermissionRequest",
-                            _ => "PreToolUse",
-                        };
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            SettingsMsg::SetDraftHookEvent(static_ev),
-                        ));
-                    }),
-                target_ids::SETTINGS_HOOK_EVENT,
-            );
+    widget(settings_section_column()).children((list_section, import_card))
+}
 
-            settings_group(
-                Some(String::from(if is_editing {
-                    "编辑钩子规则"
-                } else {
-                    "新增钩子规则"
-                })),
-                vec![
-                    group_row_on_line(
-                        settings_row("规则标识").stacked(true).control(bind_target(
-                            text_input()
-                                .placeholder("规则标识（如 block-force-push）")
-                                .model(settings.draft_hook_id()),
-                            target_ids::SETTINGS_HOOK_ID,
-                        )),
-                    ),
-                    group_row_on_line(settings_row("触发事件").control(event_select)),
-                    group_row_on_line(settings_row("匹配策略").control(matcher_kind_pills)),
-                    group_row_on_line(
-                        settings_row("工具匹配规则")
-                            .stacked(true)
-                            .error(move || {
+pub(super) fn build_hook_editor_body(store: Store<WorkbenchStore>) -> AnyView {
+    let settings = store.settings();
+    let matcher_kind_pills = bind_target(
+        segmented().label("匹配模式").children((
+            segmented_option("通配匹配")
+                .selected(move || {
+                    !matches!(
+                        settings.draft_hook_matcher_kind().get().as_str(),
+                        "exact" | "regex"
+                    )
+                })
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftHookMatcherKind("glob"),
+                    ));
+                }),
+            segmented_option("精确匹配")
+                .selected(move || settings.draft_hook_matcher_kind().get() == "exact")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftHookMatcherKind("exact"),
+                    ));
+                }),
+            segmented_option("正则匹配")
+                .selected(move || settings.draft_hook_matcher_kind().get() == "regex")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftHookMatcherKind("regex"),
+                    ));
+                }),
+        )),
+        target_ids::SETTINGS_HOOK_MATCHER_KIND,
+    );
+    let event_select = bind_target(
+        select()
+            .label("触发事件")
+            .options(vec![
+                SelectOption::new("PreToolUse", "工具调用前"),
+                SelectOption::new("PostToolUse", "工具调用后"),
+                SelectOption::new("PostToolUseFailure", "工具调用失败"),
+                SelectOption::new("SessionStart", "会话开始时"),
+                SelectOption::new("TurnEnd", "轮次结束时"),
+                SelectOption::new("UserPromptSubmit", "用户提交提示词"),
+                SelectOption::new("Stop", "停止生成时"),
+                SelectOption::new("SubagentStart", "子代理启动时"),
+                SelectOption::new("SubagentStop", "子代理结束时"),
+                SelectOption::new("Notification", "系统通知时"),
+                SelectOption::new("PreCompact", "上下文压缩前"),
+                SelectOption::new("PermissionRequest", "权限请求时"),
+            ])
+            .value(move || Some(Arc::from(settings.draft_hook_event().get())))
+            .on_cx(|_, event: &SelectChanged, cx| {
+                let static_ev = match event.value.as_ref() {
+                    "PostToolUse" => "PostToolUse",
+                    "PostToolUseFailure" => "PostToolUseFailure",
+                    "SessionStart" => "SessionStart",
+                    "TurnEnd" => "TurnEnd",
+                    "UserPromptSubmit" => "UserPromptSubmit",
+                    "Stop" => "Stop",
+                    "SubagentStart" => "SubagentStart",
+                    "SubagentStop" => "SubagentStop",
+                    "Notification" => "Notification",
+                    "PreCompact" => "PreCompact",
+                    "PermissionRequest" => "PermissionRequest",
+                    _ => "PreToolUse",
+                };
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::SetDraftHookEvent(static_ev),
+                ));
+            }),
+        target_ids::SETTINGS_HOOK_EVENT,
+    );
+
+    settings_group(
+        None,
+        vec![
+            group_row_on_line(
+                settings_row("规则标识").stacked(true).control(bind_target(
+                    text_input()
+                        .placeholder("规则标识（如 block-force-push）")
+                        .model(settings.draft_hook_id()),
+                    target_ids::SETTINGS_HOOK_ID,
+                )),
+            ),
+            group_row_on_line(settings_row("触发事件").control(event_select)),
+            group_row_on_line(settings_row("匹配策略").control(matcher_kind_pills)),
+            group_row_on_line(
+                settings_row("工具匹配规则")
+                    .stacked(true)
+                    .error(move || {
+                        let matcher = settings.draft_hook_matcher().get();
+                        let kind = settings.draft_hook_matcher_kind().get();
+                        validate_hook_regex_error(&matcher, &kind).map(Arc::from)
+                    })
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("如 terminal.*、^terminal\\..*$ 或 *")
+                            .model(settings.draft_hook_matcher())
+                            .bind(move |inp| {
                                 let matcher = settings.draft_hook_matcher().get();
                                 let kind = settings.draft_hook_matcher_kind().get();
-                                validate_hook_regex_error(&matcher, &kind).map(Arc::from)
-                            })
-                            .control(bind_target(
-                                text_input()
-                                    .placeholder("如 terminal.*、^terminal\\..*$ 或 *")
-                                    .model(settings.draft_hook_matcher()),
-                                target_ids::SETTINGS_HOOK_MATCHER,
-                            )),
+                                inp.invalid = validate_hook_regex_error(&matcher, &kind).is_some();
+                            }),
+                        target_ids::SETTINGS_HOOK_MATCHER,
+                    )),
+            ),
+            group_row_on_line(
+                settings_row("执行命令").stacked(true).control(bind_target(
+                    text_input()
+                        .placeholder("如 python 或脚本路径")
+                        .model(settings.draft_hook_command()),
+                    target_ids::SETTINGS_HOOK_COMMAND,
+                )),
+            ),
+            group_row_on_line(
+                settings_row("命令参数（可选）")
+                    .stacked(true)
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("空格分隔参数（可选）")
+                            .model(settings.draft_hook_args()),
+                        target_ids::SETTINGS_HOOK_ARGS,
+                    )),
+            ),
+            group_row_on_line(
+                settings_row("工作目录（可选）").stacked(true).control(
+                    text_input()
+                        .placeholder("默认使用当前工作区根目录")
+                        .model(settings.draft_hook_cwd()),
+                ),
+            ),
+            group_row_on_line(
+                settings_row("环境变量（可选，每行 KEY=VALUE）")
+                    .stacked(true)
+                    .control(
+                        widget(TextArea::new("").auto_grow(2, 4))
+                            .placeholder("每行一条，例如：NODE_ENV=production")
+                            .model(settings.draft_hook_env()),
                     ),
-                    group_row_on_line(
-                        settings_row("执行命令").stacked(true).control(bind_target(
-                            text_input()
-                                .placeholder("如 python 或脚本路径")
-                                .model(settings.draft_hook_command()),
-                            target_ids::SETTINGS_HOOK_COMMAND,
-                        )),
-                    ),
-                    group_row_on_line(
-                        settings_row("命令参数（可选）")
-                            .stacked(true)
-                            .control(bind_target(
-                                text_input()
-                                    .placeholder("空格分隔参数（可选）")
-                                    .model(settings.draft_hook_args()),
-                                target_ids::SETTINGS_HOOK_ARGS,
-                            )),
-                    ),
-                    group_row_on_line(
-                        settings_row("工作目录（可选 cwd）")
-                            .stacked(true)
-                            .control(
-                                text_input()
-                                    .placeholder("默认使用当前工作区根目录")
-                                    .model(settings.draft_hook_cwd()),
-                            ),
-                    ),
-                    group_row_on_line(
-                        settings_row("环境变量（可选 KEY=VALUE）")
-                            .stacked(true)
-                            .control(
-                                widget(TextArea::new("").auto_grow(2, 4))
-                                    .placeholder("每行一条，例如：NODE_ENV=production")
-                                    .model(settings.draft_hook_env()),
-                            ),
-                    ),
-                    group_row_on_line(
-                        settings_row("超时时间（毫秒）")
-                            .stacked(true)
-                            .error(move || {
+            ),
+            group_row_on_line(
+                settings_row("超时时间（毫秒）")
+                    .stacked(true)
+                    .error(move || {
+                        let raw = settings.draft_hook_timeout_ms().get();
+                        let trimmed = raw.trim();
+                        (!trimmed.is_empty() && !trimmed.parse::<u64>().is_ok_and(|v| v > 0))
+                            .then(|| Arc::from("超时时间必须为大于 0 的整数毫秒"))
+                    })
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("默认 10000")
+                            .model(settings.draft_hook_timeout_ms())
+                            .bind(move |inp| {
                                 let raw = settings.draft_hook_timeout_ms().get();
                                 let trimmed = raw.trim();
-                                (!trimmed.is_empty()
-                                    && !trimmed.parse::<u64>().is_ok_and(|v| v > 0))
-                                .then(|| Arc::from("超时时间必须为大于 0 的整数毫秒"))
-                            })
-                            .control(bind_target(
-                                text_input()
-                                    .placeholder("默认 10000")
-                                    .model(settings.draft_hook_timeout_ms()),
-                                target_ids::SETTINGS_HOOK_TIMEOUT_MS,
-                            )),
-                    ),
-                    group_row_on_line(
-                        settings_row("Hook 试运行测试 (Dry-Run)")
-                            .hint("使用样例工具名验证匹配策略并预览执行命令")
-                            .stacked(true)
-                            .control(
+                                inp.invalid = !trimmed.is_empty()
+                                    && !trimmed.parse::<u64>().is_ok_and(|v| v > 0);
+                            }),
+                        target_ids::SETTINGS_HOOK_TIMEOUT_MS,
+                    )),
+            ),
+            group_row_on_line(
+                settings_row("规则试运行测试")
+                    .hint("使用样例工具名验证匹配策略并预览执行命令")
+                    .stacked(true)
+                    .control(
+                        widget(
+                            Stack::column(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .children((
+                            widget(
+                                Stack::bar(0.0)
+                                    .gap_step(SpacingRole::Buttons)
+                                    .wrap(true)
+                                    .align(nana_ui::runtime::AlignSpec::Center)
+                                    .min_width(LengthSpec::Px(0.0)),
+                            )
+                            .children((
                                 widget(
-                                    Stack::column(0.0)
-                                        .gap_step(SpacingStep::Xs)
-                                        .min_width(LengthSpec::Px(0.0)),
+                                    Stack::row(0.0)
+                                        .width(LengthSpec::Px(0.0))
+                                        .grow(1.0)
+                                        .shrink(1.0)
+                                        .min_width(LengthSpec::Px(0.0))
+                                        .with_layout(|l| {
+                                            l.allow_shrink = true;
+                                        }),
                                 )
-                                .children((
-                                    widget(
-                                        Stack::bar(0.0)
-                                            .gap_step(SpacingRole::Buttons)
-                                            .wrap(true)
-                                            .align(nana_ui::runtime::AlignSpec::Center)
-                                            .min_width(LengthSpec::Px(0.0)),
-                                    )
-                                    .children((
-                                        widget(
-                                            Stack::row(0.0)
-                                                .width(LengthSpec::Px(0.0))
-                                                .grow(1.0)
-                                                .shrink(1.0)
-                                                .min_width(LengthSpec::Px(0.0))
-                                                .with_layout(|l| {
-                                                    l.allow_shrink = true;
-                                                }),
-                                        )
-                                        .children(bind_target(
-                                            text_input()
-                                                .placeholder("样例工具名（默认 terminal.exec）")
-                                                .model(settings.draft_hook_test_tool()),
-                                            target_ids::SETTINGS_HOOK_TEST_TOOL,
-                                        )),
-                                        bind_target(
-                                            switch("实际执行脚本")
-                                                .checked(move || {
-                                                    settings.draft_hook_test_execute().get()
-                                                })
-                                                .on_cx(|_, ev: &nana_ui::runtime::ToggleChanged, cx| {
-                                                    cx.dispatch_program_all(
-                                                        crate::messages::DesktopMessage::from(
-                                                            SettingsMsg::ToggleDraftHookTestExecute(
-                                                                ev.checked,
-                                                            ),
-                                                        ),
-                                                    );
-                                                }),
-                                            target_ids::SETTINGS_HOOK_TEST_EXECUTE,
-                                        ),
-                                        bind_target(
-                                            subtle_small_button("测试 Hook"),
-                                            target_ids::SETTINGS_HOOK_DRY_RUN,
-                                        )
-                                        .disabled(move || {
-                                            settings.draft_hook_command().get().trim().is_empty()
-                                                || validate_hook_regex_error(
-                                                    &settings.draft_hook_matcher().get(),
-                                                    &settings.draft_hook_matcher_kind().get(),
-                                                )
-                                                .is_some()
-                                        })
-                                        .on_cx(|_, _: &Activate, cx| {
+                                .children(bind_target(
+                                    text_input()
+                                        .placeholder("样例工具名（默认 terminal.exec）")
+                                        .model(settings.draft_hook_test_tool()),
+                                    target_ids::SETTINGS_HOOK_TEST_TOOL,
+                                )),
+                                bind_target(
+                                    switch("实际执行脚本")
+                                        .checked(move || settings.draft_hook_test_execute().get())
+                                        .on_cx(|_, ev: &nana_ui::runtime::ToggleChanged, cx| {
                                             cx.dispatch_program_all(
                                                 crate::messages::DesktopMessage::from(
-                                                    SettingsMsg::TestHookDryRun,
+                                                    SettingsMsg::ToggleDraftHookTestExecute(
+                                                        ev.checked,
+                                                    ),
                                                 ),
                                             );
                                         }),
-                                    )),
-                                    widget(TextArea::new("").auto_grow(2, 4))
-                                        .placeholder("可选样例 tool_input JSON（如 {\"command\":\"git status\"}）")
-                                        .model(settings.draft_hook_test_input()),
-                                    dynamic(
-                                        move || {
-                                            (
-                                                settings.hook_dry_run_summary().get(),
-                                                settings.hook_dry_run_ok().get(),
-                                            )
+                                    target_ids::SETTINGS_HOOK_TEST_EXECUTE,
+                                ),
+                                bind_target(
+                                    subtle_small_button("测试规则"),
+                                    target_ids::SETTINGS_HOOK_DRY_RUN,
+                                )
+                                .disabled(move || {
+                                    settings.draft_hook_command().get().trim().is_empty()
+                                        || validate_hook_regex_error(
+                                            &settings.draft_hook_matcher().get(),
+                                            &settings.draft_hook_matcher_kind().get(),
+                                        )
+                                        .is_some()
+                                })
+                                .on_cx(|_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        SettingsMsg::TestHookDryRun,
+                                    ));
+                                }),
+                            )),
+                            widget(TextArea::new("").auto_grow(2, 4))
+                                .placeholder("可选样例参数 JSON（如 {\"command\":\"git status\"}）")
+                                .model(settings.draft_hook_test_input()),
+                            dynamic(
+                                move || {
+                                    (
+                                        settings.hook_dry_run_summary().get(),
+                                        settings.hook_dry_run_ok().get(),
+                                    )
+                                },
+                                |(summary, ok)| {
+                                    if summary.is_empty() {
+                                        return ().into_any();
+                                    }
+                                    let summary_owned = summary.clone();
+                                    callout(
+                                        tabler::INFO_CIRCLE,
+                                        if *ok {
+                                            StatusTone::Success
+                                        } else {
+                                            StatusTone::Info
                                         },
-                                        |(summary, ok)| {
-                                            if summary.is_empty() {
-                                                return ().into_any();
-                                            }
-                                            let summary_owned = summary.clone();
-                                            callout(
-                                                tabler::INFO_CIRCLE,
-                                                if *ok {
-                                                    StatusTone::Success
-                                                } else {
-                                                    StatusTone::Info
-                                                },
-                                                move || summary_owned.clone(),
-                                            )
-                                            .quiet()
-                                            .into_any()
-                                        },
-                                    ),
-                                )),
+                                        move || summary_owned.clone(),
+                                    )
+                                    .quiet()
+                                    .into_any()
+                                },
                             ),
+                        )),
                     ),
-                ],
-            )
-            .footer(settings_form_footer(
-                is_editing,
-                target_ids::SETTINGS_HOOK_CANCEL_EDIT,
-                || SettingsMsg::CancelEditHookRule.into(),
-                target_ids::SETTINGS_HOOK_SAVE,
-                "保存钩子规则",
-                move || {
-                    let timeout_raw = settings.draft_hook_timeout_ms().get();
-                    let timeout_trimmed = timeout_raw.trim();
-                    let timeout_invalid = !timeout_trimmed.is_empty()
-                        && !timeout_trimmed.parse::<u64>().is_ok_and(|v| v > 0);
-                    settings.draft_hook_id().get().trim().is_empty()
-                        || settings.draft_hook_command().get().trim().is_empty()
-                        || timeout_invalid
-                        || validate_hook_regex_error(
-                            &settings.draft_hook_matcher().get(),
-                            &settings.draft_hook_matcher_kind().get(),
-                        )
-                        .is_some()
-                },
-                || SettingsMsg::SaveHookRule.into(),
-            ))
-        },
-    );
+            ),
+        ],
+    )
+    .into_any()
+}
 
-    widget(settings_section_column()).children((list_section, import_card, form_card))
+pub(super) fn build_hook_editor_footer(store: Store<WorkbenchStore>) -> AnyView {
+    let settings = store.settings();
+    widget(settings_footer_bar())
+        .children((
+            bind_target(
+                subtle_small_button("取消"),
+                target_ids::SETTINGS_HOOK_CANCEL_EDIT,
+            )
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::CancelEditHookRule,
+                ));
+            }),
+            bind_target(
+                primary_small_button("保存钩子规则"),
+                target_ids::SETTINGS_HOOK_SAVE,
+            )
+            .disabled(move || {
+                let timeout_raw = settings.draft_hook_timeout_ms().get();
+                let timeout_trimmed = timeout_raw.trim();
+                let timeout_invalid = !timeout_trimmed.is_empty()
+                    && !timeout_trimmed.parse::<u64>().is_ok_and(|v| v > 0);
+                settings.draft_hook_id().get().trim().is_empty()
+                    || settings.draft_hook_command().get().trim().is_empty()
+                    || timeout_invalid
+                    || validate_hook_regex_error(
+                        &settings.draft_hook_matcher().get(),
+                        &settings.draft_hook_matcher_kind().get(),
+                    )
+                    .is_some()
+            })
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::SaveHookRule,
+                ));
+            }),
+        ))
+        .into_any()
 }
 
 pub(super) fn build_extensions_management_view(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -2099,7 +2234,12 @@ pub(super) fn build_extensions_management_view(store: Store<WorkbenchStore>) -> 
                     .control(bind_target(
                         text_input()
                             .placeholder("如 my-custom-tool")
-                            .model(settings.draft_plugin_id()),
+                            .model(settings.draft_plugin_id())
+                            .bind(move |inp| {
+                                let raw = settings.draft_plugin_id().get();
+                                let trimmed = raw.trim();
+                                inp.invalid = !trimmed.is_empty() && !is_valid_plugin_id(trimmed);
+                            }),
                         target_ids::PLUGINS_ID,
                     )),
             ),
@@ -2164,7 +2304,7 @@ pub(super) fn build_extensions_management_view(store: Store<WorkbenchStore>) -> 
                 let unload_target = format!("{}{}", target_ids::PLUGINS_UNLOAD_PREFIX, id_val);
                 let delete_target = format!("{}{}", target_ids::PLUGINS_DELETE_PREFIX, id_val);
 
-                widget(outlined_item_card(SpacingStep::Xs)).children((
+                widget(surface_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
                         text(plugin.name()).foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),

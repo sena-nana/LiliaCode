@@ -30,6 +30,8 @@ pub struct WorkspaceLayoutPrefs {
     #[serde(default)]
     pub inspector_visible: bool,
     #[serde(default)]
+    pub inspector_pinned: bool,
+    #[serde(default)]
     pub diff_split_layout: bool,
     #[serde(default)]
     pub active_project_id: String,
@@ -72,6 +74,7 @@ impl Default for WorkspaceLayoutPrefs {
         Self {
             sidebar_visible: true,
             inspector_visible: false,
+            inspector_pinned: false,
             diff_split_layout: false,
             active_project_id: String::new(),
             active_task_id: String::new(),
@@ -191,6 +194,8 @@ pub struct ShellStore {
     pub close_to_tray: bool,
     pub diff_split_layout: bool,
     pub inspector_visible: bool,
+    pub inspector_pinned: bool,
+    pub sidebar_floating_open: bool,
     pub active_right_panel: WorkbenchTab,
     pub inspector_width_px: u32,
     pub inspector_user_resized: bool,
@@ -247,6 +252,8 @@ impl ShellStore {
             close_to_tray: false,
             diff_split_layout: false,
             inspector_visible: false,
+            inspector_pinned: false,
+            sidebar_floating_open: false,
             active_right_panel: WorkbenchTab::Diff,
             inspector_width_px: DEFAULT_INSPECTOR_WIDTH_PX,
             inspector_user_resized: false,

@@ -460,9 +460,18 @@ impl LiliaDesktopApp {
         }
         if settings.remote_configured_port().get_untracked() != configured_port {
             settings.remote_configured_port().set(configured_port);
-            settings.draft_remote_port().set(configured_port.to_string());
-        } else if settings.draft_remote_port().get_untracked().trim().is_empty() {
-            settings.draft_remote_port().set(configured_port.to_string());
+            settings
+                .draft_remote_port()
+                .set(configured_port.to_string());
+        } else if settings
+            .draft_remote_port()
+            .get_untracked()
+            .trim()
+            .is_empty()
+        {
+            settings
+                .draft_remote_port()
+                .set(configured_port.to_string());
         }
         if settings.lilia_home_path().get_untracked() != home_path {
             settings.lilia_home_path().set(home_path);
@@ -633,12 +642,13 @@ impl LiliaDesktopApp {
     ) -> Result<(), DesktopError> {
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             std::thread::spawn(move || {
-                let (autostart_enabled, autostart_error) = match lilia_platform::is_autostart_enabled(
-                    lilia_platform::DEFAULT_AUTOSTART_APP_NAME,
-                ) {
-                    Ok(enabled) => (enabled, None),
-                    Err(err) => (false, Some(err.to_string())),
-                };
+                let (autostart_enabled, autostart_error) =
+                    match lilia_platform::is_autostart_enabled(
+                        lilia_platform::DEFAULT_AUTOSTART_APP_NAME,
+                    ) {
+                        Ok(enabled) => (enabled, None),
+                        Err(err) => (false, Some(err.to_string())),
+                    };
                 let keyring_status = lilia_platform::check_keyring_status();
                 dispatch_ctx.dispatch(
                     SettingsMsg::SystemDiagnosticsSynced {
@@ -758,8 +768,7 @@ impl LiliaDesktopApp {
         settings.update_error().set(String::new());
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             std::thread::spawn(move || {
-                let outcome =
-                    lilia_platform::check_latest_release(env!("CARGO_PKG_VERSION"), None);
+                let outcome = lilia_platform::check_latest_release(env!("CARGO_PKG_VERSION"), None);
                 dispatch_ctx.dispatch(SettingsMsg::UpdateCheckCompleted(outcome).into());
             });
             cx.flush_reactive()?;

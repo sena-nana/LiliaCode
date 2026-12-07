@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
-use nana_ui::runtime::view::{IntoView, Store, StorePath, dynamic, status_badge, when, widget};
+use nana_ui::runtime::view::{
+    IntoView, Store, StoreList, StorePath, dynamic, status_badge, when, widget,
+};
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, IconGlyph, LengthSpec,
     MenuItemMark, NodeStyle, PopoverPlacement, SemanticColorRole, Stack, StatusBar, StatusTone,
@@ -209,11 +211,14 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
     .children((project_control, branch_button, remote_indicator));
 
     let conv = store.conversation();
-    let telemetry_readout = widget(
-        Button::new("")
+    let telemetry_readout = widget({
+        let mut btn = Button::new("")
             .kind(ButtonKind::Text)
-            .size(ControlSize::Small),
-    )
+            .size(ControlSize::Small)
+            .icon(tabler::PACKAGE);
+        btn.accessible_name = String::from("压缩当前会话上下文");
+        btn
+    })
     .flex_shrink(1.0)
     .min_width(LengthSpec::Px(0.0))
     .visible(move || {
@@ -221,6 +226,16 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
             || conv.telemetry_context_window().get() > 0
             || settings.cache_hit_label().get().trim() != "--"
             || conv.telemetry_cost_label().get() != "$0.00"
+    })
+    .disabled(move || {
+        let active_task = shell.active_task_id().get();
+        let generating = !active_task.is_empty()
+            && conv
+                .generating_task_ids()
+                .get()
+                .iter()
+                .any(|id| id == &active_task);
+        generating || conv.timeline_entries().is_empty()
     })
     .bind(move |btn| {
         let high = conv
@@ -258,16 +273,11 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
         ));
     });
 
-    let status_row = widget(
-        Stack::bar(0.0)
-            .gap_step(SpacingStep::Sm)
-            .align(AlignSpec::Center)
-            .width(LengthSpec::Fill)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((left_group, widget(Stack::spacer()), telemetry_readout));
-
-    widget(StatusBar::new().label("工作区上下文状态").chrome(false)).children(status_row)
+    widget(StatusBar::new().label("工作区上下文状态").chrome(false)).children((
+        left_group,
+        widget(Stack::spacer()),
+        telemetry_readout,
+    ))
 }
 
 fn format_compact_tokens(tokens: u64) -> String {

@@ -520,8 +520,7 @@ pub fn trajectory_rows_from_view(view: &LiliaTrajectoryView) -> Vec<TrajectoryRo
         }
         if row.step_duration_ms > 0 {
             let start_ms = row.offset_ms.saturating_sub(row.step_duration_ms);
-            if let Some(raw_start_bp) = start_ms.saturating_mul(10_000).checked_div(total_span_ms)
-            {
+            if let Some(raw_start_bp) = start_ms.saturating_mul(10_000).checked_div(total_span_ms) {
                 let start_bp = raw_start_bp.min(9_700) as u16;
                 let max_width = 10_000_u64.saturating_sub(start_bp as u64).max(300);
                 let width_bp = row

@@ -17,8 +17,8 @@ use crate::composer::skill_rows_from_descriptors;
 use crate::messages::SettingsMsg;
 use crate::store::{
     ConversationStoreStoreFields, HookRuleExtra, HookRuleRow, McpElicitationFieldRow,
-    McpElicitationRow, McpServerExtra, McpServerRow, SettingsStoreStoreFields, SkillDetailRow,
-    SkillParseWarningRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    McpElicitationRow, McpServerExtra, McpServerRow, SettingsEditor, SettingsStoreStoreFields,
+    SkillDetailRow, SkillParseWarningRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
 };
 
 impl LiliaDesktopApp {
@@ -499,7 +499,7 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    fn reset_mcp_form(store: Store<WorkbenchStore>) {
+    pub(super) fn reset_mcp_form(store: Store<WorkbenchStore>) {
         let settings = store.settings();
         settings.draft_mcp_editing_name().set(String::new());
         settings
@@ -524,6 +524,7 @@ impl LiliaDesktopApp {
         settings.draft_mcp_oauth_token_url().set(String::new());
         settings.draft_mcp_oauth_scopes().set(String::new());
         settings.draft_mcp_requires_approval().set(true);
+        settings.active_editor().set(SettingsEditor::None);
     }
 
     pub fn save_mcp_server(
@@ -598,10 +599,10 @@ impl LiliaDesktopApp {
         let parsed_cwd = (!cwd_text.trim().is_empty()).then(|| PathBuf::from(cwd_text.trim()));
         let parsed_env = parse_kv_lines(&env_text, '=');
         let parsed_headers = parse_kv_lines(&headers_text, ':');
-        let auth_header_opt = (!auth_header_raw.trim().is_empty())
-            .then(|| auth_header_raw.trim().to_owned());
-        let auth_scheme_opt = (!auth_scheme_raw.trim().is_empty())
-            .then(|| auth_scheme_raw.trim().to_owned());
+        let auth_header_opt =
+            (!auth_header_raw.trim().is_empty()).then(|| auth_header_raw.trim().to_owned());
+        let auth_scheme_opt =
+            (!auth_scheme_raw.trim().is_empty()).then(|| auth_scheme_raw.trim().to_owned());
         let oauth_draft = McpOAuthDraft {
             client_id: oauth_client_id,
             auth_url: oauth_auth_url,
@@ -840,6 +841,7 @@ impl LiliaDesktopApp {
                     settings.draft_mcp_auth_scheme().set(String::new());
                 }
             }
+            settings.active_editor().set(SettingsEditor::Mcp);
             cx.flush_reactive()?;
         }
         Ok(())
@@ -994,7 +996,7 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    fn reset_hook_form(store: Store<WorkbenchStore>) {
+    pub(super) fn reset_hook_form(store: Store<WorkbenchStore>) {
         let settings = store.settings();
         settings.draft_editing_hook_id().set(String::new());
         settings
@@ -1005,9 +1007,7 @@ impl LiliaDesktopApp {
         settings.draft_hook_id().set(String::new());
         settings.draft_hook_event().set(String::from("PreToolUse"));
         settings.draft_hook_matcher().set(String::from("*"));
-        settings
-            .draft_hook_matcher_kind()
-            .set(String::from("glob"));
+        settings.draft_hook_matcher_kind().set(String::from("glob"));
         settings.draft_hook_command().set(String::new());
         settings.draft_hook_args().set(String::new());
         settings.draft_hook_cwd().set(String::new());
@@ -1016,6 +1016,7 @@ impl LiliaDesktopApp {
             .draft_hook_timeout_ms()
             .set(DEFAULT_HOOK_TIMEOUT_MS.to_string());
         settings.draft_hook_test_input().set(String::new());
+        settings.active_editor().set(SettingsEditor::None);
     }
 
     pub fn save_hook_rule(
@@ -1040,7 +1041,8 @@ impl LiliaDesktopApp {
         }
         let event = settings.draft_hook_event().get_untracked();
         let matcher = settings.draft_hook_matcher().get_untracked();
-        let matcher_kind = parse_hook_matcher_kind(&settings.draft_hook_matcher_kind().get_untracked());
+        let matcher_kind =
+            parse_hook_matcher_kind(&settings.draft_hook_matcher_kind().get_untracked());
         let command = settings.draft_hook_command().get_untracked();
         if command.trim().is_empty() {
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
@@ -1077,7 +1079,12 @@ impl LiliaDesktopApp {
         };
         let existing = self.harness_read().list_hooks().ok().and_then(|list| {
             list.into_iter().find(|r| {
-                r.id == lookup_id && (if is_editing { r.scope == prev_scope } else { r.scope == target_scope })
+                r.id == lookup_id
+                    && (if is_editing {
+                        r.scope == prev_scope
+                    } else {
+                        r.scope == target_scope
+                    })
             })
         });
 
@@ -1158,9 +1165,7 @@ impl LiliaDesktopApp {
                     env_text: String::new(),
                 });
             settings.draft_editing_hook_id().set(found.id.clone());
-            settings
-                .draft_hook_editing_scope()
-                .set(found.scope.clone());
+            settings.draft_hook_editing_scope().set(found.scope.clone());
             settings.draft_hook_scope().set(found.scope);
             settings.draft_hook_enabled().set(found.enabled);
             settings.draft_hook_id().set(found.id);
@@ -1175,6 +1180,7 @@ impl LiliaDesktopApp {
                 .draft_hook_timeout_ms()
                 .set(extra.timeout_ms.max(1).to_string());
             settings.hook_dry_run_summary().set(String::new());
+            settings.active_editor().set(SettingsEditor::Hook);
             cx.flush_reactive()?;
         }
         Ok(())
@@ -1200,14 +1206,16 @@ impl LiliaDesktopApp {
                 trimmed.to_owned()
             }
         };
-        let event = HookEvent::parse(&settings.draft_hook_event().get_untracked()).ok_or_else(|| {
-            DesktopError::Harness(HarnessError::Agent(String::from(
-                "不支持的钩子生命周期事件",
-            )))
-        })?;
+        let event =
+            HookEvent::parse(&settings.draft_hook_event().get_untracked()).ok_or_else(|| {
+                DesktopError::Harness(HarnessError::Agent(String::from(
+                    "不支持的钩子生命周期事件",
+                )))
+            })?;
         let matcher_raw = settings.draft_hook_matcher().get_untracked();
         let matcher = (!matcher_raw.trim().is_empty()).then(|| matcher_raw.trim().to_owned());
-        let matcher_kind = parse_hook_matcher_kind(&settings.draft_hook_matcher_kind().get_untracked());
+        let matcher_kind =
+            parse_hook_matcher_kind(&settings.draft_hook_matcher_kind().get_untracked());
         let command = settings.draft_hook_command().get_untracked();
         if command.trim().is_empty() {
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
@@ -1250,12 +1258,13 @@ impl LiliaDesktopApp {
         let tool_input = if test_input_raw.trim().is_empty() {
             None
         } else {
-            let parsed = serde_json::from_str::<serde_json::Value>(test_input_raw.trim())
-                .map_err(|err| {
+            let parsed = serde_json::from_str::<serde_json::Value>(test_input_raw.trim()).map_err(
+                |err| {
                     DesktopError::Harness(HarnessError::Agent(format!(
                         "Hook 样例输入 JSON 格式错误：{err}"
                     )))
-                })?;
+                },
+            )?;
             Some(parsed)
         };
         let payload = HookPayload {
@@ -1265,9 +1274,7 @@ impl LiliaDesktopApp {
             tool_name,
             tool_input,
             tool_output: None,
-            workspace_root: workspace
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
+            workspace_root: workspace.as_ref().map(|p| p.to_string_lossy().into_owned()),
             metadata: serde_json::Value::Null,
         };
         let execute = settings.draft_hook_test_execute().get_untracked();
@@ -1302,7 +1309,9 @@ impl LiliaDesktopApp {
         drop(guard);
 
         let summary = format_hook_dry_run_summary(&result);
-        settings.hook_dry_run_ok().set(result.valid && result.matched);
+        settings
+            .hook_dry_run_ok()
+            .set(result.valid && result.matched);
         settings.hook_dry_run_summary().set(summary);
         self.show_toast(
             store,
@@ -1437,7 +1446,7 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    fn reset_skill_form(store: Store<WorkbenchStore>) {
+    pub(super) fn reset_skill_form(store: Store<WorkbenchStore>) {
         let settings = store.settings();
         settings.draft_editing_skill_name().set(String::new());
         settings
@@ -1447,6 +1456,7 @@ impl LiliaDesktopApp {
         settings.draft_skill_name().set(String::new());
         settings.draft_skill_description().set(String::new());
         settings.draft_skill_body().set(String::new());
+        settings.active_editor().set(SettingsEditor::None);
     }
 
     pub fn create_global_skill_action(
@@ -1601,13 +1611,12 @@ impl LiliaDesktopApp {
             SkillScope::Workspace => String::from("workspace"),
         };
         settings.draft_editing_skill_name().set(skill.name.clone());
-        settings
-            .draft_editing_skill_scope()
-            .set(scope_str.clone());
+        settings.draft_editing_skill_scope().set(scope_str.clone());
         settings.draft_skill_scope().set(scope_str);
         settings.draft_skill_name().set(skill.name);
         settings.draft_skill_description().set(skill.description);
         settings.draft_skill_body().set(skill.body);
+        settings.active_editor().set(SettingsEditor::Skill);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1774,8 +1783,9 @@ impl LiliaDesktopApp {
                                 &lilia_harness::KeyringCredentialResolver,
                                 Duration::from_secs(180),
                                 |url| {
-                                    lilia_platform::launcher::open_external(url)
-                                        .map_err(|err| lilia_harness::McpError::Transport(err.to_string()))
+                                    lilia_platform::launcher::open_external(url).map_err(|err| {
+                                        lilia_harness::McpError::Transport(err.to_string())
+                                    })
                                 },
                             )
                             .map_err(|err| err.to_string())
@@ -1824,10 +1834,7 @@ impl LiliaDesktopApp {
                         "success",
                         format!("已完成 `{name_trimmed}` OAuth 授权并重新连接"),
                     )),
-                    Ok(_) => Some((
-                        "success",
-                        format!("已完成 `{name_trimmed}` OAuth 授权登录"),
-                    )),
+                    Ok(_) => Some(("success", format!("已完成 `{name_trimmed}` OAuth 授权登录"))),
                     Err(err) => Some(("error", format!("OAuth 授权失败：{err}"))),
                 };
                 dispatch_ctx.dispatch(
@@ -1892,9 +1899,10 @@ impl LiliaDesktopApp {
                 .filter(|s| !s.is_empty())
                 .is_none()
             {
-                oauth_mut.token_credential_key = Some(
-                    lilia_harness::scoped_oauth_credential_key(&name_trimmed, hint),
-                );
+                oauth_mut.token_credential_key = Some(lilia_harness::scoped_oauth_credential_key(
+                    &name_trimmed,
+                    hint,
+                ));
             }
             oauth_mut.auth_url = oauth.auth_url;
             oauth_mut.token_url = oauth.token_url;
@@ -2213,9 +2221,7 @@ impl LiliaDesktopApp {
         let settings = store.settings();
         let request_id: serde_json::Value =
             serde_json::from_str(request_id_json).map_err(|err| {
-                DesktopError::Harness(HarnessError::Agent(format!(
-                    "无效的 MCP 请求标识：{err}"
-                )))
+                DesktopError::Harness(HarnessError::Agent(format!("无效的 MCP 请求标识：{err}")))
             })?;
         let raw_input = settings
             .mcp_elicitation_inputs()
@@ -2758,11 +2764,7 @@ fn parse_elicitation_schema_fields(schema: &serde_json::Value) -> Vec<McpElicita
     let required_names: std::collections::HashSet<&str> = schema
         .get("required")
         .and_then(serde_json::Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(serde_json::Value::as_str)
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
         .unwrap_or_default();
     props
         .iter()
@@ -2820,13 +2822,20 @@ fn parse_elicitation_schema_fields(schema: &serde_json::Value) -> Vec<McpElicita
 }
 
 fn format_hook_dry_run_summary(result: &lilia_harness::HookDryRunResult) -> String {
-    let match_label = if result.matched { "命中" } else { "未命中" };
+    let match_label = if result.matched {
+        "命中"
+    } else {
+        "未命中"
+    };
     let exec_label = if result.executed {
         let decision_str = result
             .decision
             .map(|d| format!("{d:?}"))
             .unwrap_or_else(|| String::from("None"));
-        format!(" · 已执行（决策: {decision_str}, {}ms）", result.duration_ms)
+        format!(
+            " · 已执行（决策: {decision_str}, {}ms）",
+            result.duration_ms
+        )
     } else {
         String::from(" · 仅匹配校验（未执行命令）")
     };
@@ -2843,12 +2852,7 @@ fn format_hook_dry_run_summary(result: &lilia_harness::HookDryRunResult) -> Stri
     };
     format!(
         "规则 `{}` {}{} · 命令：`{}`{}{}",
-        result.hook_id,
-        match_label,
-        exec_label,
-        result.command_preview,
-        reason_part,
-        stderr_part
+        result.hook_id, match_label, exec_label, result.command_preview, reason_part, stderr_part
     )
 }
 
@@ -2882,11 +2886,7 @@ fn parse_hook_matcher_kind(raw: &str) -> HookMatcherKind {
     }
 }
 
-fn parse_positive_timeout_ms(
-    raw: &str,
-    default_ms: u64,
-    label: &str,
-) -> Result<u64, DesktopError> {
+fn parse_positive_timeout_ms(raw: &str, default_ms: u64, label: &str) -> Result<u64, DesktopError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(default_ms);
@@ -2896,15 +2896,20 @@ fn parse_positive_timeout_ms(
         .ok()
         .filter(|v| *v > 0)
         .ok_or_else(|| {
-            DesktopError::Harness(HarnessError::Agent(format!("{label}必须为大于 0 的整数毫秒")))
+            DesktopError::Harness(HarnessError::Agent(format!(
+                "{label}必须为大于 0 的整数毫秒"
+            )))
         })
 }
 
 pub fn default_claude_desktop_config_path() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("APPDATA")
-            .map(|dir| PathBuf::from(dir).join("Claude").join("claude_desktop_config.json"))
+        std::env::var_os("APPDATA").map(|dir| {
+            PathBuf::from(dir)
+                .join("Claude")
+                .join("claude_desktop_config.json")
+        })
     }
     #[cfg(target_os = "macos")]
     {

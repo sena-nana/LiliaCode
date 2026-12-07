@@ -318,9 +318,8 @@ impl LiliaDesktopApp {
                     approved,
                 };
                 match context {
-                    Some(ctx) => self.start_async_approval_with_reason(
-                        window_id, cx, ctx, resolution, reason,
-                    ),
+                    Some(ctx) => self
+                        .start_async_approval_with_reason(window_id, cx, ctx, resolution, reason),
                     None => self.resolve_approval_with_reason(window_id, cx, resolution, reason),
                 }
             }
@@ -370,12 +369,9 @@ impl LiliaDesktopApp {
                         resolution,
                         cleaned_reason,
                     ),
-                    None => self.resolve_approval_with_reason(
-                        window_id,
-                        cx,
-                        resolution,
-                        cleaned_reason,
-                    ),
+                    None => {
+                        self.resolve_approval_with_reason(window_id, cx, resolution, cleaned_reason)
+                    }
                 }
             }
             ConversationMsg::ToggleLiveToolExpand(call_id) => {
@@ -541,7 +537,9 @@ impl LiliaDesktopApp {
                 width,
                 height,
                 rgba,
-            } => self.finish_open_markdown_image_lightbox(window_id, cx, title, width, height, &rgba),
+            } => {
+                self.finish_open_markdown_image_lightbox(window_id, cx, title, width, height, &rgba)
+            }
             ConversationMsg::OpenMarkdownDiagram { source } => {
                 self.open_markdown_diagram_lightbox(window_id, cx, &source)
             }
@@ -656,16 +654,13 @@ impl LiliaDesktopApp {
         let workspace_root = self.active_workspace_root(store)?;
         let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
         let guard = self.harness_read();
-        let expanded_prompt = expand_prompt_mentions_with_mcp(
-            &prompt,
-            workspace_root.as_deref(),
-            |server, uri| {
+        let expanded_prompt =
+            expand_prompt_mentions_with_mcp(&prompt, workspace_root.as_deref(), |server, uri| {
                 guard
                     .read_mcp_resource(server, uri)
                     .map(|val| format_mcp_resource_value(&val))
                     .map_err(|e| e.to_string())
-            },
-        );
+            });
         let _result = guard.run_task_prompt(&parsed_task, &expanded_prompt)?;
         drop(guard);
         self.record_prompt_history(&prompt);
@@ -929,7 +924,13 @@ impl LiliaDesktopApp {
         self.sync_active_queued_prompts_to_store(store, &active_task);
         if let Some(item) = next_item {
             if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
-                self.dispatch_queued_prompt_async(window_id, cx, &dispatch_ctx, &active_task, item)?;
+                self.dispatch_queued_prompt_async(
+                    window_id,
+                    cx,
+                    &dispatch_ctx,
+                    &active_task,
+                    item,
+                )?;
             } else {
                 self.dispatch_queued_prompt_sync(window_id, cx, &active_task, item)?;
             }
@@ -2041,10 +2042,7 @@ impl LiliaDesktopApp {
         };
         let mut reasons_map = HashMap::new();
         if !resolution.approved
-            && let Some(r) = reason
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            && let Some(r) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
             reasons_map.insert(action_id_key.clone(), r.to_owned());
         }
@@ -2151,7 +2149,11 @@ impl LiliaDesktopApp {
             gen_ids.push(task_id.clone());
             store.conversation().generating_task_ids().set(gen_ids);
         }
-        let running_count = store.conversation().generating_task_ids().get_untracked().len();
+        let running_count = store
+            .conversation()
+            .generating_task_ids()
+            .get_untracked()
+            .len();
         self.sync_tray_running_count(running_count);
         let mut streams = store.conversation().live_streams().get_untracked();
         let mut stream_state = LiveTaskStreamState::empty(task_id.clone());
@@ -3153,10 +3155,7 @@ impl LiliaDesktopApp {
         };
         let mut reasons_map = HashMap::new();
         if !resolution.approved
-            && let Some(r) = reason
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            && let Some(r) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
             reasons_map.insert(resolved_action_id.clone(), r.to_owned());
         }
@@ -3577,11 +3576,8 @@ impl LiliaDesktopApp {
                 None
             };
             if let Some((title, body)) = notification {
-                let _ = lilia_platform::send_desktop_notification_with_tag(
-                    title,
-                    &body,
-                    Some(task_id),
-                );
+                let _ =
+                    lilia_platform::send_desktop_notification_with_tag(title, &body, Some(task_id));
             }
         }
         self.refresh_global_pending_interactions(window_id, None);
@@ -4225,7 +4221,11 @@ impl LiliaDesktopApp {
         let store = session.store;
         let task_id = store.shell().active_task_id().get_untracked();
         if Self::is_task_generating(store, &task_id) {
-            self.show_toast(store, "warning", "当前会话正在生成回复，请等待完成或先点击停止");
+            self.show_toast(
+                store,
+                "warning",
+                "当前会话正在生成回复，请等待完成或先点击停止",
+            );
             self.sync_window_toast(window_id, cx)?;
             cx.flush_reactive()?;
             return Ok(());
@@ -4263,12 +4263,9 @@ impl LiliaDesktopApp {
         let Some(idx) = entries.iter().position(|e| e.id == row_id) else {
             return Ok(());
         };
-        let target_turn = entries[idx].user_turn_index.or_else(|| {
-            entries[..=idx]
-                .iter()
-                .rev()
-                .find_map(|e| e.user_turn_index)
-        });
+        let target_turn = entries[idx]
+            .user_turn_index
+            .or_else(|| entries[..=idx].iter().rev().find_map(|e| e.user_turn_index));
         let Some(target_turn) = target_turn else {
             self.show_toast(store, "warning", "未找到可重试的对话轮次");
             self.sync_window_toast(window_id, cx)?;
@@ -4356,12 +4353,7 @@ impl LiliaDesktopApp {
                     )?;
                     return self.select_workspace_file_with_ctx(window_id, cx, None, &rel_path);
                 }
-                self.open_activity_detail(
-                    window_id,
-                    cx,
-                    crate::store::WorkbenchTab::Files,
-                    None,
-                )
+                self.open_activity_detail(window_id, cx, crate::store::WorkbenchTab::Files, None)
             }
             StepKind::Search => {
                 if let Some(rel_path) = focus_file {
@@ -4390,18 +4382,12 @@ impl LiliaDesktopApp {
                 crate::store::WorkbenchTab::Diff,
                 focus_file,
             ),
-            StepKind::Run => self.open_activity_detail(
-                window_id,
-                cx,
-                crate::store::WorkbenchTab::Terminal,
-                None,
-            ),
-            StepKind::Web => self.open_activity_detail(
-                window_id,
-                cx,
-                crate::store::WorkbenchTab::Browser,
-                None,
-            ),
+            StepKind::Run => {
+                self.open_activity_detail(window_id, cx, crate::store::WorkbenchTab::Terminal, None)
+            }
+            StepKind::Web => {
+                self.open_activity_detail(window_id, cx, crate::store::WorkbenchTab::Browser, None)
+            }
             StepKind::Agent => self.open_activity_detail(
                 window_id,
                 cx,
@@ -4490,7 +4476,9 @@ impl LiliaDesktopApp {
         #[cfg(not(test))]
         {
             lilia_platform::launcher::open_path(preview_path.clone()).map_err(|err| {
-                DesktopError::Harness(HarnessError::Agent(format!("无法在浏览器中打开预览：{err}")))
+                DesktopError::Harness(HarnessError::Agent(format!(
+                    "无法在浏览器中打开预览：{err}"
+                )))
             })?;
         }
         self.show_toast(
@@ -4831,8 +4819,20 @@ pub(crate) fn extract_approval_rule_scope(
             } else if tokens.len() >= 2
                 && matches!(
                     clean_first.to_ascii_lowercase().as_str(),
-                    "cargo" | "git" | "npm" | "pnpm" | "yarn" | "python" | "python3" | "pytest"
-                        | "go" | "docker" | "kubectl" | "uv" | "pip" | "rustup"
+                    "cargo"
+                        | "git"
+                        | "npm"
+                        | "pnpm"
+                        | "yarn"
+                        | "python"
+                        | "python3"
+                        | "pytest"
+                        | "go"
+                        | "docker"
+                        | "kubectl"
+                        | "uv"
+                        | "pip"
+                        | "rustup"
                 )
             {
                 let second = tokens[1].trim_matches(|c| c == '"' || c == '\'' || c == '`');
@@ -4964,14 +4964,19 @@ pub(crate) fn parse_unified_diff_to_hunks(raw: &str) -> Vec<DiffHunk> {
             }
             continue;
         }
-        if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("diff --git ")
-        {
+        if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("diff --git ") {
             saw_diff_marker = true;
             if current_header.is_none() && !current_lines.is_empty() {
                 current_lines.clear();
             }
-            if let Some(path) = line.strip_prefix("+++ ").or_else(|| line.strip_prefix("--- ")) {
-                let cleaned = path.trim_start_matches("b/").trim_start_matches("a/").trim();
+            if let Some(path) = line
+                .strip_prefix("+++ ")
+                .or_else(|| line.strip_prefix("--- "))
+            {
+                let cleaned = path
+                    .trim_start_matches("b/")
+                    .trim_start_matches("a/")
+                    .trim();
                 if !cleaned.is_empty() && cleaned != "/dev/null" {
                     current_header = Some(format!("文件 {cleaned}"));
                 }
@@ -5006,11 +5011,7 @@ pub(crate) fn parse_unified_diff_to_hunks(raw: &str) -> Vec<DiffHunk> {
         hunks.push(DiffHunk::new(header, current_lines));
     }
 
-    if saw_diff_marker {
-        hunks
-    } else {
-        Vec::new()
-    }
+    if saw_diff_marker { hunks } else { Vec::new() }
 }
 
 pub(crate) fn build_markdown_export_from_entries(

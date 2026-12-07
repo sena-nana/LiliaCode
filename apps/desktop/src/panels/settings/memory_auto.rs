@@ -1,35 +1,39 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, dynamic, group_row_on_line, segmented, segmented_option,
-    select, settings_group, settings_row, status_badge, text, text_input, when, widget,
+    AnyView, IntoView, Store, StoreList, StorePath, group_row_on_line, node_ref, on_cleanup,
+    on_mount, search_input, segmented, segmented_option, select, settings_group, settings_row,
+    signal, status_badge, text, text_input, use_context, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, ControlSize, LengthSpec, SegmentedOptionChosen, SelectChanged,
-    SelectOption, SemanticColorRole, Stack, StatusTone, TextArea,
+    SelectOption, SemanticColorRole, StableNodeId, Stack, StatusTone, TextArea,
 };
 use nana_ui::theme::SpacingStep;
 
 use crate::messages::{PendingConfirmAction, SettingsMsg, ShellMsg};
-use crate::panels::outlined_item_card;
+use crate::panels::surface_item_card;
 use crate::store::{
     AutomationItemRowStoreFields, AutomationRunRowStoreFields, MemoryItemRowStoreFields,
-    SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields,
 };
-use crate::target_ids::{self, bind_target, bind_target_dynamic};
+use crate::target_ids::{self, TargetRegistry, bind_target, bind_target_dynamic};
 
 use super::{
-    danger_small_button, list_section_column, reactive_tag, scope_label_zh, section_heading,
-    settings_empty_card, settings_form_footer, settings_item_header, settings_row_actions_bar,
-    settings_section_column, subtle_small_button,
+    danger_small_button, list_section_column, primary_small_button, reactive_tag, scope_label_zh,
+    section_header_with_add, section_heading, settings_empty_action_card, settings_item_header,
+    settings_row_actions_bar, settings_section_column, subtle_small_button,
 };
 
 fn automation_run_status_display(raw: &str) -> (&'static str, StatusTone) {
     match raw.trim().to_ascii_lowercase().as_str() {
         "已完成" | "succeeded" | "completed" => ("已完成", StatusTone::Success),
         "失败" | "failed" => ("失败", StatusTone::Danger),
-        "等待审批" | "等待中" | "waiting" | "waiting_approval" => ("等待审批", StatusTone::Warning),
+        "等待审批" | "等待中" | "waiting" | "waiting_approval" => {
+            ("等待审批", StatusTone::Warning)
+        }
         "已取消" | "cancelled" | "canceled" => ("已取消", StatusTone::Warning),
         "运行中" | "running" => ("运行中", StatusTone::Info),
         "排队中" | "queued" => ("排队中", StatusTone::Neutral),
@@ -127,99 +131,135 @@ fn format_interval_preview_zh(raw: &str) -> String {
     }
 }
 
+pub(super) fn build_memory_editor_body(store: Store<WorkbenchStore>) -> AnyView {
+    let shell = store.shell();
+    let settings = store.settings();
+    let scope_pills = bind_target(
+        segmented().label("作用域").children((
+            segmented_option("全局")
+                .selected(move || {
+                    let s = settings.draft_memory_scope().get();
+                    s != "project" && s != "task"
+                })
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftMemoryScope("global"),
+                    ));
+                }),
+            segmented_option("当前项目")
+                .disabled(move || shell.active_project_id().get().is_empty())
+                .selected(move || settings.draft_memory_scope().get() == "project")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftMemoryScope("project"),
+                    ));
+                }),
+            segmented_option("当前任务")
+                .disabled(move || shell.active_task_id().get().is_empty())
+                .selected(move || settings.draft_memory_scope().get() == "task")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftMemoryScope("task"),
+                    ));
+                }),
+        )),
+        target_ids::SETTINGS_MEMORY_SCOPE,
+    );
+
+    settings_group(
+        None,
+        vec![
+            group_row_on_line(
+                settings_row("作用域")
+                    .hint("项目级与任务级记忆分别绑定对应项目或会话任务")
+                    .control(scope_pills),
+            ),
+            group_row_on_line(
+                settings_row("标题").stacked(true).control(bind_target(
+                    text_input()
+                        .placeholder("简短摘要标题")
+                        .model(settings.draft_memory_title()),
+                    target_ids::SETTINGS_MEMORY_TITLE,
+                )),
+            ),
+            group_row_on_line(
+                settings_row("记忆内容").stacked(true).control(bind_target(
+                    widget(TextArea::new("").auto_grow(3, 8))
+                        .placeholder("记录偏好规范、项目约束或重要决策")
+                        .model(settings.draft_memory_content()),
+                    target_ids::SETTINGS_MEMORY_CONTENT,
+                )),
+            ),
+            group_row_on_line(
+                settings_row("标签（可选）")
+                    .stacked(true)
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("多个标签以逗号分隔，如 代码规范, 架构")
+                            .model(settings.draft_memory_tags()),
+                        target_ids::SETTINGS_MEMORY_TAGS,
+                    )),
+            ),
+        ],
+    )
+    .into_any()
+}
+
+pub(super) fn build_memory_editor_footer(store: Store<WorkbenchStore>) -> AnyView {
+    let settings = store.settings();
+    widget(super::settings_footer_bar())
+        .children((
+            bind_target(
+                subtle_small_button("取消"),
+                target_ids::SETTINGS_MEMORY_CANCEL_EDIT,
+            )
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::CancelEditMemory,
+                ));
+            }),
+            bind_target(
+                primary_small_button("保存记忆"),
+                target_ids::SETTINGS_MEMORY_SAVE,
+            )
+            .disabled(move || {
+                settings.draft_memory_title().get().trim().is_empty()
+                    || settings.draft_memory_content().get().trim().is_empty()
+            })
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::SaveMemory,
+                ));
+            }),
+        ))
+        .into_any()
+}
+
 pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let settings = store.settings();
-    let form_card = dynamic(
-        move || !settings.draft_editing_memory_id().get().trim().is_empty(),
-        move |is_editing| {
-            let is_editing = *is_editing;
-            let scope_pills = bind_target(
-                segmented().label("作用域").children((
-                    segmented_option("全局")
-                        .selected(move || {
-                            let s = settings.draft_memory_scope().get();
-                            s != "project" && s != "task"
-                        })
-                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                SettingsMsg::SetDraftMemoryScope("global"),
-                            ));
-                        }),
-                    segmented_option("当前项目")
-                        .disabled(move || shell.active_project_id().get().is_empty())
-                        .selected(move || settings.draft_memory_scope().get() == "project")
-                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                SettingsMsg::SetDraftMemoryScope("project"),
-                            ));
-                        }),
-                    segmented_option("当前任务")
-                        .disabled(move || shell.active_task_id().get().is_empty())
-                        .selected(move || settings.draft_memory_scope().get() == "task")
-                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                SettingsMsg::SetDraftMemoryScope("task"),
-                            ));
-                        }),
-                )),
-                target_ids::SETTINGS_MEMORY_SCOPE,
-            );
-
-            settings_group(
-                Some(String::from(if is_editing {
-                    "编辑长期记忆"
-                } else {
-                    "新增长期记忆"
-                })),
-                vec![
-                    group_row_on_line(
-                        settings_row("作用域")
-                            .hint("项目级与任务级记忆分别绑定对应项目或会话任务")
-                            .control(scope_pills),
-                    ),
-                    group_row_on_line(
-                        settings_row("标题").stacked(true).control(bind_target(
-                            text_input()
-                                .placeholder("简短摘要标题")
-                                .model(settings.draft_memory_title()),
-                            target_ids::SETTINGS_MEMORY_TITLE,
-                        )),
-                    ),
-                    group_row_on_line(
-                        settings_row("记忆内容").stacked(true).control(bind_target(
-                            widget(TextArea::new("").auto_grow(2, 5))
-                                .placeholder("记录偏好规范、项目约束或重要决策")
-                                .model(settings.draft_memory_content()),
-                            target_ids::SETTINGS_MEMORY_CONTENT,
-                        )),
-                    ),
-                    group_row_on_line(
-                        settings_row("标签（可选）")
-                            .stacked(true)
-                            .control(bind_target(
-                                text_input()
-                                    .placeholder("多个标签以逗号分隔，如 代码规范, 架构")
-                                    .model(settings.draft_memory_tags()),
-                                target_ids::SETTINGS_MEMORY_TAGS,
-                            )),
-                    ),
-                ],
-            )
-            .footer(settings_form_footer(
-                is_editing,
-                target_ids::SETTINGS_MEMORY_CANCEL_EDIT,
-                || SettingsMsg::CancelEditMemory.into(),
-                target_ids::SETTINGS_MEMORY_SAVE,
-                "保存记忆",
-                move || {
-                    settings.draft_memory_title().get().trim().is_empty()
-                        || settings.draft_memory_content().get().trim().is_empty()
-                },
-                || SettingsMsg::SaveMemory.into(),
-            ))
-        },
-    );
+    let search_sig = signal(settings.memory_search_query().get_untracked());
+    let search_input_ref = node_ref();
+    let registered: Arc<Mutex<Option<StableNodeId>>> = Arc::new(Mutex::new(None));
+    if let Some(registry) = use_context::<TargetRegistry>() {
+        let mount_reg = registry.clone();
+        let mount_slot = Arc::clone(&registered);
+        on_mount(move |_| {
+            if let Some(id) = search_input_ref.get_untracked() {
+                mount_reg.register(target_ids::SETTINGS_MEMORY_SEARCH, id);
+                if let Ok(mut guard) = mount_slot.lock() {
+                    *guard = Some(id);
+                }
+            }
+        });
+        on_cleanup(move || {
+            if let Ok(mut guard) = registered.lock()
+                && let Some(id) = guard.take()
+            {
+                registry.unregister(target_ids::SETTINGS_MEMORY_SEARCH, id);
+            }
+        });
+    }
 
     let filter_bar = widget(
         Stack::bar(0.0)
@@ -239,13 +279,18 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
                     layout.allow_shrink = true;
                 }),
         )
-        .children(bind_target(
-            text_input()
-                .label("搜索长期记忆")
+        .children(
+            search_input(search_sig)
+                .node_ref(search_input_ref)
+                .accessible_name("搜索长期记忆")
                 .placeholder("按标题、内容或标签过滤记忆...")
-                .model(settings.memory_search_query()),
-            target_ids::SETTINGS_MEMORY_SEARCH,
-        )),
+                .clear_label("清空")
+                .on_change(move |next| {
+                    if settings.memory_search_query().get_untracked() != next {
+                        settings.memory_search_query().set(next);
+                    }
+                }),
+        ),
         bind_target(
             segmented().label("筛选作用域").children((
                 segmented_option("全部")
@@ -285,12 +330,19 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
     ));
 
     let list_section = widget(list_section_column()).children((
-        section_heading("已保存的长期记忆"),
+        section_header_with_add(
+            "已保存的长期记忆",
+            "新增记忆",
+            target_ids::SETTINGS_MEMORY_NEW,
+            SettingsEditor::Memory,
+        ),
         filter_bar,
-        settings_empty_card(
+        settings_empty_action_card(
             move || settings.memories().is_empty(),
             "暂无长期记忆",
-            "在上方添加后，智能代理将在相关对话中自动检索这些背景信息。",
+            "添加后，智能代理将在相关对话中自动检索这些背景信息。",
+            "新增记忆",
+            SettingsEditor::Memory,
         ),
         when(
             move || {
@@ -322,7 +374,7 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
                 })
             },
             move || {
-                widget(outlined_item_card(SpacingStep::Sm)).children((
+                widget(surface_item_card(SpacingStep::Sm)).children((
                     widget(settings_item_header()).children((
                         text("没有符合筛选条件的记忆").foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
@@ -330,7 +382,8 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
                             subtle_small_button("清空筛选"),
                             target_ids::SETTINGS_MEMORY_CLEAR_FILTER,
                         )
-                        .on_cx(|_, _: &Activate, cx| {
+                        .on_cx(move |_, _: &Activate, cx| {
+                            search_sig.set(String::new());
                             cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                 SettingsMsg::SetMemoryFilterScope("all"),
                             ));
@@ -339,7 +392,7 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
                             ));
                         }),
                     )),
-                    text("尝试切换作用域筛选或清空上方关键词。")
+                    text("尝试切换作用域筛选或清空搜索关键词。")
                         .foreground(Some(SemanticColorRole::Muted)),
                 ))
             },
@@ -356,7 +409,7 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
                 let delete_target =
                     format!("{}{}", target_ids::SETTINGS_MEMORY_DELETE_PREFIX, id_val);
 
-                widget(outlined_item_card(SpacingStep::Xs))
+                widget(surface_item_card(SpacingStep::Xs))
                     .visible(move || {
                         let scope_filter = settings.memory_scope_filter().get();
                         if scope_filter == "global" && row.scope().get() != "global" {
@@ -428,289 +481,326 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
             }),
     ));
 
-    widget(settings_section_column()).children((form_card, list_section))
+    widget(settings_section_column()).children(list_section)
 }
 
-pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoView {
+pub(super) fn build_automation_editor_body(store: Store<WorkbenchStore>) -> AnyView {
     let shell = store.shell();
     let settings = store.settings();
-    let form_card = dynamic(
-        move || {
-            !settings
-                .draft_editing_automation_id()
-                .get()
-                .trim()
-                .is_empty()
-        },
-        move |is_editing| {
-            let is_editing = *is_editing;
-            let schedule_pills = bind_target(
-                segmented().label("调度模式").children((
-                    segmented_option("固定间隔")
-                        .selected(move || settings.draft_automation_schedule_kind().get() != "cron")
-                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                SettingsMsg::SetDraftAutomationScheduleKind("interval"),
-                            ));
-                        }),
-                    segmented_option("Cron 表达式")
-                        .selected(move || settings.draft_automation_schedule_kind().get() == "cron")
-                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                SettingsMsg::SetDraftAutomationScheduleKind("cron"),
-                            ));
-                        }),
-                )),
-                target_ids::SETTINGS_AUTOMATION_SCHEDULE_KIND,
-            );
-            let permission_select = bind_target(
-                select()
-                    .label("执行权限模式")
-                    .options(vec![
-                        SelectOption::new("ask", "每次确认 (Ask)"),
-                        SelectOption::new("full", "自动编辑 (AutoEdit)"),
-                        SelectOption::new("bypass", "自动放行 (Bypass)"),
-                        SelectOption::new("read_only", "仅只读 (ReadOnly)"),
-                    ])
-                    .value(move || {
-                        let mode = settings.draft_automation_permission_mode().get();
-                        if mode.is_empty() {
-                            Some(Arc::from("ask"))
-                        } else {
-                            Some(Arc::from(mode))
-                        }
-                    })
-                    .on_cx(|_, ev: &SelectChanged, cx| {
-                        let mode = match ev.value.as_ref() {
-                            "full" => "full",
-                            "bypass" => "bypass",
-                            "read_only" => "read_only",
-                            _ => "ask",
-                        };
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            SettingsMsg::SetDraftAutomationPermissionMode(mode),
-                        ));
-                    }),
-                target_ids::SETTINGS_AUTOMATION_PERMISSION,
-            );
-            let project_select = bind_target(
-                select()
-                    .label("目标项目")
-                    .bind(move |s| {
-                        let mut options = vec![SelectOption::new("", "跟随当前项目")];
-                        for p in shell.projects().get() {
-                            options.push(SelectOption::new(p.id.clone(), p.name.clone()));
-                        }
-                        if s.options != options {
-                            s.options = options;
-                        }
-                    })
-                    .value(move || Some(Arc::from(settings.draft_automation_project_id().get())))
-                    .on_cx(|_, ev: &SelectChanged, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            SettingsMsg::SetDraftAutomationProject(ev.value.to_string()),
-                        ));
-                    }),
-                target_ids::SETTINGS_AUTOMATION_PROJECT,
-            );
-
-            settings_group(
-                Some(String::from(if is_editing {
-                    "编辑定时任务"
+    let schedule_pills = bind_target(
+        segmented().label("调度模式").children((
+            segmented_option("固定间隔")
+                .selected(move || settings.draft_automation_schedule_kind().get() != "cron")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftAutomationScheduleKind("interval"),
+                    ));
+                }),
+            segmented_option("Cron 表达式")
+                .selected(move || settings.draft_automation_schedule_kind().get() == "cron")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftAutomationScheduleKind("cron"),
+                    ));
+                }),
+        )),
+        target_ids::SETTINGS_AUTOMATION_SCHEDULE_KIND,
+    );
+    let permission_select = bind_target(
+        select()
+            .label("执行权限模式")
+            .options(vec![
+                SelectOption::new("ask", "每次确认"),
+                SelectOption::new("full", "自动编辑"),
+                SelectOption::new("bypass", "自动放行"),
+                SelectOption::new("read_only", "仅只读"),
+            ])
+            .value(move || {
+                let mode = settings.draft_automation_permission_mode().get();
+                if mode.is_empty() {
+                    Some(Arc::from("ask"))
                 } else {
-                    "新增定时任务"
-                })),
-                vec![
-                    group_row_on_line(
-                        settings_row("任务名称").stacked(true).control(bind_target(
-                            text_input()
-                                .placeholder("如 每日构建与测试巡检")
-                                .model(settings.draft_automation_name()),
-                            target_ids::SETTINGS_AUTOMATION_NAME,
-                        )),
-                    ),
-                    group_row_on_line(
-                        settings_row("执行指令").stacked(true).control(bind_target(
-                            widget(TextArea::new("").auto_grow(2, 5))
-                                .placeholder("输入定时触发时交给代理执行的指令")
-                                .model(settings.draft_automation_prompt()),
-                            target_ids::SETTINGS_AUTOMATION_PROMPT,
-                        )),
-                    ),
-                    group_row_on_line(settings_row("调度方式").control(schedule_pills)),
-                    group_row_on_line(
-                        settings_row("执行间隔（秒）")
-                            .stacked(true)
-                            .error(move || {
-                                if settings.draft_automation_schedule_kind().get() == "cron" {
-                                    return None;
-                                }
-                                let raw = settings.draft_automation_interval_secs().get();
-                                let trimmed = raw.trim();
-                                if trimmed.is_empty() {
-                                    return None;
-                                }
-                                match trimmed.parse::<u64>() {
-                                    Ok(v) if v >= 60 => None,
-                                    _ => Some(Arc::from("执行间隔必须为不少于 60 的整数秒")),
-                                }
-                            })
-                            .control(
-                                widget(
-                                    Stack::column(0.0)
-                                        .gap_step(SpacingStep::Xxs)
-                                        .min_width(LengthSpec::Px(0.0)),
-                                )
-                                .children((
-                                    bind_target(
-                                        text_input()
-                                            .placeholder("如 300（5 分钟）或 3600（1 小时）")
-                                            .model(settings.draft_automation_interval_secs()),
-                                        target_ids::SETTINGS_AUTOMATION_INTERVAL,
-                                    ),
-                                    text(move || {
-                                        format_interval_preview_zh(
-                                            &settings.draft_automation_interval_secs().get(),
-                                        )
-                                    })
-                                    .foreground(Some(SemanticColorRole::Muted)),
-                                )),
+                    Some(Arc::from(mode))
+                }
+            })
+            .on_cx(|_, ev: &SelectChanged, cx| {
+                let mode = match ev.value.as_ref() {
+                    "full" => "full",
+                    "bypass" => "bypass",
+                    "read_only" => "read_only",
+                    _ => "ask",
+                };
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::SetDraftAutomationPermissionMode(mode),
+                ));
+            }),
+        target_ids::SETTINGS_AUTOMATION_PERMISSION,
+    );
+    let project_select = bind_target(
+        select()
+            .label("目标项目")
+            .bind(move |s| {
+                let mut options = vec![SelectOption::new("", "跟随当前项目")];
+                for p in shell.projects().get() {
+                    options.push(SelectOption::new(p.id.clone(), p.name.clone()));
+                }
+                if s.options != options {
+                    s.options = options;
+                }
+            })
+            .value(move || Some(Arc::from(settings.draft_automation_project_id().get())))
+            .on_cx(|_, ev: &SelectChanged, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::SetDraftAutomationProject(ev.value.to_string()),
+                ));
+            }),
+        target_ids::SETTINGS_AUTOMATION_PROJECT,
+    );
+
+    settings_group(
+        None,
+        vec![
+            group_row_on_line(
+                settings_row("任务名称").stacked(true).control(bind_target(
+                    text_input()
+                        .placeholder("如 每日构建与测试巡检")
+                        .model(settings.draft_automation_name()),
+                    target_ids::SETTINGS_AUTOMATION_NAME,
+                )),
+            ),
+            group_row_on_line(
+                settings_row("执行指令").stacked(true).control(bind_target(
+                    widget(TextArea::new("").auto_grow(3, 8))
+                        .placeholder("输入定时触发时交给代理执行的指令")
+                        .model(settings.draft_automation_prompt()),
+                    target_ids::SETTINGS_AUTOMATION_PROMPT,
+                )),
+            ),
+            group_row_on_line(settings_row("调度方式").control(schedule_pills)),
+            group_row_on_line(
+                settings_row("执行间隔（秒）")
+                    .stacked(true)
+                    .error(move || {
+                        if settings.draft_automation_schedule_kind().get() == "cron" {
+                            return None;
+                        }
+                        let raw = settings.draft_automation_interval_secs().get();
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            return None;
+                        }
+                        match trimmed.parse::<u64>() {
+                            Ok(v) if v >= 60 => None,
+                            _ => Some(Arc::from("执行间隔必须为不少于 60 的整数秒")),
+                        }
+                    })
+                    .control(
+                        widget(
+                            Stack::column(0.0)
+                                .gap_step(SpacingStep::Xxs)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .children((
+                            bind_target(
+                                text_input()
+                                    .placeholder("如 300（5 分钟）或 3600（1 小时）")
+                                    .model(settings.draft_automation_interval_secs())
+                                    .bind(move |inp| {
+                                        if settings.draft_automation_schedule_kind().get() == "cron"
+                                        {
+                                            inp.invalid = false;
+                                            return;
+                                        }
+                                        let raw = settings.draft_automation_interval_secs().get();
+                                        let trimmed = raw.trim();
+                                        inp.invalid = !trimmed.is_empty()
+                                            && !trimmed.parse::<u64>().is_ok_and(|v| v >= 60);
+                                    }),
+                                target_ids::SETTINGS_AUTOMATION_INTERVAL,
                             ),
-                    )
-                    .visible(move || settings.draft_automation_schedule_kind().get() != "cron"),
-                    group_row_on_line(
-                        settings_row("Cron 表达式")
-                            .hint(format!(
-                                "5 段标准 Cron（分 时 日 月 周），如 0 9 * * 1-5 · 当前系统时区：{}",
-                                local_timezone_hint_label()
-                            ))
-                            .stacked(true)
-                            .error(move || {
+                            text(move || {
+                                format_interval_preview_zh(
+                                    &settings.draft_automation_interval_secs().get(),
+                                )
+                            })
+                            .foreground(Some(SemanticColorRole::Muted)),
+                        )),
+                    ),
+            )
+            .visible(move || settings.draft_automation_schedule_kind().get() != "cron"),
+            group_row_on_line(
+                settings_row("Cron 表达式")
+                    .hint(format!(
+                        "5 段标准 Cron（分 时 日 月 周），如 0 9 * * 1-5 · 当前系统时区：{}",
+                        local_timezone_hint_label()
+                    ))
+                    .stacked(true)
+                    .error(move || {
+                        if settings.draft_automation_schedule_kind().get() != "cron" {
+                            return None;
+                        }
+                        let raw = settings.draft_automation_cron_expr().get();
+                        let trimmed = raw.trim();
+                        (!trimmed.is_empty() && trimmed.split_whitespace().count() != 5)
+                            .then(|| Arc::from("Cron 表达式需包含 5 个空格分隔字段"))
+                    })
+                    .control(bind_target(
+                        text_input()
+                            .placeholder("如 0 9 * * 1-5")
+                            .model(settings.draft_automation_cron_expr())
+                            .bind(move |inp| {
                                 if settings.draft_automation_schedule_kind().get() != "cron" {
-                                    return None;
+                                    inp.invalid = false;
+                                    return;
                                 }
                                 let raw = settings.draft_automation_cron_expr().get();
                                 let trimmed = raw.trim();
-                                (!trimmed.is_empty() && trimmed.split_whitespace().count() != 5)
-                                    .then(|| Arc::from("Cron 表达式需包含 5 个空格分隔字段"))
-                            })
-                            .control(bind_target(
-                                text_input()
-                                    .placeholder("如 0 9 * * 1-5")
-                                    .model(settings.draft_automation_cron_expr()),
-                                target_ids::SETTINGS_AUTOMATION_CRON,
-                            )),
-                    )
-                    .visible(move || settings.draft_automation_schedule_kind().get() == "cron"),
-                    group_row_on_line(
-                        settings_row("调度时区（可选）")
-                            .hint(format!(
-                                "留空使用本机时区（{}），或输入 UTC、+08:00、-05:00",
-                                local_timezone_hint_label()
-                            ))
-                            .stacked(true)
-                            .error(move || {
-                                if settings.draft_automation_schedule_kind().get() != "cron" {
-                                    return None;
-                                }
-                                validate_cron_timezone_error(
-                                    &settings.draft_automation_timezone().get(),
-                                )
-                                .map(Arc::from)
-                            })
-                            .control(
-                                widget(
-                                    Stack::row(0.0)
-                                        .gap_step(SpacingStep::Xs)
-                                        .align(AlignSpec::Center)
-                                        .width(LengthSpec::Fill)
-                                        .min_width(LengthSpec::Px(0.0)),
-                                )
-                                .children((
-                                    bind_target(
-                                        text_input()
-                                            .placeholder(format!(
-                                                "留空使用本机时区 ({})",
-                                                local_timezone_hint_label()
-                                            ))
-                                            .model(settings.draft_automation_timezone()),
-                                        target_ids::SETTINGS_AUTOMATION_TIMEZONE,
-                                    )
-                                    .flex_grow(1.0)
-                                    .flex_shrink(1.0)
-                                    .min_width(LengthSpec::Px(0.0)),
-                                    when(
-                                        move || {
-                                            !settings
-                                                .draft_automation_timezone()
-                                                .get()
-                                                .trim()
-                                                .is_empty()
-                                        },
-                                        || {
-                                            bind_target(
-                                                subtle_small_button("恢复本机时区").on_cx(
-                                                    |_, _: &Activate, cx| {
-                                                        cx.dispatch_program_all(
-                                                            crate::messages::DesktopMessage::from(
-                                                                SettingsMsg::ClearDraftAutomationTimezone,
-                                                            ),
-                                                        );
-                                                    },
-                                                ),
-                                                target_ids::SETTINGS_AUTOMATION_TIMEZONE_CLEAR,
-                                            )
-                                        },
-                                    ),
-                                )),
-                            ),
-                    )
-                    .visible(move || settings.draft_automation_schedule_kind().get() == "cron"),
-                    group_row_on_line(settings_row("目标项目").control(project_select)),
-                    group_row_on_line(settings_row("权限模式").control(permission_select)),
-                ],
+                                inp.invalid =
+                                    !trimmed.is_empty() && trimmed.split_whitespace().count() != 5;
+                            }),
+                        target_ids::SETTINGS_AUTOMATION_CRON,
+                    )),
             )
-            .footer(settings_form_footer(
-                is_editing,
-                target_ids::SETTINGS_AUTOMATION_CANCEL_EDIT,
-                || SettingsMsg::CancelEditAutomation.into(),
-                target_ids::SETTINGS_AUTOMATION_SAVE,
-                "保存定时任务",
-                move || {
-                    let schedule_ok = if settings.draft_automation_schedule_kind().get() == "cron" {
-                        settings
-                            .draft_automation_cron_expr()
-                            .get()
-                            .split_whitespace()
-                            .count()
-                            == 5
-                            && validate_cron_timezone_error(
-                                &settings.draft_automation_timezone().get(),
+            .visible(move || settings.draft_automation_schedule_kind().get() == "cron"),
+            group_row_on_line(
+                settings_row("调度时区（可选）")
+                    .hint(format!(
+                        "留空使用本机时区（{}），或输入 UTC、+08:00、-05:00",
+                        local_timezone_hint_label()
+                    ))
+                    .stacked(true)
+                    .error(move || {
+                        if settings.draft_automation_schedule_kind().get() != "cron" {
+                            return None;
+                        }
+                        validate_cron_timezone_error(&settings.draft_automation_timezone().get())
+                            .map(Arc::from)
+                    })
+                    .control(
+                        widget(
+                            Stack::row(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .align(AlignSpec::Center)
+                                .width(LengthSpec::Fill)
+                                .min_width(LengthSpec::Px(0.0)),
+                        )
+                        .children((
+                            bind_target(
+                                text_input()
+                                    .placeholder(format!(
+                                        "留空使用本机时区 ({})",
+                                        local_timezone_hint_label()
+                                    ))
+                                    .model(settings.draft_automation_timezone())
+                                    .bind(move |inp| {
+                                        if settings.draft_automation_schedule_kind().get() != "cron"
+                                        {
+                                            inp.invalid = false;
+                                            return;
+                                        }
+                                        inp.invalid = validate_cron_timezone_error(
+                                            &settings.draft_automation_timezone().get(),
+                                        )
+                                        .is_some();
+                                    }),
+                                target_ids::SETTINGS_AUTOMATION_TIMEZONE,
                             )
-                            .is_none()
-                    } else {
-                        settings
-                            .draft_automation_interval_secs()
-                            .get()
-                            .trim()
-                            .parse::<u64>()
-                            .is_ok_and(|v| v >= 60)
-                    };
-                    settings.draft_automation_name().get().trim().is_empty()
-                        || settings.draft_automation_prompt().get().trim().is_empty()
-                        || !schedule_ok
-                },
-                || SettingsMsg::SaveAutomation.into(),
-            ))
-        },
-    );
+                            .flex_grow(1.0)
+                            .flex_shrink(1.0)
+                            .min_width(LengthSpec::Px(0.0)),
+                            when(
+                                move || {
+                                    !settings.draft_automation_timezone().get().trim().is_empty()
+                                },
+                                || {
+                                    bind_target(
+                                        subtle_small_button("恢复本机时区").on_cx(
+                                            |_, _: &Activate, cx| {
+                                                cx.dispatch_program_all(
+                                                    crate::messages::DesktopMessage::from(
+                                                        SettingsMsg::ClearDraftAutomationTimezone,
+                                                    ),
+                                                );
+                                            },
+                                        ),
+                                        target_ids::SETTINGS_AUTOMATION_TIMEZONE_CLEAR,
+                                    )
+                                },
+                            ),
+                        )),
+                    ),
+            )
+            .visible(move || settings.draft_automation_schedule_kind().get() == "cron"),
+            group_row_on_line(settings_row("目标项目").control(project_select)),
+            group_row_on_line(settings_row("权限模式").control(permission_select)),
+        ],
+    )
+    .into_any()
+}
 
+pub(super) fn build_automation_editor_footer(store: Store<WorkbenchStore>) -> AnyView {
+    let settings = store.settings();
+    widget(super::settings_footer_bar())
+        .children((
+            bind_target(
+                subtle_small_button("取消"),
+                target_ids::SETTINGS_AUTOMATION_CANCEL_EDIT,
+            )
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::CancelEditAutomation,
+                ));
+            }),
+            bind_target(
+                primary_small_button("保存定时任务"),
+                target_ids::SETTINGS_AUTOMATION_SAVE,
+            )
+            .disabled(move || {
+                let schedule_ok = if settings.draft_automation_schedule_kind().get() == "cron" {
+                    settings
+                        .draft_automation_cron_expr()
+                        .get()
+                        .split_whitespace()
+                        .count()
+                        == 5
+                        && validate_cron_timezone_error(&settings.draft_automation_timezone().get())
+                            .is_none()
+                } else {
+                    settings
+                        .draft_automation_interval_secs()
+                        .get()
+                        .trim()
+                        .parse::<u64>()
+                        .is_ok_and(|v| v >= 60)
+                };
+                settings.draft_automation_name().get().trim().is_empty()
+                    || settings.draft_automation_prompt().get().trim().is_empty()
+                    || !schedule_ok
+            })
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::SaveAutomation,
+                ));
+            }),
+        ))
+        .into_any()
+}
+
+pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoView {
+    let settings = store.settings();
     let list_section = widget(list_section_column()).children((
-        section_heading("定时任务列表"),
-        settings_empty_card(
+        section_header_with_add(
+            "定时任务列表",
+            "新增定时任务",
+            target_ids::SETTINGS_AUTOMATION_NEW,
+            SettingsEditor::Automation,
+        ),
+        settings_empty_action_card(
             move || settings.automations().is_empty(),
             "暂无定时任务",
-            "可在上方创建周期性巡检、汇总或检查任务。",
+            "可创建周期性巡检、汇总或检查任务。",
+            "新增定时任务",
+            SettingsEditor::Automation,
         ),
         settings
             .automations()
@@ -739,7 +829,7 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                 );
 
                 let schedule_id = id_val.clone();
-                widget(outlined_item_card(SpacingStep::Xs)).children((
+                widget(surface_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
                         text(row.name()).foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
@@ -850,7 +940,7 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                             target_ids::SETTINGS_AUTOMATION_RUN_OPEN_TASK_PREFIX,
                             run_id_for_task
                         );
-                        widget(outlined_item_card(SpacingStep::Xs)).children((
+                        widget(surface_item_card(SpacingStep::Xs)).children((
                             widget(settings_item_header()).children((
                                 text(move || {
                                     let aid = run.automation_id().get();
@@ -927,5 +1017,5 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
         },
     );
 
-    widget(settings_section_column()).children((form_card, list_section, runs_section))
+    widget(settings_section_column()).children((list_section, runs_section))
 }

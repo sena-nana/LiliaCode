@@ -1,8 +1,13 @@
 mod appearance;
 pub(crate) mod capabilities;
+mod editor_drawer;
 mod memory_auto;
 mod providers;
 mod system;
+
+pub(crate) use editor_drawer::{
+    build_settings_editor_body, build_settings_editor_footer, editor_drawer_title,
+};
 
 use std::sync::Arc;
 
@@ -19,9 +24,10 @@ use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole, space};
 use nana_ui::{ButtonKind, icons_tabler as tabler};
 
 use crate::messages::{DesktopMessage, SettingsMsg};
-use crate::panels::{CHAT_CONTENT_MAX_WIDTH, outlined_item_card};
+use crate::panels::{CHAT_CONTENT_MAX_WIDTH, surface_item_card};
 use crate::store::{
-    SettingsSection, SettingsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    SettingsEditor, SettingsSection, SettingsStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -112,13 +118,43 @@ pub(super) fn settings_footer_bar() -> Stack {
     settings_row_actions_bar().justify(JustifySpec::End)
 }
 
+pub(super) fn section_header_with_add(
+    title: &'static str,
+    add_label: &'static str,
+    add_target: &'static str,
+    editor: SettingsEditor,
+) -> impl IntoView {
+    widget(
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Sm)
+            .align(AlignSpec::Center)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        section_heading(title),
+        widget(Stack::spacer()),
+        bind_target(
+            widget(
+                Button::new(add_label)
+                    .kind(ButtonKind::Primary)
+                    .size(ControlSize::Small)
+                    .icon(tabler::PLUS),
+            )
+            .on_cx(move |_, _: &Activate, cx| {
+                cx.dispatch_program_all(DesktopMessage::from(SettingsMsg::OpenEditor(editor)));
+            }),
+            add_target,
+        ),
+    ))
+}
+
 pub(super) fn settings_empty_card(
     is_empty: impl Fn() -> bool + Send + Sync + 'static,
     title: &'static str,
     message: &'static str,
 ) -> impl IntoView {
     when(is_empty, move || {
-        widget(outlined_item_card(SpacingStep::Sm)).children(
+        widget(surface_item_card(SpacingStep::Sm)).children(
             empty_state(title)
                 .message(Some(Arc::from(message)))
                 .compact(true),
@@ -126,36 +162,33 @@ pub(super) fn settings_empty_card(
     })
 }
 
-pub(super) fn settings_form_footer(
-    is_editing: bool,
-    cancel_target: &'static str,
-    cancel_msg: impl Fn() -> DesktopMessage + Send + Sync + 'static,
-    save_target: &'static str,
-    create_label: &'static str,
-    disabled: impl Fn() -> bool + Send + Sync + 'static,
-    save_msg: impl Fn() -> DesktopMessage + Send + Sync + 'static,
+pub(super) fn settings_empty_action_card(
+    is_empty: impl Fn() -> bool + Send + Sync + 'static,
+    title: &'static str,
+    message: &'static str,
+    action_label: &'static str,
+    editor: SettingsEditor,
 ) -> impl IntoView {
-    widget(settings_footer_bar()).children((
-        is_editing.then(|| {
-            bind_target(subtle_small_button("取消编辑"), cancel_target).on_cx(
-                move |_, _: &Activate, cx| {
-                    cx.dispatch_program_all(cancel_msg());
-                },
-            )
-        }),
-        bind_target(
-            primary_small_button(if is_editing {
-                "保存更改"
-            } else {
-                create_label
-            }),
-            save_target,
+    when(is_empty, move || {
+        widget(surface_item_card(SpacingStep::Sm)).children(
+            empty_state(title)
+                .message(Some(Arc::from(message)))
+                .compact(true)
+                .action(
+                    widget(
+                        Button::new(action_label)
+                            .kind(ButtonKind::Primary)
+                            .size(ControlSize::Small)
+                            .icon(tabler::PLUS),
+                    )
+                    .on_cx(move |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::from(SettingsMsg::OpenEditor(
+                            editor,
+                        )));
+                    }),
+                ),
         )
-        .disabled(disabled)
-        .on_cx(move |_, _: &Activate, cx| {
-            cx.dispatch_program_all(save_msg());
-        }),
-    ))
+    })
 }
 
 pub(super) fn small_button(label: impl Into<String>, kind: ButtonKind) -> El<Button> {
@@ -202,8 +235,10 @@ pub(crate) fn scope_label_zh(scope: &str) -> &'static str {
 }
 
 pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
-    dynamic(
-        move || store.settings().active_settings_section().get(),
+    let settings = store.settings();
+    let initial_section = settings.active_settings_section().get_untracked();
+    let page_content = dynamic(
+        move || settings.active_settings_section().get(),
         move |section| {
             let section_val = *section;
             let show_refresh = matches!(
@@ -228,7 +263,6 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
             });
 
-            let settings = store.settings();
             let body_view = match section_val {
                 SettingsSection::Appearance => appearance::build_appearance_card(store).into_any(),
                 SettingsSection::Providers => providers::build_providers_card(store).into_any(),
@@ -236,49 +270,49 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     providers::build_permission_rules_section(store).into_any()
                 }
                 SettingsSection::Capabilities => {
-                    let subtab_bar = widget(Stack::row(0.0).min_width(LengthSpec::Px(0.0))).children(
-                        segmented().label("能力与扩展子页面").children((
-                            bind_target(
-                                segmented_option("MCP 服务")
-                                    .selected(move || {
-                                        let s = settings.capabilities_subtab().get();
-                                        s.is_empty() || s == "mcp"
-                                    })
-                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::from(
-                                            SettingsMsg::SetCapabilitiesSubtab("mcp"),
-                                        ));
-                                    }),
-                                target_ids::SETTINGS_CAPABILITIES_SUBTAB_MCP,
-                            ),
-                            bind_target(
-                                segmented_option("技能管理")
-                                    .selected(move || settings.capabilities_subtab().get() == "skills")
-                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::from(
-                                            SettingsMsg::SetCapabilitiesSubtab("skills"),
-                                        ));
-                                    }),
-                                target_ids::SETTINGS_CAPABILITIES_SUBTAB_SKILLS,
-                            ),
-                            bind_target(
-                                segmented_option("联网搜索")
-                                    .selected(move || {
-                                        settings.capabilities_subtab().get() == "web_search"
-                                    })
-                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::from(
-                                            SettingsMsg::SetCapabilitiesSubtab("web_search"),
-                                        ));
-                                    }),
-                                target_ids::SETTINGS_CAPABILITIES_SUBTAB_WEB_SEARCH,
-                            ),
-                        )),
-                    );
+                    let subtab_bar = segmented().label("能力与扩展子页面").children((
+                        bind_target(
+                            segmented_option("MCP 服务")
+                                .selected(move || {
+                                    let s = settings.capabilities_subtab().get();
+                                    s.is_empty() || s == "mcp"
+                                })
+                                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        SettingsMsg::SetCapabilitiesSubtab("mcp"),
+                                    ));
+                                }),
+                            target_ids::SETTINGS_CAPABILITIES_SUBTAB_MCP,
+                        ),
+                        bind_target(
+                            segmented_option("技能管理")
+                                .selected(move || settings.capabilities_subtab().get() == "skills")
+                                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        SettingsMsg::SetCapabilitiesSubtab("skills"),
+                                    ));
+                                }),
+                            target_ids::SETTINGS_CAPABILITIES_SUBTAB_SKILLS,
+                        ),
+                        bind_target(
+                            segmented_option("联网搜索")
+                                .selected(move || {
+                                    settings.capabilities_subtab().get() == "web_search"
+                                })
+                                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        SettingsMsg::SetCapabilitiesSubtab("web_search"),
+                                    ));
+                                }),
+                            target_ids::SETTINGS_CAPABILITIES_SUBTAB_WEB_SEARCH,
+                        ),
+                    ));
                     let sub_body = dynamic(
                         move || settings.capabilities_subtab().get(),
                         move |subtab| match subtab.as_str() {
-                            "skills" => capabilities::build_skills_management_card(store).into_any(),
+                            "skills" => {
+                                capabilities::build_skills_management_card(store).into_any()
+                            }
                             "web_search" => providers::build_web_search_card(store).into_any(),
                             _ => capabilities::build_mcp_management_card(store).into_any(),
                         },
@@ -288,35 +322,33 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         .into_any()
                 }
                 SettingsSection::MemoryAutomations => {
-                    let subtab_bar = widget(Stack::row(0.0).min_width(LengthSpec::Px(0.0))).children(
-                        segmented().label("记忆与定时任务子页面").children((
-                            bind_target(
-                                segmented_option("长期记忆")
-                                    .selected(move || {
-                                        let s = settings.memory_auto_subtab().get();
-                                        s.is_empty() || s == "memories"
-                                    })
-                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::from(
-                                            SettingsMsg::SetMemoryAutoSubtab("memories"),
-                                        ));
-                                    }),
-                                target_ids::SETTINGS_MEMORY_AUTO_SUBTAB_MEMORIES,
-                            ),
-                            bind_target(
-                                segmented_option("定时任务")
-                                    .selected(move || {
-                                        settings.memory_auto_subtab().get() == "automations"
-                                    })
-                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::from(
-                                            SettingsMsg::SetMemoryAutoSubtab("automations"),
-                                        ));
-                                    }),
-                                target_ids::SETTINGS_MEMORY_AUTO_SUBTAB_AUTOMATIONS,
-                            ),
-                        )),
-                    );
+                    let subtab_bar = segmented().label("记忆与定时任务子页面").children((
+                        bind_target(
+                            segmented_option("长期记忆")
+                                .selected(move || {
+                                    let s = settings.memory_auto_subtab().get();
+                                    s.is_empty() || s == "memories"
+                                })
+                                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        SettingsMsg::SetMemoryAutoSubtab("memories"),
+                                    ));
+                                }),
+                            target_ids::SETTINGS_MEMORY_AUTO_SUBTAB_MEMORIES,
+                        ),
+                        bind_target(
+                            segmented_option("定时任务")
+                                .selected(move || {
+                                    settings.memory_auto_subtab().get() == "automations"
+                                })
+                                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        SettingsMsg::SetMemoryAutoSubtab("automations"),
+                                    ));
+                                }),
+                            target_ids::SETTINGS_MEMORY_AUTO_SUBTAB_AUTOMATIONS,
+                        ),
+                    ));
                     let sub_body = dynamic(
                         move || settings.memory_auto_subtab().get(),
                         move |subtab| match subtab.as_str() {
@@ -330,67 +362,61 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 }
                 SettingsSection::Remote => system::build_remote_card(store).into_any(),
                 SettingsSection::Advanced => {
-                    let subtab_bar = widget(Stack::row(0.0).min_width(LengthSpec::Px(0.0))).children(
-                        segmented().label("高级与开发者子页面").children((
-                            bind_target(
-                                segmented_option("自定义配置")
-                                    .selected(move || {
-                                        let s = settings.advanced_subtab().get();
-                                        s.is_empty() || s == "profiles"
-                                    })
-                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::from(
-                                            SettingsMsg::SetAdvancedSubtab("profiles"),
-                                        ));
-                                    }),
-                                target_ids::SETTINGS_ADVANCED_SUBTAB_PROFILES,
-                            ),
-                            bind_target(
-                                segmented_option("生命周期钩子")
-                                    .selected(move || settings.advanced_subtab().get() == "hooks")
-                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::from(
-                                            SettingsMsg::SetAdvancedSubtab("hooks"),
-                                        ));
-                                    }),
-                                target_ids::SETTINGS_ADVANCED_SUBTAB_HOOKS,
-                            ),
-                            bind_target(
-                                segmented_option("本地扩展")
-                                    .selected(move || {
-                                        settings.advanced_subtab().get() == "extensions"
-                                    })
-                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::from(
-                                            SettingsMsg::SetAdvancedSubtab("extensions"),
-                                        ));
-                                    }),
-                                target_ids::SETTINGS_ADVANCED_SUBTAB_EXTENSIONS,
-                            ),
-                            bind_target(
-                                segmented_option("运行概览")
-                                    .selected(move || settings.advanced_subtab().get() == "telemetry")
-                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::from(
-                                            SettingsMsg::SetAdvancedSubtab("telemetry"),
-                                        ));
-                                    }),
-                                target_ids::SETTINGS_ADVANCED_SUBTAB_TELEMETRY,
-                            ),
-                            bind_target(
-                                segmented_option("旧数据导入")
-                                    .selected(move || {
-                                        settings.advanced_subtab().get() == "data_import"
-                                    })
-                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::from(
-                                            SettingsMsg::SetAdvancedSubtab("data_import"),
-                                        ));
-                                    }),
-                                target_ids::SETTINGS_ADVANCED_SUBTAB_DATA_IMPORT,
-                            ),
-                        )),
-                    );
+                    let subtab_bar = segmented().label("高级与开发者子页面").children((
+                        bind_target(
+                            segmented_option("自定义配置")
+                                .selected(move || {
+                                    let s = settings.advanced_subtab().get();
+                                    s.is_empty() || s == "profiles"
+                                })
+                                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        SettingsMsg::SetAdvancedSubtab("profiles"),
+                                    ));
+                                }),
+                            target_ids::SETTINGS_ADVANCED_SUBTAB_PROFILES,
+                        ),
+                        bind_target(
+                            segmented_option("生命周期钩子")
+                                .selected(move || settings.advanced_subtab().get() == "hooks")
+                                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        SettingsMsg::SetAdvancedSubtab("hooks"),
+                                    ));
+                                }),
+                            target_ids::SETTINGS_ADVANCED_SUBTAB_HOOKS,
+                        ),
+                        bind_target(
+                            segmented_option("本地扩展")
+                                .selected(move || settings.advanced_subtab().get() == "extensions")
+                                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        SettingsMsg::SetAdvancedSubtab("extensions"),
+                                    ));
+                                }),
+                            target_ids::SETTINGS_ADVANCED_SUBTAB_EXTENSIONS,
+                        ),
+                        bind_target(
+                            segmented_option("运行概览")
+                                .selected(move || settings.advanced_subtab().get() == "telemetry")
+                                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        SettingsMsg::SetAdvancedSubtab("telemetry"),
+                                    ));
+                                }),
+                            target_ids::SETTINGS_ADVANCED_SUBTAB_TELEMETRY,
+                        ),
+                        bind_target(
+                            segmented_option("旧数据导入")
+                                .selected(move || settings.advanced_subtab().get() == "data_import")
+                                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        SettingsMsg::SetAdvancedSubtab("data_import"),
+                                    ));
+                                }),
+                            target_ids::SETTINGS_ADVANCED_SUBTAB_DATA_IMPORT,
+                        ),
+                    ));
                     let sub_body = dynamic(
                         move || settings.advanced_subtab().get(),
                         move |subtab| match subtab.as_str() {
@@ -409,18 +435,24 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 }
             };
 
-            let content = widget(
+            widget(
                 settings_section_column()
                     .width(LengthSpec::Percent(100.0))
                     .max_width(CHAT_CONTENT_MAX_WIDTH),
             )
-            .children((refresh_bar, body_view));
-
-            widget(SettingsPage::new(
-                settings_model(),
-                settings_state_for(section_val),
-            ))
-            .content(content)
+            .children((refresh_bar, body_view))
         },
-    )
+    );
+
+    widget(SettingsPage::new(
+        settings_model(),
+        settings_state_for(initial_section),
+    ))
+    .bind(move |page| {
+        let next = settings_state_for(settings.active_settings_section().get());
+        if page.state != next {
+            page.state = next;
+        }
+    })
+    .content(page_content)
 }

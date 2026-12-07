@@ -5,20 +5,21 @@ use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, callout, css, divider, dynamic, empty_state,
-    expansion_body, heading_row, heading_tools, segmented, segmented_option, signal, status_badge,
-    text, when, widget,
+    IntoView, Store, StoreList, StorePath, callout, computed, css, divider, dynamic, empty_state,
+    expansion_body, heading_row, heading_tools, inline_expansion, scroll_foot_fade, segmented,
+    segmented_option, signal, status_badge, text, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, DiffLayout, DiffReviewActions, DiffView, IconButton,
-    LengthSpec, LevelMeter, NativeMarkdown, NodeStyle, PathText, ScrollAxes, ScrollView,
-    SegmentedOptionChosen, SemanticColorRole, Stack, StatusTone, Text, Toolbar,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, DiffLayout,
+    DiffReviewActions, DiffView, IconButton, LengthSpec, LevelMeter, NativeMarkdown, NodeStyle,
+    PathText, PopoverPlacement, PositionSpec, ScrollAxes, ScrollView, SegmentedOptionChosen,
+    SemanticColorRole, Stack, StatusTone, Text, Toolbar,
 };
 use nana_ui::theme::{RadiusTier, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole, space};
 
 use crate::messages::{CodingMsg, DesktopMessage, PendingConfirmAction, ShellMsg};
 use crate::panels::diff_view::map_diff_hunks;
-use crate::panels::{outlined_item_card, vertical_fill_scroll};
+use crate::panels::surface_item_card;
 use crate::store::{
     ConversationStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
     SubagentRowStoreFields, SubagentTranscriptRowStoreFields, ToolsStoreStoreFields, TrajectoryRow,
@@ -35,7 +36,12 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let tools = store.tools();
     let settings = store.settings();
     let expanded_trajectory_seqs = signal(HashSet::<u64>::new());
-    let subtab_bar = widget(Toolbar::new().label("子代理与轨迹工具栏").chrome(false)).children((
+    let mut top_toolbar = Toolbar::new().label("子代理与轨迹工具栏").chrome(false);
+    top_toolbar.style.layout_mut().theme.padding_left =
+        Some(ThemeToken::Space(SpacingStep::Xxxl).into());
+    top_toolbar.style.layout_mut().theme.padding_right =
+        Some(ThemeToken::Space(SpacingStep::Xxxl).into());
+    let subtab_bar = widget(top_toolbar).children((
         segmented().label("子代理与轨迹视图").children((
             bind_target(
                 segmented_option("子代理")
@@ -312,60 +318,64 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                     target_ids::SUBAGENT_WORKTREE_CLEANUP_PREFIX,
                                     cleanup_id
                                 );
-                                widget(Stack::row(0.0).gap_step(SpacingStep::Xxs).wrap(true)).children((
+                                widget(
+                                    ActionMenu::new()
+                                        .trigger_icon(tabler::DOTS, "工作树操作")
+                                        .bare_trigger(true)
+                                        .compact_trigger(true)
+                                        .placement(PopoverPlacement::Bottom),
+                                )
+                                .children((
                                     bind_target_dynamic(
                                         widget(
-                                            Button::new("工作区变更")
-                                                .kind(ButtonKind::Subtle)
-                                                .size(ControlSize::Small),
+                                            ActionMenuItem::new("查看工作区变更")
+                                                .leading(tabler::FILE_DIFF),
                                         )
-                                        .on_cx(move |_, _: &Activate, cx| {
-                                            cx.dispatch_program_all(
-                                                crate::messages::DesktopMessage::from(
+                                        .on_cx(
+                                            move |_, _: &Activate, cx| {
+                                                cx.dispatch_program_all(DesktopMessage::from(
                                                     CodingMsg::InspectSubagentWorktreeDiff(
                                                         diff_id.clone(),
                                                     ),
-                                                ),
-                                            );
-                                        }),
+                                                ));
+                                            },
+                                        ),
                                         diff_target_id,
                                     ),
                                     bind_target_dynamic(
                                         widget(
-                                            Button::new("合并工作树")
-                                                .kind(ButtonKind::Subtle)
-                                                .size(ControlSize::Small),
+                                            ActionMenuItem::new("合并工作树")
+                                                .leading(tabler::GIT_BRANCH),
                                         )
-                                        .on_cx(move |_, _: &Activate, cx| {
-                                            cx.dispatch_program_all(
-                                                crate::messages::DesktopMessage::from(
+                                        .on_cx(
+                                            move |_, _: &Activate, cx| {
+                                                cx.dispatch_program_all(DesktopMessage::from(
                                                     ShellMsg::RequestConfirm(
                                                         PendingConfirmAction::MergeSubagentWorktree(
                                                             merge_id.clone(),
                                                         ),
                                                     ),
-                                                ),
-                                            );
-                                        }),
+                                                ));
+                                            },
+                                        ),
                                         merge_target_id,
                                     ),
                                     bind_target_dynamic(
                                         widget(
-                                            Button::new("清理工作树")
-                                                .kind(ButtonKind::Subtle)
-                                                .size(ControlSize::Small),
+                                            ActionMenuItem::new("清理工作树")
+                                                .leading(tabler::TRASH),
                                         )
-                                        .on_cx(move |_, _: &Activate, cx| {
-                                            cx.dispatch_program_all(
-                                                crate::messages::DesktopMessage::from(
-                                                    ShellMsg::RequestConfirm(
-                                                        PendingConfirmAction::CleanupSubagentWorktree(
-                                                            cleanup_id.clone(),
-                                                        ),
+                                        .on_cx(
+                                            move |_, _: &Activate, cx| {
+                                                cx.dispatch_program_all(DesktopMessage::from(
+                                                ShellMsg::RequestConfirm(
+                                                    PendingConfirmAction::CleanupSubagentWorktree(
+                                                        cleanup_id.clone(),
                                                     ),
                                                 ),
-                                            );
-                                        }),
+                                            ));
+                                            },
+                                        ),
                                         cleanup_target_id,
                                     ),
                                 ))
@@ -418,36 +428,35 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                             .gap_step(SpacingStep::Xs)
                                             .align(AlignSpec::Center),
                                     )
-                                        .children((
+                                    .children((
+                                        widget(
+                                            Text::new(title)
+                                                .role(TypeRole::Hint)
+                                                .color(SemanticColorRole::Muted)
+                                                .truncating(),
+                                        )
+                                        .flex_grow(1.0)
+                                        .flex_shrink(1.0),
+                                        truncated.then(|| {
+                                            status_badge("已截断")
+                                                .tone(StatusTone::Warning)
+                                                .compact(true)
+                                        }),
+                                        bind_target(
                                             widget(
-                                                Text::new(title)
-                                                    .role(TypeRole::Hint)
-                                                    .color(SemanticColorRole::Muted)
-                                                    .truncating(),
-                                            )
-                                            .flex_grow(1.0)
-                                            .flex_shrink(1.0),
-                                            truncated.then(|| {
-                                                status_badge("已截断")
-                                                    .tone(StatusTone::Warning)
-                                                    .compact(true)
-                                            }),
-                                            bind_target(
-                                                widget(
-                                                    IconButton::tool(
-                                                        tabler::X,
-                                                        "关闭工作区变更预览",
-                                                    )
+                                                IconButton::tool(tabler::X, "关闭工作区变更预览")
                                                     .kind(ButtonKind::Text),
-                                                )
-                                                .on_cx(|_, _: &Activate, cx| {
+                                            )
+                                            .on_cx(
+                                                |_, _: &Activate, cx| {
                                                     cx.dispatch_program_all(DesktopMessage::from(
                                                         CodingMsg::CloseSubagentWorktreeDiff,
                                                     ));
-                                                }),
-                                                target_ids::SUBAGENT_WORKTREE_DIFF_CLOSE,
+                                                },
                                             ),
-                                        )),
+                                            target_ids::SUBAGENT_WORKTREE_DIFF_CLOSE,
+                                        ),
+                                    )),
                                     if files.is_empty() {
                                         empty_state("暂无文本差异").compact(true).into_any()
                                     } else {
@@ -461,19 +470,22 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                                 .into_iter()
                                                 .map(|file| {
                                                     let hunks = map_diff_hunks(&file.hunks);
-                                                    widget(Stack::column(0.0).gap_step(SpacingStep::Xxs))
-                                                        .children((
-                                                            widget(PathText::new(display_path(
-                                                                &file.path, false,
-                                                            ))),
-                                                            widget(
-                                                                DiffView::new(hunks)
-                                                                    .review_actions(
-                                                                        DiffReviewActions::None,
-                                                                    )
-                                                                    .layout(layout),
-                                                            ),
-                                                        ))
+                                                    widget(
+                                                        Stack::column(0.0)
+                                                            .gap_step(SpacingStep::Xxs),
+                                                    )
+                                                    .children((
+                                                        widget(PathText::new(display_path(
+                                                            &file.path, false,
+                                                        ))),
+                                                        widget(
+                                                            DiffView::new(hunks)
+                                                                .review_actions(
+                                                                    DiffReviewActions::None,
+                                                                )
+                                                                .layout(layout),
+                                                        ),
+                                                    ))
                                                 })
                                                 .collect::<Vec<_>>(),
                                         )
@@ -484,7 +496,7 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         },
                     );
 
-                    widget(outlined_item_card(SpacingStep::Sm))
+                    widget(surface_item_card(SpacingStep::Sm))
                         .visible(move || {
                             let focus = shell.activity_focus_id().get();
                             focus.is_empty() || focus == subagent_id
@@ -580,8 +592,18 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
         ))
     };
 
+    let token_summary = computed(move || {
+        let rows = tools.trajectory().get();
+        compute_trajectory_token_summary(
+            &rows,
+            settings.total_tokens().get(),
+            settings.cache_read_tokens().get(),
+            settings.cache_creation_tokens().get(),
+        )
+    });
+
     let trajectory_track = move || {
-        let token_summary_card = widget(outlined_item_card(SpacingStep::Sm)).children((
+        let token_summary_card = widget(surface_item_card(SpacingStep::Sm)).children((
             widget(
                 Stack::bar(0.0)
                     .gap_step(SpacingStep::Xs)
@@ -603,14 +625,7 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 .tone(StatusTone::Info)
                 .compact(true),
                 status_badge(move || {
-                    let rows = tools.trajectory().get();
-                    let summary = compute_trajectory_token_summary(
-                        &rows,
-                        settings.total_tokens().get(),
-                        settings.cache_read_tokens().get(),
-                        settings.cache_creation_tokens().get(),
-                    );
-                    Arc::from(format!("{} 词元", summary.total_tokens))
+                    Arc::from(format!("{} 词元", token_summary.get().total_tokens))
                 })
                 .tone(StatusTone::Neutral)
                 .compact(true),
@@ -625,26 +640,11 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .role(TypeRole::Hint)
                     .color(SemanticColorRole::Muted),
             )
-            .value(move || {
-                let rows = tools.trajectory().get();
-                let summary = compute_trajectory_token_summary(
-                    &rows,
-                    settings.total_tokens().get(),
-                    settings.cache_read_tokens().get(),
-                    settings.cache_creation_tokens().get(),
-                );
-                format_token_summary_line(&summary)
-            }),
+            .value(move || format_token_summary_line(&token_summary.get())),
             when(
                 move || {
-                    let rows = tools.trajectory().get();
-                    let summary = compute_trajectory_token_summary(
-                        &rows,
-                        settings.total_tokens().get(),
-                        settings.cache_read_tokens().get(),
-                        settings.cache_creation_tokens().get(),
-                    );
-                    summary.total_tokens > 0 || summary.cache_read_tokens > 0
+                    let s = token_summary.get();
+                    s.total_tokens > 0 || s.cache_read_tokens > 0
                 },
                 move || {
                     widget(
@@ -838,10 +838,7 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                 let prov_id = row.provenance_source_id.clone();
                                 let prov_version = row.provenance_source_version.clone();
                                 let usage_label = row.usage_label.clone();
-                                let call_id = row.call_id.clone();
                                 let subagent_id = row.subagent_id.clone();
-                                let turn_id = row.turn_id.clone();
-                                let event_id = row.event_id.clone();
                                 let detail_timing = format_step_timing_detail(
                                     &timestamp_label,
                                     &step_duration_label,
@@ -853,7 +850,7 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                     &prov_version,
                                 );
 
-                                let mut traj_card = outlined_item_card(SpacingStep::Xs);
+                                let mut traj_card = surface_item_card(SpacingStep::Xs);
                                 traj_card.style = traj_card
                                     .style
                                     .clone()
@@ -869,75 +866,78 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                 } else {
                                     SemanticColorRole::Accent
                                 };
-                                let gantt_bar = (span_width_bp > 0 || duration_ratio_bp > 0).then(|| {
-                                    let active_bp = if span_width_bp > 0 {
-                                        span_width_bp
-                                    } else {
-                                        duration_ratio_bp
-                                    };
-                                    let lead_bp = if span_width_bp > 0 {
-                                        start_offset_bp
-                                    } else {
-                                        0
-                                    };
-                                    let tail_bp = 10_000_u16
-                                        .saturating_sub(lead_bp)
-                                        .saturating_sub(active_bp);
-                                    let total_label = if total_span_ms > 0 {
-                                        format!(
-                                            "{} / {}",
-                                            if timestamp_label.is_empty() {
-                                                "+0ms"
-                                            } else {
-                                                timestamp_label.as_str()
-                                            },
-                                            format_duration_compact(total_span_ms)
-                                        )
-                                    } else {
-                                        timestamp_label.clone()
-                                    };
-                                    let track = Stack::row(0.0)
-                                        .width(LengthSpec::Fill)
-                                        .surface(SemanticColorRole::Subtle)
-                                        .radius(RadiusTier::Sm)
-                                        .with_layout(|layout| {
-                                            layout.theme.min_height = Some(ThemeExpr::from(
-                                                ThemeToken::Space(SpacingStep::Sm),
-                                            ));
-                                        });
-                                    let fill = Stack::row(0.0)
-                                        .surface(span_color_role)
-                                        .radius(RadiusTier::Sm)
-                                        .grow(active_bp as f32)
-                                        .with_layout(|layout| {
-                                            layout.theme.min_height = Some(ThemeExpr::from(
-                                                ThemeToken::Space(SpacingStep::Sm),
-                                            ));
-                                        });
-                                    widget(
-                                        Stack::bar(0.0)
-                                            .gap_step(SpacingStep::Xs)
-                                            .align(AlignSpec::Center),
-                                    )
-                                    .children((
-                                        widget(track).flex_grow(1.0).flex_shrink(1.0).children((
-                                            (lead_bp > 0).then(|| {
-                                                widget(Stack::row(0.0).grow(lead_bp as f32))
-                                            }),
-                                            widget(fill),
-                                            (tail_bp > 0).then(|| {
-                                                widget(Stack::row(0.0).grow(tail_bp as f32))
-                                            }),
-                                        )),
-                                        (!total_label.is_empty()).then(|| {
-                                            widget(
-                                                Text::new(total_label)
-                                                    .role(TypeRole::Hint)
-                                                    .color(SemanticColorRole::Muted),
+                                let gantt_bar =
+                                    (span_width_bp > 0 || duration_ratio_bp > 0).then(|| {
+                                        let active_bp = if span_width_bp > 0 {
+                                            span_width_bp
+                                        } else {
+                                            duration_ratio_bp
+                                        };
+                                        let lead_bp = if span_width_bp > 0 {
+                                            start_offset_bp
+                                        } else {
+                                            0
+                                        };
+                                        let tail_bp = 10_000_u16
+                                            .saturating_sub(lead_bp)
+                                            .saturating_sub(active_bp);
+                                        let total_label = if total_span_ms > 0 {
+                                            format!(
+                                                "{} / {}",
+                                                if timestamp_label.is_empty() {
+                                                    "+0ms"
+                                                } else {
+                                                    timestamp_label.as_str()
+                                                },
+                                                format_duration_compact(total_span_ms)
                                             )
-                                        }),
-                                    ))
-                                });
+                                        } else {
+                                            timestamp_label.clone()
+                                        };
+                                        let track = Stack::row(0.0)
+                                            .width(LengthSpec::Fill)
+                                            .surface(SemanticColorRole::Subtle)
+                                            .radius(RadiusTier::Sm)
+                                            .with_layout(|layout| {
+                                                layout.theme.min_height = Some(ThemeExpr::from(
+                                                    ThemeToken::Space(SpacingStep::Sm),
+                                                ));
+                                            });
+                                        let fill = Stack::row(0.0)
+                                            .surface(span_color_role)
+                                            .radius(RadiusTier::Sm)
+                                            .grow(active_bp as f32)
+                                            .with_layout(|layout| {
+                                                layout.theme.min_height = Some(ThemeExpr::from(
+                                                    ThemeToken::Space(SpacingStep::Sm),
+                                                ));
+                                            });
+                                        widget(
+                                            Stack::bar(0.0)
+                                                .gap_step(SpacingStep::Xs)
+                                                .align(AlignSpec::Center),
+                                        )
+                                        .children((
+                                            widget(track).flex_grow(1.0).flex_shrink(1.0).children(
+                                                (
+                                                    (lead_bp > 0).then(|| {
+                                                        widget(Stack::row(0.0).grow(lead_bp as f32))
+                                                    }),
+                                                    widget(fill),
+                                                    (tail_bp > 0).then(|| {
+                                                        widget(Stack::row(0.0).grow(tail_bp as f32))
+                                                    }),
+                                                ),
+                                            ),
+                                            (!total_label.is_empty()).then(|| {
+                                                widget(
+                                                    Text::new(total_label)
+                                                        .role(TypeRole::Hint)
+                                                        .color(SemanticColorRole::Muted),
+                                                )
+                                            }),
+                                        ))
+                                    });
 
                                 steps_col.add(
                                     widget(traj_card).children((
@@ -981,96 +981,61 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                             )
                                             .flex_shrink(1.0)
                                             .min_width(LengthSpec::Px(0.0)),
-                                            widget(Stack::spacer()),
-                                            widget(
-                                                Button::new("详情")
-                                                    .kind(ButtonKind::Text)
-                                                    .size(ControlSize::Small),
+                                        )),
+                                        gantt_bar,
+                                        {
+                                            let detail_summary = detail_summary.clone();
+                                            let detail_timing = detail_timing.clone();
+                                            let provenance_detail = provenance_detail.clone();
+                                            let usage_label = usage_label.clone();
+                                            let subagent_label =
+                                                (!subagent_id.is_empty()).then(|| {
+                                                    subagent_display_label(store, &subagent_id)
+                                                });
+                                            let detail_body = widget(
+                                                Stack::column(0.0)
+                                                    .gap_step(SpacingStep::Xxs)
+                                                    .min_width(LengthSpec::Px(0.0)),
                                             )
-                                            .label(move || {
-                                                if expanded_trajectory_seqs.get().contains(&seq) {
-                                                    String::from("收起")
-                                                } else {
-                                                    String::from("详情")
-                                                }
-                                            })
-                                            .on_cx(
-                                                move |_, _: &Activate, _| {
+                                            .children((
+                                                text(detail_summary)
+                                                    .foreground(Some(SemanticColorRole::Text)),
+                                                (!detail_timing.is_empty()).then(|| {
+                                                    text(detail_timing)
+                                                        .foreground(Some(SemanticColorRole::Muted))
+                                                }),
+                                                (!provenance_detail.is_empty()).then(|| {
+                                                    text(provenance_detail)
+                                                        .foreground(Some(SemanticColorRole::Accent))
+                                                }),
+                                                (!usage_label.is_empty()).then(|| {
+                                                    text(format!("词元用量：{usage_label}"))
+                                                        .foreground(Some(SemanticColorRole::Muted))
+                                                }),
+                                                subagent_label.map(|label| {
+                                                    text(format!("子代理：{label}"))
+                                                        .foreground(Some(SemanticColorRole::Muted))
+                                                }),
+                                            ));
+                                            inline_expansion(
+                                                "详情",
+                                                move || {
+                                                    expanded_trajectory_seqs.get().contains(&seq)
+                                                },
+                                                detail_body,
+                                            )
+                                            .on_toggle(
+                                                move |next| {
                                                     expanded_trajectory_seqs.update(|set| {
-                                                        if !set.remove(&seq) {
+                                                        if next {
                                                             set.insert(seq);
+                                                        } else {
+                                                            set.remove(&seq);
                                                         }
                                                     });
                                                 },
-                                            ),
-                                        )),
-                                        gantt_bar,
-                                        when(
-                                            move || expanded_trajectory_seqs.get().contains(&seq),
-                                            move || {
-                                                let detail_summary = detail_summary.clone();
-                                                let detail_timing = detail_timing.clone();
-                                                let provenance_detail = provenance_detail.clone();
-                                                let usage_label = usage_label.clone();
-                                                let call_id = call_id.clone();
-                                                let subagent_id = subagent_id.clone();
-                                                let turn_id = turn_id.clone();
-                                                let event_id = event_id.clone();
-                                                expansion_body(
-                                                    space::SM,
-                                                    widget(
-                                                        Stack::column(0.0)
-                                                            .gap_step(SpacingStep::Xxs)
-                                                            .min_width(LengthSpec::Px(0.0)),
-                                                    )
-                                                    .children((
-                                                        text(detail_summary).foreground(Some(
-                                                            SemanticColorRole::Text,
-                                                        )),
-                                                        (!detail_timing.is_empty()).then(|| {
-                                                            text(detail_timing).foreground(Some(
-                                                                SemanticColorRole::Muted,
-                                                            ))
-                                                        }),
-                                                        (!provenance_detail.is_empty()).then(|| {
-                                                            text(provenance_detail).foreground(Some(
-                                                                SemanticColorRole::Accent,
-                                                            ))
-                                                        }),
-                                                        (!usage_label.is_empty()).then(|| {
-                                                            text(format!("词元用量：{usage_label}"))
-                                                                .foreground(Some(
-                                                                    SemanticColorRole::Muted,
-                                                                ))
-                                                        }),
-                                                        (!call_id.is_empty()).then(|| {
-                                                            text(format!("调用标识：{call_id}"))
-                                                                .foreground(Some(
-                                                                    SemanticColorRole::Muted,
-                                                                ))
-                                                        }),
-                                                        (!subagent_id.is_empty()).then(|| {
-                                                            text(format!("子代理：{subagent_id}"))
-                                                                .foreground(Some(
-                                                                    SemanticColorRole::Muted,
-                                                                ))
-                                                        }),
-                                                        (!turn_id.is_empty()).then(|| {
-                                                            text(format!("回合标识：{turn_id}"))
-                                                                .foreground(Some(
-                                                                    SemanticColorRole::Muted,
-                                                                ))
-                                                        }),
-                                                        (!event_id.is_empty()).then(|| {
-                                                            text(format!("事件标识：{event_id}"))
-                                                                .foreground(Some(
-                                                                    SemanticColorRole::Muted,
-                                                                ))
-                                                        }),
-                                                    )),
-                                                )
-                                            },
-                                        ),
+                                            )
+                                        },
                                     )),
                                 );
                             }
@@ -1099,18 +1064,29 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
         .children((token_summary_card, grouped_list))
     };
 
+    let scroll_gutter = ThemeToken::Space(SpacingStep::Xxxl);
     let content = dynamic(
         move || tools.subagents_subtab().get() == "trajectory",
         move |is_trajectory| {
-            if *is_trajectory {
-                widget(vertical_fill_scroll("执行轨迹"))
-                    .children(trajectory_track())
-                    .into_any()
+            let (label, inner): (&'static str, _) = if *is_trajectory {
+                ("执行轨迹", trajectory_track().into_any())
             } else {
-                widget(vertical_fill_scroll("子代理列表"))
-                    .children(subagents_body())
-                    .into_any()
-            }
+                ("子代理列表", subagents_body().into_any())
+            };
+            widget(
+                Stack::fill_column(0.0)
+                    .min_width(LengthSpec::Px(0.0))
+                    .min_height(LengthSpec::Px(0.0))
+                    .with_layout(|layout| {
+                        layout.position = PositionSpec::Relative;
+                    }),
+            )
+            .children((
+                widget(ScrollView::fill_gutter(ScrollAxes::Vertical, scroll_gutter).label(label))
+                    .children(inner),
+                scroll_foot_fade(space::XXXL, SemanticColorRole::Surface)
+                    .clear_of_theme(scroll_gutter),
+            ))
         },
     )
     .grow();

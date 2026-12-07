@@ -146,6 +146,9 @@ pub enum ShellMsg {
     ApplyAppearanceEvent(AppearanceEvent),
     ToggleSidebar,
     ToggleInspector,
+    ToggleInspectorPin,
+    SetInspectorWidth(u32),
+    SetFloatingSidebarOpen(bool),
     ApplyLaunchRequest(lilia_platform::launcher::LaunchRequest),
     StartRenameProject(String),
     StartRenameTask(String),
@@ -928,6 +931,8 @@ pub enum TerminalBrowserMsg {
 #[derive(Debug)]
 pub enum SettingsMsg {
     SelectSettingsSection(SettingsSection),
+    OpenEditor(crate::store::SettingsEditor),
+    CloseEditor,
     SetCapabilitiesSubtab(&'static str),
     SetMemoryAutoSubtab(&'static str),
     SetAdvancedSubtab(&'static str),

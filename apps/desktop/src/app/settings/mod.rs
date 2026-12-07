@@ -12,8 +12,8 @@ use nana_ui_platform::WindowId;
 use crate::messages::{DesktopMessage, SettingsMsg};
 use crate::store::{
     ContextProviderRow, ConversationStoreStoreFields, RuntimeScopeRow, RuntimeToolRow,
-    SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, TelemetrySnapshot,
-    UserPluginRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    SettingsEditor, SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields,
+    TelemetrySnapshot, UserPluginRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
     context_provider_rows_from_introspection, runtime_scope_rows_from_introspection,
     runtime_tool_rows_from_introspection, user_plugin_rows_from_summaries,
 };
@@ -44,6 +44,81 @@ impl LiliaDesktopApp {
         match message {
             SettingsMsg::SelectSettingsSection(section) => {
                 self.select_settings_section(window_id, cx, section)
+            }
+            SettingsMsg::OpenEditor(editor) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    match editor {
+                        SettingsEditor::None => {
+                            store.settings().active_editor().set(SettingsEditor::None);
+                        }
+                        SettingsEditor::Provider => {
+                            Self::clear_provider_draft_fields(store);
+                            store
+                                .settings()
+                                .active_editor()
+                                .set(SettingsEditor::Provider);
+                        }
+                        SettingsEditor::Mcp => {
+                            Self::reset_mcp_form(store);
+                            store.settings().active_editor().set(SettingsEditor::Mcp);
+                        }
+                        SettingsEditor::Skill => {
+                            Self::reset_skill_form(store);
+                            store.settings().active_editor().set(SettingsEditor::Skill);
+                        }
+                        SettingsEditor::Hook => {
+                            Self::reset_hook_form(store);
+                            store.settings().active_editor().set(SettingsEditor::Hook);
+                        }
+                        SettingsEditor::Profile => {
+                            Self::reset_custom_profile_form(store);
+                            store
+                                .settings()
+                                .active_editor()
+                                .set(SettingsEditor::Profile);
+                        }
+                        SettingsEditor::PermissionRule => {
+                            Self::reset_permission_rule_form(store);
+                            store
+                                .settings()
+                                .active_editor()
+                                .set(SettingsEditor::PermissionRule);
+                        }
+                        SettingsEditor::Memory => {
+                            Self::clear_memory_draft(store);
+                            store.settings().active_editor().set(SettingsEditor::Memory);
+                        }
+                        SettingsEditor::Automation => {
+                            Self::clear_automation_draft(store);
+                            store
+                                .settings()
+                                .active_editor()
+                                .set(SettingsEditor::Automation);
+                        }
+                    }
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::CloseEditor => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    match store.settings().active_editor().get_untracked() {
+                        SettingsEditor::None => {}
+                        SettingsEditor::Provider => Self::clear_provider_draft_fields(store),
+                        SettingsEditor::Mcp => Self::reset_mcp_form(store),
+                        SettingsEditor::Skill => Self::reset_skill_form(store),
+                        SettingsEditor::Hook => Self::reset_hook_form(store),
+                        SettingsEditor::Profile => Self::reset_custom_profile_form(store),
+                        SettingsEditor::PermissionRule => Self::reset_permission_rule_form(store),
+                        SettingsEditor::Memory => Self::clear_memory_draft(store),
+                        SettingsEditor::Automation => Self::clear_automation_draft(store),
+                    }
+                    store.settings().active_editor().set(SettingsEditor::None);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
             }
             SettingsMsg::SetCapabilitiesSubtab(subtab) => {
                 if let Some(session) = self.windows.get(&window_id) {
@@ -647,26 +722,34 @@ impl LiliaDesktopApp {
             }
             SettingsMsg::ToggleMcpStderr(key) => {
                 if let Some(session) = self.windows.get(&window_id) {
-                    session.store.settings().expanded_mcp_stderr().update(|list| {
-                        if let Some(pos) = list.iter().position(|item| item == &key) {
-                            list.remove(pos);
-                        } else {
-                            list.push(key);
-                        }
-                    });
+                    session
+                        .store
+                        .settings()
+                        .expanded_mcp_stderr()
+                        .update(|list| {
+                            if let Some(pos) = list.iter().position(|item| item == &key) {
+                                list.remove(pos);
+                            } else {
+                                list.push(key);
+                            }
+                        });
                     let _ = cx.flush_reactive();
                 }
                 Ok(())
             }
             SettingsMsg::ToggleMcpCatalog(key) => {
                 if let Some(session) = self.windows.get(&window_id) {
-                    session.store.settings().expanded_mcp_catalog().update(|list| {
-                        if let Some(pos) = list.iter().position(|item| item == &key) {
-                            list.remove(pos);
-                        } else {
-                            list.push(key);
-                        }
-                    });
+                    session
+                        .store
+                        .settings()
+                        .expanded_mcp_catalog()
+                        .update(|list| {
+                            if let Some(pos) = list.iter().position(|item| item == &key) {
+                                list.remove(pos);
+                            } else {
+                                list.push(key);
+                            }
+                        });
                     let _ = cx.flush_reactive();
                 }
                 Ok(())
@@ -795,11 +878,7 @@ impl LiliaDesktopApp {
                     if let Some(err) = error {
                         self.show_toast(store, "error", err);
                     } else if let Some(diag) = diagnostics {
-                        self.show_toast(
-                            store,
-                            if count > 0 { "success" } else { "info" },
-                            diag,
-                        );
+                        self.show_toast(store, if count > 0 { "success" } else { "info" }, diag);
                     } else {
                         self.show_toast(
                             store,
@@ -1001,14 +1080,13 @@ impl LiliaDesktopApp {
         if settings.active_settings_section().get_untracked() != section {
             settings.active_settings_section().set(section);
         }
+        if settings.active_editor().get_untracked() != SettingsEditor::None {
+            settings.active_editor().set(SettingsEditor::None);
+        }
         if !shell.activity_focus_id().get_untracked().is_empty() {
             shell.activity_focus_id().set(String::new());
         }
-        if section == SettingsSection::Permissions {
-            self.sync_permission_rules(store);
-        } else {
-            self.sync_permission_rules(store);
-        }
+        self.sync_permission_rules(store);
         if section == SettingsSection::MemoryAutomations {
             self.sync_active_project_memory_ids(store);
         }
@@ -1086,7 +1164,9 @@ impl LiliaDesktopApp {
         self.sync_m10_settings_data(store);
         if matches!(
             section,
-            SettingsSection::Capabilities | SettingsSection::Advanced | SettingsSection::Permissions
+            SettingsSection::Capabilities
+                | SettingsSection::Advanced
+                | SettingsSection::Permissions
         ) {
             self.sync_runtime_introspection(store)?;
             self.sync_extensions_config(store)?;
@@ -1188,7 +1268,9 @@ impl LiliaDesktopApp {
         if prev != elicitations {
             let prev_keys: std::collections::HashSet<&str> =
                 prev.iter().map(|r| r.key.as_str()).collect();
-            let newly_added = elicitations.iter().find(|r| !prev_keys.contains(r.key.as_str()));
+            let newly_added = elicitations
+                .iter()
+                .find(|r| !prev_keys.contains(r.key.as_str()));
             if let Some(new_req) = newly_added {
                 self.show_toast(
                     store,

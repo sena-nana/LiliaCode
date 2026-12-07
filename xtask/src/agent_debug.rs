@@ -553,7 +553,10 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
         target_id: String::from("lilia.status-bar.project-open"),
         path: Some(sample_project.display().to_string()),
     })?;
-    require_ok(&open_project_reply, "ui_click lilia.status-bar.project-open")?;
+    require_ok(
+        &open_project_reply,
+        "ui_click lilia.status-bar.project-open",
+    )?;
     let project_deadline = Instant::now() + Duration::from_secs(5);
     let mut project_opened_reply = open_project_reply;
     while project_opened_reply
@@ -672,15 +675,28 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
 
     // 5) Settings sections (Providers -> Advanced/Extensions -> Remote Control UI)
     ui_click(&session, "lilia.settings.section.providers")?;
-    let providers_resp = session.send(&AgentDebugRequest::UiSnapshot)?;
-    require_ok(&providers_resp, "ui-snapshot providers")?;
+    let providers_list_resp = session.send(&AgentDebugRequest::UiSnapshot)?;
+    require_ok(&providers_list_resp, "ui-snapshot providers list")?;
     assert_snapshot_contains(
-        providers_resp
+        providers_list_resp
             .snapshot
             .as_ref()
             .ok_or_else(|| XtaskError::failure("agent_debug_missing_snapshot", "providers"))?,
-        "lilia.settings.provider.save",
+        "lilia.settings.provider.new",
     )?;
+    session.capture(&session.run_dir.join("settings-providers.png"))?;
+
+    ui_click(&session, "lilia.settings.provider.new")?;
+    let providers_resp = session.send(&AgentDebugRequest::UiSnapshot)?;
+    require_ok(&providers_resp, "ui-snapshot providers drawer")?;
+    let providers_snapshot = providers_resp
+        .snapshot
+        .as_ref()
+        .ok_or_else(|| XtaskError::failure("agent_debug_missing_snapshot", "providers drawer"))?;
+    assert_snapshot_contains(providers_snapshot, "lilia.settings.editor.drawer")?;
+    assert_snapshot_contains(providers_snapshot, "lilia.settings.provider.save")?;
+    session.capture(&session.run_dir.join("settings-provider-drawer.png"))?;
+    ui_click(&session, "lilia.settings.provider.cancel-edit")?;
 
     ui_click(&session, "lilia.settings.section.advanced")?;
     ui_click(&session, "lilia.settings.advanced.extensions")?;

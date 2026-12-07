@@ -430,9 +430,24 @@ pub fn user_plugin_rows_from_summaries(plugins: &[UserPluginSummary]) -> Vec<Use
     plugins.iter().map(UserPluginRow::from_summary).collect()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingsEditor {
+    #[default]
+    None,
+    Provider,
+    Mcp,
+    Skill,
+    Hook,
+    Profile,
+    PermissionRule,
+    Memory,
+    Automation,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct SettingsStore {
     pub active_settings_section: SettingsSection,
+    pub active_editor: SettingsEditor,
     pub capabilities_subtab: String,
     pub memory_auto_subtab: String,
     pub advanced_subtab: String,
@@ -615,6 +630,7 @@ impl SettingsStore {
             .join(", ");
         Self {
             active_settings_section: SettingsSection::Appearance,
+            active_editor: SettingsEditor::None,
             capabilities_subtab: String::from("mcp"),
             memory_auto_subtab: String::from("memories"),
             advanced_subtab: String::from("profiles"),
