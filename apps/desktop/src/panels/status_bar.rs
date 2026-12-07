@@ -10,7 +10,7 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::{SpacingStep, TypeRole};
 
-use crate::messages::ShellMsg;
+use crate::messages::{ConversationMsg, ShellMsg};
 use crate::store::{
     ConversationStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
@@ -210,10 +210,9 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
 
     let conv = store.conversation();
     let telemetry_readout = widget(
-        Text::new("")
-            .role(TypeRole::Hint)
-            .color(SemanticColorRole::Muted)
-            .truncating(),
+        Button::new("")
+            .kind(ButtonKind::Text)
+            .size(ControlSize::Small),
     )
     .flex_shrink(1.0)
     .min_width(LengthSpec::Px(0.0))
@@ -223,18 +222,18 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
             || settings.cache_hit_label().get().trim() != "--"
             || conv.telemetry_cost_label().get() != "$0.00"
     })
-    .bind(move |text| {
+    .bind(move |btn| {
         let high = conv
             .telemetry_context_percent()
             .get()
             .is_some_and(|pct| pct >= 80);
-        text.style.foreground = Some(if high {
+        btn.style.foreground = Some(if high {
             SemanticColorRole::Warning
         } else {
             SemanticColorRole::Muted
         });
     })
-    .value(move || {
+    .label(move || {
         let used = conv.telemetry_context_used_tokens().get();
         let window = conv.telemetry_context_window().get();
         let pct = conv.telemetry_context_percent().get();
@@ -252,6 +251,11 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
             }
         };
         format!("{ctx_part} · 缓存 {cache} · {cost}")
+    })
+    .on_cx(|_, _: &Activate, cx| {
+        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+            ConversationMsg::CompactActiveSession,
+        ));
     });
 
     let status_row = widget(

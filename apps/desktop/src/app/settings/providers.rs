@@ -39,6 +39,12 @@ impl LiliaDesktopApp {
                 "请输入模型服务标识",
             ))));
         }
+        let label_raw = settings.draft_provider_label().get_untracked();
+        let trimmed_label = if label_raw.trim().is_empty() {
+            trimmed_id.clone()
+        } else {
+            label_raw.trim().to_owned()
+        };
         let protocol_family = settings.draft_protocol_family().get_untracked();
         let endpoint = settings.draft_endpoint().get_untracked();
         let trimmed_endpoint = endpoint.trim();
@@ -95,7 +101,7 @@ impl LiliaDesktopApp {
                 }
                 let profile = LiliaProviderProfile {
                     id: trimmed_id.clone(),
-                    label: trimmed_id.clone(),
+                    label: trimmed_label.clone(),
                     protocol_family: protocol_owned,
                     endpoint: endpoint_owned,
                     model: model_owned,
@@ -166,7 +172,7 @@ impl LiliaDesktopApp {
 
         let profile = LiliaProviderProfile {
             id: trimmed_id.clone(),
-            label: trimmed_id.clone(),
+            label: trimmed_label.clone(),
             protocol_family: protocol_owned,
             endpoint: endpoint_owned,
             model: model_owned,
@@ -204,6 +210,8 @@ impl LiliaDesktopApp {
         settings.draft_api_key().set(String::new());
         settings.editing_provider_id().set(String::new());
         settings.draft_provider_id().set(String::new());
+        settings.draft_provider_label().set(String::new());
+        settings.provider_advanced_open().set(false);
         settings
             .draft_protocol_family()
             .set(String::from("openai.chat-completions"));
@@ -238,6 +246,11 @@ impl LiliaDesktopApp {
         };
         settings.editing_provider_id().set(profile.id.clone());
         settings.draft_provider_id().set(profile.id);
+        settings.draft_provider_label().set(profile.label);
+        let has_adv = profile.proxy_url.is_some()
+            || !profile.custom_headers.is_empty()
+            || profile.context_window_override.is_some();
+        settings.provider_advanced_open().set(has_adv);
         settings
             .draft_protocol_family()
             .set(profile.protocol_family);
@@ -532,9 +545,21 @@ impl LiliaDesktopApp {
                     Vec::new(),
                 ),
             };
+        let preset_label = match preset {
+            "openai" => "OpenAI",
+            "anthropic" => "Anthropic",
+            "deepseek" => "DeepSeek",
+            "gemini" => "Gemini",
+            "openrouter" => "OpenRouter",
+            "ollama" => "Ollama 本地",
+            "lmstudio" => "LM Studio 本地",
+            _ => "自定义模型服务",
+        };
         let default_if_first = settings.providers().get_untracked().is_empty();
         settings.editing_provider_id().set(String::new());
         settings.draft_provider_id().set(id.to_owned());
+        settings.draft_provider_label().set(preset_label.to_owned());
+        settings.provider_advanced_open().set(preset == "custom");
         settings.draft_protocol_family().set(protocol.to_owned());
         settings.draft_endpoint().set(endpoint.to_owned());
         settings.draft_model().set(model.to_owned());

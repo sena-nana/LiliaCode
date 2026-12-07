@@ -14,7 +14,7 @@ use crate::messages::ShellMsg;
 use crate::store::{
     ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
 };
-use crate::target_ids::{self, TargetRegistry, bind_target, bind_target_dynamic};
+use crate::target_ids::{self, TargetRegistry, bind_target};
 
 use super::settings_section_column;
 
@@ -203,7 +203,7 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
             group_row_on_line(
                 settings_row("关闭窗口时最小化到系统托盘")
                     .hint("点击窗口关闭按钮时隐藏到系统托盘，保持后台任务与远程控制在线")
-                    .control(bind_target_dynamic(
+                    .control(bind_target(
                         switch("")
                             .checked(move || shell.close_to_tray().get())
                             .on_cx(move |_, event: &ToggleChanged, cx| {
@@ -213,14 +213,16 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
                                     ));
                                 }
                             }),
-                        String::from("lilia.settings.layout.close-to-tray"),
+                        target_ids::SETTINGS_LAYOUT_CLOSE_TO_TRAY,
                     )),
             ),
         ],
     );
 
     const SHORTCUT_ITEMS: &[(&str, &str)] = &[
-        ("打开命令面板", "Ctrl+K / Ctrl+Shift+P"),
+        ("打开命令 / 文件快速跳转面板", "Ctrl+K / Ctrl+P / Ctrl+Shift+P"),
+        ("切换执行模式（询问 / 自动编辑 / 计划）", "Shift+Tab"),
+        ("切换工作台面板（Diff / 文件 / 终端 / 子代理 / 浏览器）", "Ctrl+1 ~ Ctrl+5"),
         ("新建会话", "Ctrl+N"),
         ("打开本地项目", "Ctrl+O"),
         ("在对话中搜索", "Ctrl+F"),
@@ -229,10 +231,11 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
         ("切换终端面板", "Ctrl+J"),
         ("打开设置", "Ctrl+,"),
         ("保存当前编辑的文件", "Ctrl+S"),
+        ("终端复制 / 粘贴", "Ctrl+Shift+C / Ctrl+Shift+V"),
         ("粘贴剪贴板图片附件", "Ctrl+V"),
-        ("切换界面焦点", "Tab / Shift+Tab"),
         ("发送消息 / 换行", "Enter / Shift+Enter"),
-        ("停止当前生成 / 关闭浮层", "Escape"),
+        ("批准待确认审批或提交交互", "Ctrl+Enter"),
+        ("关闭浮层 / 退出设置 / 拒绝待确认 / 停止生成", "Escape"),
     ];
     let shortcuts_card = settings_group(
         Some(String::from("快捷键一览")),

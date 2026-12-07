@@ -7,11 +7,12 @@ mod system;
 use std::sync::Arc;
 
 use nana_ui::runtime::view::{
-    El, IntoView, Store, StorePath, dynamic, empty_state, tag, when, widget,
+    El, IntoView, Store, StorePath, dynamic, empty_state, segmented, segmented_option, tag, when,
+    widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, JustifySpec, LengthSpec, SemanticColorRole,
-    SettingsPage, Stack, Text,
+    Activate, AlignSpec, Button, ControlSize, JustifySpec, LengthSpec, SegmentedOptionChosen,
+    SemanticColorRole, SettingsPage, Stack, Text,
 };
 use nana_ui::settings::{SettingsModel, SettingsState, SettingsTab, SettingsTabId};
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole, space};
@@ -25,19 +26,13 @@ use crate::store::{
 use crate::target_ids::{self, bind_target};
 
 const SETTINGS_SECTION_SPECS: &[(SettingsSection, &str)] = &[
-    (SettingsSection::Appearance, "外观"),
+    (SettingsSection::Appearance, "外观与通用"),
     (SettingsSection::Providers, "模型服务"),
-    (SettingsSection::WebSearch, "联网搜索"),
-    (SettingsSection::Profiles, "自定义配置"),
-    (SettingsSection::Mcp, "MCP 服务"),
-    (SettingsSection::Skills, "技能管理"),
-    (SettingsSection::Hooks, "生命周期钩子"),
-    (SettingsSection::Extensions, "本地扩展"),
-    (SettingsSection::Memories, "长期记忆"),
-    (SettingsSection::Automations, "定时任务"),
+    (SettingsSection::Permissions, "权限与安全"),
+    (SettingsSection::Capabilities, "能力与扩展"),
+    (SettingsSection::MemoryAutomations, "记忆与定时任务"),
     (SettingsSection::Remote, "远程控制"),
-    (SettingsSection::DataImport, "旧数据导入"),
-    (SettingsSection::Telemetry, "运行概览"),
+    (SettingsSection::Advanced, "高级与开发者"),
 ];
 
 pub(crate) fn settings_model() -> SettingsModel {
@@ -47,17 +42,11 @@ pub(crate) fn settings_model() -> SettingsModel {
             let icon = match section {
                 SettingsSection::Appearance => tabler::PALETTE,
                 SettingsSection::Providers => tabler::CPU,
-                SettingsSection::WebSearch => tabler::WORLD,
-                SettingsSection::Profiles => tabler::ADJUSTMENTS,
-                SettingsSection::Mcp => tabler::PLUG,
-                SettingsSection::Skills => tabler::SPARKLES,
-                SettingsSection::Hooks => tabler::WEBHOOK,
-                SettingsSection::Extensions => tabler::PACKAGE,
-                SettingsSection::Memories => tabler::BRAIN,
-                SettingsSection::Automations => tabler::CLOCK,
+                SettingsSection::Permissions => tabler::SHIELD_CHECK,
+                SettingsSection::Capabilities => tabler::PLUG,
+                SettingsSection::MemoryAutomations => tabler::BRAIN,
                 SettingsSection::Remote => tabler::DEVICE_MOBILE,
-                SettingsSection::DataImport => tabler::DATABASE,
-                SettingsSection::Telemetry => tabler::ACTIVITY,
+                SettingsSection::Advanced => tabler::ADJUSTMENTS,
             };
             SettingsTab::new(section.as_str(), label).icon(icon)
         })
@@ -219,11 +208,7 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
             let section_val = *section;
             let show_refresh = matches!(
                 section_val,
-                SettingsSection::Extensions
-                    | SettingsSection::Telemetry
-                    | SettingsSection::Mcp
-                    | SettingsSection::Skills
-                    | SettingsSection::Hooks
+                SettingsSection::Capabilities | SettingsSection::Advanced
             );
 
             let refresh_bar = show_refresh.then(|| {
@@ -243,30 +228,185 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
             });
 
+            let settings = store.settings();
             let body_view = match section_val {
                 SettingsSection::Appearance => appearance::build_appearance_card(store).into_any(),
                 SettingsSection::Providers => providers::build_providers_card(store).into_any(),
-                SettingsSection::WebSearch => providers::build_web_search_card(store).into_any(),
-                SettingsSection::Profiles => {
-                    providers::build_custom_profiles_card(store).into_any()
+                SettingsSection::Permissions => {
+                    providers::build_permission_rules_section(store).into_any()
                 }
-                SettingsSection::Mcp => capabilities::build_mcp_management_card(store).into_any(),
-                SettingsSection::Skills => {
-                    capabilities::build_skills_management_card(store).into_any()
+                SettingsSection::Capabilities => {
+                    let subtab_bar = widget(Stack::row(0.0).min_width(LengthSpec::Px(0.0))).children(
+                        segmented().label("能力与扩展子页面").children((
+                            bind_target(
+                                segmented_option("MCP 服务")
+                                    .selected(move || {
+                                        let s = settings.capabilities_subtab().get();
+                                        s.is_empty() || s == "mcp"
+                                    })
+                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            SettingsMsg::SetCapabilitiesSubtab("mcp"),
+                                        ));
+                                    }),
+                                target_ids::SETTINGS_CAPABILITIES_SUBTAB_MCP,
+                            ),
+                            bind_target(
+                                segmented_option("技能管理")
+                                    .selected(move || settings.capabilities_subtab().get() == "skills")
+                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            SettingsMsg::SetCapabilitiesSubtab("skills"),
+                                        ));
+                                    }),
+                                target_ids::SETTINGS_CAPABILITIES_SUBTAB_SKILLS,
+                            ),
+                            bind_target(
+                                segmented_option("联网搜索")
+                                    .selected(move || {
+                                        settings.capabilities_subtab().get() == "web_search"
+                                    })
+                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            SettingsMsg::SetCapabilitiesSubtab("web_search"),
+                                        ));
+                                    }),
+                                target_ids::SETTINGS_CAPABILITIES_SUBTAB_WEB_SEARCH,
+                            ),
+                        )),
+                    );
+                    let sub_body = dynamic(
+                        move || settings.capabilities_subtab().get(),
+                        move |subtab| match subtab.as_str() {
+                            "skills" => capabilities::build_skills_management_card(store).into_any(),
+                            "web_search" => providers::build_web_search_card(store).into_any(),
+                            _ => capabilities::build_mcp_management_card(store).into_any(),
+                        },
+                    );
+                    widget(settings_section_column())
+                        .children((subtab_bar, sub_body))
+                        .into_any()
                 }
-                SettingsSection::Hooks => {
-                    capabilities::build_hooks_management_card(store).into_any()
+                SettingsSection::MemoryAutomations => {
+                    let subtab_bar = widget(Stack::row(0.0).min_width(LengthSpec::Px(0.0))).children(
+                        segmented().label("记忆与定时任务子页面").children((
+                            bind_target(
+                                segmented_option("长期记忆")
+                                    .selected(move || {
+                                        let s = settings.memory_auto_subtab().get();
+                                        s.is_empty() || s == "memories"
+                                    })
+                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            SettingsMsg::SetMemoryAutoSubtab("memories"),
+                                        ));
+                                    }),
+                                target_ids::SETTINGS_MEMORY_AUTO_SUBTAB_MEMORIES,
+                            ),
+                            bind_target(
+                                segmented_option("定时任务")
+                                    .selected(move || {
+                                        settings.memory_auto_subtab().get() == "automations"
+                                    })
+                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            SettingsMsg::SetMemoryAutoSubtab("automations"),
+                                        ));
+                                    }),
+                                target_ids::SETTINGS_MEMORY_AUTO_SUBTAB_AUTOMATIONS,
+                            ),
+                        )),
+                    );
+                    let sub_body = dynamic(
+                        move || settings.memory_auto_subtab().get(),
+                        move |subtab| match subtab.as_str() {
+                            "automations" => memory_auto::build_automations_card(store).into_any(),
+                            _ => memory_auto::build_memories_card(store).into_any(),
+                        },
+                    );
+                    widget(settings_section_column())
+                        .children((subtab_bar, sub_body))
+                        .into_any()
                 }
-                SettingsSection::Extensions => {
-                    capabilities::build_extensions_management_view(store).into_any()
-                }
-                SettingsSection::Memories => memory_auto::build_memories_card(store).into_any(),
-                SettingsSection::Automations => {
-                    memory_auto::build_automations_card(store).into_any()
-                }
-                SettingsSection::DataImport => system::build_legacy_import_card(store).into_any(),
                 SettingsSection::Remote => system::build_remote_card(store).into_any(),
-                SettingsSection::Telemetry => system::build_telemetry_card(store).into_any(),
+                SettingsSection::Advanced => {
+                    let subtab_bar = widget(Stack::row(0.0).min_width(LengthSpec::Px(0.0))).children(
+                        segmented().label("高级与开发者子页面").children((
+                            bind_target(
+                                segmented_option("自定义配置")
+                                    .selected(move || {
+                                        let s = settings.advanced_subtab().get();
+                                        s.is_empty() || s == "profiles"
+                                    })
+                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            SettingsMsg::SetAdvancedSubtab("profiles"),
+                                        ));
+                                    }),
+                                target_ids::SETTINGS_ADVANCED_SUBTAB_PROFILES,
+                            ),
+                            bind_target(
+                                segmented_option("生命周期钩子")
+                                    .selected(move || settings.advanced_subtab().get() == "hooks")
+                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            SettingsMsg::SetAdvancedSubtab("hooks"),
+                                        ));
+                                    }),
+                                target_ids::SETTINGS_ADVANCED_SUBTAB_HOOKS,
+                            ),
+                            bind_target(
+                                segmented_option("本地扩展")
+                                    .selected(move || {
+                                        settings.advanced_subtab().get() == "extensions"
+                                    })
+                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            SettingsMsg::SetAdvancedSubtab("extensions"),
+                                        ));
+                                    }),
+                                target_ids::SETTINGS_ADVANCED_SUBTAB_EXTENSIONS,
+                            ),
+                            bind_target(
+                                segmented_option("运行概览")
+                                    .selected(move || settings.advanced_subtab().get() == "telemetry")
+                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            SettingsMsg::SetAdvancedSubtab("telemetry"),
+                                        ));
+                                    }),
+                                target_ids::SETTINGS_ADVANCED_SUBTAB_TELEMETRY,
+                            ),
+                            bind_target(
+                                segmented_option("旧数据导入")
+                                    .selected(move || {
+                                        settings.advanced_subtab().get() == "data_import"
+                                    })
+                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            SettingsMsg::SetAdvancedSubtab("data_import"),
+                                        ));
+                                    }),
+                                target_ids::SETTINGS_ADVANCED_SUBTAB_DATA_IMPORT,
+                            ),
+                        )),
+                    );
+                    let sub_body = dynamic(
+                        move || settings.advanced_subtab().get(),
+                        move |subtab| match subtab.as_str() {
+                            "hooks" => capabilities::build_hooks_management_card(store).into_any(),
+                            "extensions" => {
+                                capabilities::build_extensions_management_view(store).into_any()
+                            }
+                            "telemetry" => system::build_telemetry_card(store).into_any(),
+                            "data_import" => system::build_legacy_import_card(store).into_any(),
+                            _ => providers::build_custom_profiles_card(store).into_any(),
+                        },
+                    );
+                    widget(settings_section_column())
+                        .children((subtab_bar, sub_body))
+                        .into_any()
+                }
             };
 
             let content = widget(

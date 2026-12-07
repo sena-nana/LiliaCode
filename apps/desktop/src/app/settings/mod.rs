@@ -45,6 +45,51 @@ impl LiliaDesktopApp {
             SettingsMsg::SelectSettingsSection(section) => {
                 self.select_settings_section(window_id, cx, section)
             }
+            SettingsMsg::SetCapabilitiesSubtab(subtab) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .capabilities_subtab()
+                        .set(subtab.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::SetMemoryAutoSubtab(subtab) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .memory_auto_subtab()
+                        .set(subtab.to_owned());
+                    if subtab == "memories" {
+                        self.sync_active_project_memory_ids(session.store);
+                    }
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::SetAdvancedSubtab(subtab) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    store.settings().advanced_subtab().set(subtab.to_owned());
+                    if subtab == "telemetry" {
+                        self.sync_telemetry_extras(store);
+                        let _ = self.sync_system_diagnostics(window_id, cx);
+                    }
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::ToggleProviderAdvanced => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let adv = session.store.settings().provider_advanced_open();
+                    adv.set(!adv.get_untracked());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
             SettingsMsg::ApplyProviderPreset(preset) => {
                 self.apply_provider_preset(window_id, cx, preset)
             }
@@ -959,11 +1004,15 @@ impl LiliaDesktopApp {
         if !shell.activity_focus_id().get_untracked().is_empty() {
             shell.activity_focus_id().set(String::new());
         }
-        self.sync_permission_rules(store);
-        if section == SettingsSection::Memories {
+        if section == SettingsSection::Permissions {
+            self.sync_permission_rules(store);
+        } else {
+            self.sync_permission_rules(store);
+        }
+        if section == SettingsSection::MemoryAutomations {
             self.sync_active_project_memory_ids(store);
         }
-        if section == SettingsSection::Telemetry {
+        if section == SettingsSection::Advanced {
             self.sync_telemetry_extras(store);
             let _ = self.sync_system_diagnostics(window_id, cx);
         }
@@ -971,11 +1020,7 @@ impl LiliaDesktopApp {
             self.sync_remote(store)?;
             let needs_extensions = matches!(
                 section,
-                SettingsSection::Mcp
-                    | SettingsSection::Skills
-                    | SettingsSection::Hooks
-                    | SettingsSection::Extensions
-                    | SettingsSection::Telemetry
+                SettingsSection::Capabilities | SettingsSection::Advanced
             );
             let workspace = self.active_workspace_root(store)?;
             let harness = self.harness_arc();
@@ -1041,11 +1086,7 @@ impl LiliaDesktopApp {
         self.sync_m10_settings_data(store);
         if matches!(
             section,
-            SettingsSection::Mcp
-                | SettingsSection::Skills
-                | SettingsSection::Hooks
-                | SettingsSection::Extensions
-                | SettingsSection::Telemetry
+            SettingsSection::Capabilities | SettingsSection::Advanced | SettingsSection::Permissions
         ) {
             self.sync_runtime_introspection(store)?;
             self.sync_extensions_config(store)?;

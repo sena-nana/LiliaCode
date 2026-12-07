@@ -205,7 +205,8 @@ fn offscreen_snapshots_render_plugins_tab_in_light_and_dark_themes() {
         let mut shaper = NanaTextShaper::default();
         let mut initial = populated_sample_store();
         initial.shell.active_tab = crate::store::WorkbenchTab::Settings;
-        initial.settings.active_settings_section = crate::store::SettingsSection::Extensions;
+        initial.settings.active_settings_section = crate::store::SettingsSection::Advanced;
+        initial.settings.advanced_subtab = String::from("extensions");
         initial.settings.runtime_active_mode = String::from("creator");
         initial.settings.runtime_scopes = vec![
             crate::store::RuntimeScopeRow {
@@ -1095,7 +1096,8 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
     let mut plugins_dark = overview_base.clone();
     plugins_dark.shell.theme_name = String::from("dark");
     plugins_dark.shell.active_tab = WorkbenchTab::Settings;
-    plugins_dark.settings.active_settings_section = SettingsSection::Extensions;
+    plugins_dark.settings.active_settings_section = SettingsSection::Advanced;
+    plugins_dark.settings.advanced_subtab = String::from("extensions");
     plugins_dark.shell.inspector_visible = false;
     plugins_dark.shell.toast_visible = false;
     plugins_dark.settings.runtime_active_mode = String::from("creator");
@@ -1419,7 +1421,8 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
     // Case 2: Settings -> MCP Servers section
     let mut mcp_store = populated_sample_store();
     mcp_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
-    mcp_store.settings.active_settings_section = crate::store::SettingsSection::Mcp;
+    mcp_store.settings.active_settings_section = crate::store::SettingsSection::Capabilities;
+    mcp_store.settings.capabilities_subtab = String::from("mcp");
     mcp_store
         .settings
         .mcp_servers
@@ -1460,7 +1463,8 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
     // Case 3: Settings -> Skills section
     let mut skills_store = populated_sample_store();
     skills_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
-    skills_store.settings.active_settings_section = crate::store::SettingsSection::Skills;
+    skills_store.settings.active_settings_section = crate::store::SettingsSection::Capabilities;
+    skills_store.settings.capabilities_subtab = String::from("skills");
     skills_store
         .conversation
         .discovered_skills
@@ -1486,7 +1490,8 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
     // Case 4: Settings Web Search section
     let mut websearch_store = populated_sample_store();
     websearch_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
-    websearch_store.settings.active_settings_section = crate::store::SettingsSection::WebSearch;
+    websearch_store.settings.active_settings_section = crate::store::SettingsSection::Capabilities;
+    websearch_store.settings.capabilities_subtab = String::from("web_search");
     websearch_store.settings.web_search_provider = String::from("tavily");
     websearch_store.settings.web_search_endpoint = String::from("https://api.tavily.com/search");
     websearch_store.settings.web_search_max_results = String::from("5");
@@ -1784,7 +1789,8 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
     // Case 5: M10 Settings -> Legacy Import Wizard + Migration History
     let mut import_store = populated_sample_store();
     import_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
-    import_store.settings.active_settings_section = crate::store::SettingsSection::DataImport;
+    import_store.settings.active_settings_section = crate::store::SettingsSection::Advanced;
+    import_store.settings.advanced_subtab = String::from("data_import");
     import_store.settings.draft_legacy_db_path =
         String::from("C:\\Users\\demo\\.lilia\\db\\lilia.db");
     import_store.settings.legacy_preview_ready = true;
@@ -1802,7 +1808,8 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
     // Case 6: M10 Settings -> Memories
     let mut mem_store = populated_sample_store();
     mem_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
-    mem_store.settings.active_settings_section = crate::store::SettingsSection::Memories;
+    mem_store.settings.active_settings_section = crate::store::SettingsSection::MemoryAutomations;
+    mem_store.settings.memory_auto_subtab = String::from("memories");
     mem_store.settings.memories = vec![crate::store::MemoryItemRow {
         id: String::from("mem-1"),
         scope: String::from("project"),
@@ -1816,7 +1823,8 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
 
     let mut auto_store = populated_sample_store();
     auto_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
-    auto_store.settings.active_settings_section = crate::store::SettingsSection::Automations;
+    auto_store.settings.active_settings_section = crate::store::SettingsSection::MemoryAutomations;
+    auto_store.settings.memory_auto_subtab = String::from("automations");
     auto_store.settings.automations = vec![crate::store::AutomationItemRow {
         id: String::from("auto-1"),
         name: String::from("每日依赖安全巡检"),
@@ -1837,7 +1845,8 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
 
     let mut profiles_store = populated_sample_store();
     profiles_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
-    profiles_store.settings.active_settings_section = crate::store::SettingsSection::Profiles;
+    profiles_store.settings.active_settings_section = crate::store::SettingsSection::Advanced;
+    profiles_store.settings.advanced_subtab = String::from("profiles");
     profiles_store.conversation.active_profile_name = String::from("rust-reviewer");
     profiles_store.conversation.custom_profiles = vec![
         crate::store::CustomProfileRow {
@@ -2568,12 +2577,20 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     host.click_target(
         WindowId::PRIMARY,
         &Target {
-            role: Some(String::from("button")),
-            label: Some(String::from("计划")),
+            label: Some(String::from("执行模式：询问")),
             ..Default::default()
         },
     )
-    .expect("click 计划 button");
+    .expect("open execution mode menu");
+    settle_host(&mut host, 8);
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            label: Some(String::from("计划模式")),
+            ..Default::default()
+        },
+    )
+    .expect("select 计划模式 from execution mode menu");
     settle_host(&mut host, 12);
     {
         let program = host.program();
@@ -2623,16 +2640,24 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         "dismissing toast must change frame pixels"
     );
 
-    // Trigger toast again (`计划中` button) and test native simulated clock auto-dismiss
+    // Trigger toast again (`执行模式：计划模式` -> `询问`) and test native simulated clock auto-dismiss
     host.click_target(
         WindowId::PRIMARY,
         &Target {
-            role: Some(String::from("button")),
-            label: Some(String::from("计划中")),
+            label: Some(String::from("执行模式：计划模式")),
             ..Default::default()
         },
     )
-    .expect("click 计划中 button to toggle off");
+    .expect("open execution mode menu to toggle off");
+    settle_host(&mut host, 8);
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            label: Some(String::from("询问")),
+            ..Default::default()
+        },
+    )
+    .expect("select 询问 to toggle plan mode off");
     settle_host(&mut host, 12);
     assert!(
         host.program()
@@ -3300,12 +3325,12 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     host.click_target(
         WindowId::PRIMARY,
         &Target {
-            label: Some(String::from("外观")),
+            label: Some(String::from("外观与通用")),
             nth: Some(0),
             ..Default::default()
         },
     )
-    .expect("click 外观 settings section");
+    .expect("click 外观与通用 settings section");
     settle_host(&mut host, 12);
     host.click_target(
         WindowId::PRIMARY,
@@ -3698,13 +3723,15 @@ fn stage2_offscreen_snapshots_light_and_dark_all_pass() {
     // Case 1: Settings WebSearch (Select control + SettingsGroup::footer)
     let mut web_search_store = populated_sample_store();
     web_search_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
-    web_search_store.settings.active_settings_section = crate::store::SettingsSection::WebSearch;
+    web_search_store.settings.active_settings_section = crate::store::SettingsSection::Capabilities;
+    web_search_store.settings.capabilities_subtab = String::from("web_search");
     web_search_store.settings.web_search_provider = String::from("tavily");
 
     // Case 2: Settings Automations (NumberInput unit, TextArea, Switch a11y, footer)
     let mut auto_store = populated_sample_store();
     auto_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
-    auto_store.settings.active_settings_section = crate::store::SettingsSection::Automations;
+    auto_store.settings.active_settings_section = crate::store::SettingsSection::MemoryAutomations;
+    auto_store.settings.memory_auto_subtab = String::from("automations");
     auto_store
         .settings
         .automations

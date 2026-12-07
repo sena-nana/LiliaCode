@@ -35,6 +35,7 @@ pub enum PendingConfirmAction {
     DeleteMemory(String),
     DeleteAutomation(String),
     DeleteCustomProfile(String),
+    DeletePermissionRule(String),
     UninstallPlugin(String),
     RemoteRevokeDevice(String),
     DiscardUnsavedFileAndSelect(String),
@@ -202,6 +203,7 @@ pub enum ConversationMsg {
     SubmitPrompt,
     EditQueuedPrompt(String),
     CancelQueuedPrompt(String),
+    SteerQueuedPrompt(String),
     StreamReasoningDelta {
         task_id: String,
         delta: String,
@@ -352,6 +354,12 @@ pub enum ConversationMsg {
     },
     OpenMarkdownDiagram {
         source: String,
+    },
+    MarkdownImageLightboxReady {
+        title: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
     },
     CloseMarkdownLightbox,
     MarkMarkdownLightboxClosed,
@@ -764,6 +772,10 @@ pub enum CodingMsg {
         character: u32,
     },
     ClearLspReferences,
+    ToggleDiffCommitExpanded,
+    SetFilesTreeFilter(String),
+    ToggleFilesExpandedDir(String),
+    SetFilesShowAllDiagnostics(bool),
 }
 
 #[derive(Debug)]
@@ -774,6 +786,7 @@ pub enum TerminalBrowserMsg {
     PtyAvailableShellsLoaded(Vec<(String, String)>),
     PtyAutoSpawnIfNeeded,
     PtyPasteClipboard,
+    PtyCopySelection(String),
     PtySelectTab(String),
     PtyCloseTab(String),
     PtySendInput {
@@ -915,6 +928,10 @@ pub enum TerminalBrowserMsg {
 #[derive(Debug)]
 pub enum SettingsMsg {
     SelectSettingsSection(SettingsSection),
+    SetCapabilitiesSubtab(&'static str),
+    SetMemoryAutoSubtab(&'static str),
+    SetAdvancedSubtab(&'static str),
+    ToggleProviderAdvanced,
     ApplyProviderPreset(&'static str),
     SetDraftProtocolFamily(String),
     RefreshRuntime,

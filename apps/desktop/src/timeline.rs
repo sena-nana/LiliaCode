@@ -313,6 +313,9 @@ impl TimelineEntryRow {
             TimelineRole::Step(StepKind::Edit | StepKind::FileChange) => {
                 Some(crate::store::WorkbenchTab::Diff)
             }
+            TimelineRole::Step(StepKind::Read | StepKind::Search) => {
+                Some(crate::store::WorkbenchTab::Files)
+            }
             TimelineRole::Step(StepKind::Run) => Some(crate::store::WorkbenchTab::Terminal),
             TimelineRole::Step(StepKind::Agent) => Some(crate::store::WorkbenchTab::Subagents),
             TimelineRole::Step(StepKind::Web) => Some(crate::store::WorkbenchTab::Browser),
@@ -599,7 +602,7 @@ fn timeline_entry_from_projection_event(
     }
 }
 
-fn fold_consecutive_steps(
+pub(crate) fn fold_consecutive_steps(
     entries: Vec<TimelineEntryRow>,
     expanded_ids: &HashSet<String>,
 ) -> Vec<TimelineEntryRow> {
@@ -625,7 +628,11 @@ fn fold_consecutive_steps(
 
     for entry in entries {
         let foldable = match entry.role() {
-            TimelineRole::Step(kind) => kind.is_process() && entry.tone() != TimelineTone::Failed,
+            TimelineRole::Step(kind) => {
+                kind.is_process()
+                    && kind != StepKind::Thinking
+                    && entry.tone() != TimelineTone::Failed
+            }
             _ => false,
         };
         if foldable {

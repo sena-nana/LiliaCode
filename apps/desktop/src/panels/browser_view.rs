@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use lilia_harness::{BrowserMouseButton, BrowserPointerEventKind, BrowserScope, ProjectId, TaskId};
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Signal, Store, StoreList, StorePath, callout, chip, divider, dynamic, empty_state,
-    host_surface, segmented, segmented_option, signal, status_badge, text, text_input, when, widget,
+    IntoView, Signal, Store, StoreList, StorePath, callout, divider, dynamic, empty_state,
+    host_surface, segmented, segmented_option, signal, status_badge, tag, text, text_input, when,
+    widget,
 };
 use nana_ui::runtime::{
     AccessibilityRole, Activate, AlignSpec, Button, Checkbox, ContentFit, ControlSize,
@@ -348,174 +349,6 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         ),
     ));
 
-    let action_bar = widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Xs)
-            .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
-            .width(LengthSpec::Fill)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .visible(move || tools.browser_available().get() && active_browser_scope(store).is_some())
-    .children((
-        widget(
-            Stack::bar(0.0)
-                .gap_step(SpacingStep::Xs)
-                .align(AlignSpec::Center)
-                .min_width(LengthSpec::Px(0.0)),
-        )
-        .children((
-            widget(
-                Stack::row(0.0)
-                    .width(LengthSpec::Px(0.0))
-                    .grow(1.0)
-                    .shrink(1.0)
-                    .min_width(LengthSpec::Px(0.0))
-                    .with_layout(|layout| {
-                        layout.allow_shrink = true;
-                    }),
-            )
-            .children(bind_target(
-                text_input()
-                    .label("点击目标")
-                    .placeholder("输入要点击的按钮文字或页面目标")
-                    .model(tools.browser_click_target())
-                    .on_cx(move |_, _: &TextSubmitted, cx| {
-                        if !tools
-                            .browser_click_target()
-                            .get_untracked()
-                            .trim()
-                            .is_empty()
-                        {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                TerminalBrowserMsg::BrowserHostClick,
-                            ));
-                        }
-                    }),
-                target_ids::BROWSER_CLICK_INPUT,
-            )),
-            bind_target(
-                widget(
-                    Button::new("点击")
-                        .kind(ButtonKind::Subtle)
-                        .size(ControlSize::Small),
-                )
-                .disabled(move || tools.browser_click_target().get().trim().is_empty())
-                .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                        TerminalBrowserMsg::BrowserHostClick,
-                    ));
-                }),
-                target_ids::BROWSER_CLICK_BTN,
-            ),
-            bind_target(
-                widget(
-                    Button::new("上滚")
-                        .kind(ButtonKind::Text)
-                        .size(ControlSize::Small),
-                )
-                .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                        TerminalBrowserMsg::BrowserHostScroll(0, -400),
-                    ));
-                }),
-                target_ids::BROWSER_SCROLL_UP,
-            ),
-            bind_target(
-                widget(
-                    Button::new("下滚")
-                        .kind(ButtonKind::Text)
-                        .size(ControlSize::Small),
-                )
-                .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                        TerminalBrowserMsg::BrowserHostScroll(0, 400),
-                    ));
-                }),
-                target_ids::BROWSER_SCROLL_DOWN,
-            ),
-        )),
-        widget(
-            Stack::bar(0.0)
-                .gap_step(SpacingStep::Xs)
-                .align(AlignSpec::Center)
-                .min_width(LengthSpec::Px(0.0)),
-        )
-        .children((
-            widget(
-                Stack::row(0.0)
-                    .width(LengthSpec::Px(0.0))
-                    .grow(1.0)
-                    .shrink(1.0)
-                    .min_width(LengthSpec::Px(0.0))
-                    .with_layout(|layout| {
-                        layout.allow_shrink = true;
-                    }),
-            )
-            .children(bind_target(
-                text_input()
-                    .label("输入目标")
-                    .placeholder("输入要填写的输入框名称或目标")
-                    .model(tools.browser_type_target())
-                    .on_cx(move |_, _: &TextSubmitted, cx| {
-                        if !tools
-                            .browser_type_target()
-                            .get_untracked()
-                            .trim()
-                            .is_empty()
-                        {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                TerminalBrowserMsg::BrowserHostType,
-                            ));
-                        }
-                    }),
-                target_ids::BROWSER_TYPE_TARGET_INPUT,
-            )),
-            widget(
-                Stack::row(0.0)
-                    .width(LengthSpec::Px(0.0))
-                    .grow(1.0)
-                    .shrink(1.0)
-                    .min_width(LengthSpec::Px(0.0))
-                    .with_layout(|layout| {
-                        layout.allow_shrink = true;
-                    }),
-            )
-            .children(bind_target(
-                text_input()
-                    .label("输入内容")
-                    .placeholder("输入要填入的内容")
-                    .model(tools.browser_type_text())
-                    .on_cx(move |_, _: &TextSubmitted, cx| {
-                        if !tools
-                            .browser_type_target()
-                            .get_untracked()
-                            .trim()
-                            .is_empty()
-                        {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                TerminalBrowserMsg::BrowserHostType,
-                            ));
-                        }
-                    }),
-                target_ids::BROWSER_TYPE_TEXT_INPUT,
-            )),
-            bind_target(
-                widget(
-                    Button::new("输入")
-                        .kind(ButtonKind::Subtle)
-                        .size(ControlSize::Small),
-                )
-                .disabled(move || tools.browser_type_target().get().trim().is_empty())
-                .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                        TerminalBrowserMsg::BrowserHostType,
-                    ));
-                }),
-                target_ids::BROWSER_TYPE_BTN,
-            ),
-        )),
-    ));
-
     let focus_banner = callout(tabler::FILTER, StatusTone::Info, move || {
         let focus = shell.activity_focus_id().get();
         if focus.is_empty() {
@@ -617,7 +450,6 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
             widget(
                 Stack::bar(0.0)
                     .gap_step(SpacingStep::Sm)
-                    .wrap(true)
                     .align(AlignSpec::Center)
                     .padding_step(SpacingStep::Xxxl, SpacingStep::Xs)
                     .surface(SemanticColorRole::Subtle)
@@ -639,21 +471,6 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     }
                 })
                 .compact(true),
-                widget(
-                    Text::new("")
-                        .role(TypeRole::Hint)
-                        .color(SemanticColorRole::Muted)
-                        .truncating(),
-                )
-                .flex_shrink(1.0)
-                .min_width(LengthSpec::Px(0.0))
-                .value(move || {
-                    if tools.browser_visible_window().get() {
-                        String::from("可在可见浏览器窗口中完成登录或人机验证，当前标签与会话状态将持续保留")
-                    } else {
-                        String::from("需人工登录或验证时可无损切换为可见窗口，状态自动保留")
-                    }
-                }),
                 bind_target(
                     widget(Checkbox::new("允许 localhost", false))
                         .checked(move || tools.browser_allow_localhost().get())
@@ -701,7 +518,6 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         offline_banner,
         nav_bar,
         window_mode_bar,
-        action_bar,
         focus_banner,
         divider(),
         content_area,
@@ -1127,10 +943,7 @@ fn build_active_details_section(store: Store<WorkbenchStore>) -> impl IntoView {
                         )
                         .with(move |chip_row| {
                             for target in targets.iter().take(12) {
-                                let target_id = target.id.clone();
-                                let selected_id = target.id.clone();
                                 let chip_target_id = target.id.clone();
-                                let is_input = is_input_target_role(&target.role);
                                 let role_label = localize_target_role(&target.role);
                                 let chip_label = if role_label.is_empty() {
                                     target.label.clone()
@@ -1138,33 +951,7 @@ fn build_active_details_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                     format!("{role_label} · {}", target.label)
                                 };
                                 chip_row.add(bind_target(
-                                    chip(Arc::<str>::from(chip_label))
-                                        .selected(move || {
-                                            if is_input {
-                                                tools.browser_type_target().get() == selected_id
-                                            } else {
-                                                tools.browser_click_target().get() == selected_id
-                                            }
-                                        })
-                                        .on_cx(move |_, _: &Activate, cx| {
-                                            if is_input {
-                                                cx.dispatch_program_all(
-                                                    crate::messages::DesktopMessage::from(
-                                                        TerminalBrowserMsg::SetBrowserTypeTarget(
-                                                            target_id.clone(),
-                                                        ),
-                                                    ),
-                                                );
-                                            } else {
-                                                cx.dispatch_program_all(
-                                                    crate::messages::DesktopMessage::from(
-                                                        TerminalBrowserMsg::SetBrowserClickTarget(
-                                                            target_id.clone(),
-                                                        ),
-                                                    ),
-                                                );
-                                            }
-                                        }),
+                                    widget(Stack::row(0.0).shrink(0.0)).children(tag(chip_label)),
                                     target_ids::browser_target_chip_id(&chip_target_id),
                                 ));
                             }
@@ -1911,13 +1698,6 @@ fn build_host_requests_section(store: Store<WorkbenchStore>) -> impl IntoView {
                     .min_width(LengthSpec::Px(0.0)),
             )),
     ))
-}
-
-fn is_input_target_role(role: &str) -> bool {
-    matches!(
-        role.trim().to_ascii_lowercase().as_str(),
-        "textbox" | "searchbox" | "combobox" | "input" | "textarea" | "spinbutton"
-    )
 }
 
 fn localize_target_role(role: &str) -> &'static str {

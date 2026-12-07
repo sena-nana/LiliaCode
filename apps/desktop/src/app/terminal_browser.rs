@@ -190,6 +190,21 @@ impl LiliaDesktopApp {
                 self.pty_auto_spawn_if_needed(window_id, cx, context)
             }
             TerminalBrowserMsg::PtyPasteClipboard => self.pty_paste_clipboard(window_id, cx),
+            TerminalBrowserMsg::PtyCopySelection(text) => {
+                if !text.is_empty()
+                    && let Some(session) = self.windows.get(&window_id)
+                {
+                    let store = session.store;
+                    if crate::clipboard::write_text(&text).is_ok() {
+                        self.show_toast(store, "success", "已复制终端选中内容");
+                    } else {
+                        self.show_toast(store, "warning", "复制终端内容失败");
+                    }
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                }
+                Ok(())
+            }
             TerminalBrowserMsg::PtySelectTab(sid) => self.pty_select_tab(window_id, cx, &sid),
             TerminalBrowserMsg::PtyCloseTab(sid) => self.pty_close_tab(window_id, cx, &sid),
             TerminalBrowserMsg::PtySendInput { session_id, bytes } => {

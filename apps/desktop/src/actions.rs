@@ -12,6 +12,7 @@ pub const ACTION_MODE_MINIMAL: &str = "mode.minimal";
 pub const ACTION_MODE_CREATOR: &str = "mode.creator";
 pub const ACTION_NEW_TASK: &str = "task.new";
 pub const ACTION_OPEN_PROJECT: &str = "project.open";
+pub const ACTION_QUICK_OPEN: &str = "file.quick_open";
 pub const ACTION_TOGGLE_SIDEBAR: &str = "view.toggle_sidebar";
 pub const ACTION_TOGGLE_INSPECTOR: &str = "view.toggle_inspector";
 pub const ACTION_TOGGLE_TERMINAL: &str = "view.toggle_terminal";

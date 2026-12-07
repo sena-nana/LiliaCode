@@ -52,7 +52,12 @@ pub enum ParsedSlashCommand {
     Compact,
     Fork,
     Clear,
+    Diff,
+    Help,
     Mode(String),
+    Model(String),
+    Effort(String),
+    Permissions(String),
     Skill { name: String, args: String },
     McpPrompt { server: String, name: String, args: String },
 }
@@ -581,7 +586,12 @@ pub fn parse_slash_command(input: &str, skills: &[ComposerSkillRow]) -> Option<P
         "compact" => Some(ParsedSlashCommand::Compact),
         "fork" => Some(ParsedSlashCommand::Fork),
         "clear" => Some(ParsedSlashCommand::Clear),
+        "diff" => Some(ParsedSlashCommand::Diff),
+        "help" | "?" => Some(ParsedSlashCommand::Help),
         "mode" if !rest.is_empty() => Some(ParsedSlashCommand::Mode(rest.to_ascii_lowercase())),
+        "model" => Some(ParsedSlashCommand::Model(rest.to_owned())),
+        "effort" => Some(ParsedSlashCommand::Effort(rest.to_ascii_lowercase())),
+        "permissions" | "perm" => Some(ParsedSlashCommand::Permissions(rest.to_ascii_lowercase())),
         other => {
             if let Some(mcp_rest) = other.strip_prefix("mcp:")
                 && let Some((server, name)) = mcp_rest.split_once(':')
@@ -603,6 +613,24 @@ pub fn parse_slash_command(input: &str, skills: &[ComposerSkillRow]) -> Option<P
                 })
         }
     }
+}
+
+/// Returns the unrecognized slash command token (without `/`) when the user
+/// enters `/unknown` (not an absolute filesystem path like `/usr/bin`).
+pub fn unrecognized_slash_command(input: &str, skills: &[ComposerSkillRow]) -> Option<String> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') || parse_slash_command(trimmed, skills).is_some() {
+        return None;
+    }
+    let body = trimmed.trim_start_matches('/').trim();
+    if body.is_empty() {
+        return None;
+    }
+    let head = body.split_whitespace().next().unwrap_or("");
+    if head.is_empty() || head.contains('/') {
+        return None;
+    }
+    Some(head.to_owned())
 }
 
 pub fn skill_rows_from_descriptors(
@@ -671,6 +699,36 @@ fn builtin_slash_commands() -> Vec<SlashCommandCandidate> {
             label: String::from("/mode creator"),
             description: String::from("切换到创造者模式"),
             category: String::from("模式"),
+        },
+        SlashCommandCandidate {
+            command: String::from("/model"),
+            label: String::from("/model"),
+            description: String::from("查看/切换当前会话模型（例如 /model claude）"),
+            category: String::from("模型"),
+        },
+        SlashCommandCandidate {
+            command: String::from("/effort"),
+            label: String::from("/effort"),
+            description: String::from("调整推理深度（自动 / 低 / 中 / 高）"),
+            category: String::from("模型"),
+        },
+        SlashCommandCandidate {
+            command: String::from("/permissions"),
+            label: String::from("/permissions"),
+            description: String::from("切换执行模式或打开权限安全设置"),
+            category: String::from("权限"),
+        },
+        SlashCommandCandidate {
+            command: String::from("/diff"),
+            label: String::from("/diff"),
+            description: String::from("打开代码变更视图查看工作区修改"),
+            category: String::from("视图"),
+        },
+        SlashCommandCandidate {
+            command: String::from("/help"),
+            label: String::from("/help"),
+            description: String::from("显示全部可用斜杠命令与快捷提示"),
+            category: String::from("会话"),
         },
     ]
 }

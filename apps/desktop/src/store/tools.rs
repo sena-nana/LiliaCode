@@ -1284,6 +1284,11 @@ pub struct ToolsStore {
     pub browser_network_logs: Vec<BrowserNetworkRow>,
     pub subagent_worktree_diff_id: String,
     pub subagent_worktree_diff_files: Vec<DiffFileRow>,
+    pub diff_commit_expanded: bool,
+    pub files_expanded_dirs: Vec<String>,
+    pub files_tree_filter: String,
+    pub files_show_all_diagnostics: bool,
+    pub right_terminal_dock_height_px: u32,
 }
 
 impl ToolsStore {
@@ -1430,6 +1435,11 @@ impl ToolsStore {
             browser_network_logs: Vec::new(),
             subagent_worktree_diff_id: String::new(),
             subagent_worktree_diff_files: Vec::new(),
+            diff_commit_expanded: false,
+            files_expanded_dirs: Vec::new(),
+            files_tree_filter: String::new(),
+            files_show_all_diagnostics: false,
+            right_terminal_dock_height_px: 260,
         }
     }
 }

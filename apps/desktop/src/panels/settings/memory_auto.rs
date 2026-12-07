@@ -292,6 +292,58 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
             "暂无长期记忆",
             "在上方添加后，智能代理将在相关对话中自动检索这些背景信息。",
         ),
+        when(
+            move || {
+                if settings.memories().is_empty() {
+                    return false;
+                }
+                let scope_filter = settings.memory_scope_filter().get();
+                let active_project = shell.active_project_id().get();
+                let active_ids = settings.active_project_memory_ids().get();
+                let q = settings.memory_search_query().get();
+                let trimmed = q.trim().to_ascii_lowercase();
+                !settings.memories().get().iter().any(|row| {
+                    if scope_filter == "global" && row.scope != "global" {
+                        return false;
+                    }
+                    if scope_filter == "project"
+                        && (active_project.trim().is_empty()
+                            || !active_ids.iter().any(|id| id == &row.id))
+                    {
+                        return false;
+                    }
+                    if scope_filter == "task" && row.scope != "task" {
+                        return false;
+                    }
+                    trimmed.is_empty()
+                        || row.title.to_ascii_lowercase().contains(&trimmed)
+                        || row.content.to_ascii_lowercase().contains(&trimmed)
+                        || row.tags_text.to_ascii_lowercase().contains(&trimmed)
+                })
+            },
+            move || {
+                widget(outlined_item_card(SpacingStep::Sm)).children((
+                    widget(settings_item_header()).children((
+                        text("没有符合筛选条件的记忆").foreground(Some(SemanticColorRole::Text)),
+                        widget(Stack::spacer()),
+                        bind_target(
+                            subtle_small_button("清空筛选"),
+                            target_ids::SETTINGS_MEMORY_CLEAR_FILTER,
+                        )
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetMemoryFilterScope("all"),
+                            ));
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::SetMemorySearchQuery(String::new()),
+                            ));
+                        }),
+                    )),
+                    text("尝试切换作用域筛选或清空上方关键词。")
+                        .foreground(Some(SemanticColorRole::Muted)),
+                ))
+            },
+        ),
         settings
             .memories()
             .keyed(|row| row.id.clone())

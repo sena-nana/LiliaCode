@@ -9,14 +9,15 @@ use nana_ui::runtime::view::{
     status_badge, text_input, tree_view, use_context, when, widget,
 };
 use nana_ui::runtime::{
-    AccessibilityRole, Activate, AlignSpec, Button, Card, CodeEditing, ContentFit, ControlSize,
-    Entity, FileTab, FileTabEvent, FindReplaceBar, FindReplaceEvent, HighlightRequest, IconButton,
-    LengthSpec, ListItem, ListItemRole, OverflowSpec, PathText, ScrollAxes, ScrollView,
-    SegmentedOptionChosen, SelectionGesture, SelectionState, SemanticColorRole, SplitPane,
-    SplitPaneModel, Stack, StatusTone, Text, TextArea, TextChanged, TextCompletion,
-    TextCompletionEdit, TextDiagnosticSeverity, TextDiagnosticSpan, TextMatchSpan,
-    TextSearchOptions, TextSelection, TextSubmitted, TextureSlotName, Toolbar, TreeNode,
-    TreeSelectionRequested, TreeViewEvent, find_matches, replace_all_matches,
+    AccessibilityRole, ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Card, CodeEditing,
+    ContentFit, ControlSize, Entity, FileTab, FileTabEvent, FindReplaceBar, FindReplaceEvent,
+    HighlightRequest, IconButton, LengthSpec, ListItem, ListItemRole, OverflowSpec, PathText,
+    PopoverPlacement, ScrollAxes, ScrollView, SegmentedOptionChosen, SelectionGesture,
+    SelectionState, SemanticColorRole, SplitPane, SplitPaneModel, Stack, StatusTone, Text,
+    TextArea, TextChanged, TextCompletion, TextCompletionEdit, TextDiagnosticSeverity,
+    TextDiagnosticSpan, TextMatchSpan, TextSearchOptions, TextSelection, TextSubmitted,
+    TextureSlotName, Toolbar, TreeNode, TreeSelectionRequested, TreeViewEvent, find_matches,
+    replace_all_matches,
 };
 use nana_ui::theme::{
     HAIRLINE, RadiusTier, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
@@ -69,9 +70,7 @@ pub fn language_for_path(path: &str) -> Option<&'static str> {
 pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let tools = store.tools();
-    let expanded_dirs = signal(HashSet::<String>::new());
     let selection = signal(Arc::new(SelectionState::<Arc<str>>::single()));
-    let tree_filter = signal(String::new());
 
     let toolbar = widget(Toolbar::new().label("工作区文件工具栏").chrome(false)).children((
         widget(PathText::new(""))
@@ -357,7 +356,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
             }
 
             let tree_pane = move || {
-                let tree_el = build_file_tree(store, expanded_dirs, selection, tree_filter);
+                let tree_el = build_file_tree(store, selection);
                 let filter_header = widget(
                     Stack::column(0.0)
                         .gap_step(SpacingStep::Xs)
@@ -369,9 +368,11 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         text_input()
                             .label("筛选文件")
                             .placeholder("筛选文件名或路径...")
-                            .value(move || tree_filter.get())
-                            .on_cx(move |_, ev: &TextChanged, _| {
-                                tree_filter.set(ev.value.to_string());
+                            .value(move || tools.files_tree_filter().get())
+                            .on_cx(move |_, ev: &TextChanged, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    CodingMsg::SetFilesTreeFilter(ev.value.to_string()),
+                                ));
                             }),
                         target_ids::FILES_FILTER,
                     ),
@@ -481,12 +482,13 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     tree_el,
                     when(
                         move || {
-                            let q = tree_filter.get();
+                            let q = tools.files_tree_filter().get();
                             if q.trim().is_empty() {
                                 return false;
                             }
                             let entries = tools.workspace_files().get();
-                            let expanded = expanded_dirs.get();
+                            let expanded: HashSet<String> =
+                                tools.files_expanded_dirs().get().into_iter().collect();
                             build_workspace_tree_nodes(&entries, &expanded, &q).is_empty()
                         },
                         || {
@@ -961,9 +963,7 @@ fn build_workspace_content_search_pane(
 
 fn build_file_tree(
     store: Store<WorkbenchStore>,
-    expanded_dirs: Signal<HashSet<String>>,
     selection: Signal<Arc<SelectionState<Arc<str>>>>,
-    tree_filter: Signal<String>,
 ) -> impl IntoView {
     let tools = store.tools();
     bind_target(
@@ -971,19 +971,17 @@ fn build_file_tree(
             .label("工作区文件")
             .nodes(move || {
                 let entries = tools.workspace_files().get();
-                let expanded = expanded_dirs.get();
-                let query = tree_filter.get();
+                let expanded: HashSet<String> =
+                    tools.files_expanded_dirs().get().into_iter().collect();
+                let query = tools.files_tree_filter().get();
                 build_workspace_tree_nodes(&entries, &expanded, &query)
             })
             .selection(move || selection.get())
-            .on(move |event: &TreeViewEvent<Arc<str>>| {
+            .on_cx(move |_, event: &TreeViewEvent<Arc<str>>, cx| {
                 if let TreeViewEvent::Toggle(id) = event {
-                    let path = id.to_string();
-                    expanded_dirs.update(|dirs| {
-                        if !dirs.remove(&path) {
-                            dirs.insert(path);
-                        }
-                    });
+                    cx.dispatch_program_all(DesktopMessage::from(
+                        CodingMsg::ToggleFilesExpandedDir(id.to_string()),
+                    ));
                 }
             })
             .on_cx(move |tree, event: &TreeSelectionRequested, cx| {
@@ -1000,11 +998,9 @@ fn build_file_tree(
                     .is_some_and(|entry| entry.is_dir);
                 if is_dir {
                     if matches!(event.gesture, SelectionGesture::Press(_)) {
-                        expanded_dirs.update(|dirs| {
-                            if !dirs.remove(&target_path) {
-                                dirs.insert(target_path.clone());
-                            }
-                        });
+                        cx.dispatch_program_all(DesktopMessage::from(
+                            CodingMsg::ToggleFilesExpandedDir(target_path.clone()),
+                        ));
                     }
                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                         CodingMsg::SelectWorkspaceDir(target_path),
@@ -1042,7 +1038,6 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
     let editor_jump = signal(None::<EditorJumpTarget>);
     let pending_file_jump = signal(None::<(String, u32, u32)>);
     let jump_seq = signal(0u64);
-    let show_all_diagnostics = signal(false);
     let dispatcher = use_context::<DesktopDispatcher>();
 
     let open_tabs_strip = when(
@@ -1317,11 +1312,10 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
             let can_lsp = !*is_image && !*truncated;
 
             let editor_header = widget(
-                Stack::bar(0.0)
+                Stack::row(0.0)
                     .gap_step(SpacingStep::Xs)
-                    .wrap(true)
                     .align(AlignSpec::Center)
-                    .padding_step(SpacingStep::Xxxl, SpacingStep::Lg)
+                    .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
                     .min_width(LengthSpec::Px(0.0)),
             )
             .children((
@@ -1367,18 +1361,16 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                 widget(Stack::spacer()),
                 can_lsp.then(|| {
                     widget(
-                        Stack::bar(0.0)
-                            .gap_step(SpacingStep::Xxs)
-                            .wrap(true)
-                            .align(AlignSpec::Center)
-                            .min_width(LengthSpec::Px(0.0)),
+                        ActionMenu::new()
+                            .trigger_tool(tabler::CODE, "LSP", ButtonKind::Subtle)
+                            .accessible_name("代码智能辅助操作 (LSP)")
+                            .placement(PopoverPlacement::Bottom),
                     )
                     .children((
                         bind_target(
                             widget(
-                                Button::new("定义 F12")
-                                    .kind(ButtonKind::Text)
-                                    .size(ControlSize::Small),
+                                ActionMenuItem::new("转到定义 (F12)")
+                                    .leading(tabler::ARROW_RIGHT),
                             )
                             .on_cx(move |_, _: &Activate, cx| {
                                 cx.dispatch_program_all(DesktopMessage::from(
@@ -1391,120 +1383,101 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                             target_ids::FILES_LSP_DEFINITION,
                         ),
                         bind_target(
-                            widget(
-                                Button::new("悬停")
-                                    .kind(ButtonKind::Text)
-                                    .size(ControlSize::Small),
-                            )
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::from(CodingMsg::LspHover {
-                                    path: lsp_hover_path.clone(),
-                                    cursor: None,
-                                }));
-                            }),
+                            widget(ActionMenuItem::new("类型悬停信息").leading(tabler::INFO_CIRCLE))
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        CodingMsg::LspHover {
+                                            path: lsp_hover_path.clone(),
+                                            cursor: None,
+                                        },
+                                    ));
+                                }),
                             target_ids::FILES_LSP_HOVER,
                         ),
                         bind_target(
-                            widget(
-                                Button::new("引用")
-                                    .kind(ButtonKind::Text)
-                                    .size(ControlSize::Small),
-                            )
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    CodingMsg::LspFindReferences {
-                                        path: lsp_refs_path.clone(),
-                                        cursor: None,
-                                    },
-                                ));
-                            }),
+                            widget(ActionMenuItem::new("查找引用").leading(tabler::SEARCH))
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        CodingMsg::LspFindReferences {
+                                            path: lsp_refs_path.clone(),
+                                            cursor: None,
+                                        },
+                                    ));
+                                }),
                             target_ids::FILES_LSP_REFERENCES,
                         ),
                         bind_target(
-                            widget(
-                                Button::new("刷新诊断")
-                                    .kind(ButtonKind::Text)
-                                    .size(ControlSize::Small),
-                            )
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    CodingMsg::LspRefreshDiagnostics(lsp_diag_path.clone()),
-                                ));
-                            }),
+                            widget(ActionMenuItem::new("刷新诊断").leading(tabler::REFRESH))
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        CodingMsg::LspRefreshDiagnostics(lsp_diag_path.clone()),
+                                    ));
+                                }),
                             target_ids::FILES_LSP_REFRESH_DIAGS,
                         ),
                     ))
                 }),
-                widget(
-                    Stack::bar(0.0)
-                        .gap_step(SpacingStep::Xs)
-                        .wrap(true)
-                        .align(AlignSpec::Center)
-                        .min_width(LengthSpec::Px(0.0)),
-                )
-                .children((
-                    (!*readonly && !*truncated).then(|| {
-                        bind_target(
-                            widget(
-                                Button::new("保存")
-                                    .kind(ButtonKind::Primary)
-                                    .size(ControlSize::Small)
-                                    .icon(tabler::DEVICE_FLOPPY),
-                            )
-                            .disabled(move || !tools.selected_file_dirty().get())
-                            .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    CodingMsg::SaveWorkspaceFile,
-                                ));
-                            }),
-                            target_ids::FILES_SAVE,
+                (!*readonly && !*truncated).then(|| {
+                    bind_target(
+                        widget(
+                            Button::new("保存")
+                                .kind(ButtonKind::Primary)
+                                .size(ControlSize::Small)
+                                .icon(tabler::DEVICE_FLOPPY),
                         )
+                        .disabled(move || !tools.selected_file_dirty().get())
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                CodingMsg::SaveWorkspaceFile,
+                            ));
+                        }),
+                        target_ids::FILES_SAVE,
+                    )
+                }),
+                bind_target(
+                    widget(
+                        IconButton::new(tabler::FOLDER_OPEN, "在文件管理器中显示")
+                            .kind(ButtonKind::Subtle)
+                            .size(ControlSize::Small)
+                            .with_tooltip("在文件管理器中显示"),
+                    )
+                    .on_cx(move |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::from(
+                            CodingMsg::RevealInFileManager(reveal_target.clone()),
+                        ));
                     }),
-                    bind_target(
-                        widget(
-                            Button::new("在文件管理器中显示")
-                                .kind(ButtonKind::Subtle)
-                                .size(ControlSize::Small)
-                                .icon(tabler::FOLDER_OPEN),
-                        )
-                        .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::from(
-                                CodingMsg::RevealInFileManager(reveal_target.clone()),
-                            ));
-                        }),
-                        target_ids::FILES_REVEAL_IN_FM,
-                    ),
-                    bind_target_dynamic(
-                        widget(
-                            Button::new("重命名")
-                                .kind(ButtonKind::Subtle)
-                                .size(ControlSize::Small)
-                                .icon(tabler::PENCIL),
-                        )
-                        .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                CodingMsg::StartRenameWorkspacePath(rename_target.clone()),
-                            ));
-                        }),
-                        String::from("lilia.files.rename"),
-                    ),
-                    bind_target(
-                        widget(
-                            Button::new("删除")
-                                .kind(ButtonKind::Subtle)
-                                .size(ControlSize::Small)
-                                .icon(tabler::TRASH),
-                        )
-                        .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                ShellMsg::RequestConfirm(PendingConfirmAction::DeleteWorkspaceFile(
-                                    delete_target.clone(),
-                                )),
-                            ));
-                        }),
-                        target_ids::FILES_DELETE,
-                    ),
-                )),
+                    target_ids::FILES_REVEAL_IN_FM,
+                ),
+                bind_target(
+                    widget(
+                        IconButton::new(tabler::PENCIL, "重命名文件")
+                            .kind(ButtonKind::Subtle)
+                            .size(ControlSize::Small)
+                            .with_tooltip("重命名文件"),
+                    )
+                    .on_cx(move |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            CodingMsg::StartRenameWorkspacePath(rename_target.clone()),
+                        ));
+                    }),
+                    target_ids::FILES_RENAME,
+                ),
+                bind_target(
+                    widget(
+                        IconButton::new(tabler::TRASH, "删除文件")
+                            .kind(ButtonKind::Subtle)
+                            .size(ControlSize::Small)
+                            .with_tooltip("删除文件"),
+                    )
+                    .on_cx(move |_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ShellMsg::RequestConfirm(PendingConfirmAction::DeleteWorkspaceFile(
+                                delete_target.clone(),
+                            )),
+                        ));
+                    }),
+                    target_ids::FILES_DELETE,
+                ),
             ));
 
             let ext = selected_path.rsplit('.').next().unwrap_or("");
@@ -2206,7 +2179,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                                     .color(SemanticColorRole::Text),
                             ),
                             status_badge(move || {
-                                let show_all = show_all_diagnostics.get();
+                                let show_all = tools.files_show_all_diagnostics().get();
                                 let active_path = path_for_header.clone();
                                 tools.lsp_diagnostics().with(|rows| {
                                     let count = if show_all {
@@ -2231,17 +2204,18 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                                         .size(ControlSize::Small),
                                 )
                                 .label(move || {
-                                    if show_all_diagnostics.get() {
+                                    if tools.files_show_all_diagnostics().get() {
                                         String::from("仅看当前文件")
                                     } else {
                                         String::from("显示全部文件")
                                     }
                                 })
-                                .on_cx(
-                                    move |_, _: &Activate, _| {
-                                        show_all_diagnostics.update(|v| *v = !*v);
-                                    },
-                                ),
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    let next = !tools.files_show_all_diagnostics().get_untracked();
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        CodingMsg::SetFilesShowAllDiagnostics(next),
+                                    ));
+                                }),
                                 target_ids::FILES_DIAGNOSTICS_SCOPE,
                             ),
                         )),
@@ -2289,7 +2263,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                                         )
                                         .leading(severity_badge)
                                         .visible(move || {
-                                            show_all_diagnostics.get()
+                                            tools.files_show_all_diagnostics().get()
                                                 || diagnostic_paths_match(
                                                     &visible_file,
                                                     &filter_path,

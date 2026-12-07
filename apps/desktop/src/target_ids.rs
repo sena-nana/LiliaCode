@@ -82,6 +82,7 @@ pub const COMPOSER_ATTACHMENT_PREVIEW_PREFIX: &str =
 pub const COMPOSER_QUEUE_STRIP: &str = "lilia.task-session.composer.queue-strip";
 pub const COMPOSER_QUEUE_EDIT_PREFIX: &str = "lilia.task-session.composer.queue-edit.";
 pub const COMPOSER_QUEUE_CANCEL_PREFIX: &str = "lilia.task-session.composer.queue-cancel.";
+pub const COMPOSER_QUEUE_STEER_PREFIX: &str = "lilia.task-session.composer.queue-steer.";
 pub const TIMELINE: &str = "lilia.task-session.timeline";
 pub const TIMELINE_JUMP_BOTTOM: &str = "lilia.task-session.timeline.jump-bottom";
 pub const WELCOME_CONFIGURE_PROVIDER: &str = "lilia.welcome.configure-provider";
@@ -181,6 +182,7 @@ pub const FILES_CONTENT_SEARCH_NEXT: &str = "lilia.files.content-search.next";
 pub const FILES_CONTENT_SEARCH_HIT_PREFIX: &str = "lilia.files.content-search.hit.";
 pub const FILES_TREE: &str = "lilia.files.tree";
 pub const FILES_SAVE: &str = "lilia.files.save";
+pub const FILES_RENAME: &str = "lilia.files.rename";
 pub const FILES_DELETE: &str = "lilia.files.delete";
 pub const FILES_FIND_REPLACE: &str = "lilia.files.find-replace";
 pub const FILES_EDITOR: &str = "lilia.files.editor";
@@ -200,6 +202,7 @@ pub const TERMINAL_PTY_VIEW: &str = "lilia.terminal.pty.view";
 pub const TERMINAL_CMD_INTERRUPT: &str = "lilia.terminal.cmd.interrupt";
 pub const TERMINAL_CMD_COPY: &str = "lilia.terminal.cmd.copy";
 pub const TERMINAL_CMD_PASTE: &str = "lilia.terminal.cmd.paste";
+pub const TERMINAL_MORE_MENU: &str = "lilia.terminal.more-menu";
 
 pub const SUBAGENTS_SUBTAB_LIST: &str = "lilia.subagents.subtab.list";
 pub const SUBAGENTS_SUBTAB_TRAJECTORY: &str = "lilia.subagents.subtab.trajectory";
@@ -408,6 +411,29 @@ pub const SETTINGS_SYSTEM_AUTOSTART: &str = "lilia.settings.system.autostart";
 pub const SETTINGS_SYSTEM_CHECK_UPDATES: &str = "lilia.settings.system.check-updates";
 pub const SETTINGS_SYSTEM_OPEN_RELEASE: &str = "lilia.settings.system.open-release";
 pub const SETTINGS_SYSTEM_REFRESH_KEYRING: &str = "lilia.settings.system.refresh-keyring";
+pub const SETTINGS_CAPABILITIES_SUBTAB_MCP: &str = "lilia.settings.capabilities.mcp";
+pub const SETTINGS_CAPABILITIES_SUBTAB_SKILLS: &str = "lilia.settings.capabilities.skills";
+pub const SETTINGS_CAPABILITIES_SUBTAB_WEB_SEARCH: &str = "lilia.settings.capabilities.web-search";
+pub const SETTINGS_MEMORY_AUTO_SUBTAB_MEMORIES: &str = "lilia.settings.memory-auto.memories";
+pub const SETTINGS_MEMORY_AUTO_SUBTAB_AUTOMATIONS: &str = "lilia.settings.memory-auto.automations";
+pub const SETTINGS_ADVANCED_SUBTAB_PROFILES: &str = "lilia.settings.advanced.profiles";
+pub const SETTINGS_ADVANCED_SUBTAB_HOOKS: &str = "lilia.settings.advanced.hooks";
+pub const SETTINGS_ADVANCED_SUBTAB_EXTENSIONS: &str = "lilia.settings.advanced.extensions";
+pub const SETTINGS_ADVANCED_SUBTAB_TELEMETRY: &str = "lilia.settings.advanced.telemetry";
+pub const SETTINGS_ADVANCED_SUBTAB_DATA_IMPORT: &str = "lilia.settings.advanced.data-import";
+pub const SETTINGS_PROVIDER_LABEL: &str = "lilia.settings.provider.label";
+pub const SETTINGS_PROVIDER_ADVANCED_TOGGLE: &str = "lilia.settings.provider.advanced-toggle";
+pub const SETTINGS_PRESET_LMSTUDIO: &str = "lilia.settings.preset.lmstudio";
+pub const SETTINGS_PROVIDER_FETCH_MODELS: &str = "lilia.settings.provider.fetch-models";
+pub const SETTINGS_PROVIDER_MODEL_PICKER: &str = "lilia.settings.provider.model-picker";
+pub const SETTINGS_PERMISSION_RULE_TOOL_PICKER: &str = "lilia.settings.permission-rule.tool-picker";
+pub const SETTINGS_LAYOUT_CLOSE_TO_TRAY: &str = "lilia.settings.layout.close-to-tray";
+pub const SETTINGS_SKILL_PREVIEW_PREFIX: &str = "lilia.settings.skill.preview.";
+pub const SETTINGS_SKILL_PREVIEW_CLOSE: &str = "lilia.settings.skill.preview-close";
+pub const SETTINGS_REMOTE_REQUIRE_HMAC: &str = "lilia.settings.remote.require-hmac";
+pub const SETTINGS_REMOTE_COPY_PAIRING_URI: &str = "lilia.settings.remote.copy-pairing-uri";
+pub const SETTINGS_ABOUT_OPEN_HOME: &str = "lilia.settings.about.open-home";
+pub const SETTINGS_MEMORY_CLEAR_FILTER: &str = "lilia.settings.memory.clear-filter";
 
 pub const BROWSER_BACK: &str = "lilia.browser.nav.back";
 pub const BROWSER_FORWARD: &str = "lilia.browser.nav.forward";
@@ -791,6 +817,10 @@ pub fn composer_queue_cancel_target_id(item_id: &str) -> String {
     format!("{COMPOSER_QUEUE_CANCEL_PREFIX}{item_id}")
 }
 
+pub fn composer_queue_steer_target_id(item_id: &str) -> String {
+    format!("{COMPOSER_QUEUE_STEER_PREFIX}{item_id}")
+}
+
 pub fn timeline_expand_target_id(row_id: &str) -> String {
     format!("{TIMELINE_EXPAND_PREFIX}{row_id}")
 }
@@ -931,6 +961,8 @@ pub fn streaming_tool_jump_target_id(call_id: &str) -> String {
 // === Wave 2 desktop-workbench ===
 pub const INSPECTOR_TERMINAL_DOCK_TOGGLE: &str =
     "lilia.task-session.inspector.terminal-dock-toggle";
+pub const INSPECTOR_TERMINAL_DOCK_SPLIT: &str =
+    "lilia.task-session.inspector.terminal-dock-split";
 pub const INSPECTOR_CLOSE_SAVE_ALL: &str = "lilia.task-session.inspector.close-save-all";
 pub const INSPECTOR_CLOSE_KEEP_DRAFT: &str = "lilia.task-session.inspector.close-keep-draft";
 pub const INSPECTOR_CLOSE_CANCEL: &str = "lilia.task-session.inspector.close-cancel";
@@ -957,6 +989,7 @@ pub const FILES_DIRTY_TAB_CANCEL: &str = "lilia.files.dirty-tab.cancel";
 pub const DIFF_SUBTAB_BRANCHES: &str = "lilia.diff.subtab.branches";
 pub const DIFF_AHEAD_BEHIND_PILL: &str = "lilia.diff.ahead-behind";
 pub const DIFF_COMMIT_AMEND: &str = "lilia.diff.commit.amend";
+pub const DIFF_COMMIT_EXPAND: &str = "lilia.diff.commit.expand";
 pub const DIFF_COMMIT_AI_GEN: &str = "lilia.diff.commit.ai-generate";
 pub const DIFF_GIT_PUSH_UPSTREAM: &str = "lilia.diff.git.push-upstream";
 pub const DIFF_CONFLICT_OURS_PREFIX: &str = "lilia.diff.conflict.ours.";

@@ -1093,10 +1093,16 @@ fn part2_mcp_hooks_skills_and_web_search_management_cards() {
     assert!(!home.path().join("skills").join("release-check").exists());
 
     // 4. Web Search config save (no plaintext API key persisted in web.json)
+    app.window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store
+        .settings()
+        .capabilities_subtab()
+        .set(String::from("web_search"));
     app.select_settings_section(
         WindowId::PRIMARY,
         document.context_mut(),
-        crate::store::SettingsSection::WebSearch,
+        crate::store::SettingsSection::Capabilities,
     )
     .expect("open web search settings");
     {
@@ -1173,13 +1179,21 @@ fn part2_mcp_hooks_skills_and_web_search_management_cards() {
     assert!(app.harness().has_web_search_api_key(&searx_updated));
     let _ = lilia_harness::delete_search_api_key("web.search.searxng");
 
-    // Flush unified Settings sections for MCP, Skills, Hooks and Extensions cleanly
-    for section in [
-        crate::store::SettingsSection::Mcp,
-        crate::store::SettingsSection::Skills,
-        crate::store::SettingsSection::Hooks,
-        crate::store::SettingsSection::Extensions,
+    // Flush unified Settings sections for Capabilities, Permissions, and Advanced subtabs cleanly
+    for (section, cap_sub, adv_sub) in [
+        (crate::store::SettingsSection::Permissions, None, None),
+        (crate::store::SettingsSection::Capabilities, Some("mcp"), None),
+        (crate::store::SettingsSection::Capabilities, Some("skills"), None),
+        (crate::store::SettingsSection::Advanced, None, Some("hooks")),
+        (crate::store::SettingsSection::Advanced, None, Some("extensions")),
     ] {
+        let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+        if let Some(sub) = cap_sub {
+            store.settings().capabilities_subtab().set(sub.to_owned());
+        }
+        if let Some(sub) = adv_sub {
+            store.settings().advanced_subtab().set(sub.to_owned());
+        }
         app.select_settings_section(WindowId::PRIMARY, document.context_mut(), section)
             .expect("settings section");
         document
@@ -1563,10 +1577,16 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
         .expect("mount");
 
     // 1. Memories CRUD
+    app.window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store
+        .settings()
+        .memory_auto_subtab()
+        .set(String::from("memories"));
     app.select_settings_section(
         WindowId::PRIMARY,
         document.context_mut(),
-        crate::store::SettingsSection::Memories,
+        crate::store::SettingsSection::MemoryAutomations,
     )
     .expect("memories section");
     {
@@ -1610,10 +1630,16 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
     );
 
     // 2. Automations CRUD + toggle + delete
+    app.window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store
+        .settings()
+        .memory_auto_subtab()
+        .set(String::from("automations"));
     app.select_settings_section(
         WindowId::PRIMARY,
         document.context_mut(),
-        crate::store::SettingsSection::Automations,
+        crate::store::SettingsSection::MemoryAutomations,
     )
     .expect("automations section");
     {
@@ -1680,10 +1706,16 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
     }
     let legacy_bytes_before = std::fs::read(&legacy_db).expect("read legacy bytes before");
 
+    app.window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store
+        .settings()
+        .advanced_subtab()
+        .set(String::from("data_import"));
     app.select_settings_section(
         WindowId::PRIMARY,
         document.context_mut(),
-        crate::store::SettingsSection::DataImport,
+        crate::store::SettingsSection::Advanced,
     )
     .expect("data import section");
     {
@@ -1982,10 +2014,16 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
         .expect("terminal live layout");
 
     // 3. Custom Profiles CRUD + activation end-to-end
+    app.window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store
+        .settings()
+        .advanced_subtab()
+        .set(String::from("profiles"));
     app.select_settings_section(
         WindowId::PRIMARY,
         document.context_mut(),
-        crate::store::SettingsSection::Profiles,
+        crate::store::SettingsSection::Advanced,
     )
     .expect("profiles section");
     {

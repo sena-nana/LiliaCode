@@ -129,7 +129,7 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
             group_row_on_line(
                 settings_row("强制远控 HMAC 防重放签名")
                     .hint("要求已配对移动端请求携带有效 HMAC 签名与时间戳，拒绝未签名或重放请求")
-                    .control(bind_target_dynamic(
+                    .control(bind_target(
                         switch("")
                             .checked(move || settings.remote_require_hmac().get())
                             .on_cx(move |_, ev: &ToggleChanged, cx| {
@@ -139,7 +139,7 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                                     ));
                                 }
                             }),
-                        String::from("lilia.settings.remote.require-hmac"),
+                        target_ids::SETTINGS_REMOTE_REQUIRE_HMAC,
                     )),
             ),
             group_row_on_line(
@@ -331,9 +331,9 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                                     ShellMsg::RemoteCancelPairing,
                                 ));
                             }),
-                            bind_target_dynamic(
+                            bind_target(
                                 subtle_small_button("复制配对链接"),
-                                String::from("lilia.settings.remote.copy-pairing-uri"),
+                                target_ids::SETTINGS_REMOTE_COPY_PAIRING_URI,
                             )
                             .disabled(move || shell.remote_pairing_uri().get().is_empty())
                             .on_cx(|_, _: &Activate, cx| {
@@ -807,7 +807,7 @@ pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoVie
                                 .flex_shrink(1.0)
                                 .min_width(LengthSpec::Px(0.0)),
                             widget(Stack::spacer()),
-                            bind_target_dynamic(
+                            bind_target(
                                 widget(
                                     Button::new("打开数据目录")
                                         .kind(ButtonKind::Subtle)
@@ -819,7 +819,7 @@ pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoVie
                                         SettingsMsg::OpenLiliaHomeDir,
                                     ));
                                 }),
-                                String::from("lilia.settings.about.open-home"),
+                                target_ids::SETTINGS_ABOUT_OPEN_HOME,
                             ),
                         )),
                     ),

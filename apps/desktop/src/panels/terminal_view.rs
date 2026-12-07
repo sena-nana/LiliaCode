@@ -215,33 +215,35 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
             move || {
                 widget(
                     Stack::row(0.0)
-                        .gap_step(SpacingStep::Xs)
+                        .gap_step(SpacingStep::Xxs)
                         .align(AlignSpec::Center)
                         .shrink(0.0),
                 )
                 .children((
                     bind_target(
                         widget(
-                            Button::new("复制")
-                                .kind(ButtonKind::Subtle)
+                            IconButton::new(tabler::COPY, "复制选中内容")
+                                .kind(ButtonKind::Text)
                                 .size(ControlSize::Small)
-                                .icon(tabler::COPY),
+                                .with_tooltip("复制 (Ctrl+Shift+C)"),
                         )
                         .disabled(move || selected_terminal_text.get().is_empty())
-                        .on_cx(move |_, _: &Activate, _| {
+                        .on_cx(move |_, _: &Activate, cx| {
                             let text = selected_terminal_text.get_untracked();
                             if !text.is_empty() {
-                                let _ = crate::clipboard::write_text(&text);
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    TerminalBrowserMsg::PtyCopySelection(text),
+                                ));
                             }
                         }),
                         target_ids::TERMINAL_CMD_COPY,
                     ),
                     bind_target(
                         widget(
-                            Button::new("粘贴")
-                                .kind(ButtonKind::Subtle)
+                            IconButton::new(tabler::CLIPBOARD, "粘贴")
+                                .kind(ButtonKind::Text)
                                 .size(ControlSize::Small)
-                                .icon(tabler::CLIPBOARD),
+                                .with_tooltip("粘贴 (Ctrl+Shift+V)"),
                         )
                         .on_cx(|_, _: &Activate, cx| {
                             cx.dispatch_program_all(crate::messages::DesktopMessage::from(
@@ -252,9 +254,10 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     ),
                     bind_target(
                         widget(
-                            Button::new("Ctrl+C")
-                                .kind(ButtonKind::Subtle)
-                                .size(ControlSize::Small),
+                            IconButton::new(tabler::BOLT_OFF, "发送中断 (Ctrl+C)")
+                                .kind(ButtonKind::Text)
+                                .size(ControlSize::Small)
+                                .with_tooltip("发送中断信号 (Ctrl+C)"),
                         )
                         .on_cx(|_, _: &Activate, cx| {
                             cx.dispatch_program_all(crate::messages::DesktopMessage::from(
@@ -265,9 +268,30 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     ),
                     bind_target(
                         widget(
-                            Button::new("清空")
-                                .kind(ButtonKind::Subtle)
-                                .size(ControlSize::Small),
+                            IconButton::new(tabler::SEARCH, "搜索终端输出")
+                                .size(ControlSize::Small)
+                                .with_tooltip("搜索终端输出"),
+                        )
+                        .bind(move |btn| {
+                            btn.kind = if tools.pty_search_open().get() {
+                                ButtonKind::Selected
+                            } else {
+                                ButtonKind::Text
+                            };
+                        })
+                        .on_cx(|_, _: &Activate, cx| {
+                            cx.dispatch_program_all(DesktopMessage::from(
+                                TerminalBrowserMsg::PtyToggleSearch,
+                            ));
+                        }),
+                        target_ids::TERMINAL_CMD_SEARCH_TOGGLE,
+                    ),
+                    bind_target(
+                        widget(
+                            IconButton::new(tabler::CLEAR_ALL, "清空屏幕")
+                                .kind(ButtonKind::Text)
+                                .size(ControlSize::Small)
+                                .with_tooltip("清空屏幕"),
                         )
                         .on_cx(|_, _: &Activate, cx| {
                             cx.dispatch_program_all(DesktopMessage::from(
@@ -275,22 +299,6 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             ));
                         }),
                         target_ids::TERMINAL_CMD_CLEAR,
-                    ),
-                    bind_target(
-                        widget(IconButton::new(tabler::SEARCH, "搜索终端输出").size(ControlSize::Small))
-                            .bind(move |btn| {
-                                btn.kind = if tools.pty_search_open().get() {
-                                    ButtonKind::Selected
-                                } else {
-                                    ButtonKind::Subtle
-                                };
-                            })
-                            .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    TerminalBrowserMsg::PtyToggleSearch,
-                                ));
-                            }),
-                        target_ids::TERMINAL_CMD_SEARCH_TOGGLE,
                     ),
                 ))
             },
@@ -310,10 +318,10 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         || {
                             bind_target(
                                 widget(
-                                    Button::new("新建终端")
-                                        .kind(ButtonKind::Subtle)
+                                    IconButton::new(tabler::PLUS, "新建终端")
+                                        .kind(ButtonKind::Text)
                                         .size(ControlSize::Small)
-                                        .icon(tabler::PLUS),
+                                        .with_tooltip("新建终端"),
                                 )
                                 .on_cx(|_, _: &Activate, cx| {
                                     cx.dispatch_program_all(
@@ -329,8 +337,9 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     bind_target(
                         widget(
                             ActionMenu::new()
-                                .trigger_tool(tabler::TERMINAL_2, "Shell", ButtonKind::Subtle)
-                                .accessible_name("选择 Shell 新建终端")
+                                .trigger_icon(tabler::CHEVRON_DOWN, "选择 Shell")
+                                .bare_trigger(true)
+                                .compact_trigger(true)
                                 .placement(PopoverPlacement::Bottom),
                         )
                         .children((
@@ -565,8 +574,30 @@ fn build_interactive_pty_track(
                     return;
                 };
                 let entity = Entity::<TerminalView>::from_stable_id(id);
+                let sel_for_copy = selected_terminal_text;
                 let _ = cx.on_view_key(entity, move |_, key: &KeyInput| {
                     if key.state == KeyState::Pressed && key.modifiers.shift {
+                        let primary = (key.modifiers.control || key.modifiers.meta) && !key.modifiers.alt;
+                        if primary {
+                            match key.logical.0.to_ascii_lowercase().as_str() {
+                                "c" => {
+                                    let text = sel_for_copy.get_untracked();
+                                    if !text.is_empty()
+                                        && let Some(ref d) = key_dispatcher
+                                    {
+                                        d.dispatch(TerminalBrowserMsg::PtyCopySelection(text).into());
+                                        return true;
+                                    }
+                                }
+                                "v" => {
+                                    if let Some(ref d) = key_dispatcher {
+                                        d.dispatch(TerminalBrowserMsg::PtyPasteClipboard.into());
+                                        return true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         match key.logical.0.as_ref() {
                             "PageUp" => {
                                 if let Some(ref d) = key_dispatcher {
@@ -632,7 +663,6 @@ fn build_interactive_pty_track(
             let pty_status_bar = widget(
                 Stack::bar(0.0)
                     .gap_step(SpacingStep::Xs)
-                    .wrap(true)
                     .align(AlignSpec::Center)
                     .padding_step(SpacingStep::Md, SpacingStep::Xs)
                     .surface(SemanticColorRole::Subtle)

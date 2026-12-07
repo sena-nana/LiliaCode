@@ -1269,6 +1269,45 @@ impl LiliaDesktopApp {
                 }
                 Ok(())
             }
+            CodingMsg::ToggleDiffCommitExpanded => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let next = !session.store.tools().diff_commit_expanded().get_untracked();
+                    session.store.tools().diff_commit_expanded().set(next);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            CodingMsg::SetFilesTreeFilter(filter) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session.store.tools().files_tree_filter().set(filter);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            CodingMsg::ToggleFilesExpandedDir(dir) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let mut dirs = session.store.tools().files_expanded_dirs().get_untracked();
+                    if let Some(pos) = dirs.iter().position(|item| item == &dir) {
+                        dirs.remove(pos);
+                    } else {
+                        dirs.push(dir);
+                    }
+                    session.store.tools().files_expanded_dirs().set(dirs);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            CodingMsg::SetFilesShowAllDiagnostics(show) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .tools()
+                        .files_show_all_diagnostics()
+                        .set(show);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
             CodingMsg::GitGenerateCommitMessage => {
                 self.git_generate_commit_message_with_ctx(window_id, cx, context)
             }
@@ -4978,7 +5017,7 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    fn open_workspace_file_at_with_ctx(
+    pub(super) fn open_workspace_file_at_with_ctx(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,

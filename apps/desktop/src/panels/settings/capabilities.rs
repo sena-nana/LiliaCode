@@ -375,7 +375,12 @@ pub(crate) fn build_mcp_elicitation_section(
                                         },
                                     ));
                                 }),
-                                widget(Button::new("取消").kind(ButtonKind::Subtle)).on_cx(
+                                widget(
+                                    Button::new("取消")
+                                        .kind(ButtonKind::Subtle)
+                                        .size(ControlSize::Small),
+                                )
+                                .on_cx(
                                     move |_, _: &Activate, cx| {
                                         cx.dispatch_program_all(
                                             crate::messages::DesktopMessage::from(
@@ -1267,7 +1272,8 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
                 let delete_source = source_val.clone();
 
                 let use_target = format!("{}{}", target_ids::SETTINGS_SKILL_USE_PREFIX, name_val);
-                let preview_target = format!("lilia.settings.skill.preview.{name_val}");
+                let preview_target =
+                    format!("{}{}", target_ids::SETTINGS_SKILL_PREVIEW_PREFIX, name_val);
                 let toggle_target =
                     format!("{}{}", target_ids::SETTINGS_SKILL_TOGGLE_PREFIX, name_val);
                 let edit_target = format!("{}{}", target_ids::SETTINGS_SKILL_EDIT_PREFIX, name_val);
@@ -1538,9 +1544,9 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
                             ));
                         }
                     }),
-                    bind_target_dynamic(
+                    bind_target(
                         subtle_small_button("关闭预览"),
-                        String::from("lilia.settings.skill.preview-close"),
+                        target_ids::SETTINGS_SKILL_PREVIEW_CLOSE,
                     )
                     .on_cx(|_, _: &Activate, cx| {
                         cx.dispatch_program_all(crate::messages::DesktopMessage::from(
@@ -1557,10 +1563,35 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
 
 pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
     let settings = store.settings();
+    let scope_pills = bind_target(
+        segmented().label("钩子作用域").children((
+            segmented_option("全局")
+                .selected(move || settings.draft_hook_scope().get() != "project")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftHookScope("global"),
+                    ));
+                }),
+            segmented_option("当前项目")
+                .selected(move || settings.draft_hook_scope().get() == "project")
+                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        SettingsMsg::SetDraftHookScope("project"),
+                    ));
+                }),
+        )),
+        target_ids::SETTINGS_HOOK_SCOPE,
+    );
     let import_card = settings_group(
-        Some(String::from("导入 .claude/settings.json Hooks")),
-        vec![group_row_on_line(
-            settings_row("Claude settings.json 路径")
+        Some(String::from("作用域与导入 .claude/settings.json Hooks")),
+        vec![
+            group_row_on_line(
+                settings_row("目标配置作用域")
+                    .hint("决定导入 Hooks 与下方新增规则的保存位置")
+                    .control(scope_pills),
+            ),
+            group_row_on_line(
+                settings_row("Claude settings.json 路径")
                 .hint("导入到当前选中的作用域（全局默认 ~/.claude/settings.json，当前项目默认 <工作区>/.claude/settings.json）")
                 .stacked(true)
                 .control(
@@ -1742,25 +1773,6 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
         move || !settings.draft_editing_hook_id().get().trim().is_empty(),
         move |is_editing| {
             let is_editing = *is_editing;
-            let scope_pills = bind_target(
-                segmented().label("钩子作用域").children((
-                    segmented_option("全局")
-                        .selected(move || settings.draft_hook_scope().get() != "project")
-                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                SettingsMsg::SetDraftHookScope("global"),
-                            ));
-                        }),
-                    segmented_option("当前项目")
-                        .selected(move || settings.draft_hook_scope().get() == "project")
-                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                SettingsMsg::SetDraftHookScope("project"),
-                            ));
-                        }),
-                )),
-                target_ids::SETTINGS_HOOK_SCOPE,
-            );
             let matcher_kind_pills = bind_target(
                 segmented().label("匹配模式").children((
                     segmented_option("通配 (Glob)")
@@ -1839,7 +1851,6 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
                     "新增钩子规则"
                 })),
                 vec![
-                    group_row_on_line(settings_row("配置作用域").control(scope_pills)),
                     group_row_on_line(
                         settings_row("规则标识").stacked(true).control(bind_target(
                             text_input()

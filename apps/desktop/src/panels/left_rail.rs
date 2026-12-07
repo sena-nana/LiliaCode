@@ -15,7 +15,7 @@ use nana_ui::runtime::{
     SidebarRowState, SidebarRowTone, SidebarSection, Spinner, StableNodeId, Stack, Text,
     sidebar_row_tool_button, sidebar_section_tool_button,
 };
-use nana_ui::theme::{RadiusTier, SpacingRole, SpacingStep, TypeRole, space, type_scale};
+use nana_ui::theme::{RadiusTier, SpacingRole, SpacingStep, TextWeight, TypeRole, space, type_scale};
 
 use crate::actions::ACTION_NEW_TASK;
 use crate::messages::{ConversationMsg, PendingConfirmAction, SettingsMsg, ShellMsg};
@@ -333,36 +333,90 @@ fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
             query.trim().is_empty() || !filtered_projects.get().is_empty()
         },
         move || {
-            widget(SidebarSection::new("项目"))
-                .tools(
-                    bind_target(
-                        widget(sidebar_section_tool_button(
-                            tabler::FOLDER_PLUS,
-                            "打开本地项目目录",
-                        )),
-                        target_ids::PROJECT_OPEN,
-                    )
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            ShellMsg::PickProjectFolder,
-                        ));
-                    }),
+            let header_row = widget(
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .padding_step(SpacingStep::Md, SpacingStep::Xxs)
+                    .align(AlignSpec::Center)
+                    .width(LengthSpec::Fill)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                widget(
+                    Text::new("项目")
+                        .role(TypeRole::Hint)
+                        .weight(TextWeight::Bold)
+                        .color(SemanticColorRole::Faint),
+                ),
+                widget(
+                    Text::new("")
+                        .role(TypeRole::Hint)
+                        .color(SemanticColorRole::Faint),
                 )
-                .bind(move |section| {
-                    section.count = Some(shell.projects().len());
-                    section.empty_text = Some(Arc::from(
-                        if shell.sidebar_search().get().trim().is_empty() {
-                            "打开项目或新建对话以开始"
-                        } else {
-                            "未找到匹配的项目"
-                        },
+                .value(move || {
+                    let count = shell.projects().len();
+                    if count == 0 {
+                        String::new()
+                    } else {
+                        count.to_string()
+                    }
+                }),
+                widget(Stack::spacer()),
+                bind_target(
+                    widget(sidebar_section_tool_button(
+                        tabler::FOLDER_PLUS,
+                        "打开本地项目目录 (Ctrl+O)",
+                    ))
+                    .flex_shrink(0.0),
+                    target_ids::PROJECT_OPEN,
+                )
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        ShellMsg::PickProjectFolder,
                     ));
-                })
-                .children(each(
+                }),
+            ));
+
+            let empty_hint = when(
+                move || filtered_projects.get().is_empty(),
+                move || {
+                    widget(
+                        Stack::row(0.0)
+                            .padding_step(SpacingStep::Md, SpacingStep::Xs)
+                            .width(LengthSpec::Fill),
+                    )
+                    .children(
+                        widget(
+                            Text::new("")
+                                .role(TypeRole::Hint)
+                                .color(SemanticColorRole::Muted),
+                        )
+                        .value(move || {
+                            if shell.sidebar_search().get().trim().is_empty() {
+                                String::from("打开项目或新建对话以开始")
+                            } else {
+                                String::from("未找到匹配的项目")
+                            }
+                        }),
+                    )
+                },
+            );
+
+            widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Xxs)
+                    .width(LengthSpec::Fill)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                header_row,
+                each(
                     filtered_projects,
                     |project| project.id.clone(),
                     move |project| build_project_branch(store, project),
-                ))
+                ),
+                empty_hint,
+            ))
         },
     );
 
@@ -597,7 +651,6 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
     let project_id = project.id.clone();
     let select_id = project.id.clone();
     let active_check_id = project.id.clone();
-    let disclosure_check_id = project.id.clone();
     let new_task_id = project.id.clone();
     let tasks_project_id = project.id.clone();
 
@@ -695,7 +748,6 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
 
                 let select_id = select_id.clone();
                 let active_check_id = active_check_id.clone();
-                let disclosure_check_id = disclosure_check_id.clone();
                 let new_task_id = new_task_id.clone();
                 let new_task_target = target_ids::project_new_task_target_id(&project.id);
                 let menu_target = target_ids::project_menu_target_id(&project.id);
@@ -828,12 +880,6 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                             if !next_name.is_empty() && row.label.as_ref() != next_name {
                                 row.label = Arc::from(next_name);
                             }
-                            let is_collapsed = shell
-                                .collapsed_project_ids()
-                                .get()
-                                .iter()
-                                .any(|id| id == &disclosure_check_id);
-                            row.disclosure = Some(!is_collapsed);
                             let active_project = shell.active_project_id().get();
                             let active_task = shell.active_task_id().get();
                             let task_belongs_to_project = !active_task.is_empty()
@@ -922,6 +968,7 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
 fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> impl IntoView {
     let shell = store.shell();
     let conv = store.conversation();
+    let settings = store.settings();
     let task_item = shell.tasks().keyed(|t| t.id.clone()).at(&task.id);
     let task_id = task.id.clone();
     let rename_check_id = task.id.clone();
@@ -1152,20 +1199,34 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                             .iter()
                             .any(|id| id == &running_id)
                             || task_item.status().get() == "Running";
+                        let elicitations = settings.mcp_elicitations().get();
                         let needs_attention = (shell.active_task_id().get() == attention_id
                             && (!conv.approvals().is_empty()
                                 || !conv.pending_ask_users().is_empty()
-                                || !conv.pending_plan_reviews().is_empty()))
-                            || task_item.status().get() == "Waiting";
+                                || !conv.pending_plan_reviews().is_empty()
+                                || elicitations.iter().any(|row| {
+                                    row.target_task_id.is_empty()
+                                        || row.target_task_id == attention_id
+                                })))
+                            || elicitations.iter().any(|row| {
+                                !row.target_task_id.is_empty()
+                                    && row.target_task_id == attention_id
+                            })
+                            || shell
+                                .global_pending_interactions()
+                                .get()
+                                .iter()
+                                .any(|row| row.task_id == attention_id)
+                            || matches!(task_item.status().get().as_str(), "Waiting" | "Blocked");
                         let is_pinned = shell
                             .pinned_task_ids()
                             .get()
                             .iter()
                             .any(|id| id == &pinned_leading_id);
-                        if is_running {
-                            1u8
-                        } else if needs_attention {
+                        if needs_attention {
                             2u8
+                        } else if is_running {
+                            1u8
                         } else if is_pinned {
                             3u8
                         } else {
@@ -1314,11 +1375,25 @@ fn build_task_row(store: Store<WorkbenchStore>, task: TaskRow, depth: u16) -> im
                         if !next_title.is_empty() && row.label.as_ref() != next_title {
                             row.label = Arc::from(next_title);
                         }
+                        let elicitations = settings.mcp_elicitations().get();
                         let needs_attention = (shell.active_task_id().get() == tone_attention_id
                             && (!conv.approvals().is_empty()
                                 || !conv.pending_ask_users().is_empty()
-                                || !conv.pending_plan_reviews().is_empty()))
-                            || task_item.status().get() == "Waiting";
+                                || !conv.pending_plan_reviews().is_empty()
+                                || elicitations.iter().any(|row| {
+                                    row.target_task_id.is_empty()
+                                        || row.target_task_id == tone_attention_id
+                                })))
+                            || elicitations.iter().any(|row| {
+                                !row.target_task_id.is_empty()
+                                    && row.target_task_id == tone_attention_id
+                            })
+                            || shell
+                                .global_pending_interactions()
+                                .get()
+                                .iter()
+                                .any(|row| row.task_id == tone_attention_id)
+                            || matches!(task_item.status().get().as_str(), "Waiting" | "Blocked");
                         row.tone = if needs_attention {
                             SidebarRowTone::Warning
                         } else {

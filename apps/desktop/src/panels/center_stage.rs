@@ -49,8 +49,8 @@ use crate::view::DesktopDispatcher;
 
 const STREAMING_REASONING_MAX_HEIGHT_PX: f32 = 140.0;
 const PLAN_PREVIEW_MAX_HEIGHT_PX: f32 = 220.0;
-const ASK_USER_BODY_MAX_HEIGHT_PX: f32 = 280.0;
-const APPROVAL_DETAIL_MAX_HEIGHT_PX: f32 = 120.0;
+const ASK_USER_BODY_MAX_HEIGHT_PX: f32 = 340.0;
+const APPROVAL_DETAIL_MAX_HEIGHT_PX: f32 = 220.0;
 const ATTACHMENT_CHIP_LABEL_MAX_WIDTH_PX: f32 = 240.0;
 
 fn is_active_task_generating(store: Store<WorkbenchStore>) -> bool {
@@ -564,8 +564,13 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
                 move || !active_live_tools(store).is_empty(),
                 move || {
                     dynamic(
-                        move || active_live_tools(store),
-                        move |tools| {
+                        move || {
+                            active_live_tools(store)
+                                .into_iter()
+                                .map(|t| t.call_id)
+                                .collect::<Vec<String>>()
+                        },
+                        move |call_ids| {
                             let col = bind_target_dynamic(
                                 widget(
                                     Stack::column(0.0)
@@ -576,67 +581,106 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
                                 target_ids::STREAMING_TOOLS_LIST.to_owned(),
                             );
                             col.with(|stack| {
-                                for tool in tools {
-                                    let call_id = tool.call_id.clone();
-                                    let tool_name = tool.tool_name.clone();
-                                    let summary_text = tool.summary.clone();
-                                    let detail_text = tool.detail.clone();
-                                    let is_expanded = conv
-                                        .expanded_live_tool_ids()
-                                        .get()
-                                        .iter()
-                                        .any(|id| id == &call_id);
-                                    let leading = if tool.status == "running" {
-                                        widget(
-                                            Spinner::new("正在执行工具")
-                                                .label_visible(false)
-                                                .size(type_scale::META),
-                                        )
-                                        .into_any()
-                                    } else if tool.status == "failed" {
-                                        widget(
-                                            IconGlyph::new(tabler::ALERT_CIRCLE)
-                                                .size_role(TypeRole::Meta)
-                                                .role(SemanticColorRole::Danger)
-                                                .decorative(),
-                                        )
-                                        .into_any()
-                                    } else {
-                                        widget(
-                                            IconGlyph::new(tabler::CHECK)
-                                                .size_role(TypeRole::Meta)
-                                                .role(SemanticColorRole::Success)
-                                                .decorative(),
-                                        )
-                                        .into_any()
+                                for call_id in call_ids {
+                                    let cid_lookup = call_id.clone();
+                                    let current_tool = move || {
+                                        active_live_tools(store)
+                                            .into_iter()
+                                            .find(|t| t.call_id == cid_lookup)
                                     };
-                                    let title = if tool.summary.trim().is_empty() {
-                                        tool.tool_name.clone()
-                                    } else {
-                                        tool.summary.clone()
+                                    let initial_tool = current_tool();
+                                    let tool_name = initial_tool
+                                        .as_ref()
+                                        .map(|t| t.tool_name.clone())
+                                        .unwrap_or_default();
+                                    let is_terminal_tool = {
+                                        let lower = tool_name.to_ascii_lowercase();
+                                        lower.contains("terminal")
+                                            || lower.contains("exec")
+                                            || lower.contains("shell")
+                                            || lower.contains("run")
                                     };
-                                    let mut title_txt = Text::new(title)
+                                    let cid_status = call_id.clone();
+                                    let leading = dynamic(
+                                        move || {
+                                            active_live_tools(store)
+                                                .into_iter()
+                                                .find(|t| t.call_id == cid_status)
+                                                .map(|t| t.status)
+                                                .unwrap_or_default()
+                                        },
+                                        move |status| {
+                                            if status == "running" {
+                                                widget(
+                                                    Spinner::new("正在执行工具")
+                                                        .label_visible(false)
+                                                        .size(type_scale::META),
+                                                )
+                                                .into_any()
+                                            } else if status == "failed" {
+                                                widget(
+                                                    IconGlyph::new(tabler::ALERT_CIRCLE)
+                                                        .size_role(TypeRole::Meta)
+                                                        .role(SemanticColorRole::Danger)
+                                                        .decorative(),
+                                                )
+                                                .into_any()
+                                            } else {
+                                                widget(
+                                                    IconGlyph::new(tabler::CHECK)
+                                                        .size_role(TypeRole::Meta)
+                                                        .role(SemanticColorRole::Success)
+                                                        .decorative(),
+                                                )
+                                                .into_any()
+                                            }
+                                        },
+                                    );
+                                    let cid_title = call_id.clone();
+                                    let mut title_txt = Text::new("")
                                         .role(TypeRole::Hint)
                                         .weight(TextWeight::Medium)
-                                        .color(SemanticColorRole::Text);
+                                        .color(SemanticColorRole::Text)
+                                        .truncating();
                                     {
                                         let layout = title_txt.style.layout_mut();
                                         layout.flex_shrink = Some(1.0);
                                         layout.min_width = Some(LengthSpec::Px(0.0));
                                     }
-                                    if !is_expanded {
-                                        title_txt = title_txt.truncating();
-                                    }
+                                    let title_widget = widget(title_txt).value(move || {
+                                        active_live_tools(store)
+                                            .into_iter()
+                                            .find(|t| t.call_id == cid_title)
+                                            .map(|t| {
+                                                if t.summary.trim().is_empty() {
+                                                    t.tool_name
+                                                } else {
+                                                    t.summary
+                                                }
+                                            })
+                                            .unwrap_or_else(|| tool_name.clone())
+                                    });
                                     let expand_call_id = call_id.clone();
+                                    let cid_exp_check = call_id.clone();
+                                    let is_expanded_fn = move || {
+                                        conv.expanded_live_tool_ids()
+                                            .get()
+                                            .iter()
+                                            .any(|id| id == &cid_exp_check)
+                                    };
                                     let expand_btn = bind_target_dynamic(
                                         widget(IconButton::tool(
-                                            if is_expanded {
+                                            tabler::CHEVRON_DOWN,
+                                            "展开详情",
+                                        ))
+                                        .bind(move |btn| {
+                                            let exp = is_expanded_fn();
+                                            btn.icon = if exp {
                                                 tabler::CHEVRON_UP
                                             } else {
                                                 tabler::CHEVRON_DOWN
-                                            },
-                                            if is_expanded { "收起详情" } else { "展开详情" },
-                                        ))
+                                            };
+                                        })
                                         .on_cx(move |_, _: &Activate, cx| {
                                             cx.dispatch_program_all(
                                                 crate::messages::DesktopMessage::from(
@@ -646,28 +690,31 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
                                                 ),
                                             );
                                         }),
-                                        target_ids::streaming_tool_toggle_target_id(&call_id),
+                                        target_ids::streaming_tool_toggle_target_id(call_id),
                                     );
-                                    let jump_tool_name = tool_name.clone();
-                                    let jump_summary = summary_text.clone();
-                                    let jump_detail = detail_text.clone();
+                                    let cid_jump = call_id.clone();
                                     let jump_btn = bind_target_dynamic(
                                         widget(IconButton::tool(
                                             tabler::LAYOUT_SIDEBAR_RIGHT,
                                             "在侧栏查看",
                                         ))
                                         .on_cx(move |_, _: &Activate, cx| {
-                                            cx.dispatch_program_all(
-                                                crate::messages::DesktopMessage::from(
-                                                    ConversationMsg::InspectLiveTool {
-                                                        tool_name: jump_tool_name.clone(),
-                                                        summary: jump_summary.clone(),
-                                                        detail: jump_detail.clone(),
-                                                    },
-                                                ),
-                                            );
+                                            if let Some(t) = active_live_tools(store)
+                                                .into_iter()
+                                                .find(|row| row.call_id == cid_jump)
+                                            {
+                                                cx.dispatch_program_all(
+                                                    crate::messages::DesktopMessage::from(
+                                                        ConversationMsg::InspectLiveTool {
+                                                            tool_name: t.tool_name,
+                                                            summary: t.summary,
+                                                            detail: t.detail,
+                                                        },
+                                                    ),
+                                                );
+                                            }
                                         }),
-                                        target_ids::streaming_tool_jump_target_id(&call_id),
+                                        target_ids::streaming_tool_jump_target_id(call_id),
                                     );
                                     let header_row = widget(
                                         Stack::row(0.0)
@@ -678,63 +725,93 @@ fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
                                     )
                                     .children((
                                         leading,
-                                        widget(title_txt),
+                                        title_widget,
                                         widget(Stack::spacer()),
                                         jump_btn,
                                         expand_btn,
                                     ));
-                                    let card = if tool.detail.trim().is_empty() && !is_expanded {
-                                        bind_target_dynamic(
-                                            widget(
-                                                Stack::column(0.0)
-                                                    .gap_step(SpacingStep::Xxs)
-                                                    .padding_step(SpacingStep::Md, SpacingStep::Xs)
-                                                    .surface(SemanticColorRole::Subtle)
-                                                    .border(SemanticColorRole::BorderSoft, HAIRLINE)
-                                                    .radius(RadiusTier::Sm)
-                                                    .width(LengthSpec::Fill)
-                                                    .min_width(LengthSpec::Px(0.0)),
-                                            )
-                                            .children(header_row),
-                                            target_ids::streaming_tool_card_target_id(&call_id),
-                                        )
-                                        .into_any()
-                                    } else {
-                                        let body_str = if tool.detail.trim().is_empty() {
-                                            format!("工具：{}\n摘要：{}", tool.tool_name, tool.summary)
-                                        } else {
-                                            tool.detail.clone()
-                                        };
-                                        let mut detail_txt = Text::new(body_str)
-                                            .role(TypeRole::Meta)
-                                            .color(SemanticColorRole::Muted);
-                                        {
-                                            let layout = detail_txt.style.layout_mut();
-                                            layout.width = Some(LengthSpec::Fill);
-                                            layout.min_width = Some(LengthSpec::Px(0.0));
-                                            if is_expanded {
+                                    let cid_detail = call_id.clone();
+                                    let cid_vis = call_id.clone();
+                                    let cid_vis_exp = call_id.clone();
+                                    let detail_section = when(
+                                        move || {
+                                            let exp = conv
+                                                .expanded_live_tool_ids()
+                                                .get()
+                                                .iter()
+                                                .any(|id| id == &cid_vis_exp);
+                                            let detail = active_live_tools(store)
+                                                .into_iter()
+                                                .find(|t| t.call_id == cid_vis)
+                                                .map(|t| t.detail)
+                                                .unwrap_or_default();
+                                            exp || (is_terminal_tool && !detail.trim().is_empty())
+                                        },
+                                        move || {
+                                            let cid_txt = cid_detail.clone();
+                                            let mut detail_txt = Text::new("")
+                                                .role(TypeRole::Meta)
+                                                .color(SemanticColorRole::Muted);
+                                            {
+                                                let layout = detail_txt.style.layout_mut();
+                                                layout.width = Some(LengthSpec::Fill);
+                                                layout.min_width = Some(LengthSpec::Px(0.0));
                                                 layout.white_space = WhiteSpaceSpec::Normal;
                                             }
-                                        }
-                                        if !is_expanded {
-                                            detail_txt = detail_txt.truncating();
-                                        }
-                                        bind_target_dynamic(
                                             widget(
-                                                Stack::column(0.0)
-                                                    .gap_step(SpacingStep::Xxs)
-                                                    .padding_step(SpacingStep::Md, SpacingStep::Xs)
-                                                    .surface(SemanticColorRole::Subtle)
-                                                    .border(SemanticColorRole::BorderSoft, HAIRLINE)
-                                                    .radius(RadiusTier::Sm)
-                                                    .width(LengthSpec::Fill)
-                                                    .min_width(LengthSpec::Px(0.0)),
+                                                ScrollView::new(ScrollAxes::Vertical)
+                                                    .label("工具实时输出")
+                                                    .follow_end(true)
+                                                    .with_layout(|layout| {
+                                                        layout.width = Some(LengthSpec::Fill);
+                                                        layout.min_width = Some(LengthSpec::Px(0.0));
+                                                        layout.min_height = Some(LengthSpec::Px(0.0));
+                                                        layout.max_height = Some(LengthSpec::Px(112.0));
+                                                        layout.allow_shrink = true;
+                                                    }),
                                             )
-                                            .children((header_row, widget(detail_txt))),
-                                            target_ids::streaming_tool_card_target_id(&call_id),
+                                            .children(widget(detail_txt).value(move || {
+                                                let exp = conv
+                                                    .expanded_live_tool_ids()
+                                                    .get()
+                                                    .iter()
+                                                    .any(|id| id == &cid_txt);
+                                                let t = active_live_tools(store)
+                                                    .into_iter()
+                                                    .find(|row| row.call_id == cid_txt);
+                                                let Some(t) = t else {
+                                                    return String::new();
+                                                };
+                                                if t.detail.trim().is_empty() {
+                                                    format!("工具：{}\n摘要：{}", t.tool_name, t.summary)
+                                                } else if !exp && is_terminal_tool {
+                                                    let lines: Vec<&str> = t
+                                                        .detail
+                                                        .lines()
+                                                        .filter(|l| !l.trim().is_empty())
+                                                        .collect();
+                                                    let start = lines.len().saturating_sub(6);
+                                                    lines[start..].join("\n")
+                                                } else {
+                                                    t.detail
+                                                }
+                                            }))
+                                        },
+                                    );
+                                    let card = bind_target_dynamic(
+                                        widget(
+                                            Stack::column(0.0)
+                                                .gap_step(SpacingStep::Xxs)
+                                                .padding_step(SpacingStep::Md, SpacingStep::Xs)
+                                                .surface(SemanticColorRole::Subtle)
+                                                .border(SemanticColorRole::BorderSoft, HAIRLINE)
+                                                .radius(RadiusTier::Sm)
+                                                .width(LengthSpec::Fill)
+                                                .min_width(LengthSpec::Px(0.0)),
                                         )
-                                        .into_any()
-                                    };
+                                        .children((header_row, detail_section)),
+                                        target_ids::streaming_tool_card_target_id(call_id),
+                                    );
                                     stack.add(card);
                                 }
                             })
@@ -1185,8 +1262,14 @@ fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                 let hunks =
                                     crate::app::turn::parse_unified_diff_to_hunks(summary_text);
                                 if hunks.is_empty() {
+                                    let formatted = serde_json::from_str::<serde_json::Value>(
+                                        summary_text.trim(),
+                                    )
+                                    .ok()
+                                    .and_then(|val| serde_json::to_string_pretty(&val).ok())
+                                    .unwrap_or_else(|| summary_text.clone());
                                     widget({
-                                        let mut t = Text::new(summary_text.clone())
+                                        let mut t = Text::new(formatted)
                                             .role(TypeRole::Hint)
                                             .color(SemanticColorRole::Text);
                                         {
@@ -1248,6 +1331,7 @@ fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
                         )
                         .children((detail_scroll, reason_input));
 
+                        let deny_reason_action_id = action_id.clone();
                         let deny_btn = bind_target(
                             widget(
                                 Button::new("拒绝")
@@ -1255,32 +1339,12 @@ fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                     .size(ControlSize::Small),
                             )
                             .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    ConversationMsg::ResolveApproval {
-                                        session_id: item.session_id().get_untracked(),
-                                        turn_id: item.turn_id().get_untracked(),
-                                        action_id: item.action_id().get_untracked(),
-                                        version: item.version().get_untracked(),
-                                        approved: false,
-                                    },
-                                ));
-                            }),
-                            target_ids::approval_deny_target_id(&action_id),
-                        );
-
-                        let deny_with_reason_action_id = action_id.clone();
-                        let deny_with_reason_btn = bind_target(
-                            widget(
-                                Button::new("带原因拒绝")
-                                    .kind(ButtonKind::Subtle)
-                                    .size(ControlSize::Small),
-                            )
-                            .on_cx(move |_, _: &Activate, cx| {
                                 let reason = conv
                                     .approval_rejection_reasons()
                                     .get_untracked()
-                                    .get(&deny_with_reason_action_id)
-                                    .cloned();
+                                    .get(&deny_reason_action_id)
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty());
                                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                     ConversationMsg::ResolveApprovalWithReason {
                                         session_id: item.session_id().get_untracked(),
@@ -1292,7 +1356,7 @@ fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
                                     },
                                 ));
                             }),
-                            target_ids::approval_deny_with_reason_target_id(&action_id),
+                            target_ids::approval_deny_target_id(&action_id),
                         );
 
                         let allow_session_btn = bind_target(
@@ -1384,7 +1448,6 @@ fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
                         )
                         .children((
                             deny_btn,
-                            deny_with_reason_btn,
                             allow_session_btn,
                             allow_durable_btn,
                             approve_btn,
@@ -2304,7 +2367,10 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                         widget(ActionMenuItem::new("管理自定义配置...").leading(tabler::SETTINGS))
                             .on_cx(|_, _: &Activate, cx| {
                                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    SettingsMsg::SelectSettingsSection(SettingsSection::Profiles),
+                                    SettingsMsg::SetAdvancedSubtab("profiles"),
+                                ));
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    SettingsMsg::SelectSettingsSection(SettingsSection::Advanced),
                                 ));
                             }),
                         target_ids::COMPOSER_MODE_MANAGE,
@@ -2343,7 +2409,7 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
         )
         .icon(move || {
             if conv.plan_mode_enabled().get() {
-                tabler::EYE
+                tabler::LIST_NUMBERS
             } else {
                 match conv.permission_mode().get().as_str() {
                     "full" => tabler::SHIELD_BOLT,
@@ -2355,7 +2421,7 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
         }),
         widget(trigger_text).value(move || {
             if conv.plan_mode_enabled().get() {
-                String::from("只读（计划）")
+                String::from("计划模式")
             } else {
                 permission_mode_label_zh(&conv.permission_mode().get()).to_owned()
             }
@@ -2411,10 +2477,10 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
         )
         .label(move || {
             if conv.plan_mode_enabled().get() {
-                Arc::<str>::from("权限模式：只读（计划）")
+                Arc::<str>::from("执行模式：计划模式")
             } else {
                 Arc::<str>::from(format!(
-                    "权限模式：{}",
+                    "执行模式：{}",
                     permission_mode_label_zh(&conv.permission_mode().get())
                 ))
             }
@@ -2422,11 +2488,34 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
         .trigger(trigger_view)
         .with(move |menu| {
             for (key, label, icon, hint) in PERMISSION_OPTIONS {
+                if key == "read_only" {
+                    menu.add(bind_target(
+                        widget(
+                            ActionMenuItem::new("计划模式")
+                                .leading(tabler::LIST_NUMBERS)
+                                .hint("先只读分析并制定计划，批准后再执行修改"),
+                        )
+                        .bind(move |item| {
+                            item.mark = MenuItemMark::Radio(conv.plan_mode_enabled().get());
+                        })
+                        .on_cx(move |_, _: &Activate, cx| {
+                            if !conv.plan_mode_enabled().get_untracked() {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ConversationMsg::TogglePlanMode,
+                                ));
+                            }
+                        }),
+                        target_ids::COMPOSER_PLAN_TOGGLE,
+                    ));
+                }
                 let target = target_ids::composer_permission_target_id(key);
                 menu.add(bind_target(
                     widget(ActionMenuItem::new(label).leading(icon).hint(hint))
                         .bind(move |item| {
-                            item.mark = MenuItemMark::Radio(conv.permission_mode().get() == key);
+                            item.mark = MenuItemMark::Radio(
+                                !conv.plan_mode_enabled().get()
+                                    && conv.permission_mode().get() == key,
+                            );
                         })
                         .on_cx(move |_, _: &Activate, cx| {
                             cx.dispatch_program_all(crate::messages::DesktopMessage::from(
@@ -2554,6 +2643,9 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                             .size(ControlSize::Small)
                             .icon(tabler::KEY),
                     )
+                    .visible(move || {
+                        !conv.timeline_entries().is_empty() || is_active_stream_visible(store)
+                    })
                     .on_cx(|_, _: &Activate, cx| {
                         cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                             SettingsMsg::SelectSettingsSection(SettingsSection::Providers),
@@ -3008,8 +3100,10 @@ fn build_queued_prompts_strip(store: Store<WorkbenchStore>) -> impl IntoView {
             .children(conv.queued_prompts().keyed(|item| item.id.clone()).each(
                 |item| {
                     let item_id = item.id().get_untracked();
+                    let steer_id = item_id.clone();
                     let edit_id = item_id.clone();
                     let cancel_id = item_id.clone();
+                    let steer_target = target_ids::composer_queue_steer_target_id(&item_id);
                     let edit_target = target_ids::composer_queue_edit_target_id(&item_id);
                     let cancel_target = target_ids::composer_queue_cancel_target_id(&item_id);
 
@@ -3060,6 +3154,20 @@ fn build_queued_prompts_strip(store: Store<WorkbenchStore>) -> impl IntoView {
                         ),
                     ));
 
+                    let steer_btn = bind_target(
+                        widget(
+                            Button::new("立即发送")
+                                .kind(ButtonKind::Text)
+                                .size(ControlSize::Small),
+                        )
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ConversationMsg::SteerQueuedPrompt(steer_id.clone()),
+                            ));
+                        }),
+                        steer_target,
+                    );
+
                     let edit_btn = bind_target(
                         widget(
                             Button::new("编辑")
@@ -3094,7 +3202,7 @@ fn build_queued_prompts_strip(store: Store<WorkbenchStore>) -> impl IntoView {
                             .align(AlignSpec::Center)
                             .shrink(0.0),
                     )
-                    .children((edit_btn, cancel_btn));
+                    .children((steer_btn, edit_btn, cancel_btn));
 
                     widget(
                         Stack::bar(0.0)
@@ -3241,8 +3349,8 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
         if crate::store::has_blocking_interaction_untracked(store) {
             return;
         }
-        // Skills insert `/<name> ` so the user can supply arguments before submitting.
-        if ev.item.label.starts_with('/') && ev.item.kind_label != "技能" {
+        // Skills and MCP prompts insert `/<name> ` so the user can supply arguments before submitting.
+        if ev.item.label.starts_with('/') && !matches!(ev.item.kind_label.as_str(), "技能" | "MCP") {
             cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                 ConversationMsg::ExecuteSlashCommand(ev.item.label.clone()),
             ));
@@ -3256,35 +3364,6 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
         }
     });
 
-    let plan_toggle_btn = bind_target(
-        widget(
-            Button::new("计划")
-                .kind(ButtonKind::Text)
-                .size(ControlSize::Small)
-                .icon(tabler::LIST_NUMBERS),
-        )
-        .label(move || {
-            if conv.plan_mode_enabled().get() {
-                String::from("计划中")
-            } else {
-                String::from("计划")
-            }
-        })
-        .kind(move || {
-            if conv.plan_mode_enabled().get() {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Text
-            }
-        })
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                ConversationMsg::TogglePlanMode,
-            ));
-        }),
-        target_ids::COMPOSER_PLAN_TOGGLE,
-    );
-
     let left_controls = widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Xxs)
@@ -3296,7 +3375,6 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
         build_quick_action_menu(),
         build_mode_picker_menu(store),
         build_permission_mode_menu(store),
-        plan_toggle_btn,
     ));
 
     let model_chip = build_model_picker_control(store);
@@ -3389,11 +3467,11 @@ fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     .children((effort_chip, model_chip, action_button));
 
     let toolbar = widget(
-        Stack::bar(0.0)
+        Stack::row(0.0)
             .gap_step(SpacingStep::Xs)
-            .wrap(true)
             .align(AlignSpec::Center)
             .justify(JustifySpec::SpaceBetween)
+            .width(LengthSpec::Fill)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((left_controls, widget(Stack::spacer()), right_controls));

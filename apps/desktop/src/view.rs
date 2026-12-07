@@ -42,6 +42,8 @@ const TOAST_STACK_Z_INDEX: i32 = 100;
 const CHECKPOINT_SUMMARY_MIN_HEIGHT_PX: f32 = 120.0;
 const CHECKPOINT_SUMMARY_MAX_HEIGHT_PX: f32 = 360.0;
 const DEFAULT_TOAST_VIEWPORT: (f32, f32) = (1280.0, 800.0);
+pub(crate) const SIDEBAR_MIN_WIDTH_PX: f32 = 180.0;
+pub(crate) const SIDEBAR_MAX_WIDTH_PX: f32 = 360.0;
 const SIDEBAR_WIDTH_PX: f32 = 240.0;
 const DIAGRAM_DIALOG_MAX_HEIGHT_PX: f32 = 560.0;
 const DIAGRAM_DIALOG_MIN_HEIGHT_PX: f32 = 160.0;
@@ -133,16 +135,19 @@ pub fn place_toast_stack(stack: &mut ToastStack, viewport: (f32, f32)) {
             width: viewport.0,
             height: viewport.1,
         },
-        PopoverAlignment::End,
+        PopoverAlignment::Center,
         TOAST_MAX_WIDTH,
         PanelInsets {
-            top: TITLE_BAR_HEIGHT + space::MD,
+            top: TITLE_BAR_HEIGHT + space::SM,
             right: space::LG,
             bottom: space::PAGE,
             left: space::LG,
         },
         TOAST_MAX_HEIGHT,
     );
+    let layout = stack.style.layout_mut();
+    layout.offset_top = Some(LengthSpec::Px(TITLE_BAR_HEIGHT + space::SM));
+    layout.offset_bottom = None;
 }
 
 pub fn workspace_model_state(
@@ -150,11 +155,25 @@ pub fn workspace_model_state(
     inspector_visible: bool,
     inspector_width_px: f32,
 ) -> WorkspaceModel {
+    workspace_model_state_with_sidebar(
+        sidebar_visible,
+        SIDEBAR_WIDTH_PX,
+        inspector_visible,
+        inspector_width_px,
+    )
+}
+
+pub fn workspace_model_state_with_sidebar(
+    sidebar_visible: bool,
+    sidebar_width_px: f32,
+    inspector_visible: bool,
+    inspector_width_px: f32,
+) -> WorkspaceModel {
     let layout = WorkspaceLayout::new([
         RegionState::new(RegionId::Resources, RegionRole::Resources)
-            .size(SIDEBAR_WIDTH_PX)
-            .min_size(180.0)
-            .max_size(360.0)
+            .size(sidebar_width_px.clamp(SIDEBAR_MIN_WIDTH_PX, SIDEBAR_MAX_WIDTH_PX))
+            .min_size(SIDEBAR_MIN_WIDTH_PX)
+            .max_size(SIDEBAR_MAX_WIDTH_PX)
             .collapsible(true)
             .resizable(true),
         RegionState::new(RegionId::Primary, RegionRole::Primary),
@@ -237,8 +256,9 @@ pub fn mount_workbench_view_with_handles(
         .shell
         .appearance_settings
         .workspace_corners_enabled();
-    let initial_model = workspace_model_state(
+    let initial_model = workspace_model_state_with_sidebar(
         initial_state.shell.sidebar_visible,
+        initial_state.shell.sidebar_width_px as f32,
         initial_inspector_visible,
         initial_state.shell.inspector_width_px as f32,
     );
@@ -349,7 +369,7 @@ pub fn mount_workbench_view_with_handles(
                 IconButton::new(tabler::FILE_DIFF, "代码变更")
                     .kind(ButtonKind::Text)
                     .size(ControlSize::Small)
-                    .with_tooltip("代码变更"),
+                    .with_tooltip("代码变更 (Ctrl+1)"),
             )
             .bind(move |button| {
                 button.kind = if is_panel_open(WorkbenchTab::Diff) {
@@ -371,7 +391,7 @@ pub fn mount_workbench_view_with_handles(
                 IconButton::new(tabler::TERMINAL_2, "终端")
                     .kind(ButtonKind::Text)
                     .size(ControlSize::Small)
-                    .with_tooltip("终端"),
+                    .with_tooltip("终端 (Ctrl+3)"),
             )
             .bind(move |button| {
                 button.kind = if is_panel_open(WorkbenchTab::Terminal) {
@@ -389,10 +409,10 @@ pub fn mount_workbench_view_with_handles(
         );
 
         let more_menu = {
-            const MORE_PANELS: [(WorkbenchTab, Icon, &str); 3] = [
-                (WorkbenchTab::Files, tabler::FILES, "工作区文件"),
-                (WorkbenchTab::Subagents, tabler::CPU, "子代理与轨迹"),
-                (WorkbenchTab::Browser, tabler::WORLD, "浏览器"),
+            const MORE_PANELS: [(WorkbenchTab, Icon, &str, &str); 3] = [
+                (WorkbenchTab::Files, tabler::FILES, "工作区文件", "Ctrl+2"),
+                (WorkbenchTab::Subagents, tabler::CPU, "子代理与轨迹", "Ctrl+4"),
+                (WorkbenchTab::Browser, tabler::WORLD, "浏览器", "Ctrl+5"),
             ];
             crate::target_ids::bind_target(
                 widget(
@@ -403,9 +423,9 @@ pub fn mount_workbench_view_with_handles(
                         .placement(PopoverPlacement::Bottom),
                 )
                 .with(|menu| {
-                    for (panel, icon, label) in MORE_PANELS {
+                    for (panel, icon, label, hint) in MORE_PANELS {
                         menu.add(crate::target_ids::bind_target(
-                            widget(ActionMenuItem::new(label).leading(icon))
+                            widget(ActionMenuItem::new(label).leading(icon).hint(hint))
                                 .bind(move |item| {
                                     item.mark = MenuItemMark::Check(is_panel_open(panel));
                                 })
@@ -1229,6 +1249,7 @@ pub fn mount_workbench_view_with_handles(
         let palette_id = palette.stable_id();
         let image_viewer_id = image_viewer.stable_id();
         let markdown_image_viewer_id = markdown_image_viewer.stable_id();
+        let markdown_diagram_dialog_id = markdown_diagram_dialog.stable_id();
         let checkpoint_restore_dialog_id = checkpoint_restore_dialog.stable_id();
         let subagent_worktree_diff_dialog_id = subagent_worktree_diff_dialog.stable_id();
         let artifact_preview_dialog_id = artifact_preview_dialog.stable_id();
@@ -1272,7 +1293,8 @@ pub fn mount_workbench_view_with_handles(
                     TerminalBrowserMsg::MarkBrowserImagePreviewClosed,
                 ));
             }
-            if closing.root == markdown_image_viewer_id
+            if (closing.root == markdown_image_viewer_id
+                || closing.root == markdown_diagram_dialog_id)
                 && store
                     .conversation()
                     .markdown_lightbox_open()
@@ -1298,16 +1320,21 @@ pub fn mount_workbench_view_with_handles(
                     TerminalBrowserMsg::MarkBrowserImagePreviewClosed,
                 ));
             }
-            if changed.active != Some(markdown_image_viewer_id)
+            let mermaid_open = !store
+                .conversation()
+                .markdown_lightbox_mermaid()
+                .get_untracked()
+                .is_empty();
+            let lightbox_active = if mermaid_open {
+                changed.active == Some(markdown_diagram_dialog_id)
+            } else {
+                changed.active == Some(markdown_image_viewer_id)
+            };
+            if !lightbox_active
                 && store
                     .conversation()
                     .markdown_lightbox_open()
                     .get_untracked()
-                && store
-                    .conversation()
-                    .markdown_lightbox_mermaid()
-                    .get_untracked()
-                    .is_empty()
             {
                 view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                     ConversationMsg::MarkMarkdownLightboxClosed,

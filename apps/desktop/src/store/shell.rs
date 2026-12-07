@@ -40,6 +40,10 @@ pub struct WorkspaceLayoutPrefs {
     #[serde(default)]
     pub inspector_width_px: Option<u32>,
     #[serde(default)]
+    pub sidebar_width_px: Option<u32>,
+    #[serde(default)]
+    pub right_terminal_dock_height_px: Option<u32>,
+    #[serde(default)]
     pub active_mode: String,
     #[serde(default)]
     pub collapsed_project_ids: Vec<String>,
@@ -73,6 +77,8 @@ impl Default for WorkspaceLayoutPrefs {
             active_task_id: String::new(),
             active_right_panel: String::new(),
             inspector_width_px: None,
+            sidebar_width_px: None,
+            right_terminal_dock_height_px: None,
             active_mode: String::new(),
             collapsed_project_ids: Vec::new(),
             pinned_task_ids: Vec::new(),
@@ -84,7 +90,8 @@ impl Default for WorkspaceLayoutPrefs {
     }
 }
 
-const DEFAULT_INSPECTOR_WIDTH_PX: u32 = 460;
+pub(crate) const DEFAULT_INSPECTOR_WIDTH_PX: u32 = 460;
+pub(crate) const DEFAULT_SIDEBAR_WIDTH_PX: u32 = 240;
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct ProjectRow {
@@ -187,6 +194,8 @@ pub struct ShellStore {
     pub active_right_panel: WorkbenchTab,
     pub inspector_width_px: u32,
     pub inspector_user_resized: bool,
+    pub sidebar_width_px: u32,
+    pub sidebar_user_resized: bool,
     pub activity_focus_id: String,
     pub active_project_id: String,
     pub active_task_id: String,
@@ -241,6 +250,8 @@ impl ShellStore {
             active_right_panel: WorkbenchTab::Diff,
             inspector_width_px: DEFAULT_INSPECTOR_WIDTH_PX,
             inspector_user_resized: false,
+            sidebar_width_px: DEFAULT_SIDEBAR_WIDTH_PX,
+            sidebar_user_resized: false,
             activity_focus_id: String::new(),
             active_project_id: String::new(),
             active_task_id: String::new(),

@@ -119,17 +119,11 @@ pub enum SettingsSection {
     #[default]
     Appearance,
     Providers,
-    WebSearch,
-    Profiles,
-    Mcp,
-    Skills,
-    Hooks,
-    Extensions,
-    Memories,
-    Automations,
+    Permissions,
+    Capabilities,
+    MemoryAutomations,
     Remote,
-    DataImport,
-    Telemetry,
+    Advanced,
 }
 
 impl SettingsSection {
@@ -137,35 +131,23 @@ impl SettingsSection {
         match self {
             Self::Appearance => "appearance",
             Self::Providers => "providers",
-            Self::WebSearch => "web_search",
-            Self::Profiles => "profiles",
-            Self::Mcp => "mcp",
-            Self::Skills => "skills",
-            Self::Hooks => "hooks",
-            Self::Extensions => "extensions",
-            Self::Memories => "memories",
-            Self::Automations => "automations",
+            Self::Permissions => "permissions",
+            Self::Capabilities => "capabilities",
+            Self::MemoryAutomations => "memory_automations",
             Self::Remote => "remote",
-            Self::DataImport => "data_import",
-            Self::Telemetry => "telemetry",
+            Self::Advanced => "advanced",
         }
     }
 
     pub const fn label_zh(self) -> &'static str {
         match self {
-            Self::Appearance => "外观",
+            Self::Appearance => "外观与通用",
             Self::Providers => "模型服务",
-            Self::WebSearch => "联网搜索",
-            Self::Profiles => "自定义配置",
-            Self::Mcp => "MCP 服务",
-            Self::Skills => "技能管理",
-            Self::Hooks => "生命周期钩子",
-            Self::Extensions => "本地扩展",
-            Self::Memories => "长期记忆",
-            Self::Automations => "定时任务",
+            Self::Permissions => "权限与安全",
+            Self::Capabilities => "能力与扩展",
+            Self::MemoryAutomations => "记忆与定时任务",
             Self::Remote => "远程控制",
-            Self::DataImport => "旧数据导入",
-            Self::Telemetry => "运行概览",
+            Self::Advanced => "高级与开发者",
         }
     }
 }
@@ -320,6 +302,7 @@ pub fn has_blocking_interaction(store: Store<WorkbenchStore>) -> bool {
     !conv.approvals().get().is_empty()
         || !conv.pending_plan_reviews().get().is_empty()
         || !conv.pending_ask_users().get().is_empty()
+        || !store.settings().mcp_elicitations().get().is_empty()
 }
 
 pub fn has_blocking_interaction_untracked(store: Store<WorkbenchStore>) -> bool {
@@ -327,4 +310,5 @@ pub fn has_blocking_interaction_untracked(store: Store<WorkbenchStore>) -> bool 
     !conv.approvals().get_untracked().is_empty()
         || !conv.pending_plan_reviews().get_untracked().is_empty()
         || !conv.pending_ask_users().get_untracked().is_empty()
+        || !store.settings().mcp_elicitations().get_untracked().is_empty()
 }

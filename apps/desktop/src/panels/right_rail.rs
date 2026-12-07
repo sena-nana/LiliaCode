@@ -103,8 +103,13 @@ pub fn build_right_rail(store: Store<WorkbenchStore>) -> impl IntoView {
                     .children(build_terminal_view(store)),
                 ));
 
+                let dock_height = (store
+                    .tools()
+                    .right_terminal_dock_height_px()
+                    .get_untracked() as f32)
+                    .clamp(140.0, 520.0);
                 let split_model =
-                    SplitPaneModel::new(SplitAxis::Vertical, 260.0, 140.0, 520.0)
+                    SplitPaneModel::new(SplitAxis::Vertical, dock_height, 140.0, 520.0)
                         .with_from_end(true);
                 widget(
                     Stack::fill_column(0.0)
@@ -114,9 +119,12 @@ pub fn build_right_rail(store: Store<WorkbenchStore>) -> impl IntoView {
                         .min_height(LengthSpec::Px(0.0)),
                 )
                 .children(
-                    widget(SplitPane::new(&split_model))
-                        .first(top_pane)
-                        .second(bottom_pane),
+                    bind_target(
+                        widget(SplitPane::new(&split_model))
+                            .first(top_pane)
+                            .second(bottom_pane),
+                        target_ids::INSPECTOR_TERMINAL_DOCK_SPLIT,
+                    ),
                 )
                 .into_any()
             } else {

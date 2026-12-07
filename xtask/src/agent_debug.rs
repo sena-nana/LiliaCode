@@ -670,7 +670,7 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
         }
     }
 
-    // 5) Settings sections (Providers -> Extensions -> Remote Control UI)
+    // 5) Settings sections (Providers -> Advanced/Extensions -> Remote Control UI)
     ui_click(&session, "lilia.settings.section.providers")?;
     let providers_resp = session.send(&AgentDebugRequest::UiSnapshot)?;
     require_ok(&providers_resp, "ui-snapshot providers")?;
@@ -682,7 +682,8 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
         "lilia.settings.provider.save",
     )?;
 
-    ui_click(&session, "lilia.settings.section.extensions")?;
+    ui_click(&session, "lilia.settings.section.advanced")?;
+    ui_click(&session, "lilia.settings.advanced.extensions")?;
     let extensions_resp = session.send(&AgentDebugRequest::UiSnapshot)?;
     require_ok(&extensions_resp, "ui-snapshot extensions")?;
     let extensions_snapshot = extensions_resp

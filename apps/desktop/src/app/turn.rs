@@ -19,7 +19,7 @@ use nana_ui_platform::WindowId;
 
 use crate::composer::{
     attachments_to_content_parts, expand_prompt_mentions_with_mcp, format_mcp_resource_value,
-    format_prompt_with_attachments, parse_slash_command,
+    format_prompt_with_attachments, parse_slash_command, unrecognized_slash_command,
 };
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg, TerminalBrowserMsg};
 use crate::store::{
@@ -92,6 +92,9 @@ impl LiliaDesktopApp {
             }
             ConversationMsg::CancelQueuedPrompt(item_id) => {
                 self.cancel_queued_prompt(window_id, cx, &item_id)
+            }
+            ConversationMsg::SteerQueuedPrompt(item_id) => {
+                self.steer_queued_prompt(window_id, cx, context, &item_id)
             }
             ConversationMsg::StreamReasoningDelta { task_id, delta } => {
                 self.handle_stream_reasoning_delta(window_id, cx, &task_id, &delta)
@@ -519,7 +522,7 @@ impl LiliaDesktopApp {
                 self.step_conversation_search_match(window_id, cx, -1)
             }
             ConversationMsg::OpenAttachmentPreview { path, title } => {
-                self.open_markdown_image_lightbox(window_id, cx, &path, &title)
+                self.open_markdown_image_lightbox(window_id, cx, context, &path, &title)
             }
             ConversationMsg::InlineImagesDecoded(items) => {
                 self.handle_inline_images_decoded(window_id, cx, items)
@@ -531,8 +534,14 @@ impl LiliaDesktopApp {
                 self.activate_markdown_link(window_id, cx, context, &url)
             }
             ConversationMsg::OpenMarkdownImage { source, alt } => {
-                self.open_markdown_image_lightbox(window_id, cx, &source, &alt)
+                self.open_markdown_image_lightbox(window_id, cx, context, &source, &alt)
             }
+            ConversationMsg::MarkdownImageLightboxReady {
+                title,
+                width,
+                height,
+                rgba,
+            } => self.finish_open_markdown_image_lightbox(window_id, cx, title, width, height, &rgba),
             ConversationMsg::OpenMarkdownDiagram { source } => {
                 self.open_markdown_diagram_lightbox(window_id, cx, &source)
             }
@@ -590,11 +599,33 @@ impl LiliaDesktopApp {
             return self.enqueue_active_composer_prompt(window_id, cx);
         }
         let prompt = store.conversation().draft_prompt().get_untracked();
-        if prompt.trim().is_empty() {
+        let trimmed_prompt = prompt.trim();
+        if trimmed_prompt.is_empty() {
             self.show_toast(store, "warning", "请先输入任务指令后再发送");
             self.sync_window_toast(window_id, cx)?;
             cx.flush_reactive()?;
             return Ok(());
+        }
+        let attachments_empty = store
+            .conversation()
+            .composer_attachments()
+            .get_untracked()
+            .is_empty();
+        if attachments_empty && !store.shell().active_tab().get_untracked().is_full_page() {
+            if self.execute_slash_command(window_id, cx, None, trimmed_prompt)? {
+                return Ok(());
+            }
+            let skills = store.conversation().discovered_skills().get_untracked();
+            if let Some(unknown) = unrecognized_slash_command(trimmed_prompt, &skills) {
+                self.show_toast(
+                    store,
+                    "warning",
+                    format!("未知命令 /{unknown}，输入 /help 查看可用命令"),
+                );
+                self.sync_window_toast(window_id, cx)?;
+                cx.flush_reactive()?;
+                return Ok(());
+            }
         }
 
         if !self.harness_read().has_registered_provider() {
@@ -834,6 +865,74 @@ impl LiliaDesktopApp {
             self.persist_drafts_sync();
             self.sync_active_queued_prompts_to_store(store, &active_task);
             cx.flush_reactive()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn steer_queued_prompt(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        item_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if has_blocking_interaction_untracked(store) {
+            self.show_toast(store, "warning", "请先处理当前待确认的审批或交互请求");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let active_task = store.shell().active_task_id().get_untracked();
+        if active_task.is_empty() {
+            return Ok(());
+        }
+        let moved = if let Some(queue) = self.queued_prompts.get_mut(&active_task) {
+            if let Some(pos) = queue.iter().position(|entry| entry.id == item_id) {
+                let item = queue.remove(pos);
+                queue.insert(0, item);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !moved {
+            return Ok(());
+        }
+        self.persist_drafts_sync();
+        self.sync_active_queued_prompts_to_store(store, &active_task);
+        if Self::is_task_generating(store, &active_task) {
+            self.steer_queued_task_ids.insert(active_task.clone());
+            self.stop_task_generation(window_id, cx, &active_task)?;
+            self.show_toast(store, "info", "正在中断当前步骤以立即发送排队消息...");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let next_item = self
+            .queued_prompts
+            .get_mut(&active_task)
+            .and_then(|queue| (!queue.is_empty()).then(|| queue.remove(0)));
+        if self
+            .queued_prompts
+            .get(&active_task)
+            .is_some_and(Vec::is_empty)
+        {
+            self.queued_prompts.remove(&active_task);
+        }
+        self.persist_drafts_sync();
+        self.sync_active_queued_prompts_to_store(store, &active_task);
+        if let Some(item) = next_item {
+            if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+                self.dispatch_queued_prompt_async(window_id, cx, &dispatch_ctx, &active_task, item)?;
+            } else {
+                self.dispatch_queued_prompt_sync(window_id, cx, &active_task, item)?;
+            }
         }
         Ok(())
     }
@@ -1563,11 +1662,6 @@ impl LiliaDesktopApp {
                     store.conversation().composer_attachments().get_untracked(),
                 ),
             );
-            store.conversation().composer_attachments().set(Vec::new());
-            store
-                .conversation()
-                .composer_attachment_slots()
-                .set(BTreeMap::new());
         }
         store
             .conversation()
@@ -1658,22 +1752,24 @@ impl LiliaDesktopApp {
         let mode = parse_lilia_permission_mode(mode_key);
         let normalized_key = lilia_permission_mode_key(mode);
         let current_task = store.shell().active_task_id().get_untracked();
+        let was_plan = store.conversation().plan_mode_enabled().get_untracked();
         if !current_task.is_empty() {
             let parsed_task = TaskId::new(&current_task).map_err(HarnessError::from)?;
+            if was_plan {
+                let _ = self.harness_read().set_task_plan_mode(&parsed_task, false);
+            }
             self.harness_read()
                 .set_task_lilia_permission_mode(&parsed_task, mode)?;
+        }
+        if was_plan {
+            store.conversation().plan_mode_enabled().set(false);
         }
         store
             .conversation()
             .permission_mode()
             .set(normalized_key.to_owned());
         let label = permission_mode_label_zh(normalized_key);
-        let msg = if store.conversation().plan_mode_enabled().get_untracked() {
-            format!("已保存权限模式：{label}（当前计划模式仍保持只读）")
-        } else {
-            format!("已切换权限模式：{label}")
-        };
-        self.show_toast(store, "info", msg);
+        self.show_toast(store, "info", format!("已切换执行模式：{label}"));
         self.sync_window_toast(window_id, cx)?;
         cx.flush_reactive()?;
         Ok(())
@@ -2190,8 +2286,7 @@ impl LiliaDesktopApp {
                                 AgentEvent::ToolCallCompleted {
                                     call_id, summary, ..
                                 } => {
-                                    let lower = summary.to_ascii_lowercase();
-                                    let ok = !lower.contains("failed") && !lower.contains("error");
+                                    let ok = !is_tool_summary_explicit_failure(&summary);
                                     durable_ctx.dispatch(
                                         ConversationMsg::StreamToolCallFinished {
                                             task_id: durable_task_id.clone(),
@@ -2212,8 +2307,7 @@ impl LiliaDesktopApp {
                                 AgentEvent::ToolResult {
                                     call_id, summary, ..
                                 } => {
-                                    let lower = summary.to_ascii_lowercase();
-                                    let ok = !lower.contains("failed") && !lower.contains("error");
+                                    let ok = !is_tool_summary_explicit_failure(&summary);
                                     durable_ctx.dispatch(
                                         ConversationMsg::StreamToolCallFinished {
                                             task_id: durable_task_id.clone(),
@@ -2439,9 +2533,21 @@ impl LiliaDesktopApp {
         if clear_draft
             && attachments.is_empty()
             && !store.shell().active_tab().get_untracked().is_full_page()
-            && self.execute_slash_command(window_id, cx, Some(context), &trimmed_raw)?
         {
-            return Ok(());
+            if self.execute_slash_command(window_id, cx, Some(context), &trimmed_raw)? {
+                return Ok(());
+            }
+            let skills = store.conversation().discovered_skills().get_untracked();
+            if let Some(unknown) = unrecognized_slash_command(&trimmed_raw, &skills) {
+                self.show_toast(
+                    store,
+                    "warning",
+                    format!("未知命令 /{unknown}，输入 /help 查看可用命令"),
+                );
+                self.sync_window_toast(window_id, cx)?;
+                cx.flush_reactive()?;
+                return Ok(());
+            }
         }
 
         let workspace_root = self.active_workspace_root(store)?;
@@ -3514,11 +3620,12 @@ impl LiliaDesktopApp {
             self.show_toast(store, "danger", err_msg);
         }
 
+        let steered = self.steer_queued_task_ids.remove(task_id);
         let has_queued = self
             .queued_prompts
             .get(task_id)
             .is_some_and(|queue| !queue.is_empty());
-        if completed_cleanly && !cancelled && !has_error && has_queued {
+        if ((completed_cleanly && !cancelled) || steered) && !has_error && has_queued {
             let has_blocking_for_task = if let Ok(parsed_task) = TaskId::new(task_id) {
                 let guard = self.harness_read();
                 let pending_interactions = guard
@@ -3719,12 +3826,12 @@ impl LiliaDesktopApp {
         conv.search_active_index().set(0);
         cx.flush_reactive()?;
         if let Some(session) = self.windows.get(&window_id)
-            && let Some(search_node) = session
+            && let Some(composer_node) = session
                 .targets
-                .mounted_node_id(cx.world(), crate::target_ids::CONVERSATION_SEARCH_INPUT)
+                .mounted_node_id(cx.world(), crate::target_ids::COMPOSER_INPUT)
         {
             let doc = session.document;
-            let _ = cx.focus_node(doc, search_node);
+            let _ = cx.focus_node(doc, composer_node);
         }
         Ok(())
     }
@@ -3743,12 +3850,12 @@ impl LiliaDesktopApp {
         conv.search_active_index().set(0);
         cx.flush_reactive()?;
         if let Some(session) = self.windows.get(&window_id)
-            && let Some(search_node) = session
+            && let Some(composer_node) = session
                 .targets
-                .mounted_node_id(cx.world(), crate::target_ids::CONVERSATION_SEARCH_INPUT)
+                .mounted_node_id(cx.world(), crate::target_ids::COMPOSER_INPUT)
         {
             let doc = session.document;
-            let _ = cx.focus_node(doc, search_node);
+            let _ = cx.focus_node(doc, composer_node);
         }
         Ok(())
     }
@@ -3770,12 +3877,12 @@ impl LiliaDesktopApp {
         conv.search_active_index().set(0);
         cx.flush_reactive()?;
         if let Some(session) = self.windows.get(&window_id)
-            && let Some(search_node) = session
+            && let Some(composer_node) = session
                 .targets
-                .mounted_node_id(cx.world(), crate::target_ids::CONVERSATION_SEARCH_INPUT)
+                .mounted_node_id(cx.world(), crate::target_ids::COMPOSER_INPUT)
         {
             let doc = session.document;
-            let _ = cx.focus_node(doc, search_node);
+            let _ = cx.focus_node(doc, composer_node);
         }
         Ok(())
     }
@@ -4936,6 +5043,24 @@ pub(crate) fn build_markdown_export_from_entries(
         }
     }
     out
+}
+
+pub(crate) fn is_tool_summary_explicit_failure(summary: &str) -> bool {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("error:")
+        || lower.starts_with("error：")
+        || lower.starts_with("failed:")
+        || lower.starts_with("failed：")
+        || lower.starts_with("tool execution failed")
+        || lower.starts_with("execution failed")
+        || lower.contains("\"is_error\":true")
+        || lower.contains("\"is_error\": true")
+        || trimmed.starts_with("操作已被权限策略阻止")
+        || trimmed.starts_with("工具执行失败")
 }
 
 pub(crate) fn write_artifact_preview_file(

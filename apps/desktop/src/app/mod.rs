@@ -21,7 +21,7 @@ use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{
     ActionRegistry, AppContext, Breadcrumb, CommandPalette, ConfirmDialog, DesktopShell, Dialog,
     DocumentId, Entity, FrameworkError, ImageViewer, Keymap, KeymapState, MountedView,
-    StableNodeId, Toast, ToastDismissed, ToastStack, ToastTone,
+    SplitPane, StableNodeId, Toast, ToastDismissed, ToastStack, ToastTone,
 };
 use nana_ui::settings::AppearanceSettings;
 use nana_ui::theme::{
@@ -127,10 +127,13 @@ pub struct WindowSession {
     pub dispatcher: crate::view::DesktopDispatcher,
     pub program_context: Option<RuntimeProgramContext<DesktopMessage>>,
     pub live_terminal_call_id: String,
+    pub layout_resize_dirty: bool,
+    pub inspector_resize_dirty: bool,
 }
 
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
+pub(super) const NEW_TASK_DRAFT_KEY: &str = "__new__";
 const MIN_VALID_WINDOW_EXTENT: f32 = 100.0;
 pub(super) const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(33);
 const MAX_PROMPT_HISTORY_ITEMS: usize = 100;
@@ -230,6 +233,7 @@ pub struct LiliaDesktopApp {
     next_markdown_texture_seq: AtomicU64,
     task_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
     queued_prompts: HashMap<String, Vec<crate::store::QueuedPromptItem>>,
+    steer_queued_task_ids: HashSet<String>,
     next_queued_prompt_seq: AtomicU64,
     prompt_history: Vec<String>,
     prompt_history_cursor: Option<usize>,
@@ -422,6 +426,7 @@ impl LiliaDesktopApp {
             next_markdown_texture_seq: AtomicU64::new(1),
             task_drafts: persisted_drafts.task_drafts,
             queued_prompts: persisted_drafts.queued_prompts,
+            steer_queued_task_ids: HashSet::new(),
             next_queued_prompt_seq: AtomicU64::new(max_queue_seq + 1),
             prompt_history: Vec::new(),
             prompt_history_cursor: None,
@@ -773,6 +778,8 @@ impl LiliaDesktopApp {
                 dispatcher: handles.dispatcher,
                 program_context: None,
                 live_terminal_call_id: String::new(),
+                layout_resize_dirty: false,
+                inspector_resize_dirty: false,
             },
         );
         if let Some((tone, message)) = initial_toast {
@@ -1002,6 +1009,9 @@ impl LiliaDesktopApp {
             PendingConfirmAction::DeleteCustomProfile(name) => {
                 self.delete_custom_profile_action(window_id, cx, &name)?;
             }
+            PendingConfirmAction::DeletePermissionRule(id) => {
+                self.remove_permission_rule_action(window_id, cx, &id)?;
+            }
             PendingConfirmAction::UninstallPlugin(id) => {
                 self.uninstall_plugin(window_id, cx, &id)?;
             }
@@ -1191,14 +1201,17 @@ impl LiliaDesktopApp {
         if let Some(session) = self.windows.get(&WindowId::PRIMARY) {
             let store = session.store;
             let active_task = store.shell().active_task_id().get_untracked();
-            if !active_task.is_empty() {
-                let draft = store.conversation().draft_prompt().get_untracked();
-                let atts = store.conversation().composer_attachments().get_untracked();
-                if draft.is_empty() && atts.is_empty() {
-                    drafts.remove(&active_task);
-                } else {
-                    drafts.insert(active_task, (draft, atts));
-                }
+            let draft_key = if active_task.is_empty() {
+                NEW_TASK_DRAFT_KEY.to_owned()
+            } else {
+                active_task
+            };
+            let draft = store.conversation().draft_prompt().get_untracked();
+            let atts = store.conversation().composer_attachments().get_untracked();
+            if draft.is_empty() && atts.is_empty() {
+                drafts.remove(&draft_key);
+            } else {
+                drafts.insert(draft_key, (draft, atts));
             }
         }
         let state = PersistedDraftsState {
@@ -1468,7 +1481,7 @@ pub(crate) fn prune_orphaned_drafts_state(
     let mut removed_paths = Vec::new();
     let mut mutated = false;
     state.task_drafts.retain(|task_id, (_, atts)| {
-        if valid_task_ids.contains(task_id) {
+        if task_id == NEW_TASK_DRAFT_KEY || valid_task_ids.contains(task_id) {
             true
         } else {
             mutated = true;
@@ -1990,38 +2003,105 @@ impl ApplicationState for LiliaDesktopApp {
             InputPayload::Pointer(pointer) => {
                 if matches!(pointer.phase, PointerPhase::Move | PointerPhase::Up)
                     && let Some(session) = self.windows.get(&id)
-                    && session.store.shell().inspector_visible().get_untracked()
-                    && !session
-                        .store
-                        .shell()
-                        .active_tab()
-                        .get_untracked()
-                        .is_full_page()
-                    && let Ok(extent) = cx.read(session.shell, |s| {
-                        s.model.region_extent(&RegionId::Inspector)
-                    })
                 {
-                    let width = extent
-                        .clamp(
-                            crate::view::INSPECTOR_MIN_WIDTH_PX,
-                            crate::view::INSPECTOR_MAX_WIDTH_PX,
-                        )
-                        .round() as u32;
-                    if width > 0
-                        && session.store.shell().inspector_width_px().get_untracked() != width
+                    let store = session.store;
+                    let shell_entity = session.shell;
+                    let dock_node_id = session.targets.mounted_node_id(
+                        cx.world(),
+                        crate::target_ids::INSPECTOR_TERMINAL_DOCK_SPLIT,
+                    );
+                    let shell_store = store.shell();
+                    let tools_store = store.tools();
+                    let is_full_page = shell_store.active_tab().get_untracked().is_full_page();
+                    let sidebar_visible = shell_store.sidebar_visible().get_untracked();
+                    let inspector_visible =
+                        shell_store.inspector_visible().get_untracked() && !is_full_page;
+                    let mut sidebar_changed = false;
+                    let mut inspector_changed = false;
+                    let mut dock_changed = false;
+
+                    if sidebar_visible
+                        && let Ok(extent) =
+                            cx.read(shell_entity, |s| s.model.region_extent(&RegionId::Resources))
                     {
-                        session.store.shell().inspector_width_px().set(width);
-                        session.store.shell().inspector_user_resized().set(true);
-                        if matches!(pointer.phase, PointerPhase::Up) {
-                            self.persist_workspace_layout_prefs(id);
-                            self.sync_browser_viewport_to_panel_size(id, cx, Some(context));
+                        let width = extent
+                            .clamp(
+                                crate::view::SIDEBAR_MIN_WIDTH_PX,
+                                crate::view::SIDEBAR_MAX_WIDTH_PX,
+                            )
+                            .round() as u32;
+                        if width > 0 && shell_store.sidebar_width_px().get_untracked() != width {
+                            shell_store.sidebar_width_px().set(width);
+                            shell_store.sidebar_user_resized().set(true);
+                            sidebar_changed = true;
                         }
+                    }
+
+                    if inspector_visible
+                        && let Ok(extent) =
+                            cx.read(shell_entity, |s| s.model.region_extent(&RegionId::Inspector))
+                    {
+                        let width = extent
+                            .clamp(
+                                crate::view::INSPECTOR_MIN_WIDTH_PX,
+                                crate::view::INSPECTOR_MAX_WIDTH_PX,
+                            )
+                            .round() as u32;
+                        if width > 0 && shell_store.inspector_width_px().get_untracked() != width {
+                            shell_store.inspector_width_px().set(width);
+                            shell_store.inspector_user_resized().set(true);
+                            inspector_changed = true;
+                        }
+                    }
+
+                    if inspector_visible
+                        && tools_store.right_terminal_dock_open().get_untracked()
+                        && let Some(node_id) = dock_node_id
+                        && let Ok(size) = cx.read(Entity::<SplitPane>::from_stable_id(node_id), |s| {
+                            s.model.size()
+                        })
+                    {
+                        let height = size.clamp(140.0, 520.0).round() as u32;
+                        if height > 0
+                            && tools_store.right_terminal_dock_height_px().get_untracked() != height
+                        {
+                            tools_store.right_terminal_dock_height_px().set(height);
+                            dock_changed = true;
+                        }
+                    }
+
+                    if (sidebar_changed || inspector_changed || dock_changed)
+                        && let Some(session) = self.windows.get_mut(&id)
+                    {
+                        session.layout_resize_dirty = true;
+                        if inspector_changed {
+                            session.inspector_resize_dirty = true;
+                        }
+                    }
+
+                    let (should_persist, should_sync_browser) = if matches!(
+                        pointer.phase,
+                        PointerPhase::Up
+                    ) && let Some(session) = self.windows.get_mut(&id)
+                    {
+                        (
+                            std::mem::take(&mut session.layout_resize_dirty),
+                            std::mem::take(&mut session.inspector_resize_dirty),
+                        )
+                    } else {
+                        (false, false)
+                    };
+
+                    if should_persist {
+                        self.persist_workspace_layout_prefs(id);
+                    }
+                    if should_sync_browser {
+                        self.sync_browser_viewport_to_panel_size(id, cx, Some(context));
+                    }
+
+                    if sidebar_changed || inspector_changed || dock_changed {
                         let _ = cx.flush_reactive();
                         return Ok(RuntimeProgramUpdate::redraw(id));
-                    }
-                    if matches!(pointer.phase, PointerPhase::Up) {
-                        self.persist_workspace_layout_prefs(id);
-                        self.sync_browser_viewport_to_panel_size(id, cx, Some(context));
                     }
                 }
             }
@@ -2430,6 +2510,11 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
             String::from("删除自定义配置"),
             format!("确定删除自定义配置 `{name}` 吗？"),
             String::from("删除配置"),
+        ),
+        PendingConfirmAction::DeletePermissionRule(id) => (
+            String::from("删除权限规则"),
+            format!("确定删除权限规则 `{id}` 吗？"),
+            String::from("删除规则"),
         ),
         PendingConfirmAction::UninstallPlugin(id) => (
             String::from("卸载扩展插件"),

@@ -433,10 +433,15 @@ pub fn user_plugin_rows_from_summaries(plugins: &[UserPluginSummary]) -> Vec<Use
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct SettingsStore {
     pub active_settings_section: SettingsSection,
+    pub capabilities_subtab: String,
+    pub memory_auto_subtab: String,
+    pub advanced_subtab: String,
     pub provider_ready: bool,
     pub providers: Vec<ProviderProfileRow>,
     pub detected_env_providers: Vec<DetectedEnvProviderRow>,
     pub draft_provider_id: String,
+    pub draft_provider_label: String,
+    pub provider_advanced_open: bool,
     pub draft_protocol_family: String,
     pub draft_endpoint: String,
     pub draft_model: String,
@@ -610,10 +615,15 @@ impl SettingsStore {
             .join(", ");
         Self {
             active_settings_section: SettingsSection::Appearance,
+            capabilities_subtab: String::from("mcp"),
+            memory_auto_subtab: String::from("memories"),
+            advanced_subtab: String::from("profiles"),
             provider_ready: false,
             providers: Vec::new(),
             detected_env_providers: Vec::new(),
             draft_provider_id: String::new(),
+            draft_provider_label: String::new(),
+            provider_advanced_open: false,
             draft_protocol_family: String::from("openai.chat-completions"),
             draft_endpoint: String::new(),
             draft_model: String::new(),

@@ -30,6 +30,7 @@ use crate::clipboard::ClipboardAttachments;
 use crate::composer::{
     ParsedSlashCommand, apply_mention_selection, parse_slash_command, pasted_image_toast,
     persist_clipboard_image, persist_file_attachment, skill_rows_from_descriptors,
+    unrecognized_slash_command,
 };
 use crate::store::effective_right_panel;
 use crate::messages::{
@@ -500,6 +501,13 @@ impl LiliaDesktopApp {
                 .inspector_user_resized()
                 .get_untracked()
                 .then(|| shell.inspector_width_px().get_untracked()),
+            sidebar_width_px: shell
+                .sidebar_user_resized()
+                .get_untracked()
+                .then(|| shell.sidebar_width_px().get_untracked()),
+            right_terminal_dock_height_px: Some(
+                store.tools().right_terminal_dock_height_px().get_untracked(),
+            ),
             active_mode: store.conversation().active_mode().get_untracked(),
             collapsed_project_ids: shell.collapsed_project_ids().get_untracked(),
             pinned_task_ids: shell.pinned_task_ids().get_untracked(),
@@ -2209,7 +2217,14 @@ impl LiliaDesktopApp {
                     }
                 }
             });
+            let mut slots = store
+                .conversation()
+                .composer_attachment_slots()
+                .get_untracked();
+            slots.remove(attachment_id);
+            store.conversation().composer_attachment_slots().set(slots);
             store.conversation().composer_attachments().set(attachments);
+            self.persist_drafts_sync();
             cx.flush_reactive()?;
         }
         Ok(())
@@ -2337,6 +2352,16 @@ impl LiliaDesktopApp {
         let store = session.store;
         let skills = store.conversation().discovered_skills().get_untracked();
         let Some(parsed) = parse_slash_command(raw_command, &skills) else {
+            if let Some(unknown) = unrecognized_slash_command(raw_command, &skills) {
+                self.show_toast(
+                    store,
+                    "warning",
+                    format!("未知命令 /{unknown}，输入 /help 查看可用命令"),
+                );
+                self.sync_window_toast(window_id, cx)?;
+                cx.flush_reactive()?;
+                return Ok(true);
+            }
             return Ok(false);
         };
 
@@ -2405,6 +2430,101 @@ impl LiliaDesktopApp {
             }
             ParsedSlashCommand::Fork => {
                 self.fork_task_at_turn(window_id, cx, None)?;
+                Ok(true)
+            }
+            ParsedSlashCommand::Diff => {
+                self.open_activity_detail(window_id, cx, WorkbenchTab::Diff, None)?;
+                Ok(true)
+            }
+            ParsedSlashCommand::Help => {
+                self.show_toast(
+                    store,
+                    "info",
+                    "可用命令：/plan · /compact · /fork · /clear · /mode · /model · /effort · /permissions · /diff",
+                );
+                cx.flush_reactive()?;
+                self.sync_window_toast(window_id, cx)?;
+                Ok(true)
+            }
+            ParsedSlashCommand::Effort(target) => {
+                let normalized = target.trim().to_ascii_lowercase();
+                if matches!(normalized.as_str(), "auto" | "low" | "medium" | "high") {
+                    self.set_task_reasoning_effort(window_id, cx, &normalized)?;
+                } else {
+                    self.show_toast(store, "warning", "可用推理深度：auto、low、medium、high");
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                }
+                Ok(true)
+            }
+            ParsedSlashCommand::Permissions(target) => {
+                let normalized = target.trim().to_ascii_lowercase();
+                if normalized.is_empty() {
+                    self.select_settings_section(window_id, cx, crate::store::SettingsSection::Permissions)?;
+                } else if normalized == "plan" {
+                    if !store.conversation().plan_mode_enabled().get_untracked() {
+                        self.toggle_plan_mode(window_id, cx)?;
+                    }
+                } else if matches!(
+                    normalized.as_str(),
+                    "ask" | "full" | "auto" | "auto_edit" | "read_only" | "readonly" | "bypass"
+                ) {
+                    self.set_task_permission_mode(window_id, cx, &normalized)?;
+                } else {
+                    self.show_toast(
+                        store,
+                        "warning",
+                        "可用执行模式：ask、full、plan、read_only、bypass",
+                    );
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                }
+                Ok(true)
+            }
+            ParsedSlashCommand::Model(query) => {
+                let needle = query.trim().to_ascii_lowercase();
+                if needle.is_empty() {
+                    self.select_settings_section(window_id, cx, crate::store::SettingsSection::Providers)?;
+                    return Ok(true);
+                }
+                if needle == "default" || needle == "reset" || needle == "clear" {
+                    return self
+                        .set_task_model_override(window_id, cx, None, None)
+                        .map(|_| true);
+                }
+                let matched_from_providers = store
+                    .settings()
+                    .providers()
+                    .get_untracked()
+                    .into_iter()
+                    .find(|p| {
+                        p.model.to_ascii_lowercase().contains(&needle)
+                            || p.id.to_ascii_lowercase().contains(&needle)
+                            || p.label.to_ascii_lowercase().contains(&needle)
+                    })
+                    .map(|p| (Some(p.id), Some(p.model)));
+                let matched_from_catalog = if matched_from_providers.is_none() {
+                    store
+                        .conversation()
+                        .provider_models()
+                        .get_untracked()
+                        .into_iter()
+                        .find_map(|(pid, models)| {
+                            models
+                                .into_iter()
+                                .find(|m| m.to_ascii_lowercase().contains(&needle))
+                                .map(|m| (Some(pid), Some(m)))
+                        })
+                } else {
+                    None
+                };
+                if let Some((pid, model)) = matched_from_providers.or(matched_from_catalog) {
+                    self.set_task_model_override(window_id, cx, pid, model)?;
+                } else {
+                    self.show_toast(store, "warning", format!("未找到匹配模型：{query}"));
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                }
                 Ok(true)
             }
             ParsedSlashCommand::Skill { name, args } => {
@@ -2680,6 +2800,30 @@ impl LiliaDesktopApp {
             }
         }
 
+        let workspace_files = session.store.tools().workspace_files().get_untracked();
+        let file_limit = if tokens.is_empty() { 6 } else { 16 };
+        let mut added_files = 0usize;
+        for entry in workspace_files {
+            if entry.is_dir {
+                continue;
+            }
+            let haystack = format!("文件 file {}", entry.path);
+            if !matches_query(&haystack) {
+                continue;
+            }
+            items.push(
+                nana_ui::runtime::CommandPaletteItem::new(
+                    ActionId::new(format!("jump.file:{}", entry.path)),
+                    entry.path,
+                )
+                .category("文件"),
+            );
+            added_files += 1;
+            if added_files >= file_limit {
+                break;
+            }
+        }
+
         items
     }
 
@@ -2825,6 +2969,25 @@ impl LiliaDesktopApp {
         if let Some(profile_name) = raw.strip_prefix("jump.profile:") {
             return self.activate_custom_profile_action(window_id, cx, profile_name);
         }
+        if let Some(file_path) = raw.strip_prefix("jump.file:") {
+            let file_path = file_path.to_owned();
+            if let Some(session) = self.windows.get(&window_id)
+                && session
+                    .store
+                    .shell()
+                    .active_tab()
+                    .get_untracked()
+                    .is_full_page()
+            {
+                session
+                    .store
+                    .shell()
+                    .active_tab()
+                    .set(WorkbenchTab::Conversation);
+            }
+            self.open_activity_detail(window_id, cx, WorkbenchTab::Files, None)?;
+            return self.select_workspace_file_with_ctx(window_id, cx, context, &file_path);
+        }
 
         let key_ctx = self.key_context_for_window(window_id, cx);
         let Some(session) = self.windows.get(&window_id) else {
@@ -2920,7 +3083,8 @@ impl LiliaDesktopApp {
         }
 
         if primary
-            && ((!key.modifiers.shift && lower == "k") || (key.modifiers.shift && lower == "p"))
+            && ((!key.modifiers.shift && matches!(lower.as_str(), "k" | "p"))
+                || (key.modifiers.shift && lower == "p"))
         {
             return self.toggle_command_palette(window_id, cx);
         }
@@ -3008,8 +3172,58 @@ impl LiliaDesktopApp {
                 return Ok(true);
             }
             let active_task = store.shell().active_task_id().get_untracked();
+            if has_blocking_interaction_untracked(store) && !modal_open {
+                if let Some(approval) = store.conversation().approvals().get_untracked().first() {
+                    let reason = store
+                        .conversation()
+                        .approval_rejection_reasons()
+                        .get_untracked()
+                        .get(&approval.action_id)
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    let resolution = crate::app::ApprovalResolution {
+                        session_id: approval.session_id.clone(),
+                        turn_id: approval.turn_id.clone(),
+                        action_id: approval.action_id.clone(),
+                        version: approval.version,
+                        approved: false,
+                    };
+                    if let Some(ctx) = context {
+                        self.start_async_approval_with_reason(
+                            window_id, cx, ctx, resolution, reason,
+                        )?;
+                    } else {
+                        self.resolve_approval_with_reason(window_id, cx, resolution, reason)?;
+                    }
+                    return Ok(true);
+                }
+                if let Some(ask) = store
+                    .conversation()
+                    .pending_ask_users()
+                    .get_untracked()
+                    .first()
+                    && let Some(ctx) = context
+                {
+                    self.start_async_cancel_interaction(window_id, cx, ctx, &ask.interaction_id)?;
+                    return Ok(true);
+                }
+                if let Some(plan) = store
+                    .conversation()
+                    .pending_plan_reviews()
+                    .get_untracked()
+                    .first()
+                    && let Some(ctx) = context
+                {
+                    self.start_async_cancel_interaction(window_id, cx, ctx, &plan.interaction_id)?;
+                    return Ok(true);
+                }
+            }
             let active_task_generating = Self::is_task_generating(store, &active_task);
             if !active_task_generating {
+                if store.shell().active_tab().get_untracked() == WorkbenchTab::Settings {
+                    self.select_tab(window_id, cx, WorkbenchTab::Conversation)?;
+                    return Ok(true);
+                }
                 if store.shell().toast_visible().get_untracked() {
                     self.dismiss_toast(window_id, cx)?;
                     return Ok(true);
@@ -3022,6 +3236,97 @@ impl LiliaDesktopApp {
             cx.document_key_context(s.document, KeyContext::new(["workbench"]))
                 .contains(CONTEXT_SURFACE_INPUT)
         });
+        let text_input_focused = self.windows.get(&window_id).is_some_and(|s| {
+            cx.document_key_context(s.document, KeyContext::new(["workbench"]))
+                .contains(CONTEXT_TEXT_INPUT)
+        });
+
+        if !modal_open
+            && let Some(store) = self.windows.get(&window_id).map(|s| s.store)
+            && has_blocking_interaction_untracked(store)
+        {
+            if primary && !key.modifiers.shift && !key.modifiers.alt && logical == "Enter" {
+                if let Some(approval) = store.conversation().approvals().get_untracked().first() {
+                    let resolution = crate::app::ApprovalResolution {
+                        session_id: approval.session_id.clone(),
+                        turn_id: approval.turn_id.clone(),
+                        action_id: approval.action_id.clone(),
+                        version: approval.version,
+                        approved: true,
+                    };
+                    if let Some(ctx) = context {
+                        self.start_async_approval_with_reason(
+                            window_id, cx, ctx, resolution, None,
+                        )?;
+                    } else {
+                        self.resolve_approval_with_reason(window_id, cx, resolution, None)?;
+                    }
+                    return Ok(true);
+                }
+                if let Some(plan) = store
+                    .conversation()
+                    .pending_plan_reviews()
+                    .get_untracked()
+                    .first()
+                    && let Some(ctx) = context
+                {
+                    self.start_async_approve_plan(window_id, cx, ctx, &plan.interaction_id)?;
+                    return Ok(true);
+                }
+                if let Some(ask) = store
+                    .conversation()
+                    .pending_ask_users()
+                    .get_untracked()
+                    .first()
+                {
+                    let selected = store.conversation().ask_user_selected().get_untracked();
+                    let free_texts = store.conversation().ask_user_free_texts().get_untracked();
+                    let ready = !ask.questions.is_empty()
+                        && ask.questions.iter().all(|q| {
+                            let opt_prefix = format!("{}::{}::", ask.interaction_id, q.id);
+                            let has_opt = selected.iter().any(|s| s.starts_with(&opt_prefix));
+                            let free_key = format!("{}::{}", ask.interaction_id, q.id);
+                            let has_free = q.allow_free_text
+                                && free_texts
+                                    .get(&free_key)
+                                    .is_some_and(|v| !v.trim().is_empty());
+                            has_opt || has_free
+                        });
+                    if ready && let Some(ctx) = context {
+                        self.start_async_submit_ask_user(window_id, cx, ctx, &ask.interaction_id)?;
+                        return Ok(true);
+                    }
+                }
+            }
+            if !primary
+                && !key.modifiers.alt
+                && !key.modifiers.shift
+                && !surface_input_focused
+                && !text_input_focused
+                && logical.len() == 1
+                && let Some(ch) = logical.chars().next()
+                && ('1'..='9').contains(&ch)
+                && let Some(ask) = store
+                    .conversation()
+                    .pending_ask_users()
+                    .get_untracked()
+                    .first()
+                && let Some(q) = ask.questions.iter().find(|q| !q.options.is_empty())
+            {
+                let idx = (ch as u8 - b'1') as usize;
+                if let Some(opt) = q.options.get(idx) {
+                    self.toggle_ask_user_option(
+                        window_id,
+                        cx,
+                        &ask.interaction_id,
+                        &q.id,
+                        &opt.value,
+                        q.multi_select,
+                    )?;
+                    return Ok(true);
+                }
+            }
+        }
 
         if !modal_open
             && !surface_input_focused
@@ -3032,6 +3337,21 @@ impl LiliaDesktopApp {
         {
             self.cycle_composer_mode_or_plan(window_id, cx)?;
             return Ok(true);
+        }
+
+        if !modal_open && primary && !key.modifiers.alt && !key.modifiers.shift {
+            let panel = match lower.as_str() {
+                "1" => Some(WorkbenchTab::Diff),
+                "2" => Some(WorkbenchTab::Files),
+                "3" => Some(WorkbenchTab::Terminal),
+                "4" => Some(WorkbenchTab::Subagents),
+                "5" => Some(WorkbenchTab::Browser),
+                _ => None,
+            };
+            if let Some(tab) = panel {
+                self.toggle_right_panel(window_id, cx, tab)?;
+                return Ok(true);
+            }
         }
 
         if !modal_open && primary && !key.modifiers.alt {
@@ -3387,6 +3707,12 @@ impl LiliaDesktopApp {
             self.open_activity_detail(window_id, cx, WorkbenchTab::Files, Some(rel_path.clone()))?;
             return self.select_workspace_file_with_ctx(window_id, cx, None, rel_path);
         }
+        if entry.role() == TimelineRole::Step(StepKind::Search) && focus_id.is_none() {
+            store
+                .tools()
+                .files_sidebar_mode()
+                .set(String::from("search"));
+        }
 
         self.open_activity_detail(window_id, cx, target_tab, focus_id)
     }
@@ -3449,7 +3775,11 @@ impl LiliaDesktopApp {
             let store = session.store;
             let path_str = import_path.to_string_lossy().into_owned();
             store.settings().draft_legacy_db_path().set(path_str);
-            self.select_settings_section(window_id, cx, SettingsSection::DataImport)?;
+            store
+                .settings()
+                .advanced_subtab()
+                .set(String::from("data_import"));
+            self.select_settings_section(window_id, cx, SettingsSection::Advanced)?;
             if import_path.exists() {
                 let _ = self.preview_legacy_import_action(window_id, cx);
             } else {
@@ -3569,6 +3899,20 @@ impl LiliaDesktopApp {
             initial.shell.inspector_width_px = clamped;
             initial.shell.inspector_user_resized = true;
         }
+        if let Some(width_px) = self.layout_prefs.sidebar_width_px {
+            let clamped = (width_px as f32)
+                .clamp(
+                    crate::view::SIDEBAR_MIN_WIDTH_PX,
+                    crate::view::SIDEBAR_MAX_WIDTH_PX,
+                )
+                .round() as u32;
+            initial.shell.sidebar_width_px = clamped;
+            initial.shell.sidebar_user_resized = true;
+        }
+        if let Some(height_px) = self.layout_prefs.right_terminal_dock_height_px {
+            initial.tools.right_terminal_dock_height_px =
+                (height_px as f32).clamp(140.0, 520.0).round() as u32;
+        }
         if !self.layout_prefs.collapsed_project_ids.is_empty() {
             initial.shell.collapsed_project_ids = self
                 .layout_prefs
@@ -3616,14 +3960,19 @@ impl LiliaDesktopApp {
             String::from("recent")
         };
         initial.shell.close_to_tray = self.layout_prefs.close_to_tray;
-        if !active_task_id.is_empty() {
-            if let Some((draft, atts)) = self.task_drafts.get(&active_task_id) {
-                initial.conversation.draft_prompt = draft.clone();
-                initial.conversation.composer_attachments = atts.clone();
-            }
-            if let Some(queue) = self.queued_prompts.get(&active_task_id) {
-                initial.conversation.queued_prompts = queue.clone();
-            }
+        let draft_key = if active_task_id.is_empty() {
+            super::NEW_TASK_DRAFT_KEY
+        } else {
+            active_task_id.as_str()
+        };
+        if let Some((draft, atts)) = self.task_drafts.get(draft_key) {
+            initial.conversation.draft_prompt = draft.clone();
+            initial.conversation.composer_attachments = atts.clone();
+        }
+        if !active_task_id.is_empty()
+            && let Some(queue) = self.queued_prompts.get(&active_task_id)
+        {
+            initial.conversation.queued_prompts = queue.clone();
         }
 
         if !active_task_id.is_empty()
@@ -3998,38 +4347,47 @@ impl LiliaDesktopApp {
         let previous_task_id = store.shell().active_task_id().get_untracked();
         let task_switched = previous_task_id != active_task_id;
         if task_switched {
-            if !previous_task_id.is_empty() {
-                if store
+            let prev_draft_key = if previous_task_id.is_empty() {
+                super::NEW_TASK_DRAFT_KEY.to_owned()
+            } else {
+                previous_task_id.clone()
+            };
+            if !previous_task_id.is_empty()
+                && store
                     .conversation()
                     .editing_user_turn_index()
                     .get_untracked()
                     .is_some()
+            {
+                if let Some((orig_draft, orig_attachments)) =
+                    self.pre_edit_drafts.remove(&previous_task_id)
                 {
-                    if let Some((orig_draft, orig_attachments)) =
-                        self.pre_edit_drafts.remove(&previous_task_id)
-                    {
-                        if orig_draft.is_empty() && orig_attachments.is_empty() {
-                            self.task_drafts.remove(&previous_task_id);
-                        } else {
-                            self.task_drafts
-                                .insert(previous_task_id.clone(), (orig_draft, orig_attachments));
-                        }
-                    }
-                } else {
-                    let prev_draft = store.conversation().draft_prompt().get_untracked();
-                    let prev_attachments =
-                        store.conversation().composer_attachments().get_untracked();
-                    if prev_draft.is_empty() && prev_attachments.is_empty() {
-                        self.task_drafts.remove(&previous_task_id);
+                    if orig_draft.is_empty() && orig_attachments.is_empty() {
+                        self.task_drafts.remove(&prev_draft_key);
                     } else {
                         self.task_drafts
-                            .insert(previous_task_id, (prev_draft, prev_attachments));
+                            .insert(prev_draft_key, (orig_draft, orig_attachments));
                     }
                 }
+            } else {
+                let prev_draft = store.conversation().draft_prompt().get_untracked();
+                let prev_attachments =
+                    store.conversation().composer_attachments().get_untracked();
+                if prev_draft.is_empty() && prev_attachments.is_empty() {
+                    self.task_drafts.remove(&prev_draft_key);
+                } else {
+                    self.task_drafts
+                        .insert(prev_draft_key, (prev_draft, prev_attachments));
+                }
             }
+            let next_draft_key = if active_task_id.is_empty() {
+                super::NEW_TASK_DRAFT_KEY
+            } else {
+                active_task_id
+            };
             let (next_draft, next_attachments) = self
                 .task_drafts
-                .get(active_task_id)
+                .get(next_draft_key)
                 .cloned()
                 .unwrap_or_default();
             if store.conversation().draft_prompt().get_untracked() != next_draft {
@@ -4780,11 +5138,22 @@ impl LiliaDesktopApp {
             return Ok(());
         }
 
-        // Try resolving as a local workspace file path (strip optional `file://` and `#L..` / `:line`).
+        // Try resolving as a local workspace file path (strip optional `file://` and parse `#L..` / `:line[:col]`).
         if let Ok(Some(workspace_root)) = self.active_workspace_root(store)
-            && let Some(rel_path) = resolve_workspace_link_path(&workspace_root, trimmed)
+            && let Some((rel_path, line_opt, col_opt)) =
+                resolve_workspace_link_path(&workspace_root, trimmed)
         {
             self.open_activity_detail(window_id, cx, WorkbenchTab::Files, None)?;
+            if let Some(line) = line_opt {
+                return self.open_workspace_file_at_with_ctx(
+                    window_id,
+                    cx,
+                    context,
+                    &rel_path,
+                    line,
+                    col_opt.unwrap_or(1),
+                );
+            }
             self.select_workspace_file_with_ctx(window_id, cx, context, &rel_path)?;
             return Ok(());
         }
@@ -4799,6 +5168,7 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
         source: &str,
         alt: &str,
     ) -> Result<(), DesktopError> {
@@ -4823,6 +5193,34 @@ impl LiliaDesktopApp {
             self.sync_window_toast(window_id, cx)?;
             return Ok(());
         };
+        let title = if !alt.trim().is_empty() {
+            alt.trim().to_owned()
+        } else {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("图片预览")
+                .to_owned()
+        };
+
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            std::thread::spawn(move || {
+                if let Ok(bytes) = std::fs::read(&path)
+                    && let Ok((width, height, rgba)) = super::turn::decode_image_rgba8_bytes(&bytes)
+                {
+                    dispatch_ctx.dispatch(
+                        ConversationMsg::MarkdownImageLightboxReady {
+                            title,
+                            width,
+                            height,
+                            rgba,
+                        }
+                        .into(),
+                    );
+                }
+            });
+            return Ok(());
+        }
+
         let Ok(bytes) = std::fs::read(&path) else {
             self.show_toast(
                 store,
@@ -4843,20 +5241,23 @@ impl LiliaDesktopApp {
             self.sync_window_toast(window_id, cx)?;
             return Ok(());
         };
+        self.finish_open_markdown_image_lightbox(window_id, cx, title, width, height, &rgba)
+    }
 
+    pub(super) fn finish_open_markdown_image_lightbox(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        title: String,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), DesktopError> {
         let seq = self
             .next_markdown_texture_seq
             .fetch_add(1, Ordering::Relaxed);
         let slot = format!("markdown-image-{seq}");
-        let _ = self.upload_rgba8_to_all_windows(&slot, width, height, &rgba);
-        let title = if !alt.trim().is_empty() {
-            alt.trim().to_owned()
-        } else {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("图片预览")
-                .to_owned()
-        };
+        let _ = self.upload_rgba8_to_all_windows(&slot, width, height, rgba);
 
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
@@ -4910,6 +5311,15 @@ impl LiliaDesktopApp {
             .markdown_lightbox_mermaid()
             .set(source.to_owned());
         store.conversation().markdown_lightbox_open().set(true);
+        let shell = session.shell;
+        let diagram_dialog = session.markdown_diagram_dialog;
+        cx.flush_reactive()?;
+        if let Some(overlay_id) = cx.read(shell, |s| s.overlay)? {
+            let _ = cx.activate_overlay(
+                Entity::<OverlayHost>::from_stable_id(overlay_id),
+                diagram_dialog,
+            );
+        }
         cx.flush_reactive()?;
         Ok(())
     }
@@ -4923,12 +5333,13 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let viewer_id = session.markdown_image_viewer.stable_id();
+        let diagram_id = session.markdown_diagram_dialog.stable_id();
         if let Some(overlay_id) = cx.read(session.shell, |s| s.overlay)? {
             let active = cx
                 .world()
                 .overlay_host(overlay_id)
                 .and_then(|state| state.active);
-            if active == Some(viewer_id) {
+            if active == Some(viewer_id) || active == Some(diagram_id) {
                 let _ = cx.dismiss_overlay(Entity::<OverlayHost>::from_stable_id(overlay_id));
             }
         }
@@ -5076,13 +5487,24 @@ fn strip_file_uri_prefix(raw: &str) -> String {
     }
 }
 
-fn resolve_workspace_link_path(workspace_root: &Path, raw: &str) -> Option<String> {
+fn resolve_workspace_link_path(
+    workspace_root: &Path,
+    raw: &str,
+) -> Option<(String, Option<u32>, Option<u32>)> {
     let without_uri = strip_file_uri_prefix(raw);
-    let without_fragment = without_uri.split('#').next().unwrap_or(&without_uri).trim();
+    let (without_fragment, fragment) = match without_uri.split_once('#') {
+        Some((head, frag)) => (head.trim(), Some(frag.trim())),
+        None => (without_uri.trim(), None),
+    };
     if without_fragment.is_empty() {
         return None;
     }
-    let candidate = strip_trailing_line_col(without_fragment);
+    let (candidate, mut line_col) = split_trailing_line_col(without_fragment);
+    if line_col.0.is_none()
+        && let Some(frag) = fragment
+    {
+        line_col = parse_line_col_fragment(frag);
+    }
     let sandbox = WorkspaceSandbox::new(workspace_root).ok()?;
     let resolved = if Path::new(candidate).is_absolute() {
         let canon = std::fs::canonicalize(candidate).ok()?;
@@ -5096,26 +5518,49 @@ fn resolve_workspace_link_path(workspace_root: &Path, raw: &str) -> Option<Strin
     }
     let rel = resolved.strip_prefix(sandbox.root()).ok()?;
     let rel_str = rel.to_string_lossy().replace('\\', "/");
-    (!rel_str.is_empty()).then_some(rel_str)
+    (!rel_str.is_empty()).then_some((rel_str, line_col.0, line_col.1))
 }
 
-fn strip_trailing_line_col(path: &str) -> &str {
+fn split_trailing_line_col(path: &str) -> (&str, (Option<u32>, Option<u32>)) {
     let mut cur = path;
-    // Strip up to two `:123` numeric suffixes (e.g., `src/main.rs:42:10`).
+    let mut numbers: Vec<u32> = Vec::new();
     for _ in 0..2 {
         if let Some((head, tail)) = cur.rsplit_once(':')
             && !tail.is_empty()
             && tail.chars().all(|c| c.is_ascii_digit())
             && !head.is_empty()
-            // Don't strip a Windows drive letter like `C:`.
             && head.len() > 1
+            && let Ok(num) = tail.parse::<u32>()
+            && num > 0
         {
+            numbers.push(num);
             cur = head;
         } else {
             break;
         }
     }
-    cur
+    match numbers.as_slice() {
+        [col, line] => (cur, (Some(*line), Some(*col))),
+        [line] => (cur, (Some(*line), None)),
+        _ => (cur, (None, None)),
+    }
+}
+
+fn parse_line_col_fragment(fragment: &str) -> (Option<u32>, Option<u32>) {
+    let trimmed = fragment.trim().trim_start_matches(['l', 'L']);
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    // Support `L123`, `L123C4`, `L123-L140` (jump to start line).
+    let head = trimmed.split('-').next().unwrap_or(trimmed);
+    if let Some((line_part, col_part)) = head.split_once(['c', 'C', ':']) {
+        let line = line_part.parse::<u32>().ok().filter(|&n| n > 0);
+        let col = col_part.parse::<u32>().ok().filter(|&n| n > 0);
+        (line, col)
+    } else {
+        let line = head.parse::<u32>().ok().filter(|&n| n > 0);
+        (line, None)
+    }
 }
 
 fn store_mark_resized(store: Store<WorkbenchStore>, clamped: u32) -> bool {

@@ -742,12 +742,18 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
+    app.window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store
+        .settings()
+        .advanced_subtab()
+        .set(String::from("extensions"));
     app.select_settings_section(
         WindowId::PRIMARY,
         document.context_mut(),
-        crate::store::SettingsSection::Extensions,
+        crate::store::SettingsSection::Advanced,
     )
-    .expect("switch to settings extensions section");
+    .expect("switch to settings advanced extensions section");
     app.refresh_runtime(WindowId::PRIMARY, document.context_mut())
         .expect("refresh runtime");
     document.flush(viewport, &mut shaper).expect("layout flush");
@@ -764,7 +770,7 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
                 .settings()
                 .active_settings_section()
                 .get_untracked(),
-            crate::store::SettingsSection::Extensions
+            crate::store::SettingsSection::Advanced
         );
         assert_eq!(
             session
@@ -1452,8 +1458,8 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
     assert!(target_ids.contains(&crate::target_ids::STATUS_PROJECT_OPEN));
     assert!(target_ids.contains(&crate::target_ids::COMPOSER_MODE_MENU));
     assert!(target_ids.contains(&crate::target_ids::COMPOSER_INPUT));
-    // Sidebar section tools (`PROJECT_OPEN`) hide when the section header is not hovered.
-    assert!(!target_ids.contains(&crate::target_ids::PROJECT_OPEN));
+    // Sidebar header "打开项目" tool button stays visible at rest for discoverability.
+    assert!(target_ids.contains(&crate::target_ids::PROJECT_OPEN));
     assert!(!target_ids.contains(&crate::target_ids::TAB_FILES));
     assert!(!target_ids.contains(&crate::target_ids::INSPECTOR));
     assert!(!target_ids.contains(&crate::target_ids::SETTINGS_PROVIDER_SAVE));
@@ -1840,37 +1846,43 @@ fn timeline_projection_classifies_folds_and_toggles_expansion() {
     ];
 
     let collapsed = timeline_entries_from_harness(&messages, Some(&view), &HashSet::new());
-    assert_eq!(collapsed.len(), 5);
+    assert_eq!(collapsed.len(), 6);
     assert_eq!(collapsed[0].role(), TimelineRole::User);
     assert!(collapsed[0].key_node);
 
-    assert_eq!(collapsed[1].role(), TimelineRole::Group);
-    assert_eq!(collapsed[1].title, "已完成 3 个步骤");
+    assert_eq!(collapsed[1].role(), TimelineRole::Step(StepKind::Thinking));
     assert!(!collapsed[1].key_node);
-    assert!(collapsed[1].can_expand);
-    assert!(!collapsed[1].expanded);
-    assert!(collapsed[1].markdown.contains("思考"));
-    assert!(collapsed[1].markdown.contains("读取"));
-    assert!(collapsed[1].markdown.contains("搜索"));
+    assert!(
+        collapsed[1].markdown.contains("先读取配置文件再搜索符号")
+            || collapsed[1].detail.contains("先读取配置文件再搜索符号")
+    );
 
-    assert_eq!(collapsed[2].role(), TimelineRole::Reply);
-    assert_eq!(collapsed[2].markdown, "已完成检查。");
-    assert!(collapsed[2].key_node);
+    assert_eq!(collapsed[2].role(), TimelineRole::Group);
+    assert_eq!(collapsed[2].title, "已完成 2 个步骤");
+    assert!(!collapsed[2].key_node);
+    assert!(collapsed[2].can_expand);
+    assert!(!collapsed[2].expanded);
+    assert!(collapsed[2].markdown.contains("读取"));
+    assert!(collapsed[2].markdown.contains("搜索"));
 
-    assert_eq!(collapsed[3].role(), TimelineRole::Step(StepKind::Error));
-    assert_eq!(collapsed[3].tone(), TimelineTone::Failed);
-    assert!(!collapsed[3].key_node);
+    assert_eq!(collapsed[3].role(), TimelineRole::Reply);
+    assert_eq!(collapsed[3].markdown, "已完成检查。");
+    assert!(collapsed[3].key_node);
 
-    assert_eq!(collapsed[4].role(), TimelineRole::Reply);
+    assert_eq!(collapsed[4].role(), TimelineRole::Step(StepKind::Error));
+    assert_eq!(collapsed[4].tone(), TimelineTone::Failed);
+    assert!(!collapsed[4].key_node);
+
+    assert_eq!(collapsed[5].role(), TimelineRole::Reply);
     assert_eq!(
-        collapsed[4].markdown,
+        collapsed[5].markdown,
         "补充一条仅在 messages 中的后续回复。"
     );
 
     let mut expanded_ids = HashSet::new();
-    expanded_ids.insert(collapsed[1].id.clone());
+    expanded_ids.insert(collapsed[2].id.clone());
     let expanded = timeline_entries_from_harness(&messages, Some(&view), &expanded_ids);
-    assert!(expanded[1].expanded);
+    assert!(expanded[2].expanded);
 
     // Fallback when trajectory is absent or empty.
     let fallback = timeline_entries_from_harness(&messages[..2], None, &HashSet::new());
@@ -2385,9 +2397,9 @@ fn settings_extensions_renders_as_full_center_page_hiding_inspector() {
     app.select_settings_section(
         WindowId::PRIMARY,
         document.context_mut(),
-        crate::store::SettingsSection::Extensions,
+        crate::store::SettingsSection::Advanced,
     )
-    .expect("select settings extensions section");
+    .expect("select settings advanced section");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
     let snapshot = crate::agent_debug::handle_sync_request(
@@ -2587,19 +2599,13 @@ fn whole_app_settings_sections_and_provider_presets() {
     document.flush(viewport, &mut shaper).expect("layout flush");
 
     for (section, expected_label) in [
-        (SettingsSection::Appearance, "外观"),
+        (SettingsSection::Appearance, "外观与通用"),
         (SettingsSection::Providers, "模型服务"),
-        (SettingsSection::Profiles, "自定义配置"),
-        (SettingsSection::Mcp, "MCP 服务"),
-        (SettingsSection::Skills, "技能管理"),
-        (SettingsSection::Hooks, "生命周期钩子"),
-        (SettingsSection::Extensions, "本地扩展"),
-        (SettingsSection::WebSearch, "联网搜索"),
-        (SettingsSection::Memories, "长期记忆"),
-        (SettingsSection::Automations, "定时任务"),
-        (SettingsSection::DataImport, "旧数据导入"),
+        (SettingsSection::Permissions, "权限与安全"),
+        (SettingsSection::Capabilities, "能力与扩展"),
+        (SettingsSection::MemoryAutomations, "记忆与定时任务"),
         (SettingsSection::Remote, "远程控制"),
-        (SettingsSection::Telemetry, "运行概览"),
+        (SettingsSection::Advanced, "高级与开发者"),
     ] {
         app.select_settings_section(WindowId::PRIMARY, document.context_mut(), section)
             .expect("select settings section");
@@ -3993,7 +3999,8 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
 
     let mut initial = populated_sample_store();
     initial.shell.active_tab = crate::store::WorkbenchTab::Settings;
-    initial.settings.active_settings_section = crate::store::SettingsSection::WebSearch;
+    initial.settings.active_settings_section = crate::store::SettingsSection::Capabilities;
+    initial.settings.capabilities_subtab = String::from("web_search");
     initial
         .settings
         .automations
@@ -4112,8 +4119,12 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
     // 2. Automations: stacked TextInput for interval, TextArea for prompt, accessible Switch name
     store
         .settings()
+        .memory_auto_subtab()
+        .set(String::from("automations"));
+    store
+        .settings()
         .active_settings_section()
-        .set(crate::store::SettingsSection::Automations);
+        .set(crate::store::SettingsSection::MemoryAutomations);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
 
@@ -4212,10 +4223,16 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
     );
 
     // 3. MCP & Hooks cards render enable/disable toggle buttons, and MCP form mounts Switch
-    for section in [
-        crate::store::SettingsSection::Mcp,
-        crate::store::SettingsSection::Hooks,
+    for (section, cap_sub, adv_sub) in [
+        (crate::store::SettingsSection::Capabilities, Some("mcp"), None),
+        (crate::store::SettingsSection::Advanced, None, Some("hooks")),
     ] {
+        if let Some(sub) = cap_sub {
+            store.settings().capabilities_subtab().set(sub.to_owned());
+        }
+        if let Some(sub) = adv_sub {
+            store.settings().advanced_subtab().set(sub.to_owned());
+        }
         store.settings().active_settings_section().set(section);
         document.context_mut().flush_reactive().expect("flush");
         document.flush(viewport, &mut shaper).expect("layout");
@@ -4228,7 +4245,7 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
             button_labels.iter().any(|l| l == "停用" || l == "启用"),
             "{section:?} row must render toggle button, got {button_labels:?}"
         );
-        if section == crate::store::SettingsSection::Mcp {
+        if section == crate::store::SettingsSection::Capabilities {
             assert!(
                 !find_entities::<Switch>(document.context(), mounted.roots()).is_empty(),
                 "MCP form must mount Switch for requires_approval"
@@ -4237,10 +4254,16 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
     }
 
     // 4. Profiles & Skills use TextArea for multiline instructions/body
-    for section in [
-        crate::store::SettingsSection::Profiles,
-        crate::store::SettingsSection::Skills,
+    for (section, cap_sub, adv_sub) in [
+        (crate::store::SettingsSection::Advanced, None, Some("profiles")),
+        (crate::store::SettingsSection::Capabilities, Some("skills"), None),
     ] {
+        if let Some(sub) = cap_sub {
+            store.settings().capabilities_subtab().set(sub.to_owned());
+        }
+        if let Some(sub) = adv_sub {
+            store.settings().advanced_subtab().set(sub.to_owned());
+        }
         store.settings().active_settings_section().set(section);
         document.context_mut().flush_reactive().expect("flush");
         document.flush(viewport, &mut shaper).expect("layout");
@@ -4750,8 +4773,8 @@ fn stage3_browser_cleanup_and_localized_copy() {
                 .ok()
         })
         .collect();
-    assert!(input_labels.iter().any(|l| l == "点击目标"));
-    assert!(input_labels.iter().any(|l| l == "输入目标"));
+    assert!(!input_labels.iter().any(|l| l == "点击目标"));
+    assert!(!input_labels.iter().any(|l| l == "输入目标"));
     assert!(!input_labels.iter().any(|l| l.contains("选择器")));
 
     // Settings -> Hooks displays readable Chinese event labels while preserving stored enum key
@@ -4761,8 +4784,12 @@ fn stage3_browser_cleanup_and_localized_copy() {
         .set(crate::store::WorkbenchTab::Settings);
     store
         .settings()
+        .advanced_subtab()
+        .set(String::from("hooks"));
+    store
+        .settings()
         .active_settings_section()
-        .set(crate::store::SettingsSection::Hooks);
+        .set(crate::store::SettingsSection::Advanced);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
     let hook_option_labels: Vec<String> =
@@ -6055,23 +6082,23 @@ fn folded_step_group_preserves_child_bodies_and_inspect_actions_when_expanded() 
     ];
 
     let collapsed = timeline_entries_from_projection_events(&events, &HashSet::new());
-    assert_eq!(collapsed.len(), 1);
-    assert_eq!(collapsed[0].role(), TimelineRole::Group);
-    assert!(!collapsed[0].expanded);
-    assert!(collapsed[0].copy_text().contains("完整的推理过程内容"));
-    assert!(collapsed[0].copy_text().contains("test result: ok"));
+    assert_eq!(collapsed.len(), 2);
+    assert_eq!(collapsed[0].role(), TimelineRole::Step(StepKind::Thinking));
+    assert_eq!(collapsed[1].role(), TimelineRole::Group);
+    assert!(!collapsed[1].expanded);
+    assert!(collapsed[1].copy_text().contains("test result: ok"));
 
     let mut expanded_ids = HashSet::new();
-    expanded_ids.insert(collapsed[0].id.clone());
+    expanded_ids.insert(collapsed[1].id.clone());
     let expanded = timeline_entries_from_projection_events(&events, &expanded_ids);
     assert_eq!(
         expanded.len(),
         4,
-        "expanded group emits header + all 3 child steps"
+        "standalone thinking + expanded group header + 2 child steps"
     );
-    assert_eq!(expanded[0].role(), TimelineRole::Group);
-    assert!(expanded[0].expanded);
-    assert_eq!(expanded[1].markdown, "完整的推理过程内容");
+    assert_eq!(expanded[0].markdown, "完整的推理过程内容");
+    assert_eq!(expanded[1].role(), TimelineRole::Group);
+    assert!(expanded[1].expanded);
     assert_eq!(expanded[2].markdown, "```text\ntest result: ok\n```");
     assert_eq!(
         expanded[2].inspect_target_tab(),
@@ -10307,4 +10334,276 @@ fn p2_parse_unified_diff_rejects_plain_prose_bullets_and_select_task_exits_setti
         store.shell().active_tab().get_untracked(),
         crate::store::WorkbenchTab::Conversation
     );
+}
+
+#[test]
+fn wave1_parity_redesign_slash_commands_thinking_and_draft_preservation() {
+    use crate::composer::{
+        ParsedSlashCommand, parse_slash_command, unrecognized_slash_command,
+    };
+    use crate::timeline::{
+        StepKind, TimelineEntryRow, TimelineRole, TimelineTone, fold_consecutive_steps,
+    };
+
+    assert_eq!(
+        parse_slash_command("/model gpt-4o", &[]),
+        Some(ParsedSlashCommand::Model(String::from("gpt-4o")))
+    );
+    assert_eq!(
+        parse_slash_command("/effort high", &[]),
+        Some(ParsedSlashCommand::Effort(String::from("high")))
+    );
+    assert_eq!(
+        parse_slash_command("/permissions full", &[]),
+        Some(ParsedSlashCommand::Permissions(String::from("full")))
+    );
+    assert_eq!(
+        parse_slash_command("/diff", &[]),
+        Some(ParsedSlashCommand::Diff)
+    );
+    assert_eq!(
+        parse_slash_command("/help", &[]),
+        Some(ParsedSlashCommand::Help)
+    );
+    assert_eq!(
+        unrecognized_slash_command("/unknown_cmd arg", &[]),
+        Some(String::from("unknown_cmd"))
+    );
+    assert_eq!(unrecognized_slash_command("/etc/hosts", &[]), None);
+
+    // StepKind::Thinking must stay standalone and not fold into a group with Read steps
+    let raw_steps = vec![
+        TimelineEntryRow::step(
+            "e-think",
+            StepKind::Thinking,
+            TimelineTone::Settled,
+            "思考过程",
+            "分析问题",
+            "先检查配置文件",
+            false,
+        ),
+        TimelineEntryRow::step(
+            "e-read-1",
+            StepKind::Read,
+            TimelineTone::Settled,
+            "读取文件",
+            "Cargo.toml",
+            "",
+            false,
+        ),
+        TimelineEntryRow::step(
+            "e-read-2",
+            StepKind::Read,
+            TimelineTone::Settled,
+            "读取文件",
+            "src/lib.rs",
+            "",
+            false,
+        ),
+    ];
+    let rows = fold_consecutive_steps(raw_steps, &std::collections::HashSet::new());
+    assert!(
+        matches!(rows.first().map(TimelineEntryRow::role), Some(TimelineRole::Step(StepKind::Thinking))),
+        "Thinking step must stay standalone: {rows:?}"
+    );
+    assert!(
+        matches!(rows.get(1).map(TimelineEntryRow::role), Some(TimelineRole::Group)),
+        "Adjacent Read steps should still group after standalone Thinking"
+    );
+    assert_eq!(
+        TimelineEntryRow::step("r1", StepKind::Read, TimelineTone::Settled, "读取", "a.rs", "", false)
+            .inspect_target_tab(),
+        Some(crate::store::WorkbenchTab::Files)
+    );
+
+    // Unsaved new-task draft is preserved across select_task and delete back to empty state
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(9201).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+
+    let store = app.window_session(WindowId::PRIMARY).expect("session").store;
+    assert!(store.shell().active_task_id().get_untracked().is_empty());
+    store
+        .conversation()
+        .draft_prompt()
+        .set(String::from("Unsaved new task prompt"));
+    let task = app
+        .harness_read()
+        .create_task(None, "Existing Task")
+        .expect("task");
+    app.select_task(WindowId::PRIMARY, document.context_mut(), task.id.as_str())
+        .expect("select existing task");
+    assert_eq!(store.conversation().draft_prompt().get_untracked(), "");
+    app.delete_task(WindowId::PRIMARY, document.context_mut(), task.id.as_str())
+        .expect("delete task returns to empty draft state");
+    assert!(store.shell().active_task_id().get_untracked().is_empty());
+    assert_eq!(
+        store.conversation().draft_prompt().get_untracked(),
+        "Unsaved new task prompt"
+    );
+}
+
+#[test]
+fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_browser_tags() {
+    use nana_ui::runtime::{Chip, Entity, SidebarRow, SidebarRowTone, SplitPane, Text};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let task = runtime.create_task(None, "Attention Task").expect("task");
+
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(9202).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+
+    let session = app.window_session(WindowId::PRIMARY).expect("session");
+    let store = session.store;
+    app.select_task(WindowId::PRIMARY, document.context_mut(), task.id.as_str())
+        .expect("select task");
+    app.toggle_right_panel(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        crate::store::WorkbenchTab::Diff,
+    )
+    .expect("open diff inspector");
+    store.tools().right_terminal_dock_open().set(true);
+    store.tools().right_terminal_dock_height_px().set(380);
+    store.shell().sidebar_width_px().set(290);
+    store.shell().sidebar_user_resized().set(true);
+    document.context_mut().flush_reactive().expect("flush");
+
+    let dock_node = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .targets
+        .mounted_node_id(
+            document.context().world(),
+            crate::target_ids::INSPECTOR_TERMINAL_DOCK_SPLIT,
+        )
+        .expect("terminal dock split target must be mounted");
+    let dock_size = document
+        .context()
+        .read(Entity::<SplitPane>::from_stable_id(dock_node), |s| {
+            s.model.size()
+        })
+        .expect("read SplitPane model size");
+    assert_eq!(dock_size, 380.0);
+
+    // MCP elicitation on the active task must elevate the sidebar task row to Warning tone.
+    store
+        .settings()
+        .mcp_elicitations()
+        .set(vec![crate::store::McpElicitationRow {
+            key: String::from("mcp-1"),
+            server_name: String::from("demo"),
+            request_id_json: String::from("1"),
+            message: String::from("Confirm"),
+            schema_preview: String::from("{}"),
+            fields: Vec::new(),
+            target_task_id: task.id.as_str().to_owned(),
+            received_at_ms: 1,
+        }]);
+    document.context_mut().flush_reactive().expect("flush");
+    let mounted_roots = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .mounted
+        .roots()
+        .to_vec();
+    let attention_row_tone = find_entities::<SidebarRow>(document.context(), &mounted_roots)
+        .into_iter()
+        .find_map(|(_, e)| {
+            document
+                .context()
+                .read(e, |row| {
+                    (row.label.as_ref() == "Attention Task").then_some(row.tone)
+                })
+                .ok()
+                .flatten()
+        })
+        .expect("Attention Task SidebarRow");
+    assert_eq!(attention_row_tone, SidebarRowTone::Warning);
+
+    // Browser target chips render as read-only Tag badges rather than orphaned clickable Chip controls.
+    store.tools().right_terminal_dock_open().set(false);
+    store
+        .shell()
+        .active_right_panel()
+        .set(crate::store::WorkbenchTab::Browser);
+    store
+        .tools()
+        .active_browser_tab_key()
+        .set(String::from("p:t:tab-1"));
+    store.tools().browser_tabs().set(vec![crate::store::BrowserTabRow {
+        key: String::from("p:t:tab-1"),
+        project_id: String::from("p"),
+        task_id: String::from("t"),
+        tab_id: String::from("tab-1"),
+        control_label: String::from("Agent"),
+        is_human_control: false,
+        title: String::from("Demo"),
+        safe_url: String::from("https://example.org"),
+        lifecycle: 1,
+        page_version: 1,
+        target_count: 1,
+        targets: vec![crate::store::BrowserTargetRow {
+            id: String::from("btn-submit"),
+            role: String::from("button"),
+            label: String::from("Submit"),
+        }],
+        screenshot_artifact: String::new(),
+    }]);
+    document.context_mut().flush_reactive().expect("flush");
+    let chip_node = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .targets
+        .mounted_node_id(
+            document.context().world(),
+            &crate::target_ids::browser_target_chip_id("btn-submit"),
+        )
+        .expect("browser target tag mounted");
+    let chip_texts: Vec<String> = find_entities::<Text>(document.context(), &[chip_node])
+        .into_iter()
+        .filter_map(|(_, te)| document.context().read(te, |t| t.value.clone()).ok())
+        .collect();
+    assert!(
+        chip_texts.iter().any(|txt| txt.contains("Submit")),
+        "expected readonly browser target tag containing Submit, got {chip_texts:?}"
+    );
+    assert!(
+        document
+            .context()
+            .read(Entity::<Chip>::from_stable_id(chip_node), |_| ())
+            .is_err()
+    );
+
+    // Layout prefs persistence & restore across reopen
+    app.persist_workspace_layout_prefs_sync(WindowId::PRIMARY);
+    let saved = crate::app::read_workspace_layout_prefs_from_home(home.path());
+    assert_eq!(saved.right_terminal_dock_height_px, Some(380));
+    assert_eq!(saved.sidebar_width_px, Some(290));
+    drop(app);
+
+    let runtime2 =
+        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    let mut app2 = LiliaDesktopApp::from_harness(runtime2).expect("app2");
+    let doc_id2 = DocumentId::new(9203).expect("doc id2");
+    let mut document2 = RuntimeDocument::new(doc_id2);
+    app2.mount_window(WindowId::PRIMARY, document2.context_mut(), doc_id2)
+        .expect("mount2");
+    let store2 = app2.window_session(WindowId::PRIMARY).expect("session2").store;
+    assert_eq!(
+        store2
+            .tools()
+            .right_terminal_dock_height_px()
+            .get_untracked(),
+        380
+    );
+    assert_eq!(store2.shell().sidebar_width_px().get_untracked(), 290);
 }

@@ -9,9 +9,10 @@ use nana_ui::runtime::view::{
     status_badge, use_context, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, FocusWithinChanged, IconButton, IconGlyph,
-    JustifySpec, LengthSpec, MarkdownBlock, NativeMarkdown, NodeStyle, PointerHoverChanged,
-    PositionSpec, RichTextEvent, SemanticColorRole, Stack, StatusTone, Text,
+    Activate, AlignSpec, Button, ControlSize, DiffLayout, DiffReviewActions, DiffView,
+    FocusWithinChanged, IconButton, IconGlyph, JustifySpec, LengthSpec, MarkdownBlock,
+    NativeMarkdown, NodeStyle, PointerHoverChanged, PositionSpec, RichTextEvent, ScrollAxes,
+    ScrollView, SemanticColorRole, Stack, StatusTone, Text,
 };
 use nana_ui::theme::{
     BorderWidth, HAIRLINE, RadiusTier, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken,
@@ -594,35 +595,43 @@ where
                         let src = source_settled();
                         let blocks = settled_blocks_fn(&src);
                         let prefix_len = blocks.len().saturating_sub(1);
-                        let prefix_blocks = blocks[..prefix_len].to_vec();
                         let imgs = wb
                             .map(|w| w.conversation().inline_markdown_images().get())
                             .unwrap_or_default();
-                        (prefix_blocks, imgs)
+                        (prefix_len, imgs)
                     },
-                    move |(prefix_blocks, imgs)| {
-                        if prefix_blocks.is_empty() {
-                            return widget(Stack::column(0.0)).into_any();
+                    {
+                        let settled_blocks_render = cached_settled.clone();
+                        let source_settled_render = source_with_code.clone();
+                        move |(prefix_len, imgs): &(usize, std::collections::BTreeMap<String, (String, u32, u32)>)| {
+                            let prefix_len: usize = *prefix_len;
+                            if prefix_len == 0 {
+                                return widget(Stack::column(0.0)).into_any();
+                            }
+                            let src = source_settled_render();
+                            let blocks = settled_blocks_render(&src);
+                            let safe_len = prefix_len.min(blocks.len());
+                            let prefix_blocks = &blocks[..safe_len];
+                            let children = render_markdown_block_list(
+                                prefix_blocks,
+                                &settled_style,
+                                imgs,
+                                &settled_scope,
+                            );
+                            let is_shrink = settled_style.layout.width == Some(LengthSpec::Shrink);
+                            let col = if is_shrink {
+                                Stack::column(0.0)
+                                    .gap_step(SpacingStep::Sm)
+                                    .width(LengthSpec::Shrink)
+                                    .min_width(LengthSpec::Px(0.0))
+                            } else {
+                                Stack::column(0.0)
+                                    .gap_step(SpacingStep::Sm)
+                                    .width(LengthSpec::Fill)
+                                    .min_width(LengthSpec::Px(0.0))
+                            };
+                            widget(col).children(children).into_any()
                         }
-                        let children = render_markdown_block_list(
-                            prefix_blocks,
-                            &settled_style,
-                            imgs,
-                            &settled_scope,
-                        );
-                        let is_shrink = settled_style.layout.width == Some(LengthSpec::Shrink);
-                        let col = if is_shrink {
-                            Stack::column(0.0)
-                                .gap_step(SpacingStep::Sm)
-                                .width(LengthSpec::Shrink)
-                                .min_width(LengthSpec::Px(0.0))
-                        } else {
-                            Stack::column(0.0)
-                                .gap_step(SpacingStep::Sm)
-                                .width(LengthSpec::Fill)
-                                .min_width(LengthSpec::Px(0.0))
-                        };
-                        widget(col).children(children).into_any()
                     },
                 );
 
@@ -845,9 +854,12 @@ where
                     )
                     .on_cx(move |_, _: &Activate, _cx| {
                         if let Some(d) = &dispatcher {
+                            d.dispatch(SettingsMsg::SetMemoryAutoSubtab("memories").into());
                             d.dispatch(
-                                SettingsMsg::SelectSettingsSection(SettingsSection::Memories)
-                                    .into(),
+                                SettingsMsg::SelectSettingsSection(
+                                    SettingsSection::MemoryAutomations,
+                                )
+                                .into(),
                             );
                         }
                     })
@@ -1081,7 +1093,16 @@ where
                 inspect_target_tab(role).is_some()
             })
             .bind(move |button| {
-                let opacity = if reveal.shown() { 1.0 } else { 0.0 };
+                let role = TimelineRole::from_parts(&row.role_kind().get(), &row.step_kind().get());
+                let keep_visible = matches!(
+                    role,
+                    TimelineRole::Step(StepKind::Edit | StepKind::FileChange | StepKind::Read)
+                );
+                let opacity = if keep_visible || reveal.shown() {
+                    1.0
+                } else {
+                    0.0
+                };
                 button.style.layout_mut().opacity = Some(opacity);
             })
             .on_cx(move |_, _: &Activate, cx| {
@@ -1133,6 +1154,48 @@ where
     )
     .children((title_and_preview, retry, inspect, copy));
 
+    let is_edit_step = matches!(
+        initial_role,
+        TimelineRole::Step(StepKind::Edit | StepKind::FileChange)
+    );
+    let body_view = if is_edit_step {
+        let md_for_diff = row;
+        let inline_hunks = move || {
+            let md = md_for_diff.markdown().get();
+            crate::app::turn::parse_unified_diff_to_hunks(&md)
+        };
+        dynamic(
+            move || !inline_hunks().is_empty(),
+            move |&has_diff| {
+                if has_diff {
+                    let hunks = inline_hunks();
+                    widget(
+                        ScrollView::new(ScrollAxes::Vertical)
+                            .label("文件修改预览")
+                            .with_layout(|layout| {
+                                layout.width = Some(LengthSpec::Fill);
+                                layout.min_width = Some(LengthSpec::Px(0.0));
+                                layout.min_height = Some(LengthSpec::Px(0.0));
+                                layout.max_height = Some(LengthSpec::Px(220.0));
+                                layout.allow_shrink = true;
+                            }),
+                    )
+                    .children(widget(
+                        DiffView::new(hunks)
+                            .review_actions(DiffReviewActions::None)
+                            .layout(DiffLayout::Unified),
+                    ))
+                    .into_any()
+                } else {
+                    markdown_view(row, initial_role).into_any()
+                }
+            },
+        )
+        .into_any()
+    } else {
+        markdown_view(row, initial_role).into_any()
+    };
+
     let detail = widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Xxs)
@@ -1162,7 +1225,7 @@ where
                 .into_any()
             },
         ),
-        markdown_view(row, initial_role),
+        body_view,
     ));
 
     reveal
@@ -1301,6 +1364,21 @@ where
         restore_target,
     );
 
+    let wb = use_context::<Store<WorkbenchStore>>();
+    let id_for_last = row.id().get_untracked();
+    let role_for_last = row.role_kind().get_untracked();
+    let is_last_reply_row = move || {
+        role_for_last == "reply"
+            && wb.is_some_and(|w| {
+                w.conversation().timeline_entries().with(|rows| {
+                    rows.iter()
+                        .rev()
+                        .find(|r| r.role_kind == "reply")
+                        .is_some_and(|r| r.id == id_for_last)
+                })
+            })
+    };
+
     let mut bar = Stack::row(0.0)
         .gap_step(SpacingRole::IconTools)
         .align(AlignSpec::Center);
@@ -1317,7 +1395,11 @@ where
                 || can_restore_checkpoint()
         })
         .bind(move |bar| {
-            let opacity = if reveal.shown() { 1.0 } else { 0.0 };
+            let opacity = if is_last_reply_row() || reveal.shown() {
+                1.0
+            } else {
+                0.0
+            };
             bar.layout_mut().opacity = Some(opacity);
         })
         .children((
