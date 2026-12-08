@@ -9,15 +9,16 @@ use nana_ui::runtime::view::{
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Checkbox, ControlSize, DiffEvent,
     DiffHunk, DiffLayout, DiffLine, DiffReviewActions, DiffView, IconButton, LengthSpec, ListItem,
-    ListItemRole, NodeStyle, PathText, PointerEventsSpec, PopoverPlacement, ScrollAxes, ScrollView,
-    SegmentedOptionChosen, Select, SelectChanged, SelectOption, SemanticColorRole, SplitPane,
-    SplitPaneModel, Stack, StatusTone, Text, TextArea, TextSubmitted, ToggleChanged, Toolbar,
+    ListItemRole, NodeStyle, PathText, PointerEventsSpec, PopoverAlignment, PopoverPlacement,
+    ScrollAxes, ScrollView, SegmentedOptionChosen, Select, SelectChanged, SelectOption,
+    SemanticColorRole, SplitPane, SplitPaneModel, Stack, StatusTone, Text, TextArea, TextSubmitted,
+    ToggleChanged, Toolbar,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 use nana_ui::{ButtonKind, SplitAxis};
 
 use crate::messages::{CodingMsg, DesktopMessage, PendingConfirmAction, ShellMsg};
-use crate::panels::surface_item_card;
+use crate::panels::{PANEL_INSET_X, surface_item_card};
 use crate::store::{
     DiffFileRow, DiffHunkRow, GitBranchDetailRowStoreFields, GitConflictEntryRowStoreFields,
     GitLogEntryRowStoreFields, GitRemoteBranchRowStoreFields, GitStashEntryRowStoreFields,
@@ -139,9 +140,9 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
 
     let mut top_toolbar = Toolbar::new().label("代码变更工具栏").chrome(false);
     top_toolbar.style.layout_mut().theme.padding_left =
-        Some(ThemeToken::Space(SpacingStep::Xxxl).into());
+        Some(ThemeToken::Space(PANEL_INSET_X).into());
     top_toolbar.style.layout_mut().theme.padding_right =
-        Some(ThemeToken::Space(SpacingStep::Xxxl).into());
+        Some(ThemeToken::Space(PANEL_INSET_X).into());
     let toolbar = widget(top_toolbar).children((
         branch_control,
         widget(Stack::spacer()),
@@ -184,7 +185,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 bind_target(
                     widget(
                         Button::new("← 代码变更")
-                            .kind(ButtonKind::Subtle)
+                            .kind(ButtonKind::Ghost)
                             .size(ControlSize::Small),
                     )
                     .on_cx(|_, _: &Activate, cx| {
@@ -202,9 +203,10 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 bind_target(
                     widget(
                         ActionMenu::new()
-                            .trigger_tool(tabler::GIT_PULL_REQUEST, "Git 工具", ButtonKind::Subtle)
+                            .trigger_tool(tabler::GIT_PULL_REQUEST, "Git 工具", ButtonKind::Ghost)
                             .accessible_name("Git 工具与视图菜单")
-                            .placement(PopoverPlacement::Bottom),
+                            .placement(PopoverPlacement::Bottom)
+                            .alignment(PopoverAlignment::End),
                     )
                     .children((
                         bind_target(
@@ -334,6 +336,14 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
             },
         ),
+        bind_target(
+            widget(IconButton::tool(tabler::REFRESH, "刷新变更"))
+                .disabled(move || store.shell().active_project_id().get().is_empty())
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(CodingMsg::RefreshDiff));
+                }),
+            target_ids::DIFF_REFRESH,
+        ),
     ));
 
     let new_branch_bar = when(
@@ -343,7 +353,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 Stack::bar(0.0)
                     .gap_step(SpacingStep::Sm)
                     .align(AlignSpec::Center)
-                    .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
+                    .padding_step(PANEL_INSET_X, SpacingStep::Sm)
                     .surface(SemanticColorRole::Subtle)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -437,8 +447,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             .gap_step(SpacingStep::Xs)
                             .align(AlignSpec::Center)
                             .width(LengthSpec::Fill)
-                            .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
-                            .surface(SemanticColorRole::Subtle)
+                            .padding_step(PANEL_INSET_X, SpacingStep::Sm)
                             .min_width(LengthSpec::Px(0.0));
                         return widget(compact_row)
                             .children((
@@ -472,7 +481,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                 bind_target(
                                     widget(
                                         IconButton::new(tabler::SPARKLES, "AI 生成提交信息")
-                                            .kind(ButtonKind::Subtle)
+                                            .kind(ButtonKind::Ghost)
                                             .size(ControlSize::Small)
                                             .with_tooltip("AI 生成提交信息"),
                                     )
@@ -492,7 +501,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                             tabler::ARROWS_MAXIMIZE,
                                             "展开多行提交说明",
                                         )
-                                        .kind(ButtonKind::Subtle)
+                                        .kind(ButtonKind::Ghost)
                                         .size(ControlSize::Small)
                                         .with_tooltip("展开多行说明与修订选项"),
                                     )
@@ -548,8 +557,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     widget(
                         Stack::column(0.0)
                             .gap_step(SpacingStep::Xs)
-                            .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
-                            .surface(SemanticColorRole::Subtle)
+                            .padding_step(PANEL_INSET_X, SpacingStep::Sm)
                             .min_width(LengthSpec::Px(0.0)),
                     )
                     .children((
@@ -578,7 +586,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             bind_target(
                                 widget(
                                     IconButton::new(tabler::ARROWS_MINIMIZE, "收起提交栏")
-                                        .kind(ButtonKind::Subtle)
+                                        .kind(ButtonKind::Ghost)
                                         .size(ControlSize::Small)
                                         .with_tooltip("收起为单行提交栏"),
                                 )
@@ -688,7 +696,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
             ));
             widget(
                 Stack::row(0.0)
-                    .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
+                    .padding_step(PANEL_INSET_X, SpacingStep::Sm)
                     .min_width(LengthSpec::Px(0.0)),
             )
             .children(
@@ -761,7 +769,7 @@ fn build_git_log_view(store: Store<WorkbenchStore>) -> impl IntoView {
         Stack::bar(0.0)
             .gap_step(SpacingStep::Sm)
             .align(AlignSpec::Center)
-            .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
+            .padding_step(PANEL_INSET_X, SpacingStep::Sm)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -774,7 +782,7 @@ fn build_git_log_view(store: Store<WorkbenchStore>) -> impl IntoView {
         widget(Stack::spacer()),
         widget(
             Button::new("刷新")
-                .kind(ButtonKind::Subtle)
+                .kind(ButtonKind::Ghost)
                 .size(ControlSize::Small)
                 .icon(tabler::REFRESH),
         )
@@ -788,7 +796,7 @@ fn build_git_log_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let list_body = widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Sm)
-            .padding_step(SpacingStep::Xxxl, SpacingStep::Md)
+            .padding_step(PANEL_INSET_X, SpacingStep::Md)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -942,7 +950,7 @@ fn build_git_stashes_view(store: Store<WorkbenchStore>) -> impl IntoView {
         Stack::bar(0.0)
             .gap_step(SpacingStep::Sm)
             .align(AlignSpec::Center)
-            .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
+            .padding_step(PANEL_INSET_X, SpacingStep::Sm)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -967,7 +975,7 @@ fn build_git_stashes_view(store: Store<WorkbenchStore>) -> impl IntoView {
         }),
         widget(
             Button::new("刷新")
-                .kind(ButtonKind::Subtle)
+                .kind(ButtonKind::Ghost)
                 .size(ControlSize::Small)
                 .icon(tabler::REFRESH),
         )
@@ -981,7 +989,7 @@ fn build_git_stashes_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let list_body = widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Sm)
-            .padding_step(SpacingStep::Xxxl, SpacingStep::Md)
+            .padding_step(PANEL_INSET_X, SpacingStep::Md)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -1173,7 +1181,7 @@ fn build_git_worktrees_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let add_form = widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Xs)
-            .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
+            .padding_step(PANEL_INSET_X, SpacingStep::Sm)
             .surface(SemanticColorRole::Subtle)
             .min_width(LengthSpec::Px(0.0)),
     )
@@ -1194,7 +1202,7 @@ fn build_git_worktrees_view(store: Store<WorkbenchStore>) -> impl IntoView {
             widget(Stack::spacer()),
             widget(
                 Button::new("刷新")
-                    .kind(ButtonKind::Subtle)
+                    .kind(ButtonKind::Ghost)
                     .size(ControlSize::Small)
                     .icon(tabler::REFRESH),
             )
@@ -1320,7 +1328,7 @@ fn build_git_worktrees_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let list_body = widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Sm)
-            .padding_step(SpacingStep::Xxxl, SpacingStep::Md)
+            .padding_step(PANEL_INSET_X, SpacingStep::Md)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -1446,108 +1454,87 @@ fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let tools = store.tools();
     let header = widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Xxs)
-            .padding_step(SpacingStep::Lg, SpacingStep::Xs)
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Xs)
+            .padding_step(PANEL_INSET_X, SpacingStep::Xs)
+            .align(AlignSpec::Center)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
         widget(
-            Stack::bar(0.0)
-                .gap_step(SpacingStep::Xs)
-                .align(AlignSpec::Center)
-                .min_width(LengthSpec::Px(0.0)),
-        )
-        .children((
-            widget(
-                Text::new("变更文件")
-                    .role(TypeRole::Hint)
-                    .weight(TextWeight::Semibold)
-                    .color(SemanticColorRole::Muted),
-            ),
-            widget(Stack::spacer()),
-            when(
-                move || !shell.activity_focus_id().get().is_empty(),
-                || {
-                    bind_target(
-                        widget(
-                            Button::new("全部")
-                                .kind(ButtonKind::Text)
-                                .size(ControlSize::Small),
-                        )
-                        .on_cx(|_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                ShellMsg::OpenActivityDetail {
-                                    tab: WorkbenchTab::Diff,
-                                    focus_id: None,
-                                },
-                            ));
-                        }),
-                        target_ids::DIFF_FOCUS_CLEAR,
-                    )
-                },
-            ),
-        )),
+            Text::new("变更文件")
+                .role(TypeRole::Hint)
+                .weight(TextWeight::Semibold)
+                .color(SemanticColorRole::Muted),
+        ),
+        widget(Stack::spacer()),
         when(
-            move || !tools.git_entries().is_empty(),
-            move || {
-                widget(
-                    Stack::bar(0.0)
-                        .gap_step(SpacingRole::Buttons)
-                        .wrap(true)
-                        .align(AlignSpec::Center)
-                        .min_width(LengthSpec::Px(0.0)),
+            move || !shell.activity_focus_id().get().is_empty(),
+            || {
+                bind_target(
+                    widget(
+                        Button::new("全部")
+                            .kind(ButtonKind::Text)
+                            .size(ControlSize::Small),
+                    )
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ShellMsg::OpenActivityDetail {
+                                tab: WorkbenchTab::Diff,
+                                focus_id: None,
+                            },
+                        ));
+                    }),
+                    target_ids::DIFF_FOCUS_CLEAR,
                 )
-                .children((
-                    when(
-                        move || {
-                            tools
-                                .git_entries()
-                                .get()
-                                .iter()
-                                .any(|e| e.bucket != "Staged")
-                        },
-                        || {
-                            bind_target(
-                                widget(
-                                    Button::new("全部暂存")
-                                        .kind(ButtonKind::Subtle)
-                                        .size(ControlSize::Small),
-                                )
-                                .on_cx(|_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        CodingMsg::GitStageAll,
-                                    ));
-                                }),
-                                target_ids::DIFF_STAGE_ALL,
-                            )
-                        },
-                    ),
-                    when(
-                        move || {
-                            tools
-                                .git_entries()
-                                .get()
-                                .iter()
-                                .any(|e| e.bucket == "Staged")
-                        },
-                        || {
-                            bind_target(
-                                widget(
-                                    Button::new("全部取消暂存")
-                                        .kind(ButtonKind::Subtle)
-                                        .size(ControlSize::Small),
-                                )
-                                .on_cx(|_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        CodingMsg::GitUnstageAll,
-                                    ));
-                                }),
-                                target_ids::DIFF_UNSTAGE_ALL,
-                            )
-                        },
-                    ),
-                ))
+            },
+        ),
+        when(
+            move || {
+                tools
+                    .git_entries()
+                    .get()
+                    .iter()
+                    .any(|e| e.bucket != "Staged")
+            },
+            || {
+                bind_target(
+                    widget(
+                        Button::new("全部暂存")
+                            .kind(ButtonKind::Subtle)
+                            .size(ControlSize::Small),
+                    )
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            CodingMsg::GitStageAll,
+                        ));
+                    }),
+                    target_ids::DIFF_STAGE_ALL,
+                )
+            },
+        ),
+        when(
+            move || {
+                tools
+                    .git_entries()
+                    .get()
+                    .iter()
+                    .any(|e| e.bucket == "Staged")
+            },
+            || {
+                bind_target(
+                    widget(
+                        Button::new("全部取消暂存")
+                            .kind(ButtonKind::Subtle)
+                            .size(ControlSize::Small),
+                    )
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            CodingMsg::GitUnstageAll,
+                        ));
+                    }),
+                    target_ids::DIFF_UNSTAGE_ALL,
+                )
             },
         ),
     ));
@@ -1689,7 +1676,7 @@ fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoView {
     let list_body = widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Xxs)
-            .padding_step(SpacingStep::Md, SpacingStep::Sm)
+            .padding_step(PANEL_INSET_X, SpacingStep::Sm)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -1922,7 +1909,7 @@ fn build_diff_detail_pane(store: Store<WorkbenchStore>) -> impl IntoView {
 
             let Some(file) = target else {
                 return empty_state("未找到聚焦文件的差异")
-                    .message(Some(Arc::from("请在左侧文件列表选择其他变更文件。")))
+                    .message(Some(Arc::from("请选择其他变更文件查看差异。")))
                     .compact(true)
                     .into_any();
             };
@@ -1935,7 +1922,7 @@ fn build_diff_detail_pane(store: Store<WorkbenchStore>) -> impl IntoView {
     widget(
         Stack::fill_column(0.0)
             .gap_step(SpacingStep::Md)
-            .padding_step(SpacingStep::Xxxl, SpacingStep::Lg)
+            .padding_step(PANEL_INSET_X, SpacingStep::Lg)
             .min_width(LengthSpec::Px(0.0))
             .min_height(LengthSpec::Px(0.0)),
     )
@@ -2036,9 +2023,11 @@ fn build_diff_detail_header(
                     }),
                 target_ids::DIFF_DETAIL_OPEN_FILE,
             ),
-            status_badge(badge_text)
-                .tone(StatusTone::Neutral)
-                .compact(true),
+            widget(
+                Text::new(badge_text.as_ref())
+                    .role(TypeRole::Hint)
+                    .color(SemanticColorRole::Muted),
+            ),
         )),
         if view_staged {
             bind_target(
@@ -2075,7 +2064,7 @@ fn build_diff_detail_header(
                     bind_target(
                         widget(
                             Button::new("放弃文件")
-                                .kind(ButtonKind::Subtle)
+                                .kind(ButtonKind::Ghost)
                                 .size(ControlSize::Small),
                         )
                         .on_cx(move |_, _: &Activate, cx| {
@@ -2380,7 +2369,7 @@ fn build_git_branches_view(store: Store<WorkbenchStore>) -> impl IntoView {
         Stack::bar(0.0)
             .gap_step(SpacingStep::Sm)
             .align(AlignSpec::Center)
-            .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
+            .padding_step(PANEL_INSET_X, SpacingStep::Sm)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -2393,7 +2382,7 @@ fn build_git_branches_view(store: Store<WorkbenchStore>) -> impl IntoView {
         widget(Stack::spacer()),
         widget(
             Button::new("刷新")
-                .kind(ButtonKind::Subtle)
+                .kind(ButtonKind::Ghost)
                 .size(ControlSize::Small)
                 .icon(tabler::REFRESH),
         )
@@ -2405,7 +2394,7 @@ fn build_git_branches_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let body = widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Md)
-            .padding_step(SpacingStep::Xxxl, SpacingStep::Md)
+            .padding_step(PANEL_INSET_X, SpacingStep::Md)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((

@@ -1,17 +1,13 @@
-use std::sync::Arc;
-
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
-use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, chord, empty_state, kbd, when, widget,
-};
+use nana_ui::runtime::view::{IntoView, Store, StoreList, StorePath, when, widget};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, JustifySpec, LengthSpec, SemanticColorRole, Stack,
-    Text,
+    Activate, AlignSpec, Button, ControlSize, IconGlyph, JustifySpec, LengthSpec,
+    SemanticColorRole, Stack, Text,
 };
-use nana_ui::theme::{SpacingStep, TypeRole};
+use nana_ui::theme::{RadiusTier, SpacingStep, TextWeight, TypeRole};
 
-use crate::messages::{DesktopMessage, SettingsMsg, ShellMsg};
+use crate::messages::{DesktopMessage, SettingsMsg};
 use crate::store::{
     ConversationStoreStoreFields, DetectedEnvProviderRowStoreFields, SettingsSection,
     SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
@@ -26,54 +22,75 @@ pub(super) fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoVie
     let conv = store.conversation();
     let settings = store.settings();
 
-    let welcome_state = empty_state(move || {
+    let badge_disc = widget(
+        Stack::row(0.0)
+            .align(AlignSpec::Center)
+            .justify(JustifySpec::Center)
+            .surface(SemanticColorRole::AccentSoft)
+            .radius(RadiusTier::Full)
+            .with_layout(|layout| {
+                layout.width = Some(LengthSpec::Px(36.0));
+                layout.height = Some(LengthSpec::Px(36.0));
+                layout.min_width = Some(LengthSpec::Px(36.0));
+                layout.min_height = Some(LengthSpec::Px(36.0));
+                layout.flex_grow = Some(0.0);
+                layout.flex_shrink = Some(0.0);
+            }),
+    )
+    .children(widget(
+        IconGlyph::new(tabler::SPARKLES)
+            .size_role(TypeRole::Title)
+            .role(SemanticColorRole::AccentOnSoft)
+            .decorative(),
+    ));
+
+    let heading_title = widget(
+        Text::new("")
+            .role(TypeRole::Display)
+            .weight(TextWeight::Semibold)
+            .color(SemanticColorRole::Text),
+    )
+    .value(move || {
         if let Some(project) = active_project_name(store) {
-            Arc::<str>::from(format!("在 {project} 中开始新任务"))
+            format!("在 {project} 中开始新任务")
         } else {
-            Arc::<str>::from("今天想推进什么任务？")
-        }
-    })
-    .message(move || {
-        let active_profile = conv.active_profile_name().get();
-        let mode = if active_profile.is_empty() {
-            format!("{}模式", mode_label_zh(&conv.active_mode().get()))
-        } else {
-            format!("配置 {active_profile}")
-        };
-        if !shell.providers_initialized().get() {
-            Some(Arc::<str>::from(format!("{mode} · 正在初始化模型服务...")))
-        } else if !settings.provider_ready().get() {
-            Some(Arc::<str>::from(format!(
-                "{mode} · 请先配置模型服务后即可开始对话"
-            )))
-        } else if active_project_name(store).is_none() {
-            Some(Arc::<str>::from(format!(
-                "{mode} · 当前为无项目通用对话，也可随时打开本地项目文件夹"
-            )))
-        } else {
-            Some(Arc::<str>::from(format!(
-                "{mode} · 可直接输入需求，或使用下方快捷方式"
-            )))
+            String::from("今天想推进什么任务？")
         }
     });
 
-    let open_project_btn = when(
-        move || active_project_name(store).is_none(),
+    let heading_subtitle = when(
+        move || !shell.providers_initialized().get() || !settings.provider_ready().get(),
         move || {
-            bind_target(
-                widget(
-                    Button::new("打开项目文件夹")
-                        .kind(ButtonKind::Subtle)
-                        .size(ControlSize::Small)
-                        .icon(tabler::FOLDER_PLUS),
-                )
-                .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(DesktopMessage::from(ShellMsg::PickProjectFolder));
-                }),
-                target_ids::WELCOME_OPEN_PROJECT,
+            widget(
+                Text::new("")
+                    .role(TypeRole::Body)
+                    .color(SemanticColorRole::Muted)
+                    .max_width(LengthSpec::Px(440.0)),
             )
+            .value(move || {
+                let active_profile = conv.active_profile_name().get();
+                let mode = if active_profile.is_empty() {
+                    format!("{}模式", mode_label_zh(&conv.active_mode().get()))
+                } else {
+                    format!("配置 {active_profile}")
+                };
+                if !shell.providers_initialized().get() {
+                    format!("{mode} · 正在初始化模型服务...")
+                } else {
+                    format!("{mode} · 请先配置模型服务后即可开始对话")
+                }
+            })
         },
     );
+
+    let welcome_state = widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Sm)
+            .align(AlignSpec::Center)
+            .max_width(520.0)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((badge_disc, heading_title, heading_subtitle));
 
     let onboarding_cta = when(
         move || shell.providers_initialized().get() && !settings.provider_ready().get(),
@@ -81,7 +98,7 @@ pub(super) fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoVie
             bind_target(
                 widget(
                     Button::new("配置模型服务")
-                        .kind(ButtonKind::Primary)
+                        .kind(ButtonKind::Subtle)
                         .size(ControlSize::Small)
                         .icon(tabler::KEY),
                 )
@@ -94,28 +111,6 @@ pub(super) fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoVie
             )
         },
     );
-
-    let action_row = widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .align(AlignSpec::Center)
-            .wrap(true)
-            .justify(JustifySpec::Center),
-    )
-    .children((onboarding_cta, open_project_btn));
-
-    let shortcut_hints = widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Lg)
-            .wrap(true)
-            .align(AlignSpec::Center)
-            .justify(JustifySpec::Center),
-    )
-    .children((
-        hint_pair(kbd("@"), "引用文件"),
-        hint_pair(kbd("/"), "斜杠命令"),
-        hint_pair(chord("Ctrl+V"), "粘贴图片"),
-    ));
 
     let env_import_row = when(
         move || {
@@ -178,21 +173,5 @@ pub(super) fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoVie
         ),
         target_ids::TIMELINE,
     )
-    .children((welcome_state, action_row, shortcut_hints, env_import_row))
-}
-
-fn hint_pair(key_view: impl IntoView, label: &'static str) -> impl IntoView {
-    widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .align(AlignSpec::Center),
-    )
-    .children((
-        key_view,
-        widget(
-            Text::new(label)
-                .role(TypeRole::Meta)
-                .color(SemanticColorRole::Muted),
-        ),
-    ))
+    .children((welcome_state, onboarding_cta, env_import_row))
 }

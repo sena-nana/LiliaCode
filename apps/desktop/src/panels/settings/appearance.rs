@@ -184,8 +184,8 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
                     )),
             ),
             group_row_on_line(
-                settings_row("右侧工作台面板")
-                    .hint("控制右侧代码变更、文件与终端等工作台面板的默认显示")
+                settings_row("工作区工具面板")
+                    .hint("默认展开右侧悬浮工具面板（代码变更、文件、终端等）")
                     .control(bind_target(
                         switch("")
                             .checked(move || shell.inspector_visible().get())
@@ -201,7 +201,7 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
             ),
             group_row_on_line(
                 settings_row("代码差异视图")
-                    .hint("设置右侧“代码变更”面板的默认对比布局")
+                    .hint("设置“代码变更”面板的默认对比布局")
                     .control(bind_target(
                         segmented().label("代码差异视图").children((
                             segmented_option("统一")

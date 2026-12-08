@@ -2890,16 +2890,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         );
     }
 
-    // f. Inspector Files via titlebar `更多工具` -> `工作区文件` -> click README.md
-    host.click_target(
-        WindowId::PRIMARY,
-        &Target {
-            label: Some(String::from("更多工具")),
-            ..Default::default()
-        },
-    )
-    .expect("click 更多工具 menu trigger");
-    settle_host(&mut host, 8);
+    // f. Inspector Files directly via titlebar toggle -> `工作区文件` -> click README.md
     host.click_target(
         WindowId::PRIMARY,
         &Target {
@@ -2907,7 +2898,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             ..Default::default()
         },
     )
-    .expect("click 工作区文件 menu item");
+    .expect("click 工作区文件 titlebar button");
     settle_host(&mut host, 12);
     host.click_target(
         WindowId::PRIMARY,
@@ -3095,10 +3086,18 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     }
     settle_host(&mut host, 8);
 
-    // g2. Inspector Browser (live HostTexture screenshot + ImageViewer zoom) & Subagents via more-panels menu
-    click_registered_target(&mut host, target_ids::MORE_PANELS_MENU);
+    // g2. Inspector Browser (live HostTexture screenshot + ImageViewer zoom) & Subagents via `+ 面板` menu
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            label: Some(String::from("更多面板")),
+            ..Default::default()
+        },
+    )
+    .expect("open 更多面板 menu for Browser");
     settle_host(&mut host, 8);
     click_registered_target(&mut host, target_ids::TAB_BROWSER);
+    settle_host(&mut host, 8);
     {
         let bw: u32 = 320;
         let bh: u32 = 180;
@@ -3252,7 +3251,14 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     }
     settle_host(&mut host, 8);
 
-    click_registered_target(&mut host, target_ids::MORE_PANELS_MENU);
+    host.click_target(
+        WindowId::PRIMARY,
+        &Target {
+            label: Some(String::from("更多面板")),
+            ..Default::default()
+        },
+    )
+    .expect("open 更多面板 menu for Subagents");
     settle_host(&mut host, 8);
     click_registered_target(&mut host, target_ids::TAB_SUBAGENTS);
     settle_host(&mut host, 12);
@@ -3295,7 +3301,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .windows
             .get(&WindowId::PRIMARY)
             .expect("primary window");
-        let inspector_hidden_in_shell = window
+        let inspector_region_present = window
             .document
             .context()
             .read(session.shell, |shell| {
@@ -3303,12 +3309,12 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
                     .model
                     .layout()
                     .region(&nana_ui::RegionId::Inspector)
-                    .is_some_and(|region| region.hidden_value())
+                    .is_some()
             })
             .expect("read shell");
         assert!(
-            inspector_hidden_in_shell,
-            "Settings full page must hide DesktopShell Inspector region"
+            !inspector_region_present,
+            "DesktopShell must not define a permanent RegionId::Inspector right rail"
         );
         assert!(
             session

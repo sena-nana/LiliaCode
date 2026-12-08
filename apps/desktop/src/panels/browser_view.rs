@@ -22,7 +22,7 @@ use nana_ui::theme::{
 use nana_ui::{ButtonKind, CardKind, SplitAxis};
 
 use crate::messages::{DesktopMessage, ShellMsg, TerminalBrowserMsg};
-use crate::panels::surface_item_card;
+use crate::panels::{PANEL_INSET_X, surface_item_card};
 use crate::store::{
     BrowserConsoleRowStoreFields, BrowserHostRequestRowStoreFields, BrowserNetworkRowStoreFields,
     BrowserTabRowStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
@@ -192,7 +192,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
             widget(
                 Stack::column(0.0)
                     .gap_step(SpacingStep::Xs)
-                    .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
+                    .padding_step(PANEL_INSET_X, SpacingStep::Sm)
                     .min_width(LengthSpec::Px(0.0)),
             )
             .children((
@@ -220,8 +220,8 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
     {
         let layout = nav_toolbar.style.layout_mut();
         layout.min_width = Some(LengthSpec::Px(0.0));
-        layout.theme.padding_left = Some(ThemeExpr::from(ThemeToken::Space(SpacingStep::Xxxl)));
-        layout.theme.padding_right = Some(ThemeExpr::from(ThemeToken::Space(SpacingStep::Xxxl)));
+        layout.theme.padding_left = Some(ThemeExpr::from(ThemeToken::Space(PANEL_INSET_X)));
+        layout.theme.padding_right = Some(ThemeExpr::from(ThemeToken::Space(PANEL_INSET_X)));
     }
     let nav_bar = widget(nav_toolbar).children((
         bind_target(
@@ -317,7 +317,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         bind_target(
             widget(
                 IconButton::new(tabler::CAMERA, "截取页面快照")
-                    .kind(ButtonKind::Subtle)
+                    .kind(ButtonKind::Ghost)
                     .size(ControlSize::Small)
                     .with_tooltip("截取当前页面快照"),
             )
@@ -334,7 +334,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         bind_target(
             widget(
                 IconButton::new(tabler::PLUS, "新建标签页")
-                    .kind(ButtonKind::Subtle)
+                    .kind(ButtonKind::Ghost)
                     .size(ControlSize::Small)
                     .with_tooltip("新建标签页"),
             )
@@ -395,7 +395,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 let empty_body = widget(
                     Stack::column(0.0)
                         .gap_step(SpacingStep::Xl)
-                        .padding_step(SpacingStep::Xxxl, SpacingStep::Xl)
+                        .padding_step(PANEL_INSET_X, SpacingStep::Xl)
                         .min_width(LengthSpec::Px(0.0)),
                 )
                 .children((
@@ -493,7 +493,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 let top_pane = widget(
                     Stack::fill_column(0.0)
                         .gap_step(SpacingStep::Sm)
-                        .padding_step(SpacingStep::Xxxl, SpacingStep::Lg)
+                        .padding_step(PANEL_INSET_X, SpacingStep::Lg)
                         .min_width(LengthSpec::Px(0.0))
                         .min_height(LengthSpec::Px(0.0)),
                 )
@@ -507,7 +507,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     widget(
                         Stack::column(0.0)
                             .gap_step(SpacingStep::Lg)
-                            .padding_step(SpacingStep::Xxxl, SpacingStep::Md)
+                            .padding_step(PANEL_INSET_X, SpacingStep::Md)
                             .min_width(LengthSpec::Px(0.0)),
                     )
                     .children((
@@ -529,7 +529,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
                 .children((
                     bottom_scroll,
-                    scroll_foot_fade(space::XXXL, SemanticColorRole::Surface)
+                    scroll_foot_fade(space::XXXL, SemanticColorRole::Raised)
                         .clear_of_theme(bottom_gutter),
                 ));
                 widget(SplitPane::new(&split_model))
@@ -548,8 +548,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 Stack::bar(0.0)
                     .gap_step(SpacingStep::Sm)
                     .align(AlignSpec::Center)
-                    .padding_step(SpacingStep::Xxxl, SpacingStep::Xs)
-                    .surface(SemanticColorRole::Subtle)
+                    .padding_step(PANEL_INSET_X, SpacingStep::Xs)
                     .min_width(LengthSpec::Px(0.0)),
             )
             .children((
@@ -582,7 +581,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 bind_target_dynamic(
                     widget(
                         Button::new("打开可见窗口")
-                            .kind(ButtonKind::Subtle)
+                            .kind(ButtonKind::Ghost)
                             .size(ControlSize::Small)
                             .icon(tabler::APP_WINDOW),
                     )
@@ -1385,25 +1384,30 @@ fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView {
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
-        widget(
-            Stack::bar(0.0)
-                .gap_step(SpacingStep::Sm)
-                .align(AlignSpec::Center)
-                .min_width(LengthSpec::Px(0.0)),
-        )
-        .children((
-            widget(
-                Text::new("已打开页面")
-                    .role(TypeRole::Hint)
-                    .weight(TextWeight::Semibold)
-                    .color(SemanticColorRole::Text),
-            ),
-            widget(Stack::spacer()),
-            dynamic(
-                move || tools.browser_tabs().len(),
-                |count| tag(format!("{count} 个标签页")),
-            ),
-        )),
+        when(
+            move || !tools.browser_tabs().is_empty(),
+            move || {
+                widget(
+                    Stack::bar(0.0)
+                        .gap_step(SpacingStep::Sm)
+                        .align(AlignSpec::Center)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    widget(
+                        Text::new("已打开页面")
+                            .role(TypeRole::Hint)
+                            .weight(TextWeight::Semibold)
+                            .color(SemanticColorRole::Text),
+                    ),
+                    widget(Stack::spacer()),
+                    dynamic(
+                        move || tools.browser_tabs().len(),
+                        |count| tag(format!("{count} 个标签页")),
+                    ),
+                ))
+            },
+        ),
         when(
             move || !has_visible_tabs(),
             move || {

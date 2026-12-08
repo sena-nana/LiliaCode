@@ -3,11 +3,106 @@ use std::collections::BTreeMap;
 use lilia_harness::{
     PairedDeviceSummary, ProductTask, ProductTaskStatus, Project, RemoteControlStatus,
 };
-use nana_ui::runtime::view::Store;
+use nana_ui::runtime::view::{Store, StorePath};
+use nana_ui::runtime::{DockAxis, DockNode};
 use nana_ui::settings::AppearanceSettings;
 use serde::{Deserialize, Serialize};
 
-use super::WorkbenchTab;
+use super::{WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab};
+
+pub fn dock_id_for_tab(tab: WorkbenchTab) -> Option<&'static str> {
+    match tab {
+        WorkbenchTab::Conversation => Some("conversation"),
+        WorkbenchTab::Diff => Some("diff"),
+        WorkbenchTab::Files => Some("files"),
+        WorkbenchTab::Terminal => Some("terminal"),
+        WorkbenchTab::Subagents => Some("subagents"),
+        WorkbenchTab::Browser => Some("browser"),
+        WorkbenchTab::Settings => None,
+    }
+}
+
+pub fn tab_for_dock_id(id: &str) -> Option<WorkbenchTab> {
+    match id {
+        "conversation" => Some(WorkbenchTab::Conversation),
+        "diff" => Some(WorkbenchTab::Diff),
+        "files" => Some(WorkbenchTab::Files),
+        "terminal" => Some(WorkbenchTab::Terminal),
+        "subagents" => Some(WorkbenchTab::Subagents),
+        "browser" => Some(WorkbenchTab::Browser),
+        _ => None,
+    }
+}
+
+pub fn default_dock_root() -> DockNode {
+    DockNode::split(
+        DockAxis::Horizontal,
+        0.56,
+        DockNode::item("conversation", None),
+        DockNode::tabs(
+            ["diff", "files", "terminal", "browser", "subagents"],
+            "diff",
+            [
+                ("diff", None),
+                ("files", None),
+                ("terminal", None),
+                ("browser", None),
+                ("subagents", None),
+            ],
+        ),
+    )
+}
+
+pub fn activate_dock_tab(node: &mut DockNode, target: &str) -> bool {
+    match node {
+        DockNode::Item { .. } => false,
+        DockNode::Tabs { tabs, active, .. } => {
+            if let Some(found) = tabs.iter().find(|id| id.as_ref() == target) {
+                *active = std::sync::Arc::clone(found);
+                true
+            } else {
+                false
+            }
+        }
+        DockNode::Split { first, second, .. } => {
+            activate_dock_tab(first, target) || activate_dock_tab(second, target)
+        }
+    }
+}
+
+pub fn default_dock_hidden() -> Vec<String> {
+    vec![
+        String::from("terminal"),
+        String::from("diff"),
+        String::from("files"),
+        String::from("browser"),
+        String::from("subagents"),
+    ]
+}
+
+pub fn is_dock_pane_open(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> bool {
+    let Some(id) = dock_id_for_tab(tab) else {
+        return false;
+    };
+    !store
+        .shell()
+        .dock_hidden()
+        .get()
+        .iter()
+        .any(|hidden| hidden == id)
+}
+
+pub fn is_dock_pane_open_untracked(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> bool {
+    let Some(id) = dock_id_for_tab(tab) else {
+        return false;
+    };
+    !store
+        .shell()
+        .dock_hidden()
+        .get_untracked()
+        .iter()
+        .any(|hidden| hidden == id)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct InterruptedTaskRow {
@@ -194,13 +289,14 @@ pub struct ShellStore {
     pub close_to_tray: bool,
     pub diff_split_layout: bool,
     pub inspector_visible: bool,
-    pub inspector_pinned: bool,
-    pub sidebar_floating_open: bool,
     pub active_right_panel: WorkbenchTab,
+    pub dock_root: DockNode,
+    pub dock_hidden: Vec<String>,
     pub inspector_width_px: u32,
     pub inspector_user_resized: bool,
     pub sidebar_width_px: u32,
     pub sidebar_user_resized: bool,
+    pub sidebar_search_open: bool,
     pub activity_focus_id: String,
     pub active_project_id: String,
     pub active_task_id: String,
@@ -252,13 +348,14 @@ impl ShellStore {
             close_to_tray: false,
             diff_split_layout: false,
             inspector_visible: false,
-            inspector_pinned: false,
-            sidebar_floating_open: false,
             active_right_panel: WorkbenchTab::Diff,
+            dock_root: default_dock_root(),
+            dock_hidden: default_dock_hidden(),
             inspector_width_px: DEFAULT_INSPECTOR_WIDTH_PX,
             inspector_user_resized: false,
             sidebar_width_px: DEFAULT_SIDEBAR_WIDTH_PX,
             sidebar_user_resized: false,
+            sidebar_search_open: false,
             activity_focus_id: String::new(),
             active_project_id: String::new(),
             active_task_id: String::new(),

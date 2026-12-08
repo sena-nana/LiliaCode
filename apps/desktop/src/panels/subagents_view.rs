@@ -12,14 +12,14 @@ use nana_ui::runtime::view::{
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, DiffLayout,
     DiffReviewActions, DiffView, IconButton, LengthSpec, LevelMeter, NativeMarkdown, NodeStyle,
-    PathText, PopoverPlacement, PositionSpec, ScrollAxes, ScrollView, SegmentedOptionChosen,
-    SemanticColorRole, Stack, StatusTone, Text, Toolbar,
+    PathText, PopoverAlignment, PopoverPlacement, PositionSpec, ScrollAxes, ScrollView,
+    SegmentedOptionChosen, SemanticColorRole, Stack, StatusTone, Text, Toolbar,
 };
 use nana_ui::theme::{RadiusTier, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole, space};
 
 use crate::messages::{CodingMsg, DesktopMessage, PendingConfirmAction, ShellMsg};
 use crate::panels::diff_view::map_diff_hunks;
-use crate::panels::surface_item_card;
+use crate::panels::{PANEL_INSET_X, surface_item_card};
 use crate::store::{
     ConversationStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
     SubagentRowStoreFields, SubagentTranscriptRowStoreFields, ToolsStoreStoreFields, TrajectoryRow,
@@ -38,9 +38,9 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let expanded_trajectory_seqs = signal(HashSet::<u64>::new());
     let mut top_toolbar = Toolbar::new().label("子代理与轨迹工具栏").chrome(false);
     top_toolbar.style.layout_mut().theme.padding_left =
-        Some(ThemeToken::Space(SpacingStep::Xxxl).into());
+        Some(ThemeToken::Space(PANEL_INSET_X).into());
     top_toolbar.style.layout_mut().theme.padding_right =
-        Some(ThemeToken::Space(SpacingStep::Xxxl).into());
+        Some(ThemeToken::Space(PANEL_INSET_X).into());
     let subtab_bar = widget(top_toolbar).children((
         segmented().label("子代理与轨迹视图").children((
             bind_target(
@@ -65,14 +65,6 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
             ),
         )),
         widget(Stack::spacer()),
-        bind_target(
-            widget(IconButton::tool(tabler::REFRESH, "刷新子代理与轨迹").kind(ButtonKind::Text))
-                .disabled(move || shell.active_task_id().get().is_empty())
-                .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(DesktopMessage::from(CodingMsg::RefreshSubagents));
-                }),
-            target_ids::SUBAGENTS_REFRESH,
-        ),
         when(
             move || tools.subagents_subtab().get() == "trajectory",
             move || {
@@ -91,6 +83,14 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     target_ids::SUBAGENTS_EXPORT,
                 )
             },
+        ),
+        bind_target(
+            widget(IconButton::tool(tabler::REFRESH, "刷新"))
+                .disabled(move || shell.active_project_id().get().is_empty())
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(CodingMsg::RefreshSubagents));
+                }),
+            target_ids::SUBAGENTS_REFRESH,
         ),
     ));
 
@@ -140,31 +140,33 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
         widget(
             Stack::column(0.0)
                 .gap_step(SpacingStep::Xl)
-                .padding_step(SpacingStep::Xxxl, SpacingStep::Xl)
+                .padding_step(PANEL_INSET_X, SpacingStep::Xl)
                 .min_width(LengthSpec::Px(0.0)),
         )
         .children((
-            widget(
-                Stack::bar(0.0)
-                    .gap_step(SpacingStep::Sm)
-                    .align(AlignSpec::Center)
-                    .min_width(LengthSpec::Px(0.0)),
-            )
-            .children((
+            when(has_visible_subagents, move || {
                 widget(
-                    Text::new("子代理")
-                        .role(TypeRole::Hint)
-                        .weight(TextWeight::Semibold)
-                        .color(SemanticColorRole::Text),
-                ),
-                widget(Stack::spacer()),
-                status_badge(move || {
-                    let count = tools.subagents().len();
-                    Arc::from(format!("{count} 个子代理"))
-                })
-                .tone(StatusTone::Neutral)
-                .compact(true),
-            )),
+                    Stack::bar(0.0)
+                        .gap_step(SpacingStep::Sm)
+                        .align(AlignSpec::Center)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    widget(
+                        Text::new("子代理")
+                            .role(TypeRole::Hint)
+                            .weight(TextWeight::Semibold)
+                            .color(SemanticColorRole::Text),
+                    ),
+                    widget(Stack::spacer()),
+                    status_badge(move || {
+                        let count = tools.subagents().len();
+                        Arc::from(format!("{count} 个子代理"))
+                    })
+                    .tone(StatusTone::Neutral)
+                    .compact(true),
+                ))
+            }),
             when(
                 move || !has_visible_subagents(),
                 move || {
@@ -323,7 +325,8 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                         .trigger_icon(tabler::DOTS, "工作树操作")
                                         .bare_trigger(true)
                                         .compact_trigger(true)
-                                        .placement(PopoverPlacement::Bottom),
+                                        .placement(PopoverPlacement::Bottom)
+                                        .alignment(PopoverAlignment::End),
                                 )
                                 .children((
                                     bind_target_dynamic(
@@ -603,107 +606,59 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
     });
 
     let trajectory_track = move || {
-        let token_summary_card = widget(surface_item_card(SpacingStep::Sm)).children((
-            widget(
-                Stack::bar(0.0)
-                    .gap_step(SpacingStep::Xs)
-                    .wrap(true)
-                    .align(AlignSpec::Center)
-                    .min_width(LengthSpec::Px(0.0)),
-            )
-            .children((
-                widget(
-                    Text::new("词元与缓存分析")
-                        .role(TypeRole::Hint)
-                        .weight(TextWeight::Semibold)
-                        .color(SemanticColorRole::Text),
-                ),
-                widget(Stack::spacer()),
-                status_badge(move || {
-                    Arc::from(format!("{} 个事件", conv.timeline_event_count().get()))
-                })
-                .tone(StatusTone::Info)
-                .compact(true),
-                status_badge(move || {
-                    Arc::from(format!("{} 词元", token_summary.get().total_tokens))
-                })
-                .tone(StatusTone::Neutral)
-                .compact(true),
-                status_badge(move || {
-                    Arc::from(format!("缓存 {}", settings.cache_hit_label().get()))
-                })
-                .tone(StatusTone::Success)
-                .compact(true),
-            )),
-            widget(
-                Text::new("")
-                    .role(TypeRole::Hint)
-                    .color(SemanticColorRole::Muted),
-            )
-            .value(move || format_token_summary_line(&token_summary.get())),
-            when(
-                move || {
-                    let s = token_summary.get();
-                    s.total_tokens > 0 || s.cache_read_tokens > 0
-                },
-                move || {
+        let token_summary_card = when(
+            move || !tools.trajectory().is_empty(),
+            move || {
+                widget(surface_item_card(SpacingStep::Sm)).children((
                     widget(
-                        Stack::column(0.0)
+                        Stack::bar(0.0)
                             .gap_step(SpacingStep::Xs)
+                            .wrap(true)
+                            .align(AlignSpec::Center)
                             .min_width(LengthSpec::Px(0.0)),
                     )
                     .children((
                         widget(
-                            Stack::column(0.0)
-                                .gap_step(SpacingStep::Xxs)
-                                .min_width(LengthSpec::Px(0.0)),
-                        )
-                        .children((
+                            Text::new("词元与缓存分析")
+                                .role(TypeRole::Hint)
+                                .weight(TextWeight::Semibold)
+                                .color(SemanticColorRole::Text),
+                        ),
+                        widget(Stack::spacer()),
+                        status_badge(move || {
+                            Arc::from(format!("{} 个事件", conv.timeline_event_count().get()))
+                        })
+                        .tone(StatusTone::Info)
+                        .compact(true),
+                        status_badge(move || {
+                            Arc::from(format!("{} 词元", token_summary.get().total_tokens))
+                        })
+                        .tone(StatusTone::Neutral)
+                        .compact(true),
+                        status_badge(move || {
+                            Arc::from(format!("缓存 {}", settings.cache_hit_label().get()))
+                        })
+                        .tone(StatusTone::Success)
+                        .compact(true),
+                    )),
+                    widget(
+                        Text::new("")
+                            .role(TypeRole::Hint)
+                            .color(SemanticColorRole::Muted),
+                    )
+                    .value(move || format_token_summary_line(&token_summary.get())),
+                    when(
+                        move || {
+                            let s = token_summary.get();
+                            s.total_tokens > 0 || s.cache_read_tokens > 0
+                        },
+                        move || {
                             widget(
-                                Stack::bar(0.0)
+                                Stack::column(0.0)
                                     .gap_step(SpacingStep::Xs)
-                                    .align(AlignSpec::Center)
                                     .min_width(LengthSpec::Px(0.0)),
                             )
                             .children((
-                                widget(
-                                    Text::new("缓存命中占比")
-                                        .role(TypeRole::Hint)
-                                        .color(SemanticColorRole::Muted),
-                                ),
-                                widget(Stack::spacer()),
-                                widget(
-                                    Text::new("")
-                                        .role(TypeRole::Hint)
-                                        .color(SemanticColorRole::Success),
-                                )
-                                .value(move || settings.cache_hit_label().get()),
-                            )),
-                            widget(LevelMeter::new(0.0).tone(StatusTone::Success)).bind(
-                                move |meter| {
-                                    let rows = tools.trajectory().get();
-                                    let summary = compute_trajectory_token_summary(
-                                        &rows,
-                                        settings.total_tokens().get(),
-                                        settings.cache_read_tokens().get(),
-                                        settings.cache_creation_tokens().get(),
-                                    );
-                                    meter.value = summary.cache_hit_ratio;
-                                },
-                            ),
-                        )),
-                        when(
-                            move || {
-                                let rows = tools.trajectory().get();
-                                let summary = compute_trajectory_token_summary(
-                                    &rows,
-                                    settings.total_tokens().get(),
-                                    settings.cache_read_tokens().get(),
-                                    settings.cache_creation_tokens().get(),
-                                );
-                                summary.input_tokens > 0 || summary.output_tokens > 0
-                            },
-                            move || {
                                 widget(
                                     Stack::column(0.0)
                                         .gap_step(SpacingStep::Xxs)
@@ -718,7 +673,7 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                     )
                                     .children((
                                         widget(
-                                            Text::new("输入 / 输出占比")
+                                            Text::new("缓存命中占比")
                                                 .role(TypeRole::Hint)
                                                 .color(SemanticColorRole::Muted),
                                         ),
@@ -726,23 +681,11 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                         widget(
                                             Text::new("")
                                                 .role(TypeRole::Hint)
-                                                .color(SemanticColorRole::Muted),
+                                                .color(SemanticColorRole::Success),
                                         )
-                                        .value(move || {
-                                            let rows = tools.trajectory().get();
-                                            let summary = compute_trajectory_token_summary(
-                                                &rows,
-                                                settings.total_tokens().get(),
-                                                settings.cache_read_tokens().get(),
-                                                settings.cache_creation_tokens().get(),
-                                            );
-                                            let in_pct =
-                                                (summary.input_share_ratio * 100.0).round() as u32;
-                                            let out_pct = 100u32.saturating_sub(in_pct);
-                                            format!("{in_pct}% / {out_pct}%")
-                                        }),
+                                        .value(move || settings.cache_hit_label().get()),
                                     )),
-                                    widget(LevelMeter::new(0.0).tone(StatusTone::Info)).bind(
+                                    widget(LevelMeter::new(0.0).tone(StatusTone::Success)).bind(
                                         move |meter| {
                                             let rows = tools.trajectory().get();
                                             let summary = compute_trajectory_token_summary(
@@ -751,16 +694,87 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                                 settings.cache_read_tokens().get(),
                                                 settings.cache_creation_tokens().get(),
                                             );
-                                            meter.value = summary.input_share_ratio;
+                                            meter.value = summary.cache_hit_ratio;
                                         },
                                     ),
-                                ))
-                            },
-                        ),
-                    ))
-                },
-            ),
-        ));
+                                )),
+                                when(
+                                    move || {
+                                        let rows = tools.trajectory().get();
+                                        let summary = compute_trajectory_token_summary(
+                                            &rows,
+                                            settings.total_tokens().get(),
+                                            settings.cache_read_tokens().get(),
+                                            settings.cache_creation_tokens().get(),
+                                        );
+                                        summary.input_tokens > 0 || summary.output_tokens > 0
+                                    },
+                                    move || {
+                                        widget(
+                                            Stack::column(0.0)
+                                                .gap_step(SpacingStep::Xxs)
+                                                .min_width(LengthSpec::Px(0.0)),
+                                        )
+                                        .children((
+                                            widget(
+                                                Stack::bar(0.0)
+                                                    .gap_step(SpacingStep::Xs)
+                                                    .align(AlignSpec::Center)
+                                                    .min_width(LengthSpec::Px(0.0)),
+                                            )
+                                            .children(
+                                                (
+                                                    widget(
+                                                        Text::new("输入 / 输出占比")
+                                                            .role(TypeRole::Hint)
+                                                            .color(SemanticColorRole::Muted),
+                                                    ),
+                                                    widget(Stack::spacer()),
+                                                    widget(
+                                                        Text::new("")
+                                                            .role(TypeRole::Hint)
+                                                            .color(SemanticColorRole::Muted),
+                                                    )
+                                                    .value(move || {
+                                                        let rows = tools.trajectory().get();
+                                                        let summary =
+                                                            compute_trajectory_token_summary(
+                                                                &rows,
+                                                                settings.total_tokens().get(),
+                                                                settings.cache_read_tokens().get(),
+                                                                settings
+                                                                    .cache_creation_tokens()
+                                                                    .get(),
+                                                            );
+                                                        let in_pct = (summary.input_share_ratio
+                                                            * 100.0)
+                                                            .round()
+                                                            as u32;
+                                                        let out_pct = 100u32.saturating_sub(in_pct);
+                                                        format!("{in_pct}% / {out_pct}%")
+                                                    }),
+                                                ),
+                                            ),
+                                            widget(LevelMeter::new(0.0).tone(StatusTone::Info))
+                                                .bind(move |meter| {
+                                                    let rows = tools.trajectory().get();
+                                                    let summary = compute_trajectory_token_summary(
+                                                        &rows,
+                                                        settings.total_tokens().get(),
+                                                        settings.cache_read_tokens().get(),
+                                                        settings.cache_creation_tokens().get(),
+                                                    );
+                                                    meter.value = summary.input_share_ratio;
+                                                }),
+                                        ))
+                                    },
+                                ),
+                            ))
+                        },
+                    ),
+                ))
+            },
+        );
 
         let grouped_list = dynamic(
             move || tools.trajectory().get(),
@@ -1058,7 +1072,7 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
         widget(
             Stack::column(0.0)
                 .gap_step(SpacingStep::Xl)
-                .padding_step(SpacingStep::Xxxl, SpacingStep::Xl)
+                .padding_step(PANEL_INSET_X, SpacingStep::Xl)
                 .min_width(LengthSpec::Px(0.0)),
         )
         .children((token_summary_card, grouped_list))
@@ -1084,7 +1098,7 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
             .children((
                 widget(ScrollView::fill_gutter(ScrollAxes::Vertical, scroll_gutter).label(label))
                     .children(inner),
-                scroll_foot_fade(space::XXXL, SemanticColorRole::Surface)
+                scroll_foot_fade(space::XXXL, SemanticColorRole::Raised)
                     .clear_of_theme(scroll_gutter),
             ))
         },

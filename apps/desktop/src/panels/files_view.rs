@@ -12,12 +12,12 @@ use nana_ui::runtime::{
     AccessibilityRole, ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Chip, CodeEditing,
     ContentFit, ControlSize, Entity, FileTab, FileTabEvent, FindReplaceBar, FindReplaceEvent,
     HighlightRequest, IconButton, LengthSpec, ListItem, ListItemRole, OverflowSpec, PathText,
-    PopoverPlacement, ScrollAxes, ScrollView, SegmentedOptionChosen, SelectionGesture,
-    SelectionState, SemanticColorRole, SplitPane, SplitPaneModel, Stack, StatusTone, Text,
-    TextArea, TextChanged, TextCompletion, TextCompletionEdit, TextDiagnosticSeverity,
-    TextDiagnosticSpan, TextMatchSpan, TextSearchOptions, TextSelection, TextSubmitted,
-    TextureSlotName, Toolbar, TreeNode, TreeSelectionRequested, TreeViewEvent, find_matches,
-    replace_all_matches,
+    PopoverAlignment, PopoverPlacement, ScrollAxes, ScrollView, SegmentedOptionChosen,
+    SelectionGesture, SelectionState, SemanticColorRole, SplitPane, SplitPaneModel, Stack,
+    StatusTone, Text, TextArea, TextChanged, TextCompletion, TextCompletionEdit,
+    TextDiagnosticSeverity, TextDiagnosticSpan, TextMatchSpan, TextSearchOptions, TextSelection,
+    TextSubmitted, TextureSlotName, Toolbar, TreeNode, TreeSelectionRequested, TreeViewEvent,
+    find_matches, replace_all_matches,
 };
 use nana_ui::theme::{
     HAIRLINE, RadiusTier, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
@@ -26,7 +26,7 @@ use nana_ui::theme::{
 use nana_ui::{ButtonKind, KeyInput, KeyState, SplitAxis};
 
 use crate::messages::{CodingMsg, DesktopMessage, PendingConfirmAction, ShellMsg};
-use crate::panels::surface_item_card;
+use crate::panels::{PANEL_INSET_X, surface_item_card};
 use crate::store::{
     LspDiagnosticRow, LspDiagnosticRowStoreFields, LspLocationRowStoreFields,
     OpenFileTabStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields,
@@ -73,55 +73,62 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let tools = store.tools();
     let selection = signal(Arc::new(SelectionState::<Arc<str>>::single()));
 
-    let toolbar = widget(Toolbar::new().label("工作区文件工具栏").chrome(false)).children((
-        widget(PathText::new(""))
-            .value(move || {
-                let active_id = shell.active_project_id().get();
-                if active_id.is_empty() {
-                    return Arc::<str>::from("未选择项目");
-                }
-                let path = shell
-                    .projects()
-                    .get()
-                    .into_iter()
-                    .find(|p| p.id == active_id)
-                    .map(|p| display_path(&p.workspace_path, false))
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or_else(|| String::from("当前项目"));
-                Arc::<str>::from(path)
-            })
-            .flex_shrink(1.0)
-            .min_width(LengthSpec::Px(0.0)),
+    let mut top_toolbar = Toolbar::new().label("工作区文件工具栏").chrome(false);
+    top_toolbar.style.layout_mut().theme.padding_left =
+        Some(ThemeToken::Space(PANEL_INSET_X).into());
+    top_toolbar.style.layout_mut().theme.padding_right =
+        Some(ThemeToken::Space(PANEL_INSET_X).into());
+    let toolbar = widget(top_toolbar).children((
+        segmented().label("文件侧栏视图").children((
+            bind_target(
+                segmented_option("文件树")
+                    .selected(move || tools.files_sidebar_mode().get() != "search")
+                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            CodingMsg::SetFilesSidebarMode("tree"),
+                        ));
+                    }),
+                target_ids::FILES_MODE_TREE,
+            ),
+            bind_target(
+                segmented_option("内容搜索")
+                    .selected(move || tools.files_sidebar_mode().get() == "search")
+                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            CodingMsg::SetFilesSidebarMode("search"),
+                        ));
+                    }),
+                target_ids::FILES_MODE_SEARCH,
+            ),
+        )),
         widget(Stack::spacer()),
         bind_target(
-            widget(
-                Button::new("新建文件")
-                    .kind(ButtonKind::Subtle)
-                    .size(ControlSize::Small)
-                    .icon(tabler::FILE_PLUS),
-            )
-            .disabled(move || shell.active_project_id().get().is_empty())
-            .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                    CodingMsg::ToggleNewFileForm,
-                ));
-            }),
+            widget(IconButton::tool(tabler::FILE_PLUS, "新建文件").with_tooltip("新建文件"))
+                .disabled(move || shell.active_project_id().get().is_empty())
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        CodingMsg::ToggleNewFileForm,
+                    ));
+                }),
             target_ids::FILES_NEW_TOGGLE,
         ),
         bind_target(
-            widget(
-                Button::new("新建文件夹")
-                    .kind(ButtonKind::Subtle)
-                    .size(ControlSize::Small)
-                    .icon(tabler::FOLDER_PLUS),
-            )
-            .disabled(move || shell.active_project_id().get().is_empty())
-            .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                    CodingMsg::ToggleNewDirForm,
-                ));
-            }),
+            widget(IconButton::tool(tabler::FOLDER_PLUS, "新建文件夹").with_tooltip("新建文件夹"))
+                .disabled(move || shell.active_project_id().get().is_empty())
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        CodingMsg::ToggleNewDirForm,
+                    ));
+                }),
             target_ids::FILES_NEW_DIR_TOGGLE,
+        ),
+        bind_target(
+            widget(IconButton::tool(tabler::REFRESH, "刷新文件").with_tooltip("刷新文件"))
+                .disabled(move || shell.active_project_id().get().is_empty())
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(CodingMsg::RefreshWorkspaceFiles));
+                }),
+            target_ids::FILES_REFRESH,
         ),
     ));
 
@@ -133,7 +140,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .gap_step(SpacingStep::Sm)
                     .wrap(true)
                     .align(AlignSpec::Center)
-                    .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
+                    .padding_step(PANEL_INSET_X, SpacingStep::Sm)
                     .surface(SemanticColorRole::Subtle)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -195,7 +202,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .gap_step(SpacingStep::Sm)
                     .wrap(true)
                     .align(AlignSpec::Center)
-                    .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
+                    .padding_step(PANEL_INSET_X, SpacingStep::Sm)
                     .surface(SemanticColorRole::Subtle)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -257,7 +264,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .gap_step(SpacingStep::Sm)
                     .wrap(true)
                     .align(AlignSpec::Center)
-                    .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
+                    .padding_step(PANEL_INSET_X, SpacingStep::Sm)
                     .surface(SemanticColorRole::Subtle)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -339,7 +346,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 return widget(
                     Stack::fill_column(0.0)
                         .gap_step(SpacingStep::Sm)
-                        .padding_step(SpacingStep::Xxxl, SpacingStep::Xxxl)
+                        .padding_step(PANEL_INSET_X, SpacingStep::Xxxl)
                         .min_width(LengthSpec::Px(0.0)),
                 )
                 .children(
@@ -460,7 +467,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 let tree_content = widget(
                     Stack::column(0.0)
                         .width(LengthSpec::Fill)
-                        .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
+                        .padding_step(PANEL_INSET_X, SpacingStep::Sm)
                         .min_width(LengthSpec::Px(0.0)),
                 )
                 .children((
@@ -508,58 +515,17 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
             };
 
             let editor_el = build_file_editor(store);
-            let sidebar_mode_bar = widget(
-                Stack::bar(0.0)
-                    .padding_step(SpacingStep::Xxxl, SpacingStep::Xs)
-                    .align(AlignSpec::Center)
-                    .min_width(LengthSpec::Px(0.0)),
+            let sidebar_pane = dynamic(
+                move || tools.files_sidebar_mode().get() == "search",
+                move |is_search| {
+                    if *is_search {
+                        build_workspace_content_search_pane(store, content_search_query).into_any()
+                    } else {
+                        tree_pane().into_any()
+                    }
+                },
             )
-            .children(
-                segmented().label("文件侧栏视图").children((
-                    bind_target(
-                        segmented_option("文件树")
-                            .selected(move || tools.files_sidebar_mode().get() != "search")
-                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    CodingMsg::SetFilesSidebarMode("tree"),
-                                ));
-                            }),
-                        target_ids::FILES_MODE_TREE,
-                    ),
-                    bind_target(
-                        segmented_option("内容搜索")
-                            .selected(move || tools.files_sidebar_mode().get() == "search")
-                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    CodingMsg::SetFilesSidebarMode("search"),
-                                ));
-                            }),
-                        target_ids::FILES_MODE_SEARCH,
-                    ),
-                )),
-            );
-
-            let sidebar_pane = widget(
-                Stack::fill_column(0.0)
-                    .min_width(LengthSpec::Px(0.0))
-                    .min_height(LengthSpec::Px(0.0)),
-            )
-            .children((
-                sidebar_mode_bar,
-                divider(),
-                dynamic(
-                    move || tools.files_sidebar_mode().get() == "search",
-                    move |is_search| {
-                        if *is_search {
-                            build_workspace_content_search_pane(store, content_search_query)
-                                .into_any()
-                        } else {
-                            tree_pane().into_any()
-                        }
-                    },
-                )
-                .grow(),
-            ));
+            .grow();
 
             if *is_wide {
                 let split_model =
@@ -606,7 +572,7 @@ fn build_workspace_content_search_pane(
     let search_bar = widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Xs)
-            .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
+            .padding_step(PANEL_INSET_X, SpacingStep::Sm)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -1150,7 +1116,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
             ));
             widget(
                 Stack::row(0.0)
-                    .padding_step(SpacingStep::Xxxl, SpacingStep::Xs)
+                    .padding_step(PANEL_INSET_X, SpacingStep::Xs)
                     .min_width(LengthSpec::Px(0.0)),
             )
             .children(
@@ -1211,7 +1177,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
             ));
             widget(
                 Stack::row(0.0)
-                    .padding_step(SpacingStep::Xxxl, SpacingStep::Xs)
+                    .padding_step(PANEL_INSET_X, SpacingStep::Xs)
                     .min_width(LengthSpec::Px(0.0)),
             )
             .children(
@@ -1240,14 +1206,12 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                 return widget(
                     Stack::fill_column(0.0)
                         .gap_step(SpacingStep::Sm)
-                        .padding_step(SpacingStep::Xxxl, SpacingStep::Xxxl)
+                        .padding_step(PANEL_INSET_X, SpacingStep::Xxxl)
                         .min_width(LengthSpec::Px(0.0)),
                 )
                 .children(
-                    empty_state("选择左侧/上方文件开始查看或编辑")
-                        .message(Some(Arc::from(
-                            "点击项目文件树中的文件即可高亮查看、编辑并使用 Ctrl+S 保存。",
-                        )))
+                    empty_state("选择文件查看或编辑")
+                        .message(Some(Arc::from("在文件列表中点选文件即可预览或修改。")))
                         .compact(true),
                 )
                 .into_any();
@@ -1284,7 +1248,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                 Stack::row(0.0)
                     .gap_step(SpacingStep::Xs)
                     .align(AlignSpec::Center)
-                    .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
+                    .padding_step(PANEL_INSET_X, SpacingStep::Sm)
                     .min_width(LengthSpec::Px(0.0)),
             )
             .children((
@@ -1333,7 +1297,8 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                         ActionMenu::new()
                             .trigger_tool(tabler::CODE, "LSP", ButtonKind::Subtle)
                             .accessible_name("代码智能辅助操作 (LSP)")
-                            .placement(PopoverPlacement::Bottom),
+                            .placement(PopoverPlacement::Bottom)
+                            .alignment(PopoverAlignment::End),
                     )
                     .children((
                         bind_target(
@@ -1525,7 +1490,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                 widget(
                     Stack::fill_column(0.0)
                         .gap_step(SpacingStep::Sm)
-                        .padding_step(SpacingStep::Xxxl, SpacingStep::Lg)
+                        .padding_step(PANEL_INSET_X, SpacingStep::Lg)
                         .min_width(LengthSpec::Px(0.0))
                         .min_height(LengthSpec::Px(0.0)),
                 )
@@ -2085,7 +2050,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                 widget(
                     Stack::fill_column(0.0)
                         .gap_step(SpacingStep::Sm)
-                        .padding_step(SpacingStep::Xxxl, SpacingStep::Lg)
+                        .padding_step(PANEL_INSET_X, SpacingStep::Lg)
                         .min_width(LengthSpec::Px(0.0))
                         .min_height(LengthSpec::Px(0.0)),
                 )
@@ -2112,7 +2077,7 @@ fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                     widget(
                         Stack::column(0.0)
                             .gap_step(SpacingStep::Xs)
-                            .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
+                            .padding_step(PANEL_INSET_X, SpacingStep::Sm)
                             .surface(SemanticColorRole::Subtle)
                             .min_width(LengthSpec::Px(0.0)),
                     )

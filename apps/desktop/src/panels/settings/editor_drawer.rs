@@ -106,7 +106,7 @@ pub(crate) fn build_settings_editor_body(store: Store<WorkbenchStore>) -> impl I
         widget(
             Stack::column(0.0)
                 .gap_step(SpacingStep::Lg)
-                .padding_step(SpacingStep::Xxxl, SpacingStep::Lg)
+                .padding_step(SpacingStep::Xs, SpacingStep::Sm)
                 .min_width(LengthSpec::Px(0.0)),
         )
         .children(content),

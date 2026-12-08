@@ -8,16 +8,16 @@ use nana_ui::runtime::view::{
 };
 use nana_ui::runtime::{
     ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ContentFit, ControlSize,
-    FocusWithinChanged, Icon, IconButton, IconGlyph, JustifySpec, LengthSpec, MenuItemMark,
-    NodeStyle, PopoverPlacement, SemanticColorRole, Stack, StatusTone, Text, TextArea, TextChanged,
-    TextCompletionAccepted, TextSelection, TextSubmitted, Thumbnail, ThumbnailPick, Toolbar,
+    FocusWithinChanged, Icon, IconButton, IconGlyph, LengthSpec, MenuItemMark, NodeStyle,
+    PopoverPlacement, SemanticColorRole, Stack, StatusTone, Text, TextArea, TextChanged,
+    TextCompletionAccepted, TextSelection, TextSubmitted, Thumbnail, ThumbnailPick,
 };
 use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TypeRole, space};
 
 use crate::actions::action_id_for_mode;
 use crate::composer::{build_composer_completions, format_attachment_size};
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
-use crate::panels::{build_composer_status_bar, composer_card_with_focus};
+use crate::panels::{build_composer_footer_bar, composer_card_with_focus};
 use crate::store::{
     ComposerAttachmentRowStoreFields, ConversationStoreStoreFields, QueuedPromptItemStoreFields,
     SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields,
@@ -130,68 +130,69 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
     let attachments_row = build_composer_attachments_row(store);
 
     let initial_prompt = conv.draft_prompt().get_untracked();
-    let prompt_area = bind_target(
-        widget(
-            TextArea::new(initial_prompt)
-                .bare(true)
-                .accessible_name("任务描述输入框")
-                .auto_grow(2, 6)
-                .submit_on_enter(true),
-        ),
-        target_ids::COMPOSER_INPUT,
-    )
-    .placeholder("向 LiliaCode 描述任务（输入 @ 引用文件，输入 / 使用命令，Ctrl+V 可粘贴图片）...")
-    .bind(move |ta| {
-        let draft = conv.draft_prompt().get();
-        let skills = conv.discovered_skills().get();
-        let files = tools.workspace_files().get();
-        let mcp_extras = store.settings().mcp_extras().get();
-        let (source, selection) = if ta.state.value.as_str() == draft.as_str() {
-            (Arc::from(ta.state.value.as_str()), ta.state.selection)
-        } else {
-            (Arc::from(draft.as_str()), TextSelection::caret(draft.len()))
-        };
-        ta.completions =
-            build_composer_completions(&source, selection, &skills, &files, &mcp_extras);
-    })
-    .model(conv.draft_prompt())
-    .on_cx(move |_, _: &TextChanged, cx| {
-        cx.dispatch_program_all(DesktopMessage::from(
-            ConversationMsg::ResetPromptHistoryCursor,
-        ));
-    })
-    .on_cx(move |_, ev: &TextCompletionAccepted, cx| {
-        if crate::store::has_blocking_interaction_untracked(store) {
-            return;
-        }
-        if ev.item.label.starts_with('/') && !matches!(ev.item.kind_label.as_str(), "技能" | "MCP")
-        {
-            cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::ExecuteSlashCommand(
-                ev.item.label.clone(),
-            )));
-        }
-    })
-    .on_cx(move |_, _: &TextSubmitted, cx| {
-        if !crate::store::has_blocking_interaction_untracked(store) {
-            cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::SubmitPrompt));
-        }
-    });
+    let mut prompt_ta = TextArea::new(initial_prompt)
+        .bare(true)
+        .accessible_name("任务描述输入框")
+        .auto_grow(1, 6)
+        .submit_on_enter(true);
+    {
+        let layout = prompt_ta.style.layout_mut();
+        layout.width = Some(LengthSpec::Fill);
+        layout.min_width = Some(LengthSpec::Px(0.0));
+    }
+    let prompt_area = bind_target(widget(prompt_ta), target_ids::COMPOSER_INPUT)
+        .placeholder("向 LiliaCode 描述任务，或输入 / 与 @...")
+        .bind(move |ta| {
+            let draft = conv.draft_prompt().get();
+            let skills = conv.discovered_skills().get();
+            let files = tools.workspace_files().get();
+            let mcp_extras = store.settings().mcp_extras().get();
+            let (source, selection) = if ta.state.value.as_str() == draft.as_str() {
+                (Arc::from(ta.state.value.as_str()), ta.state.selection)
+            } else {
+                (Arc::from(draft.as_str()), TextSelection::caret(draft.len()))
+            };
+            ta.completions =
+                build_composer_completions(&source, selection, &skills, &files, &mcp_extras);
+        })
+        .model(conv.draft_prompt())
+        .on_cx(move |_, _: &TextChanged, cx| {
+            cx.dispatch_program_all(DesktopMessage::from(
+                ConversationMsg::ResetPromptHistoryCursor,
+            ));
+        })
+        .on_cx(move |_, ev: &TextCompletionAccepted, cx| {
+            if crate::store::has_blocking_interaction_untracked(store) {
+                return;
+            }
+            if ev.item.label.starts_with('/')
+                && !matches!(ev.item.kind_label.as_str(), "技能" | "MCP")
+            {
+                cx.dispatch_program_all(DesktopMessage::from(
+                    ConversationMsg::ExecuteSlashCommand(ev.item.label.clone()),
+                ));
+            }
+        })
+        .on_cx(move |_, _: &TextSubmitted, cx| {
+            if !crate::store::has_blocking_interaction_untracked(store) {
+                cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::SubmitPrompt));
+            }
+        });
 
-    let left_controls = widget(
+    let picker_controls = widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Xxs)
+            .wrap(true)
             .align(AlignSpec::Center)
             .shrink(1.0)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
-        build_quick_action_menu(),
         build_mode_picker_menu(store),
         build_permission_mode_menu(store),
+        build_reasoning_effort_menu(store),
+        build_model_picker_control(store),
     ));
-
-    let model_chip = build_model_picker_control(store);
-    let effort_chip = build_reasoning_effort_menu(store);
 
     let action_button = dynamic(
         move || is_active_task_generating(store),
@@ -256,27 +257,25 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
         },
     );
 
-    let right_controls = widget(
+    let input_row = widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
+            .gap_step(SpacingStep::Sm)
             .align(AlignSpec::Center)
-            .shrink(1.0)
+            .width(LengthSpec::Percent(100.0))
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((effort_chip, model_chip, action_button));
-
-    let toolbar = widget(Toolbar::new().chrome(false).label("输入工具栏").style({
-        let mut bar = Toolbar::new().chrome(false).style;
-        let l = bar.layout_mut();
-        l.padding_left = Some(LengthSpec::Px(0.0));
-        l.padding_right = Some(LengthSpec::Px(0.0));
-        l.padding_top = Some(LengthSpec::Px(0.0));
-        l.padding_bottom = Some(LengthSpec::Px(0.0));
-        l.justify_content = JustifySpec::SpaceBetween;
-        l.min_width = Some(LengthSpec::Px(0.0));
-        bar
-    }))
-    .children((left_controls, widget(Stack::spacer()), right_controls));
+    .children((
+        build_quick_action_menu(),
+        widget(
+            Stack::row(0.0)
+                .grow(1.0)
+                .shrink(1.0)
+                .width(LengthSpec::Px(0.0))
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children(prompt_area),
+        action_button,
+    ));
 
     let card = widget(composer_card_with_focus(false))
         .on(move |ev: &FocusWithinChanged| {
@@ -285,7 +284,7 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
         .bind(move |card| {
             let active = composer_focused.get() || conv.file_drag_hovering().get();
             card.style.border = Some(if active {
-                SemanticColorRole::Accent
+                SemanticColorRole::BorderStrong
             } else {
                 SemanticColorRole::BorderSoft
             });
@@ -296,8 +295,7 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
             blocking_banner,
             background_running_banner,
             attachments_row,
-            prompt_area,
-            toolbar,
+            input_row,
         ));
 
     widget(
@@ -310,7 +308,7 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
     .children((
         build_queued_prompts_strip(store),
         card,
-        build_composer_status_bar(store),
+        build_composer_footer_bar(store, picker_controls.into_any()),
     ))
 }
 
@@ -437,39 +435,8 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
         move || conv.custom_profiles().get(),
         move |profiles| {
             let profiles = profiles.clone();
-            let mut trigger_text = Text::new("")
-                .role(TypeRole::Hint)
-                .color(SemanticColorRole::Text)
-                .truncating();
-            {
-                let layout = trigger_text.style.layout_mut();
-                layout.flex_shrink = Some(1.0);
-                layout.min_width = Some(LengthSpec::Px(0.0));
-            }
-            let trigger_view = widget(
-                Stack::row(0.0)
-                    .gap_step(SpacingStep::Xxs)
-                    .align(AlignSpec::Center)
-                    .shrink(1.0)
-                    .min_width(LengthSpec::Px(0.0)),
-            )
-            .children((
-                widget(trigger_text).value(move || {
-                    let active_profile = conv.active_profile_name().get();
-                    if active_profile.is_empty() {
-                        mode_label_zh(&conv.active_mode().get()).to_owned()
-                    } else {
-                        active_profile
-                    }
-                }),
-                widget(
-                    IconGlyph::new(tabler::CHEVRON_DOWN)
-                        .size_role(TypeRole::Hint)
-                        .role(SemanticColorRole::Muted)
-                        .decorative(),
-                ),
-            ));
             let mut trigger_style = NodeStyle::default();
+            trigger_style.foreground = Some(SemanticColorRole::Muted);
             {
                 let layout = trigger_style.layout_mut();
                 layout.min_width = Some(LengthSpec::Px(0.0));
@@ -478,10 +445,24 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
             bind_target(
                 widget(
                     ActionMenu::new()
-                        .bare_trigger(true)
+                        .picker_trigger(Some(tabler::MESSAGE_CIRCLE), "模式")
+                        .trigger_kind(ButtonKind::Ghost)
                         .placement(PopoverPlacement::Top)
                         .trigger_style(trigger_style),
                 )
+                .leading_icon(move || {
+                    let active_profile = conv.active_profile_name().get();
+                    Some(if !active_profile.is_empty() {
+                        tabler::ADJUSTMENTS
+                    } else {
+                        match conv.active_mode().get().as_str() {
+                            "code" => tabler::CODE,
+                            "minimal" => tabler::BOLT,
+                            "creator" => tabler::PALETTE,
+                            _ => tabler::MESSAGE_CIRCLE,
+                        }
+                    })
+                })
                 .label(move || {
                     let active_profile = conv.active_profile_name().get();
                     if active_profile.is_empty() {
@@ -490,7 +471,6 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                         Arc::<str>::from(active_profile)
                     }
                 })
-                .trigger(trigger_view)
                 .with(move |menu| {
                     for mode in LiliaMode::ALL {
                         let action_id = ActionId::new(action_id_for_mode(mode));
@@ -567,57 +547,8 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
 
 fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
-    let mut trigger_text = Text::new("")
-        .role(TypeRole::Hint)
-        .color(SemanticColorRole::Muted)
-        .truncating();
-    {
-        let layout = trigger_text.style.layout_mut();
-        layout.flex_shrink = Some(1.0);
-        layout.min_width = Some(LengthSpec::Px(0.0));
-    }
-    let trigger_view = widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xxs)
-            .align(AlignSpec::Center)
-            .shrink(1.0)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((
-        widget(
-            IconGlyph::new(tabler::SHIELD_CHECK)
-                .size_role(TypeRole::Hint)
-                .role(SemanticColorRole::Muted)
-                .decorative(),
-        )
-        .icon(move || {
-            if conv.plan_mode_enabled().get() {
-                tabler::LIST_NUMBERS
-            } else {
-                match conv.permission_mode().get().as_str() {
-                    "full" => tabler::SHIELD_BOLT,
-                    "bypass" => tabler::BOLT,
-                    "read_only" => tabler::EYE,
-                    _ => tabler::SHIELD_CHECK,
-                }
-            }
-        }),
-        widget(trigger_text).value(move || {
-            if conv.plan_mode_enabled().get() {
-                String::from("计划模式")
-            } else {
-                permission_mode_label_zh(&conv.permission_mode().get()).to_owned()
-            }
-        }),
-        widget(
-            IconGlyph::new(tabler::CHEVRON_DOWN)
-                .size_role(TypeRole::Hint)
-                .role(SemanticColorRole::Muted)
-                .decorative(),
-        ),
-    ));
-
     let mut trigger_style = NodeStyle::default();
+    trigger_style.foreground = Some(SemanticColorRole::Muted);
     {
         let layout = trigger_style.layout_mut();
         layout.min_width = Some(LengthSpec::Px(0.0));
@@ -654,11 +585,31 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
     bind_target(
         widget(
             ActionMenu::new()
-                .bare_trigger(true)
+                .picker_trigger(Some(tabler::SHIELD_CHECK), "询问")
+                .trigger_kind(ButtonKind::Ghost)
                 .placement(PopoverPlacement::Top)
                 .trigger_style(trigger_style),
         )
+        .leading_icon(move || {
+            Some(if conv.plan_mode_enabled().get() {
+                tabler::LIST_NUMBERS
+            } else {
+                match conv.permission_mode().get().as_str() {
+                    "full" => tabler::SHIELD_BOLT,
+                    "bypass" => tabler::BOLT,
+                    "read_only" => tabler::EYE,
+                    _ => tabler::SHIELD_CHECK,
+                }
+            })
+        })
         .label(move || {
+            if conv.plan_mode_enabled().get() {
+                Arc::<str>::from("计划模式")
+            } else {
+                Arc::<str>::from(permission_mode_label_zh(&conv.permission_mode().get()))
+            }
+        })
+        .accessible_name(move || {
             if conv.plan_mode_enabled().get() {
                 Arc::<str>::from("执行模式：计划模式")
             } else {
@@ -668,7 +619,6 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                 ))
             }
         })
-        .trigger(trigger_view)
         .with(move |menu| {
             for (key, label, icon, hint) in PERMISSION_OPTIONS {
                 if key == "read_only" {
@@ -715,41 +665,16 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
 
 fn build_reasoning_effort_menu(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
-    let mut trigger_text = Text::new("")
-        .role(TypeRole::Hint)
-        .color(SemanticColorRole::Muted)
-        .truncating();
-    {
-        let layout = trigger_text.style.layout_mut();
-        layout.flex_shrink = Some(1.0);
-        layout.min_width = Some(LengthSpec::Px(0.0));
-    }
     let effort_label = |key: &str| -> &'static str {
         match key {
-            "low" => "思考: 低",
-            "medium" => "思考: 中",
-            "high" => "思考: 高",
-            _ => "思考: 自动",
+            "low" => "低",
+            "medium" => "中",
+            "high" => "高",
+            _ => "自动",
         }
     };
-    let trigger_view = widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xxs)
-            .align(AlignSpec::Center)
-            .shrink(1.0)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((
-        widget(trigger_text)
-            .value(move || effort_label(&conv.task_reasoning_effort().get()).to_owned()),
-        widget(
-            IconGlyph::new(tabler::CHEVRON_DOWN)
-                .size_role(TypeRole::Hint)
-                .role(SemanticColorRole::Muted)
-                .decorative(),
-        ),
-    ));
     let mut trigger_style = NodeStyle::default();
+    trigger_style.foreground = Some(SemanticColorRole::Muted);
     {
         let layout = trigger_style.layout_mut();
         layout.min_width = Some(LengthSpec::Px(0.0));
@@ -764,12 +689,18 @@ fn build_reasoning_effort_menu(store: Store<WorkbenchStore>) -> impl IntoView {
     bind_target(
         widget(
             ActionMenu::new()
-                .bare_trigger(true)
+                .picker_trigger(Some(tabler::SPARKLES), "自动")
+                .trigger_kind(ButtonKind::Ghost)
                 .placement(PopoverPlacement::Top)
                 .trigger_style(trigger_style),
         )
         .label(move || Arc::<str>::from(effort_label(&conv.task_reasoning_effort().get())))
-        .trigger(trigger_view)
+        .accessible_name(move || {
+            Arc::<str>::from(format!(
+                "推理强度：{}",
+                effort_label(&conv.task_reasoning_effort().get())
+            ))
+        })
         .with(move |menu| {
             for (key, label, hint) in EFFORTS {
                 let target = target_ids::composer_reasoning_target_id(key);
@@ -844,35 +775,12 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
                 .into_any()
             } else {
-                let mut trigger_text = Text::new("")
-                    .role(TypeRole::Hint)
-                    .color(SemanticColorRole::Text)
-                    .truncating();
-                {
-                    let layout = trigger_text.style.layout_mut();
-                    layout.flex_shrink = Some(1.0);
-                    layout.min_width = Some(LengthSpec::Px(0.0));
-                }
-                let trigger_view = widget(
-                    Stack::row(0.0)
-                        .gap_step(SpacingStep::Xxs)
-                        .align(AlignSpec::Center)
-                        .shrink(1.0)
-                        .min_width(LengthSpec::Px(0.0)),
-                )
-                .children((
-                    widget(trigger_text).value(move || model_chip_label(store)),
-                    widget(
-                        IconGlyph::new(tabler::CHEVRON_DOWN)
-                            .size_role(TypeRole::Hint)
-                            .role(SemanticColorRole::Muted)
-                            .decorative(),
-                    ),
-                ));
                 let mut trigger_style = NodeStyle::default();
+                trigger_style.foreground = Some(SemanticColorRole::Muted);
                 {
                     let layout = trigger_style.layout_mut();
                     layout.min_width = Some(LengthSpec::Px(0.0));
+                    layout.max_width = Some(LengthSpec::Px(220.0));
                     layout.flex_shrink = Some(1.0);
                 }
                 let has_override = active_override
@@ -884,12 +792,12 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                 bind_target(
                     widget(
                         ActionMenu::new()
-                            .bare_trigger(true)
+                            .picker_trigger(Some(tabler::CPU), "模型")
+                            .trigger_kind(ButtonKind::Ghost)
                             .placement(PopoverPlacement::Top)
                             .trigger_style(trigger_style),
                     )
                     .label(move || Arc::<str>::from(model_chip_label(store)))
-                    .trigger(trigger_view)
                     .with(|menu| {
                         if has_override {
                             menu.add(

@@ -21,7 +21,7 @@ use crate::store::{
     BrowserConsoleRow, BrowserHostRequestRow, BrowserNetworkRow, BrowserTabRow, PtyTabRow,
     ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
     WorkbenchTab, apply_grid_delta_to_snapshot, browser_host_request_rows_from_requests,
-    browser_tab_rows_from_states, extract_terminal_links,
+    browser_tab_rows_from_states, extract_terminal_links, is_dock_pane_open_untracked,
 };
 
 use super::file_dialog::FileDialogPurpose;
@@ -2257,28 +2257,14 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
-            return Ok(());
-        };
-        let store = session.store;
-        let next = !store.tools().right_terminal_dock_open().get_untracked();
-        store.tools().right_terminal_dock_open().set(next);
-        if next {
-            let mut active_panel = store.shell().active_right_panel().get_untracked();
-            if active_panel == WorkbenchTab::Terminal {
-                active_panel = WorkbenchTab::Files;
-                store.shell().active_right_panel().set(active_panel);
-            }
-            if !store.shell().inspector_visible().get_untracked() {
-                store.shell().inspector_visible().set(true);
-            }
-            cx.flush_reactive()?;
-            self.sync_floating_panel_overlays(window_id, cx)?;
-            if store.tools().pty_tabs().is_empty() {
+        self.toggle_right_panel(window_id, cx, WorkbenchTab::Terminal)?;
+        if let Some(session) = self.windows.get(&window_id) {
+            let store = session.store;
+            if is_dock_pane_open_untracked(store, WorkbenchTab::Terminal)
+                && store.tools().pty_tabs().is_empty()
+            {
                 let _ = self.pty_auto_spawn_if_needed(window_id, cx, context);
             }
-        } else {
-            cx.flush_reactive()?;
         }
         Ok(())
     }
@@ -2515,19 +2501,7 @@ impl LiliaDesktopApp {
                     .tools()
                     .browser_address_input()
                     .set(trimmed.to_owned());
-                if store.shell().active_tab().get_untracked().is_full_page() {
-                    store.shell().active_tab().set(WorkbenchTab::Conversation);
-                }
-                store
-                    .shell()
-                    .active_right_panel()
-                    .set(WorkbenchTab::Browser);
-                if !store.shell().inspector_visible().get_untracked() {
-                    store.shell().inspector_visible().set(true);
-                }
-                self.sync_breadcrumb(window_id, cx)?;
-                cx.flush_reactive()?;
-                self.sync_floating_panel_overlays(window_id, cx)?;
+                self.select_tab(window_id, cx, WorkbenchTab::Browser)?;
                 return self.browser_host_navigate(window_id, cx, context);
             }
             let _ = open_url_in_system_browser(trimmed);
@@ -2549,16 +2523,7 @@ impl LiliaDesktopApp {
         } else {
             raw_path.replace('\\', "/")
         };
-        if store.shell().active_tab().get_untracked().is_full_page() {
-            store.shell().active_tab().set(WorkbenchTab::Conversation);
-        }
-        store.shell().active_right_panel().set(WorkbenchTab::Files);
-        if !store.shell().inspector_visible().get_untracked() {
-            store.shell().inspector_visible().set(true);
-        }
-        self.sync_breadcrumb(window_id, cx)?;
-        cx.flush_reactive()?;
-        self.sync_floating_panel_overlays(window_id, cx)?;
+        self.select_tab(window_id, cx, WorkbenchTab::Files)?;
         self.handle_coding_message(
             window_id,
             cx,
@@ -2654,14 +2619,9 @@ impl LiliaDesktopApp {
         let Some(session) = self.windows.get(&window_id) else {
             return false;
         };
-        let shell = session.store.shell();
-        let active_tab = shell.active_tab().get_untracked();
-        if active_tab == WorkbenchTab::Browser {
-            return true;
-        }
+        let active_tab = session.store.shell().active_tab().get_untracked();
         !active_tab.is_full_page()
-            && shell.inspector_visible().get_untracked()
-            && crate::store::effective_right_panel(session.store) == WorkbenchTab::Browser
+            && is_dock_pane_open_untracked(session.store, WorkbenchTab::Browser)
     }
 
     pub(super) fn trigger_browser_dirty_capture(

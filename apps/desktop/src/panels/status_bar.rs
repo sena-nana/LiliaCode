@@ -3,14 +3,13 @@ use std::sync::Arc;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, dynamic, status_badge, when, widget,
+    AnyView, IntoView, Store, StoreList, StorePath, dynamic, when, widget,
 };
 use nana_ui::runtime::{
-    ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, IconGlyph, LengthSpec,
-    MenuItemMark, NodeStyle, PopoverPlacement, SemanticColorRole, Stack, StatusBar, StatusTone,
-    Text,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, JustifySpec, LengthSpec,
+    MenuItemMark, NodeStyle, PopoverPlacement, SemanticColorRole, Stack, StatusBar, Text,
 };
-use nana_ui::theme::{SpacingStep, TypeRole};
+use nana_ui::theme::{RadiusTier, SpacingStep, TypeRole};
 
 use crate::messages::{ConversationMsg, ShellMsg};
 use crate::store::{
@@ -19,7 +18,10 @@ use crate::store::{
 };
 use crate::target_ids::{self, bind_target};
 
-pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView {
+pub fn build_composer_footer_bar(
+    store: Store<WorkbenchStore>,
+    trailing_pickers: AnyView,
+) -> impl IntoView {
     let shell = store.shell();
     let tools = store.tools();
     let settings = store.settings();
@@ -30,7 +32,7 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
                 return bind_target(
                     widget(
                         Button::new("绑定本地项目")
-                            .kind(ButtonKind::Text)
+                            .kind(ButtonKind::Ghost)
                             .size(ControlSize::Small)
                             .icon(tabler::FOLDER_PLUS),
                     )
@@ -53,51 +55,27 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
                     .map(|project| project.name.clone())
                     .unwrap_or_else(|| String::from("选择本地项目"))
             };
-            let trigger_label_for_text = compute_label.clone();
-
-            let mut trigger_text = Text::new("")
-                .role(TypeRole::Hint)
-                .color(SemanticColorRole::Muted)
-                .truncating();
-            {
-                let layout = trigger_text.style.layout_mut();
-                layout.min_width = Some(LengthSpec::Px(0.0));
-                layout.flex_shrink = Some(1.0);
-            }
-
-            let trigger_view = widget(
-                Stack::row(0.0)
-                    .gap_step(SpacingStep::Xxs)
-                    .align(AlignSpec::Center)
-                    .shrink(1.0)
-                    .min_width(LengthSpec::Px(0.0)),
-            )
-            .children((
-                widget(trigger_text).value(trigger_label_for_text),
-                widget(
-                    IconGlyph::new(tabler::CHEVRON_DOWN)
-                        .size_role(TypeRole::Hint)
-                        .role(SemanticColorRole::Muted)
-                        .decorative(),
-                ),
-            ));
+            let trigger_label_for_menu = compute_label.clone();
 
             let mut trigger_style = NodeStyle::default();
+            trigger_style.foreground = Some(SemanticColorRole::Muted);
             {
                 let layout = trigger_style.layout_mut();
                 layout.min_width = Some(LengthSpec::Px(0.0));
+                layout.max_width = Some(LengthSpec::Px(220.0));
                 layout.flex_shrink = Some(1.0);
             }
 
             bind_target(
                 widget(
                     ActionMenu::new()
-                        .bare_trigger(true)
+                        .picker_trigger(Some(tabler::FOLDER), "选择本地项目")
+                        .trigger_kind(ButtonKind::Ghost)
                         .placement(PopoverPlacement::Top)
                         .trigger_style(trigger_style),
                 )
-                .label(move || Arc::<str>::from(format!("切换项目：{}", compute_label())))
-                .trigger(trigger_view)
+                .label(move || Arc::<str>::from(trigger_label_for_menu()))
+                .accessible_name(move || Arc::<str>::from(format!("切换项目：{}", compute_label())))
                 .with(|menu| {
                     for project in projects {
                         let id = project.id.clone();
@@ -144,7 +122,30 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
     let remote_indicator = when(
         move || shell.remote_host_enabled().get(),
         move || {
-            status_badge(move || {
+            let dot = dynamic(
+                move || match shell.remote_state_label().get().trim() {
+                    "error" | "failed" => SemanticColorRole::Danger,
+                    "starting" | "pairing" => SemanticColorRole::Accent,
+                    "connected" => SemanticColorRole::Success,
+                    _ => SemanticColorRole::Muted,
+                },
+                |role| {
+                    widget(
+                        Stack::row(0.0)
+                            .width(LengthSpec::Px(6.0))
+                            .height(LengthSpec::Px(6.0))
+                            .radius(RadiusTier::Full)
+                            .shrink(0.0)
+                            .surface(*role),
+                    )
+                },
+            );
+            let text = widget(
+                Text::new("")
+                    .role(TypeRole::Meta)
+                    .color(SemanticColorRole::Muted),
+            )
+            .value(move || {
                 let state = shell.remote_state_label().get();
                 let trimmed = state.trim();
                 let label = match trimmed {
@@ -158,19 +159,18 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
                     other => other,
                 };
                 if trimmed.is_empty() {
-                    Arc::from(label)
+                    String::from(label)
                 } else {
-                    Arc::from(format!("远程：{label}"))
+                    format!("远程 · {label}")
                 }
-            })
-            .tone(move || match shell.remote_state_label().get().trim() {
-                "error" | "failed" => StatusTone::Danger,
-                "disabled" | "stopped" => StatusTone::Neutral,
-                "starting" | "pairing" => StatusTone::Warning,
-                "ready" | "idle" | "running" | "connected" | "" => StatusTone::Success,
-                _ => StatusTone::Neutral,
-            })
-            .compact(true)
+            });
+            widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .align(AlignSpec::Center)
+                    .shrink(0.0),
+            )
+            .children((dot, text))
         },
     );
 
@@ -182,12 +182,14 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
         },
         move || {
             bind_target(
-                widget(
-                    Button::new("")
-                        .kind(ButtonKind::Text)
+                widget({
+                    let mut btn = Button::new("")
+                        .kind(ButtonKind::Ghost)
                         .size(ControlSize::Small)
-                        .icon(tabler::GIT_BRANCH),
-                )
+                        .icon(tabler::GIT_BRANCH);
+                    btn.style.foreground = Some(SemanticColorRole::Muted);
+                    btn
+                })
                 .flex_shrink(1.0)
                 .min_width(LengthSpec::Px(0.0))
                 .label(move || tools.git_branch().get().trim().to_owned())
@@ -273,11 +275,29 @@ pub fn build_composer_status_bar(store: Store<WorkbenchStore>) -> impl IntoView 
         ));
     });
 
-    widget(StatusBar::new().label("工作区上下文状态").chrome(false)).children((
-        left_group,
-        widget(Stack::spacer()),
-        telemetry_readout,
-    ))
+    let right_group = widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xxs)
+            .wrap(true)
+            .align(AlignSpec::Center)
+            .justify(JustifySpec::End)
+            .shrink(1.0)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((telemetry_readout, trailing_pickers));
+
+    widget(StatusBar::new().label("工作区上下文状态").chrome(false)).children(
+        widget(
+            Stack::bar(0.0)
+                .gap_step(SpacingStep::Xs)
+                .wrap(true)
+                .justify(JustifySpec::SpaceBetween)
+                .align(AlignSpec::Center)
+                .width(LengthSpec::Fill)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((left_group, widget(Stack::spacer()), right_group)),
+    )
 }
 
 fn format_compact_tokens(tokens: u64) -> String {

@@ -20,14 +20,11 @@ use lilia_storage::LiliaDataPaths;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{
     ActionRegistry, AppContext, Breadcrumb, CommandPalette, ConfirmDialog, DesktopShell, Dialog,
-    DocumentId, Entity, FrameworkError, ImageViewer, Keymap, KeymapState, MountedView, OverlayHost,
-    Panel, SplitPane, StableNodeId, Toast, ToastDismissed, ToastStack, ToastTone,
+    DocumentId, Entity, FrameworkError, ImageViewer, Keymap, KeymapState, MountedView,
+    StableNodeId, Toast, ToastDismissed, ToastStack, ToastTone,
 };
 use nana_ui::settings::AppearanceSettings;
-use nana_ui::theme::{
-    CompiledTheme, ThemeAppearance, ThemeDefinition, ThemeTokens, builtin_theme_arc,
-    install_theme_tokens,
-};
+use nana_ui::theme::{CompiledTheme, ThemeAppearance, ThemeDefinition, install_theme_definition};
 use nana_ui::{
     ApplicationState, ApplicationWindow, RegionId, RoutedInput, RuntimeProgramContext,
     RuntimeProgramUpdate,
@@ -45,7 +42,7 @@ use crate::messages::{
 use crate::store::{
     ComposerAttachmentRow, ConversationStoreStoreFields, QueuedPromptItem, ShellStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
-    WorkspaceLayoutPrefs, current_unix_ms, effective_right_panel,
+    WorkspaceLayoutPrefs, current_unix_ms, is_dock_pane_open_untracked,
 };
 use crate::view::{mount_workbench_view_with_handles, place_toast_stack, toast_tone_from_str};
 
@@ -112,10 +109,6 @@ pub struct WindowSession {
     pub mounted: MountedView,
     pub breadcrumb: Entity<Breadcrumb>,
     pub shell: Entity<DesktopShell>,
-    pub floating_left_host: Entity<OverlayHost>,
-    pub floating_left_panel: Entity<Panel>,
-    pub floating_right_host: Entity<OverlayHost>,
-    pub floating_right_panel: Entity<Panel>,
     pub toast_stack: Entity<ToastStack>,
     pub active_toasts: Vec<Entity<Toast>>,
     pub toast_viewport_size: (f32, f32),
@@ -132,7 +125,6 @@ pub struct WindowSession {
     pub program_context: Option<RuntimeProgramContext<DesktopMessage>>,
     pub live_terminal_call_id: String,
     pub layout_resize_dirty: bool,
-    pub inspector_resize_dirty: bool,
 }
 
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
@@ -505,28 +497,12 @@ impl LiliaDesktopApp {
         self.appearance_settings
     }
 
-    pub(crate) fn theme_tokens(&self) -> ThemeTokens {
-        let base = ThemeDefinition::for_appearance(self.appearance);
-        let mut tokens = ThemeTokens::from_definition(&base)
-            .with_workspace_corners(self.appearance_settings.workspace_corners_enabled())
-            .with_backdrop(
-                self.appearance_settings
-                    .window_material()
-                    .wants_transparent_surface(),
-                self.appearance_settings.backdrop_target(),
-                self.appearance_settings.backdrop_opacity(),
-                self.appearance_settings.titlebar_follows_sidebar(),
-            );
-        tokens.metrics = self.appearance_settings.metrics();
-        tokens
+    pub(crate) fn theme_definition(&self) -> ThemeDefinition {
+        crate::theme::build_lilia_theme_definition(self.appearance, self.appearance_settings)
     }
 
     pub(crate) fn compiled_theme(&self) -> Arc<CompiledTheme> {
-        self.theme_tokens()
-            .definition(self.appearance)
-            .compile()
-            .map(Arc::new)
-            .unwrap_or_else(|_| builtin_theme_arc(self.appearance))
+        crate::theme::compile_lilia_theme(self.appearance, self.appearance_settings)
     }
 
     #[cfg(test)]
@@ -732,7 +708,7 @@ impl LiliaDesktopApp {
         document: DocumentId,
         defer_heavy_io: bool,
     ) -> Result<(), DesktopError> {
-        install_theme_tokens(cx, self.appearance, self.theme_tokens())?;
+        install_theme_definition(cx, &self.theme_definition())?;
         let initial_state = self.build_initial_store_inner(defer_heavy_io)?;
         if !initial_state.shell.active_task_id.is_empty()
             && let Ok(parsed_task) = lilia_harness::TaskId::new(&initial_state.shell.active_task_id)
@@ -769,10 +745,6 @@ impl LiliaDesktopApp {
                 mounted: handles.mounted,
                 breadcrumb: handles.breadcrumb,
                 shell: handles.shell,
-                floating_left_host: handles.floating_left_host,
-                floating_left_panel: handles.floating_left_panel,
-                floating_right_host: handles.floating_right_host,
-                floating_right_panel: handles.floating_right_panel,
                 toast_stack: handles.toast_stack,
                 active_toasts: Vec::new(),
                 toast_viewport_size,
@@ -789,9 +761,9 @@ impl LiliaDesktopApp {
                 program_context: None,
                 live_terminal_call_id: String::new(),
                 layout_resize_dirty: false,
-                inspector_resize_dirty: false,
             },
         );
+        self.sync_dock_targets(window_id, cx);
         if let Some((tone, message)) = initial_toast {
             self.pending_toasts.push_back((tone, message));
             self.sync_window_toast(window_id, cx)?;
@@ -807,7 +779,7 @@ impl LiliaDesktopApp {
         let Some(session) = self.windows.get_mut(&window_id) else {
             return Ok(());
         };
-        if session.toast_viewport_size != self.window_size {
+        if session.toast_viewport_size != self.window_size || !self.pending_toasts.is_empty() {
             let viewport = self.window_size;
             cx.update_component(session.toast_stack, |stack, _| {
                 place_toast_stack(stack, viewport);
@@ -1877,10 +1849,8 @@ impl ApplicationState for LiliaDesktopApp {
             if *focused && let Some(session) = self.windows.get(win_id) {
                 let store = session.store;
                 let active_tab = store.shell().active_tab().get_untracked();
-                let files_visible = active_tab == WorkbenchTab::Files
-                    || (!active_tab.is_full_page()
-                        && store.shell().inspector_visible().get_untracked()
-                        && effective_right_panel(store) == WorkbenchTab::Files);
+                let files_visible = !active_tab.is_full_page()
+                    && is_dock_pane_open_untracked(store, WorkbenchTab::Files);
                 if files_visible {
                     context.dispatch(CodingMsg::RefreshWorkspaceFiles.into());
                 }
@@ -2044,19 +2014,9 @@ impl ApplicationState for LiliaDesktopApp {
                 {
                     let store = session.store;
                     let shell_entity = session.shell;
-                    let dock_node_id = session.targets.mounted_node_id(
-                        cx.world(),
-                        crate::target_ids::INSPECTOR_TERMINAL_DOCK_SPLIT,
-                    );
                     let shell_store = store.shell();
-                    let tools_store = store.tools();
-                    let is_full_page = shell_store.active_tab().get_untracked().is_full_page();
                     let sidebar_visible = shell_store.sidebar_visible().get_untracked();
-                    let inspector_visible =
-                        shell_store.inspector_visible().get_untracked() && !is_full_page;
                     let mut sidebar_changed = false;
-                    let mut inspector_changed = false;
-                    let mut dock_changed = false;
 
                     if sidebar_visible
                         && let Ok(extent) = cx.read(shell_entity, |s| {
@@ -2076,71 +2036,23 @@ impl ApplicationState for LiliaDesktopApp {
                         }
                     }
 
-                    if inspector_visible
-                        && shell_store.inspector_pinned().get_untracked()
-                        && let Ok(extent) = cx.read(shell_entity, |s| {
-                            s.model.region_extent(&RegionId::Inspector)
-                        })
-                    {
-                        let width = extent
-                            .clamp(
-                                crate::view::INSPECTOR_MIN_WIDTH_PX,
-                                crate::view::INSPECTOR_MAX_WIDTH_PX,
-                            )
-                            .round() as u32;
-                        if width > 0 && shell_store.inspector_width_px().get_untracked() != width {
-                            shell_store.inspector_width_px().set(width);
-                            shell_store.inspector_user_resized().set(true);
-                            inspector_changed = true;
-                        }
+                    if sidebar_changed && let Some(session) = self.windows.get_mut(&id) {
+                        session.layout_resize_dirty = true;
                     }
 
-                    if inspector_visible
-                        && tools_store.right_terminal_dock_open().get_untracked()
-                        && let Some(node_id) = dock_node_id
-                        && let Ok(size) = cx
-                            .read(Entity::<SplitPane>::from_stable_id(node_id), |s| {
-                                s.model.size()
-                            })
-                    {
-                        let height = size.clamp(140.0, 520.0).round() as u32;
-                        if height > 0
-                            && tools_store.right_terminal_dock_height_px().get_untracked() != height
-                        {
-                            tools_store.right_terminal_dock_height_px().set(height);
-                            dock_changed = true;
-                        }
-                    }
-
-                    if (sidebar_changed || inspector_changed || dock_changed)
+                    let should_persist = if matches!(pointer.phase, PointerPhase::Up)
                         && let Some(session) = self.windows.get_mut(&id)
                     {
-                        session.layout_resize_dirty = true;
-                        if inspector_changed {
-                            session.inspector_resize_dirty = true;
-                        }
-                    }
-
-                    let (should_persist, should_sync_browser) =
-                        if matches!(pointer.phase, PointerPhase::Up)
-                            && let Some(session) = self.windows.get_mut(&id)
-                        {
-                            (
-                                std::mem::take(&mut session.layout_resize_dirty),
-                                std::mem::take(&mut session.inspector_resize_dirty),
-                            )
-                        } else {
-                            (false, false)
-                        };
+                        std::mem::take(&mut session.layout_resize_dirty)
+                    } else {
+                        false
+                    };
 
                     if should_persist {
                         self.persist_workspace_layout_prefs(id);
                     }
-                    if should_sync_browser {
-                        self.sync_browser_viewport_to_panel_size(id, cx, Some(context));
-                    }
 
-                    if sidebar_changed || inspector_changed || dock_changed {
+                    if sidebar_changed {
                         let _ = cx.flush_reactive();
                         return Ok(RuntimeProgramUpdate::redraw(id));
                     }
@@ -2150,15 +2062,8 @@ impl ApplicationState for LiliaDesktopApp {
                 let hit_terminal = self.windows.get(&id).is_some_and(|session| {
                     let shell = session.store.shell();
                     let active_tab = shell.active_tab().get_untracked();
-                    let terminal_visible = active_tab == WorkbenchTab::Terminal
-                        || (!active_tab.is_full_page()
-                            && shell.inspector_visible().get_untracked()
-                            && (effective_right_panel(session.store) == WorkbenchTab::Terminal
-                                || session
-                                    .store
-                                    .tools()
-                                    .right_terminal_dock_open()
-                                    .get_untracked()));
+                    let terminal_visible = !active_tab.is_full_page()
+                        && is_dock_pane_open_untracked(session.store, WorkbenchTab::Terminal);
                     let modal_blocking = shell.confirm_open().get_untracked()
                         || shell.command_palette_open().get_untracked()
                         || session
@@ -2473,7 +2378,7 @@ impl LiliaDesktopApp {
         }
         self.sync_browser_poll_schedule(window_id);
         self.sync_window_toast(window_id, cx)?;
-        self.sync_floating_panel_overlays(window_id, cx)?;
+        self.sync_dock_targets(window_id, cx);
         Ok(window_commands)
     }
 }

@@ -353,8 +353,9 @@ where
 {
     let reveal = RevealState::new();
     let bubble = Stack::column(0.0)
-        .padding_step(SpacingStep::Xl, SpacingStep::Md)
-        .surface(SemanticColorRole::AccentSoft)
+        .padding_step(SpacingStep::Lg, SpacingStep::Md)
+        .surface(SemanticColorRole::Raised)
+        .border(SemanticColorRole::BorderSoft, HAIRLINE)
         .width(LengthSpec::Shrink)
         .shrink(1.0)
         .min_width(LengthSpec::Px(0.0))
@@ -464,7 +465,7 @@ where
 
     let rail_line = widget(
         Stack::column(0.0)
-            .surface(SemanticColorRole::Border)
+            .surface(SemanticColorRole::BorderSoft)
             .with_layout(|layout| {
                 layout.position = PositionSpec::Absolute;
                 layout.offset_top = Some(LengthSpec::Px(0.0));

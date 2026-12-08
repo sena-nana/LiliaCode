@@ -12,8 +12,8 @@ pub(crate) use editor_drawer::{
 use std::sync::Arc;
 
 use nana_ui::runtime::view::{
-    El, IntoView, Store, StorePath, dynamic, empty_state, segmented, segmented_option, tag, when,
-    widget,
+    AnyView, El, IntoView, Store, StorePath, dynamic, empty_state, segmented, segmented_option,
+    tag, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, ControlSize, JustifySpec, LengthSpec, SegmentedOptionChosen,
@@ -45,16 +45,18 @@ pub(crate) fn settings_model() -> SettingsModel {
     let tabs = SETTINGS_SECTION_SPECS
         .iter()
         .map(|&(section, label)| {
-            let icon = match section {
-                SettingsSection::Appearance => tabler::PALETTE,
-                SettingsSection::Providers => tabler::CPU,
-                SettingsSection::Permissions => tabler::SHIELD_CHECK,
-                SettingsSection::Capabilities => tabler::PLUG,
-                SettingsSection::MemoryAutomations => tabler::BRAIN,
-                SettingsSection::Remote => tabler::DEVICE_MOBILE,
-                SettingsSection::Advanced => tabler::ADJUSTMENTS,
+            let (icon, group) = match section {
+                SettingsSection::Appearance => (tabler::PALETTE, "常规"),
+                SettingsSection::Providers => (tabler::CPU, "模型与能力"),
+                SettingsSection::Permissions => (tabler::SHIELD_CHECK, "模型与能力"),
+                SettingsSection::Capabilities => (tabler::PLUG, "模型与能力"),
+                SettingsSection::MemoryAutomations => (tabler::BRAIN, "模型与能力"),
+                SettingsSection::Remote => (tabler::DEVICE_MOBILE, "系统与开发者"),
+                SettingsSection::Advanced => (tabler::ADJUSTMENTS, "系统与开发者"),
             };
-            SettingsTab::new(section.as_str(), label).icon(icon)
+            SettingsTab::new(section.as_str(), label)
+                .icon(icon)
+                .group(group)
         })
         .collect::<Vec<_>>();
     SettingsModel::new(SettingsSection::Appearance.as_str(), tabs)
@@ -97,6 +99,27 @@ pub(super) fn list_section_column() -> Stack {
     Stack::column(0.0)
         .gap_step(SpacingStep::Md)
         .min_width(LengthSpec::Px(0.0))
+}
+
+pub(super) fn drawer_form_section(title: Option<&'static str>, rows: Vec<AnyView>) -> AnyView {
+    let body = widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Md)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children(rows);
+    match title {
+        Some(title) => widget(
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Sm)
+                .width(LengthSpec::Fill)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((section_heading(title), body))
+        .into_any(),
+        None => body.into_any(),
+    }
 }
 
 pub(super) fn settings_item_header() -> Stack {
@@ -166,29 +189,10 @@ pub(super) fn settings_empty_action_card(
     is_empty: impl Fn() -> bool + Send + Sync + 'static,
     title: &'static str,
     message: &'static str,
-    action_label: &'static str,
-    editor: SettingsEditor,
+    _action_label: &'static str,
+    _editor: SettingsEditor,
 ) -> impl IntoView {
-    when(is_empty, move || {
-        widget(surface_item_card(SpacingStep::Sm)).children(
-            empty_state(title)
-                .message(Some(Arc::from(message)))
-                .compact(true)
-                .action(
-                    widget(
-                        Button::new(action_label)
-                            .kind(ButtonKind::Primary)
-                            .size(ControlSize::Small)
-                            .icon(tabler::PLUS),
-                    )
-                    .on_cx(move |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(DesktopMessage::from(SettingsMsg::OpenEditor(
-                            editor,
-                        )));
-                    }),
-                ),
-        )
-    })
+    settings_empty_card(is_empty, title, message)
 }
 
 pub(super) fn small_button(label: impl Into<String>, kind: ButtonKind) -> El<Button> {
@@ -201,6 +205,10 @@ pub(super) fn primary_small_button(label: impl Into<String>) -> El<Button> {
 
 pub(super) fn subtle_small_button(label: impl Into<String>) -> El<Button> {
     small_button(label, ButtonKind::Subtle)
+}
+
+pub(super) fn ghost_small_button(label: impl Into<String>) -> El<Button> {
+    small_button(label, ButtonKind::Ghost)
 }
 
 pub(super) fn danger_small_button(label: impl Into<String>) -> El<Button> {
@@ -444,10 +452,10 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
         },
     );
 
-    widget(SettingsPage::new(
-        settings_model(),
-        settings_state_for(initial_section),
-    ))
+    widget(
+        SettingsPage::new(settings_model(), settings_state_for(initial_section))
+            .content_max_width(CHAT_CONTENT_MAX_WIDTH),
+    )
     .bind(move |page| {
         let next = settings_state_for(settings.active_settings_section().get());
         if page.state != next {

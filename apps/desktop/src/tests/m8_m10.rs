@@ -136,17 +136,30 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
         .inspector_width_px()
         .get_untracked();
     assert_eq!(inspector_width, crate::view::INSPECTOR_MAX_WIDTH_PX as u32);
-    let shell_entity = app
-        .window_session(WindowId::PRIMARY)
-        .expect("session")
-        .shell;
-    let shell_extent = document
+    let session = app.window_session(WindowId::PRIMARY).expect("session");
+    let shell_entity = session.shell;
+    let inspector_region = document
         .context()
         .read(shell_entity, |shell| {
-            shell.model.region_extent(&nana_ui::RegionId::Inspector)
+            shell
+                .model
+                .layout()
+                .region(&nana_ui::RegionId::Inspector)
+                .is_some()
         })
         .expect("read shell");
-    assert_eq!(shell_extent, inspector_width as f32);
+    assert!(
+        !inspector_region,
+        "DesktopShell must not define a fixed RegionId::Inspector right rail"
+    );
+    let top_ratio = match session.store.shell().dock_root().get_untracked() {
+        nana_ui::runtime::DockNode::Split { ratio, .. } => ratio,
+        other => panic!("expected top horizontal DockNode::Split, got {other:?}"),
+    };
+    assert!(
+        (0.2..=0.8).contains(&top_ratio) && top_ratio < 0.56,
+        "clamped max inspector width must shrink left split ratio from default 0.56, got {top_ratio}"
+    );
 
     // Ctrl+N creates a new task
     assert!(

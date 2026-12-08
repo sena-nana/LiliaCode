@@ -1463,15 +1463,15 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
         .filter_map(|item| item["id"].as_str())
         .collect();
     assert!(target_ids.contains(&crate::target_ids::TAB_DIFF));
+    assert!(target_ids.contains(&crate::target_ids::TAB_FILES));
     assert!(target_ids.contains(&crate::target_ids::TAB_TERMINAL));
-    assert!(target_ids.contains(&crate::target_ids::MORE_PANELS_MENU));
+    assert!(target_ids.contains(&crate::target_ids::TITLEBAR_MORE_PANELS));
     assert!(target_ids.contains(&crate::target_ids::TAB_SETTINGS));
     assert!(target_ids.contains(&crate::target_ids::STATUS_PROJECT_OPEN));
     assert!(target_ids.contains(&crate::target_ids::COMPOSER_MODE_MENU));
     assert!(target_ids.contains(&crate::target_ids::COMPOSER_INPUT));
     // Sidebar header "打开项目" tool button stays visible at rest for discoverability.
     assert!(target_ids.contains(&crate::target_ids::PROJECT_OPEN));
-    assert!(!target_ids.contains(&crate::target_ids::TAB_FILES));
     assert!(!target_ids.contains(&crate::target_ids::INSPECTOR));
     assert!(!target_ids.contains(&crate::target_ids::SETTINGS_PROVIDER_SAVE));
 
@@ -1556,18 +1556,6 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
         .collect();
     assert!(!after_toggle_ids.contains(&crate::target_ids::INSPECTOR));
 
-    let more_menu_res = crate::agent_debug::handle_sync_request(
-        &mut app,
-        WindowId::PRIMARY,
-        document.context_mut(),
-        &serde_json::json!({
-            "command": "ui-click",
-            "targetId": crate::target_ids::MORE_PANELS_MENU,
-        }),
-    );
-    assert_eq!(more_menu_res["ok"], true);
-    document.flush(viewport, &mut shaper).expect("layout flush");
-
     let files_res = crate::agent_debug::handle_sync_request(
         &mut app,
         WindowId::PRIMARY,
@@ -1580,6 +1568,63 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
     assert_eq!(files_res["ok"], true);
     assert_eq!(files_res["observation"]["activeTab"], "files");
     document.flush(viewport, &mut shaper).expect("layout flush");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(crate::store::is_dock_pane_open_untracked(
+            session.store,
+            crate::store::WorkbenchTab::Files
+        ));
+        let inspector_region = document
+            .context()
+            .read(session.shell, |s| {
+                s.model
+                    .layout()
+                    .region(&nana_ui::RegionId::Inspector)
+                    .is_some()
+            })
+            .expect("read shell");
+        assert!(
+            !inspector_region,
+            "workspace must have no fixed RegionId::Inspector right rail"
+        );
+    }
+    app.handle_shell_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        crate::messages::ShellMsg::ViewportResized {
+            width: 820.0,
+            height: 700.0,
+        },
+    )
+    .expect("resize narrow");
+    document
+        .flush(
+            nana_ui::runtime::LayoutViewport::new(820.0, 700.0),
+            &mut shaper,
+        )
+        .expect("narrow flush");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(
+            crate::store::is_dock_pane_open_untracked(
+                session.store,
+                crate::store::WorkbenchTab::Files
+            ),
+            "Dock pane must stay mounted inside Dock across narrow viewport resizes"
+        );
+    }
+    app.handle_shell_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        crate::messages::ShellMsg::ViewportResized {
+            width: viewport.width,
+            height: viewport.height,
+        },
+    )
+    .expect("restore wide");
+    document.flush(viewport, &mut shaper).expect("wide flush");
     let files_snapshot = crate::agent_debug::handle_sync_request(
         &mut app,
         WindowId::PRIMARY,
@@ -2105,14 +2150,6 @@ fn activity_panel_drill_down_back_and_width_behavior() {
             session.store.shell().activity_focus_id().get_untracked(),
             "src/main.rs"
         );
-        assert_eq!(
-            session.store.shell().inspector_width_px().get_untracked(),
-            crate::view::default_detail_width_for_viewport(1440.0)
-        );
-        assert_eq!(
-            session.store.shell().inspector_width_px().get_untracked(),
-            634
-        );
     }
 
     app.close_right_panel(WindowId::PRIMARY, document.context_mut())
@@ -2184,10 +2221,10 @@ fn right_workbench_supports_single_panel_toggle_switch_and_close() {
             session.store.shell().active_right_panel().get_untracked(),
             crate::store::WorkbenchTab::Diff
         );
-        assert_eq!(
-            session.store.shell().inspector_width_px().get_untracked(),
-            634
-        );
+        assert!(crate::store::is_dock_pane_open_untracked(
+            session.store,
+            crate::store::WorkbenchTab::Diff
+        ));
     }
 
     app.toggle_right_panel(
@@ -2195,21 +2232,21 @@ fn right_workbench_supports_single_panel_toggle_switch_and_close() {
         document.context_mut(),
         crate::store::WorkbenchTab::Terminal,
     )
-    .expect("switch right panel to terminal");
+    .expect("dock terminal alongside diff");
     document
         .flush(viewport, &mut shaper)
         .expect("flush switched panel");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert!(session.store.shell().inspector_visible().get_untracked());
-        assert_eq!(
-            session.store.shell().active_right_panel().get_untracked(),
+        assert!(crate::store::is_dock_pane_open_untracked(
+            session.store,
+            crate::store::WorkbenchTab::Diff
+        ));
+        assert!(crate::store::is_dock_pane_open_untracked(
+            session.store,
             crate::store::WorkbenchTab::Terminal
-        );
-        assert_eq!(
-            session.store.shell().active_tab().get_untracked(),
-            crate::store::WorkbenchTab::Terminal
-        );
+        ));
     }
 
     app.toggle_right_panel(
@@ -2218,6 +2255,28 @@ fn right_workbench_supports_single_panel_toggle_switch_and_close() {
         crate::store::WorkbenchTab::Terminal,
     )
     .expect("toggle terminal closed");
+    document
+        .flush(viewport, &mut shaper)
+        .expect("flush closed terminal");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(session.store.shell().inspector_visible().get_untracked());
+        assert!(!crate::store::is_dock_pane_open_untracked(
+            session.store,
+            crate::store::WorkbenchTab::Terminal
+        ));
+        assert!(crate::store::is_dock_pane_open_untracked(
+            session.store,
+            crate::store::WorkbenchTab::Diff
+        ));
+    }
+
+    app.toggle_right_panel(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        crate::store::WorkbenchTab::Diff,
+    )
+    .expect("toggle diff closed");
     document
         .flush(viewport, &mut shaper)
         .expect("flush closed panel");
@@ -2807,10 +2866,10 @@ fn whole_app_workspace_files_explorer_and_diff_split_toggle() {
             WorkbenchTab::Files
         );
         assert!(session.store.shell().inspector_visible().get_untracked());
-        assert_eq!(
-            session.store.shell().inspector_width_px().get_untracked(),
-            634
-        );
+        assert!(crate::store::is_dock_pane_open_untracked(
+            session.store,
+            WorkbenchTab::Files
+        ));
         assert_eq!(
             session.store.tools().selected_file_path().get_untracked(),
             "src/lib.rs"
@@ -3882,7 +3941,7 @@ fn stage2_flat_composer_textarea_has_no_border_and_uses_auto_grow() {
         .context()
         .read(composer_entity, |ta| {
             assert!(ta.bare, "composer TextArea must enable bare(true)");
-            assert_eq!(ta.auto_grow, Some((2, 6)));
+            assert_eq!(ta.auto_grow, Some((1, 6)));
         })
         .expect("read composer TextArea");
     let projected = document
@@ -5233,6 +5292,13 @@ fn stage_a_settings_page_and_appearance_section_persistence() {
             .targets
             .mounted_node_id(world, crate::target_ids::SETTINGS_APPEARANCE_SECTION)
             .expect("appearance section id");
+        let sec_box = world
+            .layout_box(sec_id)
+            .expect("appearance section layout box");
+        assert!(
+            sec_box.x > 350.0,
+            "expected centered settings content column (x > 350), got {sec_box:?}"
+        );
         assert!(
             document
                 .context()
@@ -5250,6 +5316,28 @@ fn stage_a_settings_page_and_appearance_section_persistence() {
         AppearanceEvent::WorkspaceCorners(false),
     )
     .expect("disable workspace corners");
+    document
+        .context_mut()
+        .flush_reactive()
+        .expect("flush after appearance event");
+    document
+        .flush(viewport, &mut shaper)
+        .expect("relayout after appearance event");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let world = document.context().world();
+        let sec_id = session
+            .targets
+            .mounted_node_id(world, crate::target_ids::SETTINGS_APPEARANCE_SECTION)
+            .expect("appearance section id after update");
+        let sec_box = world
+            .layout_box(sec_id)
+            .expect("appearance section layout box after update");
+        assert!(
+            sec_box.x > 350.0,
+            "expected centered settings content column to stay centered after update, got {sec_box:?}"
+        );
+    }
     app.toggle_sidebar(WindowId::PRIMARY, document.context_mut())
         .expect("hide sidebar");
     assert!(home.path().join("appearance-settings.json").exists());
@@ -5288,6 +5376,12 @@ fn stage_a_files_find_replace_bar_search_and_replace() {
 
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
+    app.select_tab(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        crate::store::WorkbenchTab::Files,
+    )
+    .expect("open files pane");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
@@ -5295,17 +5389,6 @@ fn stage_a_files_find_replace_bar_search_and_replace() {
             .shell()
             .active_project_id()
             .set(String::from("proj-demo"));
-        session.store.shell().inspector_visible().set(true);
-        session
-            .store
-            .shell()
-            .active_right_panel()
-            .set(crate::store::WorkbenchTab::Files);
-        session
-            .store
-            .shell()
-            .active_tab()
-            .set(crate::store::WorkbenchTab::Files);
         session
             .store
             .tools()
@@ -5333,8 +5416,8 @@ fn stage_a_files_find_replace_bar_search_and_replace() {
         session.store.tools().selected_file_truncated().set(false);
     }
     document.context_mut().flush_reactive().expect("flush");
-    app.sync_floating_panel_overlays(WindowId::PRIMARY, document.context_mut())
-        .expect("sync floating panel overlays");
+    app.sync_runtime_dock(WindowId::PRIMARY, document.context_mut())
+        .expect("sync runtime dock");
     document.flush(viewport, &mut shaper).expect("layout");
 
     let (find_bar_id, editor_id) = {
@@ -5433,7 +5516,8 @@ fn stage_a_agent_debug_mounted_targets_and_ui_input_generalization() {
         .filter_map(|t| t["id"].as_str())
         .collect();
     assert!(!ids_closed.contains(&crate::target_ids::MODE_CODE));
-    assert!(!ids_closed.contains(&crate::target_ids::TAB_FILES));
+    assert!(!ids_closed.contains(&crate::target_ids::COMPOSER_ATTACH_FILES));
+    assert!(ids_closed.contains(&crate::target_ids::TAB_FILES));
 
     let open_mode = crate::agent_debug::handle_sync_request(
         &mut app,
@@ -5460,7 +5544,18 @@ fn stage_a_agent_debug_mounted_targets_and_ui_input_generalization() {
     assert_eq!(click_code["observation"]["activeMode"], "code");
     document.flush(viewport, &mut shaper).expect("layout");
 
-    // 2) ui-input works on non-composer bound inputs (e.g. SIDEBAR_SEARCH) and rejects non-inputs.
+    // 2) ui-input works on non-composer bound inputs (after expanding SIDEBAR_SEARCH) and rejects non-inputs.
+    let toggle_search = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({
+            "command": "ui-click",
+            "targetId": crate::target_ids::SIDEBAR_SEARCH_TOGGLE,
+        }),
+    );
+    assert_eq!(toggle_search["ok"], true);
+    document.flush(viewport, &mut shaper).expect("layout");
     let search_res = crate::agent_debug::handle_sync_request(
         &mut app,
         WindowId::PRIMARY,
@@ -7719,19 +7814,14 @@ fn us06_browser_host_surface_mapping_coalescing_and_offline_routing() {
 
     let snap_path = home.path().join("surface.png");
     let png_bytes = super::write_sample_png(&snap_path, 8, 4, &[200u8; 128]);
+    app.select_tab(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        crate::store::WorkbenchTab::Browser,
+    )
+    .expect("open browser pane");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.shell().inspector_visible().set(true);
-        session
-            .store
-            .shell()
-            .active_right_panel()
-            .set(crate::store::WorkbenchTab::Browser);
-        session
-            .store
-            .shell()
-            .active_tab()
-            .set(crate::store::WorkbenchTab::Browser);
         session.store.tools().browser_available().set(false);
         session
             .store
@@ -9609,17 +9699,14 @@ fn wave2_right_terminal_dock_pty_links_and_browser_controls() {
     document.flush(viewport, &mut shaper).expect("layout flush");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(
-            session
-                .store
-                .tools()
-                .right_terminal_dock_open()
-                .get_untracked()
-        );
-        assert_eq!(
-            session.store.shell().active_right_panel().get_untracked(),
+        assert!(crate::store::is_dock_pane_open_untracked(
+            session.store,
+            WorkbenchTab::Terminal
+        ));
+        assert!(crate::store::is_dock_pane_open_untracked(
+            session.store,
             WorkbenchTab::Diff
-        );
+        ));
     }
     let mounted_roots = app
         .window_session(WindowId::PRIMARY)
@@ -10245,13 +10332,13 @@ fn p1_6_pty_open_detected_link_uses_one_based_coords_and_exits_settings() {
         .store;
     assert_eq!(
         store.shell().active_tab().get_untracked(),
-        crate::store::WorkbenchTab::Conversation
-    );
-    assert!(store.shell().inspector_visible().get_untracked());
-    assert_eq!(
-        crate::store::effective_right_panel(store),
         crate::store::WorkbenchTab::Files
     );
+    assert!(store.shell().inspector_visible().get_untracked());
+    assert!(crate::store::is_dock_pane_open_untracked(
+        store,
+        crate::store::WorkbenchTab::Files
+    ));
     let jump = store
         .tools()
         .pending_editor_jump()
@@ -10644,7 +10731,7 @@ fn wave1_parity_redesign_slash_commands_thinking_and_draft_preservation() {
 
 #[test]
 fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_browser_tags() {
-    use nana_ui::runtime::{Chip, Entity, SidebarRow, SidebarRowTone, SplitPane, Text};
+    use nana_ui::runtime::{Chip, Entity, SidebarRow, SidebarRowTone, Text};
 
     let home = tempfile::tempdir().expect("temp home");
     let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
@@ -10666,28 +10753,32 @@ fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_
         crate::store::WorkbenchTab::Diff,
     )
     .expect("open diff inspector");
-    store.tools().right_terminal_dock_open().set(true);
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        crate::messages::DesktopMessage::from(
+            crate::messages::TerminalBrowserMsg::ToggleRightTerminalDock,
+        ),
+    )
+    .expect("toggle terminal dock");
     store.tools().right_terminal_dock_height_px().set(380);
     store.shell().sidebar_width_px().set(290);
     store.shell().sidebar_user_resized().set(true);
+    let mut shaper = NanaTextShaper::default();
     document.context_mut().flush_reactive().expect("flush");
+    document
+        .flush(LayoutViewport::new(1280.0, 800.0), &mut shaper)
+        .expect("layout flush");
 
-    let dock_node = app
-        .window_session(WindowId::PRIMARY)
-        .expect("session")
-        .targets
-        .mounted_node_id(
-            document.context().world(),
-            crate::target_ids::INSPECTOR_TERMINAL_DOCK_SPLIT,
-        )
-        .expect("terminal dock split target must be mounted");
-    let dock_size = document
-        .context()
-        .read(Entity::<SplitPane>::from_stable_id(dock_node), |s| {
-            s.model.size()
-        })
-        .expect("read SplitPane model size");
-    assert_eq!(dock_size, 380.0);
+    assert!(crate::store::is_dock_pane_open_untracked(
+        store,
+        crate::store::WorkbenchTab::Diff
+    ));
+    assert!(crate::store::is_dock_pane_open_untracked(
+        store,
+        crate::store::WorkbenchTab::Terminal
+    ));
 
     // MCP elicitation on the active task must elevate the sidebar task row to Warning tone.
     store
@@ -10725,11 +10816,12 @@ fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_
     assert_eq!(attention_row_tone, SidebarRowTone::Warning);
 
     // Browser target chips render as read-only Tag badges rather than orphaned clickable Chip controls.
-    store.tools().right_terminal_dock_open().set(false);
-    store
-        .shell()
-        .active_right_panel()
-        .set(crate::store::WorkbenchTab::Browser);
+    app.select_tab(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        crate::store::WorkbenchTab::Browser,
+    )
+    .expect("open browser pane");
     store
         .tools()
         .active_browser_tab_key()
@@ -10822,4 +10914,296 @@ fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_
         380
     );
     assert_eq!(store2.shell().sidebar_width_px().get_untracked(), 290);
+}
+
+fn count_element_tag(
+    world: &nana_ui::runtime::UiWorld,
+    roots: &[nana_ui::runtime::StableNodeId],
+    expected_tag: &str,
+) -> usize {
+    collect_subtree_ids(world, roots)
+        .into_iter()
+        .filter(|id| {
+            world.node(*id).is_some_and(|snapshot| match snapshot.kind {
+                nana_ui::runtime::NodeKind::Element { ref tag } => tag.as_str() == expected_tag,
+                _ => false,
+            })
+        })
+        .count()
+}
+
+#[test]
+fn batch1_zero_right_rail_and_frameless_conversation_on_startup() {
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(9301).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+
+    let session = app.window_session(WindowId::PRIMARY).expect("session");
+    let shell_entity = session.shell;
+    let has_right_rail = document
+        .context()
+        .read(shell_entity, |s| {
+            s.model
+                .layout()
+                .region(&nana_ui::RegionId::Inspector)
+                .is_some()
+        })
+        .expect("read shell");
+    assert!(
+        !has_right_rail,
+        "DesktopShell must not define RegionId::Inspector right rail"
+    );
+    assert!(!session.store.shell().inspector_visible().get_untracked());
+    assert_eq!(
+        session.store.shell().dock_hidden().get_untracked(),
+        crate::store::default_dock_hidden()
+    );
+
+    let roots = session.mounted.roots().to_vec();
+    assert_eq!(
+        count_element_tag(document.context().world(), &roots, "dock-header"),
+        0,
+        "solo frameless conversation must mount zero dock-header bars"
+    );
+    assert_eq!(
+        count_element_tag(document.context().world(), &roots, "dock-title"),
+        0,
+        "solo frameless conversation must mount zero dock-title bars"
+    );
+    assert!(
+        session
+            .targets
+            .mounted_node_id(document.context().world(), crate::target_ids::INSPECTOR)
+            .is_none()
+    );
+    assert!(
+        session
+            .targets
+            .mounted_node_id(
+                document.context().world(),
+                crate::target_ids::INSPECTOR_CLOSE
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn batch1_dock_smart_split_stack_and_close_restores_conversation() {
+    use nana_ui::runtime::{Dock, Tabs};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(9302).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1440.0, 900.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    app.set_viewport_size(1440.0, 900.0);
+    document.context_mut().flush_reactive().expect("flush");
+
+    // 1) Open Terminal, Diff, and Files; all stack in the right Horizontal Dock group with zero bottom split.
+    app.toggle_right_panel(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        crate::store::WorkbenchTab::Terminal,
+    )
+    .expect("open terminal");
+    app.toggle_right_panel(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        crate::store::WorkbenchTab::Diff,
+    )
+    .expect("open diff");
+    app.toggle_right_panel(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        crate::store::WorkbenchTab::Files,
+    )
+    .expect("open files");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(crate::store::is_dock_pane_open_untracked(
+            session.store,
+            crate::store::WorkbenchTab::Terminal
+        ));
+        assert!(crate::store::is_dock_pane_open_untracked(
+            session.store,
+            crate::store::WorkbenchTab::Diff
+        ));
+        assert!(crate::store::is_dock_pane_open_untracked(
+            session.store,
+            crate::store::WorkbenchTab::Files
+        ));
+
+        let roots = session.mounted.roots().to_vec();
+        assert_eq!(
+            count_element_tag(document.context().world(), &roots, "dock-header"),
+            1,
+            "conversation must remain titleless while right-docked tool tabs share 1 dock-header"
+        );
+        let tab_strips = find_entities::<Tabs>(document.context(), &roots);
+        assert!(
+            tab_strips.iter().any(|(_, entity)| document
+                .context()
+                .read(*entity, |t| t.options.len() >= 3)
+                .unwrap_or(false)),
+            "Terminal, Diff, and Files must tab-stack inside a single right Dock Tabs strip"
+        );
+        let dock_entity = find_entities::<Dock>(document.context(), &roots)
+            .into_iter()
+            .next()
+            .expect("Dock entity mounted")
+            .1;
+        let visible_root = document
+            .context()
+            .read(dock_entity, |d| d.visible_root())
+            .expect("read dock")
+            .expect("visible root");
+        fn has_vertical_split(node: &nana_ui::runtime::DockNode) -> bool {
+            match node {
+                nana_ui::runtime::DockNode::Split {
+                    axis: nana_ui::runtime::DockAxis::Vertical,
+                    ..
+                } => true,
+                nana_ui::runtime::DockNode::Split { first, second, .. } => {
+                    has_vertical_split(first) || has_vertical_split(second)
+                }
+                _ => false,
+            }
+        }
+        assert!(
+            !has_vertical_split(&visible_root),
+            "no panel may dock at the bottom (vertical split): {visible_root:?}"
+        );
+        let flattened = visible_root.flatten();
+        assert!(flattened.iter().any(|id| id.as_ref() == "conversation"));
+        assert!(flattened.iter().any(|id| id.as_ref() == "terminal"));
+        assert!(flattened.iter().any(|id| id.as_ref() == "diff"));
+        assert!(flattened.iter().any(|id| id.as_ref() == "files"));
+    }
+
+    // 2) Close all open tool panes using INSPECTOR_CLOSE clicks and verify frameless Conversation restores.
+    for step in 0..3 {
+        let close_res = crate::agent_debug::handle_sync_request(
+            &mut app,
+            WindowId::PRIMARY,
+            document.context_mut(),
+            &serde_json::json!({
+                "command": "ui-click",
+                "targetId": crate::target_ids::INSPECTOR_CLOSE,
+            }),
+        );
+        assert_eq!(close_res["ok"], true, "close step {step} failed");
+        document.flush(viewport, &mut shaper).expect("flush close");
+    }
+
+    let session = app.window_session(WindowId::PRIMARY).expect("session");
+    assert!(!session.store.shell().inspector_visible().get_untracked());
+    assert_eq!(
+        session.store.shell().active_tab().get_untracked(),
+        crate::store::WorkbenchTab::Conversation
+    );
+    let roots = session.mounted.roots().to_vec();
+    assert_eq!(
+        count_element_tag(document.context().world(), &roots, "dock-header"),
+        0,
+        "closing all tool panes must restore solo frameless Conversation"
+    );
+}
+
+#[test]
+fn batch1_empty_conversation_centered_and_transitions_to_bottom() {
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(9303).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+
+    let (empty_composer_node, empty_composer_y, welcome_height, store) = {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let node = session
+            .targets
+            .mounted_node_id(
+                document.context().world(),
+                crate::target_ids::COMPOSER_INPUT,
+            )
+            .expect("COMPOSER_INPUT mounted");
+        let box_rect = document
+            .context()
+            .world()
+            .layout_box(node)
+            .expect("composer layout box");
+        let welcome_node = session
+            .targets
+            .mounted_node_id(document.context().world(), crate::target_ids::TIMELINE)
+            .expect("welcome timeline header mounted");
+        let welcome_rect = document
+            .context()
+            .world()
+            .layout_box(welcome_node)
+            .expect("welcome layout box");
+        (node, box_rect.y, welcome_rect.height, session.store)
+    };
+    assert!(
+        welcome_height > 20.0,
+        "empty welcome header must not collapse (got height={welcome_height})"
+    );
+    assert!(
+        empty_composer_y > 540.0,
+        "empty conversation composer should be anchored near the bottom (got y={empty_composer_y})"
+    );
+
+    // Adding a timeline entry should keep composer anchored at the bottom without remounting TextArea.
+    store
+        .conversation()
+        .timeline_entries()
+        .set(vec![crate::timeline::TimelineEntryRow::user(
+            "turn-1", "Hello",
+        )]);
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+
+    let session = app.window_session(WindowId::PRIMARY).expect("session");
+    let active_composer_node = session
+        .targets
+        .mounted_node_id(
+            document.context().world(),
+            crate::target_ids::COMPOSER_INPUT,
+        )
+        .expect("COMPOSER_INPUT still mounted");
+    assert_eq!(
+        active_composer_node, empty_composer_node,
+        "transitioning from empty to active conversation must not unmount TextArea"
+    );
+    let active_y = document
+        .context()
+        .world()
+        .layout_box(active_composer_node)
+        .expect("active composer layout box")
+        .y;
+    assert!(
+        (active_y - empty_composer_y).abs() < 40.0,
+        "composer must remain anchored at bottom across empty->active transition (empty y={empty_composer_y}, active y={active_y})"
+    );
 }

@@ -10,13 +10,13 @@ use nana_ui::runtime::view::{
     IntoView, Store, StoreList, StorePath, callout, dynamic, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, JustifySpec, LengthSpec, NativeMarkdown,
-    RichTextEvent, SemanticColorRole, Stack, StatusTone, Text, ViewContext,
+    Activate, AlignSpec, Button, ControlSize, Dock, DockEvent, JustifySpec, LengthSpec,
+    NativeMarkdown, RichTextEvent, SemanticColorRole, Stack, StatusTone, Text, ViewContext,
 };
 use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole};
 
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
-use crate::panels::{CHAT_CONTENT_MAX_WIDTH, build_settings_view};
+use crate::panels::{CHAT_CONTENT_MAX_WIDTH, build_dock_tool_pane, build_settings_view};
 use crate::store::{
     ConversationStoreStoreFields, InterruptedTaskRowStoreFields, LiveTaskStreamState,
     LiveToolCallRow, SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields,
@@ -160,35 +160,122 @@ pub fn build_center_stage(store: Store<WorkbenchStore>) -> impl IntoView {
             if *is_settings {
                 build_settings_view(store).into_any()
             } else {
-                build_conversation_canvas(store).into_any()
+                build_dock_workspace(store).into_any()
             }
         },
     )
     .grow()
 }
 
+fn build_dock_workspace(store: Store<WorkbenchStore>) -> impl IntoView {
+    let shell = store.shell();
+    let mut dock = Dock::new(shell.dock_root().get_untracked())
+        .primary("conversation")
+        .hide_primary_title(true)
+        .closable(true)
+        .allow_float(false)
+        .card_panes(true)
+        .title("conversation", "对话")
+        .title("diff", "变更")
+        .title("files", "文件")
+        .title("terminal", "终端")
+        .title("subagents", "子代理")
+        .title("browser", "浏览器");
+    dock.hidden = shell
+        .dock_hidden()
+        .get_untracked()
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    dock.style.layout_mut().width = Some(LengthSpec::Fill);
+    dock.style.layout_mut().height = Some(LengthSpec::Fill);
+    dock.style.layout_mut().min_width = Some(LengthSpec::Px(0.0));
+    dock.style.layout_mut().min_height = Some(LengthSpec::Px(0.0));
+    dock.style.layout_mut().flex_grow = Some(1.0);
+
+    let dock_slot = |key: &'static str, tab: WorkbenchTab| {
+        widget(
+            Stack::fill_column(0.0)
+                .grow(1.0)
+                .shrink(1.0)
+                .min_width(LengthSpec::Px(0.0))
+                .min_height(LengthSpec::Px(0.0)),
+        )
+        .children(build_dock_tool_pane(store, tab))
+        .key(key)
+    };
+
+    widget(dock)
+        .on_cx(|_, event: &DockEvent, cx| match event {
+            DockEvent::Hidden(id) => {
+                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::DockHidden(id.to_string())));
+            }
+            DockEvent::Activated(id) => {
+                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::DockActivated(
+                    id.to_string(),
+                )));
+            }
+            DockEvent::LayoutChanged => {
+                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::DockLayoutChanged));
+            }
+        })
+        .children((
+            widget(
+                Stack::fill_column(0.0)
+                    .grow(1.0)
+                    .shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0))
+                    .min_height(LengthSpec::Px(0.0)),
+            )
+            .children(build_conversation_canvas(store))
+            .key("conversation"),
+            dock_slot("diff", WorkbenchTab::Diff),
+            dock_slot("files", WorkbenchTab::Files),
+            dock_slot("terminal", WorkbenchTab::Terminal),
+            dock_slot("subagents", WorkbenchTab::Subagents),
+            dock_slot("browser", WorkbenchTab::Browser),
+        ))
+}
+
 fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
-    let top_stage = dynamic(
-        move || conv.timeline_entries().is_empty() && !is_active_stream_visible(store),
-        move |is_empty| {
-            if *is_empty {
-                widget(
-                    Stack::fill_column(0.0)
-                        .gap_step(SpacingStep::Xl)
-                        .align(AlignSpec::Center)
-                        .justify(JustifySpec::Center)
-                        .width(LengthSpec::Percent(100.0))
-                        .min_width(LengthSpec::Px(0.0)),
-                )
-                .children(build_welcome_header(store))
-                .into_any()
-            } else {
-                build_message_timeline(store).into_any()
-            }
-        },
+    let is_empty = move || conv.timeline_entries().is_empty() && !is_active_stream_visible(store);
+    let top_stage_inner = dynamic(is_empty, move |empty| {
+        if *empty {
+            widget(
+                Stack::fill_column(0.0)
+                    .grow(1.0)
+                    .shrink(1.0)
+                    .align(AlignSpec::Center)
+                    .justify(JustifySpec::Center)
+                    .width(LengthSpec::Percent(100.0))
+                    .min_width(LengthSpec::Px(0.0))
+                    .min_height(LengthSpec::Px(0.0)),
+            )
+            .children(build_welcome_header(store))
+            .into_any()
+        } else {
+            widget(
+                Stack::fill_column(0.0)
+                    .grow(1.0)
+                    .shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0))
+                    .min_height(LengthSpec::Px(0.0)),
+            )
+            .children(build_message_timeline(store))
+            .into_any()
+        }
+    });
+
+    let top_stage = widget(
+        Stack::fill_column(0.0)
+            .grow(1.0)
+            .shrink(1.0)
+            .width(LengthSpec::Percent(100.0))
+            .min_width(LengthSpec::Px(0.0))
+            .min_height(LengthSpec::Px(0.0)),
     )
-    .grow();
+    .children(top_stage_inner);
 
     let shell = store.shell();
     let settings = store.settings();

@@ -21,14 +21,18 @@ pub const MODE_CODE: &str = "lilia.workbench.mode.code";
 pub const MODE_MINIMAL: &str = "lilia.workbench.mode.minimal";
 pub const MODE_CREATOR: &str = "lilia.workbench.mode.creator";
 
-pub const MORE_PANELS_MENU: &str = "lilia.workbench.more-panels";
 pub const TITLEBAR_SETTINGS: &str = "lilia.workbench.titlebar.settings";
+pub const TITLEBAR_MORE_PANELS: &str = "lilia.workbench.titlebar.more-panels";
+pub const TITLEBAR_SUBAGENTS_PILL: &str = "lilia.workbench.titlebar.subagents-pill";
+pub const TITLEBAR_BROWSER_PILL: &str = "lilia.workbench.titlebar.browser-pill";
+pub const DOCK_RESET_LAYOUT: &str = "lilia.workbench.dock.reset-layout";
 pub const THEME_LIGHT: &str = "lilia.workbench.theme.light";
 pub const THEME_DARK: &str = "lilia.workbench.theme.dark";
 pub const THEME_TOGGLE: &str = "lilia.workbench.theme.toggle";
 
 pub const NEW_TASK: &str = "lilia.workbench.new-task";
 pub const PROJECT_OPEN: &str = "lilia.workbench.open-project";
+pub const SIDEBAR_SEARCH_TOGGLE: &str = "lilia.workbench.sidebar.search-toggle";
 pub const SIDEBAR_SEARCH: &str = "lilia.workbench.sidebar.search";
 pub const SIDEBAR_SORT_TOGGLE: &str = "lilia.workbench.sidebar.sort-toggle";
 pub const SIDEBAR_ARCHIVED_TOGGLE: &str = "lilia.workbench.sidebar.archived-toggle";
@@ -120,9 +124,6 @@ pub const ASK_USER_SUBMIT_PREFIX: &str = "lilia.ask-user.submit.";
 pub const INSPECTOR: &str = "lilia.task-session.inspector";
 pub const INSPECTOR_TOGGLE: &str = "lilia.task-session.inspector.toggle";
 pub const INSPECTOR_CLOSE: &str = "lilia.task-session.inspector.close";
-pub const INSPECTOR_PIN_TOGGLE: &str = "lilia.workbench.inspector.pin-toggle";
-pub const INSPECTOR_SWITCHER: &str = "lilia.workbench.inspector.switcher";
-pub const TITLEBAR_SIDEBAR_FLOAT: &str = "lilia.workbench.titlebar.sidebar-float";
 
 pub const DIFF_REFRESH: &str = "lilia.diff.refresh";
 pub const DIFF_VIEW_UNSTAGED: &str = "lilia.diff.view.unstaged";

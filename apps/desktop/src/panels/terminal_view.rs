@@ -13,19 +13,18 @@ use nana_ui::runtime::view::{
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, Entity, FileTab,
     FileTabEvent, FindReplaceBar, FindReplaceEvent, IconButton, IconGlyph, LengthSpec, PathText,
-    PopoverPlacement, PositionSpec, ScrollAxes, ScrollView, SegmentedOptionChosen,
-    SemanticColorRole, StableNodeId, Stack, StatusBar, StatusTone, TerminalCell, TerminalCursor,
-    TerminalCursorShape, TerminalEvent, TerminalPalette, TerminalPosition, TerminalScreen,
-    TerminalView, Text, TextArea, Toolbar,
+    PopoverAlignment, PopoverPlacement, PositionSpec, ScrollAxes, ScrollView,
+    SegmentedOptionChosen, SemanticColorRole, StableNodeId, Stack, StatusBar, StatusTone,
+    TerminalCell, TerminalCursor, TerminalCursorShape, TerminalEvent, TerminalPalette,
+    TerminalPosition, TerminalScreen, TerminalView, Text, TextArea, Toolbar,
 };
 use nana_ui::theme::{
-    CompiledTheme, HAIRLINE, RadiusTier, SpacingStep, TextWeight, ThemeAppearance, ThemeToken,
-    TypeRole, space,
+    CompiledTheme, SpacingStep, TextWeight, ThemeAppearance, ThemeToken, TypeRole, space,
 };
 use nana_ui::{ButtonKind, KeyInput, KeyState};
 
 use crate::messages::{DesktopMessage, ShellMsg, TerminalBrowserMsg};
-use crate::panels::surface_item_card;
+use crate::panels::{PANEL_INSET_X, surface_item_card};
 use crate::store::{
     PtyDetectedLinkRowStoreFields, PtyTabRowStoreFields, ShellStoreStoreFields,
     TerminalRecordRowStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
@@ -200,7 +199,8 @@ fn build_pty_toolbar_actions(
                             .trigger_icon(tabler::DOTS, "更多终端操作")
                             .bare_trigger(true)
                             .compact_trigger(true)
-                            .placement(PopoverPlacement::Bottom),
+                            .placement(PopoverPlacement::Bottom)
+                            .alignment(PopoverAlignment::End),
                     )
                     .children((
                         bind_target(
@@ -275,7 +275,8 @@ fn build_pty_toolbar_actions(
                     .trigger_icon(tabler::CHEVRON_DOWN, "选择 Shell")
                     .bare_trigger(true)
                     .compact_trigger(true)
-                    .placement(PopoverPlacement::Bottom),
+                    .placement(PopoverPlacement::Bottom)
+                    .alignment(PopoverAlignment::End),
             )
             .children((
                 widget(ActionMenuItem::new("系统默认 Shell").leading(tabler::TERMINAL_2)).on_cx(
@@ -326,7 +327,7 @@ pub fn build_terminal_dock_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let dock_header = widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Sm)
-            .padding_step(SpacingStep::Xxxl, SpacingStep::Xs)
+            .padding_step(PANEL_INSET_X, SpacingStep::Xs)
             .surface(SemanticColorRole::Header)
             .align(AlignSpec::Center)
             .width(LengthSpec::Fill)
@@ -374,9 +375,9 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let selected_terminal_text = signal(String::new());
     let mut top_toolbar = Toolbar::new().label("终端工具栏").chrome(false);
     top_toolbar.style.layout_mut().theme.padding_left =
-        Some(ThemeToken::Space(SpacingStep::Xxxl).into());
+        Some(ThemeToken::Space(PANEL_INSET_X).into());
     top_toolbar.style.layout_mut().theme.padding_right =
-        Some(ThemeToken::Space(SpacingStep::Xxxl).into());
+        Some(ThemeToken::Space(PANEL_INSET_X).into());
     let subtab_bar = widget(top_toolbar).children((
         segmented().label("终端视图").children((
             bind_target(
@@ -455,62 +456,82 @@ fn build_interactive_pty_track(
     let tools = store.tools();
 
     let tab_strip = when(
-        move || !tools.pty_tabs().is_empty(),
+        move || tools.pty_tabs().len() > 1,
         move || {
             widget(
-                Stack::bar(0.0)
-                    .gap_step(SpacingStep::Xs)
-                    .wrap(true)
-                    .align(AlignSpec::Center)
-                    .padding_step(SpacingStep::Xxxl, SpacingStep::Sm)
-                    .surface(SemanticColorRole::Subtle)
+                Stack::column(0.0)
+                    .width(LengthSpec::Fill)
                     .min_width(LengthSpec::Px(0.0)),
             )
-            .children(tools.pty_tabs().keyed(|tab| tab.session_id.clone()).each(
-                move |tab| {
-                    let select_id = tab.session_id().get_untracked();
-                    let active_check_id = select_id.clone();
-                    let close_id = select_id.clone();
-                    let target_sid = select_id.clone();
-                    bind_target(
-                        widget(
-                            FileTab::new(tab.title().get_untracked())
-                                .icon(tabler::TERMINAL)
-                                .close_label("关闭终端"),
-                        )
-                        .bind(move |ft| {
-                            let title = tab.title().get();
-                            let cwd = tab.cwd().get();
-                            let alive = tab.alive().get();
-                            let cwd_short = short_cwd_basename(&cwd);
-                            let base_label = if cwd_short.is_empty() {
-                                title
-                            } else {
-                                format!("{title} · {cwd_short}")
-                            };
-                            let display_title = if alive {
-                                base_label
-                            } else {
-                                format!("{base_label} (已退出)")
-                            };
-                            ft.label = Arc::from(display_title);
-                            ft.selected = tools.active_pty_id().get() == active_check_id;
-                        })
-                        .on_cx(move |_, event: &FileTabEvent, cx| match event {
-                            FileTabEvent::Activate => {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    TerminalBrowserMsg::PtySelectTab(select_id.clone()),
-                                ));
-                            }
-                            FileTabEvent::Close => {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    TerminalBrowserMsg::PtyCloseTab(close_id.clone()),
-                                ));
-                            }
+            .children((
+                widget(
+                    Stack::bar(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .wrap(true)
+                        .align(AlignSpec::Center)
+                        .padding_step(PANEL_INSET_X, SpacingStep::Xs)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children(
+                    tools
+                        .pty_tabs()
+                        .keyed(|tab| tab.session_id.clone())
+                        .each(move |tab| {
+                            let select_id = tab.session_id().get_untracked();
+                            let active_check_id = select_id.clone();
+                            let close_id = select_id.clone();
+                            let target_sid = select_id.clone();
+                            bind_target(
+                                widget(
+                                    FileTab::new(tab.title().get_untracked())
+                                        .icon(tabler::TERMINAL)
+                                        .close_label("关闭终端"),
+                                )
+                                .bind(move |ft| {
+                                    let title = tab.title().get();
+                                    let cwd = tab.cwd().get();
+                                    let alive = tab.alive().get();
+                                    let cwd_short = short_cwd_basename(&cwd);
+                                    let base_label = if cwd_short.is_empty() {
+                                        title
+                                    } else {
+                                        format!("{title} · {cwd_short}")
+                                    };
+                                    let display_title = if alive {
+                                        base_label
+                                    } else {
+                                        format!("{base_label} (已退出)")
+                                    };
+                                    ft.label = Arc::from(display_title);
+                                    ft.selected = tools.active_pty_id().get() == active_check_id;
+                                })
+                                .on_cx(
+                                    move |_, event: &FileTabEvent, cx| match event {
+                                        FileTabEvent::Activate => {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    TerminalBrowserMsg::PtySelectTab(
+                                                        select_id.clone(),
+                                                    ),
+                                                ),
+                                            );
+                                        }
+                                        FileTabEvent::Close => {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    TerminalBrowserMsg::PtyCloseTab(
+                                                        close_id.clone(),
+                                                    ),
+                                                ),
+                                            );
+                                        }
+                                    },
+                                ),
+                                target_ids::terminal_pty_tab_target_id(&target_sid),
+                            )
                         }),
-                        target_ids::terminal_pty_tab_target_id(&target_sid),
-                    )
-                },
+                ),
+                divider(),
             ))
         },
     );
@@ -523,7 +544,7 @@ fn build_interactive_pty_track(
                 return widget(
                     Stack::fill_column(0.0)
                         .gap_step(SpacingStep::Md)
-                        .padding_step(SpacingStep::Xxxl, SpacingStep::Xxxl)
+                        .padding_step(PANEL_INSET_X, SpacingStep::Xxxl)
                         .align(AlignSpec::Center)
                         .min_width(LengthSpec::Px(0.0)),
                 )
@@ -659,7 +680,12 @@ fn build_interactive_pty_track(
             );
 
             let status_session_id = active_id.clone();
-            let pty_status_bar = widget(StatusBar::new().label("终端状态").chrome(false)).children((
+            let mut status_bar = StatusBar::new().label("终端状态").chrome(false);
+            status_bar.style.layout_mut().theme.padding_left =
+                Some(ThemeToken::Space(PANEL_INSET_X).into());
+            status_bar.style.layout_mut().theme.padding_right =
+                Some(ThemeToken::Space(PANEL_INSET_X).into());
+            let pty_status_bar = widget(status_bar).children((
                 widget(PathText::new(""))
                     .value(move || {
                         let cwd = tools
@@ -935,27 +961,25 @@ fn build_interactive_pty_track(
 
             widget(
                 Stack::fill_column(0.0)
-                    .padding_step(SpacingStep::Md, SpacingStep::Md)
                     .min_width(LengthSpec::Px(0.0))
                     .min_height(LengthSpec::Px(0.0)),
             )
-            .children(
+            .children((
+                search_bar,
                 widget(
                     Stack::fill_column(0.0)
-                        .surface(SemanticColorRole::Surface)
-                        .border(SemanticColorRole::BorderSoft, HAIRLINE)
-                        .radius(RadiusTier::Md)
+                        .grow(1.0)
+                        .shrink(1.0)
+                        .surface(SemanticColorRole::Background)
+                        .padding_step(SpacingStep::Sm, SpacingStep::Xs)
                         .min_width(LengthSpec::Px(0.0))
                         .min_height(LengthSpec::Px(0.0)),
                 )
-                .children((
-                    pty_status_bar,
-                    search_bar,
-                    divider(),
-                    terminal_widget,
-                    detected_links_bar,
-                )),
-            )
+                .children(terminal_widget),
+                detected_links_bar,
+                divider(),
+                pty_status_bar,
+            ))
             .into_any()
         },
     )
@@ -1104,7 +1128,7 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
     let list_body = widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Xl)
-            .padding_step(SpacingStep::Xxxl, SpacingStep::Xl)
+            .padding_step(PANEL_INSET_X, SpacingStep::Xl)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
@@ -1260,7 +1284,7 @@ fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl IntoView {
     .children((
         widget(ScrollView::fill_gutter(ScrollAxes::Vertical, scroll_gutter).label("代理终端记录"))
             .children(list_body),
-        scroll_foot_fade(space::XXXL, SemanticColorRole::Surface).clear_of_theme(scroll_gutter),
+        scroll_foot_fade(space::XXXL, SemanticColorRole::Raised).clear_of_theme(scroll_gutter),
     ));
 
     widget(Stack::fill_column(0.0).min_width(LengthSpec::Px(0.0)))

@@ -8,6 +8,7 @@ pub mod messages;
 pub mod panels;
 pub mod store;
 pub mod target_ids;
+pub mod theme;
 pub mod timeline;
 pub mod view;
 

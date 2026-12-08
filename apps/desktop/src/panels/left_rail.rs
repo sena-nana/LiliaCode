@@ -9,10 +9,10 @@ use nana_ui::runtime::view::{
 };
 use nana_ui::runtime::{
     ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, ControlSize, Entity, IconButton,
-    LengthSpec, NodeStyle, PopoverPlacement, RowToolsRest, SemanticColorRole, SettingsBack,
-    SettingsSidebar, SettingsTabSelected, SidebarFrame, SidebarRow, SidebarRowIcon,
-    SidebarRowState, SidebarRowTone, SidebarSection, SidebarSectionState, Spinner, StableNodeId,
-    Stack, Text, sidebar_row_depth_inset, sidebar_row_tool_button, sidebar_section_tool_button,
+    LengthSpec, PopoverPlacement, RowToolsRest, SemanticColorRole, SettingsBack, SettingsSidebar,
+    SettingsTabSelected, SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState, SidebarRowTone,
+    SidebarSection, SidebarSectionState, Spinner, StableNodeId, Stack, Text,
+    sidebar_row_depth_inset, sidebar_row_tool_button, sidebar_section_tool_button,
 };
 use nana_ui::theme::{
     RadiusTier, SpacingRole, SpacingStep, TextWeight, TypeRole, space, type_scale,
@@ -77,41 +77,12 @@ pub(crate) fn sort_sidebar_tasks(tasks: &mut [TaskRow], pinned_ids: &[String], s
     });
 }
 
-fn workspace_sidebar_frame(
-    store: Store<WorkbenchStore>,
-    visible: impl Fn() -> bool + Send + Sync + Clone + 'static,
-) -> impl IntoView {
-    let mut frame_style = NodeStyle::default();
-    {
-        let layout = frame_style.layout_mut();
-        layout.padding_top = Some(LengthSpec::Px(0.0));
-        layout.padding_right = Some(LengthSpec::Px(0.0));
-        layout.padding_bottom = Some(LengthSpec::Px(0.0));
-        layout.padding_left = Some(LengthSpec::Px(0.0));
-    }
-    let vis_top = visible.clone();
-    let vis_body = visible.clone();
-    let vis_footer = visible;
-    widget(SidebarFrame::new().style(frame_style))
-        .top(when(vis_top, move || build_workspace_top(store)))
-        .body(when(vis_body, move || build_workspace_body(store)))
-        .footer(when(vis_footer, move || build_sidebar_footer(store)))
-}
-
 pub fn build_left_rail(store: Store<WorkbenchStore>) -> impl IntoView {
-    let mut frame_style = NodeStyle::default();
-    {
-        let layout = frame_style.layout_mut();
-        layout.padding_top = Some(LengthSpec::Px(0.0));
-        layout.padding_right = Some(LengthSpec::Px(0.0));
-        layout.padding_bottom = Some(LengthSpec::Px(0.0));
-        layout.padding_left = Some(LengthSpec::Px(0.0));
-    }
     let show_workspace = move || {
         store.shell().sidebar_visible().get()
             && store.shell().active_tab().get() != WorkbenchTab::Settings
     };
-    widget(SidebarFrame::new().style(frame_style))
+    widget(SidebarFrame::new())
         .top(when(show_workspace, move || build_workspace_top(store)))
         .body(dynamic(
             move || {
@@ -131,14 +102,6 @@ pub fn build_left_rail(store: Store<WorkbenchStore>) -> impl IntoView {
             },
         ))
         .footer(when(show_workspace, move || build_sidebar_footer(store)))
-}
-
-pub fn build_floating_left_rail(store: Store<WorkbenchStore>) -> impl IntoView {
-    workspace_sidebar_frame(store, move || {
-        !store.shell().sidebar_visible().get()
-            && store.shell().sidebar_floating_open().get()
-            && store.shell().active_tab().get() != WorkbenchTab::Settings
-    })
 }
 
 pub fn build_settings_sidebar(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -213,111 +176,139 @@ pub fn build_settings_sidebar(store: Store<WorkbenchStore>) -> impl IntoView {
 fn build_workspace_top(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let new_chat = bind_target(
-        widget(SidebarRow::new("新对话").size(ControlSize::Medium)),
+        widget(SidebarRow::new("新对话").size(ControlSize::Medium))
+            .leading(widget(SidebarRowIcon::new(BuiltinIcon::MessageSquarePlus)))
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ShellMsg::DispatchAction(ActionId::new(ACTION_NEW_TASK)),
+                ));
+            }),
         target_ids::NEW_TASK,
-    )
-    .leading(widget(SidebarRowIcon::new(BuiltinIcon::MessageSquarePlus)))
-    .on_cx(|_, _: &Activate, cx| {
-        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-            ShellMsg::DispatchAction(ActionId::new(ACTION_NEW_TASK)),
-        ));
-    });
+    );
+
+    let search_toggle = bind_target(
+        widget(SidebarRow::new("搜索").size(ControlSize::Medium))
+            .leading(widget(SidebarRowIcon::new(tabler::SEARCH)))
+            .bind(move |row| {
+                row.state = if shell.sidebar_search_open().get()
+                    || !shell.sidebar_search().get().is_empty()
+                {
+                    SidebarRowState::Active
+                } else {
+                    SidebarRowState::Idle
+                };
+            })
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ShellMsg::ToggleSidebarSearch,
+                ));
+            }),
+        target_ids::SIDEBAR_SEARCH_TOGGLE,
+    );
 
     let query_sig = signal(shell.sidebar_search().get_untracked());
     let _search_sync = watch_effect(move || {
         let upstream = shell.sidebar_search().get();
         query_sig.set_if_changed(upstream);
     });
-    let search_ref = node_ref();
-    if let Some(registry) = use_context::<TargetRegistry>() {
-        let mount_reg = registry.clone();
-        let mounted: Arc<Mutex<Option<StableNodeId>>> = Arc::new(Mutex::new(None));
-        let mount_slot = Arc::clone(&mounted);
-        on_mount(move |_| {
-            if let Some(id) = search_ref.get_untracked() {
-                if let Ok(mut guard) = mount_slot.lock() {
-                    *guard = Some(id);
-                }
-                mount_reg.register(target_ids::SIDEBAR_SEARCH, id);
-            }
-        });
-        on_cleanup(move || {
-            let id = mounted.lock().ok().and_then(|mut guard| guard.take());
-            if let Some(id) = id {
-                registry.unregister(target_ids::SIDEBAR_SEARCH, id);
-            }
-        });
-    }
+    let registry = use_context::<TargetRegistry>();
     let search_dispatcher = use_context::<DesktopDispatcher>();
-    let search = search_input(query_sig)
-        .node_ref(search_ref)
-        .placeholder("搜索项目与会话...")
-        .accessible_name("搜索项目与会话")
-        .clear_label("清空搜索")
-        .size(ControlSize::Small)
-        .on_change(move |next| {
-            if shell.sidebar_search().get_untracked() != next
-                && let Some(dispatcher) = search_dispatcher.as_ref()
-            {
-                dispatcher.dispatch(ShellMsg::SetSidebarSearch(next).into());
-            }
-        });
 
-    let search_wrap = widget(
-        Stack::row(0.0)
-            .grow(1.0)
-            .shrink(1.0)
-            .width(LengthSpec::Px(0.0))
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children(search);
-
-    let sort_toggle = bind_target(
-        widget(IconButton::tool(
-            tabler::ARROWS_SORT,
-            "切换排序（最近活动 / 按标题）",
-        ))
-        .bind(move |btn| {
-            let is_title = shell.task_sort_mode().get() == "title";
-            btn.icon = if is_title {
-                tabler::SORT_A_Z
-            } else {
-                tabler::ARROWS_SORT
-            };
-            btn.selected = is_title;
-            let tip = if is_title {
-                "当前按标题排序，点击切换为最近活动"
-            } else {
-                "当前按最近活动排序，点击切换为按标题"
-            };
-            btn.label = Arc::from(tip);
-            if let Some(t) = btn.tooltip.as_mut() {
-                t.label = Arc::from(tip);
+    let search_and_sort = when(
+        move || shell.sidebar_search_open().get() || !shell.sidebar_search().get().is_empty(),
+        move || {
+            let search_ref = node_ref();
+            if let Some(registry) = registry.clone() {
+                let mount_reg = registry.clone();
+                let mounted: Arc<Mutex<Option<StableNodeId>>> = Arc::new(Mutex::new(None));
+                let mount_slot = Arc::clone(&mounted);
+                on_mount(move |_| {
+                    if let Some(id) = search_ref.get_untracked() {
+                        if let Ok(mut guard) = mount_slot.lock() {
+                            *guard = Some(id);
+                        }
+                        mount_reg.register(target_ids::SIDEBAR_SEARCH, id);
+                    }
+                });
+                on_cleanup(move || {
+                    let id = mounted.lock().ok().and_then(|mut guard| guard.take());
+                    if let Some(id) = id {
+                        registry.unregister(target_ids::SIDEBAR_SEARCH, id);
+                    }
+                });
             }
-        })
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                ShellMsg::ToggleTaskSortMode,
-            ));
-        }),
-        target_ids::SIDEBAR_SORT_TOGGLE,
+            let dispatcher_clone = search_dispatcher.clone();
+            let search = search_input(query_sig)
+                .node_ref(search_ref)
+                .placeholder("搜索项目与会话...")
+                .accessible_name("搜索项目与会话")
+                .clear_label("清空搜索")
+                .size(ControlSize::Small)
+                .on_change(move |next| {
+                    if shell.sidebar_search().get_untracked() != next
+                        && let Some(dispatcher) = dispatcher_clone.as_ref()
+                    {
+                        dispatcher.dispatch(ShellMsg::SetSidebarSearch(next).into());
+                    }
+                });
+
+            let search_wrap = widget(
+                Stack::row(0.0)
+                    .grow(1.0)
+                    .shrink(1.0)
+                    .width(LengthSpec::Px(0.0))
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children(search);
+
+            let sort_toggle = bind_target(
+                widget(IconButton::tool(
+                    tabler::ARROWS_SORT,
+                    "切换排序（最近活动 / 按标题）",
+                ))
+                .bind(move |btn| {
+                    let is_title = shell.task_sort_mode().get() == "title";
+                    btn.icon = if is_title {
+                        tabler::SORT_A_Z
+                    } else {
+                        tabler::ARROWS_SORT
+                    };
+                    btn.selected = is_title;
+                    let tip = if is_title {
+                        "当前按标题排序，点击切换为最近活动"
+                    } else {
+                        "当前按最近活动排序，点击切换为按标题"
+                    };
+                    btn.label = Arc::from(tip);
+                    if let Some(t) = btn.tooltip.as_mut() {
+                        t.label = Arc::from(tip);
+                    }
+                })
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                        ShellMsg::ToggleTaskSortMode,
+                    ));
+                }),
+                target_ids::SIDEBAR_SORT_TOGGLE,
+            );
+
+            widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Xxs)
+                    .align(AlignSpec::Center)
+                    .width(LengthSpec::Fill)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((search_wrap, sort_toggle))
+        },
     );
-
-    let search_and_sort = widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xxs)
-            .align(AlignSpec::Center)
-            .width(LengthSpec::Fill)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((search_wrap, sort_toggle));
 
     widget(
         Stack::column(0.0)
-            .gap_step(SpacingStep::Xs)
+            .gap_step(SpacingStep::Xxs)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((new_chat, search_and_sort))
+    .children((new_chat, search_toggle, search_and_sort))
 }
 
 fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {

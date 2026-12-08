@@ -14,10 +14,10 @@ pub use browser_view::build_browser_view;
 pub use conversation::build_center_stage;
 pub use diff_view::build_diff_view;
 pub use files_view::build_files_view;
-pub use left_rail::{build_floating_left_rail, build_left_rail, build_settings_sidebar};
-pub use right_rail::build_right_rail;
+pub use left_rail::{build_left_rail, build_settings_sidebar};
+pub use right_rail::build_dock_tool_pane;
 pub use settings::build_settings_view;
-pub use status_bar::build_composer_status_bar;
+pub use status_bar::build_composer_footer_bar;
 pub use subagents_view::build_subagents_view;
 pub use terminal_view::{build_terminal_dock_view, build_terminal_view};
 pub use timeline_row::build_timeline_row;
@@ -30,6 +30,7 @@ use nana_ui::runtime::{
 use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, SquareSize};
 
 pub(crate) const CHAT_CONTENT_MAX_WIDTH: f32 = 760.0;
+pub(crate) const PANEL_INSET_X: SpacingStep = SpacingStep::Lg;
 
 pub(crate) fn surface_item_card(gap: impl Into<SpacingStep>) -> Card {
     let mut card = Card::new().kind(CardKind::Surface);
@@ -57,7 +58,7 @@ pub(crate) fn timeline_icon_disc() -> Stack {
 
 pub(crate) fn composer_card_with_focus(focused: bool) -> Card {
     let border_role = if focused {
-        SemanticColorRole::Accent
+        SemanticColorRole::BorderStrong
     } else {
         SemanticColorRole::BorderSoft
     };
@@ -65,10 +66,11 @@ pub(crate) fn composer_card_with_focus(focused: bool) -> Card {
     card.style = card
         .style
         .clone()
+        .surface(SemanticColorRole::Raised)
         .border(border_role, HAIRLINE)
-        .radius(RadiusTier::Lg)
-        .gap_step(SpacingStep::Md)
-        .padding_step(SpacingStep::Xl, SpacingStep::Lg);
+        .radius(RadiusTier::Xxl)
+        .gap_step(SpacingStep::Xs)
+        .padding_step(SpacingStep::Md, SpacingStep::Sm);
     card.style.set_elevation(Some(ElevationRole::Surface));
     {
         let layout = card.style.layout_mut();

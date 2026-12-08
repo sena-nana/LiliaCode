@@ -32,8 +32,9 @@ const V2_TABS: &[(&str, &[&str])] = &[
             "lilia.task-session.composer.send",
             "lilia.task-session.composer.mode-menu",
             "lilia.workbench.tab.diff",
+            "lilia.workbench.tab.files",
             "lilia.workbench.tab.terminal",
-            "lilia.workbench.more-panels",
+            "lilia.workbench.titlebar.more-panels",
             "lilia.workbench.tab.settings",
         ],
     ),
@@ -616,17 +617,17 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
         &Value::Array(mode_steps),
     )?;
 
-    // 4) Sweep all 7 v2 tabs via real visible controls (opening `more-panels` menu for hidden panels)
+    // 4) Sweep all 7 v2 tabs via real visible controls (3 titlebar triggers + more-panels menu + settings + conversation)
     for &(tab, expected_targets) in V2_TABS {
         let tab_target = format!("lilia.workbench.tab.{tab}");
         let reply = if tab == "conversation" {
             let reply = session.send(&AgentDebugRequest::Observe)?;
             require_ok(&reply, "observe conversation tab")?;
             reply
-        } else if matches!(tab, "files" | "subagents" | "browser") {
-            ui_click(&session, "lilia.workbench.more-panels")?;
-            ui_click(&session, &tab_target)?
         } else {
+            if matches!(tab, "subagents" | "browser") {
+                ui_click(&session, "lilia.workbench.titlebar.more-panels")?;
+            }
             ui_click(&session, &tab_target)?
         };
         let active_tab = reply
