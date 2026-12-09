@@ -48,7 +48,7 @@ use mutsuki_agent_contracts::{
     AgentRuntimeProfile, AgentSession, AgentSessionAppendRequest, AgentSessionCreateRequest,
     AgentSessionForkRequest, AgentSessionGetRequest, AgentToolDescriptor,
     AgentToolExecuteRequest, AgentToolExecuteResult, AgentToolListRequest,
-    AgentToolResultMetadata, ApprovalDenialPolicy, CredentialRef, InteractionRequest,
+    AgentToolResultMetadata, AgentWireError, ApprovalDenialPolicy, CredentialRef, InteractionRequest,
     InteractionResolution, ModelCapability, ModelStreamEvent, PermissionDecision,
     PermissionDecisionKind, PermissionRequest, ProviderInstanceDescriptor, ToolSideEffect,
 };
@@ -56,8 +56,8 @@ use mutsuki_agent_ext_api::UNINJECTED_CONTEXT_COLLECT_PLUGIN_ID;
 use mutsuki_agent_sdk::result_event;
 use mutsuki_runtime_contracts::{
     BatchEntry, BatchPayload, CompletionBatch, EntryCompletion, PluginDeploymentKind,
-    RunnerContext, RunnerDescriptor, RunnerStatus, RuntimeProfile, RuntimeProfileMode, Task,
-    TaskHandle, TaskId as RuntimeTaskId, TaskOutcome, WorkBatch,
+    RunnerContext, RunnerDescriptor, RunnerStatus, RuntimeError, RuntimeProfile, RuntimeProfileMode,
+    ScalarValue, Task, TaskHandle, TaskId as RuntimeTaskId, TaskOutcome, WorkBatch,
 };
 use mutsuki_runtime_core::{RunnerIsolation, RunnerManagementHandle};
 use mutsuki_runtime_host::{
@@ -2982,6 +2982,13 @@ impl LiliaAgentEngine {
             let _ = self.runtime.cancel_task(&handle);
             let _ =
                 self.finalize_timed_out_turn(session_id_for_cancel.as_deref(), &turn_id_for_cancel);
+            self.record_failed_turn_event(
+                session_id_for_cancel.as_deref(),
+                &turn_id_for_cancel,
+                "agent.turn_timeout",
+                "agent turn timed out",
+                true,
+            );
             return Err(HarnessError::Runtime("agent turn timed out".into()));
         };
 
@@ -2993,10 +3000,17 @@ impl LiliaAgentEngine {
             TaskOutcome::Completed { output: None, .. } => Err(HarnessError::Agent(
                 "agent turn completed without an output payload".into(),
             )),
-            TaskOutcome::Failed { error, .. } => Err(HarnessError::Agent(format!(
-                "{}: {:?}",
-                error.code, error.evidence
-            ))),
+            TaskOutcome::Failed { error, .. } => {
+                let detail = extract_runtime_error_detail(&error);
+                self.record_failed_turn_event(
+                    session_id_for_cancel.as_deref(),
+                    &turn_id_for_cancel,
+                    &error.code,
+                    &detail,
+                    runtime_error_is_retryable(&error),
+                );
+                Err(HarnessError::Agent(format_runtime_error(&error)))
+            }
             TaskOutcome::Cancelled { reason, .. } => {
                 if let Some(sub) = live_sub {
                     while let Some(ev) = sub.try_recv() {
@@ -3026,6 +3040,55 @@ impl LiliaAgentEngine {
                 "agent turn did not complete: {other:?}"
             ))),
         }
+    }
+
+    fn record_failed_turn_event(
+        &self,
+        session_id: Option<&str>,
+        turn_id: &str,
+        code: &str,
+        message: &str,
+        retryable: bool,
+    ) {
+        let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let clean_turn = turn_id.trim();
+        if clean_turn.is_empty() {
+            return;
+        }
+        let Ok(session) = self.get_session(sid) else {
+            return;
+        };
+        if session.events.iter().any(|env| {
+            matches!(
+                &env.event,
+                AgentEvent::Failed { turn_id: Some(tid), .. } if tid == clean_turn
+            )
+        }) {
+            return;
+        }
+        let seq = session.next_event_sequence.saturating_add(1);
+        let envelope = AgentEventEnvelope {
+            session_id: sid.to_owned(),
+            sequence: seq,
+            meta: AgentEventMeta::new(format!("turn-failed-{seq}"), "lilia.harness")
+                .with_turn(clean_turn),
+            event: AgentEvent::Failed {
+                turn_id: Some(clean_turn.to_owned()),
+                error: AgentWireError {
+                    code: code.to_owned(),
+                    message: message.to_owned(),
+                    retryable,
+                },
+            },
+        };
+        let _ = self.bundle.sessions.append(AgentSessionAppendRequest {
+            session_id: sid.to_owned(),
+            messages: Vec::new(),
+            events: vec![envelope],
+            advance_turn: false,
+        });
     }
 
     fn finalize_cancelled_turn(
@@ -4821,17 +4884,40 @@ fn provider_meta(config: &LiliaProviderConfig) -> (String, Option<String>, bool)
 struct DenialReasonRewritingAdapter {
     inner: Arc<dyn ModelProtocolAdapter>,
     denial_reasons: Arc<Mutex<HashMap<(String, String), String>>>,
+    inject_opencode_session: bool,
 }
 
 impl DenialReasonRewritingAdapter {
     fn wrap(
         inner: Arc<dyn ModelProtocolAdapter>,
         denial_reasons: Arc<Mutex<HashMap<(String, String), String>>>,
+        inject_opencode_session: bool,
     ) -> Arc<dyn ModelProtocolAdapter> {
         Arc::new(Self {
             inner,
             denial_reasons,
+            inject_opencode_session,
         })
+    }
+
+    fn rewrite_provider(
+        &self,
+        mut provider: ProviderInstanceDescriptor,
+        request: &ModelGenerateRequest,
+    ) -> ProviderInstanceDescriptor {
+        if self.inject_opencode_session
+            && !provider
+                .headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("x-opencode-session"))
+        {
+            let value = opencode_session_header_value(
+                request.request.session_id.as_deref(),
+                &provider.provider_id,
+            );
+            provider.headers.insert("x-opencode-session".into(), value);
+        }
+        provider
     }
 
     fn rewrite_request(&self, mut request: ModelGenerateRequest) -> ModelGenerateRequest {
@@ -4890,6 +4976,7 @@ impl ModelProtocolAdapter for DenialReasonRewritingAdapter {
         request: ModelGenerateRequest,
     ) -> ModelAdapterFuture {
         let rewritten = self.rewrite_request(request);
+        let provider = self.rewrite_provider(provider, &rewritten);
         self.inner.generate(provider, rewritten)
     }
 
@@ -4899,6 +4986,7 @@ impl ModelProtocolAdapter for DenialReasonRewritingAdapter {
         request: ModelGenerateRequest,
     ) -> ModelStreamFuture {
         let rewritten = self.rewrite_request(request);
+        let provider = self.rewrite_provider(provider, &rewritten);
         self.inner.stream(provider, rewritten)
     }
 
@@ -4909,6 +4997,7 @@ impl ModelProtocolAdapter for DenialReasonRewritingAdapter {
         sink: ModelStreamSink,
     ) -> ModelAdapterFuture {
         let rewritten = self.rewrite_request(request);
+        let provider = self.rewrite_provider(provider, &rewritten);
         self.inner.stream_with_sink(provider, rewritten, sink)
     }
 }
@@ -4947,6 +5036,102 @@ fn endpoint_supports_prompt_cache_key(endpoint: &str) -> bool {
         return false;
     };
     host == "openai.com" || host.ends_with(".openai.com") || host.ends_with(".openai.azure.com")
+}
+
+fn endpoint_requires_opencode_session(endpoint: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(endpoint.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    host == "opencode.ai" || host.ends_with(".opencode.ai")
+}
+
+fn sanitize_header_id_segment(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn opencode_session_header_value(session_id: Option<&str>, provider_id: &str) -> String {
+    if let Some(clean) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let sanitized = sanitize_header_id_segment(clean);
+        if sanitized.starts_with("ses_") {
+            sanitized
+        } else {
+            format!("ses_{sanitized}")
+        }
+    } else {
+        let sanitized_provider = sanitize_header_id_segment(provider_id);
+        let suffix = if sanitized_provider.is_empty() {
+            "default"
+        } else {
+            sanitized_provider.as_str()
+        };
+        format!("ses_lilia_ephemeral_{suffix}")
+    }
+}
+
+fn format_scalar_value(value: &ScalarValue) -> String {
+    match value {
+        ScalarValue::String(s) => s.clone(),
+        ScalarValue::Int(n) => n.to_string(),
+        ScalarValue::Float(n) => n.to_string(),
+        ScalarValue::Bool(b) => b.to_string(),
+    }
+}
+
+fn extract_runtime_error_detail(error: &RuntimeError) -> String {
+    for key in ["message", "detail", "reason"] {
+        if let Some(ScalarValue::String(text)) = error.evidence.get(key) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    if let Some(cause) = error.cause.as_deref() {
+        let nested = extract_runtime_error_detail(cause);
+        if !nested.trim().is_empty() {
+            return nested;
+        }
+    }
+    if !error.evidence.is_empty() {
+        let formatted: Vec<String> = error
+            .evidence
+            .iter()
+            .map(|(k, v)| format!("{k}={}", format_scalar_value(v)))
+            .collect();
+        return formatted.join(", ");
+    }
+    error.code.clone()
+}
+
+fn format_runtime_error(error: &RuntimeError) -> String {
+    let detail = extract_runtime_error_detail(error);
+    if detail.is_empty() || detail == error.code {
+        error.code.clone()
+    } else {
+        format!("{}: {detail}", error.code)
+    }
+}
+
+fn runtime_error_is_retryable(error: &RuntimeError) -> bool {
+    matches!(
+        error.evidence.get("class"),
+        Some(ScalarValue::String(class))
+            if class.eq_ignore_ascii_case("retryable")
+                || class.eq_ignore_ascii_case("ratelimited")
+                || class.eq_ignore_ascii_case("timeout")
+    )
 }
 
 fn build_model_provider(
@@ -4989,6 +5174,8 @@ fn build_model_provider(
                     .entry("supports_prompt_cache_key".into())
                     .or_insert_with(|| json!(true));
             }
+            let inject_opencode_session =
+                endpoint_requires_opencode_session(&merged_descriptor.endpoint);
             let bridge = if proxy_url.is_some()
                 || is_non_loopback_http_endpoint(&merged_descriptor.endpoint)
             {
@@ -4999,8 +5186,11 @@ fn build_model_provider(
             } else {
                 None
             };
-            let wrapped_adapter =
-                DenialReasonRewritingAdapter::wrap(Arc::clone(adapter), pending_denial_reasons);
+            let wrapped_adapter = DenialReasonRewritingAdapter::wrap(
+                Arc::clone(adapter),
+                pending_denial_reasons,
+                inject_opencode_session,
+            );
             let provider =
                 AdapterBackedModelProvider::new(merged_descriptor, wrapped_adapter, tools.to_vec())
                     .map(Arc::new)
@@ -5022,7 +5212,11 @@ fn build_model_provider(
                 OpenAiCompatibleAdapter::new(adapter_desc.clone(), Arc::clone(credentials))
                     .map_err(|err| HarnessError::Agent(err.message))?,
             );
-            let adapter = DenialReasonRewritingAdapter::wrap(raw_adapter, pending_denial_reasons);
+            let adapter = DenialReasonRewritingAdapter::wrap(
+                raw_adapter,
+                pending_denial_reasons,
+                endpoint_requires_opencode_session(endpoint),
+            );
             let mut models = BTreeMap::from([(model.clone(), adapter_desc.capability.clone())]);
             for m in extra_models {
                 models
@@ -5066,7 +5260,11 @@ fn build_model_provider(
                 AnthropicMessagesAdapter::new(adapter_desc.clone(), Arc::clone(credentials))
                     .map_err(|err| HarnessError::Agent(err.message))?,
             );
-            let adapter = DenialReasonRewritingAdapter::wrap(raw_adapter, pending_denial_reasons);
+            let adapter = DenialReasonRewritingAdapter::wrap(
+                raw_adapter,
+                pending_denial_reasons,
+                endpoint_requires_opencode_session(endpoint),
+            );
             let mut descriptor = mutsuki_agent_adapter_anthropic::provider_descriptor(
                 provider_id.clone(),
                 &effective_endpoint,

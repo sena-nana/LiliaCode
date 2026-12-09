@@ -252,6 +252,7 @@ pub const SETTINGS_PRESET_DEEPSEEK: &str = "lilia.settings.provider.preset.deeps
 pub const SETTINGS_PRESET_OLLAMA: &str = "lilia.settings.provider.preset.ollama";
 pub const SETTINGS_PRESET_GEMINI: &str = "lilia.settings.provider.preset.gemini";
 pub const SETTINGS_PRESET_OPENROUTER: &str = "lilia.settings.provider.preset.openrouter";
+pub const SETTINGS_PRESET_OPENCODE_GO: &str = "lilia.settings.provider.preset.opencode-go";
 pub const SETTINGS_PRESET_CUSTOM: &str = "lilia.settings.provider.preset.custom";
 pub const SETTINGS_PROVIDER_ID: &str = "lilia.settings.provider.id";
 pub const SETTINGS_PROVIDER_PROTOCOL: &str = "lilia.settings.provider.protocol";

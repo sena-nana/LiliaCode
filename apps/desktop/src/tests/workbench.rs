@@ -2733,6 +2733,13 @@ fn whole_app_settings_sections_and_provider_presets() {
             "deepseek-chat",
         ),
         (
+            "opencode-go",
+            "opencode-go-main",
+            "openai.chat-completions",
+            "https://opencode.ai/inference/go/openai/v1",
+            "deepseek-v4.1-flash",
+        ),
+        (
             "custom",
             "custom-provider",
             "openai.chat-completions",
@@ -11680,4 +11687,76 @@ fn titlebar_mounts_visible_window_controls_without_overlap() {
             "trailing toolbar ({more_panels_box:?}) must not overlap window controls ({controls_box:?})"
         );
     }
+}
+
+#[test]
+fn danger_error_toast_splits_code_and_wraps_long_message() {
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(9306).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    app.set_viewport_size(1280.0, 800.0);
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+
+    // Measure a single-line info toast first for baseline comparison.
+    let short_err = crate::app::DesktopError::Harness(lilia_harness::HarnessError::Agent(
+        String::from("short"),
+    ));
+    app.record_error_status(WindowId::PRIMARY, document.context_mut(), &short_err);
+    document.flush(viewport, &mut shaper).expect("layout flush short");
+    let short_height = {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let toast_entity = session.active_toasts[0];
+        document
+            .context()
+            .world()
+            .layout_box(toast_entity.stable_id())
+            .expect("short toast layout box")
+            .height
+    };
+    app.dismiss_toast(WindowId::PRIMARY, document.context_mut())
+        .expect("dismiss short toast");
+    document.flush(viewport, &mut shaper).expect("layout flush clear");
+
+    let long_detail = "model endpoint returned HTTP 402: This model is from OpenCode API, which is billed from your balance, not your Go subscription. Your balance is empty.";
+    let long_err = crate::app::DesktopError::Harness(lilia_harness::HarnessError::Agent(
+        format!("agent.adapter.http_status: {long_detail}"),
+    ));
+    app.record_error_status(WindowId::PRIMARY, document.context_mut(), &long_err);
+    document.flush(viewport, &mut shaper).expect("layout flush long");
+
+    let session = app.window_session(WindowId::PRIMARY).expect("session");
+    assert_eq!(session.active_toasts.len(), 1);
+    let toast_entity = session.active_toasts[0];
+    let (title, description) = document
+        .context()
+        .read(toast_entity, |toast| {
+            (toast.title.to_string(), toast.description.as_deref().map(str::to_owned))
+        })
+        .expect("read toast");
+    assert_eq!(title, "模型请求失败");
+    assert_eq!(description.as_deref(), Some(long_detail));
+
+    let long_box = document
+        .context()
+        .world()
+        .layout_box(toast_entity.stable_id())
+        .expect("long toast layout box");
+    assert!(
+        long_box.height > short_height + 16.0,
+        "long danger toast must wrap across multiple lines (short={short_height}, long={})",
+        long_box.height
+    );
+    assert!(
+        long_box.height <= 360.0,
+        "wrapped toast must fit within TOAST_MAX_HEIGHT: {}",
+        long_box.height
+    );
 }

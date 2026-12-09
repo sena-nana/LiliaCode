@@ -522,6 +522,20 @@ impl LiliaDesktopApp {
                         String::from("google/gemini-2.5-pro"),
                     ],
                 ),
+                "opencode-go" => (
+                    "opencode-go-main",
+                    "openai.chat-completions",
+                    "https://opencode.ai/inference/go/openai/v1",
+                    "deepseek-v4.1-flash",
+                    vec![
+                        String::from("deepseek-v4.1-flash"),
+                        String::from("deepseek-v4-pro"),
+                        String::from("kimi-k3"),
+                        String::from("glm-5.3"),
+                        String::from("minimax-m3"),
+                        String::from("qwen3.8-max"),
+                    ],
+                ),
                 "ollama" => (
                     "ollama-local",
                     "openai.chat-completions",
@@ -553,6 +567,7 @@ impl LiliaDesktopApp {
             "deepseek" => "DeepSeek",
             "gemini" => "Gemini",
             "openrouter" => "OpenRouter",
+            "opencode-go" => "OpenCode Go",
             "ollama" => "Ollama 本地",
             "lmstudio" => "LM Studio 本地",
             _ => "自定义模型服务",

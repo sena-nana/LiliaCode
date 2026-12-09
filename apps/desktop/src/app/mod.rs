@@ -794,9 +794,13 @@ impl LiliaDesktopApp {
         }
         while let Some((tone, message)) = self.pending_toasts.pop_front() {
             let tone_val = toast_tone_from_str(&tone);
-            let mut toast = Toast::new(message, tone_val)
+            let (title, description) = split_toast_copy(tone_val, &message);
+            let mut toast = Toast::new(title, tone_val)
                 .dismissible(true)
                 .close_label("关闭提示");
+            if let Some(desc) = description {
+                toast = toast.description(desc);
+            }
             if tone_val != ToastTone::Danger {
                 toast = toast.timeout(Duration::from_secs(4));
             }
@@ -2520,4 +2524,38 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
             String::from("删除插件"),
         ),
     }
+}
+
+pub(crate) fn split_toast_copy(tone: ToastTone, message: &str) -> (String, Option<String>) {
+    let trimmed = message.trim();
+    if tone == ToastTone::Danger {
+        let normalized = trimmed.strip_prefix("agent error: ").unwrap_or(trimmed).trim();
+        if let Some((raw_code, raw_detail)) = normalized.split_once(':') {
+            let code = raw_code.trim();
+            let detail = raw_detail.trim();
+            let is_dot_code = !code.is_empty()
+                && code.contains('.')
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            if is_dot_code && !detail.is_empty() {
+                let title = if code.starts_with("agent.adapter.") {
+                    "模型请求失败"
+                } else if code.starts_with("agent.credential.") {
+                    "凭据配置错误"
+                } else {
+                    "执行失败"
+                };
+                return (String::from(title), Some(detail.to_owned()));
+            }
+        }
+    }
+    if let Some((head, tail)) = trimmed.split_once('\n') {
+        let head = head.trim();
+        let tail = tail.trim();
+        if !head.is_empty() && !tail.is_empty() {
+            return (head.to_owned(), Some(tail.to_owned()));
+        }
+    }
+    (trimmed.to_owned(), None)
 }

@@ -542,7 +542,7 @@ struct EnvProviderSpec {
     models: &'static [&'static str],
 }
 
-const ENV_PROVIDER_SPECS: [EnvProviderSpec; 5] = [
+const ENV_PROVIDER_SPECS: [EnvProviderSpec; 6] = [
     EnvProviderSpec {
         env_var: "DEEPSEEK_API_KEY",
         base_url_env_var: "DEEPSEEK_BASE_URL",
@@ -602,9 +602,26 @@ const ENV_PROVIDER_SPECS: [EnvProviderSpec; 5] = [
             "deepseek/deepseek-r1",
         ],
     },
+    EnvProviderSpec {
+        env_var: "OPENCODE_API_KEY",
+        base_url_env_var: "OPENCODE_BASE_URL",
+        provider_id: "opencode-go-env",
+        label: "OpenCode Go",
+        protocol_family: "openai.chat-completions",
+        endpoint: "https://opencode.ai/inference/go/openai/v1",
+        default_model: "deepseek-v4.1-flash",
+        models: &[
+            "deepseek-v4.1-flash",
+            "deepseek-v4-pro",
+            "kimi-k3",
+            "glm-5.3",
+            "minimax-m3",
+            "qwen3.8-max",
+        ],
+    },
 ];
 
-/// Returns built-in provider presets (DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter, Ollama).
+/// Returns built-in provider presets (DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter, OpenCode Go, Ollama).
 pub fn builtin_provider_presets() -> Vec<LiliaProviderPreset> {
     let mut presets: Vec<LiliaProviderPreset> = ENV_PROVIDER_SPECS
         .iter()
@@ -1141,6 +1158,11 @@ mod tests {
         let presets = builtin_provider_presets();
         assert!(presets.iter().any(|p| p.id == "gemini"));
         assert!(presets.iter().any(|p| p.id == "openrouter"));
+        assert!(presets.iter().any(|p| {
+            p.id == "opencode-go"
+                && p.endpoint == "https://opencode.ai/inference/go/openai/v1"
+                && p.default_model == "deepseek-v4.1-flash"
+        }));
 
         let env_map = std::collections::HashMap::from([
             ("GEMINI_API_KEY", "AIza-test-gemini-key-9999"),
@@ -1152,6 +1174,11 @@ mod tests {
             (
                 "OPENROUTER_BASE_URL",
                 "https://custom-or.example.com/api/v1",
+            ),
+            ("OPENCODE_API_KEY", "sk-oc-test-opencode-7777"),
+            (
+                "OPENCODE_BASE_URL",
+                "https://custom-oc.example.com/inference/go/openai/v1",
             ),
         ]);
         let detected = detect_env_providers_with(|k| env_map.get(k).map(|v| (*v).to_owned()));
@@ -1168,6 +1195,14 @@ mod tests {
             .find(|d| d.env_var == "OPENROUTER_API_KEY")
             .expect("openrouter");
         assert_eq!(openrouter.endpoint, "https://custom-or.example.com/api/v1");
+        let opencode_go = detected
+            .iter()
+            .find(|d| d.env_var == "OPENCODE_API_KEY")
+            .expect("opencode-go");
+        assert_eq!(
+            opencode_go.endpoint,
+            "https://custom-oc.example.com/inference/go/openai/v1"
+        );
 
         let (or_profile, secret) = env_provider_template_with("OPENROUTER_API_KEY", |k| {
             env_map.get(k).map(|v| (*v).to_owned())
@@ -1176,6 +1211,18 @@ mod tests {
         assert_eq!(secret, "sk-or-v1-test-openrouter-8888");
         assert_eq!(or_profile.endpoint, "https://custom-or.example.com/api/v1");
         assert!(!or_profile.models.is_empty());
+
+        let (oc_profile, oc_secret) = env_provider_template_with("OPENCODE_API_KEY", |k| {
+            env_map.get(k).map(|v| (*v).to_owned())
+        })
+        .expect("opencode template");
+        assert_eq!(oc_secret, "sk-oc-test-opencode-7777");
+        assert_eq!(
+            oc_profile.endpoint,
+            "https://custom-oc.example.com/inference/go/openai/v1"
+        );
+        assert_eq!(oc_profile.model, "deepseek-v4.1-flash");
+        assert!(!oc_profile.models.is_empty());
     }
 
     #[test]

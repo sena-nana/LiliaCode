@@ -38,7 +38,7 @@ use crate::store::{
 };
 
 const TITLE_BREADCRUMB_WIDTH: f32 = 420.0;
-const TOAST_MAX_WIDTH: f32 = 380.0;
+const TOAST_MAX_WIDTH: f32 = 460.0;
 const TOAST_MAX_HEIGHT: f32 = 360.0;
 const TOAST_STACK_Z_INDEX: i32 = 1_100;
 const TOAST_BOTTOM_CLEARANCE_PX: f32 = 124.0;

@@ -258,6 +258,8 @@ pub(crate) fn build_lilia_theme_definition(
         border: Some(SemanticColorRole::BorderSoft),
         elevation: Some(ElevationRole::Surface),
         action_kind: nana_ui::ButtonKind::Subtle,
+        title_max_lines: 3,
+        description_max_lines: 6,
         indicator: ToastIndicator::Glyph {
             size: 18.0,
             glyphs: ToastGlyphs {

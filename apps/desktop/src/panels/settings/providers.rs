@@ -87,6 +87,15 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
                 ));
             }),
             bind_target(
+                subtle_small_button("OpenCode Go"),
+                target_ids::SETTINGS_PRESET_OPENCODE_GO,
+            )
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::ApplyProviderPreset("opencode-go"),
+                ));
+            }),
+            bind_target(
                 subtle_small_button("Ollama 本地"),
                 target_ids::SETTINGS_PRESET_OLLAMA,
             )

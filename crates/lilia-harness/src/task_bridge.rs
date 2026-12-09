@@ -2571,6 +2571,7 @@ pub(crate) fn is_retryable_turn_error(err: &HarnessError) -> bool {
     }
     let msg = err.to_string().to_ascii_lowercase();
     if msg.contains("http 401")
+        || msg.contains("http 402")
         || msg.contains("http 403")
         || msg.contains("http 400")
         || msg.contains("http 404")

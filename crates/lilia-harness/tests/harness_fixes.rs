@@ -4802,3 +4802,261 @@ fn permission_request_hook_requires_explicit_decision_to_auto_approve() {
         "explicit-ok"
     );
 }
+
+#[test]
+fn opencode_endpoints_auto_inject_stable_per_session_header_without_overriding_explicit() {
+    struct HeaderRecordingAdapter {
+        descriptor: ModelProtocolAdapterDescriptor,
+        seen_providers: Arc<Mutex<Vec<ProviderInstanceDescriptor>>>,
+    }
+
+    impl HeaderRecordingAdapter {
+        fn new() -> Self {
+            Self {
+                descriptor: ModelProtocolAdapterDescriptor {
+                    adapter_id: "header-recorder".into(),
+                    protocol: "openai.chat-completions".into(),
+                    version: "1".into(),
+                    runner_id: "header.recorder.runner".into(),
+                    capability: ModelCapability::default(),
+                },
+                seen_providers: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn config(
+            self: &Arc<Self>,
+            provider_id: &str,
+            endpoint: &str,
+            custom_headers: BTreeMap<String, String>,
+            set_as_default: bool,
+        ) -> LiliaProviderConfig {
+            let mut models = BTreeMap::new();
+            models.insert("deepseek-v4.1-flash".into(), ModelCapability::default());
+            let base = LiliaProviderConfig::Adapter {
+                descriptor: ProviderInstanceDescriptor {
+                    provider_id: provider_id.into(),
+                    adapter_id: self.descriptor.adapter_id.clone(),
+                    endpoint: endpoint.into(),
+                    credential: CredentialRef {
+                        credential_id: "k".into(),
+                        revision: 1,
+                    },
+                    models,
+                    headers: BTreeMap::new(),
+                    compatibility: BTreeMap::new(),
+                    remote_execution_allowed: false,
+                },
+                adapter: Arc::clone(self) as Arc<dyn ModelProtocolAdapter>,
+                set_as_default,
+            };
+            if custom_headers.is_empty() {
+                base
+            } else {
+                LiliaProviderConfig::WithOptions {
+                    base: Box::new(base),
+                    models: Vec::new(),
+                    proxy_url: None,
+                    custom_headers,
+                    context_window_override: None,
+                }
+            }
+        }
+    }
+
+    impl ModelProtocolAdapter for HeaderRecordingAdapter {
+        fn descriptor(&self) -> &ModelProtocolAdapterDescriptor {
+            &self.descriptor
+        }
+
+        fn generate(
+            &self,
+            provider: ProviderInstanceDescriptor,
+            _request: ModelGenerateRequest,
+        ) -> ModelAdapterFuture {
+            self.seen_providers.lock().unwrap().push(provider);
+            Box::pin(async { text_result("recorded") })
+        }
+
+        fn stream(
+            &self,
+            _provider: ProviderInstanceDescriptor,
+            _request: ModelGenerateRequest,
+        ) -> ModelStreamFuture {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn stream_with_sink(
+            &self,
+            provider: ProviderInstanceDescriptor,
+            request: ModelGenerateRequest,
+            _sink: ModelStreamSink,
+        ) -> ModelAdapterFuture {
+            self.generate(provider, request)
+        }
+    }
+
+    let home = tempfile::tempdir().expect("temp home");
+    let opencode_auto = Arc::new(HeaderRecordingAdapter::new());
+    let opencode_explicit = Arc::new(HeaderRecordingAdapter::new());
+    let openai_regular = Arc::new(HeaderRecordingAdapter::new());
+
+    let explicit_headers =
+        BTreeMap::from([(String::from("X-OpenCode-Session"), String::from("ses_custom_user"))]);
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Minimal,
+        LiliaHarnessOptions {
+            providers: vec![
+                opencode_auto.config(
+                    "opencode-auto",
+                    "https://opencode.ai/inference/go/openai/v1",
+                    BTreeMap::new(),
+                    true,
+                ),
+                opencode_explicit.config(
+                    "opencode-explicit",
+                    "https://opencode.ai/inference/go/openai/v1",
+                    explicit_headers,
+                    false,
+                ),
+                openai_regular.config(
+                    "openai-regular",
+                    "https://api.openai.com/v1",
+                    BTreeMap::new(),
+                    false,
+                ),
+            ],
+            default_provider_id: Some("opencode-auto".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let task_a = runtime.create_task(None, "Task A").expect("task a");
+    runtime.run_task_prompt(&task_a.id, "Turn 1").expect("a1");
+    runtime.run_task_prompt(&task_a.id, "Turn 2").expect("a2");
+
+    let task_b = runtime.create_task(None, "Task B").expect("task b");
+    runtime.run_task_prompt(&task_b.id, "Turn 1").expect("b1");
+
+    let task_explicit = runtime.create_task(None, "Task Explicit").expect("task exp");
+    runtime
+        .set_task_provider_override(&task_explicit.id, Some("opencode-explicit"))
+        .expect("override explicit");
+    runtime
+        .run_task_prompt(&task_explicit.id, "Explicit")
+        .expect("explicit run");
+
+    let task_openai = runtime.create_task(None, "Task OpenAI").expect("task openai");
+    runtime
+        .set_task_provider_override(&task_openai.id, Some("openai-regular"))
+        .expect("override openai");
+    runtime
+        .run_task_prompt(&task_openai.id, "OpenAI")
+        .expect("openai run");
+
+    let auto_seen = opencode_auto.seen_providers.lock().unwrap();
+    assert_eq!(auto_seen.len(), 3);
+    let h_a1 = auto_seen[0]
+        .headers
+        .get("x-opencode-session")
+        .expect("auto-injected x-opencode-session on task A turn 1");
+    let h_a2 = auto_seen[1]
+        .headers
+        .get("x-opencode-session")
+        .expect("auto-injected x-opencode-session on task A turn 2");
+    let h_b1 = auto_seen[2]
+        .headers
+        .get("x-opencode-session")
+        .expect("auto-injected x-opencode-session on task B turn 1");
+    assert!(h_a1.starts_with("ses_"), "expected ses_ prefix, got {h_a1}");
+    assert_eq!(h_a1, h_a2, "same session must keep stable x-opencode-session");
+    assert_ne!(
+        h_a1, h_b1,
+        "distinct sessions must get distinct x-opencode-session headers"
+    );
+
+    let exp_seen = opencode_explicit.seen_providers.lock().unwrap();
+    assert_eq!(exp_seen.len(), 1);
+    assert_eq!(
+        exp_seen[0]
+            .headers
+            .get("X-OpenCode-Session")
+            .map(String::as_str),
+        Some("ses_custom_user")
+    );
+    assert!(
+        !exp_seen[0].headers.contains_key("x-opencode-session"),
+        "must not add duplicate lowercase header when explicit X-OpenCode-Session exists"
+    );
+
+    let openai_seen = openai_regular.seen_providers.lock().unwrap();
+    assert_eq!(openai_seen.len(), 1);
+    assert!(
+        !openai_seen[0]
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("x-opencode-session")),
+        "non-OpenCode endpoint must not receive x-opencode-session"
+    );
+}
+
+#[test]
+fn failed_turn_formats_clean_error_persists_failed_event_and_projects_timeline_error() {
+    let home = tempfile::tempdir().expect("temp home");
+    let adapter = Arc::new(ScriptedAdapter::new(vec![Err(ProtocolError {
+        code: "agent.adapter.http_status".into(),
+        class: ProtocolErrorClass::NonRetryable,
+        message: "model endpoint returned HTTP 402: This model is from OpenCode API, balance is empty".into(),
+        retry_after_ms: None,
+    })]));
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Minimal,
+        LiliaHarnessOptions {
+            providers: vec![adapter.provider_config()],
+            default_provider_id: Some("scripted".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let task = runtime.create_task(None, "HTTP 402 Failure").expect("task");
+    let err = runtime
+        .run_task_prompt(&task.id, "Test prompt")
+        .expect_err("HTTP 402 must fail without retry");
+    assert_eq!(adapter.calls.load(Ordering::SeqCst), 1, "HTTP 402 must not retry");
+    let err_text = err.to_string();
+    assert!(err_text.contains("HTTP 402"), "got: {err_text}");
+    assert!(err_text.contains("balance is empty"), "got: {err_text}");
+    assert!(
+        !err_text.contains("String(\"") && !err_text.contains("{\"message\""),
+        "must not leak Debug evidence map in error string: {err_text}"
+    );
+
+    let events = runtime.task_events(&task.id).expect("task events");
+    let failed_event = events.iter().find_map(|env| match &env.event {
+        AgentEvent::Failed { error, .. } => Some(error),
+        _ => None,
+    });
+    let failed_error = failed_event.expect("AgentEvent::Failed must be persisted on failure");
+    assert_eq!(failed_error.code, "agent.adapter.http_status");
+    assert!(failed_error.message.contains("HTTP 402"));
+    assert!(failed_error.message.contains("balance is empty"));
+
+    let trajectory = runtime.task_trajectory(&task.id).expect("trajectory");
+    let messages = runtime.task_messages(&task.id).expect("messages");
+    let session_ref =
+        lilia_contracts::AgentSessionRef::new(trajectory.session_id.clone()).expect("session ref");
+    let timeline = trajectory.project_timeline_events(&task.id, &session_ref, &messages);
+    let error_row = timeline
+        .iter()
+        .find(|row| row.kind == "error")
+        .expect("timeline must project an error row");
+    let markdown = error_row.payload["markdown"].as_str().unwrap_or_default();
+    assert!(markdown.contains("HTTP 402"), "markdown={markdown}");
+    assert!(markdown.contains("balance is empty"), "markdown={markdown}");
+}
