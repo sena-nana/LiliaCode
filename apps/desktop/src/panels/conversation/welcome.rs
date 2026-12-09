@@ -14,6 +14,7 @@ use nana_ui::theme::{RadiusTier, SpacingStep, TextWeight, TypeRole};
 use nana_ui::{ButtonKind, CardKind};
 
 use crate::messages::{DesktopMessage, SettingsMsg};
+use crate::panels::horizontal_scroll_strip;
 use crate::panels::status_bar::format_compact_tokens;
 use crate::store::{
     ConversationStoreStoreFields, DetectedEnvProviderRowStoreFields, GlobalUsageOverview,
@@ -252,8 +253,10 @@ fn build_model_row(row: &ModelUsageRow) -> AnyView {
                 cost_tail
             ))
             .role(TypeRole::Meta)
-            .color(SemanticColorRole::Muted),
-        ),
+            .color(SemanticColorRole::Muted)
+            .nowrap(true),
+        )
+        .flex_shrink(0.0),
     ));
 
     let mut progress = Progress::new(f64::from(pct), 100.0)
@@ -432,7 +435,8 @@ pub(super) fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoVie
             widget(
                 Text::new("正在初始化模型服务...")
                     .role(TypeRole::Meta)
-                    .color(SemanticColorRole::Muted),
+                    .color(SemanticColorRole::Muted)
+                    .nowrap(true),
             )
         },
     );
@@ -485,22 +489,20 @@ pub(super) fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoVie
                         .container(widget(
                             Stack::row(0.0)
                                 .gap_step(SpacingStep::Xs)
-                                .wrap(true)
                                 .justify(JustifySpec::Center),
                         ))
                 },
             );
 
-            widget(
-                Stack::row(0.0)
-                    .gap_step(SpacingStep::Xs)
-                    .wrap(true)
-                    .align(AlignSpec::Center)
-                    .justify(JustifySpec::Center)
-                    .width(LengthSpec::Fill)
-                    .min_width(LengthSpec::Px(0.0)),
+            widget(horizontal_scroll_strip("快速配置操作")).children(
+                widget(
+                    Stack::row(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .align(AlignSpec::Center)
+                        .justify(JustifySpec::Center),
+                )
+                .children((configure_btn, env_chips)),
             )
-            .children((configure_btn, env_chips))
         },
     );
 

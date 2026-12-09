@@ -8,7 +8,7 @@ use nana_ui::icons_tabler as tabler;
 use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
     IntoView, Store, StoreList, StorePath, callout, computed, css, divider, dynamic, empty_state,
-    expansion_body, heading_row, heading_tools, inline_expansion, scroll_foot_fade, segmented,
+    expansion_body, heading_row, heading_tools, inline_expansion, scroll_foot_fade,
     segmented_option, signal, status_badge, text, when, widget,
 };
 use nana_ui::runtime::{
@@ -21,7 +21,10 @@ use nana_ui::theme::{RadiusTier, SpacingStep, TextWeight, ThemeExpr, ThemeToken,
 
 use crate::messages::{CodingMsg, DesktopMessage, PendingConfirmAction, ShellMsg};
 use crate::panels::diff_view::map_diff_hunks;
-use crate::panels::{PANEL_INSET_X, centered_empty_slot, panel_toolbar, surface_item_card};
+use crate::panels::{
+    PANEL_INSET_X, centered_empty_slot, nowrap_text, panel_toolbar, single_line_segmented,
+    surface_item_card,
+};
 use crate::store::{
     ConversationStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
     SubagentRowStoreFields, SubagentTranscriptRowStoreFields, SubagentsStoreStoreFields,
@@ -38,7 +41,7 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let tools = store.tools();
     let expanded_trajectory_seqs = signal(HashSet::<u64>::new());
     let subtab_bar = widget(panel_toolbar("子代理与轨迹工具栏")).children((
-        segmented().label("子代理与轨迹视图").children((
+        single_line_segmented("子代理与轨迹视图").children((
             bind_target(
                 segmented_option("子代理")
                     .selected(move || tools.subagents().subagents_subtab().get() != "trajectory")
@@ -188,8 +191,10 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         Text::new("子代理")
                             .role(TypeRole::Hint)
                             .weight(TextWeight::Semibold)
-                            .color(SemanticColorRole::Text),
-                    ),
+                            .color(SemanticColorRole::Text)
+                            .nowrap(true),
+                    )
+                    .flex_shrink(0.0),
                     widget(Stack::spacer()),
                     status_badge(move || {
                         let count = tools.subagents().subagents().len();
@@ -229,7 +234,7 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .value(move || subagent_display_label(store, &title_id));
 
                     let header_tools = heading_tools((
-                        text(move || format!("{} 个事件", node.event_count().get()))
+                        nowrap_text(move || format!("{} 个事件", node.event_count().get()))
                             .foreground(Some(SemanticColorRole::Muted)),
                         status_badge(move || {
                             let status = node.status().get();

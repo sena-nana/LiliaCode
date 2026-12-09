@@ -4,8 +4,8 @@ use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
     AnyView, IntoView, Store, StoreList, StorePath, callout, chip, dynamic, group_row_on_line,
-    segmented, segmented_option, select, settings_group, settings_row, status_badge, switch, tag,
-    text, text_input, when, widget,
+    segmented_option, select, settings_group, settings_row, status_badge, switch, tag, text,
+    text_input, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, Chip, ChipDismissed, ControlSize, LengthSpec, NumberChanged,
@@ -15,7 +15,7 @@ use nana_ui::runtime::{
 use nana_ui::theme::{SpacingRole, SpacingStep};
 
 use crate::messages::{PendingConfirmAction, SettingsMsg, ShellMsg};
-use crate::panels::surface_item_card;
+use crate::panels::{single_line_segmented, surface_item_card, truncating_text};
 use crate::store::{
     ComposerStoreStoreFields, ConversationStoreStoreFields, CustomProfileRowStoreFields,
     DetectedEnvProviderRowStoreFields, PermissionRuleRowStoreFields, ProviderProfileRowStoreFields,
@@ -37,7 +37,6 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
         widget(
             Stack::row(0.0)
                 .gap_step(SpacingRole::Buttons)
-                .wrap(true)
                 .min_width(LengthSpec::Px(0.0)),
         )
         .children((
@@ -145,7 +144,6 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
                             widget(
                                 Stack::bar(0.0)
                                     .gap_step(SpacingStep::Sm)
-                                    .wrap(true)
                                     .align(AlignSpec::Center)
                                     .min_width(LengthSpec::Px(0.0)),
                             )
@@ -156,7 +154,7 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
                                         .min_width(LengthSpec::Px(0.0)),
                                 )
                                 .children((
-                                    text(env_row.env_var())
+                                    truncating_text(env_row.env_var())
                                         .foreground(Some(SemanticColorRole::Text)),
                                     text(move || {
                                         let preview = env_row.masked_preview().get();
@@ -258,7 +256,7 @@ pub(super) fn build_providers_card(store: Store<WorkbenchStore>) -> impl IntoVie
 
                 widget(surface_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
-                        text(move || {
+                        truncating_text(move || {
                             let label = provider.label().get();
                             if label.trim().is_empty() {
                                 provider.id().get()
@@ -615,41 +613,37 @@ pub(super) fn build_provider_editor_body(store: Store<WorkbenchStore>) -> AnyVie
                                 if models.is_empty() {
                                     return ().into_any();
                                 }
-                                widget(
-                                    Stack::row(0.0)
-                                        .gap_step(SpacingStep::Xs)
-                                        .wrap(true)
-                                        .min_width(LengthSpec::Px(0.0)),
-                                )
-                                .with(|row| {
-                                    for model_id in models {
-                                        let rm_id = model_id.clone();
-                                        let rm_target = format!(
-                                            "{}{}",
-                                            target_ids::SETTINGS_PROVIDER_MODEL_REMOVE_PREFIX,
-                                            model_id
-                                        );
-                                        row.add(bind_target_dynamic(
-                                            widget(
-                                                Chip::new(Arc::<str>::from(model_id.as_str()))
-                                                    .dismissible(true)
-                                                    .close_label("移除模型"),
-                                            )
-                                            .on_cx(
-                                                move |_, _: &ChipDismissed, cx| {
-                                                    cx.dispatch_program_all(
-                                                        crate::messages::DesktopMessage::from(
-                                                            SettingsMsg::RemoveDraftProviderModel(
-                                                                rm_id.clone(),
+                                widget(super::horizontal_scroll_strip("已添加模型列表")).children(
+                                    widget(Stack::row(0.0).gap_step(SpacingStep::Xs)).with(|row| {
+                                        for model_id in models {
+                                            let rm_id = model_id.clone();
+                                            let rm_target = format!(
+                                                "{}{}",
+                                                target_ids::SETTINGS_PROVIDER_MODEL_REMOVE_PREFIX,
+                                                model_id
+                                            );
+                                            row.add(bind_target_dynamic(
+                                                widget(
+                                                    Chip::new(Arc::<str>::from(model_id.as_str()))
+                                                        .dismissible(true)
+                                                        .close_label("移除模型"),
+                                                )
+                                                .on_cx(
+                                                    move |_, _: &ChipDismissed, cx| {
+                                                        cx.dispatch_program_all(
+                                                            crate::messages::DesktopMessage::from(
+                                                                SettingsMsg::RemoveDraftProviderModel(
+                                                                    rm_id.clone(),
+                                                                ),
                                                             ),
-                                                        ),
-                                                    );
-                                                },
-                                            ),
-                                            rm_target,
-                                        ));
-                                    }
-                                })
+                                                        );
+                                                    },
+                                                ),
+                                                rm_target,
+                                            ));
+                                        }
+                                    }),
+                                )
                                 .into_any()
                             },
                         ),
@@ -817,8 +811,7 @@ pub(super) fn build_web_search_card(store: Store<WorkbenchStore>) -> impl IntoVi
                     widget(
                         Stack::row(0.0)
                             .gap_step(SpacingStep::Sm)
-                            .align(AlignSpec::Center)
-                            .wrap(true),
+                            .align(AlignSpec::Center),
                     )
                     .children((
                         status_badge(move || {
@@ -959,8 +952,7 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                 widget(
                     Stack::row(0.0)
                         .gap_step(SpacingStep::Sm)
-                        .align(AlignSpec::Center)
-                        .wrap(true),
+                        .align(AlignSpec::Center),
                 )
                 .children((
                     reactive_tag(move || {
@@ -1043,7 +1035,7 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
 
                 widget(surface_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
-                        text(row.name()).foreground(Some(SemanticColorRole::Text)),
+                        truncating_text(row.name()).foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
                         reactive_tag(move || mode_label_zh(&row.base_mode().get()).to_owned()),
                         when(
@@ -1173,7 +1165,7 @@ const KNOWN_CONTEXT_PROVIDERS: &[(&str, &str)] = &[
 pub(super) fn build_profile_editor_body(store: Store<WorkbenchStore>) -> AnyView {
     let settings = store.settings();
     let base_mode_pills = bind_target(
-        segmented().label("基础模式").children((
+        single_line_segmented("基础模式").children((
             segmented_option("标准")
                 .selected(move || settings.draft_profile_base_mode().get() == "standard")
                 .on_cx(|_, _: &SegmentedOptionChosen, cx| {
@@ -1227,34 +1219,30 @@ pub(super) fn build_profile_editor_body(store: Store<WorkbenchStore>) -> AnyView
             }),
         target_ids::SETTINGS_PROFILE_DEFAULT_PERMISSION,
     );
-    let context_provider_chips = widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .wrap(true)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .with(move |row_container| {
-        for &(provider_id, label) in KNOWN_CONTEXT_PROVIDERS {
-            let toggle_id = provider_id.to_owned();
-            let check_id = provider_id.to_owned();
-            row_container.add(
-                chip(label)
-                    .selected(move || {
-                        settings
-                            .draft_profile_context_providers()
-                            .get()
-                            .split([',', '，', '\n', '\r'])
-                            .map(str::trim)
-                            .any(|item| item == check_id)
-                    })
-                    .on_cx(move |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            SettingsMsg::ToggleDraftProfileContextProvider(toggle_id.clone()),
-                        ));
-                    }),
-            );
-        }
-    });
+    let context_provider_chips = widget(super::horizontal_scroll_strip("上下文来源选择")).children(
+        widget(Stack::row(0.0).gap_step(SpacingStep::Xs)).with(move |row_container| {
+            for &(provider_id, label) in KNOWN_CONTEXT_PROVIDERS {
+                let toggle_id = provider_id.to_owned();
+                let check_id = provider_id.to_owned();
+                row_container.add(
+                    chip(label)
+                        .selected(move || {
+                            settings
+                                .draft_profile_context_providers()
+                                .get()
+                                .split([',', '，', '\n', '\r'])
+                                .map(str::trim)
+                                .any(|item| item == check_id)
+                        })
+                        .on_cx(move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::ToggleDraftProfileContextProvider(toggle_id.clone()),
+                            ));
+                        }),
+                );
+            }
+        }),
+    );
 
     drawer_form_section(
         None,
@@ -1562,7 +1550,8 @@ pub(super) fn build_permission_rules_section(store: Store<WorkbenchStore>) -> im
                 );
                 widget(surface_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
-                        text(rule.tool_pattern()).foreground(Some(SemanticColorRole::Text)),
+                        truncating_text(rule.tool_pattern())
+                            .foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
                         when(
                             move || !rule.command_prefix().get().is_empty(),

@@ -5,8 +5,8 @@ use nana_ui::icons_tabler as tabler;
 use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
     IntoView, Store, StorePath, chord, group_row_on_line, node_ref, on_cleanup, on_mount,
-    segmented, segmented_option, settings_group, settings_row, status_badge, switch, use_context,
-    when, widget,
+    segmented_option, settings_group, settings_row, status_badge, switch, use_context, when,
+    widget,
 };
 use nana_ui::runtime::{
     AboutMetadata, AboutSection, Activate, AlignSpec, AppearanceSection, Button, ControlSize,
@@ -17,6 +17,7 @@ use nana_ui::settings::{AppearanceEvent, hosted_window_material_modes};
 use nana_ui::theme::{SpacingRole, SpacingStep, ThemeAppearance, ThemeChoice, ThemeId, TypeRole};
 
 use crate::messages::{SettingsMsg, ShellMsg};
+use crate::panels::single_line_segmented;
 use crate::store::{
     SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
 };
@@ -29,17 +30,20 @@ fn shortcut_keycaps(keys: &str) -> impl IntoView {
     widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Xs)
-            .align(AlignSpec::Center)
-            .wrap(true),
+            .align(AlignSpec::Center),
     )
     .with(move |row| {
         for (idx, part) in parts.iter().enumerate() {
             if idx > 0 {
-                row.add(widget(
-                    Text::new("/")
-                        .role(TypeRole::Hint)
-                        .color(SemanticColorRole::Muted),
-                ));
+                row.add(
+                    widget(
+                        Text::new("/")
+                            .role(TypeRole::Hint)
+                            .color(SemanticColorRole::Muted)
+                            .nowrap(true),
+                    )
+                    .flex_shrink(0.0),
+                );
             }
             row.add(chord(part));
         }
@@ -203,7 +207,7 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
                 settings_row("代码差异视图")
                     .hint("设置“代码变更”面板的默认对比布局")
                     .control(bind_target(
-                        segmented().label("代码差异视图").children((
+                        single_line_segmented("代码差异视图").children((
                             segmented_option("统一")
                                 .selected(move || !shell.diff_split_layout().get())
                                 .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
@@ -339,7 +343,6 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
                         widget(
                             Stack::bar(0.0)
                                 .gap_step(SpacingRole::Buttons)
-                                .wrap(true)
                                 .align(AlignSpec::Center)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
@@ -435,7 +438,6 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
                     widget(
                         Stack::bar(0.0)
                             .gap_step(SpacingRole::Buttons)
-                            .wrap(true)
                             .align(AlignSpec::Center)
                             .min_width(LengthSpec::Px(0.0)),
                     )

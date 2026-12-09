@@ -10,8 +10,8 @@ use lilia_harness::{BrowserMouseButton, BrowserPointerEventKind, BrowserScope, P
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
     AnyView, IntoView, Signal, Store, StoreList, StorePath, callout, divider, dynamic, empty_state,
-    host_surface, inline_expansion, scroll_foot_fade, segmented, segmented_option, signal,
-    status_badge, tag, text, text_input, when, widget,
+    host_surface, inline_expansion, scroll_foot_fade, segmented_option, signal, status_badge,
+    tag, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
     AccessibilityRole, Activate, AlignSpec, Button, Checkbox, ContentFit, ControlSize, FileTab,
@@ -27,7 +27,10 @@ use nana_ui::theme::{
 use nana_ui::{ButtonKind, CardKind, SplitAxis};
 
 use crate::messages::{DesktopMessage, ShellMsg, TerminalBrowserMsg};
-use crate::panels::{PANEL_INSET_X, centered_empty_slot, panel_toolbar, surface_item_card};
+use crate::panels::{
+    PANEL_INSET_X, centered_empty_slot, horizontal_scroll_strip, panel_toolbar,
+    single_line_segmented, surface_item_card,
+};
 use crate::store::{
     BrowserConsoleRowStoreFields, BrowserHostRequestRowStoreFields, BrowserNetworkRowStoreFields,
     BrowserStoreStoreFields, BrowserTabRowStoreFields, ShellStoreStoreFields,
@@ -73,8 +76,11 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         widget(
                             Text::new("")
                                 .role(TypeRole::Hint)
-                                .color(SemanticColorRole::Muted),
+                                .color(SemanticColorRole::Muted)
+                                .truncating(),
                         )
+                        .flex_shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0))
                         .value(move || tools.browser().browser_binary_hint().get())
                     },
                 ),
@@ -422,10 +428,12 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
             widget(
                 Stack::bar(0.0)
                     .gap_step(SpacingStep::Sm)
-                    .wrap(true)
                     .align(AlignSpec::Center)
                     .padding_step(PANEL_INSET_X, SpacingStep::Xs)
-                    .min_width(LengthSpec::Px(0.0)),
+                    .min_width(LengthSpec::Px(0.0))
+                    .with_layout(|layout| {
+                        layout.overflow_x = OverflowSpec::Hidden;
+                    }),
             )
             .children((
                 status_badge(move || {

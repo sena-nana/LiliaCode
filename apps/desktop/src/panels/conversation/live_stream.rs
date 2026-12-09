@@ -1,6 +1,6 @@
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    AnyView, IntoView, Store, StorePath, collapse, dynamic, signal, text, when, widget,
+    AnyView, IntoView, Store, StorePath, collapse, dynamic, signal, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, IconButton, IconGlyph, LengthSpec, NodeStyle, ScrollAxes, ScrollView,
@@ -9,6 +9,7 @@ use nana_ui::runtime::{
 use nana_ui::theme::{SpacingStep, TextWeight, TypeRole, space, type_scale};
 
 use crate::messages::{ConversationMsg, DesktopMessage};
+use crate::panels::truncating_text;
 use crate::store::{
     ConversationStoreStoreFields, LiveStreamStoreStoreFields, TimelineStoreStoreFields,
     WorkbenchStore, WorkbenchStoreStoreFields,
@@ -186,7 +187,7 @@ pub(super) fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl Int
                                     .label_visible(false)
                                     .size(type_scale::HINT),
                             ),
-                            text(move || {
+                            truncating_text(move || {
                                 active_live_stream(store)
                                     .map(|s| s.status_label)
                                     .unwrap_or_default()

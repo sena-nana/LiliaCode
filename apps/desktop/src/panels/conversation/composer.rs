@@ -17,7 +17,9 @@ use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TypeRole, space};
 use crate::actions::action_id_for_mode;
 use crate::composer::{build_composer_completions, format_attachment_size};
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
-use crate::panels::{build_composer_footer_bar, composer_card_with_focus};
+use crate::panels::{
+    build_composer_footer_bar, composer_card_with_focus, horizontal_scroll_strip,
+};
 use crate::store::{
     ComposerAttachmentRowStoreFields, ComposerStoreStoreFields, ConversationStoreStoreFields,
     FilesStoreStoreFields, LiveStreamStoreStoreFields, QueuedPromptItemStoreFields,
@@ -186,7 +188,6 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
     let picker_controls = widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Xxs)
-            .wrap(true)
             .align(AlignSpec::Center)
             .shrink(1.0)
             .min_width(LengthSpec::Px(0.0)),
@@ -772,8 +773,10 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                     return widget(
                         Text::new("加载模型...")
                             .role(TypeRole::Hint)
-                            .color(SemanticColorRole::Muted),
+                            .color(SemanticColorRole::Muted)
+                            .nowrap(true),
                     )
+                    .flex_shrink(0.0)
                     .into_any();
                 }
                 bind_target(
@@ -939,15 +942,7 @@ fn build_composer_attachments_row(store: Store<WorkbenchStore>) -> impl IntoView
     when(
         move || !conv.composer().composer_attachments().is_empty(),
         move || {
-            widget(
-                Stack::row(0.0)
-                    .gap_step(SpacingStep::Xs)
-                    .wrap(true)
-                    .align(AlignSpec::Center)
-                    .width(LengthSpec::Fill)
-                    .min_width(LengthSpec::Px(0.0)),
-            )
-            .children(
+            widget(horizontal_scroll_strip("附件列表")).children(
                 conv.composer()
                     .composer_attachments()
                     .keyed(|item| item.id.clone())
@@ -1073,7 +1068,12 @@ fn build_composer_attachments_row(store: Store<WorkbenchStore>) -> impl IntoView
                             preview_btn,
                             remove_btn,
                         ))
-                    }),
+                    })
+                    .container(widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .align(AlignSpec::Center),
+                    )),
             )
         },
     )
@@ -1153,8 +1153,10 @@ fn build_queued_prompts_strip(store: Store<WorkbenchStore>) -> impl IntoView {
                             widget(
                                 Text::new("待发送")
                                     .role(TypeRole::Hint)
-                                    .color(SemanticColorRole::Muted),
-                            ),
+                                    .color(SemanticColorRole::Muted)
+                                    .nowrap(true),
+                            )
+                            .flex_shrink(0.0),
                         ));
 
                         let steer_btn = bind_target(

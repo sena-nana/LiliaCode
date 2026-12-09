@@ -14,6 +14,7 @@ use nana_ui::runtime::{
 use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingRole, SpacingStep, ThemeToken, TypeRole, space};
 
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg};
+use crate::panels::horizontal_scroll_strip;
 use crate::store::{
     ConversationStoreStoreFields, SettingsSection, TimelineStoreStoreFields, WorkbenchStore,
     WorkbenchStoreStoreFields,
@@ -346,14 +347,16 @@ where
                     )
                 })
                 .collect();
-            widget(
-                Stack::row(0.0)
-                    .gap_step(SpacingStep::Xs)
-                    .padding_step(SpacingStep::Xxs, SpacingStep::Xxs)
-                    .wrap(true),
-            )
-            .children(pills)
-            .into_any()
+            widget(horizontal_scroll_strip("记忆标签"))
+                .children(
+                    widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .padding_step(SpacingStep::Xxs, SpacingStep::Xxs),
+                    )
+                    .children(pills),
+                )
+                .into_any()
         },
     );
 

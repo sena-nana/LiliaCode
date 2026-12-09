@@ -7,7 +7,8 @@ use nana_ui::runtime::view::{
 };
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, JustifySpec, LengthSpec,
-    MenuItemMark, NodeStyle, PopoverPlacement, SemanticColorRole, Stack, StatusBar, Text,
+    MenuItemMark, NodeStyle, OverflowSpec, PopoverPlacement, SemanticColorRole, Stack, StatusBar,
+    Text,
 };
 use nana_ui::theme::{RadiusTier, SpacingStep, TypeRole};
 
@@ -146,8 +147,10 @@ pub fn build_composer_footer_bar(
             let text = widget(
                 Text::new("")
                     .role(TypeRole::Meta)
-                    .color(SemanticColorRole::Muted),
+                    .color(SemanticColorRole::Muted)
+                    .nowrap(true),
             )
+            .flex_shrink(0.0)
             .value(move || {
                 let state = shell.remote_state_label().get();
                 let trimmed = state.trim();
@@ -191,6 +194,7 @@ pub fn build_composer_footer_bar(
                         .size(ControlSize::Small)
                         .icon(tabler::GIT_BRANCH);
                     btn.style.foreground = Some(SemanticColorRole::Muted);
+                    btn.style.layout_mut().text_overflow_ellipsis = true;
                     btn
                 })
                 .flex_shrink(1.0)
@@ -222,6 +226,7 @@ pub fn build_composer_footer_bar(
             .size(ControlSize::Small)
             .icon(tabler::PACKAGE);
         btn.accessible_name = String::from("压缩当前会话上下文");
+        btn.style.layout_mut().text_overflow_ellipsis = true;
         btn
     })
     .flex_shrink(1.0)
@@ -283,7 +288,6 @@ pub fn build_composer_footer_bar(
     let right_group = widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Xxs)
-            .wrap(true)
             .align(AlignSpec::Center)
             .justify(JustifySpec::End)
             .shrink(1.0)
@@ -295,11 +299,13 @@ pub fn build_composer_footer_bar(
         widget(
             Stack::bar(0.0)
                 .gap_step(SpacingStep::Xs)
-                .wrap(true)
                 .justify(JustifySpec::SpaceBetween)
                 .align(AlignSpec::Center)
                 .width(LengthSpec::Fill)
-                .min_width(LengthSpec::Px(0.0)),
+                .min_width(LengthSpec::Px(0.0))
+                .with_layout(|layout| {
+                    layout.overflow_x = OverflowSpec::Hidden;
+                }),
         )
         .children((left_group, widget(Stack::spacer()), right_group)),
     )

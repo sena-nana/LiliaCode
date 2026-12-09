@@ -26,7 +26,6 @@ pub(super) fn build_trajectory_track(
                 widget(
                     Stack::bar(0.0)
                         .gap_step(SpacingStep::Xs)
-                        .wrap(true)
                         .align(AlignSpec::Center)
                         .min_width(LengthSpec::Px(0.0)),
                 )
@@ -35,7 +34,8 @@ pub(super) fn build_trajectory_track(
                         Text::new("词元与缓存分析")
                             .role(TypeRole::Hint)
                             .weight(TextWeight::Semibold)
-                            .color(SemanticColorRole::Text),
+                            .color(SemanticColorRole::Text)
+                            .nowrap(true),
                     ),
                     widget(Stack::spacer()),
                     status_badge(move || {
@@ -60,8 +60,10 @@ pub(super) fn build_trajectory_track(
                 widget(
                     Text::new("")
                         .role(TypeRole::Hint)
-                        .color(SemanticColorRole::Muted),
+                        .color(SemanticColorRole::Muted)
+                        .truncating(),
                 )
+                .min_width(LengthSpec::Px(0.0))
                 .value(move || format_token_summary_line(&token_summary.get())),
                 when(
                     move || {
@@ -91,14 +93,18 @@ pub(super) fn build_trajectory_track(
                                     widget(
                                         Text::new("缓存命中占比")
                                             .role(TypeRole::Hint)
-                                            .color(SemanticColorRole::Muted),
-                                    ),
+                                            .color(SemanticColorRole::Muted)
+                                            .nowrap(true),
+                                    )
+                                    .flex_shrink(0.0),
                                     widget(Stack::spacer()),
                                     widget(
                                         Text::new("")
                                             .role(TypeRole::Hint)
-                                            .color(SemanticColorRole::Success),
+                                            .color(SemanticColorRole::Success)
+                                            .nowrap(true),
                                     )
+                                    .flex_shrink(0.0)
                                     .value(move || settings.cache_hit_label().get()),
                                 )),
                                 widget(LevelMeter::new(0.0).tone(StatusTone::Success)).bind(
@@ -142,14 +148,18 @@ pub(super) fn build_trajectory_track(
                                             widget(
                                                 Text::new("输入 / 输出占比")
                                                     .role(TypeRole::Hint)
-                                                    .color(SemanticColorRole::Muted),
-                                            ),
+                                                    .color(SemanticColorRole::Muted)
+                                                    .nowrap(true),
+                                            )
+                                            .flex_shrink(0.0),
                                             widget(Stack::spacer()),
                                             widget(
                                                 Text::new("")
                                                     .role(TypeRole::Hint)
-                                                    .color(SemanticColorRole::Muted),
+                                                    .color(SemanticColorRole::Muted)
+                                                    .nowrap(true),
                                             )
+                                            .flex_shrink(0.0)
                                             .value(
                                                 move || {
                                                     let rows = tools.subagents().trajectory().get();
@@ -213,7 +223,6 @@ pub(super) fn build_trajectory_track(
                     let group_header = widget(
                         Stack::bar(0.0)
                             .gap_step(SpacingStep::Xs)
-                            .wrap(true)
                             .align(AlignSpec::Center)
                             .min_width(LengthSpec::Px(0.0)),
                     )
@@ -222,8 +231,11 @@ pub(super) fn build_trajectory_track(
                             Text::new(group.label)
                                 .role(TypeRole::Hint)
                                 .weight(TextWeight::Semibold)
-                                .color(SemanticColorRole::Text),
-                        ),
+                                .color(SemanticColorRole::Text)
+                                .truncating(),
+                        )
+                        .flex_shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0)),
                         widget(Stack::spacer()),
                         status_badge(Arc::<str>::from(format!("{} 步", group.event_count)))
                             .tone(StatusTone::Neutral)
@@ -353,8 +365,10 @@ pub(super) fn build_trajectory_track(
                                             widget(
                                                 Text::new(total_label)
                                                     .role(TypeRole::Hint)
-                                                    .color(SemanticColorRole::Muted),
+                                                    .color(SemanticColorRole::Muted)
+                                                    .nowrap(true),
                                             )
+                                            .flex_shrink(0.0)
                                         }),
                                     ))
                                 });
@@ -364,7 +378,6 @@ pub(super) fn build_trajectory_track(
                                     widget(
                                         Stack::bar(0.0)
                                             .gap_step(SpacingStep::Xs)
-                                            .wrap(true)
                                             .align(AlignSpec::Center)
                                             .min_width(LengthSpec::Px(0.0)),
                                     )

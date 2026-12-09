@@ -80,7 +80,6 @@ pub(super) fn build_workspace_content_search_pane(
         widget(
             Stack::bar(0.0)
                 .gap_step(SpacingStep::Xs)
-                .wrap(true)
                 .align(AlignSpec::Center)
                 .min_width(LengthSpec::Px(0.0)),
         )
@@ -137,7 +136,8 @@ pub(super) fn build_workspace_content_search_pane(
                 widget(
                     Text::new("正在检索工作区文件...")
                         .role(TypeRole::Hint)
-                        .color(SemanticColorRole::Muted),
+                        .color(SemanticColorRole::Muted)
+                        .nowrap(true),
                 )
             },
         ),
@@ -163,8 +163,10 @@ pub(super) fn build_workspace_content_search_pane(
                 widget(
                     Text::new("")
                         .role(TypeRole::Hint)
-                        .color(SemanticColorRole::Muted),
+                        .color(SemanticColorRole::Muted)
+                        .truncating(),
                 )
+                .min_width(LengthSpec::Px(0.0))
                 .value(move || {
                     format!(
                         "已跳过 {} 个超大文件（> 256 KiB）",
@@ -316,8 +318,10 @@ pub(super) fn build_workspace_content_search_pane(
                 widget(
                     Text::new("")
                         .role(TypeRole::Hint)
-                        .color(SemanticColorRole::Muted),
+                        .color(SemanticColorRole::Muted)
+                        .nowrap(true),
                 )
+                .flex_shrink(0.0)
                 .value(move || {
                     let offset = tools.files().workspace_search_offset().get();
                     let count = tools.files().workspace_search_hits().len();

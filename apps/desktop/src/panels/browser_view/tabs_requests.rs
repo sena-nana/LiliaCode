@@ -73,8 +73,10 @@ pub(super) fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView 
                         Text::new("已打开页面")
                             .role(TypeRole::Hint)
                             .weight(TextWeight::Semibold)
-                            .color(SemanticColorRole::Text),
-                    ),
+                            .color(SemanticColorRole::Text)
+                            .nowrap(true),
+                    )
+                    .flex_shrink(0.0),
                     widget(Stack::spacer()),
                     dynamic(
                         move || tools.browser().browser_tabs().len(),
@@ -133,7 +135,6 @@ pub(super) fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView 
                         widget(
                             Stack::bar(0.0)
                                 .gap_step(SpacingStep::Xs)
-                                .wrap(true)
                                 .align(AlignSpec::Center)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
@@ -186,7 +187,6 @@ pub(super) fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView 
                         widget(
                             Stack::row(0.0)
                                 .gap_step(SpacingRole::Buttons)
-                                .wrap(true)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
                         .children((
@@ -295,8 +295,10 @@ pub(super) fn build_host_requests_section(store: Store<WorkbenchStore>) -> impl 
                 Text::new("待处理网页请求")
                     .role(TypeRole::Hint)
                     .weight(TextWeight::Semibold)
-                    .color(SemanticColorRole::Text),
-            ),
+                    .color(SemanticColorRole::Text)
+                    .nowrap(true),
+            )
+            .flex_shrink(0.0),
             widget(Stack::spacer()),
             dynamic(
                 move || tools.browser().browser_host_requests().len(),
@@ -363,7 +365,6 @@ pub(super) fn build_host_requests_section(store: Store<WorkbenchStore>) -> impl 
                 let actions_bar = widget(
                     Stack::row(0.0)
                         .gap_step(SpacingRole::Buttons)
-                        .wrap(true)
                         .min_width(LengthSpec::Px(0.0)),
                 )
                 .children((

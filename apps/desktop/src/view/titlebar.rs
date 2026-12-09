@@ -223,13 +223,15 @@ pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoVie
                             let mut add_text = Text::new(format!("+{add}"))
                                 .role(TypeRole::Meta)
                                 .weight(TextWeight::Medium)
-                                .color(SemanticColorRole::Success);
+                                .color(SemanticColorRole::Success)
+                                .nowrap(true);
                             add_text.style.layout_mut().pointer_events =
                                 Some(PointerEventsSpec::None);
                             let mut del_text = Text::new(format!("-{del}"))
                                 .role(TypeRole::Meta)
                                 .weight(TextWeight::Medium)
-                                .color(SemanticColorRole::Danger);
+                                .color(SemanticColorRole::Danger)
+                                .nowrap(true);
                             del_text.style.layout_mut().pointer_events =
                                 Some(PointerEventsSpec::None);
                             widget(row)
@@ -247,7 +249,8 @@ pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoVie
                                     SemanticColorRole::AccentOnSoft
                                 } else {
                                     SemanticColorRole::Muted
-                                });
+                                })
+                                .nowrap(true);
                             count_text.style.layout_mut().pointer_events =
                                 Some(PointerEventsSpec::None);
                             widget(row)

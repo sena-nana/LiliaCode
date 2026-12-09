@@ -10,12 +10,11 @@ pub(super) fn build_active_details_section(store: Store<WorkbenchStore>) -> impl
             let inspector_tabs = widget(
                 Stack::bar(0.0)
                     .gap_step(SpacingStep::Xs)
-                    .wrap(true)
                     .align(AlignSpec::Center)
                     .min_width(LengthSpec::Px(0.0)),
             )
             .children((
-                segmented().label("浏览器检查器").children((
+                single_line_segmented("浏览器检查器").children((
                     bind_target(
                         segmented_option("页面详情")
                             .selected(move || {
@@ -131,28 +130,28 @@ pub(super) fn build_active_details_section(store: Store<WorkbenchStore>) -> impl
 
                     let target_chips = (!targets.is_empty()).then(|| {
                         let targets = targets.clone();
-                        widget(
-                            Stack::row(0.0)
-                                .gap_step(SpacingStep::Xs)
-                                .wrap(true)
-                                .align(AlignSpec::Center)
-                                .min_width(LengthSpec::Px(0.0)),
+                        widget(horizontal_scroll_strip("页面交互目标")).children(
+                            widget(
+                                Stack::row(0.0)
+                                    .gap_step(SpacingStep::Xs)
+                                    .align(AlignSpec::Center),
+                            )
+                            .with(move |chip_row| {
+                                for target in targets.iter().take(12) {
+                                    let chip_target_id = target.id.clone();
+                                    let role_label = localize_target_role(&target.role);
+                                    let chip_label = if role_label.is_empty() {
+                                        target.label.clone()
+                                    } else {
+                                        format!("{role_label} · {}", target.label)
+                                    };
+                                    chip_row.add(bind_target(
+                                        widget(Stack::row(0.0).shrink(0.0)).children(tag(chip_label)),
+                                        target_ids::browser_target_chip_id(&chip_target_id),
+                                    ));
+                                }
+                            }),
                         )
-                        .with(move |chip_row| {
-                            for target in targets.iter().take(12) {
-                                let chip_target_id = target.id.clone();
-                                let role_label = localize_target_role(&target.role);
-                                let chip_label = if role_label.is_empty() {
-                                    target.label.clone()
-                                } else {
-                                    format!("{role_label} · {}", target.label)
-                                };
-                                chip_row.add(bind_target(
-                                    widget(Stack::row(0.0).shrink(0.0)).children(tag(chip_label)),
-                                    target_ids::browser_target_chip_id(&chip_target_id),
-                                ));
-                            }
-                        })
                     });
 
                     if target_chips.is_none() && excerpt_block.is_none() {
@@ -423,8 +422,10 @@ fn build_collapsible_excerpt_block(full_text: String, expanded: Signal<bool>) ->
             Text::new("页面文本摘录")
                 .role(TypeRole::Hint)
                 .weight(TextWeight::Semibold)
-                .color(SemanticColorRole::Muted),
-        ),
+                .color(SemanticColorRole::Muted)
+                .nowrap(true),
+        )
+        .flex_shrink(0.0),
         widget(Stack::spacer()),
         is_long.then(|| {
             widget(

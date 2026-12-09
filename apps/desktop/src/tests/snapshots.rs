@@ -3784,7 +3784,7 @@ fn stage2_offscreen_snapshots_light_and_dark_all_pass() {
             last_run_label: String::from("上次执行：今天 09:00"),
         });
 
-    // Case 3: Sidebar AncestorActive + Flat Composer TextArea + InteractionRequestCard
+    // Case 3: Active Task in Sidebar (parent project stays Idle) + Flat Composer TextArea + InteractionRequestCard
     let mut conv_stage2 = populated_sample_store();
     conv_stage2.shell.sidebar_visible = true;
     conv_stage2.shell.projects = vec![crate::store::ProjectRow {

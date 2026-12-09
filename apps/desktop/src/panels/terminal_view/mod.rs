@@ -11,8 +11,8 @@ use nana_ui::icons_tabler as tabler;
 use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
     IntoView, Signal, Store, StoreList, StorePath, callout, divider, dynamic, empty_state,
-    heading_row, heading_tools, node_ref, on_cleanup, on_mount, scroll_foot_fade, segmented,
-    segmented_option, signal, status_badge, text, theme_signal, use_context, when, widget,
+    heading_row, heading_tools, node_ref, on_cleanup, on_mount, scroll_foot_fade,
+    segmented_option, signal, status_badge, theme_signal, use_context, when, widget,
 };
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, DisplaySpec, Entity,
@@ -28,7 +28,10 @@ use nana_ui::theme::{
 use nana_ui::{ButtonKind, KeyInput, KeyState};
 
 use crate::messages::{DesktopMessage, ShellMsg, TerminalBrowserMsg};
-use crate::panels::{PANEL_INSET_X, centered_empty_slot, panel_toolbar, surface_item_card};
+use crate::panels::{
+    PANEL_INSET_X, centered_empty_slot, horizontal_scroll_strip, nowrap_text, panel_toolbar,
+    single_line_segmented, surface_item_card,
+};
 use crate::store::{
     PtyDetectedLinkRowStoreFields, PtyTabRowStoreFields, ShellStoreStoreFields,
     TerminalRecordRowStoreFields, TerminalStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
@@ -252,7 +255,8 @@ pub fn build_terminal_dock_view(store: Store<WorkbenchStore>) -> impl IntoView {
             widget(
                 Text::new("终端")
                     .role(TypeRole::Meta)
-                    .color(SemanticColorRole::Muted),
+                    .color(SemanticColorRole::Muted)
+                    .nowrap(true),
             ),
             heading_tools((
                 build_pty_toolbar_actions(store, selected_terminal_text),
@@ -288,7 +292,7 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let theme = theme_signal();
     let selected_terminal_text = signal(String::new());
     let subtab_bar = widget(panel_toolbar("终端工具栏")).children((
-        segmented().label("终端视图").children((
+        single_line_segmented("终端视图").children((
             bind_target(
                 segmented_option("交互终端")
                     .selected(move || tools.terminal().terminal_subtab().get() != "agent")

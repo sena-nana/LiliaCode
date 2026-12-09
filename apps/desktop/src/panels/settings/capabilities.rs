@@ -4,7 +4,7 @@ use nana_ui::ButtonKind;
 use nana_ui::CardKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    AnyView, IntoView, Store, StoreList, StorePath, callout, dynamic, group_row_on_line, segmented,
+    AnyView, IntoView, Store, StoreList, StorePath, callout, dynamic, group_row_on_line,
     segmented_option, select, settings_group, settings_row, status_badge, switch, tag, text,
     text_input, when, widget,
 };
@@ -16,7 +16,7 @@ use nana_ui::runtime::{
 use nana_ui::theme::{SpacingRole, SpacingStep};
 
 use crate::messages::{ConversationMsg, PendingConfirmAction, SettingsMsg, ShellMsg};
-use crate::panels::surface_item_card;
+use crate::panels::{single_line_segmented, surface_item_card, truncating_text};
 use crate::store::{
     HookRuleRowStoreFields, McpElicitationRowStoreFields, McpServerRowStoreFields, SettingsEditor,
     SettingsStoreStoreFields, ShellStoreStoreFields, SkillDetailRowStoreFields,
@@ -196,8 +196,7 @@ pub(crate) fn build_mcp_elicitation_section(
                                                 })
                                         })
                                         .collect();
-                                    segmented()
-                                        .label(field.title.clone())
+                                    single_line_segmented(field.title.clone())
                                         .children(option_buttons)
                                         .into_any()
                                 } else if field.field_type == "boolean" {
@@ -211,8 +210,7 @@ pub(crate) fn build_mcp_elicitation_section(
                                     let fname_false = field_name.clone();
                                     let fname_false_sel = field_name.clone();
                                     let def_false = default_val.clone();
-                                    segmented()
-                                        .label(field.title.clone())
+                                    single_line_segmented(field.title.clone())
                                         .children((
                                             segmented_option("是")
                                                 .selected(move || {
@@ -439,7 +437,6 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                     widget(
                         Stack::bar(0.0)
                             .gap_step(SpacingRole::Buttons)
-                            .wrap(true)
                             .align(AlignSpec::Center)
                             .min_width(LengthSpec::Px(0.0)),
                     )
@@ -535,7 +532,7 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
 
                 widget(surface_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
-                        text(row.name()).foreground(Some(SemanticColorRole::Text)),
+                        truncating_text(row.name()).foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
                         reactive_tag(move || {
                             let t = row.transport().get();
@@ -644,20 +641,18 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                             let display_tools: Vec<String> =
                                 tools.iter().take(12).cloned().collect();
                             let overflow = tools.len().saturating_sub(display_tools.len());
-                            widget(
-                                Stack::row(0.0)
-                                    .gap_step(SpacingStep::Xs)
-                                    .wrap(true)
-                                    .min_width(LengthSpec::Px(0.0)),
+                            widget(super::horizontal_scroll_strip("MCP 工具列表")).children(
+                                widget(Stack::row(0.0).gap_step(SpacingStep::Xs)).with(
+                                    move |container| {
+                                        for name in display_tools {
+                                            container.add(tag(name));
+                                        }
+                                        if overflow > 0 {
+                                            container.add(tag(format!("+{overflow} 个工具")));
+                                        }
+                                    },
+                                ),
                             )
-                            .with(move |container| {
-                                for name in display_tools {
-                                    container.add(tag(name));
-                                }
-                                if overflow > 0 {
-                                    container.add(tag(format!("+{overflow} 个工具")));
-                                }
-                            })
                             .into_any()
                         },
                     ),
@@ -684,23 +679,21 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                                 prompts.iter().take(max_items).cloned().collect();
                             let hidden = resources.len().saturating_sub(res_slice.len())
                                 + prompts.len().saturating_sub(prompt_slice.len());
-                            widget(
-                                Stack::row(0.0)
-                                    .gap_step(SpacingStep::Xs)
-                                    .wrap(true)
-                                    .min_width(LengthSpec::Px(0.0)),
+                            widget(super::horizontal_scroll_strip("MCP 资源与提示")).children(
+                                widget(Stack::row(0.0).gap_step(SpacingStep::Xs)).with(
+                                    move |container| {
+                                        for r in res_slice {
+                                            container.add(tag(format!("资源: {r}")));
+                                        }
+                                        for p in prompt_slice {
+                                            container.add(tag(format!("提示: {p}")));
+                                        }
+                                        if hidden > 0 {
+                                            container.add(tag(format!("+{hidden} 项")));
+                                        }
+                                    },
+                                ),
                             )
-                            .with(move |container| {
-                                for r in res_slice {
-                                    container.add(tag(format!("资源: {r}")));
-                                }
-                                for p in prompt_slice {
-                                    container.add(tag(format!("提示: {p}")));
-                                }
-                                if hidden > 0 {
-                                    container.add(tag(format!("+{hidden} 项")));
-                                }
-                            })
                             .into_any()
                         },
                     ),
@@ -934,7 +927,7 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
 pub(super) fn build_mcp_editor_body(store: Store<WorkbenchStore>) -> AnyView {
     let settings = store.settings();
     let scope_pills = bind_target(
-        segmented().label("配置作用域").children((
+        single_line_segmented("配置作用域").children((
             segmented_option("全局")
                 .selected(move || settings.draft_mcp_scope().get() != "project")
                 .on_cx(|_, _: &SegmentedOptionChosen, cx| {
@@ -953,7 +946,7 @@ pub(super) fn build_mcp_editor_body(store: Store<WorkbenchStore>) -> AnyView {
         target_ids::SETTINGS_MCP_SCOPE,
     );
     let transport_pills = bind_target(
-        segmented().label("传输协议").children((
+        single_line_segmented("传输协议").children((
             segmented_option("本地命令")
                 .selected(move || {
                     !matches!(
@@ -1414,7 +1407,7 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
 
                 widget(surface_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
-                        text(move || format!("/{}", skill.name().get()))
+                        truncating_text(move || format!("/{}", skill.name().get()))
                             .foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
                         reactive_tag(move || format!("{}技能", skill.source().get())),
@@ -1502,7 +1495,7 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
                                 let edit_source = source_val.clone();
                                 let delete_name = delete_name.clone();
                                 let delete_source = delete_source.clone();
-                                widget(Stack::row(0.0).gap_step(SpacingRole::Buttons).wrap(true))
+                                widget(Stack::row(0.0).gap_step(SpacingRole::Buttons))
                                     .children((
                                         bind_target_dynamic(
                                             subtle_small_button("编辑"),
@@ -1556,8 +1549,10 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
         move || {
             widget(surface_item_card(SpacingStep::Sm)).children((
                 widget(settings_item_header()).children((
-                    text(move || format!("技能内容预览：/{}", settings.preview_skill_name().get()))
-                        .foreground(Some(SemanticColorRole::Text)),
+                    truncating_text(move || {
+                        format!("技能内容预览：/{}", settings.preview_skill_name().get())
+                    })
+                    .foreground(Some(SemanticColorRole::Text)),
                     widget(Stack::spacer()),
                     reactive_tag(move || {
                         format!("{}技能（只读）", settings.preview_skill_source().get())
@@ -1606,7 +1601,7 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
 pub(super) fn build_skill_editor_body(store: Store<WorkbenchStore>) -> AnyView {
     let settings = store.settings();
     let scope_pills = bind_target(
-        segmented().label("技能作用域").children((
+        single_line_segmented("技能作用域").children((
             segmented_option("全局")
                 .selected(move || settings.draft_skill_scope().get() != "workspace")
                 .on_cx(|_, _: &SegmentedOptionChosen, cx| {
@@ -1714,7 +1709,7 @@ pub(super) fn build_skill_editor_footer(store: Store<WorkbenchStore>) -> AnyView
 pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl IntoView {
     let settings = store.settings();
     let scope_pills = bind_target(
-        segmented().label("钩子作用域").children((
+        single_line_segmented("钩子作用域").children((
             segmented_option("全局")
                 .selected(move || settings.draft_hook_scope().get() != "project")
                 .on_cx(|_, _: &SegmentedOptionChosen, cx| {
@@ -1748,7 +1743,6 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
                         widget(
                             Stack::bar(0.0)
                                 .gap_step(SpacingRole::Buttons)
-                                .wrap(true)
                                 .align(AlignSpec::Center)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
@@ -1822,7 +1816,7 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
 
                 widget(surface_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
-                        text(rule.id()).foreground(Some(SemanticColorRole::Text)),
+                        truncating_text(rule.id()).foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
                         reactive_tag(move || hook_event_label_zh(&rule.event().get()).to_owned()),
                         reactive_tag(move || {
@@ -1933,7 +1927,7 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
 pub(super) fn build_hook_editor_body(store: Store<WorkbenchStore>) -> AnyView {
     let settings = store.settings();
     let matcher_kind_pills = bind_target(
-        segmented().label("匹配模式").children((
+        single_line_segmented("匹配模式").children((
             segmented_option("通配匹配")
                 .selected(move || {
                     !matches!(
@@ -2106,7 +2100,6 @@ pub(super) fn build_hook_editor_body(store: Store<WorkbenchStore>) -> AnyView {
                         widget(
                             Stack::bar(0.0)
                                 .gap_step(SpacingRole::Buttons)
-                                .wrap(true)
                                 .align(nana_ui::runtime::AlignSpec::Center)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
@@ -2235,7 +2228,7 @@ pub(super) fn build_hook_editor_footer(store: Store<WorkbenchStore>) -> AnyView 
 pub(super) fn build_extensions_management_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let settings = store.settings();
     let kind_pills = bind_target(
-        segmented().label("运行方式").children((
+        single_line_segmented("运行方式").children((
             segmented_option("独立进程")
                 .selected(move || settings.draft_plugin_kind().get() != "rust_crate")
                 .on_cx(|_, _: &SegmentedOptionChosen, cx| {
@@ -2342,7 +2335,7 @@ pub(super) fn build_extensions_management_view(store: Store<WorkbenchStore>) -> 
 
                 widget(surface_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
-                        text(plugin.name()).foreground(Some(SemanticColorRole::Text)),
+                        truncating_text(plugin.name()).foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
                         reactive_tag(move || format!("v{}", plugin.version().get())),
                         status_badge(move || {

@@ -16,15 +16,7 @@ pub(super) fn build_interactive_pty_track(
                     .min_width(LengthSpec::Px(0.0)),
             )
             .children((
-                widget(
-                    Stack::bar(0.0)
-                        .gap_step(SpacingStep::Xs)
-                        .wrap(true)
-                        .align(AlignSpec::Center)
-                        .padding_step(PANEL_INSET_X, SpacingStep::Xs)
-                        .min_width(LengthSpec::Px(0.0)),
-                )
-                .children(
+                widget(horizontal_scroll_strip("终端标签栏")).children(
                     tools
                         .terminal()
                         .pty_tabs()
@@ -83,7 +75,13 @@ pub(super) fn build_interactive_pty_track(
                                 ),
                                 target_ids::terminal_pty_tab_target_id(&target_sid),
                             )
-                        }),
+                        })
+                        .container(widget(
+                            Stack::row(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .align(AlignSpec::Center)
+                                .padding_step(PANEL_INSET_X, SpacingStep::Xs),
+                        )),
                 ),
                 divider(),
             ))
@@ -463,7 +461,6 @@ pub(super) fn build_interactive_pty_track(
                     widget(
                         Stack::bar(0.0)
                             .gap_step(SpacingStep::Xs)
-                            .wrap(true)
                             .padding_step(SpacingStep::Md, SpacingStep::Xxs)
                             .surface(SemanticColorRole::Subtle)
                             .align(AlignSpec::Center)
@@ -473,45 +470,55 @@ pub(super) fn build_interactive_pty_track(
                         widget(
                             Text::new("可跳转链接：")
                                 .role(TypeRole::Hint)
-                                .color(SemanticColorRole::Muted),
-                        ),
-                        tools
-                            .terminal()
-                            .pty_detected_links()
-                            .keyed(|link| link.target.clone())
-                            .each(|link| {
-                                let target = link.target().get_untracked();
-                                let label = link.label().get_untracked();
-                                let is_url = link.is_url().get_untracked();
-                                let click_target = target.clone();
-                                let tid = format!("{}{target}", target_ids::TERMINAL_LINK_PREFIX);
-                                bind_target_dynamic(
-                                    widget(
-                                        Button::new(label)
-                                            .kind(ButtonKind::Text)
-                                            .size(ControlSize::Small)
-                                            .icon(if is_url {
-                                                tabler::WORLD
-                                            } else {
-                                                tabler::FILE_CODE
-                                            }),
+                                .color(SemanticColorRole::Muted)
+                                .nowrap(true),
+                        )
+                        .flex_shrink(0.0),
+                        widget(horizontal_scroll_strip("终端可跳转链接").with_layout(|layout| {
+                            layout.width = Some(LengthSpec::Px(0.0));
+                            layout.flex_grow = Some(1.0);
+                            layout.flex_shrink = Some(1.0);
+                            layout.min_width = Some(LengthSpec::Px(0.0));
+                        }))
+                        .children(
+                            tools
+                                .terminal()
+                                .pty_detected_links()
+                                .keyed(|link| link.target.clone())
+                                .each(|link| {
+                                    let target = link.target().get_untracked();
+                                    let label = link.label().get_untracked();
+                                    let is_url = link.is_url().get_untracked();
+                                    let click_target = target.clone();
+                                    let tid =
+                                        format!("{}{target}", target_ids::TERMINAL_LINK_PREFIX);
+                                    bind_target_dynamic(
+                                        widget(
+                                            Button::new(label)
+                                                .kind(ButtonKind::Text)
+                                                .size(ControlSize::Small)
+                                                .icon(if is_url {
+                                                    tabler::WORLD
+                                                } else {
+                                                    tabler::FILE_CODE
+                                                }),
+                                        )
+                                        .on_cx(move |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(DesktopMessage::from(
+                                                TerminalBrowserMsg::PtyOpenDetectedLink(
+                                                    click_target.clone(),
+                                                ),
+                                            ));
+                                        }),
+                                        tid,
                                     )
-                                    .on_cx(move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::from(
-                                            TerminalBrowserMsg::PtyOpenDetectedLink(
-                                                click_target.clone(),
-                                            ),
-                                        ));
-                                    }),
-                                    tid,
-                                )
-                            })
-                            .container(widget(
-                                Stack::bar(0.0)
-                                    .gap_step(SpacingStep::Xxs)
-                                    .wrap(true)
-                                    .align(AlignSpec::Center),
-                            )),
+                                })
+                                .container(widget(
+                                    Stack::row(0.0)
+                                        .gap_step(SpacingStep::Xxs)
+                                        .align(AlignSpec::Center),
+                                )),
+                        ),
                     ))
                 },
             );

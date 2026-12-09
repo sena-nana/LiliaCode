@@ -21,8 +21,10 @@ pub(super) fn build_git_worktrees_view(store: Store<WorkbenchStore>) -> impl Int
                 Text::new("Git 工作树")
                     .role(TypeRole::Hint)
                     .weight(TextWeight::Semibold)
-                    .color(SemanticColorRole::Text),
-            ),
+                    .color(SemanticColorRole::Text)
+                    .nowrap(true),
+            )
+            .flex_shrink(0.0),
             widget(Stack::spacer()),
             widget(
                 Button::new("刷新")
@@ -105,7 +107,6 @@ pub(super) fn build_git_worktrees_view(store: Store<WorkbenchStore>) -> impl Int
         widget(
             Stack::bar(0.0)
                 .gap_step(SpacingStep::Sm)
-                .wrap(true)
                 .align(AlignSpec::Center)
                 .min_width(LengthSpec::Px(0.0)),
         )
@@ -185,7 +186,6 @@ pub(super) fn build_git_worktrees_view(store: Store<WorkbenchStore>) -> impl Int
                     widget(
                         Stack::bar(0.0)
                             .gap_step(SpacingStep::Xs)
-                            .wrap(true)
                             .align(AlignSpec::Center)
                             .min_width(LengthSpec::Px(0.0)),
                     )
@@ -292,8 +292,10 @@ pub(super) fn build_git_branches_view(store: Store<WorkbenchStore>) -> impl Into
             Text::new("本地与远端分支")
                 .role(TypeRole::Hint)
                 .weight(TextWeight::Semibold)
-                .color(SemanticColorRole::Text),
-        ),
+                .color(SemanticColorRole::Text)
+                .nowrap(true),
+        )
+        .flex_shrink(0.0),
         widget(Stack::spacer()),
         widget(
             Button::new("刷新")
@@ -317,7 +319,8 @@ pub(super) fn build_git_branches_view(store: Store<WorkbenchStore>) -> impl Into
             Text::new("本地分支")
                 .role(TypeRole::Hint)
                 .weight(TextWeight::Semibold)
-                .color(SemanticColorRole::Muted),
+                .color(SemanticColorRole::Muted)
+                .nowrap(true),
         ),
         when(
             move || tools.git().git_branch_details().is_empty(),
@@ -338,7 +341,6 @@ pub(super) fn build_git_branches_view(store: Store<WorkbenchStore>) -> impl Into
                     widget(
                         Stack::bar(0.0)
                             .gap_step(SpacingStep::Xs)
-                            .wrap(true)
                             .align(AlignSpec::Center)
                             .min_width(LengthSpec::Px(0.0)),
                     )
@@ -351,8 +353,11 @@ pub(super) fn build_git_branches_view(store: Store<WorkbenchStore>) -> impl Into
                                 } else {
                                     TextWeight::Regular
                                 })
-                                .color(SemanticColorRole::Text),
-                        ),
+                                .color(SemanticColorRole::Text)
+                                .truncating(),
+                        )
+                        .flex_shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0)),
                         is_cur
                             .then(|| status_badge("当前").tone(StatusTone::Success).compact(true)),
                         when(
@@ -437,7 +442,8 @@ pub(super) fn build_git_branches_view(store: Store<WorkbenchStore>) -> impl Into
             Text::new("远端分支")
                 .role(TypeRole::Hint)
                 .weight(TextWeight::Semibold)
-                .color(SemanticColorRole::Muted),
+                .color(SemanticColorRole::Muted)
+                .nowrap(true),
         ),
         when(
             move || tools.git().git_remote_branches().is_empty(),
@@ -460,7 +466,6 @@ pub(super) fn build_git_branches_view(store: Store<WorkbenchStore>) -> impl Into
                     widget(
                         Stack::bar(0.0)
                             .gap_step(SpacingStep::Xs)
-                            .wrap(true)
                             .align(AlignSpec::Center)
                             .min_width(LengthSpec::Px(0.0)),
                     )
@@ -471,8 +476,11 @@ pub(super) fn build_git_branches_view(store: Store<WorkbenchStore>) -> impl Into
                         widget(
                             Text::new(full_name)
                                 .role(TypeRole::Body)
-                                .color(SemanticColorRole::Text),
-                        ),
+                                .color(SemanticColorRole::Text)
+                                .truncating(),
+                        )
+                        .flex_shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0)),
                         (!commit_short.is_empty()).then(|| {
                             status_badge(Arc::<str>::from(commit_short))
                                 .tone(StatusTone::Neutral)

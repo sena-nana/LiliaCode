@@ -14,8 +14,10 @@ pub(super) fn build_git_log_view(store: Store<WorkbenchStore>) -> impl IntoView 
             Text::new("近期提交记录")
                 .role(TypeRole::Hint)
                 .weight(TextWeight::Semibold)
-                .color(SemanticColorRole::Text),
-        ),
+                .color(SemanticColorRole::Text)
+                .nowrap(true),
+        )
+        .flex_shrink(0.0),
         widget(Stack::spacer()),
         widget(
             Button::new("刷新")
@@ -152,8 +154,10 @@ pub(super) fn build_git_log_view(store: Store<WorkbenchStore>) -> impl IntoView 
                     widget(
                         Text::new("")
                             .role(TypeRole::Hint)
-                            .color(SemanticColorRole::Muted),
+                            .color(SemanticColorRole::Muted)
+                            .truncating(),
                     )
+                    .min_width(LengthSpec::Px(0.0))
                     .value(move || {
                         format!(
                             "{} · {}",
@@ -196,8 +200,10 @@ pub(super) fn build_git_stashes_view(store: Store<WorkbenchStore>) -> impl IntoV
             Text::new("暂存列表")
                 .role(TypeRole::Hint)
                 .weight(TextWeight::Semibold)
-                .color(SemanticColorRole::Text),
-        ),
+                .color(SemanticColorRole::Text)
+                .nowrap(true),
+        )
+        .flex_shrink(0.0),
         widget(Stack::spacer()),
         widget(
             Button::new("暂存当前更改")
@@ -258,7 +264,6 @@ pub(super) fn build_git_stashes_view(store: Store<WorkbenchStore>) -> impl IntoV
                     widget(
                         Stack::bar(0.0)
                             .gap_step(SpacingStep::Xs)
-                            .wrap(true)
                             .align(AlignSpec::Center)
                             .min_width(LengthSpec::Px(0.0)),
                     )
@@ -330,7 +335,8 @@ pub(super) fn build_git_stashes_view(store: Store<WorkbenchStore>) -> impl IntoV
                             drop_tid,
                         ),
                     )),
-                    widget(Text::new("").color(SemanticColorRole::Text))
+                    widget(Text::new("").color(SemanticColorRole::Text).truncating())
+                        .min_width(LengthSpec::Px(0.0))
                         .value(move || entry.message().get()),
                 ))
             })
@@ -362,8 +368,11 @@ pub(super) fn build_git_stashes_view(store: Store<WorkbenchStore>) -> impl IntoV
                             Text::new(format!("暂存差异预览 · {preview_ref}"))
                                 .role(TypeRole::Hint)
                                 .weight(TextWeight::Semibold)
-                                .color(SemanticColorRole::Text),
-                        ),
+                                .color(SemanticColorRole::Text)
+                                .truncating(),
+                        )
+                        .flex_shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0)),
                         preview_truncated.then(|| {
                             status_badge("已截断")
                                 .tone(StatusTone::Warning)

@@ -47,7 +47,6 @@ pub(super) fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl In
                 widget(
                     Stack::bar(0.0)
                         .gap_step(SpacingStep::Xs)
-                        .wrap(true)
                         .align(AlignSpec::Center)
                         .min_width(LengthSpec::Px(0.0)),
                 )
@@ -60,9 +59,11 @@ pub(super) fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl In
                             .weight(TextWeight::Medium)
                             .color(SemanticColorRole::Text)
                             .truncating(),
-                    ),
+                    )
+                    .flex_shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0)),
                     widget(Stack::spacer()),
-                    text(move || {
+                    nowrap_text(move || {
                         let ms = tools.terminal().live_terminal_elapsed_ms().get();
                         if ms == 0 {
                             String::from("运行中")
@@ -88,7 +89,8 @@ pub(super) fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl In
                                 Text::new("标准输出（实时）")
                                     .role(TypeRole::Hint)
                                     .weight(TextWeight::Semibold)
-                                    .color(SemanticColorRole::Muted),
+                                    .color(SemanticColorRole::Muted)
+                                    .nowrap(true),
                             ),
                             widget(terminal_log_area(SemanticColorRole::Text))
                                 .value(tools.terminal().live_terminal_stdout()),
@@ -109,7 +111,8 @@ pub(super) fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl In
                                 Text::new("标准错误（实时）")
                                     .role(TypeRole::Hint)
                                     .weight(TextWeight::Semibold)
-                                    .color(SemanticColorRole::Danger),
+                                    .color(SemanticColorRole::Danger)
+                                    .nowrap(true),
                             ),
                             widget(terminal_log_area(SemanticColorRole::Danger))
                                 .value(tools.terminal().live_terminal_stderr()),
@@ -199,7 +202,6 @@ pub(super) fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl In
                         widget(
                             Stack::bar(0.0)
                                 .gap_step(SpacingStep::Xs)
-                                .wrap(true)
                                 .align(AlignSpec::Center)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
@@ -214,9 +216,11 @@ pub(super) fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl In
                             .min_width(LengthSpec::Px(0.0))
                             .value(move || localize_command_summary(&row.call_summary().get())),
                             widget(Stack::spacer()),
-                            text(move || localize_duration_label(&row.duration_label().get()))
-                                .foreground(Some(SemanticColorRole::Muted))
-                                .visible(move || !row.duration_label().get().is_empty()),
+                            nowrap_text(move || {
+                                localize_duration_label(&row.duration_label().get())
+                            })
+                            .foreground(Some(SemanticColorRole::Muted))
+                            .visible(move || !row.duration_label().get().is_empty()),
                             status_badge(move || {
                                 Arc::<str>::from(localize_exit_label(&row.exit_label().get()))
                             })
@@ -243,7 +247,8 @@ pub(super) fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl In
                                         Text::new("标准输出")
                                             .role(TypeRole::Hint)
                                             .weight(TextWeight::Semibold)
-                                            .color(SemanticColorRole::Muted),
+                                            .color(SemanticColorRole::Muted)
+                                            .nowrap(true),
                                     ),
                                     widget(terminal_log_area(SemanticColorRole::Text))
                                         .value(row.stdout()),
@@ -264,7 +269,8 @@ pub(super) fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl In
                                         Text::new("标准错误")
                                             .role(TypeRole::Hint)
                                             .weight(TextWeight::Semibold)
-                                            .color(SemanticColorRole::Danger),
+                                            .color(SemanticColorRole::Danger)
+                                            .nowrap(true),
                                     ),
                                     widget(terminal_log_area(SemanticColorRole::Danger))
                                         .value(row.stderr()),

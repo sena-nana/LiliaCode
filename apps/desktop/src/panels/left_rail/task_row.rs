@@ -15,13 +15,14 @@ pub(super) fn build_task_row(
     let rename_id = task.id.clone();
     let delete_id = task.id.clone();
     let title = task.title;
+    let outer_indent = (sidebar_row_depth_inset(depth) - space::MD).max(0.0);
 
     dynamic(
         move || shell.renaming_task_id().get() == rename_check_id,
         move |is_renaming| {
             if *is_renaming {
                 let fallback_title = title.clone();
-                build_inline_rename(
+                let rename_field = build_inline_rename(
                     move || {
                         let next_title = task_item.title().get();
                         if next_title.is_empty() {
@@ -32,8 +33,21 @@ pub(super) fn build_task_row(
                     },
                     "重命名会话",
                     "输入会话名称",
-                )
-                .into_any()
+                );
+                if outer_indent > 0.0 {
+                    widget(
+                        Stack::row(0.0)
+                            .width(LengthSpec::Fill)
+                            .min_width(LengthSpec::Px(0.0))
+                            .with_layout(move |layout| {
+                                layout.padding_left = Some(LengthSpec::Px(outer_indent));
+                            }),
+                    )
+                    .children(rename_field)
+                    .into_any()
+                } else {
+                    rename_field.into_any()
+                }
             } else {
                 let select_id = task_id.clone();
                 let active_id = active_id.clone();
@@ -333,7 +347,8 @@ pub(super) fn build_task_row(
 
                 let mut time_text = Text::new("")
                     .role(TypeRole::Hint)
-                    .color(SemanticColorRole::Faint);
+                    .color(SemanticColorRole::Faint)
+                    .nowrap(true);
                 time_text.style.layout_mut().flex_shrink = Some(0.0);
                 let trailing_time = widget(time_text)
                     .visible(move || task_item.updated_at_ms().get() > 0)
@@ -394,10 +409,9 @@ pub(super) fn build_task_row(
                                 Stack::row(0.0)
                                     .padding_step(SpacingStep::Xl, SpacingStep::Xxs)
                                     .with_layout(move |layout| {
-                                        let extra = sidebar_row_depth_inset(depth);
-                                        if extra > 0.0 {
+                                        if outer_indent > 0.0 {
                                             layout.padding_left =
-                                                Some(LengthSpec::Px(space::XL + extra));
+                                                Some(LengthSpec::Px(space::XL + outer_indent));
                                         }
                                     })
                                     .width(LengthSpec::Fill)

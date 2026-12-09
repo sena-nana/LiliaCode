@@ -343,8 +343,11 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
                     Text::new("检测到上次中断未完成的会话")
                         .role(TypeRole::Hint)
                         .weight(TextWeight::Semibold)
-                        .color(SemanticColorRole::Warning),
-                ),
+                        .color(SemanticColorRole::Warning)
+                        .truncating(),
+                )
+                .flex_shrink(1.0)
+                .min_width(LengthSpec::Px(0.0)),
                 widget(Stack::spacer()),
                 bind_target(
                     widget(

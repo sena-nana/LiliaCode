@@ -6,18 +6,22 @@ pub(super) fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoVi
     let header = widget(
         Stack::bar(0.0)
             .gap_step(SpacingStep::Xs)
-            .wrap(true)
             .padding_step(PANEL_INSET_X, SpacingStep::Xs)
             .align(AlignSpec::Center)
-            .min_width(LengthSpec::Px(0.0)),
+            .min_width(LengthSpec::Px(0.0))
+            .with_layout(|layout| {
+                layout.overflow_x = OverflowSpec::Hidden;
+            }),
     )
     .children((
         widget(
             Text::new("变更文件")
                 .role(TypeRole::Hint)
                 .weight(TextWeight::Semibold)
-                .color(SemanticColorRole::Muted),
-        ),
+                .color(SemanticColorRole::Muted)
+                .nowrap(true),
+        )
+        .flex_shrink(0.0),
         widget(Stack::spacer()),
         when(
             move || !shell.activity_focus_id().get().is_empty(),
@@ -113,8 +117,10 @@ pub(super) fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoVi
                             Text::new("冲突文件")
                                 .role(TypeRole::Hint)
                                 .weight(TextWeight::Semibold)
-                                .color(SemanticColorRole::Danger),
-                        ),
+                                .color(SemanticColorRole::Danger)
+                                .nowrap(true),
+                        )
+                        .flex_shrink(0.0),
                         status_badge(move || {
                             Arc::<str>::from(format!("{} 处", tools.git().git_conflicts().len()))
                         })
@@ -154,7 +160,6 @@ pub(super) fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoVi
                             widget(
                                 Stack::bar(0.0)
                                     .gap_step(SpacingStep::Xs)
-                                    .wrap(true)
                                     .align(AlignSpec::Center)
                                     .min_width(LengthSpec::Px(0.0)),
                             )
@@ -278,7 +283,8 @@ pub(super) fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoVi
                         "Staged" => SemanticColorRole::Success,
                         "Unstaged" => SemanticColorRole::Warning,
                         _ => SemanticColorRole::Muted,
-                    }),
+                    })
+                    .nowrap(true),
                 )
                 .flex_shrink(0.0);
 

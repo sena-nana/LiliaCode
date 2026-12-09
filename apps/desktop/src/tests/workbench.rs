@@ -4100,7 +4100,7 @@ fn stage2_flat_composer_textarea_has_no_border_and_uses_auto_grow() {
 }
 
 #[test]
-fn stage2_sidebar_parent_project_shows_ancestor_active_when_task_selected() {
+fn stage2_sidebar_parent_project_stays_idle_when_task_selected() {
     use nana_ui::runtime::{SidebarRow, SidebarRowState};
 
     let doc_id = DocumentId::new(1087).expect("valid document id");
@@ -4156,7 +4156,7 @@ fn stage2_sidebar_parent_project_shows_ancestor_active_when_task_selected() {
 
     assert_eq!(
         read_state(&document, "Alpha Project"),
-        SidebarRowState::AncestorActive
+        SidebarRowState::Idle
     );
     assert_eq!(read_state(&document, "Beta Project"), SidebarRowState::Idle);
     assert_eq!(
@@ -12488,4 +12488,280 @@ fn tray_quit_and_confirm_close_persist_layout_and_drafts_on_window_closed() {
             .values()
             .any(|(text, _)| text == "draft via confirm close")
     );
+}
+
+#[test]
+fn sidebar_rows_single_line_indented_session_background_and_single_line_status_bar() {
+    use nana_ui::runtime::{
+        FlexWrap, SegmentedControl, SelectionChrome, SettingsSidebar, SidebarRow, StatusBar,
+        WhiteSpaceSpec, sidebar_row_depth_inset,
+    };
+    use nana_ui::theme::space;
+
+    let doc_id = DocumentId::new(1099).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let narrow_viewport = LayoutViewport::new(900.0, 800.0);
+
+    let long_project = "这是一个非常非常长的项目名称用于测试侧边栏项目行在窄宽度下绝对不会自动换行而应保持单行省略显示_0123456789";
+    let short_project = "ShortProj";
+    let long_task = "这是一个非常非常长的会话标题用于测试侧边栏会话行在窄宽度下绝对不会自动换行且背景从图标位置开始缩进_0123456789";
+    let short_task = "ShortTask";
+    let temp_task = "TempChat";
+
+    let mut initial = populated_sample_store();
+    initial.shell.sidebar_visible = true;
+    initial.shell.sidebar_width_px = 180;
+    initial.shell.projects = vec![
+        crate::store::ProjectRow {
+            id: String::from("proj-long"),
+            name: String::from(long_project),
+            workspace_path: String::from("G:\\LongProj"),
+        },
+        crate::store::ProjectRow {
+            id: String::from("proj-short"),
+            name: String::from(short_project),
+            workspace_path: String::from("G:\\ShortProj"),
+        },
+    ];
+    initial.shell.tasks = vec![
+        crate::store::TaskRow {
+            id: String::from("task-long"),
+            project_id: String::from("proj-long"),
+            title: String::from(long_task),
+            status: String::from("idle"),
+            updated_at_ms: 0,
+        },
+        crate::store::TaskRow {
+            id: String::from("task-short"),
+            project_id: String::from("proj-short"),
+            title: String::from(short_task),
+            status: String::from("idle"),
+            updated_at_ms: 0,
+        },
+        crate::store::TaskRow {
+            id: String::from("task-temp"),
+            project_id: String::new(),
+            title: String::from(temp_task),
+            status: String::from("idle"),
+            updated_at_ms: 0,
+        },
+    ];
+    initial.shell.active_project_id = String::from("proj-long");
+    initial.shell.active_task_id = String::from("task-long");
+    initial.shell.remote_host_enabled = true;
+    initial.shell.remote_state_label = String::from("connected");
+    initial.tools.git.git_is_repo = true;
+    initial.tools.git.git_branch =
+        String::from("feature/very-long-git-branch-name-that-must-truncate-on-single-line");
+    initial.settings.total_tokens = 123_456;
+    initial.settings.cache_hit_label = String::from("82%");
+    initial.conversation.timeline.telemetry_context_window = 200_000;
+    initial.conversation.timeline.telemetry_context_used_tokens = 64_000;
+    initial.conversation.timeline.telemetry_context_percent = Some(32);
+
+    let (mounted, store) =
+        mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
+    for _ in 0..3 {
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(narrow_viewport, &mut shaper).expect("layout");
+    }
+
+    let assert_sidebar_rows_projected_single_line = |doc: &RuntimeDocument| {
+        let rows = find_entities::<SidebarRow>(doc.context(), mounted.roots());
+        assert!(!rows.is_empty());
+        for (node_id, entity) in &rows {
+            let label = doc
+                .context()
+                .read(*entity, |r| r.label.clone())
+                .expect("read SidebarRow");
+            let projected = doc
+                .context()
+                .world()
+                .node_style(*node_id)
+                .unwrap_or_else(|| panic!("projected NodeStyle for SidebarRow `{label}` must exist"));
+            assert_eq!(
+                projected.layout.white_space,
+                WhiteSpaceSpec::Nowrap,
+                "SidebarRow `{label}` projected style must set WhiteSpaceSpec::Nowrap"
+            );
+            assert!(
+                projected.layout.text_overflow_ellipsis,
+                "SidebarRow `{label}` projected style must set text_overflow_ellipsis = true"
+            );
+        }
+        rows
+    };
+
+    let sidebar_rows = assert_sidebar_rows_projected_single_line(&document);
+
+    let row_box = |label: &str| {
+        let (node_id, _) = sidebar_rows
+            .iter()
+            .find(|(_, e)| {
+                document
+                    .context()
+                    .read(*e, |r| r.label.as_ref() == label)
+                    .unwrap_or(false)
+            })
+            .unwrap_or_else(|| panic!("SidebarRow `{label}` must exist"));
+        document
+            .context()
+            .world()
+            .layout_box(*node_id)
+            .unwrap_or_else(|| panic!("LayoutBox for `{label}` must exist"))
+    };
+
+    let long_proj_box = row_box(long_project);
+    let short_proj_box = row_box(short_project);
+    let long_task_box = row_box(long_task);
+    let short_task_box = row_box(short_task);
+    let temp_task_box = row_box(temp_task);
+
+    assert!(
+        (long_proj_box.height - short_proj_box.height).abs() < 0.5,
+        "long project row must stay single-line (long={}, short={})",
+        long_proj_box.height,
+        short_proj_box.height
+    );
+    assert!(
+        (long_task_box.height - short_task_box.height).abs() < 0.5,
+        "long session row must stay single-line (long={}, short={})",
+        long_task_box.height,
+        short_task_box.height
+    );
+
+    let expected_indent = (sidebar_row_depth_inset(1) - space::MD).max(0.0);
+    assert!(
+        ((long_task_box.x - long_proj_box.x) - expected_indent).abs() < 0.5,
+        "child session row background box must indent by {expected_indent}px to icon edge (proj_x={}, task_x={})",
+        long_proj_box.x,
+        long_task_box.x
+    );
+    assert!(
+        ((long_task_box.x + long_task_box.width) - (long_proj_box.x + long_proj_box.width)).abs()
+            < 0.5,
+        "child session row right edge must stay aligned with project row right edge (proj_right={}, task_right={})",
+        long_proj_box.x + long_proj_box.width,
+        long_task_box.x + long_task_box.width
+    );
+    assert!(
+        (temp_task_box.x - long_proj_box.x).abs() < 0.5,
+        "top-level temporary chat row must stay unindented (proj_x={}, temp_x={})",
+        long_proj_box.x,
+        temp_task_box.x
+    );
+
+    let status_bars = find_entities::<StatusBar>(document.context(), mounted.roots());
+    assert_eq!(status_bars.len(), 1);
+    let (sb_id, _) = status_bars[0];
+    let sb_narrow_box = document
+        .context()
+        .world()
+        .layout_box(sb_id)
+        .expect("StatusBar narrow layout box");
+
+    let wide_viewport = LayoutViewport::new(1600.0, 800.0);
+    document.flush(wide_viewport, &mut shaper).expect("wide layout");
+    let sb_wide_box = document
+        .context()
+        .world()
+        .layout_box(sb_id)
+        .expect("StatusBar wide layout box");
+    assert!(
+        (sb_narrow_box.height - sb_wide_box.height).abs() < 0.5,
+        "status bar must remain single-line at narrow width (narrow={}, wide={})",
+        sb_narrow_box.height,
+        sb_wide_box.height
+    );
+
+    store
+        .shell()
+        .active_tab()
+        .set(crate::store::WorkbenchTab::Settings);
+    for _ in 0..3 {
+        document.context_mut().flush_reactive().expect("flush settings");
+        document
+            .flush(narrow_viewport, &mut shaper)
+            .expect("settings layout");
+    }
+    assert!(
+        !find_entities::<SettingsSidebar>(document.context(), mounted.roots()).is_empty(),
+        "Settings view must mount SettingsSidebar"
+    );
+    let _settings_sidebar_rows = assert_sidebar_rows_projected_single_line(&document);
+
+    let assert_all_segmented_nowrap = |doc: &RuntimeDocument, ctx: &str| {
+        let segmented_bars = find_entities::<SegmentedControl>(doc.context(), mounted.roots());
+        let mut checked = 0usize;
+        let mut seen = Vec::new();
+        for (node_id, entity) in segmented_bars {
+            let (label, chrome, wrap) = doc
+                .context()
+                .read(entity, |s| (s.label.clone(), s.chrome_value(), s.wrap_value()))
+                .expect("read SegmentedControl");
+            seen.push((label.clone(), chrome, wrap));
+            if chrome != SelectionChrome::Segmented || label.is_none() {
+                continue;
+            }
+            checked += 1;
+            assert!(
+                !wrap,
+                "[{ctx}] SegmentedControl `{label:?}` must set wrap = false"
+            );
+            let projected = doc
+                .context()
+                .world()
+                .node_style(node_id)
+                .unwrap_or_else(|| {
+                    panic!("[{ctx}] projected NodeStyle for SegmentedControl `{label:?}` must exist")
+                });
+            assert_eq!(
+                projected.layout.flex_wrap,
+                FlexWrap::NoWrap,
+                "[{ctx}] SegmentedControl `{label:?}` projected style must use FlexWrap::NoWrap"
+            );
+        }
+        assert!(
+            checked > 0,
+            "[{ctx}] expected mounted SelectionChrome::Segmented controls, seen={seen:?}"
+        );
+    };
+    assert_all_segmented_nowrap(&document, "settings-appearance");
+
+    store
+        .settings()
+        .active_settings_section()
+        .set(crate::store::SettingsSection::Capabilities);
+    for _ in 0..3 {
+        document
+            .context_mut()
+            .flush_reactive()
+            .expect("flush capabilities");
+        document
+            .flush(narrow_viewport, &mut shaper)
+            .expect("capabilities layout");
+    }
+    assert_all_segmented_nowrap(&document, "settings-capabilities");
+
+    store
+        .shell()
+        .dock_hidden()
+        .update(|hidden| hidden.retain(|id| id != "diff"));
+    store
+        .shell()
+        .active_tab()
+        .set(crate::store::WorkbenchTab::Diff);
+    store
+        .shell()
+        .active_right_panel()
+        .set(crate::store::WorkbenchTab::Diff);
+    store.shell().inspector_visible().set(true);
+    for _ in 0..3 {
+        document.context_mut().flush_reactive().expect("flush diff");
+        document
+            .flush(narrow_viewport, &mut shaper)
+            .expect("diff layout");
+    }
+    assert_all_segmented_nowrap(&document, "diff");
 }

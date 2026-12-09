@@ -75,13 +75,17 @@ pub(super) fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoVie
                     Text::new("项目")
                         .role(TypeRole::Hint)
                         .weight(TextWeight::Bold)
-                        .color(SemanticColorRole::Faint),
-                ),
+                        .color(SemanticColorRole::Faint)
+                        .nowrap(true),
+                )
+                .flex_shrink(0.0),
                 widget(
                     Text::new("")
                         .role(TypeRole::Hint)
-                        .color(SemanticColorRole::Faint),
+                        .color(SemanticColorRole::Faint)
+                        .nowrap(true),
                 )
+                .flex_shrink(0.0)
                 .value(move || {
                     let count = shell.projects().len();
                     if count == 0 {
@@ -112,14 +116,18 @@ pub(super) fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoVie
                     widget(
                         Stack::row(0.0)
                             .padding_step(SpacingStep::Md, SpacingStep::Xs)
-                            .width(LengthSpec::Fill),
+                            .width(LengthSpec::Fill)
+                            .min_width(LengthSpec::Px(0.0)),
                     )
                     .children(
                         widget(
                             Text::new("")
                                 .role(TypeRole::Hint)
-                                .color(SemanticColorRole::Muted),
+                                .color(SemanticColorRole::Muted)
+                                .truncating(),
                         )
+                        .flex_shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0))
                         .value(move || {
                             if shell.sidebar_search().get().trim().is_empty() {
                                 String::from("打开项目或新建对话以开始")
@@ -532,26 +540,20 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                 bind_target(
                     widget(SidebarRow::new(display_name.clone()).tools_rest(RowToolsRest::Reserve))
                         .leading(leading)
-                        .tools(tools)
-                        .bind(move |row| {
-                            let next_name = project_item.name().get();
-                            if !next_name.is_empty() && row.label.as_ref() != next_name {
-                                row.label = Arc::from(next_name);
-                            }
-                            let active_project = shell.active_project_id().get();
-                            let active_task = shell.active_task_id().get();
-                            let task_belongs_to_project = !active_task.is_empty()
-                                && shell.tasks().get().iter().any(|task| {
-                                    task.id == active_task && task.project_id == active_check_id
-                                });
-                            row.state = if task_belongs_to_project {
-                                SidebarRowState::AncestorActive
-                            } else if active_project == active_check_id && active_task.is_empty() {
-                                SidebarRowState::Active
-                            } else {
-                                SidebarRowState::Idle
-                            };
-                        })
+                    .tools(tools)
+                    .bind(move |row| {
+                        let next_name = project_item.name().get();
+                        if !next_name.is_empty() && row.label.as_ref() != next_name {
+                            row.label = Arc::from(next_name);
+                        }
+                        let active_project = shell.active_project_id().get();
+                        let active_task = shell.active_task_id().get();
+                        row.state = if active_project == active_check_id && active_task.is_empty() {
+                            SidebarRowState::Active
+                        } else {
+                            SidebarRowState::Idle
+                        };
+                    })
                         .on_cx(move |_, _: &Activate, cx| {
                             cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                 ShellMsg::SelectProject(select_id.clone()),

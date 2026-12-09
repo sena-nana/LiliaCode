@@ -12,19 +12,21 @@ pub(crate) use editor_drawer::{
 use std::sync::Arc;
 
 use nana_ui::runtime::view::{
-    AnyView, El, IntoView, Store, StorePath, dynamic, empty_state, segmented, segmented_option,
-    tag, when, widget,
+    AnyView, El, IntoView, Store, StorePath, dynamic, empty_state, segmented_option, tag, when,
+    widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, JustifySpec, LengthSpec, SegmentedOptionChosen,
-    SemanticColorRole, SettingsPage, Stack, Text,
+    Activate, AlignSpec, Button, ControlSize, JustifySpec, LengthSpec, OverflowSpec,
+    SegmentedOptionChosen, SemanticColorRole, SettingsPage, Stack, Text,
 };
 use nana_ui::settings::{SettingsModel, SettingsState, SettingsTab, SettingsTabId};
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole, space};
 use nana_ui::{ButtonKind, icons_tabler as tabler};
 
 use crate::messages::{DesktopMessage, SettingsMsg};
-use crate::panels::{CHAT_CONTENT_MAX_WIDTH, surface_item_card};
+use crate::panels::{
+    CHAT_CONTENT_MAX_WIDTH, horizontal_scroll_strip, single_line_segmented, surface_item_card,
+};
 use crate::store::{
     SettingsEditor, SettingsSection, SettingsStoreStoreFields, WorkbenchStore,
     WorkbenchStoreStoreFields,
@@ -87,12 +89,17 @@ pub(super) fn section_heading(title: &'static str) -> impl IntoView {
     widget(Stack::row(0.0).with_layout(|layout| {
         layout.padding_left = Some(LengthSpec::Px(space::XS));
     }))
-    .children(widget(
-        Text::new(title)
-            .role(TypeRole::Meta)
-            .weight(TextWeight::Semibold)
-            .color(SemanticColorRole::Muted),
-    ))
+    .children(
+        widget(
+            Text::new(title)
+                .role(TypeRole::Meta)
+                .weight(TextWeight::Semibold)
+                .color(SemanticColorRole::Muted)
+                .truncating(),
+        )
+        .flex_shrink(1.0)
+        .min_width(LengthSpec::Px(0.0)),
+    )
 }
 
 pub(super) fn list_section_column() -> Stack {
@@ -125,16 +132,20 @@ pub(super) fn drawer_form_section(title: Option<&'static str>, rows: Vec<AnyView
 pub(super) fn settings_item_header() -> Stack {
     Stack::bar(0.0)
         .gap_step(SpacingStep::Xs)
-        .wrap(true)
         .align(AlignSpec::Center)
         .min_width(LengthSpec::Px(0.0))
+        .with_layout(|layout| {
+            layout.overflow_x = OverflowSpec::Hidden;
+        })
 }
 
 pub(super) fn settings_row_actions_bar() -> Stack {
     Stack::bar(0.0)
         .gap_step(SpacingRole::Buttons)
-        .wrap(true)
         .min_width(LengthSpec::Px(0.0))
+        .with_layout(|layout| {
+            layout.overflow_x = OverflowSpec::Hidden;
+        })
 }
 
 pub(super) fn settings_footer_bar() -> Stack {
@@ -266,7 +277,7 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     providers::build_permission_rules_section(store).into_any()
                 }
                 SettingsSection::Capabilities => {
-                    let subtab_bar = segmented().label("能力与扩展子页面").children((
+                    let subtab_bar = single_line_segmented("能力与扩展子页面").children((
                         bind_target(
                             segmented_option("MCP 服务")
                                 .selected(move || {
@@ -306,7 +317,6 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     let header_row = widget(
                         Stack::bar(0.0)
                             .gap_step(SpacingRole::Buttons)
-                            .wrap(true)
                             .align(AlignSpec::Center)
                             .justify(JustifySpec::SpaceBetween)
                             .min_width(LengthSpec::Px(0.0)),
@@ -327,7 +337,7 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         .into_any()
                 }
                 SettingsSection::MemoryAutomations => {
-                    let subtab_bar = segmented().label("记忆与定时任务子页面").children((
+                    let subtab_bar = single_line_segmented("记忆与定时任务子页面").children((
                         bind_target(
                             segmented_option("长期记忆")
                                 .selected(move || {
@@ -367,7 +377,7 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 }
                 SettingsSection::Remote => system::build_remote_card(store).into_any(),
                 SettingsSection::Advanced => {
-                    let subtab_bar = segmented().label("高级与开发者子页面").children((
+                    let subtab_bar = single_line_segmented("高级与开发者子页面").children((
                         bind_target(
                             segmented_option("自定义配置")
                                 .selected(move || {
@@ -425,7 +435,6 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     let header_row = widget(
                         Stack::bar(0.0)
                             .gap_step(SpacingRole::Buttons)
-                            .wrap(true)
                             .align(AlignSpec::Center)
                             .justify(JustifySpec::SpaceBetween)
                             .min_width(LengthSpec::Px(0.0)),

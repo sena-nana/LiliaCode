@@ -10,8 +10,8 @@ use nana_ui::icons_tabler as tabler;
 use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
     IntoView, Signal, Store, StoreList, StorePath, callout, divider, dynamic, empty_state,
-    host_surface, node_ref, on_mount, search_input, segmented, segmented_option, signal,
-    status_badge, text_input, tree_view, use_context, when, widget,
+    host_surface, node_ref, on_mount, search_input, segmented_option, signal, status_badge,
+    text_input, tree_view, use_context, when, widget,
 };
 use nana_ui::runtime::{
     AccessibilityRole, ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Chip, CodeEditing,
@@ -31,7 +31,10 @@ use nana_ui::theme::{
 use nana_ui::{ButtonKind, KeyInput, KeyState, SplitAxis};
 
 use crate::messages::{CodingMsg, DesktopMessage, PendingConfirmAction, ShellMsg};
-use crate::panels::{PANEL_INSET_X, centered_empty_slot, panel_toolbar, surface_item_card};
+use crate::panels::{
+    PANEL_INSET_X, centered_empty_slot, horizontal_scroll_strip, panel_toolbar,
+    single_line_segmented, surface_item_card,
+};
 use crate::store::{
     FilesStoreStoreFields, LspDiagnosticRow, LspDiagnosticRowStoreFields,
     LspLocationRowStoreFields, OpenFileTabStoreFields, ShellStoreStoreFields,
@@ -59,7 +62,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let selection = signal(Arc::new(SelectionState::<Arc<str>>::single()));
 
     let toolbar = widget(panel_toolbar("工作区文件工具栏")).children((
-        segmented().label("文件侧栏视图").children((
+        single_line_segmented("文件侧栏视图").children((
             bind_target(
                 segmented_option("文件树")
                     .selected(move || tools.files().files_sidebar_mode().get() != "search")
@@ -118,7 +121,6 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
             widget(
                 Stack::bar(0.0)
                     .gap_step(SpacingStep::Sm)
-                    .wrap(true)
                     .align(AlignSpec::Center)
                     .padding_step(PANEL_INSET_X, SpacingStep::Sm)
                     .surface(SemanticColorRole::Subtle)
@@ -180,7 +182,6 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
             widget(
                 Stack::bar(0.0)
                     .gap_step(SpacingStep::Sm)
-                    .wrap(true)
                     .align(AlignSpec::Center)
                     .padding_step(PANEL_INSET_X, SpacingStep::Sm)
                     .surface(SemanticColorRole::Subtle)
@@ -242,7 +243,6 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
             widget(
                 Stack::bar(0.0)
                     .gap_step(SpacingStep::Sm)
-                    .wrap(true)
                     .align(AlignSpec::Center)
                     .padding_step(PANEL_INSET_X, SpacingStep::Sm)
                     .surface(SemanticColorRole::Subtle)
@@ -252,8 +252,11 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 widget(
                     Text::new("")
                         .role(TypeRole::Hint)
-                        .color(SemanticColorRole::Muted),
+                        .color(SemanticColorRole::Muted)
+                        .truncating(),
                 )
+                .flex_shrink(1.0)
+                .min_width(LengthSpec::Px(0.0))
                 .value(move || {
                     format!(
                         "重命名：{}",
@@ -364,7 +367,6 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             widget(
                                 Stack::bar(0.0)
                                     .gap_step(SpacingStep::Xs)
-                                    .wrap(true)
                                     .align(AlignSpec::Center)
                                     .padding_step(SpacingStep::Sm, SpacingStep::Xs)
                                     .surface(SemanticColorRole::Subtle)
@@ -440,8 +442,10 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             widget(
                                 Text::new("目录项较多，已截断显示前 5000 项")
                                     .role(TypeRole::Hint)
-                                    .color(SemanticColorRole::Muted),
+                                    .color(SemanticColorRole::Muted)
+                                    .truncating(),
                             )
+                            .min_width(LengthSpec::Px(0.0))
                         },
                     ),
                 ));

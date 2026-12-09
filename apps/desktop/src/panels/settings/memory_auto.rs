@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{
     AnyView, IntoView, Store, StoreList, StorePath, node_ref, on_cleanup, on_mount, search_input,
-    segmented, segmented_option, select, settings_row, signal, status_badge, text, text_input,
-    use_context, when, widget,
+    segmented_option, select, settings_row, signal, status_badge, text, text_input, use_context,
+    when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, ControlSize, LengthSpec, SegmentedOptionChosen, SelectChanged,
@@ -13,7 +13,7 @@ use nana_ui::runtime::{
 use nana_ui::theme::SpacingStep;
 
 use crate::messages::{PendingConfirmAction, SettingsMsg, ShellMsg};
-use crate::panels::surface_item_card;
+use crate::panels::{nowrap_text, single_line_segmented, surface_item_card, truncating_text};
 use crate::store::{
     AutomationItemRowStoreFields, AutomationRunRowStoreFields, MemoryItemRowStoreFields,
     SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore,
@@ -136,7 +136,7 @@ pub(super) fn build_memory_editor_body(store: Store<WorkbenchStore>) -> AnyView 
     let shell = store.shell();
     let settings = store.settings();
     let scope_pills = bind_target(
-        segmented().label("作用域").children((
+        single_line_segmented("作用域").children((
             segmented_option("全局")
                 .selected(move || {
                     let s = settings.draft_memory_scope().get();
@@ -264,7 +264,6 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
     let filter_bar = widget(
         Stack::bar(0.0)
             .gap_step(SpacingStep::Sm)
-            .wrap(true)
             .align(AlignSpec::Center)
             .min_width(LengthSpec::Px(0.0)),
     )
@@ -292,7 +291,7 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
                 }),
         ),
         bind_target(
-            segmented().label("筛选作用域").children((
+            single_line_segmented("筛选作用域").children((
                 segmented_option("全部")
                     .selected(move || {
                         let s = settings.memory_scope_filter().get();
@@ -444,7 +443,7 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
                     })
                     .children((
                         widget(settings_item_header()).children((
-                            text(row.title()).foreground(Some(SemanticColorRole::Text)),
+                            truncating_text(row.title()).foreground(Some(SemanticColorRole::Text)),
                             widget(Stack::spacer()),
                             reactive_tag(move || scope_label_zh(&row.scope().get()).to_owned()),
                             reactive_tag(move || {
@@ -488,7 +487,7 @@ pub(super) fn build_automation_editor_body(store: Store<WorkbenchStore>) -> AnyV
     let shell = store.shell();
     let settings = store.settings();
     let schedule_pills = bind_target(
-        segmented().label("调度模式").children((
+        single_line_segmented("调度模式").children((
             segmented_option("固定间隔")
                 .selected(move || settings.draft_automation_schedule_kind().get() != "cron")
                 .on_cx(|_, _: &SegmentedOptionChosen, cx| {
@@ -852,7 +851,7 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                 let schedule_id = id_val.clone();
                 widget(surface_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
-                        text(row.name()).foreground(Some(SemanticColorRole::Text)),
+                        truncating_text(row.name()).foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
                         reactive_tag(move || {
                             if let Some(label) = settings
@@ -978,7 +977,7 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                                 when(
                                     move || !run.started_at_label().get().is_empty(),
                                     move || {
-                                        text(run.started_at_label())
+                                        nowrap_text(run.started_at_label())
                                             .foreground(Some(SemanticColorRole::Muted))
                                     },
                                 ),

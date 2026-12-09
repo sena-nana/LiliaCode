@@ -12,7 +12,7 @@ use nana_ui::runtime::{
 use nana_ui::theme::{SpacingRole, SpacingStep};
 
 use crate::messages::{PendingConfirmAction, SettingsMsg, ShellMsg};
-use crate::panels::surface_item_card;
+use crate::panels::{nowrap_text, surface_item_card, truncating_text};
 use crate::store::{
     ComposerStoreStoreFields, ContextProviderRowStoreFields, ConversationStoreStoreFields,
     MigrationRunRowStoreFields, RemoteDeviceRowStoreFields, RuntimeScopeRowStoreFields,
@@ -156,7 +156,6 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         widget(
                             Stack::bar(0.0)
                                 .gap_step(SpacingRole::Buttons)
-                                .wrap(true)
                                 .align(AlignSpec::Center)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
@@ -211,7 +210,6 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         widget(
                             Stack::bar(0.0)
                                 .gap_step(SpacingRole::Buttons)
-                                .wrap(true)
                                 .align(AlignSpec::Center)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
@@ -307,7 +305,6 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                         widget(
                             Stack::row(0.0)
                                 .gap_step(SpacingRole::Buttons)
-                                .wrap(true)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
                         .children((
@@ -371,7 +368,6 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     widget(
                         Stack::bar(0.0)
                             .gap_step(SpacingStep::Sm)
-                            .wrap(true)
                             .align(AlignSpec::Center)
                             .min_width(LengthSpec::Px(0.0)),
                     )
@@ -382,7 +378,8 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                                 .min_width(LengthSpec::Px(0.0)),
                         )
                         .children((
-                            text(device.device_name()).foreground(Some(SemanticColorRole::Text)),
+                            truncating_text(device.device_name())
+                                .foreground(Some(SemanticColorRole::Text)),
                             text(move || {
                                 let paired =
                                     format_unix_ms_relative(device.paired_at_unix_ms().get());
@@ -429,7 +426,6 @@ pub(super) fn build_legacy_import_card(store: Store<WorkbenchStore>) -> impl Int
                         widget(
                             Stack::bar(0.0)
                                 .gap_step(SpacingRole::Buttons)
-                                .wrap(true)
                                 .align(AlignSpec::Center)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
@@ -543,8 +539,10 @@ pub(super) fn build_legacy_import_card(store: Store<WorkbenchStore>) -> impl Int
             .each(|run| {
                 widget(surface_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
-                        text(move || nana_ui::path::display_path(run.source_path().get(), false))
-                            .foreground(Some(SemanticColorRole::Text)),
+                        truncating_text(move || {
+                            nana_ui::path::display_path(run.source_path().get(), false)
+                        })
+                        .foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
                         status_badge(move || Arc::<str>::from(run.status().get()))
                             .tone(move || match run.status().get().as_str() {
@@ -585,25 +583,25 @@ pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoVie
             ),
             group_row_on_line(
                 settings_row("累计总词元").control(
-                    text(move || format!("{}", settings.total_tokens().get()))
+                    nowrap_text(move || format!("{}", settings.total_tokens().get()))
                         .foreground(Some(SemanticColorRole::Muted)),
                 ),
             ),
             group_row_on_line(
                 settings_row("累计缓存读取词元").control(
-                    text(move || format!("{}", settings.cache_read_tokens().get()))
+                    nowrap_text(move || format!("{}", settings.cache_read_tokens().get()))
                         .foreground(Some(SemanticColorRole::Muted)),
                 ),
             ),
             group_row_on_line(
                 settings_row("累计缓存创建词元").control(
-                    text(move || format!("{}", settings.cache_creation_tokens().get()))
+                    nowrap_text(move || format!("{}", settings.cache_creation_tokens().get()))
                         .foreground(Some(SemanticColorRole::Muted)),
                 ),
             ),
             group_row_on_line(
                 settings_row("估算费用").control(
-                    text(move || {
+                    nowrap_text(move || {
                         let label = settings.estimated_cost_label().get();
                         if label.is_empty() {
                             String::from("--")
@@ -673,7 +671,7 @@ pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoVie
             ),
             group_row_on_line(
                 settings_row("已挂载能力").control(
-                    text(move || {
+                    nowrap_text(move || {
                         format!(
                             "{} 个运行实例 · {} 个工具 · {} 个扩展",
                             settings.runtime_scopes().len(),
@@ -702,12 +700,12 @@ pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoVie
                     widget(
                         Stack::bar(0.0)
                             .gap_step(SpacingStep::Sm)
-                            .wrap(true)
                             .align(AlignSpec::Center)
                             .min_width(LengthSpec::Px(0.0)),
                     )
                     .children((
-                        text(scope.plugin_id()).foreground(Some(SemanticColorRole::Text)),
+                        truncating_text(scope.plugin_id())
+                            .foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
                         status_badge(move || match scope.state().get().as_str() {
                             "Active" => Arc::from("运行中"),
@@ -732,42 +730,40 @@ pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoVie
         vec![
             group_row_on_line(
                 settings_row("工具列表").stacked(true).control(
-                    widget(
-                        Stack::row(0.0)
-                            .gap_step(SpacingStep::Xs)
-                            .wrap(true)
-                            .min_width(LengthSpec::Px(0.0)),
-                    )
-                    .children((
-                        when(
-                            move || settings.runtime_tools().is_empty(),
-                            || text("暂无已注册工具").foreground(Some(SemanticColorRole::Muted)),
-                        ),
-                        settings
-                            .runtime_tools()
-                            .keyed(|tool| tool.name.clone())
-                            .each(|tool| reactive_tag(move || tool.name().get())),
-                    )),
+                    widget(super::horizontal_scroll_strip("已注册工具列表")).children(
+                        widget(Stack::row(0.0).gap_step(SpacingStep::Xs)).children((
+                            when(
+                                move || settings.runtime_tools().is_empty(),
+                                || {
+                                    nowrap_text("暂无已注册工具")
+                                        .foreground(Some(SemanticColorRole::Muted))
+                                },
+                            ),
+                            settings
+                                .runtime_tools()
+                                .keyed(|tool| tool.name.clone())
+                                .each(|tool| reactive_tag(move || tool.name().get())),
+                        )),
+                    ),
                 ),
             ),
             group_row_on_line(
                 settings_row("上下文提供方").stacked(true).control(
-                    widget(
-                        Stack::row(0.0)
-                            .gap_step(SpacingStep::Xs)
-                            .wrap(true)
-                            .min_width(LengthSpec::Px(0.0)),
-                    )
-                    .children((
-                        when(
-                            move || settings.runtime_context_providers().is_empty(),
-                            || text("暂无上下文提供方").foreground(Some(SemanticColorRole::Muted)),
-                        ),
-                        settings
-                            .runtime_context_providers()
-                            .keyed(|ctx| ctx.id.clone())
-                            .each(|ctx| reactive_tag(move || ctx.id().get())),
-                    )),
+                    widget(super::horizontal_scroll_strip("已注册上下文提供方")).children(
+                        widget(Stack::row(0.0).gap_step(SpacingStep::Xs)).children((
+                            when(
+                                move || settings.runtime_context_providers().is_empty(),
+                                || {
+                                    nowrap_text("暂无上下文提供方")
+                                        .foreground(Some(SemanticColorRole::Muted))
+                                },
+                            ),
+                            settings
+                                .runtime_context_providers()
+                                .keyed(|ctx| ctx.id.clone())
+                                .each(|ctx| reactive_tag(move || ctx.id().get())),
+                        )),
+                    ),
                 ),
             ),
         ],

@@ -20,10 +20,14 @@ pub use status_bar::build_composer_footer_bar;
 pub use subagents_view::build_subagents_view;
 pub use terminal_view::{build_terminal_dock_view, build_terminal_view};
 
+use std::sync::Arc;
+
 use nana_ui::CardKind;
+use nana_ui::runtime::view::{El, IntoProp, widget};
 use nana_ui::runtime::{
     AlignSpec, Card, ControlSize, ElevationRole, FlexDirection, JustifySpec, LengthSpec,
-    SemanticColorRole, Stack, Toolbar,
+    OverflowSpec, ScrollAxes, ScrollView, SegmentedControl, SemanticColorRole, Stack, Text,
+    Toolbar,
 };
 use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, SquareSize, ThemeToken};
 
@@ -34,6 +38,7 @@ pub(crate) fn panel_toolbar(label: &'static str) -> Toolbar {
     let mut bar = Toolbar::new().label(label).chrome(false);
     let layout = bar.style.layout_mut();
     layout.min_width = Some(LengthSpec::Px(0.0));
+    layout.overflow_x = OverflowSpec::Hidden;
     layout.theme.padding_left = Some(ThemeToken::Space(PANEL_INSET_X).into());
     layout.theme.padding_right = Some(ThemeToken::Space(PANEL_INSET_X).into());
     bar
@@ -71,6 +76,33 @@ pub(crate) fn timeline_icon_disc() -> Stack {
         .square(SquareSize::Control(ControlSize::Small))
         .radius(RadiusTier::Full);
     disc.style(style)
+}
+
+pub(crate) fn horizontal_scroll_strip(label: &'static str) -> ScrollView {
+    ScrollView::new(ScrollAxes::Horizontal)
+        .label(label)
+        .with_layout(|layout| {
+            layout.width = Some(LengthSpec::Fill);
+            layout.min_width = Some(LengthSpec::Px(0.0));
+            layout.flex_shrink = Some(0.0);
+        })
+}
+
+pub(crate) fn single_line_segmented(label: impl Into<Arc<str>>) -> El<SegmentedControl> {
+    widget(SegmentedControl::new().wrap(false).label(label))
+}
+
+pub(crate) fn truncating_text(value: impl IntoProp<String>) -> El<Text> {
+    widget(Text::new("").truncating())
+        .flex_shrink(1.0)
+        .min_width(LengthSpec::Px(0.0))
+        .value(value)
+}
+
+pub(crate) fn nowrap_text(value: impl IntoProp<String>) -> El<Text> {
+    widget(Text::new("").nowrap(true))
+        .flex_shrink(0.0)
+        .value(value)
 }
 
 pub(crate) fn composer_card_with_focus(focused: bool) -> Card {

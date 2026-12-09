@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, dynamic, status_badge, text, text_input, when, widget,
+    IntoView, Store, StoreList, StorePath, dynamic, status_badge, text_input, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, Checkbox, Chip, ControlSize, DiffHunk, DiffLayout,
@@ -15,6 +15,7 @@ use nana_ui::theme::{SpacingStep, TextWeight, TypeRole, space};
 use nana_ui::{ButtonKind, CardKind};
 
 use crate::messages::{ConversationMsg, DesktopMessage};
+use crate::panels::{horizontal_scroll_strip, truncating_text};
 use crate::store::{
     ApprovalRowStoreFields, AskUserCardRowStoreFields, AskUserOptionRowStoreFields,
     AskUserQuestionRowStoreFields, ConversationStoreStoreFields, InteractionsStoreStoreFields,
@@ -40,8 +41,10 @@ pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoV
                     Text::new("待确认操作")
                         .role(TypeRole::Hint)
                         .weight(TextWeight::Semibold)
-                        .color(SemanticColorRole::Warning),
-                ),
+                        .color(SemanticColorRole::Warning)
+                        .nowrap(true),
+                )
+                .flex_shrink(0.0),
                 widget(Stack::spacer()),
                 when(
                     move || conv.interactions().approvals().len() > 1,
@@ -87,8 +90,11 @@ pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoV
                             widget(
                                 Text::new("请确认是否允许执行此工具操作")
                                     .role(TypeRole::Hint)
-                                    .color(SemanticColorRole::Muted),
-                            ),
+                                    .color(SemanticColorRole::Muted)
+                                    .truncating(),
+                            )
+                            .flex_shrink(1.0)
+                            .min_width(LengthSpec::Px(0.0)),
                             widget(Stack::spacer()),
                             status_badge("等待批准")
                                 .tone(StatusTone::Warning)
@@ -288,7 +294,6 @@ pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoV
                                 .gap_step(SpacingStep::Xs)
                                 .align(AlignSpec::Center)
                                 .justify(JustifySpec::End)
-                                .wrap(true)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
                         .children((
@@ -584,7 +589,6 @@ pub(super) fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl In
                             .gap_step(SpacingStep::Xs)
                             .align(AlignSpec::Center)
                             .justify(JustifySpec::End)
-                            .wrap(true)
                             .min_width(LengthSpec::Px(0.0)),
                     )
                     .children((cancel_btn, revise_btn, approve_btn));
@@ -602,7 +606,7 @@ pub(super) fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl In
                                 .role(SemanticColorRole::Accent)
                                 .decorative(),
                         ),
-                        text(move || {
+                        truncating_text(move || {
                             let summary = plan.summary().get();
                             if summary.trim().is_empty() {
                                 String::from("请审阅以下执行步骤与风险提示")
@@ -719,83 +723,92 @@ pub(super) fn build_ask_user_section(store: Store<WorkbenchStore>) -> impl IntoV
                                 move || {
                                     let opt_inter_id = opt_inter_id.clone();
                                     let opt_q_id = opt_q_id.clone();
-                                    q.options()
-                                        .keyed(|opt| opt.value.clone())
-                                        .each(move |opt| {
-                                            let opt_val = opt.value().get_untracked();
-                                            let key =
-                                                format!("{opt_inter_id}::{opt_q_id}::{opt_val}");
-                                            let target =
-                                                target_ids::ask_user_option_target_id(&key);
-                                            let opt_label = opt.label().get_untracked();
-                                            let opt_desc = opt.description().get_untracked();
-                                            let label = if opt_desc.trim().is_empty() {
-                                                opt_label
-                                            } else {
-                                                format!("{opt_label} · {opt_desc}")
-                                            };
-                                            let inter_id = opt_inter_id.clone();
-                                            let q_id_msg = opt_q_id.clone();
-                                            let multi = q.multi_select().get_untracked();
+                                    widget(horizontal_scroll_strip("可选项列表")).children(
+                                        q.options()
+                                            .keyed(|opt| opt.value.clone())
+                                            .each(move |opt| {
+                                                let opt_val = opt.value().get_untracked();
+                                                let key = format!(
+                                                    "{opt_inter_id}::{opt_q_id}::{opt_val}"
+                                                );
+                                                let target =
+                                                    target_ids::ask_user_option_target_id(&key);
+                                                let opt_label = opt.label().get_untracked();
+                                                let opt_desc = opt.description().get_untracked();
+                                                let label = if opt_desc.trim().is_empty() {
+                                                    opt_label
+                                                } else {
+                                                    format!("{opt_label} · {opt_desc}")
+                                                };
+                                                let inter_id = opt_inter_id.clone();
+                                                let q_id_msg = opt_q_id.clone();
+                                                let multi = q.multi_select().get_untracked();
 
-                                            if multi {
-                                                let key_checked = key.clone();
-                                                bind_target(
-                                                    widget(Checkbox::new(label, false))
-                                                        .checked(move || {
-                                                            conv.interactions().ask_user_selected()
+                                                if multi {
+                                                    let key_checked = key.clone();
+                                                    bind_target(
+                                                        widget(Checkbox::new(label, false))
+                                                            .checked(move || {
+                                                                conv.interactions()
+                                                                    .ask_user_selected()
+                                                                    .get()
+                                                                    .iter()
+                                                                    .any(|s| s == &key_checked)
+                                                            })
+                                                            .on_cx(
+                                                                move |_, _: &ToggleChanged, cx| {
+                                                                    cx.dispatch_program_all(
+                                                                        DesktopMessage::from(
+                                                                            ConversationMsg::ToggleAskUserOption {
+                                                                                interaction_id: inter_id.clone(),
+                                                                                question_id: q_id_msg.clone(),
+                                                                                value: opt_val.clone(),
+                                                                                multi_select: true,
+                                                                            },
+                                                                        ),
+                                                                    );
+                                                                },
+                                                            ),
+                                                        target,
+                                                    )
+                                                    .into_any()
+                                                } else {
+                                                    let key_selected = key.clone();
+                                                    bind_target(
+                                                        widget(
+                                                            Chip::new(label)
+                                                                .size(ControlSize::Small),
+                                                        )
+                                                        .selected(move || {
+                                                            conv.interactions()
+                                                                .ask_user_selected()
                                                                 .get()
                                                                 .iter()
-                                                                .any(|s| s == &key_checked)
+                                                                .any(|s| s == &key_selected)
                                                         })
-                                                        .on_cx(move |_, _: &ToggleChanged, cx| {
-                                                            cx.dispatch_program_all(DesktopMessage::from(
-                                                                ConversationMsg::ToggleAskUserOption {
-                                                                    interaction_id: inter_id
-                                                                        .clone(),
-                                                                    question_id: q_id_msg.clone(),
-                                                                    value: opt_val.clone(),
-                                                                    multi_select: true,
-                                                                },
-                                                            ));
+                                                        .on_cx(move |_, _: &Activate, cx| {
+                                                            cx.dispatch_program_all(
+                                                                DesktopMessage::from(
+                                                                    ConversationMsg::ToggleAskUserOption {
+                                                                        interaction_id: inter_id
+                                                                            .clone(),
+                                                                        question_id: q_id_msg
+                                                                            .clone(),
+                                                                        value: opt_val.clone(),
+                                                                        multi_select: false,
+                                                                    },
+                                                                ),
+                                                            );
                                                         }),
-                                                    target,
-                                                )
-                                                .into_any()
-                                            } else {
-                                                let key_selected = key.clone();
-                                                bind_target(
-                                                    widget(
-                                                        Chip::new(label)
-                                                            .size(ControlSize::Small),
+                                                        target,
                                                     )
-                                                    .selected(move || {
-                                                        conv.interactions().ask_user_selected()
-                                                            .get()
-                                                            .iter()
-                                                            .any(|s| s == &key_selected)
-                                                    })
-                                                    .on_cx(move |_, _: &Activate, cx| {
-                                                        cx.dispatch_program_all(DesktopMessage::from(
-                                                            ConversationMsg::ToggleAskUserOption {
-                                                                interaction_id: inter_id.clone(),
-                                                                question_id: q_id_msg.clone(),
-                                                                value: opt_val.clone(),
-                                                                multi_select: false,
-                                                            },
-                                                        ));
-                                                    }),
-                                                    target,
-                                                )
-                                                .into_any()
-                                            }
-                                        })
-                                        .container(widget(
-                                            Stack::row(0.0)
-                                                .gap_step(SpacingStep::Xs)
-                                                .wrap(true)
-                                                .min_width(LengthSpec::Px(0.0)),
-                                        ))
+                                                    .into_any()
+                                                }
+                                            })
+                                            .container(widget(
+                                                Stack::row(0.0).gap_step(SpacingStep::Xs),
+                                            )),
+                                    )
                                 },
                             );
 
@@ -946,7 +959,6 @@ pub(super) fn build_ask_user_section(store: Store<WorkbenchStore>) -> impl IntoV
                             .gap_step(SpacingStep::Xs)
                             .align(AlignSpec::Center)
                             .justify(JustifySpec::End)
-                            .wrap(true)
                             .min_width(LengthSpec::Px(0.0)),
                     )
                     .children((cancel_btn, submit_btn));

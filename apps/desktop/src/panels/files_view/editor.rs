@@ -280,7 +280,6 @@ pub(super) fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
             let file_identity_group = widget(
                 Stack::bar(0.0)
                     .gap_step(SpacingStep::Xs)
-                    .wrap(true)
                     .align(AlignSpec::Center)
                     .grow(1.0)
                     .shrink(1.0)
@@ -316,7 +315,6 @@ pub(super) fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
             let file_tools_group = widget(
                 Stack::bar(0.0)
                     .gap_step(SpacingStep::Xs)
-                    .wrap(true)
                     .align(AlignSpec::Center)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -464,11 +462,13 @@ pub(super) fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
             let editor_header = widget(
                 Stack::bar(0.0)
                     .gap_step(SpacingStep::Xs)
-                    .wrap(true)
                     .align(AlignSpec::Center)
                     .justify(JustifySpec::SpaceBetween)
                     .padding_step(PANEL_INSET_X, SpacingStep::Sm)
-                    .min_width(LengthSpec::Px(0.0)),
+                    .min_width(LengthSpec::Px(0.0))
+                    .with_layout(|layout| {
+                        layout.overflow_x = OverflowSpec::Hidden;
+                    }),
             )
             .children((file_identity_group, file_tools_group));
 
@@ -502,15 +502,15 @@ pub(super) fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                             })
                         })
                         .collect();
-                    widget(
-                        Stack::row(0.0)
-                            .gap_step(SpacingStep::Xxs)
-                            .wrap(true)
-                            .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
-                            .align(AlignSpec::Center)
-                            .min_width(LengthSpec::Px(0.0)),
+                    widget(horizontal_scroll_strip("文件大纲")).children(
+                        widget(
+                            Stack::row(0.0)
+                                .gap_step(SpacingStep::Xxs)
+                                .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
+                                .align(AlignSpec::Center),
+                        )
+                        .children(chips),
                     )
-                    .children(chips)
                 },
             );
             let content_body = if *is_image {
@@ -538,8 +538,10 @@ pub(super) fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                 let dim_caption = widget(
                     Text::new("")
                         .role(TypeRole::Hint)
-                        .color(SemanticColorRole::Muted),
+                        .color(SemanticColorRole::Muted)
+                        .truncating(),
                 )
+                .min_width(LengthSpec::Px(0.0))
                 .value(move || {
                     match tools.files().selected_file_image_size().get() {
                         Some([w, h]) => format!("图片尺寸：{w} × {h} 像素"),
@@ -1165,7 +1167,6 @@ pub(super) fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                         widget(
                             Stack::bar(0.0)
                                 .gap_step(SpacingStep::Xs)
-                                .wrap(true)
                                 .align(AlignSpec::Center)
                                 .min_width(LengthSpec::Px(0.0)),
                         )
@@ -1174,8 +1175,10 @@ pub(super) fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                                 Text::new("代码诊断")
                                     .role(TypeRole::Hint)
                                     .weight(TextWeight::Semibold)
-                                    .color(SemanticColorRole::Text),
-                            ),
+                                    .color(SemanticColorRole::Text)
+                                    .nowrap(true),
+                            )
+                            .flex_shrink(0.0),
                             status_badge(move || {
                                 let show_all = tools.files().files_show_all_diagnostics().get();
                                 let active_path = path_for_header.clone();

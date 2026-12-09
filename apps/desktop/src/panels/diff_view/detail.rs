@@ -135,10 +135,12 @@ fn build_diff_detail_header(
     widget(
         Stack::bar(0.0)
             .gap_step(SpacingStep::Xs)
-            .wrap(true)
             .align(AlignSpec::Center)
             .justify(JustifySpec::SpaceBetween)
-            .min_width(LengthSpec::Px(0.0)),
+            .min_width(LengthSpec::Px(0.0))
+            .with_layout(|layout| {
+                layout.overflow_x = OverflowSpec::Hidden;
+            }),
     )
     .children((
         widget(
@@ -179,8 +181,10 @@ fn build_diff_detail_header(
             widget(
                 Text::new(badge_text.as_ref())
                     .role(TypeRole::Hint)
-                    .color(SemanticColorRole::Muted),
-            ),
+                    .color(SemanticColorRole::Muted)
+                    .nowrap(true),
+            )
+            .flex_shrink(0.0),
         )),
         if view_staged {
             bind_target(

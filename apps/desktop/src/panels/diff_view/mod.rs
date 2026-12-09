@@ -8,22 +8,22 @@ use std::sync::Arc;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, callout, divider, dynamic, empty_state, segmented,
+    IntoView, Store, StoreList, StorePath, callout, divider, dynamic, empty_state,
     segmented_option, status_badge, text_input, when, widget,
 };
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Checkbox, ControlSize, DiffEvent,
     DiffHunk, DiffLayout, DiffLine, DiffReviewActions, DiffView, IconButton, JustifySpec,
-    LengthSpec, ListItem, ListItemRole, NodeStyle, PathText, PointerEventsSpec, PopoverAlignment,
-    PopoverPlacement, ScrollAxes, ScrollView, SegmentedOptionChosen, Select, SelectChanged,
-    SelectOption, SemanticColorRole, SplitPane, SplitPaneModel, Stack, StatusTone, Text, TextArea,
-    TextSubmitted, ToggleChanged,
+    LengthSpec, ListItem, ListItemRole, NodeStyle, OverflowSpec, PathText, PointerEventsSpec,
+    PopoverAlignment, PopoverPlacement, ScrollAxes, ScrollView, SegmentedOptionChosen, Select,
+    SelectChanged, SelectOption, SemanticColorRole, SplitPane, SplitPaneModel, Stack, StatusTone,
+    Text, TextArea, TextSubmitted, ToggleChanged,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 use nana_ui::{ButtonKind, SplitAxis};
 
 use crate::messages::{CodingMsg, DesktopMessage, PendingConfirmAction, ShellMsg};
-use crate::panels::{PANEL_INSET_X, panel_toolbar, surface_item_card};
+use crate::panels::{PANEL_INSET_X, panel_toolbar, single_line_segmented, surface_item_card};
 use crate::store::{
     DiffFileRow, DiffHunkRow, GitBranchDetailRowStoreFields, GitConflictEntryRowStoreFields,
     GitLogEntryRowStoreFields, GitRemoteBranchRowStoreFields, GitStashEntryRowStoreFields,
@@ -161,7 +161,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 tab.is_empty() || tab == "changes"
             },
             move || {
-                segmented().label("代码变更视图").children((
+                single_line_segmented("代码变更视图").children((
                     bind_target(
                         segmented_option("未暂存")
                             .selected(move || !tools.git().diff_view_staged().get())
