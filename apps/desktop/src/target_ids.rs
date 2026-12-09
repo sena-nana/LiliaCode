@@ -21,7 +21,9 @@ pub const MODE_CODE: &str = "lilia.workbench.mode.code";
 pub const MODE_MINIMAL: &str = "lilia.workbench.mode.minimal";
 pub const MODE_CREATOR: &str = "lilia.workbench.mode.creator";
 
+pub const TITLEBAR_NEW_TASK: &str = "lilia.workbench.titlebar.new-task";
 pub const TITLEBAR_SETTINGS: &str = "lilia.workbench.titlebar.settings";
+pub const TITLEBAR_SETTINGS_BACK: &str = "lilia.workbench.titlebar.settings-back";
 pub const TITLEBAR_MORE_PANELS: &str = "lilia.workbench.titlebar.more-panels";
 pub const TITLEBAR_SUBAGENTS_PILL: &str = "lilia.workbench.titlebar.subagents-pill";
 pub const TITLEBAR_BROWSER_PILL: &str = "lilia.workbench.titlebar.browser-pill";

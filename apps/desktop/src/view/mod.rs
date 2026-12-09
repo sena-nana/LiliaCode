@@ -27,7 +27,6 @@ use crate::store::{
     activate_dock_tab, dock_id_for_tab, normalize_right_panel,
 };
 
-const TITLE_BREADCRUMB_WIDTH: f32 = 420.0;
 const TOAST_MAX_WIDTH: f32 = 460.0;
 const TOAST_MAX_HEIGHT: f32 = 360.0;
 const TOAST_STACK_Z_INDEX: i32 = 1_100;
@@ -295,8 +294,7 @@ pub fn mount_workbench_view_with_handles(
         let artifact_preview_dialog_ref = entity_ref::<Dialog>();
         let settings_editor_drawer_ref = entity_ref::<Drawer>();
 
-        let title_leading = titlebar::build_title_leading(store);
-        let title_center = widget(Breadcrumb::new()).entity_ref(breadcrumb_ref);
+        let title_leading = titlebar::build_title_leading(store, breadcrumb_ref);
         let title_trailing = titlebar::build_title_trailing(store);
         let left_rail = build_left_rail(store);
         let center_stage = build_center_stage(store);
@@ -333,8 +331,7 @@ pub fn mount_workbench_view_with_handles(
 
         let shell = widget(
             DesktopShell::from_model(initial_model)
-                .title("LiliaCode")
-                .title_center_width(TITLE_BREADCRUMB_WIDTH)
+                .title("")
                 .workspace_corners(initial_workspace_corners)
                 .style(shell_style),
         )
@@ -359,7 +356,6 @@ pub fn mount_workbench_view_with_handles(
             }
         })
         .title_leading(title_leading)
-        .title_center(title_center)
         .title_trailing(title_trailing)
         .navigation(left_rail)
         .primary(center_stage)

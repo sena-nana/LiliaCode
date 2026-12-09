@@ -1,17 +1,22 @@
 use std::sync::Arc;
 
 use nana_ui::icons_tabler as tabler;
-use nana_ui::runtime::view::{IntoView, Store, StoreList, StorePath, dynamic, when, widget};
+use nana_ui::runtime::view::{
+    EntityRef, IntoView, Store, StoreList, StorePath, dynamic, node_ref, on_mount, when, widget,
+};
 use nana_ui::runtime::{
-    ActionMenu, ActionMenuItem, Activate, AlignSpec, ControlSize, IconButton, IconGlyph,
-    LengthSpec, ListItem, ListItemRole, MenuItemMark, PointerEventsSpec, PopoverAlignment,
-    PopoverPlacement, SemanticColorRole, Stack, Text,
+    ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, Breadcrumb, ControlSize, Entity,
+    IconButton, IconGlyph, JustifySpec, LengthSpec, ListItem, ListItemRole, MenuItemMark,
+    OverflowSpec, PointerEventsSpec, PopoverAlignment, PopoverPlacement, SemanticColorRole, Stack,
+    Text,
 };
 use nana_ui::theme::{
-    ControlHeight, ShapeRole, SpacingRole, SpacingStep, TextWeight, TypeRole, space,
+    ControlHeight, HAIRLINE, ShapeRole, SpacingRole, SpacingStep, TextWeight, TypeRole, space,
 };
 use nana_ui::{ButtonKind, Icon as BuiltinIcon};
 
+use super::{SIDEBAR_MAX_WIDTH_PX, SIDEBAR_MIN_WIDTH_PX};
+use crate::actions::ACTION_NEW_TASK;
 use crate::messages::{DesktopMessage, ShellMsg};
 use crate::store::{
     BrowserStoreStoreFields, GitStoreStoreFields, ShellStoreStoreFields, SubagentsStoreStoreFields,
@@ -20,7 +25,38 @@ use crate::store::{
 };
 use crate::target_ids;
 
-pub(super) fn build_title_leading(store: Store<WorkbenchStore>) -> impl IntoView {
+fn title_leading_origin_x() -> f32 {
+    if nana_ui::WindowChrome::platform_default().uses_custom_controls() {
+        space::SM
+    } else {
+        78.0 + space::SM + space::MD
+    }
+}
+
+fn expanded_left_zone_width(sidebar_width_px: u32) -> f32 {
+    let sidebar_width = (sidebar_width_px as f32).clamp(SIDEBAR_MIN_WIDTH_PX, SIDEBAR_MAX_WIDTH_PX);
+    (sidebar_width + HAIRLINE - title_leading_origin_x()).max(0.0)
+}
+
+fn configure_title_leading_container(stack: &mut Stack) {
+    let layout = stack.layout_mut();
+    layout.width = Some(LengthSpec::Fill);
+    layout.height = Some(LengthSpec::Fill);
+    layout.min_width = Some(LengthSpec::Px(0.0));
+    layout.allow_shrink = true;
+    layout.flex_grow = Some(1.0);
+    layout.flex_shrink = Some(1.0);
+    layout.overflow_x = OverflowSpec::Hidden;
+    layout.padding_left = Some(LengthSpec::Px(0.0));
+    layout.padding_right = Some(LengthSpec::Px(0.0));
+    layout.theme.padding_left = None;
+    layout.theme.padding_right = None;
+}
+
+pub(super) fn build_title_leading(
+    store: Store<WorkbenchStore>,
+    breadcrumb_ref: EntityRef<Breadcrumb>,
+) -> impl IntoView {
     let shell_store = store.shell();
 
     let sidebar_toggle = widget(
@@ -46,31 +82,135 @@ pub(super) fn build_title_leading(store: Store<WorkbenchStore>) -> impl IntoView
         cx.dispatch_program_all(DesktopMessage::from(ShellMsg::ToggleSidebar));
     });
 
-    let titlebar_settings = target_ids::bind_target(
-        widget(
-            IconButton::new(tabler::SETTINGS, "设置")
-                .kind(ButtonKind::Ghost)
-                .size(ControlSize::Small)
-                .with_tooltip("设置 (Ctrl+,)"),
-        )
-        .visible(move || {
+    let titlebar_new_task = when(
+        move || {
             !shell_store.sidebar_visible().get()
                 && shell_store.active_tab().get() != WorkbenchTab::Settings
-        })
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::from(ShellMsg::SelectTab(
-                WorkbenchTab::Settings,
-            )));
-        }),
-        target_ids::TITLEBAR_SETTINGS,
+        },
+        move || {
+            target_ids::bind_target(
+                widget(
+                    IconButton::new(BuiltinIcon::MessageSquarePlus, "新建会话")
+                        .kind(ButtonKind::Ghost)
+                        .size(ControlSize::Small)
+                        .with_tooltip("新建会话 (Ctrl+N)"),
+                )
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(ShellMsg::DispatchAction(
+                        ActionId::new(ACTION_NEW_TASK),
+                    )));
+                }),
+                target_ids::TITLEBAR_NEW_TASK,
+            )
+        },
     );
 
-    widget(
+    let titlebar_settings = when(
+        move || {
+            !shell_store.sidebar_visible().get()
+                && shell_store.active_tab().get() != WorkbenchTab::Settings
+        },
+        move || {
+            target_ids::bind_target(
+                widget(
+                    IconButton::new(tabler::SETTINGS, "设置")
+                        .kind(ButtonKind::Ghost)
+                        .size(ControlSize::Small)
+                        .with_tooltip("设置 (Ctrl+,)"),
+                )
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(ShellMsg::SelectTab(
+                        WorkbenchTab::Settings,
+                    )));
+                }),
+                target_ids::TITLEBAR_SETTINGS,
+            )
+        },
+    );
+
+    let titlebar_settings_back = when(
+        move || {
+            !shell_store.sidebar_visible().get()
+                && shell_store.active_tab().get() == WorkbenchTab::Settings
+        },
+        move || {
+            target_ids::bind_target(
+                widget(
+                    IconButton::new(tabler::ARROW_LEFT, "返回对话")
+                        .kind(ButtonKind::Ghost)
+                        .size(ControlSize::Small)
+                        .with_tooltip("返回对话"),
+                )
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(ShellMsg::SelectTab(
+                        WorkbenchTab::Conversation,
+                    )));
+                }),
+                target_ids::TITLEBAR_SETTINGS_BACK,
+            )
+        },
+    );
+
+    let left_zone = widget(
         Stack::row(0.0)
             .gap_step(SpacingRole::IconTools)
-            .align(AlignSpec::Center),
+            .align(AlignSpec::Center)
+            .shrink(0.0),
     )
-    .children((sidebar_toggle, titlebar_settings))
+    .bind(move |stack| {
+        let sidebar_visible = shell_store.sidebar_visible().get();
+        let sidebar_width = shell_store.sidebar_width_px().get();
+        let layout = stack.layout_mut();
+        if sidebar_visible {
+            let width = expanded_left_zone_width(sidebar_width);
+            layout.width = Some(LengthSpec::Px(width));
+            layout.min_width = Some(LengthSpec::Px(width));
+            layout.max_width = Some(LengthSpec::Px(width));
+            layout.padding_right = Some(LengthSpec::Px(0.0));
+            layout.theme.padding_right = None;
+        } else {
+            layout.width = Some(LengthSpec::Shrink);
+            layout.min_width = None;
+            layout.max_width = None;
+            layout.padding_right = Some(LengthSpec::Px(space::MD));
+            layout.theme.padding_right = None;
+        }
+    })
+    .children((
+        sidebar_toggle,
+        titlebar_new_task,
+        titlebar_settings,
+        titlebar_settings_back,
+    ));
+
+    let mut breadcrumb_widget = Breadcrumb::new();
+    {
+        let layout = breadcrumb_widget.style.layout_mut();
+        layout.justify_content = JustifySpec::Start;
+        layout.width = Some(LengthSpec::Fill);
+        layout.min_width = Some(LengthSpec::Px(0.0));
+        layout.allow_shrink = true;
+        layout.flex_grow = Some(1.0);
+        layout.flex_shrink = Some(1.0);
+        layout.overflow_x = OverflowSpec::Hidden;
+    }
+    let breadcrumb = widget(breadcrumb_widget).entity_ref(breadcrumb_ref);
+
+    let leading_ref = node_ref();
+    on_mount(move |cx| {
+        if let Some(id) = leading_ref.get_untracked() {
+            let _ = cx.update_component(Entity::<Stack>::from_stable_id(id), |stack, _| {
+                configure_title_leading_container(stack);
+            });
+        }
+    });
+
+    let mut leading_stack = Stack::fill_row(0.0).align(AlignSpec::Center);
+    configure_title_leading_container(&mut leading_stack);
+
+    widget(leading_stack)
+        .node_ref(leading_ref)
+        .children((left_zone, breadcrumb))
 }
 
 pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoView {
