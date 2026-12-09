@@ -41,7 +41,7 @@ use crate::store::{
     ApprovalRow, ConversationStoreStoreFields, ProjectRow, SettingsSection,
     SettingsStoreStoreFields, ShellStoreStoreFields, SubagentRow, TaskRow, TelemetrySnapshot,
     TerminalRecordRow, ToolsStoreStoreFields, TrajectoryRow, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkbenchTab, WorkspaceLayoutPrefs, activate_dock_tab,
+    WorkbenchStoreStoreFields, WorkbenchTab, activate_dock_tab,
     approval_rows_from_view, browser_host_request_rows_from_requests, browser_tab_rows_from_states,
     context_provider_rows_from_introspection, default_dock_hidden, default_dock_root,
     detected_env_rows_from_harness, diff_file_rows_from_result, dock_id_for_tab,
@@ -70,7 +70,7 @@ use super::terminal_browser::pty_tab_rows_from_sessions;
 use super::{
     DesktopError, LiliaDesktopApp, ResolvedSelection, ThemePreference, appearance_name,
     has_bound_workspace, interaction_rows_from_requests, write_appearance_settings_to_home,
-    write_theme_preference_to_home, write_workspace_layout_prefs_to_home,
+    write_theme_preference_to_home,
 };
 
 impl LiliaDesktopApp {
@@ -207,11 +207,7 @@ impl LiliaDesktopApp {
                 self.set_close_to_tray(window_id, cx, enabled)?;
             }
             ShellMsg::ToggleCloseToTray => {
-                let next = self
-                    .windows
-                    .get(&window_id)
-                    .map(|s| !s.store.shell().close_to_tray().get_untracked())
-                    .unwrap_or(!self.layout_prefs.close_to_tray);
+                let next = !self.persistence.layout_prefs().close_to_tray;
                 self.set_close_to_tray(window_id, cx, next)?;
             }
             ShellMsg::SetSidebarSearch(query) => {
@@ -233,7 +229,6 @@ impl LiliaDesktopApp {
             }
             ShellMsg::ToggleDiffLayout => {
                 self.toggle_diff_layout(window_id, cx)?;
-                self.persist_workspace_layout_prefs(window_id);
             }
             ShellMsg::DismissToast => self.dismiss_toast(window_id, cx)?,
             ShellMsg::DismissToastNode(toast_id) => {
@@ -336,13 +331,22 @@ impl LiliaDesktopApp {
                 self.sync_window_toast(window_id, cx)?;
             }
             ShellMsg::RefreshRelativeTimestamps => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    session
-                        .store
+                if let Some(store) = self.live_store(window_id, cx) {
+                    store
                         .shell()
                         .now_unix_ms()
                         .set(crate::store::current_unix_ms());
                     cx.flush_reactive()?;
+                }
+            }
+            ShellMsg::WindowFocusChanged(focused) => {
+                if focused && let Some(store) = self.live_store(window_id, cx) {
+                    let active_tab = store.shell().active_tab().get_untracked();
+                    let files_visible = !active_tab.is_full_page()
+                        && is_dock_pane_open_untracked(store, WorkbenchTab::Files);
+                    if files_visible {
+                        self.refresh_workspace_files_with_ctx(window_id, cx, context)?;
+                    }
                 }
             }
             ShellMsg::SetThemePreference(pref) => {
@@ -517,75 +521,90 @@ impl LiliaDesktopApp {
         ctx
     }
 
-    pub(crate) fn snapshot_workspace_layout_prefs(
-        &self,
-        window_id: WindowId,
-    ) -> Option<WorkspaceLayoutPrefs> {
-        let session = self.windows.get(&window_id)?;
-        let store = session.store;
-        let shell = store.shell();
-        Some(WorkspaceLayoutPrefs {
-            sidebar_visible: shell.sidebar_visible().get_untracked(),
-            inspector_visible: shell.inspector_visible().get_untracked(),
-            inspector_pinned: false,
-            diff_split_layout: shell.diff_split_layout().get_untracked(),
-            active_project_id: shell.active_project_id().get_untracked(),
-            active_task_id: shell.active_task_id().get_untracked(),
-            active_right_panel: shell
-                .active_right_panel()
-                .get_untracked()
-                .as_str()
-                .to_owned(),
-            inspector_width_px: shell
-                .inspector_user_resized()
-                .get_untracked()
-                .then(|| shell.inspector_width_px().get_untracked()),
-            sidebar_width_px: shell
-                .sidebar_user_resized()
-                .get_untracked()
-                .then(|| shell.sidebar_width_px().get_untracked()),
-            right_terminal_dock_height_px: Some(
-                store
-                    .tools()
-                    .right_terminal_dock_height_px()
-                    .get_untracked(),
-            ),
-            active_mode: store.conversation().active_mode().get_untracked(),
-            collapsed_project_ids: shell.collapsed_project_ids().get_untracked(),
-            pinned_task_ids: shell.pinned_task_ids().get_untracked(),
-            archived_task_ids: shell.archived_task_ids().get_untracked(),
-            task_sort_mode: shell.task_sort_mode().get_untracked(),
-            close_to_tray: shell.close_to_tray().get_untracked(),
-            browser_allow_localhost: self.harness_read().browser_is_allow_localhost(),
-        })
+    #[cfg(test)]
+    pub(crate) fn workspace_layout_prefs(&self) -> crate::store::WorkspaceLayoutPrefs {
+        self.persistence.layout_prefs().clone()
     }
 
     pub(crate) fn persist_workspace_layout_prefs(&mut self, window_id: WindowId) {
-        let Some(next) = self.snapshot_workspace_layout_prefs(window_id) else {
-            return;
-        };
-        if next != self.layout_prefs {
-            self.layout_prefs = next.clone();
-            let home = self.harness_read().paths().home().to_path_buf();
-            if self.dispatch_context_for(window_id, None).is_some() {
-                std::thread::spawn(move || {
-                    let _ = write_workspace_layout_prefs_to_home(&home, &next);
-                });
-            } else {
-                let _ = write_workspace_layout_prefs_to_home(&home, &next);
+        let async_write = self.dispatch_context_for(window_id, None).is_some();
+        self.persistence.schedule_layout_prefs_write(async_write);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_workspace_layout_prefs_sync(&mut self) {
+        self.persistence.flush_layout_prefs_sync();
+    }
+
+    pub(crate) fn set_sidebar_width_px(
+        &mut self,
+        window_id: WindowId,
+        cx: &AppContext,
+        width_px: u32,
+        persist_now: bool,
+    ) {
+        let clamped = (width_px as f32)
+            .clamp(SIDEBAR_MIN_WIDTH_PX, SIDEBAR_MAX_WIDTH_PX)
+            .round() as u32;
+        let async_write = self.dispatch_context_for(window_id, None).is_some();
+        self.persistence.update_layout_prefs(
+            |prefs| prefs.sidebar_width_px = Some(clamped),
+            persist_now,
+            async_write,
+        );
+        if let Some(store) = self.live_store(window_id, cx) {
+            if store.shell().sidebar_width_px().get_untracked() != clamped {
+                store.shell().sidebar_width_px().set(clamped);
+            }
+            if !store.shell().sidebar_user_resized().get_untracked() {
+                store.shell().sidebar_user_resized().set(true);
             }
         }
     }
 
-    pub(crate) fn persist_workspace_layout_prefs_sync(&mut self, window_id: WindowId) {
-        let Some(next) = self.snapshot_workspace_layout_prefs(window_id) else {
-            return;
-        };
-        if next != self.layout_prefs {
-            self.layout_prefs = next.clone();
-            let home = self.harness_read().paths().home().to_path_buf();
-            let _ = write_workspace_layout_prefs_to_home(&home, &next);
+    #[cfg(test)]
+    pub(crate) fn set_right_terminal_dock_height_px(
+        &mut self,
+        window_id: WindowId,
+        cx: &AppContext,
+        height_px: u32,
+    ) {
+        let clamped = (height_px as f32).clamp(140.0, 520.0).round() as u32;
+        self.persistence.update_layout_prefs(
+            |prefs| prefs.right_terminal_dock_height_px = Some(clamped),
+            false,
+            false,
+        );
+        if let Some(store) = self.live_store(window_id, cx)
+            && store
+                .tools()
+                .right_terminal_dock_height_px()
+                .get_untracked()
+                != clamped
+        {
+            store
+                .tools()
+                .right_terminal_dock_height_px()
+                .set(clamped);
         }
+    }
+
+    fn sync_dock_layout_prefs_from_store(&mut self, store: Store<WorkbenchStore>, _cx: &AppContext) {
+        let inspector_visible = store.shell().inspector_visible().get_untracked();
+        let active_right_panel = store
+            .shell()
+            .active_right_panel()
+            .get_untracked()
+            .as_str()
+            .to_owned();
+        self.persistence.update_layout_prefs(
+            |prefs| {
+                prefs.inspector_visible = inspector_visible;
+                prefs.active_right_panel = active_right_panel;
+            },
+            false,
+            false,
+        );
     }
 
     pub(super) fn focus_composer(&self, window_id: WindowId, cx: &mut AppContext) {
@@ -782,6 +801,7 @@ impl LiliaDesktopApp {
             self.sync_tab_passive_data(store, tab)?;
         }
         self.refresh_global_pending_interactions(window_id, None);
+        self.sync_dock_layout_prefs_from_store(store, cx);
         self.persist_workspace_layout_prefs(window_id);
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;
@@ -819,6 +839,7 @@ impl LiliaDesktopApp {
             );
         }
         self.refresh_global_pending_interactions(window_id, None);
+        self.sync_dock_layout_prefs_from_store(store, cx);
         self.persist_workspace_layout_prefs(window_id);
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;
@@ -858,6 +879,7 @@ impl LiliaDesktopApp {
             }
         }
         self.refresh_global_pending_interactions(window_id, None);
+        self.sync_dock_layout_prefs_from_store(store, cx);
         self.persist_workspace_layout_prefs(window_id);
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;
@@ -878,6 +900,7 @@ impl LiliaDesktopApp {
             normalize_right_panel(store.shell().active_right_panel().get_untracked());
         hide_dock_pane_in_store(store, active_panel);
         self.refresh_global_pending_interactions(window_id, None);
+        self.sync_dock_layout_prefs_from_store(store, cx);
         self.persist_workspace_layout_prefs(window_id);
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;
@@ -1038,6 +1061,7 @@ impl LiliaDesktopApp {
             hide_dock_pane_in_store(store, tab);
         }
         self.refresh_global_pending_interactions(window_id, None);
+        self.sync_dock_layout_prefs_from_store(store, cx);
         self.persist_workspace_layout_prefs(window_id);
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;
@@ -1078,6 +1102,7 @@ impl LiliaDesktopApp {
                 );
             }
         }
+        self.sync_dock_layout_prefs_from_store(store, cx);
         self.persist_workspace_layout_prefs(window_id);
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;
@@ -1103,6 +1128,7 @@ impl LiliaDesktopApp {
         }
         let browser_open = !store.shell().active_tab().get_untracked().is_full_page()
             && is_dock_pane_open_untracked(store, WorkbenchTab::Browser);
+        self.sync_dock_layout_prefs_from_store(store, cx);
         self.persist_workspace_layout_prefs(window_id);
         cx.flush_reactive()?;
         self.sync_dock_targets(window_id, cx);
@@ -1117,10 +1143,11 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
+        let Some(store) = self.live_store(window_id, cx) else {
             return Ok(());
         };
-        session.store.shell().dock_root().set(default_dock_root());
+        store.shell().dock_root().set(default_dock_root());
+        self.sync_dock_layout_prefs_from_store(store, cx);
         self.persist_workspace_layout_prefs(window_id);
         cx.flush_reactive()?;
         self.sync_runtime_dock(window_id, cx)?;
@@ -1166,11 +1193,15 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
+        let Some(store) = self.live_store(window_id, cx) else {
             return Ok(());
         };
-        let next = !session.store.shell().sidebar_visible().get_untracked();
-        session.store.shell().sidebar_visible().set(next);
+        let next = !self.persistence.layout_prefs().sidebar_visible;
+        self.persistence
+            .update_layout_prefs(|prefs| prefs.sidebar_visible = next, false, false);
+        if store.shell().sidebar_visible().get_untracked() != next {
+            store.shell().sidebar_visible().set(next);
+        }
         self.persist_workspace_layout_prefs(window_id);
         cx.flush_reactive()?;
         self.sync_runtime_dock(window_id, cx)?;
@@ -1315,6 +1346,7 @@ impl LiliaDesktopApp {
             }
         }
         self.refresh_global_pending_interactions(window_id, None);
+        self.sync_dock_layout_prefs_from_store(store, cx);
         self.persist_workspace_layout_prefs(window_id);
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;
@@ -1333,13 +1365,17 @@ impl LiliaDesktopApp {
                 "inspector width must be a finite number",
             ))));
         }
-        let Some(session) = self.windows.get(&window_id) else {
+        let Some(store) = self.live_store(window_id, cx) else {
             return Ok(());
         };
-        let store = session.store;
         let clamped = px
             .clamp(INSPECTOR_MIN_WIDTH_PX, INSPECTOR_MAX_WIDTH_PX)
             .round() as u32;
+        self.persistence.update_layout_prefs(
+            |prefs| prefs.inspector_width_px = Some(clamped),
+            false,
+            false,
+        );
         if store_mark_resized(store, clamped) {
             store.shell().inspector_width_px().set(clamped);
         }
@@ -1514,19 +1550,27 @@ impl LiliaDesktopApp {
         let tid = TaskId::new(task_id).map_err(HarnessError::from)?;
         let _ = self.harness_read().interrupt_task(&tid);
         self.harness_read().delete_task(&tid)?;
-        self.task_drafts.remove(task_id);
+        self.persistence.remove_task_draft(task_id);
         self.pre_edit_drafts.remove(task_id);
-        self.queued_prompts.remove(task_id);
+        self.persistence.queued_prompts_mut().remove(task_id);
         let mut pinned = store.shell().pinned_task_ids().get_untracked();
         if pinned.iter().any(|id| id == task_id) {
             pinned.retain(|id| id != task_id);
-            store.shell().pinned_task_ids().set(pinned);
+            store.shell().pinned_task_ids().set(pinned.clone());
         }
         let mut archived = store.shell().archived_task_ids().get_untracked();
         if archived.iter().any(|id| id == task_id) {
             archived.retain(|id| id != task_id);
-            store.shell().archived_task_ids().set(archived);
+            store.shell().archived_task_ids().set(archived.clone());
         }
+        self.persistence.update_layout_prefs(
+            |prefs| {
+                prefs.pinned_task_ids = pinned;
+                prefs.archived_task_ids = archived;
+            },
+            false,
+            false,
+        );
         self.persist_workspace_layout_prefs(window_id);
 
         let mut gen_ids = store.conversation().generating_task_ids().get_untracked();
@@ -1838,6 +1882,11 @@ impl LiliaDesktopApp {
         } else {
             collapsed.push(project_id.to_owned());
         }
+        self.persistence.update_layout_prefs(
+            |prefs| prefs.collapsed_project_ids = collapsed.clone(),
+            false,
+            false,
+        );
         store.shell().collapsed_project_ids().set(collapsed);
         self.persist_workspace_layout_prefs(window_id);
         cx.flush_reactive()?;
@@ -1866,6 +1915,11 @@ impl LiliaDesktopApp {
         } else {
             pinned.retain(|id| id != task_id);
         }
+        self.persistence.update_layout_prefs(
+            |prefs| prefs.pinned_task_ids = pinned.clone(),
+            false,
+            false,
+        );
         store.shell().pinned_task_ids().set(pinned);
         self.persist_workspace_layout_prefs(window_id);
         self.show_toast(
@@ -1908,11 +1962,21 @@ impl LiliaDesktopApp {
             let mut pinned = store.shell().pinned_task_ids().get_untracked();
             if pinned.iter().any(|id| id == task_id) {
                 pinned.retain(|id| id != task_id);
-                store.shell().pinned_task_ids().set(pinned);
+                store.shell().pinned_task_ids().set(pinned.clone());
             }
+            self.persistence.update_layout_prefs(
+                |prefs| prefs.pinned_task_ids = pinned,
+                false,
+                false,
+            );
         } else {
             archived.retain(|id| id != task_id);
         }
+        self.persistence.update_layout_prefs(
+            |prefs| prefs.archived_task_ids = archived.clone(),
+            false,
+            false,
+        );
         store.shell().archived_task_ids().set(archived);
         self.persist_workspace_layout_prefs(window_id);
         self.show_toast(
@@ -2118,11 +2182,11 @@ impl LiliaDesktopApp {
                     false,
                 )?;
             } else {
-                store.conversation().draft_prompt().set(trimmed.to_owned());
+                self.set_active_draft_prompt(window_id, cx, trimmed.to_owned());
                 self.submit_prompt(window_id, cx)?;
             }
         } else {
-            store.conversation().draft_prompt().set(trimmed.to_owned());
+            self.set_active_draft_prompt(window_id, cx, trimmed.to_owned());
             self.show_toast(store, "info", "已填入启动提示词，请配置模型服务后发送");
             self.sync_window_toast(window_id, cx)?;
             cx.flush_reactive()?;
@@ -2188,16 +2252,20 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
+        let Some(store) = self.live_store(window_id, cx) else {
             return Ok(());
         };
-        let store = session.store;
-        let current = store.shell().task_sort_mode().get_untracked();
+        let current = self.persistence.layout_prefs().task_sort_mode.as_str();
         let next = if current == "title" {
             String::from("recent")
         } else {
             String::from("title")
         };
+        self.persistence.update_layout_prefs(
+            |prefs| prefs.task_sort_mode = next.clone(),
+            false,
+            false,
+        );
         store.shell().task_sort_mode().set(next);
         self.persist_workspace_layout_prefs(window_id);
         cx.flush_reactive()?;
@@ -2210,10 +2278,14 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         enabled: bool,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
+        let Some(store) = self.live_store(window_id, cx) else {
             return Ok(());
         };
-        let store = session.store;
+        self.persistence.update_layout_prefs(
+            |prefs| prefs.close_to_tray = enabled,
+            false,
+            false,
+        );
         if store.shell().close_to_tray().get_untracked() != enabled {
             store.shell().close_to_tray().set(enabled);
         }
@@ -2288,7 +2360,7 @@ impl LiliaDesktopApp {
         }
 
         if added > 0 {
-            store.conversation().composer_attachments().set(attachments);
+            self.set_active_draft_attachments(window_id, cx, attachments);
             let msg = if added == 1 {
                 String::from("已添加 1 个附件")
             } else {
@@ -2339,7 +2411,7 @@ impl LiliaDesktopApp {
                     let mut attachments =
                         store.conversation().composer_attachments().get_untracked();
                     attachments.push(row);
-                    store.conversation().composer_attachments().set(attachments);
+                    self.set_active_draft_attachments(window_id, cx, attachments);
                     self.show_toast(store, "success", msg);
                     cx.flush_reactive()?;
                     self.sync_window_toast(window_id, cx)?;
@@ -2431,7 +2503,7 @@ impl LiliaDesktopApp {
                     let mut attachments =
                         store.conversation().composer_attachments().get_untracked();
                     attachments.push(row);
-                    store.conversation().composer_attachments().set(attachments);
+                    self.set_active_draft_attachments(window_id, cx, attachments);
                     self.show_toast(store, "success", msg);
                     cx.flush_reactive()?;
                     self.sync_window_toast(window_id, cx)?;
@@ -2497,7 +2569,7 @@ impl LiliaDesktopApp {
                 .get_untracked();
             slots.remove(attachment_id);
             store.conversation().composer_attachment_slots().set(slots);
-            store.conversation().composer_attachments().set(attachments);
+            self.set_active_draft_attachments(window_id, cx, attachments);
             self.persist_drafts_sync();
             cx.flush_reactive()?;
         }
@@ -2510,13 +2582,12 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         rel_path: &str,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
+        let Some(store) = self.live_store(window_id, cx) else {
             return Ok(());
         };
-        let store = session.store;
         let draft = store.conversation().draft_prompt().get_untracked();
         let updated = apply_mention_selection(&draft, rel_path);
-        store.conversation().draft_prompt().set(updated);
+        self.set_active_draft_prompt(window_id, cx, updated);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -2648,7 +2719,7 @@ impl LiliaDesktopApp {
             return Ok(true);
         }
 
-        store.conversation().draft_prompt().set(String::new());
+        self.set_active_draft_prompt(window_id, cx, String::new());
 
         match parsed {
             ParsedSlashCommand::Clear => {
@@ -2864,7 +2935,7 @@ impl LiliaDesktopApp {
                 if let Some(ctx) = context {
                     self.start_async_submit_prompt(window_id, cx, ctx, Some(prompt), false)?;
                 } else {
-                    store.conversation().draft_prompt().set(prompt);
+                    self.set_active_draft_prompt(window_id, cx, prompt);
                     self.show_toast(store, "info", format!("已载入技能 `{name}`"));
                     cx.flush_reactive()?;
                     self.sync_window_toast(window_id, cx)?;
@@ -2902,7 +2973,7 @@ impl LiliaDesktopApp {
                 if let Some(ctx) = context {
                     self.start_async_submit_prompt(window_id, cx, ctx, Some(prompt), false)?;
                 } else {
-                    store.conversation().draft_prompt().set(prompt);
+                    self.set_active_draft_prompt(window_id, cx, prompt);
                     self.show_toast(store, "info", format!("已载入 MCP 提示 `{server}:{name}`"));
                     cx.flush_reactive()?;
                     self.sync_window_toast(window_id, cx)?;
@@ -3850,7 +3921,7 @@ impl LiliaDesktopApp {
         } else {
             format!("{existing}\n\n{quoted}\n\n")
         };
-        store.conversation().draft_prompt().set(next);
+        self.set_active_draft_prompt(window_id, cx, next);
         self.show_toast(store, "info", "已引用到输入框");
         cx.flush_reactive()?;
         self.sync_window_toast(window_id, cx)?;
@@ -4144,10 +4215,11 @@ impl LiliaDesktopApp {
         let guard = self.harness_read();
         let projects = guard.list_projects()?;
         let tasks = guard.list_tasks()?;
-        let preferred_project = (!self.layout_prefs.active_project_id.is_empty())
-            .then_some(self.layout_prefs.active_project_id.as_str());
-        let preferred_task = (!self.layout_prefs.active_task_id.is_empty())
-            .then_some(self.layout_prefs.active_task_id.as_str());
+        let layout_prefs = self.persistence.layout_prefs();
+        let preferred_project = (!layout_prefs.active_project_id.is_empty())
+            .then_some(layout_prefs.active_project_id.as_str());
+        let preferred_task = (!layout_prefs.active_task_id.is_empty())
+            .then_some(layout_prefs.active_task_id.as_str());
         let ResolvedSelection {
             project_id: active_project_id,
             task_id: active_task_id,
@@ -4176,13 +4248,13 @@ impl LiliaDesktopApp {
         initial.shell.theme_name = appearance_name(self.appearance).to_owned();
         initial.shell.theme_preference = self.theme_preference.as_str().to_owned();
         initial.shell.appearance_settings = self.appearance_settings;
-        initial.shell.sidebar_visible = self.layout_prefs.sidebar_visible;
-        initial.shell.inspector_visible = self.layout_prefs.inspector_visible;
-        initial.shell.diff_split_layout = self.layout_prefs.diff_split_layout;
-        if let Some(panel) = parse_right_panel(&self.layout_prefs.active_right_panel) {
+        initial.shell.sidebar_visible = layout_prefs.sidebar_visible;
+        initial.shell.inspector_visible = layout_prefs.inspector_visible;
+        initial.shell.diff_split_layout = layout_prefs.diff_split_layout;
+        if let Some(panel) = parse_right_panel(&layout_prefs.active_right_panel) {
             initial.shell.active_right_panel = panel;
         }
-        if let Some(width_px) = self.layout_prefs.inspector_width_px {
+        if let Some(width_px) = layout_prefs.inspector_width_px {
             let clamped = (width_px as f32)
                 .clamp(INSPECTOR_MIN_WIDTH_PX, INSPECTOR_MAX_WIDTH_PX)
                 .round() as u32;
@@ -4208,7 +4280,7 @@ impl LiliaDesktopApp {
                 initial.tools.right_terminal_dock_open = true;
             }
         }
-        if let Some(width_px) = self.layout_prefs.sidebar_width_px {
+        if let Some(width_px) = layout_prefs.sidebar_width_px {
             let clamped = (width_px as f32)
                 .clamp(
                     crate::view::SIDEBAR_MIN_WIDTH_PX,
@@ -4218,13 +4290,12 @@ impl LiliaDesktopApp {
             initial.shell.sidebar_width_px = clamped;
             initial.shell.sidebar_user_resized = true;
         }
-        if let Some(height_px) = self.layout_prefs.right_terminal_dock_height_px {
+        if let Some(height_px) = layout_prefs.right_terminal_dock_height_px {
             initial.tools.right_terminal_dock_height_px =
                 (height_px as f32).clamp(140.0, 520.0).round() as u32;
         }
-        if !self.layout_prefs.collapsed_project_ids.is_empty() {
-            initial.shell.collapsed_project_ids = self
-                .layout_prefs
+        if !layout_prefs.collapsed_project_ids.is_empty() {
+            initial.shell.collapsed_project_ids = layout_prefs
                 .collapsed_project_ids
                 .iter()
                 .filter(|id| projects.iter().any(|p| p.id.as_str() == id.as_str()))
@@ -4264,23 +4335,23 @@ impl LiliaDesktopApp {
         }
         initial.shell.global_pending_interactions =
             collect_global_pending_interactions(&guard, &tasks);
-        initial.shell.task_sort_mode = if self.layout_prefs.task_sort_mode == "title" {
+        initial.shell.task_sort_mode = if layout_prefs.task_sort_mode == "title" {
             String::from("title")
         } else {
             String::from("recent")
         };
-        initial.shell.close_to_tray = self.layout_prefs.close_to_tray;
+        initial.shell.close_to_tray = layout_prefs.close_to_tray;
         let draft_key = if active_task_id.is_empty() {
             super::NEW_TASK_DRAFT_KEY
         } else {
             active_task_id.as_str()
         };
-        if let Some((draft, atts)) = self.task_drafts.get(draft_key) {
+        if let Some((draft, atts)) = self.persistence.task_draft(draft_key) {
             initial.conversation.draft_prompt = draft.clone();
             initial.conversation.composer_attachments = atts.clone();
         }
         if !active_task_id.is_empty()
-            && let Some(queue) = self.queued_prompts.get(&active_task_id)
+            && let Some(queue) = self.persistence.queued_prompts().get(&active_task_id)
         {
             initial.conversation.queued_prompts = queue.clone();
         }
@@ -4488,7 +4559,7 @@ impl LiliaDesktopApp {
         let mode = guard.active_mode();
         let mode_str = mode.as_str().to_owned();
         if store.conversation().active_mode().get_untracked() != mode_str {
-            store.conversation().active_mode().set(mode_str);
+            store.conversation().active_mode().set(mode_str.clone());
         }
         let (
             plan_enabled,
@@ -4549,6 +4620,11 @@ impl LiliaDesktopApp {
             store.conversation().discovered_skills().set(skills);
         }
         drop(guard);
+        self.persistence.update_layout_prefs(
+            |prefs| prefs.active_mode = mode_str,
+            false,
+            false,
+        );
 
         let sync_seq = self.next_selection_req_seq.fetch_add(1, Ordering::AcqRel);
         self.latest_selection_req_seq
@@ -4675,22 +4751,17 @@ impl LiliaDesktopApp {
                 if let Some((orig_draft, orig_attachments)) =
                     self.pre_edit_drafts.remove(&previous_task_id)
                 {
-                    if orig_draft.is_empty() && orig_attachments.is_empty() {
-                        self.task_drafts.remove(&prev_draft_key);
-                    } else {
-                        self.task_drafts
-                            .insert(prev_draft_key, (orig_draft, orig_attachments));
-                    }
+                    self.persistence.set_task_draft(
+                        &prev_draft_key,
+                        orig_draft,
+                        orig_attachments,
+                    );
                 }
             } else {
                 let prev_draft = store.conversation().draft_prompt().get_untracked();
                 let prev_attachments = store.conversation().composer_attachments().get_untracked();
-                if prev_draft.is_empty() && prev_attachments.is_empty() {
-                    self.task_drafts.remove(&prev_draft_key);
-                } else {
-                    self.task_drafts
-                        .insert(prev_draft_key, (prev_draft, prev_attachments));
-                }
+                self.persistence
+                    .set_task_draft(&prev_draft_key, prev_draft, prev_attachments);
             }
             let next_draft_key = if active_task_id.is_empty() {
                 super::NEW_TASK_DRAFT_KEY
@@ -4698,8 +4769,8 @@ impl LiliaDesktopApp {
                 active_task_id
             };
             let (next_draft, next_attachments) = self
-                .task_drafts
-                .get(next_draft_key)
+                .persistence
+                .task_draft(next_draft_key)
                 .cloned()
                 .unwrap_or_default();
             if store.conversation().draft_prompt().get_untracked() != next_draft {
@@ -4939,7 +5010,10 @@ impl LiliaDesktopApp {
             .map(|t| t.id.as_str().to_owned())
             .collect();
         if store.shell().pinned_task_ids().get_untracked() != next_pinned_tasks {
-            store.shell().pinned_task_ids().set(next_pinned_tasks);
+            store
+                .shell()
+                .pinned_task_ids()
+                .set(next_pinned_tasks.clone());
         }
         let next_archived_tasks: Vec<String> = tasks
             .iter()
@@ -4947,8 +5021,21 @@ impl LiliaDesktopApp {
             .map(|t| t.id.as_str().to_owned())
             .collect();
         if store.shell().archived_task_ids().get_untracked() != next_archived_tasks {
-            store.shell().archived_task_ids().set(next_archived_tasks);
+            store
+                .shell()
+                .archived_task_ids()
+                .set(next_archived_tasks.clone());
         }
+        self.persistence.update_layout_prefs(
+            |prefs| {
+                prefs.active_project_id = active_project_id.to_owned();
+                prefs.active_task_id = active_task_id.to_owned();
+                prefs.pinned_task_ids = next_pinned_tasks;
+                prefs.archived_task_ids = next_archived_tasks;
+            },
+            false,
+            false,
+        );
         if task_switched {
             self.persist_drafts_sync();
         }
@@ -6411,7 +6498,7 @@ impl LiliaDesktopApp {
             };
             self.prompt_history_cursor = Some(next_idx);
             let next_text = self.prompt_history[next_idx].clone();
-            store.conversation().draft_prompt().set(next_text);
+            self.set_active_draft_prompt(window_id, cx, next_text);
             cx.flush_reactive()?;
             Ok(true)
         } else {
@@ -6422,11 +6509,11 @@ impl LiliaDesktopApp {
                 let next_idx = idx + 1;
                 self.prompt_history_cursor = Some(next_idx);
                 let next_text = self.prompt_history[next_idx].clone();
-                store.conversation().draft_prompt().set(next_text);
+                self.set_active_draft_prompt(window_id, cx, next_text);
             } else {
                 self.prompt_history_cursor = None;
                 let restored = std::mem::take(&mut self.prompt_history_stash);
-                store.conversation().draft_prompt().set(restored);
+                self.set_active_draft_prompt(window_id, cx, restored);
             }
             cx.flush_reactive()?;
             Ok(true)

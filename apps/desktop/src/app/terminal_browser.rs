@@ -2541,14 +2541,18 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
+        let Some(store) = self.live_store(window_id, cx) else {
             return Ok(());
         };
-        let store = session.store;
         let next = !self.harness_read().browser_is_allow_localhost();
         let actual = self.harness_read().browser_set_allow_localhost(next);
+        let async_write = self.dispatch_context_for(window_id, None).is_some();
+        self.persistence.update_layout_prefs(
+            |prefs| prefs.browser_allow_localhost = actual,
+            true,
+            async_write,
+        );
         store.tools().browser_allow_localhost().set(actual);
-        self.persist_workspace_layout_prefs(window_id);
         let msg = if actual {
             "已允许内置浏览器访问 localhost / 127.0.0.1"
         } else {

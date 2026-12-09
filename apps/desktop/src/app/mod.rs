@@ -1,5 +1,6 @@
 mod coding;
 mod file_dialog;
+mod persistence;
 mod settings;
 mod terminal_browser;
 pub mod tray;
@@ -227,8 +228,6 @@ pub struct LiliaDesktopApp {
     next_selection_req_seq: AtomicU64,
     latest_selection_req_seq: AtomicU64,
     next_markdown_texture_seq: AtomicU64,
-    task_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
-    queued_prompts: HashMap<String, Vec<crate::store::QueuedPromptItem>>,
     steer_queued_task_ids: HashSet<String>,
     next_queued_prompt_seq: AtomicU64,
     prompt_history: Vec<String>,
@@ -250,7 +249,7 @@ pub struct LiliaDesktopApp {
     system_appearance: Option<SystemAppearance>,
     appearance: ThemeAppearance,
     appearance_settings: AppearanceSettings,
-    layout_prefs: WorkspaceLayoutPrefs,
+    persistence: persistence::AppPersistence,
     viewport_width_px: f32,
     window_size: (f32, f32),
     pub(super) window_scale_factor: f64,
@@ -386,6 +385,7 @@ impl LiliaDesktopApp {
             None
         };
         harness.browser_set_allow_localhost(layout_prefs.browser_allow_localhost);
+        let persistence = persistence::AppPersistence::new(home, layout_prefs, persisted_drafts);
         let harness = Arc::new(RwLock::new(harness));
         let cleanup_harness = Arc::clone(&harness);
         let attachment_cleanup_handle = std::thread::Builder::new()
@@ -422,8 +422,6 @@ impl LiliaDesktopApp {
             next_selection_req_seq: AtomicU64::new(1),
             latest_selection_req_seq: AtomicU64::new(0),
             next_markdown_texture_seq: AtomicU64::new(1),
-            task_drafts: persisted_drafts.task_drafts,
-            queued_prompts: persisted_drafts.queued_prompts,
             steer_queued_task_ids: HashSet::new(),
             next_queued_prompt_seq: AtomicU64::new(max_queue_seq + 1),
             prompt_history: Vec::new(),
@@ -445,7 +443,7 @@ impl LiliaDesktopApp {
             system_appearance: None,
             appearance,
             appearance_settings,
-            layout_prefs,
+            persistence,
             viewport_width_px: DEFAULT_WINDOW_WIDTH,
             window_size: (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
             window_scale_factor: 1.0,
@@ -698,6 +696,104 @@ impl LiliaDesktopApp {
         self.windows.get(&window_id)
     }
 
+    pub(crate) fn live_session(
+        &self,
+        window_id: WindowId,
+        _cx: &AppContext,
+    ) -> Option<&WindowSession> {
+        self.windows.get(&window_id)
+    }
+
+    pub(crate) fn live_store(
+        &self,
+        window_id: WindowId,
+        cx: &AppContext,
+    ) -> Option<Store<WorkbenchStore>> {
+        self.live_session(window_id, cx).map(|session| session.store)
+    }
+
+    pub(super) fn active_draft_key(&self) -> &str {
+        let active_task = &self.persistence.layout_prefs().active_task_id;
+        if active_task.is_empty() {
+            NEW_TASK_DRAFT_KEY
+        } else {
+            active_task.as_str()
+        }
+    }
+
+    pub(super) fn is_editing_active_user_turn(&self) -> bool {
+        let active_task = &self.persistence.layout_prefs().active_task_id;
+        !active_task.is_empty() && self.pre_edit_drafts.contains_key(active_task)
+    }
+
+    pub(super) fn set_active_draft_prompt(
+        &mut self,
+        window_id: WindowId,
+        cx: &AppContext,
+        prompt: String,
+    ) {
+        if let Some(store) = self.live_store(window_id, cx)
+            && store.conversation().draft_prompt().get_untracked() != prompt
+        {
+            store.conversation().draft_prompt().set(prompt.clone());
+        }
+        if !self.is_editing_active_user_turn() {
+            let key = self.active_draft_key().to_owned();
+            self.persistence.set_task_draft_prompt(&key, prompt);
+        }
+    }
+
+    pub(super) fn set_active_draft_attachments(
+        &mut self,
+        window_id: WindowId,
+        cx: &AppContext,
+        attachments: Vec<ComposerAttachmentRow>,
+    ) {
+        if let Some(store) = self.live_store(window_id, cx)
+            && store.conversation().composer_attachments().get_untracked() != attachments
+        {
+            store
+                .conversation()
+                .composer_attachments()
+                .set(attachments.clone());
+        }
+        if !self.is_editing_active_user_turn() {
+            let key = self.active_draft_key().to_owned();
+            self.persistence.set_task_draft_attachments(&key, attachments);
+        }
+    }
+
+    pub(super) fn clear_active_draft(&mut self, window_id: WindowId, cx: &AppContext) {
+        if let Some(store) = self.live_store(window_id, cx) {
+            if !store.conversation().draft_prompt().get_untracked().is_empty() {
+                store.conversation().draft_prompt().set(String::new());
+            }
+            if !store
+                .conversation()
+                .composer_attachments()
+                .get_untracked()
+                .is_empty()
+            {
+                store.conversation().composer_attachments().set(Vec::new());
+            }
+            if !store
+                .conversation()
+                .composer_attachment_slots()
+                .get_untracked()
+                .is_empty()
+            {
+                store
+                    .conversation()
+                    .composer_attachment_slots()
+                    .set(std::collections::BTreeMap::new());
+            }
+        }
+        if !self.is_editing_active_user_turn() {
+            let key = self.active_draft_key().to_owned();
+            self.persistence.remove_task_draft(&key);
+        }
+    }
+
     pub fn mount_window(
         &mut self,
         window_id: WindowId,
@@ -716,6 +812,9 @@ impl LiliaDesktopApp {
     ) -> Result<(), DesktopError> {
         install_theme_definition(cx, &self.theme_definition())?;
         let initial_state = self.build_initial_store_inner(defer_heavy_io)?;
+        let browser_allow_localhost = self.harness_read().browser_is_allow_localhost();
+        self.persistence
+            .sync_initial_layout_prefs(&initial_state, browser_allow_localhost);
         if !initial_state.shell.active_task_id.is_empty()
             && let Ok(parsed_task) = lilia_harness::TaskId::new(&initial_state.shell.active_task_id)
         {
@@ -1040,7 +1139,6 @@ impl LiliaDesktopApp {
             }
             PendingConfirmAction::ConfirmCloseWindow(target_id) => {
                 self.confirm_close_bypass = true;
-                self.persist_workspace_layout_prefs_sync(window_id);
                 cx.flush_reactive()?;
                 return Ok(vec![WindowCommand::Close(target_id)]);
             }
@@ -1093,17 +1191,18 @@ impl LiliaDesktopApp {
         Ok(Vec::new())
     }
 
-    pub(super) fn window_has_active_work(&self, id: WindowId) -> bool {
-        self.windows.get(&id).is_some_and(|session| {
-            !session
-                .store
+    pub(super) fn window_has_active_work(&self, id: WindowId, cx: Option<&AppContext>) -> bool {
+        let Some(cx) = cx else {
+            return false;
+        };
+        self.live_store(id, cx).is_some_and(|store| {
+            !store
                 .conversation()
                 .generating_task_ids()
                 .get_untracked()
                 .is_empty()
-                || session.store.tools().selected_file_dirty().get_untracked()
-                || session
-                    .store
+                || store.tools().selected_file_dirty().get_untracked()
+                || store
                     .tools()
                     .open_files()
                     .get_untracked()
@@ -1124,11 +1223,7 @@ impl LiliaDesktopApp {
                 ..RuntimeProgramUpdate::default()
             };
         }
-        let close_to_tray = self
-            .windows
-            .get(&id)
-            .is_some_and(|session| session.store.shell().close_to_tray().get_untracked())
-            || self.layout_prefs.close_to_tray;
+        let close_to_tray = self.persistence.layout_prefs().close_to_tray;
         let tray_native = self.is_tray_native_active();
         let has_remote_bridge = self
             .remote_bridge
@@ -1167,7 +1262,7 @@ impl LiliaDesktopApp {
                 ..RuntimeProgramUpdate::default()
             };
         }
-        let has_active_work = self.window_has_active_work(id);
+        let has_active_work = self.window_has_active_work(id, cx.as_deref());
         if has_active_work
             && let Some(cx) = cx
             && self
@@ -1213,30 +1308,8 @@ impl LiliaDesktopApp {
         self.prompt_history_stash.clear();
     }
 
-    pub(super) fn persist_drafts_sync(&self) {
-        let mut drafts = self.task_drafts.clone();
-        if let Some(session) = self.windows.get(&WindowId::PRIMARY) {
-            let store = session.store;
-            let active_task = store.shell().active_task_id().get_untracked();
-            let draft_key = if active_task.is_empty() {
-                NEW_TASK_DRAFT_KEY.to_owned()
-            } else {
-                active_task
-            };
-            let draft = store.conversation().draft_prompt().get_untracked();
-            let atts = store.conversation().composer_attachments().get_untracked();
-            if draft.is_empty() && atts.is_empty() {
-                drafts.remove(&draft_key);
-            } else {
-                drafts.insert(draft_key, (draft, atts));
-            }
-        }
-        let state = PersistedDraftsState {
-            task_drafts: drafts,
-            queued_prompts: self.queued_prompts.clone(),
-        };
-        let home = self.harness_read().paths().home().to_path_buf();
-        let _ = write_drafts_to_home(&home, &state);
+    pub(crate) fn persist_drafts_sync(&mut self) {
+        self.persistence.flush_drafts_sync();
     }
 
     #[cfg(test)]
@@ -1705,8 +1778,12 @@ impl ApplicationState for LiliaDesktopApp {
     }
 
     fn window_closed(&mut self, id: WindowId) {
-        self.persist_workspace_layout_prefs_sync(id);
-        self.persist_drafts_sync();
+        self.windows.remove(&id);
+        self.host_textures.remove(&id);
+        self.forget_browser_texture_window(id);
+        #[cfg(debug_assertions)]
+        self.fail_pending_frame_probes_for_window(id);
+        self.persistence.flush_all_sync();
         if id == WindowId::PRIMARY {
             lilia_platform::launcher::set_launch_request_callback(None);
             lilia_platform::register_notification_activation_callback(None);
@@ -1732,11 +1809,6 @@ impl ApplicationState for LiliaDesktopApp {
             self.shutdown_tray_and_keep_awake();
             lilia_platform::cleanup_desktop_notifications();
         }
-        self.windows.remove(&id);
-        self.host_textures.remove(&id);
-        self.forget_browser_texture_window(id);
-        #[cfg(debug_assertions)]
-        self.fail_pending_frame_probes_for_window(id);
     }
 
     fn theme(&self) -> Arc<CompiledTheme> {
@@ -1856,14 +1928,8 @@ impl ApplicationState for LiliaDesktopApp {
             && *win_id == WindowId::PRIMARY
         {
             self.window_focused = *focused;
-            if *focused && let Some(session) = self.windows.get(win_id) {
-                let store = session.store;
-                let active_tab = store.shell().active_tab().get_untracked();
-                let files_visible = !active_tab.is_full_page()
-                    && is_dock_pane_open_untracked(store, WorkbenchTab::Files);
-                if files_visible {
-                    context.dispatch(CodingMsg::RefreshWorkspaceFiles.into());
-                }
+            if *focused {
+                context.dispatch(ShellMsg::WindowFocusChanged(true).into());
             }
         }
         if let WindowEvent::VisibilityChanged { id: win_id, hidden } = event
@@ -2020,12 +2086,11 @@ impl ApplicationState for LiliaDesktopApp {
             }
             InputPayload::Pointer(pointer) => {
                 if matches!(pointer.phase, PointerPhase::Move | PointerPhase::Up)
-                    && let Some(session) = self.windows.get(&id)
+                    && let Some(session) = self.live_session(id, cx)
                 {
                     let store = session.store;
                     let shell_entity = session.shell;
-                    let shell_store = store.shell();
-                    let sidebar_visible = shell_store.sidebar_visible().get_untracked();
+                    let sidebar_visible = store.shell().sidebar_visible().get_untracked();
                     let mut sidebar_changed = false;
 
                     if sidebar_visible
@@ -2039,9 +2104,10 @@ impl ApplicationState for LiliaDesktopApp {
                                 crate::view::SIDEBAR_MAX_WIDTH_PX,
                             )
                             .round() as u32;
-                        if width > 0 && shell_store.sidebar_width_px().get_untracked() != width {
-                            shell_store.sidebar_width_px().set(width);
-                            shell_store.sidebar_user_resized().set(true);
+                        if width > 0
+                            && self.persistence.layout_prefs().sidebar_width_px != Some(width)
+                        {
+                            self.set_sidebar_width_px(id, cx, width, false);
                             sidebar_changed = true;
                         }
                     }
@@ -2230,12 +2296,13 @@ impl ApplicationState for LiliaDesktopApp {
         {
             self.timestamp_refresh_at = Some(now + Duration::from_secs(30));
             let now_ms = current_unix_ms();
-            if let Some(session) = self.windows.get(&WindowId::PRIMARY) {
-                session.store.shell().now_unix_ms().set(now_ms);
-                if let Some(window) = windows.get_mut(&WindowId::PRIMARY) {
-                    let _ = window.document.context_mut().flush_reactive();
+            if let Some(window) = windows.get_mut(&WindowId::PRIMARY) {
+                let cx = window.document.context_mut();
+                if let Some(store) = self.live_store(WindowId::PRIMARY, cx) {
+                    store.shell().now_unix_ms().set(now_ms);
+                    let _ = cx.flush_reactive();
+                    needs_redraw = true;
                 }
-                needs_redraw = true;
             }
         }
         if let Some((_, _, deadline)) = &self.pending_sidebar_search
@@ -2267,15 +2334,21 @@ impl ApplicationState for LiliaDesktopApp {
             let _ = win_id;
         }
         if self.browser_poll_at.is_some_and(|deadline| now >= deadline) {
-            if self.is_browser_panel_visible(WindowId::PRIMARY)
-                && self.windows.get(&WindowId::PRIMARY).is_some_and(|s| {
-                    !s.store
-                        .tools()
-                        .active_browser_tab_key()
-                        .get_untracked()
-                        .is_empty()
+            let browser_active = windows
+                .get(&WindowId::PRIMARY)
+                .and_then(|window| {
+                    let cx = window.document.context();
+                    self.live_store(WindowId::PRIMARY, cx)
                 })
-            {
+                .is_some_and(|store| {
+                    self.is_browser_panel_visible(WindowId::PRIMARY)
+                        && !store
+                            .tools()
+                            .active_browser_tab_key()
+                            .get_untracked()
+                            .is_empty()
+                });
+            if browser_active {
                 self.trigger_browser_dirty_capture(WindowId::PRIMARY, context);
                 self.browser_poll_at = Some(now + Duration::from_millis(50));
             } else {

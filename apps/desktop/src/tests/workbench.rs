@@ -8352,14 +8352,17 @@ fn wave2_drafts_and_queued_prompts_persist_and_cleanup_orphaned_attachments() {
         };
         app.enqueue_active_composer_prompt(WindowId::PRIMARY, document.context_mut())
             .expect("enqueue active composer prompt");
-        {
-            let session = app.window_session(WindowId::PRIMARY).expect("session");
-            session
-                .store
-                .conversation()
-                .draft_prompt()
-                .set(String::from("persisted draft body"));
-        }
+        app.process_desktop_message(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            None,
+            crate::messages::DesktopMessage::from(
+                crate::messages::ConversationMsg::DraftPromptChanged(String::from(
+                    "persisted draft body",
+                )),
+            ),
+        )
+        .expect("update draft prompt");
         app.persist_drafts_sync();
         tid
     };
@@ -10404,9 +10407,7 @@ fn p1_7_browser_allow_localhost_persists_across_restart() {
             .expect("session")
             .store;
         assert!(store.tools().browser_allow_localhost().get_untracked());
-        let prefs = app
-            .snapshot_workspace_layout_prefs(WindowId::PRIMARY)
-            .expect("snapshot prefs");
+        let prefs = app.workspace_layout_prefs();
         assert!(prefs.browser_allow_localhost);
         crate::app::write_workspace_layout_prefs_to_home(home.path(), &prefs)
             .expect("persist prefs");
@@ -10769,9 +10770,8 @@ fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_
         ),
     )
     .expect("toggle terminal dock");
-    store.tools().right_terminal_dock_height_px().set(380);
-    store.shell().sidebar_width_px().set(290);
-    store.shell().sidebar_user_resized().set(true);
+    app.set_right_terminal_dock_height_px(WindowId::PRIMARY, document.context(), 380);
+    app.set_sidebar_width_px(WindowId::PRIMARY, document.context(), 290, false);
     let mut shaper = NanaTextShaper::default();
     document.context_mut().flush_reactive().expect("flush");
     document
@@ -10896,7 +10896,7 @@ fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_
     );
 
     // Layout prefs persistence & restore across reopen
-    app.persist_workspace_layout_prefs_sync(WindowId::PRIMARY);
+    app.flush_workspace_layout_prefs_sync();
     let saved = crate::app::read_workspace_layout_prefs_from_home(home.path());
     assert_eq!(saved.right_terminal_dock_height_px, Some(380));
     assert_eq!(saved.sidebar_width_px, Some(290));
@@ -11758,5 +11758,342 @@ fn danger_error_toast_splits_code_and_wraps_long_message() {
         long_box.height <= 360.0,
         "wrapped toast must fit within TOAST_MAX_HEIGHT: {}",
         long_box.height
+    );
+}
+
+struct CloseLifecycleTestApp {
+    home: tempfile::TempDir,
+    inner: LiliaDesktopApp,
+}
+
+impl nana_ui::ApplicationState for CloseLifecycleTestApp {
+    type Message = crate::view::DesktopMessage;
+    type Error = crate::app::DesktopError;
+
+    fn initialize(
+        _context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> Result<Self, Self::Error> {
+        let home = tempfile::tempdir().expect("isolated temp home");
+        let runtime =
+            LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard)?;
+        let inner = LiliaDesktopApp::from_harness(runtime)?;
+        Ok(Self { home, inner })
+    }
+
+    fn window_closed(&mut self, id: WindowId) {
+        self.inner.window_closed(id);
+    }
+
+    fn theme(&self) -> std::sync::Arc<nana_ui::theme::CompiledTheme> {
+        self.inner.theme()
+    }
+
+    fn build(
+        &mut self,
+        window: &mut nana_ui::ApplicationWindow,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> Result<(), Self::Error> {
+        self.inner.build(window, context)
+    }
+
+    fn window_event(
+        &mut self,
+        event: &nana_ui_platform::WindowEvent,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> nana_ui::RuntimeProgramUpdate {
+        self.inner.window_event(event, context)
+    }
+
+    fn input_event(
+        &mut self,
+        id: WindowId,
+        input: nana_ui::RoutedInput<'_>,
+        windows: &mut std::collections::HashMap<WindowId, nana_ui::ApplicationWindow>,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> Result<nana_ui::RuntimeProgramUpdate, nana_ui::runtime::FrameworkError> {
+        self.inner.input_event(id, input, windows, context)
+    }
+
+    fn next_wakeup(&self) -> Option<std::time::Instant> {
+        self.inner.next_wakeup()
+    }
+
+    fn wake(
+        &mut self,
+        now: std::time::Instant,
+        windows: &mut std::collections::HashMap<WindowId, nana_ui::ApplicationWindow>,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> nana_ui::RuntimeProgramUpdate {
+        self.inner.wake(now, windows, context)
+    }
+
+    fn close_requested(
+        &mut self,
+        id: WindowId,
+        windows: &mut std::collections::HashMap<WindowId, nana_ui::ApplicationWindow>,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> nana_ui::RuntimeProgramUpdate {
+        self.inner.close_requested(id, windows, context)
+    }
+
+    fn update(
+        &mut self,
+        message: Self::Message,
+        windows: &mut std::collections::HashMap<WindowId, nana_ui::ApplicationWindow>,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> nana_ui::RuntimeProgramUpdate {
+        self.inner.update(message, windows, context)
+    }
+}
+
+#[test]
+fn closing_primary_window_via_runtime_application_persists_layout_and_drafts_without_disposed_signal_panic()
+{
+    use nana_ui::headless::{HeadlessOptions, HeadlessRuntime, headless_geometry};
+    use nana_ui_devtools::offscreen::{OffscreenSnapshots, gpu_probe};
+    use nana_ui_platform::WindowEvent;
+    use std::time::Duration;
+
+    use crate::messages::{ConversationMsg, ShellMsg};
+
+    let probe = gpu_probe();
+    assert!(
+        probe.available,
+        "offscreen GPU adapter unavailable: {}",
+        probe.reason.as_deref().unwrap_or("unknown reason")
+    );
+    let snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots");
+    let mut rt = HeadlessRuntime::<nana_ui::RuntimeApplication<CloseLifecycleTestApp>>::new(
+        snapshots.gpu,
+        nana_ui::WindowDescriptor::new("LiliaCode"),
+        headless_geometry((1280.0, 800.0), 1.0),
+        HeadlessOptions::default(),
+    )
+    .expect("create headless runtime");
+    rt.turn_until_quiescent(Duration::from_millis(16), 8);
+
+    let home_path = rt.program().state.home.path().to_path_buf();
+    assert!(
+        rt.program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .is_some()
+    );
+
+    // Mutate layout preferences and simulate an uncommitted mid-drag sidebar resize.
+    rt.update(ShellMsg::ToggleSidebar.into());
+    rt.update(ShellMsg::ToggleDiffLayout.into());
+    {
+        let program = rt.program_mut();
+        let window = program
+            .windows
+            .get(&WindowId::PRIMARY)
+            .expect("primary application window");
+        program.state.inner.set_sidebar_width_px(
+            WindowId::PRIMARY,
+            window.document.context(),
+            312,
+            false,
+        );
+    }
+
+    // Type a composer draft and close immediately before the 800ms debounce timer fires.
+    rt.update(
+        ConversationMsg::DraftPromptChanged(String::from("unsaved before immediate close")).into(),
+    );
+
+    rt.window_event(WindowEvent::CloseRequested {
+        id: WindowId::PRIMARY,
+    });
+
+    assert!(rt.window(WindowId::PRIMARY).is_none());
+    assert!(
+        rt.program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .is_none()
+    );
+
+    let saved_prefs = crate::app::read_workspace_layout_prefs_from_home(&home_path);
+    assert!(!saved_prefs.sidebar_visible);
+    assert!(saved_prefs.diff_split_layout);
+    assert_eq!(saved_prefs.sidebar_width_px, Some(312));
+
+    let saved_drafts = crate::app::read_drafts_from_home(&home_path);
+    assert!(
+        saved_drafts
+            .task_drafts
+            .values()
+            .any(|(text, _)| text == "unsaved before immediate close"),
+        "expected unsent draft to be flushed on window close, got {:?}",
+        saved_drafts.task_drafts
+    );
+
+    // Reopening from the same home must restore both layout preferences and the unsent draft.
+    let runtime2 =
+        LiliaHarnessRuntime::open_in_dir(&home_path, LiliaMode::Standard).expect("reopen");
+    let mut app2 = LiliaDesktopApp::from_harness(runtime2).expect("app2");
+    let doc2_id = DocumentId::new(9801).expect("doc2 id");
+    let mut document2 = RuntimeDocument::new(doc2_id);
+    app2.mount_window(WindowId::PRIMARY, document2.context_mut(), doc2_id)
+        .expect("mount2");
+    let store2 = app2
+        .window_session(WindowId::PRIMARY)
+        .expect("session2")
+        .store;
+    assert!(!store2.shell().sidebar_visible().get_untracked());
+    assert!(store2.shell().diff_split_layout().get_untracked());
+    assert_eq!(store2.shell().sidebar_width_px().get_untracked(), 312);
+    assert_eq!(
+        store2.conversation().draft_prompt().get_untracked(),
+        "unsaved before immediate close"
+    );
+}
+
+#[test]
+fn tray_quit_and_confirm_close_persist_layout_and_drafts_on_window_closed() {
+    use nana_ui::headless::{HeadlessOptions, HeadlessRuntime, headless_geometry};
+    use nana_ui_devtools::offscreen::{OffscreenSnapshots, gpu_probe};
+    use nana_ui_platform::WindowEvent;
+    use nana_ui_platform::host::WindowCommand;
+    use std::time::Duration;
+
+    use crate::app::tray::TrayEvent;
+    use crate::messages::{ConversationMsg, ShellMsg};
+
+    let probe = gpu_probe();
+    assert!(
+        probe.available,
+        "offscreen GPU adapter unavailable: {}",
+        probe.reason.as_deref().unwrap_or("unknown reason")
+    );
+
+    // 1) Idle TrayEvent::Quit closes the window and persists dirty domain state in window_closed.
+    let snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots");
+    let mut rt1 = HeadlessRuntime::<nana_ui::RuntimeApplication<CloseLifecycleTestApp>>::new(
+        snapshots.gpu.clone(),
+        nana_ui::WindowDescriptor::new("LiliaCode"),
+        headless_geometry((1280.0, 800.0), 1.0),
+        HeadlessOptions::default(),
+    )
+    .expect("create headless runtime 1");
+    rt1.turn_until_quiescent(Duration::from_millis(16), 8);
+    let home1 = rt1.program().state.home.path().to_path_buf();
+
+    rt1.update(
+        ConversationMsg::DraftPromptChanged(String::from("draft via tray quit")).into(),
+    );
+    let tray_cmds = {
+        let program = rt1.program_mut();
+        let window = program
+            .windows
+            .get_mut(&WindowId::PRIMARY)
+            .expect("primary window 1");
+        let cx = window.document.context_mut();
+        program.state.inner.set_sidebar_width_px(
+            WindowId::PRIMARY,
+            cx,
+            276,
+            false,
+        );
+        program
+            .state
+            .inner
+            .handle_tray_event(WindowId::PRIMARY, cx, TrayEvent::Quit)
+            .expect("handle tray quit")
+    };
+    assert_eq!(tray_cmds, vec![WindowCommand::Close(WindowId::PRIMARY)]);
+    rt1.apply_update(nana_ui::RuntimeProgramUpdate {
+        window_commands: tray_cmds,
+        ..nana_ui::RuntimeProgramUpdate::default()
+    });
+    assert!(rt1.window(WindowId::PRIMARY).is_none());
+    let prefs1 = crate::app::read_workspace_layout_prefs_from_home(&home1);
+    assert_eq!(prefs1.sidebar_width_px, Some(276));
+    let drafts1 = crate::app::read_drafts_from_home(&home1);
+    assert!(
+        drafts1
+            .task_drafts
+            .values()
+            .any(|(text, _)| text == "draft via tray quit")
+    );
+
+    // 2) Active-work TrayEvent::Quit opens confirmation dialog, then ConfirmPendingAction closes
+    //    and persists dirty domain state cleanly via window_closed.
+    let mut rt2 = HeadlessRuntime::<nana_ui::RuntimeApplication<CloseLifecycleTestApp>>::new(
+        snapshots.gpu,
+        nana_ui::WindowDescriptor::new("LiliaCode"),
+        headless_geometry((1280.0, 800.0), 1.0),
+        HeadlessOptions::default(),
+    )
+    .expect("create headless runtime 2");
+    rt2.turn_until_quiescent(Duration::from_millis(16), 8);
+    let home2 = rt2.program().state.home.path().to_path_buf();
+
+    rt2.update(
+        ConversationMsg::DraftPromptChanged(String::from("draft via confirm close")).into(),
+    );
+    let ask_cmds = {
+        let program = rt2.program_mut();
+        let window = program
+            .windows
+            .get_mut(&WindowId::PRIMARY)
+            .expect("primary window 2");
+        let cx = window.document.context_mut();
+        let store = program
+            .state
+            .inner
+            .live_store(WindowId::PRIMARY, cx)
+            .expect("live store 2");
+        store
+            .conversation()
+            .generating_task_ids()
+            .set(vec![String::from("active-task")]);
+        program.state.inner.set_right_terminal_dock_height_px(
+            WindowId::PRIMARY,
+            cx,
+            410,
+        );
+        program
+            .state
+            .inner
+            .handle_tray_event(WindowId::PRIMARY, cx, TrayEvent::Quit)
+            .expect("tray quit prompts confirm")
+    };
+    assert!(
+        !ask_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, WindowCommand::Close(_)))
+    );
+    assert!(
+        rt2.program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session 2")
+            .store
+            .shell()
+            .confirm_open()
+            .get_untracked()
+    );
+
+    rt2.update(ShellMsg::ConfirmPendingAction.into());
+    // ConfirmCloseWindow returns Close -> HeadlessRuntime closes window and delivers Closed -> window_closed.
+    if rt2.window(WindowId::PRIMARY).is_some() {
+        rt2.window_event(WindowEvent::CloseRequested {
+            id: WindowId::PRIMARY,
+        });
+    }
+    assert!(rt2.window(WindowId::PRIMARY).is_none());
+    let prefs2 = crate::app::read_workspace_layout_prefs_from_home(&home2);
+    assert_eq!(prefs2.right_terminal_dock_height_px, Some(410));
+    let drafts2 = crate::app::read_drafts_from_home(&home2);
+    assert!(
+        drafts2
+            .task_drafts
+            .values()
+            .any(|(text, _)| text == "draft via confirm close")
     );
 }

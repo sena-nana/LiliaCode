@@ -56,13 +56,12 @@ impl LiliaDesktopApp {
                 .paste_clipboard_attachments_with_ctx(window_id, cx, context)
                 .map(|_| ()),
             ConversationMsg::AttachmentsPrepared { rows, toast } => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    let store = session.store;
+                if let Some(store) = self.live_store(window_id, cx) {
                     if !rows.is_empty() {
                         let mut attachments =
                             store.conversation().composer_attachments().get_untracked();
                         attachments.extend(rows.iter().cloned());
-                        store.conversation().composer_attachments().set(attachments);
+                        self.set_active_draft_attachments(window_id, cx, attachments);
                         self.persist_drafts_sync();
                         self.schedule_attachment_thumbnails(window_id, context, &rows);
                     }
@@ -440,8 +439,9 @@ impl LiliaDesktopApp {
             ConversationMsg::MarkArtifactPreviewClosed => {
                 self.mark_artifact_preview_closed(window_id, cx)
             }
-            ConversationMsg::ResetPromptHistoryCursor => {
+            ConversationMsg::DraftPromptChanged(next_text) => {
                 self.prompt_history_cursor = None;
+                self.set_active_draft_prompt(window_id, cx, next_text);
                 self.draft_persist_at = Some(Instant::now() + Duration::from_millis(800));
                 Ok(())
             }
@@ -562,14 +562,13 @@ impl LiliaDesktopApp {
                 Ok(())
             }
             ConversationMsg::SkillPromptLoaded { skill_name, prompt } => {
-                let Some(session) = self.windows.get(&window_id) else {
+                let Some(store) = self.live_store(window_id, cx) else {
                     return Ok(());
                 };
                 if let Some(ctx) = context {
                     self.start_async_submit_prompt(window_id, cx, ctx, Some(prompt), false)?;
                 } else {
-                    let store = session.store;
-                    store.conversation().draft_prompt().set(prompt);
+                    self.set_active_draft_prompt(window_id, cx, prompt);
                     self.show_toast(store, "info", format!("已载入技能 `{skill_name}`"));
                     cx.flush_reactive()?;
                     self.sync_window_toast(window_id, cx)?;
@@ -673,8 +672,8 @@ impl LiliaDesktopApp {
         let _result = guard.run_task_prompt(&parsed_task, &expanded_prompt)?;
         drop(guard);
         self.record_prompt_history(&prompt);
-        store.conversation().draft_prompt().set(String::new());
-        self.task_drafts.remove(&task_id);
+        self.clear_active_draft(window_id, cx);
+        self.persistence.remove_task_draft(&task_id);
         self.persist_drafts_sync();
         self.sync_store_from_harness(
             store,
@@ -695,7 +694,8 @@ impl LiliaDesktopApp {
         let next = if active_task_id.is_empty() {
             Vec::new()
         } else {
-            self.queued_prompts
+            self.persistence
+                .queued_prompts()
                 .get(active_task_id)
                 .cloned()
                 .unwrap_or_default()
@@ -749,13 +749,13 @@ impl LiliaDesktopApp {
             prompt: raw_prompt,
             attachments,
         };
-        self.queued_prompts
+        self.persistence
+            .queued_prompts_mut()
             .entry(active_task.clone())
             .or_default()
             .push(item);
-        store.conversation().draft_prompt().set(String::new());
-        store.conversation().composer_attachments().set(Vec::new());
-        self.task_drafts.remove(&active_task);
+        self.clear_active_draft(window_id, cx);
+        self.persistence.remove_task_draft(&active_task);
         self.persist_drafts_sync();
         self.sync_active_queued_prompts_to_store(store, &active_task);
         self.show_toast(store, "info", "已加入待发送队列，当前回复完成后将自动发送");
@@ -770,21 +770,20 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         item_id: &str,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
+        let Some(store) = self.live_store(window_id, cx) else {
             return Ok(());
         };
-        let store = session.store;
         let active_task = store.shell().active_task_id().get_untracked();
         if active_task.is_empty() {
             return Ok(());
         }
-        let removed = if let Some(queue) = self.queued_prompts.get_mut(&active_task) {
+        let removed = if let Some(queue) = self.persistence.queued_prompts_mut().get_mut(&active_task) {
             let item = queue
                 .iter()
                 .position(|entry| entry.id == item_id)
                 .map(|pos| queue.remove(pos));
             if queue.is_empty() {
-                self.queued_prompts.remove(&active_task);
+                self.persistence.queued_prompts_mut().remove(&active_task);
             }
             item
         } else {
@@ -801,14 +800,11 @@ impl LiliaDesktopApp {
         } else {
             format!("{}\n\n{}", item.prompt, existing_draft)
         };
-        store.conversation().draft_prompt().set(next_draft);
+        self.set_active_draft_prompt(window_id, cx, next_draft);
         if !item.attachments.is_empty() {
             let mut next_attachments = store.conversation().composer_attachments().get_untracked();
             next_attachments.extend(item.attachments);
-            store
-                .conversation()
-                .composer_attachments()
-                .set(next_attachments);
+            self.set_active_draft_attachments(window_id, cx, next_attachments);
         }
         self.persist_drafts_sync();
         self.sync_active_queued_prompts_to_store(store, &active_task);
@@ -823,21 +819,20 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         item_id: &str,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
+        let Some(store) = self.live_store(window_id, cx) else {
             return Ok(());
         };
-        let store = session.store;
         let active_task = store.shell().active_task_id().get_untracked();
         if active_task.is_empty() {
             return Ok(());
         }
-        let removed = if let Some(queue) = self.queued_prompts.get_mut(&active_task) {
+        let removed = if let Some(queue) = self.persistence.queued_prompts_mut().get_mut(&active_task) {
             let item = queue
                 .iter()
                 .position(|entry| entry.id == item_id)
                 .map(|pos| queue.remove(pos));
             if queue.is_empty() {
-                self.queued_prompts.remove(&active_task);
+                self.persistence.queued_prompts_mut().remove(&active_task);
             }
             item
         } else {
@@ -894,7 +889,7 @@ impl LiliaDesktopApp {
         if active_task.is_empty() {
             return Ok(());
         }
-        let moved = if let Some(queue) = self.queued_prompts.get_mut(&active_task) {
+        let moved = if let Some(queue) = self.persistence.queued_prompts_mut().get_mut(&active_task) {
             if let Some(pos) = queue.iter().position(|entry| entry.id == item_id) {
                 let item = queue.remove(pos);
                 queue.insert(0, item);
@@ -919,15 +914,17 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let next_item = self
-            .queued_prompts
+            .persistence
+            .queued_prompts_mut()
             .get_mut(&active_task)
             .and_then(|queue| (!queue.is_empty()).then(|| queue.remove(0)));
         if self
-            .queued_prompts
+            .persistence
+            .queued_prompts()
             .get(&active_task)
             .is_some_and(Vec::is_empty)
         {
-            self.queued_prompts.remove(&active_task);
+            self.persistence.queued_prompts_mut().remove(&active_task);
         }
         self.persist_drafts_sync();
         self.sync_active_queued_prompts_to_store(store, &active_task);
@@ -1012,7 +1009,8 @@ impl LiliaDesktopApp {
             },
         );
         if spawn_res.is_err() {
-            self.queued_prompts
+            self.persistence
+                .queued_prompts_mut()
                 .entry(task_id.to_owned())
                 .or_default()
                 .insert(0, item);
@@ -1073,7 +1071,8 @@ impl LiliaDesktopApp {
             guard.run_task_prompt_with_parts(&parsed_task, &effective_prompt, parts)
         };
         if let Err(err) = run_res {
-            self.queued_prompts
+            self.persistence
+                .queued_prompts_mut()
                 .entry(task_id.to_owned())
                 .or_default()
                 .insert(0, item);
@@ -1698,11 +1697,8 @@ impl LiliaDesktopApp {
             .pre_edit_drafts
             .remove(&active_task)
             .unwrap_or_else(|| (String::new(), Vec::new()));
-        store.conversation().draft_prompt().set(restored_draft);
-        store
-            .conversation()
-            .composer_attachments()
-            .set(restored_attachments.clone());
+        self.set_active_draft_prompt(window_id, cx, restored_draft);
+        self.set_active_draft_attachments(window_id, cx, restored_attachments.clone());
         let ctx = self.dispatch_context_for(window_id, None);
         self.schedule_attachment_thumbnails(window_id, ctx.as_ref(), &restored_attachments);
         cx.flush_reactive()?;
@@ -2637,15 +2633,10 @@ impl LiliaDesktopApp {
             if !trimmed_raw.is_empty() {
                 self.record_prompt_history(&trimmed_raw);
             }
-            store.conversation().draft_prompt().set(String::new());
-            store.conversation().composer_attachments().set(Vec::new());
-            store
-                .conversation()
-                .composer_attachment_slots()
-                .set(BTreeMap::new());
             store.conversation().editing_user_turn_index().set(None);
             self.pre_edit_drafts.remove(&task_id);
-            self.task_drafts.remove(&task_id);
+            self.clear_active_draft(window_id, cx);
+            self.persistence.remove_task_draft(&task_id);
             self.persist_drafts_sync();
         }
         self.sync_active_task_projection(
@@ -2710,11 +2701,8 @@ impl LiliaDesktopApp {
         };
         if spawn_result.is_err() {
             if let Some((_, prev_prompt, prev_attachments)) = saved_for_recovery {
-                store.conversation().draft_prompt().set(prev_prompt);
-                store
-                    .conversation()
-                    .composer_attachments()
-                    .set(prev_attachments);
+                self.set_active_draft_prompt(window_id, cx, prev_prompt);
+                self.set_active_draft_attachments(window_id, cx, prev_attachments);
                 let _ = cx.flush_reactive();
             }
         } else {
@@ -3437,11 +3425,8 @@ impl LiliaDesktopApp {
                     .get_untracked()
                     .is_empty()
             {
-                store.conversation().draft_prompt().set(prev_prompt);
-                store
-                    .conversation()
-                    .composer_attachments()
-                    .set(prev_attachments);
+                self.set_active_draft_prompt(window_id, cx, prev_prompt);
+                self.set_active_draft_attachments(window_id, cx, prev_attachments);
             }
         } else if self
             .last_submitted_draft
@@ -3643,7 +3628,8 @@ impl LiliaDesktopApp {
 
         let steered = self.steer_queued_task_ids.remove(task_id);
         let has_queued = self
-            .queued_prompts
+            .persistence
+            .queued_prompts()
             .get(task_id)
             .is_some_and(|queue| !queue.is_empty());
         if ((completed_cleanly && !cancelled) || steered) && !has_error && has_queued {
@@ -3663,11 +3649,17 @@ impl LiliaDesktopApp {
             };
             if !has_blocking_for_task && self.harness_read().has_registered_provider() {
                 let next_item = self
-                    .queued_prompts
+                    .persistence
+                    .queued_prompts_mut()
                     .get_mut(task_id)
                     .and_then(|queue| (!queue.is_empty()).then(|| queue.remove(0)));
-                if self.queued_prompts.get(task_id).is_some_and(Vec::is_empty) {
-                    self.queued_prompts.remove(task_id);
+                if self
+                    .persistence
+                    .queued_prompts()
+                    .get(task_id)
+                    .is_some_and(Vec::is_empty)
+                {
+                    self.persistence.queued_prompts_mut().remove(task_id);
                 }
                 if let Some(item) = next_item {
                     self.persist_drafts_sync();

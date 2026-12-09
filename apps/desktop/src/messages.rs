@@ -174,6 +174,7 @@ pub enum ShellMsg {
         height: f32,
     },
     RefreshRelativeTimestamps,
+    WindowFocusChanged(bool),
     // --- desktop-chat Wave 2 ShellMsg additions ---
     SetThemePreference(String),
     SystemAppearanceChanged(nana_ui_platform::SystemAppearance),
@@ -416,7 +417,7 @@ pub enum ConversationMsg {
     },
     CloseArtifactPreview,
     MarkArtifactPreviewClosed,
-    ResetPromptHistoryCursor,
+    DraftPromptChanged(String),
     GlobalUsageLoaded(Box<crate::store::GlobalUsageOverview>),
 }
 

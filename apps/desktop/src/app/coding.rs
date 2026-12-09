@@ -1971,12 +1971,19 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
+        let Some(store) = self.live_store(window_id, cx) else {
             return Ok(());
         };
-        let next = !session.store.shell().diff_split_layout().get_untracked();
-        session.store.shell().diff_split_layout().set(next);
-        self.persist_workspace_layout_prefs(window_id);
+        let next = !self.persistence.layout_prefs().diff_split_layout;
+        let async_write = self.dispatch_context_for(window_id, None).is_some();
+        self.persistence.update_layout_prefs(
+            |prefs| prefs.diff_split_layout = next,
+            true,
+            async_write,
+        );
+        if store.shell().diff_split_layout().get_untracked() != next {
+            store.shell().diff_split_layout().set(next);
+        }
         cx.flush_reactive()?;
         Ok(())
     }

@@ -156,9 +156,9 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
                 build_composer_completions(&source, selection, &skills, &files, &mcp_extras);
         })
         .model(conv.draft_prompt())
-        .on_cx(move |_, _: &TextChanged, cx| {
+        .on_cx(move |_, ev: &TextChanged, cx| {
             cx.dispatch_program_all(DesktopMessage::from(
-                ConversationMsg::ResetPromptHistoryCursor,
+                ConversationMsg::DraftPromptChanged(ev.value.to_string()),
             ));
         })
         .on_cx(move |_, ev: &TextCompletionAccepted, cx| {

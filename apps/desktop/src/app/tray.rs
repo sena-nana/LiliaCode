@@ -246,7 +246,7 @@ impl LiliaDesktopApp {
                 Ok(Vec::new())
             }
             TrayEvent::Quit => {
-                if self.window_has_active_work(window_id)
+                if self.window_has_active_work(window_id, Some(cx))
                     && self
                         .request_confirm(
                             window_id,
