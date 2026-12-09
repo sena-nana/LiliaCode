@@ -11582,3 +11582,102 @@ fn empty_canvas_shows_claude_style_usage_overview_without_welcome_text() {
         "Models tab must render NanaUI Progress share bars"
     );
 }
+
+#[test]
+fn titlebar_mounts_visible_window_controls_without_overlap() {
+    use nana_ui::runtime::{AppTitleBar, AppTitleBarControls, Entity, TITLE_BAR_HEIGHT};
+
+    let doc_id = DocumentId::new(9305).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let handles = crate::view::mount_workbench_view_with_handles(
+        document.context_mut(),
+        doc_id,
+        WorkbenchStore::initial(LiliaMode::Standard),
+    )
+    .expect("mount workbench handles");
+
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+
+    let title_bar_id = document
+        .context()
+        .read(handles.shell, |shell| shell.title_bar)
+        .expect("read shell")
+        .expect("DesktopShell must mount AppTitleBar");
+    let (show_window_controls, controls_id) = document
+        .context()
+        .read(Entity::<AppTitleBar>::from_stable_id(title_bar_id), |bar| {
+            (bar.show_window_controls, bar.controls)
+        })
+        .expect("read AppTitleBar");
+    assert!(
+        show_window_controls,
+        "AppTitleBar must keep show_window_controls enabled"
+    );
+    let controls_id = controls_id.expect("AppTitleBar must mount controls slot");
+
+    let world = document.context().world();
+    assert!(
+        world.is_mounted(controls_id),
+        "AppTitleBarControls must be mounted"
+    );
+    let controls_node = world.node(controls_id).expect("controls node");
+    let controls_layout = world.layout_node(controls_id).expect("controls layout node");
+    assert!(
+        !controls_layout.intent.hidden,
+        "AppTitleBarControls must not be hidden"
+    );
+    let _ = document
+        .context()
+        .read(Entity::<AppTitleBarControls>::from_stable_id(controls_id), |_| ())
+        .expect("controls node must be AppTitleBarControls");
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(
+            controls_node.children.len(),
+            3,
+            "Windows/Linux titlebar must mount Minimize, Maximize, Close buttons"
+        );
+        let controls_box = world
+            .layout_box(controls_id)
+            .expect("AppTitleBarControls layout box");
+        assert!(
+            controls_box.width > 0.0
+                && controls_box.height > 0.0
+                && controls_box.y >= 0.0
+                && controls_box.y + controls_box.height <= TITLE_BAR_HEIGHT + 0.5,
+            "AppTitleBarControls must sit inside top titlebar band: {controls_box:?}"
+        );
+        for (idx, child_id) in controls_node.children.iter().enumerate() {
+            let child_box = world
+                .layout_box(*child_id)
+                .unwrap_or_else(|| panic!("window control button {idx} missing layout box"));
+            assert!(
+                child_box.width > 0.0 && child_box.height > 0.0,
+                "window control button {idx} must have positive size: {child_box:?}"
+            );
+            assert!(
+                child_box.x >= controls_box.x - 0.5
+                    && child_box.x + child_box.width <= viewport.width + 0.5
+                    && child_box.y >= 0.0
+                    && child_box.y + child_box.height <= TITLE_BAR_HEIGHT + 0.5,
+                "window control button {idx} out of top-right titlebar bounds: {child_box:?}"
+            );
+        }
+
+        let more_panels_id = handles
+            .targets
+            .mounted_node_id(world, crate::target_ids::TITLEBAR_MORE_PANELS)
+            .expect("TITLEBAR_MORE_PANELS mounted");
+        let more_panels_box = world
+            .layout_box(more_panels_id)
+            .expect("TITLEBAR_MORE_PANELS layout box");
+        assert!(
+            more_panels_box.x + more_panels_box.width <= controls_box.x + 0.5,
+            "trailing toolbar ({more_panels_box:?}) must not overlap window controls ({controls_box:?})"
+        );
+    }
+}

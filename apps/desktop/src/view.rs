@@ -1435,7 +1435,6 @@ pub fn mount_workbench_view_with_handles(
             DesktopShell::from_model(initial_model)
                 .title("LiliaCode")
                 .title_center_width(TITLE_BREADCRUMB_WIDTH)
-                .title_window_controls(false)
                 .workspace_corners(initial_workspace_corners)
                 .style(shell_style),
         )
