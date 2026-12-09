@@ -13,30 +13,49 @@ static MODEL_SELECTION: OnceLock<ModelSelectionContract> = OnceLock::new();
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PromptContract {
-    main_agent: MainAgentPrompts,
+    harness: HarnessPrompts,
     assistant: AssistantPrompts,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct MainAgentPrompts {
-    base_prompt: String,
-    tools_prompt: String,
-    workflow_types: BTreeMap<String, MainAgentWorkflowPrompt>,
-    modes: MainAgentModePrompts,
-    workflow_order: Vec<String>,
+struct HarnessPrompts {
+    core: String,
+    minimal_core: String,
+    mode_addenda: BTreeMap<String, String>,
+    model_overlays: BTreeMap<String, String>,
+    platform: HarnessPlatformPrompts,
+    plan_mode: HarnessPlanModePrompts,
+    subagents: HarnessSubagentPrompts,
+    compaction: HarnessCompactionPrompts,
 }
 
 #[derive(Debug, Deserialize)]
-struct MainAgentWorkflowPrompt {
-    title: String,
-    summary: String,
-    prompt: String,
+#[serde(rename_all = "camelCase")]
+struct HarnessPlatformPrompts {
+    windows_shell_note: String,
 }
 
 #[derive(Debug, Deserialize)]
-struct MainAgentModePrompts {
-    conservative: String,
+#[serde(rename_all = "camelCase")]
+struct HarnessPlanModePrompts {
+    active_reminder: String,
+    approved_reminder: String,
+    exited_reminder: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HarnessSubagentPrompts {
+    baseline: String,
+    roles: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HarnessCompactionPrompts {
+    system_instruction: String,
+    request_instruction: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,7 +64,6 @@ struct AssistantPrompts {
     prompt_router: PromptRouterPrompts,
     prompt_optimize: PromptOptimizePrompts,
     auto_turn_decision: AutoTurnDecisionPrompts,
-    context_compaction: ContextCompactionPrompts,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,14 +89,6 @@ struct AutoTurnDecisionPrompts {
     system_instruction: String,
     request_instruction: String,
     tier_policy: AutoTurnDecisionTierPolicy,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ContextCompactionPrompts {
-    system_instruction: String,
-    request_instruction: String,
-    success_message: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -177,53 +187,76 @@ pub fn auto_turn_decision_tier_policy() -> &'static AutoTurnDecisionTierPolicy {
     &prompt_contract().assistant.auto_turn_decision.tier_policy
 }
 
-pub fn context_compaction_system_instruction() -> &'static str {
-    &prompt_contract()
-        .assistant
-        .context_compaction
-        .system_instruction
+pub fn harness_core_prompt() -> &'static str {
+    &prompt_contract().harness.core
 }
 
-pub fn context_compaction_request_instruction() -> &'static str {
-    &prompt_contract()
-        .assistant
-        .context_compaction
-        .request_instruction
+pub fn harness_minimal_core_prompt() -> &'static str {
+    &prompt_contract().harness.minimal_core
 }
 
-pub fn context_compaction_success_message() -> &'static str {
-    &prompt_contract()
-        .assistant
-        .context_compaction
-        .success_message
+pub fn harness_mode_addendum(mode: &str) -> Option<&'static str> {
+    prompt_contract()
+        .harness
+        .mode_addenda
+        .get(mode)
+        .map(String::as_str)
 }
 
-pub fn main_agent_system_instruction() -> String {
-    let prompts = &prompt_contract().main_agent;
-    let workflows = prompts
-        .workflow_order
-        .iter()
-        .filter_map(|key| prompts.workflow_types.get(key))
-        .map(|workflow| {
-            format!(
-                "## {}\n{}\n\n{}",
-                workflow.title.trim(),
-                workflow.summary.trim(),
-                workflow.prompt.trim()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    [
-        prompts.base_prompt.trim(),
-        prompts.modes.conservative.trim(),
-        prompts.tools_prompt.trim(),
-        workflows.trim(),
-    ]
-    .into_iter()
-    .filter(|part| !part.is_empty())
-    .collect::<Vec<_>>()
-    .join("\n\n")
+pub fn harness_model_overlay(family: &str) -> Option<&'static str> {
+    prompt_contract()
+        .harness
+        .model_overlays
+        .get(family)
+        .map(String::as_str)
+}
+
+pub fn harness_windows_platform_note() -> &'static str {
+    &prompt_contract().harness.platform.windows_shell_note
+}
+
+pub fn harness_plan_mode_active_reminder() -> &'static str {
+    &prompt_contract().harness.plan_mode.active_reminder
+}
+
+pub fn harness_plan_mode_approved_reminder() -> &'static str {
+    &prompt_contract().harness.plan_mode.approved_reminder
+}
+
+pub fn harness_plan_mode_exited_reminder() -> &'static str {
+    &prompt_contract().harness.plan_mode.exited_reminder
+}
+
+pub fn harness_subagent_baseline() -> &'static str {
+    &prompt_contract().harness.subagents.baseline
+}
+
+pub fn harness_subagent_role_prompt(role: &str) -> Option<&'static str> {
+    let normalized = role.trim().to_ascii_lowercase();
+    prompt_contract()
+        .harness
+        .subagents
+        .roles
+        .get(&normalized)
+        .map(String::as_str)
+}
+
+pub fn harness_subagent_role_names() -> Vec<&'static str> {
+    prompt_contract()
+        .harness
+        .subagents
+        .roles
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+pub fn harness_compaction_system_instruction() -> &'static str {
+    &prompt_contract().harness.compaction.system_instruction
+}
+
+pub fn harness_compaction_request_instruction() -> &'static str {
+    &prompt_contract().harness.compaction.request_instruction
 }
 
 pub fn auto_model_for_provider_family_tier(family: &str, tier: &str) -> Option<&'static str> {
@@ -348,26 +381,53 @@ mod tests {
         assert!(!prompt_optimize_system_instruction().trim().is_empty());
         assert!(!prompt_optimize_request_instruction().trim().is_empty());
         assert!(!prompt_optimize_requirements().is_empty());
-        assert!(!context_compaction_system_instruction().trim().is_empty());
-        assert!(!context_compaction_request_instruction().trim().is_empty());
-        assert!(!context_compaction_success_message().trim().is_empty());
     }
 
     #[test]
-    fn shared_main_agent_instruction_assembles_declared_workflows_in_contract_order() {
-        let prompts = &prompt_contract().main_agent;
-        let instruction = main_agent_system_instruction();
-
-        let positions = prompts
-            .workflow_order
-            .iter()
-            .map(|key| {
-                let workflow = prompts.workflow_types.get(key).unwrap();
-                instruction.find(&workflow.title).unwrap()
-            })
-            .collect::<Vec<_>>();
-        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(instruction.starts_with(prompts.base_prompt.trim()));
-        assert!(instruction.contains(prompts.tools_prompt.trim()));
+    fn shared_harness_prompt_contract_exposes_all_layers_overlays_and_roles() {
+        assert!(harness_core_prompt().contains("<engineering_ethos>"));
+        assert!(harness_core_prompt().contains("user's language"));
+        assert!(!harness_minimal_core_prompt().trim().is_empty());
+        for mode in ["minimal", "standard", "code", "creator"] {
+            assert!(
+                harness_mode_addendum(mode).is_some_and(|text| !text.trim().is_empty()),
+                "missing mode addendum for {mode}"
+            );
+        }
+        for family in [
+            "claude",
+            "openaiGpt",
+            "openaiReasoning",
+            "gemini",
+            "deepseek",
+            "openWeight",
+            "universal",
+        ] {
+            assert!(
+                harness_model_overlay(family).is_some_and(|text| !text.trim().is_empty()),
+                "missing model overlay for {family}"
+            );
+        }
+        assert!(!harness_windows_platform_note().trim().is_empty());
+        assert!(harness_plan_mode_active_reminder().contains("<system-reminder>"));
+        assert!(harness_plan_mode_approved_reminder().contains("<system-reminder>"));
+        assert!(harness_plan_mode_exited_reminder().contains("<system-reminder>"));
+        assert!(!harness_subagent_baseline().trim().is_empty());
+        for role in [
+            "explorer",
+            "researcher",
+            "reviewer",
+            "verifier",
+            "architect",
+            "implementer",
+        ] {
+            assert!(
+                harness_subagent_role_prompt(role).is_some_and(|text| !text.trim().is_empty()),
+                "missing subagent role prompt for {role}"
+            );
+        }
+        assert_eq!(harness_subagent_role_names().len(), 6);
+        assert!(!harness_compaction_system_instruction().trim().is_empty());
+        assert!(harness_compaction_request_instruction().contains("Root Causes"));
     }
 }

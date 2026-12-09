@@ -15,18 +15,45 @@ use crate::HarnessError;
 pub const SUBMIT_PLAN_TOOL_NAME: &str = "submit_plan";
 pub const PLAN_PROFILE_SUFFIX: &str = ".plan";
 
-pub const PLAN_MODE_SYSTEM_RULE: &str = "PLAN MODE ACTIVE (READ-ONLY): You are currently in Plan Mode. Inspect files and gather context using read-only tools only. Do NOT modify files, execute shell commands, or perform mutating actions. When your plan is ready, call `submit_plan` with a clear title, Markdown plan, and structured steps so the user can approve it or request revisions.";
+/// Returns the `<system-reminder>` text injected into Trailing context while Plan Mode is active.
+pub fn plan_mode_active_reminder() -> &'static str {
+    lilia_contracts::harness_plan_mode_active_reminder()
+}
 
-/// Returns the profile ID corresponding to Plan Mode for a base profile ID.
-pub fn plan_profile_id_for(base_profile_id: &str) -> String {
-    if base_profile_id.ends_with(PLAN_PROFILE_SUFFIX) {
-        base_profile_id.to_owned()
-    } else {
-        format!("{base_profile_id}{PLAN_PROFILE_SUFFIX}")
+/// Returns the `<system-reminder>` text injected into Trailing context when a plan is approved.
+pub fn plan_mode_approved_reminder() -> &'static str {
+    lilia_contracts::harness_plan_mode_approved_reminder()
+}
+
+/// Returns the one-shot `<system-reminder>` text injected into Trailing context when the user
+/// manually exits Plan Mode without going through `submit_plan` approval.
+pub fn plan_mode_exited_reminder() -> &'static str {
+    lilia_contracts::harness_plan_mode_exited_reminder()
+}
+
+/// Returns `true` when `tool_name` (or its descriptor side effect) must be blocked at runtime
+/// while Plan Mode is active so read-only safety holds without removing tools from the KV-cached
+/// static tool list.
+pub fn is_mutating_tool_blocked_in_plan_mode(
+    tool_name: &str,
+    descriptor: Option<&AgentToolDescriptor>,
+) -> bool {
+    // Durable memory mutators declare `ToolSideEffect::None` so normal turns do not prompt
+    // for workspace-write approval, yet read-only Plan Mode must block persistent memory writes.
+    if matches!(tool_name, "memory.save" | "memory.update" | "memory.delete") {
+        return true;
+    }
+    match descriptor {
+        Some(desc) => matches!(
+            desc.side_effect,
+            ToolSideEffect::WorkspaceWrite | ToolSideEffect::ExternalWrite
+        ),
+        // Fail closed when tool descriptor metadata is unavailable.
+        None => true,
     }
 }
 
-/// Strips the `.plan` suffix if present, returning the base profile ID.
+/// Strips the `.plan` suffix if present on legacy persisted sessions, returning the base profile ID.
 pub fn base_profile_id_for(profile_id: &str) -> &str {
     profile_id
         .strip_suffix(PLAN_PROFILE_SUFFIX)
@@ -60,7 +87,7 @@ pub fn submit_plan_tool_descriptor() -> AgentToolDescriptor {
     let mut descriptor = AgentToolDescriptor::new(
         SUBMIT_PLAN_TOOL_NAME,
         AGENT_RUN_PROTOCOL,
-        "Submit a structured implementation plan for user review. Approval exits Plan Mode and unlocks execution tools; rejection with feedback keeps Plan Mode active so you can revise the plan.",
+        "Submit a structured implementation plan for user review (in Plan Mode, or when proposing a cross-boundary architectural alternative before editing). Approval unlocks execution tools; revision feedback returns to planning without mutating files.",
     );
     descriptor.side_effect = ToolSideEffect::None;
     descriptor.requires_approval = false;
@@ -307,10 +334,18 @@ pub fn resolution_approves_plan(
     }
 }
 
-/// Durable, thread-safe registry of tasks currently in read-only Plan Mode.
+#[derive(Default)]
+struct PlanModeState {
+    active: BTreeSet<String>,
+    had_active_turn: BTreeSet<String>,
+    pending_exit_reminders: BTreeSet<String>,
+}
+
+/// Durable, thread-safe state machine tracking tasks in read-only Plan Mode and one-shot
+/// manual exit transitions (`plan_modes.json` persists `active` task IDs only).
 pub struct PlanModeRegistry {
     path: Option<PathBuf>,
-    tasks: Mutex<BTreeSet<String>>,
+    state: Mutex<PlanModeState>,
 }
 
 impl Default for PlanModeRegistry {
@@ -323,49 +358,122 @@ impl PlanModeRegistry {
     pub fn in_memory() -> Self {
         Self {
             path: None,
-            tasks: Mutex::new(BTreeSet::new()),
+            state: Mutex::new(PlanModeState::default()),
         }
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, HarnessError> {
         let path = path.as_ref().to_path_buf();
-        let initial = if path.exists() {
+        let active = if path.exists() {
             let raw = std::fs::read_to_string(&path)?;
             serde_json::from_str::<BTreeSet<String>>(&raw).unwrap_or_default()
         } else {
             BTreeSet::new()
         };
+        // Persisted active Plan Mode tasks from a prior run may already have turns in their
+        // session history, so seed `had_active_turn` to preserve manual exit notifications.
+        let had_active_turn = active.clone();
         Ok(Self {
             path: Some(path),
-            tasks: Mutex::new(initial),
+            state: Mutex::new(PlanModeState {
+                active,
+                had_active_turn,
+                pending_exit_reminders: BTreeSet::new(),
+            }),
         })
     }
 
     pub fn is_enabled(&self, task_id: &TaskId) -> bool {
-        self.tasks
+        self.state
             .lock()
-            .map(|guard| guard.contains(task_id.as_str()))
+            .map(|guard| guard.active.contains(task_id.as_str()))
             .unwrap_or(false)
     }
 
+    /// Marks that `task_id` has executed at least one turn while Plan Mode is active.
+    pub fn mark_active_turn(&self, task_id: &TaskId) {
+        if let Ok(mut guard) = self.state.lock()
+            && guard.active.contains(task_id.as_str())
+        {
+            guard.had_active_turn.insert(task_id.as_str().to_owned());
+        }
+    }
+
     pub fn set_enabled(&self, task_id: &TaskId, enabled: bool) -> Result<(), HarnessError> {
+        let key = task_id.as_str();
         let snapshot = {
             let mut guard = self
-                .tasks
+                .state
                 .lock()
                 .map_err(|_| HarnessError::Runtime("plan mode registry mutex poisoned".into()))?;
             if enabled {
-                guard.insert(task_id.as_str().to_owned());
+                guard.active.insert(key.to_owned());
+                guard.pending_exit_reminders.remove(key);
             } else {
-                guard.remove(task_id.as_str());
+                let was_active = guard.active.remove(key);
+                let had_turn = guard.had_active_turn.remove(key);
+                if was_active && had_turn {
+                    guard.pending_exit_reminders.insert(key.to_owned());
+                }
             }
-            guard.clone()
+            guard.active.clone()
         };
         self.persist(&snapshot)
     }
 
+    /// Exits Plan Mode via explicit `submit_plan` approval without queuing a manual exit reminder.
+    pub fn approve_and_exit(&self, task_id: &TaskId) -> Result<(), HarnessError> {
+        let key = task_id.as_str();
+        let snapshot = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| HarnessError::Runtime("plan mode registry mutex poisoned".into()))?;
+            guard.active.remove(key);
+            guard.had_active_turn.remove(key);
+            guard.pending_exit_reminders.remove(key);
+            guard.active.clone()
+        };
+        self.persist(&snapshot)
+    }
+
+    /// Restores active Plan Mode state after an aborted/failed plan approval attempt.
+    pub fn restore_active(&self, task_id: &TaskId) -> Result<(), HarnessError> {
+        let key = task_id.as_str();
+        let snapshot = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| HarnessError::Runtime("plan mode registry mutex poisoned".into()))?;
+            guard.active.insert(key.to_owned());
+            guard.had_active_turn.insert(key.to_owned());
+            guard.pending_exit_reminders.remove(key);
+            guard.active.clone()
+        };
+        self.persist(&snapshot)
+    }
+
+    /// Consumes a pending one-shot manual Plan Mode exit reminder for `task_id`.
+    pub fn take_pending_exit_reminder(&self, task_id: &TaskId) -> bool {
+        self.state
+            .lock()
+            .map(|mut guard| guard.pending_exit_reminders.remove(task_id.as_str()))
+            .unwrap_or(false)
+    }
+
     pub fn remove_task(&self, task_id: &TaskId) -> Result<(), HarnessError> {
-        self.set_enabled(task_id, false)
+        let key = task_id.as_str();
+        let snapshot = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| HarnessError::Runtime("plan mode registry mutex poisoned".into()))?;
+            guard.active.remove(key);
+            guard.had_active_turn.remove(key);
+            guard.pending_exit_reminders.remove(key);
+            guard.active.clone()
+        };
+        self.persist(&snapshot)
     }
 
     fn persist(&self, snapshot: &BTreeSet<String>) -> Result<(), HarnessError> {
@@ -429,5 +537,29 @@ mod tests {
             std::slice::from_ref(&req),
             &revised
         ));
+    }
+
+    #[test]
+    fn plan_mode_state_machine_tracks_one_shot_manual_exit_only_after_active_turn() {
+        let registry = PlanModeRegistry::in_memory();
+        let tid = TaskId::new("task-sm-1").unwrap();
+
+        // 1. Enable then disable before any turn runs -> no pending manual exit reminder.
+        registry.set_enabled(&tid, true).unwrap();
+        registry.set_enabled(&tid, false).unwrap();
+        assert!(!registry.take_pending_exit_reminder(&tid));
+
+        // 2. Enable, run an active turn, then manually disable -> one-shot exit reminder queued.
+        registry.set_enabled(&tid, true).unwrap();
+        registry.mark_active_turn(&tid);
+        registry.set_enabled(&tid, false).unwrap();
+        assert!(registry.take_pending_exit_reminder(&tid));
+        assert!(!registry.take_pending_exit_reminder(&tid));
+
+        // 3. Enable, run an active turn, then approve_and_exit -> no manual exit reminder.
+        registry.set_enabled(&tid, true).unwrap();
+        registry.mark_active_turn(&tid);
+        registry.approve_and_exit(&tid).unwrap();
+        assert!(!registry.take_pending_exit_reminder(&tid));
     }
 }

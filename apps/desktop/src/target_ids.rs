@@ -419,6 +419,8 @@ pub const SETTINGS_SYSTEM_AUTOSTART: &str = "lilia.settings.system.autostart";
 pub const SETTINGS_SYSTEM_CHECK_UPDATES: &str = "lilia.settings.system.check-updates";
 pub const SETTINGS_SYSTEM_OPEN_RELEASE: &str = "lilia.settings.system.open-release";
 pub const SETTINGS_SYSTEM_REFRESH_KEYRING: &str = "lilia.settings.system.refresh-keyring";
+pub const SETTINGS_TELEMETRY_PROMPT_PREVIEW_TOGGLE: &str =
+    "lilia.settings.telemetry.prompt-preview-toggle";
 pub const SETTINGS_CAPABILITIES_SUBTAB_MCP: &str = "lilia.settings.capabilities.mcp";
 pub const SETTINGS_CAPABILITIES_SUBTAB_SKILLS: &str = "lilia.settings.capabilities.skills";
 pub const SETTINGS_CAPABILITIES_SUBTAB_WEB_SEARCH: &str = "lilia.settings.capabilities.web-search";

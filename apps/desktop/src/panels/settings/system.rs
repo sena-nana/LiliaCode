@@ -15,9 +15,9 @@ use crate::messages::{PendingConfirmAction, SettingsMsg, ShellMsg};
 use crate::panels::{nowrap_text, surface_item_card, truncating_text};
 use crate::store::{
     ComposerStoreStoreFields, ContextProviderRowStoreFields, ConversationStoreStoreFields,
-    MigrationRunRowStoreFields, RemoteDeviceRowStoreFields, RuntimeScopeRowStoreFields,
-    RuntimeToolRowStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, mode_label_zh,
+    MigrationRunRowStoreFields, PromptLayerRowStoreFields, RemoteDeviceRowStoreFields,
+    RuntimeScopeRowStoreFields, RuntimeToolRowStoreFields, SettingsStoreStoreFields,
+    ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, mode_label_zh,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
@@ -638,6 +638,174 @@ pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoVie
         ],
     );
 
+    let prompt_card = settings_group(
+        Some(String::from("提示词与模型适配")),
+        vec![
+            group_row_on_line(
+                settings_row("生效模型与适配家族").control(
+                    widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .align(AlignSpec::Center),
+                    )
+                    .children((
+                        text(move || {
+                            let model = settings.prompt_model_id().get();
+                            if model.is_empty() {
+                                String::from("--")
+                            } else {
+                                model
+                            }
+                        })
+                        .foreground(Some(SemanticColorRole::Muted)),
+                        status_badge(move || {
+                            let family = settings.prompt_model_family().get();
+                            if family.is_empty() {
+                                Arc::from("Universal")
+                            } else {
+                                Arc::from(family)
+                            }
+                        })
+                        .tone(StatusTone::Info)
+                        .compact(true),
+                        when(
+                            move || settings.prompt_plan_mode_active().get(),
+                            || {
+                                status_badge("只读规划")
+                                    .tone(StatusTone::Warning)
+                                    .compact(true)
+                            },
+                        ),
+                    )),
+                ),
+            ),
+            group_row_on_line(
+                settings_row("静态前缀与工具开销").control(
+                    text(move || {
+                        let hash = settings.prompt_prefix_hash().get();
+                        let hash_label = if hash.is_empty() { "--" } else { hash.as_str() };
+                        format!(
+                            "{} 词元 · 工具 {} 词元 · #{}",
+                            settings.prompt_prefix_tokens().get(),
+                            settings.prompt_tool_tokens().get(),
+                            hash_label,
+                        )
+                    })
+                    .foreground(Some(SemanticColorRole::Muted)),
+                ),
+            ),
+            group_row_on_line(
+                settings_row("提示词分层").stacked(true).control(
+                    widget(
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Sm)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        widget(super::horizontal_scroll_strip("提示词分层概览")).children(
+                            widget(Stack::row(0.0).gap_step(SpacingStep::Xs)).children((
+                                when(
+                                    move || settings.prompt_layers().is_empty(),
+                                    || {
+                                        text("暂无分层数据")
+                                            .foreground(Some(SemanticColorRole::Muted))
+                                    },
+                                ),
+                                settings
+                                    .prompt_layers()
+                                    .keyed(|layer| layer.segment_id.clone())
+                                    .each(|layer| {
+                                        reactive_tag(move || {
+                                            let placement = if layer.placement().get() == "Trailing" {
+                                                "动态尾部"
+                                            } else {
+                                                "静态前缀"
+                                            };
+                                            format!(
+                                                "{} · {} ({} 词元)",
+                                                layer.label().get(),
+                                                placement,
+                                                layer.estimated_tokens().get()
+                                            )
+                                        })
+                                    }),
+                            )),
+                        ),
+                        widget(settings_footer_bar()).children(dynamic(
+                            move || settings.prompt_preview_expanded().get(),
+                            |expanded| {
+                                let label = if *expanded {
+                                    "收起分层内容"
+                                } else {
+                                    "查看分层内容"
+                                };
+                                bind_target(
+                                    subtle_small_button(label),
+                                    target_ids::SETTINGS_TELEMETRY_PROMPT_PREVIEW_TOGGLE,
+                                )
+                                .on_cx(|_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(
+                                        crate::messages::DesktopMessage::from(
+                                            SettingsMsg::TogglePromptPreview,
+                                        ),
+                                    );
+                                })
+                            },
+                        )),
+                        when(
+                            move || settings.prompt_preview_expanded().get(),
+                            move || {
+                                widget(
+                                    Stack::column(0.0)
+                                        .gap_step(SpacingStep::Xs)
+                                        .min_width(LengthSpec::Px(0.0)),
+                                )
+                                .children(
+                                    settings
+                                        .prompt_layers()
+                                        .keyed(|layer| layer.segment_id.clone())
+                                        .each(|layer| {
+                                            widget(surface_item_card(SpacingStep::Xs)).children((
+                                                widget(settings_item_header()).children((
+                                                    text(layer.label())
+                                                        .foreground(Some(SemanticColorRole::Text)),
+                                                    widget(Stack::spacer()),
+                                                    status_badge(move || {
+                                                        if layer.placement().get() == "Trailing" {
+                                                            Arc::from("动态尾部")
+                                                        } else {
+                                                            Arc::from("静态前缀")
+                                                        }
+                                                    })
+                                                    .tone(move || {
+                                                        if layer.placement().get() == "Trailing" {
+                                                            StatusTone::Warning
+                                                        } else {
+                                                            StatusTone::Success
+                                                        }
+                                                    })
+                                                    .compact(true),
+                                                    text(move || {
+                                                        format!(
+                                                            "{} 词元",
+                                                            layer.estimated_tokens().get()
+                                                        )
+                                                    })
+                                                    .foreground(Some(SemanticColorRole::Muted)),
+                                                )),
+                                                text(layer.content())
+                                                    .foreground(Some(SemanticColorRole::Muted)),
+                                            ))
+                                        }),
+                                )
+                            },
+                        ),
+                    )),
+                ),
+            ),
+        ],
+    );
+
     let runtime_card = settings_group(
         Some(String::from("运行环境状态")),
         vec![
@@ -846,6 +1014,7 @@ pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoVie
 
     widget(settings_section_column()).children((
         cache_card,
+        prompt_card,
         runtime_card,
         keyring_card,
         scopes_section,

@@ -8,8 +8,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 pub use context::{
-    CONTEXT_PLUGIN_ID, CONTEXT_PROVIDER_ID, WorkspaceContextRunner, collect_context_items,
-    context_plugin,
+    CONTEXT_PLUGIN_ID, CONTEXT_PROVIDER_ID, TREE_CONTEXT_PLUGIN_ID, TREE_CONTEXT_PROVIDER_ID,
+    WorkspaceContextRunner, WorkspaceTreeContextRunner, collect_context_items,
+    collect_static_rules_context_items, collect_tree_context_item, context_plugin,
+    tree_context_plugin,
 };
 pub use sandbox::{
     BoundedLineRangeRead, BoundedRead, BoundedTextRead, DEFAULT_MAX_READ_BYTES,
@@ -693,34 +695,59 @@ mod tests {
             serde_json::from_value(second.output.expect("output 2")).expect("decode result 2");
         assert_eq!(result1, result2);
         assert_eq!(result1.provider_id, CONTEXT_PROVIDER_ID);
-        assert_eq!(result1.placement, mutsuki_agent_contracts::ContextInjectionPlacement::Prefix);
+        assert_eq!(
+            result1.placement,
+            mutsuki_agent_contracts::ContextInjectionPlacement::Prefix
+        );
         assert!(!result1.required);
-        assert!(result1.summary.contains("- crates/"));
-        assert!(result1.summary.contains("- Cargo.toml"));
+        assert!(!result1.summary.contains("- crates/"));
+        assert!(!result1.summary.contains("- Cargo.toml"));
         assert!(result1.summary.contains("AGENTS.md excerpt (truncated)"));
 
         let items: Vec<ContextItemRef> =
             serde_json::from_value(first.events[0].payload["items"].clone()).expect("decode items");
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].item_id, "workspace:tree");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].item_id, "workspace:agents_md");
         assert_eq!(
             items[0].placement,
-            mutsuki_agent_contracts::ContextInjectionPlacement::Trailing
-        );
-        assert!(items[0].summary.contains("- crates/"));
-        assert!(items[0].summary.contains("- Cargo.toml"));
-        assert_eq!(items[0].provenance.provider_id, CONTEXT_PROVIDER_ID);
-        assert_eq!(items[0].provenance.source_kind, CONTEXT_SOURCE_PROVIDER);
-        assert_eq!(items[0].provenance.source_id, "workspace:tree");
-
-        assert_eq!(items[1].item_id, "workspace:agents_md");
-        assert_eq!(
-            items[1].placement,
             mutsuki_agent_contracts::ContextInjectionPlacement::Prefix
         );
-        assert_eq!(items[1].provenance.provider_id, CONTEXT_PROVIDER_ID);
-        assert_eq!(items[1].provenance.source_kind, CONTEXT_SOURCE_PROVIDER);
-        assert_eq!(items[1].provenance.source_id, "AGENTS.md");
+        assert_eq!(items[0].provenance.provider_id, CONTEXT_PROVIDER_ID);
+        assert_eq!(items[0].provenance.source_kind, CONTEXT_SOURCE_PROVIDER);
+        assert_eq!(items[0].provenance.source_id, "AGENTS.md");
+
+        let mut tree_loaded = tree_context_plugin(WorkspacePluginConfig::new(root.path())).build();
+        let mut tree_runner = tree_loaded.runners.pop().expect("tree context runner");
+        assert_eq!(
+            tree_runner.descriptor().runner_id.as_str(),
+            TREE_CONTEXT_PROVIDER_ID
+        );
+        let tree_request = ContextProviderRequest {
+            session_id: "sess-1".into(),
+            turn_id: "turn-1".into(),
+            provider_id: TREE_CONTEXT_PROVIDER_ID.into(),
+            input: Value::Null,
+            query: None,
+        };
+        let tree_res = run_single_task(
+            &mut tree_runner,
+            Task::new(
+                "ctx-tree-1",
+                AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL,
+                serde_json::to_value(&tree_request).unwrap(),
+            ),
+        )
+        .expect("tree collect");
+        let tree_output: ContextProviderResult =
+            serde_json::from_value(tree_res.output.expect("tree output")).expect("decode tree");
+        assert_eq!(tree_output.provider_id, TREE_CONTEXT_PROVIDER_ID);
+        assert_eq!(
+            tree_output.placement,
+            mutsuki_agent_contracts::ContextInjectionPlacement::Trailing
+        );
+        assert!(tree_output.summary.contains("- crates/"));
+        assert!(tree_output.summary.contains("- Cargo.toml"));
+        assert!(!tree_output.summary.contains("AGENTS.md excerpt"));
     }
 
     #[test]
@@ -976,15 +1003,45 @@ mod tests {
         )
         .unwrap();
 
-        // Verify runner emits both Prefix rules and Trailing workspace tree, keeping the Prefix rules portion stable.
+        // Verify `lilia.context.workspace` stays byte-identical on file churn (Prefix) while
+        // `lilia.context.workspace_tree` carries the volatile tree in Trailing.
         assert_eq!(
             res1.placement,
             mutsuki_agent_contracts::ContextInjectionPlacement::Prefix
         );
         assert!(res1.summary.contains("Global Rule"));
-        assert!(res2.summary.contains("Global Rule"));
-        assert!(res2.summary.contains("ephemeral_file.txt"));
-        assert!(!res1.summary.contains("ephemeral_file.txt"));
+        assert_eq!(res1.summary, res2.summary);
+        assert!(!res2.summary.contains("ephemeral_file.txt"));
+
+        let mut tree_loaded =
+            tree_context_plugin(WorkspacePluginConfig::new(root.path())).build();
+        let mut tree_runner = tree_loaded.runners.pop().expect("tree context runner");
+        let tree_req = ContextProviderRequest {
+            session_id: "sess-kv".into(),
+            turn_id: "turn-2".into(),
+            provider_id: TREE_CONTEXT_PROVIDER_ID.into(),
+            input: Value::Null,
+            query: None,
+        };
+        let tree_res: ContextProviderResult = serde_json::from_value(
+            run_single_task(
+                &mut tree_runner,
+                Task::new(
+                    "ctx-kv-tree",
+                    AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL,
+                    serde_json::to_value(&tree_req).unwrap(),
+                ),
+            )
+            .expect("tree run")
+            .output
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            tree_res.placement,
+            mutsuki_agent_contracts::ContextInjectionPlacement::Trailing
+        );
+        assert!(tree_res.summary.contains("ephemeral_file.txt"));
     }
 
     #[test]
@@ -1013,7 +1070,7 @@ mod tests {
         fs::write(root.path().join("README.md"), "hello\n").expect("write README");
         let config = WorkspacePluginConfig::new(root.path())
             .with_lilia_home(root.path().join(".test-lilia-home"));
-        let mut loaded = context_plugin(config).build();
+        let mut loaded = context_plugin(config.clone()).build();
         let mut runner = loaded.runners.pop().expect("context runner");
         let req = ContextProviderRequest {
             session_id: "sess-tree".into(),
@@ -1036,11 +1093,53 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        assert!(
+            res.summary.contains("Workspace root:"),
+            "expected non-empty static workspace root fallback summary, got: {}",
+            res.summary
+        );
+
+        let mut tree_loaded = tree_context_plugin(config).build();
+        let mut tree_runner = tree_loaded.runners.pop().expect("tree context runner");
+        let tree_req = ContextProviderRequest {
+            session_id: "sess-tree".into(),
+            turn_id: "turn-1".into(),
+            provider_id: TREE_CONTEXT_PROVIDER_ID.into(),
+            input: Value::Null,
+            query: None,
+        };
+        let tree_res: ContextProviderResult = serde_json::from_value(
+            run_single_task(
+                &mut tree_runner,
+                Task::new(
+                    "ctx-tree-2",
+                    AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL,
+                    serde_json::to_value(&tree_req).unwrap(),
+                ),
+            )
+            .expect("tree run")
+            .output
+            .unwrap(),
+        )
+        .unwrap();
         assert_eq!(
-            res.placement,
+            tree_res.placement,
             mutsuki_agent_contracts::ContextInjectionPlacement::Trailing
         );
-        assert!(res.summary.contains("- README.md"));
+        assert!(tree_res.summary.contains("- README.md"));
+
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+        let cfg = WorkspacePluginConfig::new(root.path())
+            .with_lilia_home(root.path().join(".test-lilia-home"));
+        let tree_only = collect_tree_context_item(&sandbox, &cfg, "1").expect("tree only");
+        assert_eq!(tree_only.provenance.provider_id, TREE_CONTEXT_PROVIDER_ID);
+        assert_eq!(
+            tree_only.placement,
+            mutsuki_agent_contracts::ContextInjectionPlacement::Trailing
+        );
+        let static_only =
+            collect_static_rules_context_items(&sandbox, &cfg, "1").expect("static only");
+        assert!(static_only.is_empty());
     }
 
     #[test]

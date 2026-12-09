@@ -198,6 +198,7 @@ impl LiliaDesktopApp {
 
         Self::clear_provider_draft_fields(store);
         self.sync_providers(store)?;
+        let _ = self.sync_runtime_introspection(store);
 
         self.show_toast(store, "success", format!("已保存模型服务 `{trimmed_id}`"));
         cx.flush_reactive()?;
@@ -345,6 +346,7 @@ impl LiliaDesktopApp {
             Self::clear_provider_draft_fields(store);
         }
         self.sync_providers(store)?;
+        let _ = self.sync_runtime_introspection(store);
         self.show_toast(store, "info", format!("已删除模型服务 `{provider_id}`"));
         cx.flush_reactive()?;
         Ok(())
@@ -397,6 +399,7 @@ impl LiliaDesktopApp {
             .harness_read()
             .set_default_provider_profile(provider_id)?;
         self.sync_providers(store)?;
+        let _ = self.sync_runtime_introspection(store);
         self.show_toast(
             store,
             "success",
@@ -451,6 +454,7 @@ impl LiliaDesktopApp {
         }
         let _ = self.harness_read().import_env_provider(env_var)?;
         self.sync_providers(store)?;
+        let _ = self.sync_runtime_introspection(store);
         self.show_toast(store, "success", format!("已从 {env_var} 导入凭据到钥匙串"));
         cx.flush_reactive()?;
         Ok(())
@@ -1590,9 +1594,11 @@ impl LiliaDesktopApp {
             .draft_profile_base_mode()
             .set(spec.mode.as_str().to_owned());
         settings.draft_profile_model_id().set(spec.model_id);
+        let filtered_instructions =
+            lilia_harness::filter_user_custom_instructions(&spec.system_instructions);
         settings
             .draft_profile_instructions()
-            .set(spec.system_instructions.join("\n"));
+            .set(filtered_instructions.join("\n"));
         settings
             .draft_profile_tool_allowlist()
             .set(spec.tool_allowlist.unwrap_or_default().join(", "));
@@ -1781,12 +1787,12 @@ pub(in crate::app) fn custom_profile_row_from_named(
     profile: &NamedCustomProfile,
     active_profile_id: &str,
 ) -> CustomProfileRow {
-    let instruction_preview = profile
-        .spec
-        .system_instructions
-        .first()
-        .cloned()
-        .unwrap_or_default();
+    let instruction_preview = lilia_harness::filter_user_custom_instructions(
+        &profile.spec.system_instructions,
+    )
+    .into_iter()
+    .next()
+    .unwrap_or_default();
     CustomProfileRow {
         name: profile.name.clone(),
         base_mode: profile.spec.mode.as_str().to_owned(),

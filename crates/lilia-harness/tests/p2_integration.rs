@@ -12,6 +12,7 @@ use lilia_harness::{
     LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaProfileSpec, LiliaProviderConfig,
     SubAgentRunStatus, SubagentExecutionMode, SubagentSpawnRequest, SubagentTaskSpec,
     TOOL_GET_PROMPT, TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE,
+    is_mutating_tool_blocked_in_plan_mode,
 };
 use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
@@ -753,53 +754,68 @@ fn p2_workspace_file_ops_mcp_allowlist_browser_and_remote_hmac() {
     let home = tempfile::tempdir().expect("temp home");
     let workspace = tempfile::tempdir().expect("temp workspace");
 
-    // 1. MCP list_resources/list_prompts/read_resource/get_prompt, workspace file ops, and creator unload/delete allowlists
+    // 1. MCP list_resources/list_prompts/read_resource/get_prompt, workspace file ops, and runtime Plan Mode gating
     for mode in [LiliaMode::Standard, LiliaMode::Code, LiliaMode::Creator] {
         let spec = LiliaProfileSpec::default_for_mode(mode);
-        for plan_mode in [false, true] {
-            let compiled = spec
-                .compile_agent_profile_with_dynamic_tools(plan_mode, &[], &[])
-                .expect("compile profile");
-            let mcp_tools: Vec<&str> = compiled
-                .plugins
+        let compiled = spec
+            .compile_agent_profile_with_dynamic_tools(&[], &[])
+            .expect("compile profile");
+        let mcp_tools: Vec<&str> = compiled
+            .plugins
+            .iter()
+            .flat_map(|p| p.tools.iter().map(String::as_str))
+            .filter(|t| t.starts_with("mcp."))
+            .collect();
+        let mcp_builtins = lilia_plugin_mcp::builtin_tool_descriptors();
+        for expected_mcp in [
+            TOOL_LIST_RESOURCES,
+            TOOL_LIST_PROMPTS,
+            TOOL_READ_RESOURCE,
+            TOOL_GET_PROMPT,
+        ] {
+            assert!(
+                mcp_tools.contains(&expected_mcp),
+                "{mode:?} missing {expected_mcp}: {mcp_tools:?}"
+            );
+            let desc = mcp_builtins
                 .iter()
-                .flat_map(|p| p.tools.iter().map(String::as_str))
-                .filter(|t| t.starts_with("mcp."))
-                .collect();
-            for expected_mcp in [
-                TOOL_LIST_RESOURCES,
-                TOOL_LIST_PROMPTS,
-                TOOL_READ_RESOURCE,
-                TOOL_GET_PROMPT,
-            ] {
-                assert!(
-                    mcp_tools.contains(&expected_mcp),
-                    "{mode:?} (plan={plan_mode}) missing {expected_mcp}: {mcp_tools:?}"
-                );
-            }
+                .find(|d| d.name == expected_mcp)
+                .expect("built-in MCP descriptor");
+            assert!(
+                !is_mutating_tool_blocked_in_plan_mode(expected_mcp, Some(desc)),
+                "read-only MCP resource/prompt tool `{expected_mcp}` must remain allowed in Plan Mode"
+            );
+        }
 
-            let ws_tools: Vec<&str> = compiled
-                .plugins
+        let ws_tools: Vec<&str> = compiled
+            .plugins
+            .iter()
+            .filter(|p| p.plugin_id == "lilia.plugin.workspace")
+            .flat_map(|p| p.tools.iter().map(String::as_str))
+            .collect();
+        let ws_descriptors = lilia_plugin_workspace::tool_descriptors();
+        for expected_ws in [
+            "workspace.edit_file",
+            "workspace.delete_file",
+            "workspace.rename_path",
+            "workspace.create_dir",
+        ] {
+            assert!(
+                ws_tools.contains(&expected_ws),
+                "{mode:?} missing workspace tool `{expected_ws}`: {ws_tools:?}"
+            );
+            let desc = ws_descriptors
                 .iter()
-                .filter(|p| p.plugin_id == "lilia.plugin.workspace")
-                .flat_map(|p| p.tools.iter().map(String::as_str))
-                .collect();
-            for expected_ws in [
-                "workspace.edit_file",
-                "workspace.delete_file",
-                "workspace.rename_path",
-                "workspace.create_dir",
-            ] {
-                assert_eq!(
-                    ws_tools.contains(&expected_ws),
-                    !plan_mode,
-                    "{mode:?} (plan={plan_mode}) workspace tool `{expected_ws}` mismatch: {ws_tools:?}"
-                );
-            }
+                .find(|d| d.name == expected_ws)
+                .expect("workspace descriptor");
+            assert!(
+                is_mutating_tool_blocked_in_plan_mode(expected_ws, Some(desc)),
+                "workspace tool `{expected_ws}` must be blocked at runtime in Plan Mode"
+            );
         }
     }
     let creator_compiled = LiliaProfileSpec::default_for_mode(LiliaMode::Creator)
-        .compile_agent_profile_with_dynamic_tools(false, &[], &[])
+        .compile_agent_profile_with_dynamic_tools(&[], &[])
         .expect("creator profile");
     let creator_tools: Vec<&str> = creator_compiled
         .plugins

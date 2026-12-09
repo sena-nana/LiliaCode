@@ -14,9 +14,10 @@ use mutsuki_agent_contracts::{
     AgentModelGenerateRequest, AgentPermissionMode, AgentRole, AgentRuntimeProfile,
     AgentSessionAppendRequest, AgentSessionCreateRequest, AgentSessionGetRequest,
     AgentToolApproval, AgentToolDescriptor, AgentToolExecuteRequest, AgentToolListRequest,
-    AgentToolResultMetadata, AgentUsage, DelegationBudget, DelegationScope, PermissionDecision,
-    PermissionDecisionKind, PermissionRequest, SubAgentRunStatus, SubAgentStatusUpdate,
-    ToolSideEffect, ToolTargetPayloadMode,
+    AgentToolResultMetadata, AgentUsage, CONTEXT_SOURCE_PROVIDER, ContextInjectionPlacement,
+    DelegationBudget, DelegationScope, PermissionDecision, PermissionDecisionKind,
+    PermissionRequest, SubAgentRunStatus, SubAgentStatusUpdate, ToolSideEffect,
+    ToolTargetPayloadMode,
 };
 use mutsuki_agent_sdk::{
     ToolBuilder, orchestration_runner, result_event, runtime_failure, task_payload,
@@ -38,7 +39,9 @@ use uuid::Uuid;
 use lilia_storage::SqliteProductStore;
 use crate::HarnessError;
 use crate::context_cache::LiliaContextPrefixOrder;
-use crate::engine::{ReasoningEffort, TaskModelSettingsRegistry, resolve_task_id_for_session};
+use crate::engine::{
+    PromptResolver, ReasoningEffort, TaskModelSettingsRegistry, resolve_task_id_for_session,
+};
 use crate::permission_mode::{extract_command_and_paths_from_args, is_safe_bypass_command};
 use crate::plan_mode::PLAN_PROFILE_SUFFIX;
 
@@ -502,8 +505,8 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                         "enum": ["agent_as_tool", "parallel"],
                         "description": "Execution mode: single agent_as_tool or concurrent parallel fan-out"
                     },
-                    "prompt": { "type": "string", "description": "Task prompt for single child subagent" },
-                    "role": { "type": "string", "description": "Specialist role label (built-in like reviewer/researcher or custom agent name from .claude/agents/*.md or .lilia/agents/*.md)" },
+                    "prompt": { "type": "string", "description": "Self-contained task prompt with exact goal, constraints, and expected output format" },
+                    "role": { "type": "string", "description": "Specialist role: built-in (`explorer`, `researcher`, `reviewer`, `verifier`, `architect`, `implementer`) or custom agent name from .claude/agents/*.md or .lilia/agents/*.md" },
                     "tasks": {
                         "type": "array",
                         "description": "List of child tasks to execute concurrently in parallel mode",
@@ -683,6 +686,7 @@ pub struct SubagentManager {
     worktree_git_lock: Arc<Mutex<()>>,
     product_store: Option<Arc<SqliteProductStore>>,
     task_overrides: Option<Arc<TaskModelSettingsRegistry>>,
+    prompt_resolver: Option<Arc<PromptResolver>>,
     active_session_skills: Option<ActiveSessionSkillsMap>,
     live_tx: broadcast::Sender<SubagentLiveUpdate>,
     approval_broker: RwLock<Option<Arc<dyn SubagentApprovalBroker>>>,
@@ -725,6 +729,7 @@ impl SubagentManager {
             worktree_git_lock: Arc::new(Mutex::new(())),
             product_store: None,
             task_overrides: None,
+            prompt_resolver: None,
             active_session_skills: None,
             live_tx,
             approval_broker: RwLock::new(None),
@@ -787,6 +792,11 @@ impl SubagentManager {
     ) -> Self {
         self.product_store = product_store;
         self.task_overrides = Some(task_overrides);
+        self
+    }
+
+    pub(crate) fn with_prompt_resolver(mut self, resolver: Arc<PromptResolver>) -> Self {
+        self.prompt_resolver = Some(resolver);
         self
     }
 
@@ -1336,8 +1346,18 @@ impl SubagentManager {
                 ))
             })?;
 
+        let parent_task_id_for_plan = resolve_task_id_for_session(
+            self.product_store.as_deref(),
+            Some(&self.parent_sessions),
+            parent_session_id,
+        );
         let parent_plan_mode = parent_session.profile_id.ends_with(PLAN_PROFILE_SUFFIX)
-            || parent_permission_mode == AgentPermissionMode::ReadOnly;
+            || parent_permission_mode == AgentPermissionMode::ReadOnly
+            || parent_task_id_for_plan.as_ref().is_some_and(|tid| {
+                self.prompt_resolver
+                    .as_ref()
+                    .is_some_and(|resolver| resolver.is_plan_mode_enabled(tid))
+            });
 
         let task_specs = normalize_spawn_tasks(&request)?;
         if task_specs.len() > MAX_PARALLEL_SUBAGENTS {
@@ -1573,15 +1593,7 @@ impl SubagentManager {
                 && tool != SUBAGENT_CANCEL_TOOL_NAME
         });
 
-        let child_profile = derive_child_profile(
-            parent_profile,
-            &subagent_id,
-            &role,
-            custom_agent
-                .as_ref()
-                .map(|d| d.system_prompt.as_str()),
-            &effective_scope,
-        );
+        let child_profile = derive_child_profile(parent_profile, &subagent_id, &effective_scope);
         let _profile_cleanup =
             ChildToolProfileCleanupGuard::new(self.tools.clone(), child_profile.clone());
         self.tools.configure_profile(&child_profile);
@@ -1637,6 +1649,26 @@ impl SubagentManager {
             .map(|sandbox| summarize_workspace_context(&sandbox));
 
         let mut prompt_sections = Vec::new();
+        let mut role_instructions = Vec::new();
+        let baseline = lilia_contracts::harness_subagent_baseline().trim();
+        if !baseline.is_empty() {
+            role_instructions.push(baseline.to_owned());
+        }
+        if let Some(custom_prompt) = custom_agent
+            .as_ref()
+            .map(|d| d.system_prompt.trim())
+            .filter(|s| !s.is_empty())
+        {
+            role_instructions.push(format!("Custom role (`{role}`):\n{custom_prompt}"));
+        } else if let Some(builtin_role) = lilia_contracts::harness_subagent_role_prompt(&role) {
+            role_instructions.push(builtin_role.trim().to_owned());
+        } else {
+            role_instructions.push(format!("Role: {role}. Focus strictly on the assigned subtask."));
+        }
+        prompt_sections.push(format!(
+            "<subagent-instructions>\n{}\n</subagent-instructions>",
+            role_instructions.join("\n\n")
+        ));
         if let Some(ws_summary) = workspace_summary
             && !ws_summary.is_empty()
         {
@@ -1648,11 +1680,11 @@ impl SubagentManager {
         {
             prompt_sections.push(format!("Parent context summary:\n{summary}"));
         }
-        let mut child_prompt = if prompt_sections.is_empty() {
-            spec.prompt.clone()
-        } else {
-            format!("{}\n\nAssigned subtask:\n{}", prompt_sections.join("\n\n"), spec.prompt)
-        };
+        let mut child_prompt = format!(
+            "{}\n\nAssigned subtask:\n{}",
+            prompt_sections.join("\n\n"),
+            spec.prompt
+        );
 
         let write_permitted = !spec.read_only
             && !parent_plan_mode
@@ -1684,38 +1716,52 @@ impl SubagentManager {
             Some(&self.parent_sessions),
             parent_session_id,
         );
-        let parent_model_override = parent_task_id
-            .as_ref()
-            .and_then(|tid| self.task_overrides.as_ref()?.model_override(tid.as_str()));
         let parent_reasoning_effort = parent_task_id
             .as_ref()
             .and_then(|tid| Some(self.task_overrides.as_ref()?.reasoning_effort(tid.as_str())))
             .unwrap_or(ReasoningEffort::Auto);
-
-        let default_provider = self.model.default_provider();
-        let provider_hint = (!default_provider.trim().is_empty()).then_some(default_provider);
-        let model_name = custom_agent
+        let custom_model = custom_agent
             .as_ref()
             .and_then(|def| def.model.as_deref())
             .map(str::trim)
-            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("inherit"))
-            .map(str::to_owned)
-            .or(parent_model_override)
-            .or_else(|| {
-                provider_hint.as_deref().and_then(|pid| {
-                    self.provider_models
-                        .lock()
-                        .ok()
-                        .and_then(|guard| guard.get(pid).cloned())
-                })
-            })
-            .or_else(|| {
-                child_profile
-                    .adapters
-                    .first()
-                    .map(|adapter| adapter.model.clone())
-            })
-            .unwrap_or_else(|| "deepseek-chat".to_owned());
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("inherit"));
+        let (provider_hint, model_name, mut child_system_instructions) =
+            if let Some(resolver) = self.prompt_resolver.as_ref() {
+                let target = resolver.resolve_prompt_target(
+                    &parent_profile.profile_id,
+                    parent_task_id.as_ref(),
+                    None,
+                    custom_model,
+                );
+                let instructions = resolver.static_system_instructions_for_target(&target);
+                (target.provider_id, target.model_id, instructions)
+            } else {
+                let default_provider = self.model.default_provider();
+                let provider_hint =
+                    (!default_provider.trim().is_empty()).then_some(default_provider);
+                let model_name = custom_model
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        provider_hint.as_deref().and_then(|pid| {
+                            self.provider_models
+                                .lock()
+                                .ok()
+                                .and_then(|guard| guard.get(pid).cloned())
+                        })
+                    })
+                    .or_else(|| {
+                        child_profile
+                            .adapters
+                            .first()
+                            .map(|adapter| adapter.model.clone())
+                    })
+                    .unwrap_or_else(|| "deepseek-chat".to_owned());
+                (
+                    provider_hint,
+                    model_name,
+                    child_profile.system_instructions.clone(),
+                )
+            };
 
         let max_steps = effective_budget
             .max_child_steps
@@ -1893,6 +1939,8 @@ impl SubagentManager {
             &child_session_id,
         );
 
+        child_system_instructions.extend(self.parent_prefix_provider_injections(parent_session_id));
+
         let (status, summary, mut output) = self.execute_child_loop(
             &subagent_id,
             &child_session_id,
@@ -1902,6 +1950,7 @@ impl SubagentManager {
             defer_parent_persist,
             &role,
             &child_profile,
+            &child_system_instructions,
             &child_prompt,
             &child_tools,
             &child_tool_map,
@@ -2118,6 +2167,43 @@ impl SubagentManager {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn parent_prefix_provider_injections(&self, parent_session_id: &str) -> Vec<String> {
+        let Ok(session) = self.sessions.get(AgentSessionGetRequest {
+            session_id: parent_session_id.to_owned(),
+        }) else {
+            return Vec::new();
+        };
+        let Some(latest_turn_id) = session.events.iter().rev().find_map(|env| match &env.event {
+            AgentEvent::ContextInjected {
+                turn_id,
+                provenance,
+                placement: ContextInjectionPlacement::Prefix,
+                ..
+            } if provenance.source_kind == CONTEXT_SOURCE_PROVIDER => Some(turn_id.as_str()),
+            _ => None,
+        }) else {
+            return Vec::new();
+        };
+        session
+            .events
+            .iter()
+            .filter_map(|env| match &env.event {
+                AgentEvent::ContextInjected {
+                    turn_id,
+                    text,
+                    provenance,
+                    placement: ContextInjectionPlacement::Prefix,
+                } if turn_id == latest_turn_id
+                    && provenance.source_kind == CONTEXT_SOURCE_PROVIDER
+                    && !text.trim().is_empty() =>
+                {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn execute_child_loop(
         &self,
         subagent_id: &str,
@@ -2128,6 +2214,7 @@ impl SubagentManager {
         defer_parent_persist: bool,
         role: &str,
         child_profile: &AgentRuntimeProfile,
+        child_system_instructions: &[String],
         child_prompt: &str,
         child_tools: &[AgentToolDescriptor],
         child_tool_map: &BTreeMap<String, AgentToolDescriptor>,
@@ -2143,8 +2230,7 @@ impl SubagentManager {
         cancel_notify: &Arc<Notify>,
     ) -> (SubAgentRunStatus, String, String) {
         let turn_id = format!("turn-sub-{}", Uuid::new_v4());
-        let mut messages: Vec<AgentMessage> = child_profile
-            .system_instructions
+        let mut messages: Vec<AgentMessage> = child_system_instructions
             .iter()
             .map(|inst| AgentMessage::system(inst.clone()))
             .collect();
@@ -2434,8 +2520,11 @@ impl SubagentManager {
                     }
                     Some(descriptor)
                         if child_permission_mode == AgentPermissionMode::ReadOnly
-                            && descriptor.side_effect != ToolSideEffect::None
-                            && descriptor.side_effect != ToolSideEffect::WorkspaceRead =>
+                            && (crate::plan_mode::is_mutating_tool_blocked_in_plan_mode(
+                                &tool_call.name,
+                                Some(descriptor),
+                            ) || (descriptor.side_effect != ToolSideEffect::None
+                                && descriptor.side_effect != ToolSideEffect::WorkspaceRead)) =>
                     {
                         let err = AgentError::new(
                             "agent.permission.read_only",
@@ -3517,11 +3606,11 @@ fn collect_profile_tools(profile: &AgentRuntimeProfile) -> Vec<String> {
     set.into_iter().collect()
 }
 
+/// Derives a child `AgentRuntimeProfile` that preserves the parent's `system_instructions`
+/// and `cache_key_prefix` byte-identically so child turns can hit the parent's KV prefix cache.
 fn derive_child_profile(
     parent: &AgentRuntimeProfile,
     subagent_id: &str,
-    role: &str,
-    custom_system_prompt: Option<&str>,
     effective_scope: &DelegationScope,
 ) -> AgentRuntimeProfile {
     let allowed: BTreeSet<&str> = effective_scope
@@ -3531,14 +3620,6 @@ fn derive_child_profile(
         .collect();
     let mut child = parent.clone();
     child.profile_id = format!("lilia.profile.subagent.{subagent_id}");
-    child.system_instructions.push(format!(
-        "You are an isolated child subagent (`{role}`). Focus strictly on the assigned subtask and return a concise, verified answer."
-    ));
-    if let Some(custom_prompt) = custom_system_prompt
-        && !custom_prompt.trim().is_empty()
-    {
-        child.system_instructions.push(custom_prompt.trim().to_owned());
-    }
     for plugin in &mut child.plugins {
         plugin.tools.retain(|tool| allowed.contains(tool.as_str()));
     }

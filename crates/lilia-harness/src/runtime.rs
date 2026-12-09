@@ -97,6 +97,7 @@ use crate::profile_store::{
     load_custom_profile as read_custom_profile, load_profile_spec,
     save_custom_profile as write_custom_profile, save_profile_spec,
 };
+use crate::prompt_engine::PromptAssemblyInspection;
 use crate::provider_config::{
     DetectedEnvProvider, LiliaProviderPreset, LiliaProviderProfile, ProviderConnectionTestResult,
     builtin_provider_presets as catalog_provider_presets, default_credential_key_for_provider,
@@ -374,14 +375,10 @@ impl LiliaHarnessRuntime {
             .map_err(|err| HarnessError::Profile(err.message))?;
         let custom_profiles = read_custom_profiles(&paths)?;
         let mut compiled_profiles =
-            Vec::with_capacity((all_specs.len() + custom_profiles.len()) * 2);
+            Vec::with_capacity(all_specs.len() + custom_profiles.len());
         for spec in &all_specs {
             compiled_profiles.push(
                 spec.compile_agent_profile()
-                    .map_err(|err| HarnessError::Profile(err.message))?,
-            );
-            compiled_profiles.push(
-                spec.compile_plan_agent_profile()
                     .map_err(|err| HarnessError::Profile(err.message))?,
             );
         }
@@ -390,12 +387,6 @@ impl LiliaHarnessRuntime {
                 custom
                     .spec
                     .compile_agent_profile()
-                    .map_err(|err| HarnessError::Profile(err.message))?,
-            );
-            compiled_profiles.push(
-                custom
-                    .spec
-                    .compile_plan_agent_profile()
                     .map_err(|err| HarnessError::Profile(err.message))?,
             );
         }
@@ -778,16 +769,11 @@ impl LiliaHarnessRuntime {
         let spec = load_profile_spec(&self.paths, mode)?;
         let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
         let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
-        let (ro_mcp, ro_user) = self.engine.readonly_dynamic_tool_names();
         let compiled = spec
-            .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
-            .map_err(|err| HarnessError::Profile(err.message))?;
-        let compiled_plan = spec
-            .compile_agent_profile_with_plan_readonly_tools(&ro_mcp, &ro_user)
+            .compile_agent_profile_with_dynamic_tools(&mcp_tools, &user_plugin_tools)
             .map_err(|err| HarnessError::Profile(err.message))?;
         self.engine.set_profile_spec_settings(&spec);
         self.engine.configure_profile(&compiled)?;
-        self.engine.configure_profile(&compiled_plan)?;
         self.active_mode = mode;
         let effective_default_perm = spec
             .default_permission_mode
@@ -813,16 +799,11 @@ impl LiliaHarnessRuntime {
         let path = save_profile_spec(&self.paths, &spec)?;
         let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
         let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
-        let (ro_mcp, ro_user) = self.engine.readonly_dynamic_tool_names();
         let compiled = spec
-            .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
-            .map_err(|err| HarnessError::Profile(err.message))?;
-        let compiled_plan = spec
-            .compile_agent_profile_with_plan_readonly_tools(&ro_mcp, &ro_user)
+            .compile_agent_profile_with_dynamic_tools(&mcp_tools, &user_plugin_tools)
             .map_err(|err| HarnessError::Profile(err.message))?;
         self.engine.set_profile_spec_settings(&spec);
         self.engine.configure_profile(&compiled)?;
-        self.engine.configure_profile(&compiled_plan)?;
         if spec.mode == self.active_mode() {
             let effective_default_perm = spec
                 .default_permission_mode
@@ -857,16 +838,11 @@ impl LiliaHarnessRuntime {
         let loaded = read_custom_profile(&self.paths, name)?;
         let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
         let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
-        let (ro_mcp, ro_user) = self.engine.readonly_dynamic_tool_names();
         let compiled = loaded
-            .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
-            .map_err(|err| HarnessError::Profile(err.message))?;
-        let compiled_plan = loaded
-            .compile_agent_profile_with_plan_readonly_tools(&ro_mcp, &ro_user)
+            .compile_agent_profile_with_dynamic_tools(&mcp_tools, &user_plugin_tools)
             .map_err(|err| HarnessError::Profile(err.message))?;
         self.engine.set_profile_spec_settings(&loaded);
         self.engine.configure_profile(&compiled)?;
-        self.engine.configure_profile(&compiled_plan)?;
         Ok(path)
     }
 
@@ -886,16 +862,11 @@ impl LiliaHarnessRuntime {
                 let spec = load_profile_spec(&self.paths, LiliaMode::Standard)?;
                 let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
                 let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
-                let (ro_mcp, ro_user) = self.engine.readonly_dynamic_tool_names();
                 let compiled = spec
-                    .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
-                    .map_err(|err| HarnessError::Profile(err.message))?;
-                let compiled_plan = spec
-                    .compile_agent_profile_with_plan_readonly_tools(&ro_mcp, &ro_user)
+                    .compile_agent_profile_with_dynamic_tools(&mcp_tools, &user_plugin_tools)
                     .map_err(|err| HarnessError::Profile(err.message))?;
                 self.engine.set_profile_spec_settings(&spec);
                 self.engine.configure_profile(&compiled)?;
-                self.engine.configure_profile(&compiled_plan)?;
                 let effective_default_perm = spec
                     .default_permission_mode
                     .map(|m| m.as_agent_mode())
@@ -921,16 +892,11 @@ impl LiliaHarnessRuntime {
         let spec = read_custom_profile(&self.paths, name)?;
         let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
         let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
-        let (ro_mcp, ro_user) = self.engine.readonly_dynamic_tool_names();
         let compiled = spec
-            .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
-            .map_err(|err| HarnessError::Profile(err.message))?;
-        let compiled_plan = spec
-            .compile_agent_profile_with_plan_readonly_tools(&ro_mcp, &ro_user)
+            .compile_agent_profile_with_dynamic_tools(&mcp_tools, &user_plugin_tools)
             .map_err(|err| HarnessError::Profile(err.message))?;
         self.engine.set_profile_spec_settings(&spec);
         self.engine.configure_profile(&compiled)?;
-        self.engine.configure_profile(&compiled_plan)?;
         self.active_mode = spec.mode;
         let effective_default_perm = spec
             .default_permission_mode
@@ -949,30 +915,20 @@ impl LiliaHarnessRuntime {
     fn sync_mcp_tools_into_profiles(&self) -> Result<Vec<String>, HarnessError> {
         let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
         let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
-        let (ro_mcp, ro_user) = self.engine.readonly_dynamic_tool_names();
         for spec in load_all_profile_specs(&self.paths)? {
             let compiled = spec
-                .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
-                .map_err(|err| HarnessError::Profile(err.message))?;
-            let compiled_plan = spec
-                .compile_agent_profile_with_plan_readonly_tools(&ro_mcp, &ro_user)
+                .compile_agent_profile_with_dynamic_tools(&mcp_tools, &user_plugin_tools)
                 .map_err(|err| HarnessError::Profile(err.message))?;
             self.engine.set_profile_spec_settings(&spec);
             self.engine.configure_profile(&compiled)?;
-            self.engine.configure_profile(&compiled_plan)?;
         }
         for custom in read_custom_profiles(&self.paths)? {
             let compiled = custom
                 .spec
-                .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_plugin_tools)
-                .map_err(|err| HarnessError::Profile(err.message))?;
-            let compiled_plan = custom
-                .spec
-                .compile_agent_profile_with_plan_readonly_tools(&ro_mcp, &ro_user)
+                .compile_agent_profile_with_dynamic_tools(&mcp_tools, &user_plugin_tools)
                 .map_err(|err| HarnessError::Profile(err.message))?;
             self.engine.set_profile_spec_settings(&custom.spec);
             self.engine.configure_profile(&compiled)?;
-            self.engine.configure_profile(&compiled_plan)?;
         }
         Ok(mcp_tools)
     }
@@ -3154,6 +3110,23 @@ impl LiliaHarnessRuntime {
             &mounted,
             &self.plugins_dir(),
         )?)
+    }
+
+    pub fn inspect_prompt_assembly(&self, task_id: Option<&TaskId>) -> PromptAssemblyInspection {
+        let target = self.engine.resolve_prompt_target(
+            self.active_profile.profile_id.as_str(),
+            task_id,
+            None,
+            None,
+        );
+        self.engine.inspect_prompt_assembly(
+            target.mode,
+            &target.profile_id,
+            &target.user_custom_instructions,
+            &target.model_id,
+            &target.protocol_family,
+            target.plan_mode,
+        )
     }
 
     pub fn list_user_plugins(&self) -> Result<Vec<UserPluginSummary>, HarnessError> {

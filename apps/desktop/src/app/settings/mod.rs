@@ -414,6 +414,7 @@ impl LiliaDesktopApp {
                     let store = session.store;
                     apply_providers_sync_payload(store, *payload);
                     self.sync_permission_rules(store);
+                    let _ = self.sync_runtime_introspection(store);
                     if reset_form {
                         Self::clear_provider_draft_fields(store);
                     }
@@ -970,6 +971,22 @@ impl LiliaDesktopApp {
                 self.open_update_release_url_action(window_id, cx, &url)
             }
             SettingsMsg::RefreshKeyringStatus => self.sync_system_diagnostics(window_id, cx),
+            SettingsMsg::TogglePromptPreview => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let expanded = session
+                        .store
+                        .settings()
+                        .prompt_preview_expanded()
+                        .get_untracked();
+                    session
+                        .store
+                        .settings()
+                        .prompt_preview_expanded()
+                        .set(!expanded);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
             SettingsMsg::SystemDiagnosticsSynced {
                 autostart_enabled,
                 autostart_error,
@@ -1181,12 +1198,76 @@ impl LiliaDesktopApp {
         &self,
         store: Store<WorkbenchStore>,
     ) -> Result<(), DesktopError> {
-        let introspection = self
-            .harness_read()
-            .inspect_runtime()
-            .map_err(DesktopError::from)?;
+        let active_task = lilia_harness::TaskId::new(
+            store.shell().active_task_id().get_untracked().as_str(),
+        )
+        .ok();
+        let (introspection, prompt_inspection) = {
+            let guard = self.harness_read();
+            let introspection = guard.inspect_runtime().map_err(DesktopError::from)?;
+            let prompt_inspection = guard.inspect_prompt_assembly(active_task.as_ref());
+            (introspection, prompt_inspection)
+        };
         Self::apply_runtime_introspection(store, &introspection);
+        Self::apply_prompt_assembly_inspection(store, &prompt_inspection);
         Ok(())
+    }
+
+    pub(super) fn apply_prompt_assembly_inspection(
+        store: Store<WorkbenchStore>,
+        inspection: &lilia_harness::PromptAssemblyInspection,
+    ) {
+        let settings = store.settings();
+        if settings.prompt_model_id().get_untracked() != inspection.model_id {
+            settings
+                .prompt_model_id()
+                .set(inspection.model_id.clone());
+        }
+        if settings.prompt_model_family().get_untracked() != inspection.model_family_label {
+            settings
+                .prompt_model_family()
+                .set(inspection.model_family_label.clone());
+        }
+        if settings.prompt_prefix_hash().get_untracked() != inspection.prefix_hash {
+            settings
+                .prompt_prefix_hash()
+                .set(inspection.prefix_hash.clone());
+        }
+        if settings.prompt_prefix_tokens().get_untracked() != inspection.estimated_prefix_tokens {
+            settings
+                .prompt_prefix_tokens()
+                .set(inspection.estimated_prefix_tokens);
+        }
+        if settings.prompt_tool_tokens().get_untracked() != inspection.estimated_tool_tokens {
+            settings
+                .prompt_tool_tokens()
+                .set(inspection.estimated_tool_tokens);
+        }
+        if settings.prompt_plan_mode_active().get_untracked() != inspection.plan_mode_active {
+            settings
+                .prompt_plan_mode_active()
+                .set(inspection.plan_mode_active);
+        }
+        let rows = Self::prompt_layer_rows_from_inspection(inspection);
+        if settings.prompt_layers().get_untracked() != rows {
+            settings.prompt_layers().set(rows);
+        }
+    }
+
+    pub(in crate::app) fn prompt_layer_rows_from_inspection(
+        inspection: &lilia_harness::PromptAssemblyInspection,
+    ) -> Vec<crate::store::PromptLayerRow> {
+        inspection
+            .layers
+            .iter()
+            .map(|layer| crate::store::PromptLayerRow {
+                segment_id: layer.segment_id.clone(),
+                label: layer.label.clone(),
+                placement: layer.placement.clone(),
+                estimated_tokens: layer.estimated_tokens,
+                content: layer.content.clone(),
+            })
+            .collect()
     }
 
     pub(super) fn apply_runtime_introspection(
@@ -1301,11 +1382,17 @@ impl LiliaDesktopApp {
 
     pub(super) fn sync_telemetry_extras(&self, store: Store<WorkbenchStore>) {
         let task_id_str = store.shell().active_task_id().get_untracked();
-        let view = (!task_id_str.trim().is_empty())
+        let active_task_id = (!task_id_str.trim().is_empty())
             .then(|| TaskId::new(task_id_str).ok())
-            .flatten()
-            .and_then(|tid| self.harness_read().task_trajectory(&tid).ok());
+            .flatten();
+        let view = active_task_id
+            .as_ref()
+            .and_then(|tid| self.harness_read().task_trajectory(tid).ok());
         let snap = TelemetrySnapshot::from_view(view.as_ref());
+        let prompt_inspection = self
+            .harness_read()
+            .inspect_prompt_assembly(active_task_id.as_ref());
+        Self::apply_prompt_assembly_inspection(store, &prompt_inspection);
         let settings = store.settings();
         if settings.estimated_cost_label().get_untracked() != snap.estimated_cost_label {
             settings

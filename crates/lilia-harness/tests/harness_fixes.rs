@@ -16,7 +16,8 @@ use lilia_harness::{
     MEMORY_SEARCH_TOOL_NAME, MEMORY_UPDATE_TOOL_NAME, MemoryScope, MemorySource,
     PermissionDecision, PermissionDecisionKind, PermissionRule, PermissionRuleAction,
     ProductWorkflowRunStatus, ProjectId, ReasoningEffort, SaveAutomationInput, SaveMemoryInput,
-    SubagentExecutionMode, SubagentSpawnRequest, TaskId, project_trajectory_to_timeline_events,
+    SubagentExecutionMode, SubagentSpawnRequest, TaskId, is_mutating_tool_blocked_in_plan_mode,
+    project_trajectory_to_timeline_events,
 };
 use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_adapter_api::{
@@ -811,15 +812,32 @@ fn remote_mode_switch_configures_both_base_and_plan_profiles() {
         .expect("dispatch mode switch");
     assert_eq!(resp["activeMode"], "code");
 
-    // Verify `.plan` profile is configured and exposes read-only coding + workspace.glob tools.
-    let plan_tools: Vec<String> = runtime
-        .engine()
-        .tools_for_profile("lilia.profile.code.plan")
-        .into_iter()
-        .map(|t| t.name)
-        .collect();
-    assert!(plan_tools.iter().any(|t| t == "workspace.read_file"));
-    assert!(!plan_tools.iter().any(|t| t == "workspace.write_file"));
+    // Verify Code profile keeps deterministic read/write tools and runtime Plan Mode guard blocks writes.
+    let profile_tools = runtime.engine().tools_for_profile("lilia.profile.code");
+    let code_tools: Vec<String> = profile_tools.iter().map(|t| t.name.clone()).collect();
+    assert!(code_tools.iter().any(|t| t == "workspace.read_file"));
+    assert!(code_tools.iter().any(|t| t == "workspace.write_file"));
+    assert!(code_tools.iter().any(|t| t == "submit_plan"));
+    let read_desc = profile_tools
+        .iter()
+        .find(|t| t.name == "workspace.read_file")
+        .expect("workspace.read_file descriptor");
+    let write_desc = profile_tools
+        .iter()
+        .find(|t| t.name == "workspace.write_file")
+        .expect("workspace.write_file descriptor");
+    assert!(!is_mutating_tool_blocked_in_plan_mode(
+        "workspace.read_file",
+        Some(read_desc)
+    ));
+    assert!(is_mutating_tool_blocked_in_plan_mode(
+        "workspace.write_file",
+        Some(write_desc)
+    ));
+    assert!(
+        is_mutating_tool_blocked_in_plan_mode("unknown.tool", None),
+        "Plan Mode must fail closed when descriptor metadata is unavailable"
+    );
 }
 
 #[test]
@@ -902,6 +920,10 @@ fn volatile_context_providers_emit_trailing_placement_and_preserve_prompt_prefix
     assert_eq!(
         provider_placements.get("lilia.context.workspace"),
         Some(&ContextInjectionPlacement::Prefix)
+    );
+    assert_eq!(
+        provider_placements.get("lilia.context.workspace_tree"),
+        Some(&ContextInjectionPlacement::Trailing)
     );
     assert_eq!(
         provider_placements.get("lilia.context.skills"),
@@ -3298,10 +3320,24 @@ fn plan_mode_readonly_dynamic_tools_and_full_profile_spec_editing() {
     assert!(status.connected);
     let _ = mcp_srv.join();
 
-    runtime.switch_mode(LiliaMode::Code).expect("switch mode syncs plan");
-    let (ro_mcp, _) = runtime.engine().readonly_dynamic_tool_names();
-    assert!(ro_mcp.contains(&"mcp.srv.read_docs".to_owned()));
-    assert!(!ro_mcp.contains(&"mcp.srv.mutate_db".to_owned()));
+    runtime.switch_mode(LiliaMode::Code).expect("switch mode syncs mcp tools");
+    let code_descriptors = runtime.engine().tools_for_profile("lilia.profile.code");
+    let read_docs_desc = code_descriptors
+        .iter()
+        .find(|d| d.name == "mcp.srv.read_docs")
+        .expect("read_docs MCP descriptor");
+    let mutate_db_desc = code_descriptors
+        .iter()
+        .find(|d| d.name == "mcp.srv.mutate_db")
+        .expect("mutate_db MCP descriptor");
+    assert!(!is_mutating_tool_blocked_in_plan_mode(
+        "mcp.srv.read_docs",
+        Some(read_docs_desc)
+    ));
+    assert!(is_mutating_tool_blocked_in_plan_mode(
+        "mcp.srv.mutate_db",
+        Some(mutate_db_desc)
+    ));
 
     // Verify full LiliaProfileSpec editing (tool_allowlist, max_steps, default_permission_mode).
     let mut custom = LiliaProfileSpec::default_for_mode(LiliaMode::Code);
@@ -3329,18 +3365,21 @@ fn plan_mode_readonly_dynamic_tools_and_full_profile_spec_editing() {
             .effective_lilia_permission_for_profile("lilia.profile.custom_tight"),
         Some(LiliaPermissionMode::Bypass)
     );
-    let plan_compiled = activated
-        .compile_agent_profile_with_plan_readonly_tools(&ro_mcp, &[])
-        .expect("compile plan with allowlist");
-    let plan_tools: Vec<&str> = plan_compiled
+    let custom_compiled = activated
+        .compile_agent_profile_with_dynamic_tools(
+            &["mcp.srv.read_docs".into(), "mcp.srv.mutate_db".into()],
+            &[],
+        )
+        .expect("compile custom profile with allowlist");
+    let custom_tools: Vec<&str> = custom_compiled
         .plugins
         .iter()
         .flat_map(|p| p.tools.iter().map(String::as_str))
         .collect();
-    assert!(plan_tools.contains(&"mcp.srv.read_docs"));
-    assert!(plan_tools.contains(&"workspace.read_file"));
-    assert!(!plan_tools.contains(&"workspace.write_file"));
-    assert!(!plan_tools.contains(&"mcp.srv.mutate_db"));
+    assert!(custom_tools.contains(&"mcp.srv.read_docs"));
+    assert!(custom_tools.contains(&"workspace.read_file"));
+    assert!(!custom_tools.contains(&"workspace.write_file"));
+    assert!(!custom_tools.contains(&"mcp.srv.mutate_db"));
 }
 
 #[test]
@@ -3613,19 +3652,35 @@ fn mode_default_includes_memory_update_and_delete_for_writable_modes() {
         .iter()
         .flat_map(|p| p.tools.iter().cloned())
         .collect();
+    assert!(std_tools.iter().any(|t| t == MEMORY_SEARCH_TOOL_NAME));
     assert!(std_tools.iter().any(|t| t == MEMORY_UPDATE_TOOL_NAME));
     assert!(std_tools.iter().any(|t| t == MEMORY_DELETE_TOOL_NAME));
 
-    let plan_profile = LiliaProfileSpec::default_for_mode(LiliaMode::Standard)
-        .compile_plan_agent_profile()
-        .expect("compile plan");
-    let plan_tools: Vec<String> = plan_profile
-        .plugins
+    let mem_descriptors = lilia_harness::memory_tool_descriptors();
+    let search_desc = mem_descriptors
         .iter()
-        .flat_map(|p| p.tools.iter().cloned())
-        .collect();
-    assert!(!plan_tools.iter().any(|t| t == MEMORY_UPDATE_TOOL_NAME));
-    assert!(!plan_tools.iter().any(|t| t == MEMORY_DELETE_TOOL_NAME));
+        .find(|d| d.name == MEMORY_SEARCH_TOOL_NAME)
+        .expect("memory.search descriptor");
+    let update_desc = mem_descriptors
+        .iter()
+        .find(|d| d.name == MEMORY_UPDATE_TOOL_NAME)
+        .expect("memory.update descriptor");
+    let delete_desc = mem_descriptors
+        .iter()
+        .find(|d| d.name == MEMORY_DELETE_TOOL_NAME)
+        .expect("memory.delete descriptor");
+    assert!(!is_mutating_tool_blocked_in_plan_mode(
+        MEMORY_SEARCH_TOOL_NAME,
+        Some(search_desc)
+    ));
+    assert!(is_mutating_tool_blocked_in_plan_mode(
+        MEMORY_UPDATE_TOOL_NAME,
+        Some(update_desc)
+    ));
+    assert!(is_mutating_tool_blocked_in_plan_mode(
+        MEMORY_DELETE_TOOL_NAME,
+        Some(delete_desc)
+    ));
 }
 
 #[test]
@@ -5059,4 +5114,751 @@ fn failed_turn_formats_clean_error_persists_failed_event_and_projects_timeline_e
     let markdown = error_row.payload["markdown"].as_str().unwrap_or_default();
     assert!(markdown.contains("HTTP 402"), "markdown={markdown}");
     assert!(markdown.contains("balance is empty"), "markdown={markdown}");
+}
+
+#[test]
+fn kv_cache_prefix_stays_byte_identical_across_workspace_file_churn() {
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp workspace");
+    std::fs::write(ws.path().join("AGENTS.md"), "STATIC_RULE_KV_42\n").expect("write AGENTS.md");
+    std::fs::write(ws.path().join("alpha.txt"), "one\n").expect("write alpha");
+
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        text_result("Turn 1 ok"),
+        text_result("Turn 2 ok"),
+        text_result("Turn 3 ok"),
+    ]));
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Code,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![adapter.provider_config()],
+            default_provider_id: Some("scripted".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let project = runtime
+        .create_project("KVChurnProj", Some(&ws.path().display().to_string()))
+        .expect("project");
+    let task = runtime
+        .create_task(Some(&project.id), "KV Churn Task")
+        .expect("task");
+
+    runtime
+        .run_task_prompt(&task.id, "Turn 1 inspect")
+        .expect("turn 1");
+
+    // Mutate workspace files between turns (create new file, then delete and replace).
+    std::fs::write(ws.path().join("ephemeral_one.rs"), "fn tmp1() {}\n").expect("create file 1");
+    runtime
+        .run_task_prompt(&task.id, "Turn 2 inspect")
+        .expect("turn 2");
+
+    std::fs::remove_file(ws.path().join("ephemeral_one.rs")).expect("remove file 1");
+    std::fs::write(ws.path().join("ephemeral_two.rs"), "fn tmp2() {}\n").expect("create file 2");
+    runtime
+        .run_task_prompt(&task.id, "Turn 3 inspect")
+        .expect("turn 3");
+
+    let seen = adapter.seen_requests.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+
+    let extract_static_prefix = |msgs: &[AgentMessage]| -> Vec<String> {
+        msgs.iter()
+            .filter(|m| m.role == AgentRole::System && !is_trailing_context_message(m))
+            .map(|m| m.content.clone())
+            .collect()
+    };
+
+    let prefix_1 = extract_static_prefix(&seen[0].request.messages);
+    let prefix_2 = extract_static_prefix(&seen[1].request.messages);
+    let prefix_3 = extract_static_prefix(&seen[2].request.messages);
+    assert!(!prefix_1.is_empty());
+    assert_eq!(prefix_1, prefix_2, "Turn 2 static Prefix must match Turn 1");
+    assert_eq!(prefix_1, prefix_3, "Turn 3 static Prefix must match Turn 1");
+
+    let prefix_joined = prefix_1.join("\n");
+    assert!(prefix_joined.contains("STATIC_RULE_KV_42"));
+    assert!(!prefix_joined.contains("ephemeral_one.rs"));
+    assert!(!prefix_joined.contains("ephemeral_two.rs"));
+
+    // Latest Trailing tree injection on Turn 3 reflects ephemeral_two.rs and not ephemeral_one.rs.
+    let turn3_trailing_trees: Vec<&str> = seen[2]
+        .request
+        .messages
+        .iter()
+        .filter(|m| {
+            m.role == AgentRole::System
+                && is_trailing_context_message(m)
+                && m.content.contains("Workspace top-level entries:")
+        })
+        .map(|m| m.content.as_str())
+        .collect();
+    let latest_tree = turn3_trailing_trees
+        .last()
+        .expect("expected Trailing workspace tree on Turn 3");
+    assert!(latest_tree.contains("ephemeral_two.rs"));
+    assert!(!latest_tree.contains("ephemeral_one.rs"));
+}
+
+#[test]
+fn model_family_overlay_selection_adapts_system_prompt_without_changing_core() {
+    use lilia_harness::prompt_engine::ModelPromptFamily;
+
+    let run_for_model = |model_id: &str| -> (Vec<String>, String) {
+        let home = tempfile::tempdir().expect("temp home");
+        let adapter = Arc::new(ScriptedAdapter::new(vec![text_result("ok")]));
+        let mut models = BTreeMap::new();
+        models.insert(model_id.to_owned(), ModelCapability::default());
+        let provider_cfg = LiliaProviderConfig::Adapter {
+            descriptor: ProviderInstanceDescriptor {
+                provider_id: "scripted-custom".into(),
+                adapter_id: adapter.descriptor.adapter_id.clone(),
+                endpoint: "http://127.0.0.1:0".into(),
+                credential: CredentialRef {
+                    credential_id: "k".into(),
+                    revision: 1,
+                },
+                models,
+                headers: BTreeMap::new(),
+                compatibility: BTreeMap::new(),
+                remote_execution_allowed: false,
+            },
+            adapter: Arc::clone(&adapter) as Arc<dyn ModelProtocolAdapter>,
+            set_as_default: true,
+        };
+        let runtime = LiliaHarnessRuntime::open_with_options(
+            LiliaDataPaths::from_home(home.path()),
+            LiliaMode::Code,
+            LiliaHarnessOptions {
+                providers: vec![provider_cfg],
+                default_provider_id: Some("scripted-custom".into()),
+                ..Default::default()
+            },
+        )
+        .expect("open runtime");
+        let task = runtime.create_task(None, "Overlay Test").expect("task");
+        let inspection = runtime.inspect_prompt_assembly(Some(&task.id));
+        runtime.run_task_prompt(&task.id, "Check overlay").expect("run");
+
+        let seen = adapter.seen_requests.lock().unwrap();
+        let sys: Vec<String> = seen[0]
+            .request
+            .messages
+            .iter()
+            .filter(|m| m.role == AgentRole::System && !is_trailing_context_message(m))
+            .map(|m| m.content.clone())
+            .collect();
+        (sys, inspection.model_family_id)
+    };
+
+    let (claude_sys, claude_family) = run_for_model("claude-sonnet-4-6");
+    let (gpt_sys, gpt_family) = run_for_model("gpt-5.4");
+    let (universal_sys, universal_family) = run_for_model("custom-unknown-v1");
+
+    assert_eq!(claude_family, ModelPromptFamily::Claude.as_str());
+    assert_eq!(gpt_family, ModelPromptFamily::OpenAiGpt.as_str());
+    assert_eq!(universal_family, ModelPromptFamily::Universal.as_str());
+
+    let core = lilia_contracts::harness_core_prompt();
+    let claude_joined = claude_sys.join("\n");
+    let gpt_joined = gpt_sys.join("\n");
+    let universal_joined = universal_sys.join("\n");
+
+    assert!(claude_joined.contains(core));
+    assert!(gpt_joined.contains(core));
+    assert!(universal_joined.contains(core));
+
+    assert!(claude_joined.contains(ModelPromptFamily::Claude.overlay_text()));
+    assert!(!claude_joined.contains(ModelPromptFamily::OpenAiGpt.overlay_text()));
+
+    assert!(gpt_joined.contains(ModelPromptFamily::OpenAiGpt.overlay_text()));
+    assert!(!gpt_joined.contains(ModelPromptFamily::Claude.overlay_text()));
+
+    assert!(universal_joined.contains(ModelPromptFamily::Universal.overlay_text()));
+}
+
+#[test]
+fn subagent_shares_parent_static_system_prefix_and_places_role_in_user_prompt() {
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp workspace");
+    std::fs::write(ws.path().join("AGENTS.md"), "SHARED_PROJECT_RULE\n").expect("write AGENTS.md");
+
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        text_result("Parent turn done"),
+        text_result("Child explorer done"),
+    ]));
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Code,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![adapter.provider_config()],
+            default_provider_id: Some("scripted".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let project = runtime
+        .create_project("SubagentPrefixProj", Some(&ws.path().display().to_string()))
+        .expect("project");
+    let task = runtime
+        .create_task(Some(&project.id), "Subagent Prefix Share")
+        .expect("task");
+
+    runtime
+        .run_task_prompt(&task.id, "Parent baseline turn")
+        .expect("parent turn");
+
+    let subagent_res = runtime
+        .spawn_subagent(
+            &task.id,
+            SubagentSpawnRequest {
+                mode: SubagentExecutionMode::AgentAsTool,
+                prompt: Some("Map out crate dependencies".into()),
+                role: Some("explorer".into()),
+                tasks: Vec::new(),
+                allowed_tools: Vec::new(),
+                max_steps: Some(4),
+                max_total_tokens: None,
+                read_only: true,
+                inherit_conversation: false,
+                isolate_worktree: false,
+            },
+        )
+        .expect("spawn explorer subagent");
+    assert_eq!(subagent_res.runs.len(), 1);
+
+    let seen = adapter.seen_requests.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+
+    let static_sys = |msgs: &[AgentMessage]| -> Vec<String> {
+        msgs.iter()
+            .filter(|m| m.role == AgentRole::System && !is_trailing_context_message(m))
+            .map(|m| m.content.clone())
+            .collect()
+    };
+
+    let parent_sys = static_sys(&seen[0].request.messages);
+    let child_sys = static_sys(&seen[1].request.messages);
+    assert!(!parent_sys.is_empty());
+    assert_eq!(
+        parent_sys, child_sys,
+        "child subagent must share byte-identical static system prefix with parent"
+    );
+    assert!(!child_sys.join("\n").contains("<subagent-instructions>"));
+
+    let child_user_prompt = seen[1]
+        .request
+        .messages
+        .iter()
+        .filter(|m| m.role == AgentRole::User)
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(child_user_prompt.contains("<subagent-instructions>"));
+    assert!(child_user_prompt.contains(lilia_contracts::harness_subagent_baseline()));
+    assert!(
+        child_user_prompt.contains(
+            lilia_contracts::harness_subagent_role_prompt("explorer")
+                .expect("explorer role prompt")
+        )
+    );
+    assert!(child_user_prompt.contains("Map out crate dependencies"));
+}
+
+#[test]
+fn skills_activation_preserves_static_kv_prefix_and_injects_body_in_trailing() {
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp workspace");
+    let skill_dir = home.path().join("skills").join("kv-skill");
+    std::fs::create_dir_all(&skill_dir).expect("create skill dir");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: kv-skill\ndescription: Cached skill catalog check\nslash-command: /kv-skill\n---\nUNIQUE_SKILL_BODY_KV_991: check invariants carefully.\n",
+    )
+    .expect("write skill");
+
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        text_result("Turn 1 ok"),
+        text_result("Turn 2 ok"),
+        text_result("Turn 3 ok"),
+    ]));
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Code,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![adapter.provider_config()],
+            default_provider_id: Some("scripted".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let project = runtime
+        .create_project("SkillsKV", Some(&ws.path().display().to_string()))
+        .expect("project");
+    let task = runtime
+        .create_task(Some(&project.id), "Skills KV Prefix")
+        .expect("task");
+
+    runtime
+        .run_task_prompt(&task.id, "Regular prompt")
+        .expect("turn 1");
+    runtime
+        .run_task_prompt(&task.id, "/kv-skill inspect module")
+        .expect("turn 2");
+    runtime
+        .run_task_prompt(&task.id, "Follow-up plain turn")
+        .expect("turn 3");
+
+    let seen = adapter.seen_requests.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+
+    let extract_prefix = |msgs: &[AgentMessage]| -> Vec<String> {
+        msgs.iter()
+            .filter(|m| m.role == AgentRole::System && !is_trailing_context_message(m))
+            .map(|m| m.content.clone())
+            .collect()
+    };
+    let p1 = extract_prefix(&seen[0].request.messages);
+    let p2 = extract_prefix(&seen[1].request.messages);
+    let p3 = extract_prefix(&seen[2].request.messages);
+    assert_eq!(p1, p2, "activating a skill must not change Prefix messages");
+    assert_eq!(p1, p3, "deactivating a skill must not change Prefix messages");
+    let p1_joined = p1.join("\n");
+    assert!(p1_joined.contains("/kv-skill"));
+    assert!(!p1_joined.contains("UNIQUE_SKILL_BODY_KV_991"));
+
+    let t2_trailing: String = seen[1]
+        .request
+        .messages
+        .iter()
+        .filter(|m| m.role == AgentRole::System && is_trailing_context_message(m))
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        t2_trailing.contains("UNIQUE_SKILL_BODY_KV_991"),
+        "expected active skill body in Turn 2 Trailing context, got: {t2_trailing}"
+    );
+}
+
+#[test]
+fn legacy_profile_context_providers_auto_append_trailing_counterparts() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let paths = LiliaDataPaths::from_home(temp.path());
+
+    // 1. Legacy v1 persisted profile (no `schema_version` field -> 0) auto-migrates split providers.
+    let profiles_dir = lilia_harness::profiles_dir(&paths);
+    std::fs::create_dir_all(&profiles_dir).expect("create profiles dir");
+    let legacy_json = serde_json::json!({
+        "profile_id": "lilia.profile.custom.legacy_one",
+        "mode": "code",
+        "runtime_mode": "production",
+        "protocol_family": "openai.chat-completions",
+        "adapter_id": "mutsuki.adapter.openai",
+        "provider_instance_id": "lilia.provider.default",
+        "model_id": "deepseek-chat",
+        "system_instructions": [],
+        "enabled_context_providers": [
+            "lilia.context.workspace",
+            "lilia.context.skills",
+            "lilia.context.workspace"
+        ]
+    });
+    std::fs::write(
+        profiles_dir.join("legacy_one.json"),
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .expect("write legacy json");
+
+    let loaded_legacy =
+        lilia_harness::load_custom_profile(&paths, "legacy_one").expect("load legacy");
+    assert_eq!(
+        loaded_legacy.schema_version,
+        lilia_harness::CURRENT_PROFILE_SCHEMA_VERSION
+    );
+    let compiled_legacy = loaded_legacy
+        .compile_agent_profile()
+        .expect("legacy profile compiles cleanly");
+    assert_eq!(
+        compiled_legacy.context.provider_ids,
+        vec![
+            "lilia.context.workspace".to_owned(),
+            "lilia.context.skills".to_owned(),
+            "lilia.context.workspace_tree".to_owned(),
+            lilia_harness::SKILLS_ACTIVE_CONTEXT_PROVIDER_ID.to_owned(),
+        ]
+    );
+
+    // 2. Current v2 custom profile preserves explicit opt-out of `workspace_tree` / `skills_active`.
+    let mut v2_spec = LiliaProfileSpec::default_for_mode(LiliaMode::Code);
+    v2_spec.enabled_context_providers = vec![
+        "lilia.context.workspace".to_owned(),
+        "lilia.context.skills".to_owned(),
+    ];
+    lilia_harness::save_custom_profile(&paths, "optout_v2", &v2_spec)
+        .expect("save v2 opt-out profile");
+    let loaded_v2 = lilia_harness::load_custom_profile(&paths, "optout_v2").expect("load v2");
+    let compiled_v2 = loaded_v2
+        .compile_agent_profile()
+        .expect("v2 opt-out profile compiles");
+    assert_eq!(
+        compiled_v2.context.provider_ids,
+        vec![
+            "lilia.context.workspace".to_owned(),
+            "lilia.context.skills".to_owned(),
+        ],
+        "v2 profile must preserve user opt-out of Trailing workspace_tree/skills_active"
+    );
+}
+
+#[test]
+fn manual_plan_mode_exit_injects_one_shot_trailing_reminder_and_keeps_prefix_stable() {
+    use lilia_harness::{plan_mode_active_reminder, plan_mode_exited_reminder};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp workspace");
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        text_result("Turn 1 planned"),
+        text_result("Turn 2 unlocked"),
+        text_result("Turn 3 normal"),
+    ]));
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Code,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![adapter.provider_config()],
+            default_provider_id: Some("scripted".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let task = runtime
+        .create_task(None, "Manual Plan Exit")
+        .expect("task");
+    runtime
+        .set_task_plan_mode(&task.id, true)
+        .expect("enable plan mode");
+    runtime
+        .run_task_prompt(&task.id, "Turn 1 plan")
+        .expect("turn 1");
+
+    // User manually disables Plan Mode without submit_plan approval.
+    runtime
+        .set_task_plan_mode(&task.id, false)
+        .expect("manual disable plan mode");
+    runtime
+        .run_task_prompt(&task.id, "Turn 2 start editing")
+        .expect("turn 2");
+    runtime
+        .run_task_prompt(&task.id, "Turn 3 continue editing")
+        .expect("turn 3");
+
+    let seen = adapter.seen_requests.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+
+    let extract_prefix = |msgs: &[AgentMessage]| -> Vec<String> {
+        msgs.iter()
+            .filter(|m| m.role == AgentRole::System && !is_trailing_context_message(m))
+            .map(|m| m.content.clone())
+            .collect()
+    };
+    assert_eq!(
+        extract_prefix(&seen[0].request.messages),
+        extract_prefix(&seen[1].request.messages)
+    );
+    assert_eq!(
+        extract_prefix(&seen[0].request.messages),
+        extract_prefix(&seen[2].request.messages)
+    );
+
+    assert!(seen[0].request.messages.iter().any(|m| {
+        m.role == AgentRole::System
+            && is_trailing_context_message(m)
+            && m.content.contains(plan_mode_active_reminder())
+    }));
+
+    let exit_count_turn2 = seen[1]
+        .request
+        .messages
+        .iter()
+        .filter(|m| {
+            m.role == AgentRole::System
+                && is_trailing_context_message(m)
+                && m.content.contains(plan_mode_exited_reminder())
+        })
+        .count();
+    let exit_count_turn3 = seen[2]
+        .request
+        .messages
+        .iter()
+        .filter(|m| {
+            m.role == AgentRole::System
+                && is_trailing_context_message(m)
+                && m.content.contains(plan_mode_exited_reminder())
+        })
+        .count();
+    assert_eq!(exit_count_turn2, 1, "Turn 2 must inject 1-shot plan exit reminder");
+    assert_eq!(
+        exit_count_turn3, 0,
+        "Turn 3 must not repeat the 1-shot plan exit reminder"
+    );
+}
+
+#[test]
+fn subagent_inherits_parent_task_provider_override_and_overlay() {
+    use lilia_harness::prompt_engine::ModelPromptFamily;
+
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp workspace");
+
+    let default_adapter = Arc::new(ScriptedAdapter::new(vec![text_result("unused default")]));
+    let claude_adapter = Arc::new(ScriptedAdapter::new(vec![
+        text_result("Parent claude ok"),
+        text_result("Child claude ok"),
+    ]));
+
+    let mut default_models = BTreeMap::new();
+    default_models.insert("gpt-5.4".to_owned(), ModelCapability::default());
+    let default_cfg = LiliaProviderConfig::Adapter {
+        descriptor: ProviderInstanceDescriptor {
+            provider_id: "default-openai".into(),
+            adapter_id: default_adapter.descriptor.adapter_id.clone(),
+            endpoint: "http://127.0.0.1:0".into(),
+            credential: CredentialRef {
+                credential_id: "k1".into(),
+                revision: 1,
+            },
+            models: default_models,
+            headers: BTreeMap::new(),
+            compatibility: BTreeMap::new(),
+            remote_execution_allowed: false,
+        },
+        adapter: Arc::clone(&default_adapter) as Arc<dyn ModelProtocolAdapter>,
+        set_as_default: true,
+    };
+
+    let mut claude_models = BTreeMap::new();
+    claude_models.insert("claude-sonnet-4-6".to_owned(), ModelCapability::default());
+    let claude_cfg = LiliaProviderConfig::Adapter {
+        descriptor: ProviderInstanceDescriptor {
+            provider_id: "secondary-claude".into(),
+            adapter_id: claude_adapter.descriptor.adapter_id.clone(),
+            endpoint: "http://127.0.0.1:0".into(),
+            credential: CredentialRef {
+                credential_id: "k2".into(),
+                revision: 1,
+            },
+            models: claude_models,
+            headers: BTreeMap::new(),
+            compatibility: BTreeMap::new(),
+            remote_execution_allowed: false,
+        },
+        adapter: Arc::clone(&claude_adapter) as Arc<dyn ModelProtocolAdapter>,
+        set_as_default: false,
+    };
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Code,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![default_cfg, claude_cfg],
+            default_provider_id: Some("default-openai".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let project = runtime
+        .create_project("SubagentProviderOverride", Some(&ws.path().display().to_string()))
+        .expect("project");
+    let task = runtime
+        .create_task(Some(&project.id), "Provider Override Task")
+        .expect("task");
+    runtime
+        .set_task_provider_override(&task.id, Some("secondary-claude"))
+        .expect("set provider override");
+
+    runtime
+        .run_task_prompt(&task.id, "Parent turn on overridden provider")
+        .expect("parent turn");
+    let subagent_res = runtime
+        .spawn_subagent(
+            &task.id,
+            SubagentSpawnRequest {
+                mode: SubagentExecutionMode::AgentAsTool,
+                prompt: Some("Inspect crate structure".into()),
+                role: Some("explorer".into()),
+                tasks: Vec::new(),
+                allowed_tools: Vec::new(),
+                max_steps: Some(4),
+                max_total_tokens: None,
+                read_only: true,
+                inherit_conversation: false,
+                isolate_worktree: false,
+            },
+        )
+        .expect("spawn child");
+    assert_eq!(subagent_res.runs.len(), 1);
+
+    assert_eq!(default_adapter.calls.load(Ordering::SeqCst), 0);
+    let claude_seen = claude_adapter.seen_requests.lock().unwrap();
+    assert_eq!(claude_seen.len(), 2);
+    let child_sys: String = claude_seen[1]
+        .request
+        .messages
+        .iter()
+        .filter(|m| m.role == AgentRole::System && !is_trailing_context_message(m))
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(child_sys.contains(ModelPromptFamily::Claude.overlay_text()));
+}
+
+#[test]
+fn custom_profile_explicit_model_and_task_provider_override_match_prompt_target() {
+    use lilia_harness::prompt_engine::ModelPromptFamily;
+
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp workspace");
+
+    let default_adapter = Arc::new(ScriptedAdapter::new(vec![
+        text_result("Custom profile turn ok"),
+    ]));
+    let gemini_adapter = Arc::new(ScriptedAdapter::new(vec![
+        text_result("Gemini override turn ok"),
+    ]));
+
+    let mut default_models = BTreeMap::new();
+    default_models.insert("gpt-5.4".to_owned(), ModelCapability::default());
+    let default_cfg = LiliaProviderConfig::Adapter {
+        descriptor: ProviderInstanceDescriptor {
+            provider_id: "default-openai".into(),
+            adapter_id: default_adapter.descriptor.adapter_id.clone(),
+            endpoint: "http://127.0.0.1:0".into(),
+            credential: CredentialRef {
+                credential_id: "k1".into(),
+                revision: 1,
+            },
+            models: default_models,
+            headers: BTreeMap::new(),
+            compatibility: BTreeMap::new(),
+            remote_execution_allowed: false,
+        },
+        adapter: Arc::clone(&default_adapter) as Arc<dyn ModelProtocolAdapter>,
+        set_as_default: true,
+    };
+
+    let mut gemini_models = BTreeMap::new();
+    gemini_models.insert("gemini-2.5-pro".to_owned(), ModelCapability::default());
+    let gemini_cfg = LiliaProviderConfig::Adapter {
+        descriptor: ProviderInstanceDescriptor {
+            provider_id: "secondary-gemini".into(),
+            adapter_id: gemini_adapter.descriptor.adapter_id.clone(),
+            endpoint: "http://127.0.0.1:0".into(),
+            credential: CredentialRef {
+                credential_id: "k2".into(),
+                revision: 1,
+            },
+            models: gemini_models,
+            headers: BTreeMap::new(),
+            compatibility: BTreeMap::new(),
+            remote_execution_allowed: false,
+        },
+        adapter: Arc::clone(&gemini_adapter) as Arc<dyn ModelProtocolAdapter>,
+        set_as_default: false,
+    };
+
+    let mut runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Code,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![default_cfg, gemini_cfg],
+            default_provider_id: Some("default-openai".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    // 1. Custom profile with explicit `model_id = "claude-sonnet-4-6"` on default provider
+    // must use `claude-sonnet-4-6` (and Claude overlay) in both inspection and turn requests.
+    let mut custom_spec = LiliaProfileSpec::default_for_mode(LiliaMode::Code);
+    custom_spec.model_id = "claude-sonnet-4-6".to_owned();
+    runtime
+        .save_custom_profile("claude-custom", &custom_spec)
+        .expect("save custom profile");
+    runtime
+        .activate_custom_profile("claude-custom")
+        .expect("activate custom profile");
+
+    let custom_task = runtime
+        .create_task(None, "Custom profile task")
+        .expect("custom task");
+    let custom_inspection = runtime.inspect_prompt_assembly(Some(&custom_task.id));
+    assert_eq!(custom_inspection.model_id, "claude-sonnet-4-6");
+    assert_eq!(custom_inspection.model_family_id, "claude");
+
+    runtime
+        .run_task_prompt(&custom_task.id, "Check custom profile model")
+        .expect("run custom profile turn");
+    let default_seen = default_adapter.seen_requests.lock().unwrap();
+    assert_eq!(default_seen.len(), 1);
+    assert_eq!(default_seen[0].request.model, "claude-sonnet-4-6");
+    let custom_sys = default_seen[0]
+        .request
+        .messages
+        .iter()
+        .filter(|m| m.role == AgentRole::System && !is_trailing_context_message(m))
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(custom_sys.contains(ModelPromptFamily::Claude.overlay_text()));
+    drop(default_seen);
+
+    // 2. Task-level `provider_override` without `model_override` resolves to that provider's
+    // default model (`gemini-2.5-pro`) in both inspection and turn execution.
+    runtime
+        .switch_mode(LiliaMode::Code)
+        .expect("switch back to built-in Code mode");
+    let gemini_task = runtime
+        .create_task(None, "Gemini override task")
+        .expect("gemini task");
+    runtime
+        .set_task_provider_override(&gemini_task.id, Some("secondary-gemini"))
+        .expect("set gemini provider override");
+
+    let gemini_inspection = runtime.inspect_prompt_assembly(Some(&gemini_task.id));
+    assert_eq!(gemini_inspection.model_id, "gemini-2.5-pro");
+    assert_eq!(gemini_inspection.model_family_id, "gemini");
+
+    runtime
+        .run_task_prompt(&gemini_task.id, "Check task provider override")
+        .expect("run gemini override turn");
+    let gemini_seen = gemini_adapter.seen_requests.lock().unwrap();
+    assert_eq!(gemini_seen.len(), 1);
+    assert_eq!(gemini_seen[0].request.model, "gemini-2.5-pro");
+    let gemini_sys = gemini_seen[0]
+        .request
+        .messages
+        .iter()
+        .filter(|m| m.role == AgentRole::System && !is_trailing_context_message(m))
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(gemini_sys.contains(ModelPromptFamily::Gemini.overlay_text()));
 }

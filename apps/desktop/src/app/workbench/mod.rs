@@ -991,6 +991,17 @@ impl LiliaDesktopApp {
             context_provider_rows_from_introspection(&introspection);
         initial.settings.user_plugins =
             user_plugin_rows_from_summaries(&introspection.user_plugins);
+        let active_tid = (!active_task_id.is_empty())
+            .then(|| TaskId::new(&active_task_id).ok())
+            .flatten();
+        let prompt_inspection = guard.inspect_prompt_assembly(active_tid.as_ref());
+        initial.settings.prompt_model_id = prompt_inspection.model_id.clone();
+        initial.settings.prompt_model_family = prompt_inspection.model_family_label.clone();
+        initial.settings.prompt_prefix_hash = prompt_inspection.prefix_hash.clone();
+        initial.settings.prompt_prefix_tokens = prompt_inspection.estimated_prefix_tokens;
+        initial.settings.prompt_tool_tokens = prompt_inspection.estimated_tool_tokens;
+        initial.settings.prompt_plan_mode_active = prompt_inspection.plan_mode_active;
+        initial.settings.prompt_layers = Self::prompt_layer_rows_from_inspection(&prompt_inspection);
 
         let browser_available = guard.browser_available();
         initial.tools.browser.browser_available = browser_available;

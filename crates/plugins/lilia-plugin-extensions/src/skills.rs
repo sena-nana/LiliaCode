@@ -26,10 +26,14 @@ use serde_json::{Value, json};
 
 use crate::error::ExtensionsError;
 
-/// Mutsuki context provider ID injecting discovered Skills into Agent context.
+/// Mutsuki context provider ID injecting static Skills catalog into Agent context (`Prefix`).
 pub const SKILLS_CONTEXT_PROVIDER_ID: &str = "lilia.context.skills";
-/// Mutsuki plugin ID hosting the skills context provider runner.
+/// Mutsuki plugin ID hosting the static skills catalog context provider runner.
 pub const SKILLS_CONTEXT_PLUGIN_ID: &str = "lilia.plugin.extensions.skills.context";
+/// Mutsuki context provider ID injecting turn-active skill bodies into Agent context (`Trailing`).
+pub const SKILLS_ACTIVE_CONTEXT_PROVIDER_ID: &str = "lilia.context.skills_active";
+/// Mutsuki plugin ID hosting the trailing active-skills context provider runner.
+pub const SKILLS_ACTIVE_CONTEXT_PLUGIN_ID: &str = "lilia.plugin.extensions.skills_active.context";
 /// Mutsuki plugin ID hosting the `skills.load` tool runner.
 pub const SKILLS_PLUGIN_ID: &str = "lilia.plugin.skills";
 /// Mutsuki runner ID for `skills.load`.
@@ -1373,6 +1377,7 @@ fn unquote_yaml_scalar(val: &str) -> String {
 
 /// Callback invoked when `skills.load` loads a skill for a session (`session_id`, `skill`).
 pub type SkillLoadedCallback = Arc<dyn Fn(Option<&str>, &SkillDescriptor) + Send + Sync>;
+pub type ActiveSkillsResolver = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
 
 /// Watches configured skill directories (`$LILIA_HOME/skills` and workspace skill roots)
 /// and fires `on_change` whenever `SKILL.md` or `scripts/` files change on disk.
@@ -1429,6 +1434,7 @@ pub struct SkillsContextConfig {
     pub max_summary_bytes: usize,
     resolver: Option<Arc<dyn WorkspaceResolver>>,
     on_skill_loaded: Option<SkillLoadedCallback>,
+    active_skills_resolver: Option<ActiveSkillsResolver>,
 }
 
 impl std::fmt::Debug for SkillsContextConfig {
@@ -1438,6 +1444,7 @@ impl std::fmt::Debug for SkillsContextConfig {
             .field("workspace_root", &self.workspace_root)
             .field("max_summary_bytes", &self.max_summary_bytes)
             .field("has_resolver", &self.resolver.is_some())
+            .field("has_active_skills_resolver", &self.active_skills_resolver.is_some())
             .finish()
     }
 }
@@ -1450,6 +1457,7 @@ impl SkillsContextConfig {
             max_summary_bytes: DEFAULT_MAX_SKILLS_SUMMARY_BYTES,
             resolver: None,
             on_skill_loaded: None,
+            active_skills_resolver: None,
         }
     }
 
@@ -1460,6 +1468,11 @@ impl SkillsContextConfig {
 
     pub fn with_on_skill_loaded(mut self, callback: SkillLoadedCallback) -> Self {
         self.on_skill_loaded = Some(callback);
+        self
+    }
+
+    pub fn with_active_skills_resolver(mut self, resolver: ActiveSkillsResolver) -> Self {
+        self.active_skills_resolver = Some(resolver);
         self
     }
 
@@ -1478,11 +1491,18 @@ impl SkillsContextConfig {
     }
 }
 
-/// Builds the Mutsuki `PluginBuilder` hosting the `lilia.context.skills` context provider runner.
+/// Builds the Mutsuki `PluginBuilder` hosting the static `lilia.context.skills` catalog runner.
 pub fn skills_context_plugin(config: SkillsContextConfig) -> PluginBuilder {
     PluginBuilder::new(SKILLS_CONTEXT_PLUGIN_ID)
         .protocol::<AgentContextProviderCollectProtocol>()
         .runner(Box::new(SkillsContextRunner::new(config)))
+}
+
+/// Builds the Mutsuki `PluginBuilder` hosting the trailing `lilia.context.skills_active` runner.
+pub fn skills_active_context_plugin(config: SkillsContextConfig) -> PluginBuilder {
+    PluginBuilder::new(SKILLS_ACTIVE_CONTEXT_PLUGIN_ID)
+        .protocol::<AgentContextProviderCollectProtocol>()
+        .runner(Box::new(SkillsActiveContextRunner::new(config)))
 }
 
 /// Protocol marker for executing `skills.load`.
@@ -1632,7 +1652,7 @@ impl Runner for SkillsToolRunner {
     }
 }
 
-/// Mutsuki [`Runner`] handling `AgentContextProviderCollectProtocol` for `lilia.context.skills`.
+/// Mutsuki [`Runner`] handling `AgentContextProviderCollectProtocol` for `lilia.context.skills` (static catalog).
 pub struct SkillsContextRunner {
     descriptor: RunnerDescriptor,
     config: SkillsContextConfig,
@@ -1647,103 +1667,13 @@ impl SkillsContextRunner {
     }
 
     fn run_task(&self, task: &Task) -> RuntimeResult<RunnerResult> {
-        if task.protocol_id != AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL {
-            return Err(unsupported_protocol(SKILLS_CONTEXT_PLUGIN_ID, task));
-        }
-        let request: ContextProviderRequest = task_payload(SKILLS_CONTEXT_PLUGIN_ID, task)?;
-        if request.provider_id != SKILLS_CONTEXT_PROVIDER_ID {
-            return Err(runtime_failure(
-                SKILLS_CONTEXT_PLUGIN_ID,
-                &task.task_id,
-                AgentError::invalid_input(format!(
-                    "context provider `{SKILLS_CONTEXT_PROVIDER_ID}` cannot serve `{}`",
-                    request.provider_id
-                )),
-            ));
-        }
-
-        let workspace_root = self
-            .config
-            .resolve_workspace_root(Some(&request.session_id));
-        let registry =
-            SkillRegistry::discover(self.config.lilia_home.as_deref(), workspace_root.as_deref())
-                .map_err(|err| {
-                runtime_failure(
-                    SKILLS_CONTEXT_PLUGIN_ID,
-                    &task.task_id,
-                    AgentError::new(err.code(), err.to_string()),
-                )
-            })?;
-
-        let source_version = request
-            .input
-            .get("source_version")
-            .and_then(Value::as_str)
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or("1");
-        let items = collect_skill_context_items(
-            &registry,
-            &request.input,
-            self.config.max_summary_bytes,
-            source_version,
-        );
-
-        let summary = if items.is_empty() {
-            "Skills: none discovered.".to_owned()
-        } else {
-            items
-                .iter()
-                .map(|item| item.summary.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        };
-        let estimated_bytes = summary.len() as u64;
-        let estimated_tokens = if items.is_empty() {
-            estimated_bytes.div_ceil(4).max(1)
-        } else {
-            items.iter().map(|item| item.estimated_tokens).sum()
-        };
-        let required = request
-            .input
-            .get("required")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-        let output = ContextProviderResult {
-            provider_id: request.provider_id,
-            summary,
-            details: None,
-            estimated_tokens,
-            estimated_bytes,
-            priority: 0,
-            required,
-            placement: ContextInjectionPlacement::Prefix,
-        };
-        let output_value = serde_json::to_value(&output).map_err(|err| {
-            runtime_failure(
-                SKILLS_CONTEXT_PLUGIN_ID,
-                &task.task_id,
-                AgentError::invalid_input(err.to_string()),
-            )
-        })?;
-        let items_value = serde_json::json!({
-            "provider_id": SKILLS_CONTEXT_PROVIDER_ID,
-            "items": items,
-        });
-
-        let mut result = RunnerResult::completed(task.task_id.clone());
-        result.output = Some(output_value.clone());
-        result.events.push(DomainEvent {
-            event_id: format!("{}:items", task.task_id),
-            kind: "lilia.context.skills.items".into(),
-            payload: items_value,
-        });
-        result.events.push(DomainEvent {
-            event_id: format!("{}:result", task.task_id),
-            kind: "lilia.context.skills.collected".into(),
-            payload: output_value,
-        });
-        Ok(result)
+        run_skills_context_task(
+            task,
+            SKILLS_CONTEXT_PLUGIN_ID,
+            SKILLS_CONTEXT_PROVIDER_ID,
+            ContextInjectionPlacement::Prefix,
+            &self.config,
+        )
     }
 }
 
@@ -1764,27 +1694,242 @@ impl Runner for SkillsContextRunner {
     }
 }
 
-/// Collects deterministic [`ContextItemRef`] items for `lilia.context.skills`.
-pub fn collect_skill_context_items(
+/// Mutsuki [`Runner`] handling `AgentContextProviderCollectProtocol` for `lilia.context.skills_active` (`Trailing`).
+pub struct SkillsActiveContextRunner {
+    descriptor: RunnerDescriptor,
+    config: SkillsContextConfig,
+}
+
+impl SkillsActiveContextRunner {
+    pub fn new(config: SkillsContextConfig) -> Self {
+        let descriptor = orchestration_runner(
+            SKILLS_ACTIVE_CONTEXT_PROVIDER_ID,
+            SKILLS_ACTIVE_CONTEXT_PLUGIN_ID,
+        )
+        .accepts::<AgentContextProviderCollectProtocol>()
+        .build();
+        Self { descriptor, config }
+    }
+
+    fn run_task(&self, task: &Task) -> RuntimeResult<RunnerResult> {
+        run_skills_context_task(
+            task,
+            SKILLS_ACTIVE_CONTEXT_PLUGIN_ID,
+            SKILLS_ACTIVE_CONTEXT_PROVIDER_ID,
+            ContextInjectionPlacement::Trailing,
+            &self.config,
+        )
+    }
+}
+
+impl Runner for SkillsActiveContextRunner {
+    fn descriptor(&self) -> &RunnerDescriptor {
+        &self.descriptor
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn run_batch(
+        &mut self,
+        _ctx: RunnerContext,
+        batch: WorkBatch,
+    ) -> RuntimeResult<CompletionBatch> {
+        map_work_batch_entries(&batch, |task| {
+            self.run_task(task).map_err(|failure| *failure.0)
+        })
+    }
+}
+
+fn merge_resolved_active_skills(
+    input: &Value,
+    session_id: &str,
+    resolver: Option<&ActiveSkillsResolver>,
+) -> Value {
+    let Some(resolve_fn) = resolver else {
+        return input.clone();
+    };
+    let resolved = resolve_fn(session_id);
+    if resolved.is_empty() {
+        return input.clone();
+    }
+    let mut obj = match input.as_object() {
+        Some(map) => map.clone(),
+        None => serde_json::Map::new(),
+    };
+    let mut combined: Vec<Value> = obj
+        .get("active_skills")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for name in resolved {
+        if !combined
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|existing| existing.eq_ignore_ascii_case(&name))
+        {
+            combined.push(Value::String(name));
+        }
+    }
+    obj.insert("active_skills".to_owned(), Value::Array(combined));
+    Value::Object(obj)
+}
+
+fn run_skills_context_task(
+    task: &Task,
+    plugin_id: &'static str,
+    expected_provider_id: &'static str,
+    target_placement: ContextInjectionPlacement,
+    config: &SkillsContextConfig,
+) -> RuntimeResult<RunnerResult> {
+    if task.protocol_id != AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL {
+        return Err(unsupported_protocol(plugin_id, task));
+    }
+    let request: ContextProviderRequest = task_payload(plugin_id, task)?;
+    if request.provider_id != expected_provider_id {
+        return Err(runtime_failure(
+            plugin_id,
+            &task.task_id,
+            AgentError::invalid_input(format!(
+                "context provider `{expected_provider_id}` cannot serve `{}`",
+                request.provider_id
+            )),
+        ));
+    }
+
+    let workspace_root = config.resolve_workspace_root(Some(&request.session_id));
+    let registry = SkillRegistry::discover(config.lilia_home.as_deref(), workspace_root.as_deref())
+        .map_err(|err| {
+            runtime_failure(
+                plugin_id,
+                &task.task_id,
+                AgentError::new(err.code(), err.to_string()),
+            )
+        })?;
+
+    let source_version = request
+        .input
+        .get("source_version")
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or("1");
+    let filtered = match target_placement {
+        ContextInjectionPlacement::Prefix => {
+            collect_skills_catalog_item(&registry, config.max_summary_bytes, source_version)
+                .into_iter()
+                .collect()
+        }
+        ContextInjectionPlacement::Trailing => {
+            let effective_input = merge_resolved_active_skills(
+                &request.input,
+                &request.session_id,
+                config.active_skills_resolver.as_ref(),
+            );
+            collect_active_skills_items(
+                &registry,
+                &effective_input,
+                config.max_summary_bytes,
+                source_version,
+            )
+        }
+    };
+
+    let summary = if filtered.is_empty() {
+        if target_placement == ContextInjectionPlacement::Trailing {
+            "Active skills: none.".to_owned()
+        } else {
+            "Skills: none discovered.".to_owned()
+        }
+    } else {
+        filtered
+            .iter()
+            .map(|item| item.summary.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    let estimated_bytes = summary.len() as u64;
+    let estimated_tokens = if filtered.is_empty() {
+        estimated_bytes.div_ceil(4).max(1)
+    } else {
+        filtered.iter().map(|item| item.estimated_tokens).sum()
+    };
+    let required = request
+        .input
+        .get("required")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let output = ContextProviderResult {
+        provider_id: request.provider_id,
+        summary,
+        details: None,
+        estimated_tokens,
+        estimated_bytes,
+        priority: 0,
+        required,
+        placement: target_placement,
+    };
+    let output_value = serde_json::to_value(&output).map_err(|err| {
+        runtime_failure(
+            plugin_id,
+            &task.task_id,
+            AgentError::invalid_input(err.to_string()),
+        )
+    })?;
+    let items_value = serde_json::json!({
+        "provider_id": expected_provider_id,
+        "items": filtered,
+    });
+    let event_ns = if target_placement == ContextInjectionPlacement::Trailing {
+        "lilia.context.skills_active"
+    } else {
+        "lilia.context.skills"
+    };
+
+    let mut result = RunnerResult::completed(task.task_id.clone());
+    result.output = Some(output_value.clone());
+    result.events.push(DomainEvent {
+        event_id: format!("{}:items", task.task_id),
+        kind: format!("{event_ns}.items"),
+        payload: items_value,
+    });
+    result.events.push(DomainEvent {
+        event_id: format!("{}:result", task.task_id),
+        kind: format!("{event_ns}.collected"),
+        payload: output_value,
+    });
+    Ok(result)
+}
+
+/// Renders only the static Skills catalog (`Prefix`) without expanding active skill bodies.
+pub fn collect_skills_catalog_item(
+    registry: &SkillRegistry,
+    max_summary_bytes: usize,
+    source_version: &str,
+) -> Option<ContextItemRef> {
+    let catalog = registry.render_catalog_summary(max_summary_bytes);
+    if catalog.is_empty() {
+        return None;
+    }
+    Some(build_context_item(
+        SKILLS_CONTEXT_PROVIDER_ID,
+        "skills:catalog",
+        "skills",
+        catalog,
+        ContextPriority::Normal,
+        "skills:catalog",
+        source_version,
+        ContextInjectionPlacement::Prefix,
+    ))
+}
+
+/// Renders only turn-active full skill instructions (`Trailing`) from `active_skills` /
+/// `slash_command`, leaving the static Prefix catalog untouched.
+pub fn collect_active_skills_items(
     registry: &SkillRegistry,
     input: &Value,
     max_summary_bytes: usize,
     source_version: &str,
 ) -> Vec<ContextItemRef> {
     let mut items = Vec::new();
-    let catalog = registry.render_catalog_summary(max_summary_bytes);
-    if !catalog.is_empty() {
-        items.push(build_context_item(
-            "skills:catalog",
-            "skills",
-            catalog,
-            ContextPriority::Normal,
-            "skills:catalog",
-            source_version,
-        ));
-    }
-
-    // Inject full body for explicitly requested active_skills or slash_command.
     let mut active_names: Vec<String> = Vec::new();
     if let Some(arr) = input.get("active_skills").and_then(Value::as_array) {
         for v in arr {
@@ -1817,12 +1962,14 @@ pub fn collect_skill_context_items(
                 skill.name, skill.description, scripts_note, body
             );
             items.push(build_context_item(
+                SKILLS_ACTIVE_CONTEXT_PROVIDER_ID,
                 &format!("skills:active:{}", skill.name),
                 "skills_active",
                 summary,
                 ContextPriority::High,
                 &skill.path.to_string_lossy(),
                 source_version,
+                ContextInjectionPlacement::Trailing,
             ));
         }
     }
@@ -1830,13 +1977,37 @@ pub fn collect_skill_context_items(
     items
 }
 
+/// Collects deterministic [`ContextItemRef`] items (`skills:catalog` as `Prefix`,
+/// `skills:active:*` as `Trailing`).
+pub fn collect_skill_context_items(
+    registry: &SkillRegistry,
+    input: &Value,
+    max_summary_bytes: usize,
+    source_version: &str,
+) -> Vec<ContextItemRef> {
+    let mut items = Vec::new();
+    if let Some(catalog) = collect_skills_catalog_item(registry, max_summary_bytes, source_version) {
+        items.push(catalog);
+    }
+    items.extend(collect_active_skills_items(
+        registry,
+        input,
+        max_summary_bytes,
+        source_version,
+    ));
+    items
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_context_item(
+    provider_id: &str,
     item_id: &str,
     category: &str,
     summary: String,
     priority: ContextPriority,
     source_id: &str,
     source_version: &str,
+    placement: ContextInjectionPlacement,
 ) -> ContextItemRef {
     let estimated_bytes = summary.len() as u64;
     let estimated_tokens = estimated_bytes.div_ceil(4).max(1);
@@ -1849,13 +2020,13 @@ fn build_context_item(
         estimated_tokens,
         estimated_bytes,
         provenance: ContextProvenance::new(
-            SKILLS_CONTEXT_PROVIDER_ID,
+            provider_id,
             CONTEXT_SOURCE_PROVIDER,
             source_id,
             source_version,
         ),
         required: false,
-        placement: ContextInjectionPlacement::Prefix,
+        placement,
     }
 }
 

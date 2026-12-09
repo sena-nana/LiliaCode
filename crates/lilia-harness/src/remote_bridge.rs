@@ -966,16 +966,11 @@ impl HarnessRemoteCommandHandler {
             .collect();
         let user_tools = self.engine.loaded_user_plugin_tool_names();
         let compiled = spec
-            .compile_agent_profile_with_dynamic_tools(false, &mcp_tools, &user_tools)
+            .compile_agent_profile_with_dynamic_tools(&mcp_tools, &user_tools)
             .map_err(|err| RemoteError::internal(err.message))?;
-        let compiled_plan = spec
-            .compile_plan_agent_profile()
-            .map_err(|err| RemoteError::internal(err.message))?;
+        self.engine.set_profile_spec_settings(&spec);
         self.engine
             .configure_profile(&compiled)
-            .map_err(harness_to_remote_error)?;
-        self.engine
-            .configure_profile(&compiled_plan)
             .map_err(harness_to_remote_error)?;
 
         {

@@ -350,7 +350,10 @@ pub fn build_model_compaction_prompt_bounded(
     max_summary_chars: usize,
     max_input_chars: usize,
 ) -> String {
-    let header = "Summarize the following earlier conversation turns concisely so work can continue seamlessly. Preserve user goals, key technical decisions, file paths, errors resolved, and pending open items.\n\n";
+    let header = format!(
+        "{}\n\n",
+        lilia_contracts::harness_compaction_request_instruction().trim()
+    );
     let footer = format!("\nKeep the summary under {max_summary_chars} characters.");
     let body_budget = max_input_chars
         .saturating_sub(header.len() + footer.len() + 64)

@@ -1154,8 +1154,10 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
 }
 
 const KNOWN_CONTEXT_PROVIDERS: &[(&str, &str)] = &[
-    ("lilia.context.workspace", "工作区"),
-    ("lilia.context.skills", "技能"),
+    ("lilia.context.workspace", "工作区规则"),
+    ("lilia.context.workspace_tree", "工作区目录"),
+    ("lilia.context.skills", "技能目录"),
+    ("lilia.context.skills_active", "激活技能"),
     ("lilia.context.memory", "长期记忆"),
     ("lilia.context.coding", "代码与诊断"),
     ("lilia.context.browser", "浏览器"),

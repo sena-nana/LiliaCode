@@ -109,7 +109,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
         ),
         routed_tool(
             "coding.code_index",
-            "Index multi-language symbols (Rust, TypeScript/TSX, JavaScript/JSX, Python, Go via tree-sitter AST, plus Markdown and TOML) inside the workspace",
+            "Index multi-language symbols (Rust, TypeScript/TSX, JavaScript/JSX, Python, Go via tree-sitter AST, plus Markdown and TOML) inside the workspace; prefer over brute-force text search for locating symbol definitions",
             ToolSideEffect::WorkspaceRead,
             false,
             json!({
@@ -186,7 +186,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
         ),
         routed_tool(
             "coding.apply_patch",
-            "Atomically apply exact search/replace edits to a workspace file (requires approval)",
+            "Atomically apply one or more exact search/replace edits to a workspace file after reading target lines (requires approval); prefer for multi-hunk edits",
             ToolSideEffect::WorkspaceWrite,
             true,
             json!({

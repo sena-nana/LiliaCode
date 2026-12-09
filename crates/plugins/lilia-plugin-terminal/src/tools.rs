@@ -173,7 +173,7 @@ impl ProtocolSpec for TerminalToolProtocol {}
 pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
     let mut descriptor = ToolBuilder::for_protocol::<TerminalToolProtocol>(
         TERMINAL_EXEC_TOOL_NAME,
-        "Execute a direct program and arguments inside the workspace sandbox with filtered environment, OS process-tree isolation, timeout, and bounded streaming output (requires approval)",
+        "Run build, test, git, or verification commands inside the workspace sandbox with process-tree isolation and timeout (requires approval; prefer dedicated workspace.* and coding.* tools for reading, searching, and editing files).",
     )
     .input_schema(json!({
         "type": "object",

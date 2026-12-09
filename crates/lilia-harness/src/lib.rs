@@ -12,6 +12,7 @@ pub mod permission_mode;
 pub mod plan_mode;
 pub mod pricing;
 pub mod profile_store;
+pub mod prompt_engine;
 pub mod provider_config;
 pub mod proxy_bridge;
 pub mod remote_bridge;
@@ -94,7 +95,8 @@ pub use lilia_plugin_creator::{
 pub use lilia_plugin_extensions::{
     DEFAULT_HOOK_TIMEOUT_MS, ExtensionsError, HookCommandDecision, HookConfigStore,
     HookDecisionKind, HookDryRunResult, HookEngine, HookEvent, HookExecutionOutcome,
-    HookMatcherKind, HookPayload, HookRule, HookScope, SKILLS_CONTEXT_PROVIDER_ID, SkillDescriptor,
+    HookMatcherKind, HookPayload, HookRule, HookScope, SKILLS_ACTIVE_CONTEXT_PROVIDER_ID,
+    SKILLS_CONTEXT_PROVIDER_ID, SkillDescriptor,
     SkillDiscoveryReport, SkillParseWarning, SkillRegistry, SkillScope, SkillsConfig,
     SlashSkillInvocation, create_global_skill, delete_global_skill,
 };
@@ -143,7 +145,10 @@ pub use memory_service::{
     MemorySource, SaveMemoryInput, extract_memories_from_turn, memory_tool_descriptors,
     memory_tools_plugin,
 };
-pub use mode::{LiliaMode, LiliaModeCapabilities, LiliaProfileSpec};
+pub use mode::{
+    CURRENT_PROFILE_SCHEMA_VERSION, LiliaMode, LiliaModeCapabilities, LiliaProfileSpec,
+    dedup_context_providers, normalize_context_providers,
+};
 pub use mutsuki_agent_bundle::{
     LiveModelStreamEvent, ModelStreamSubscription, SessionEventSubscription,
 };
@@ -161,9 +166,10 @@ pub use permission_mode::{
     LiliaPermissionMode, PermissionModeRegistry, PermissionRule, PermissionRuleAction,
 };
 pub use plan_mode::{
-    PLAN_MODE_SYSTEM_RULE, PLAN_PROFILE_SUFFIX, PlanModeRegistry, PlanSubmission,
-    PlanSubmissionStep, SUBMIT_PLAN_TOOL_NAME, approve_plan_resolution, base_profile_id_for,
-    parse_plan_submission, plan_profile_id_for, reject_plan_with_feedback_resolution,
+    PLAN_PROFILE_SUFFIX, PlanModeRegistry, PlanSubmission, PlanSubmissionStep,
+    SUBMIT_PLAN_TOOL_NAME, approve_plan_resolution, base_profile_id_for,
+    is_mutating_tool_blocked_in_plan_mode, parse_plan_submission, plan_mode_active_reminder,
+    plan_mode_approved_reminder, plan_mode_exited_reminder, reject_plan_with_feedback_resolution,
     resolution_approves_plan, submit_plan_tool_descriptor,
 };
 pub use pricing::{
@@ -173,6 +179,11 @@ pub use profile_store::{
     NamedCustomProfile, custom_profile_path, delete_custom_profile, list_custom_profiles,
     load_all_profile_specs, load_custom_profile, load_profile_spec, profile_override_path,
     profiles_dir, save_custom_profile, save_profile_spec, validate_custom_profile_name,
+};
+pub use prompt_engine::{
+    ModelPromptFamily, PromptAssemblyInspection, PromptLayerPreview, ResolvedPromptTarget,
+    assemble_static_system_segments, compute_prefix_hash, filter_user_custom_instructions,
+    is_legacy_default_system_instruction,
 };
 pub use provider_config::{
     CREDENTIAL_SERVICE, DetectedEnvProvider, KeychainCredentialBroker, LiliaProviderPreset,

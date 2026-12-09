@@ -9,18 +9,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::ask_user::ASK_USER_TOOL_NAME;
 use crate::permission_mode::{LiliaPermissionMode, glob_matches};
-use crate::context_cache::{ContextSegment, ContextSegmentTier, LiliaContextPrefixOrder};
+use crate::context_cache::LiliaContextPrefixOrder;
 use crate::memory_service::{
     MEMORY_CONTEXT_PROVIDER_ID, MEMORY_DELETE_TOOL_NAME, MEMORY_SAVE_TOOL_NAME,
     MEMORY_SEARCH_TOOL_NAME, MEMORY_TOOLS_PLUGIN_ID, MEMORY_UPDATE_TOOL_NAME,
 };
-use crate::plan_mode::{PLAN_MODE_SYSTEM_RULE, SUBMIT_PLAN_TOOL_NAME, plan_profile_id_for};
+use crate::plan_mode::SUBMIT_PLAN_TOOL_NAME;
 use crate::subagent::{
     SUBAGENT_CANCEL_TOOL_NAME, SUBAGENT_LIST_TOOL_NAME, SUBAGENT_PLUGIN_ID,
     SUBAGENT_SPAWN_TOOL_NAME,
 };
 use lilia_plugin_creator::USER_PLUGINS_HOST_PLUGIN_ID;
-use lilia_plugin_extensions::{SKILL_LOAD_TOOL_NAME, SKILLS_CONTEXT_PROVIDER_ID, SKILLS_PLUGIN_ID};
+use lilia_plugin_extensions::{
+    SKILL_LOAD_TOOL_NAME, SKILLS_ACTIVE_CONTEXT_PROVIDER_ID, SKILLS_CONTEXT_PROVIDER_ID,
+    SKILLS_PLUGIN_ID,
+};
 use lilia_plugin_mcp::{
     PLUGIN_ID as MCP_PLUGIN_ID, TOOL_GET_PROMPT, TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES,
     TOOL_READ_RESOURCE,
@@ -133,9 +136,15 @@ pub struct LiliaModeCapabilities {
     pub default_permission_mode: AgentPermissionMode,
 }
 
+/// Schema version for [`LiliaProfileSpec`]; versions `< CURRENT_PROFILE_SCHEMA_VERSION`
+/// trigger one-time in-memory migration of split static/trailing context providers.
+pub const CURRENT_PROFILE_SCHEMA_VERSION: u32 = 2;
+
 /// Serializable product profile specification compiled into a Mutsuki `AgentRuntimeProfile`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiliaProfileSpec {
+    #[serde(default)]
+    pub schema_version: u32,
     pub profile_id: String,
     pub mode: LiliaMode,
     pub runtime_mode: AgentRuntimeMode,
@@ -164,12 +173,16 @@ impl LiliaProfileSpec {
                 "lilia.context.workspace".to_owned(),
                 SKILLS_CONTEXT_PROVIDER_ID.to_owned(),
                 MEMORY_CONTEXT_PROVIDER_ID.to_owned(),
+                "lilia.context.workspace_tree".to_owned(),
+                SKILLS_ACTIVE_CONTEXT_PROVIDER_ID.to_owned(),
                 "lilia.context.browser".to_owned(),
             ],
             LiliaMode::Code => vec![
                 "lilia.context.workspace".to_owned(),
                 SKILLS_CONTEXT_PROVIDER_ID.to_owned(),
                 MEMORY_CONTEXT_PROVIDER_ID.to_owned(),
+                "lilia.context.workspace_tree".to_owned(),
+                SKILLS_ACTIVE_CONTEXT_PROVIDER_ID.to_owned(),
                 "lilia.context.coding".to_owned(),
                 "lilia.context.browser".to_owned(),
             ],
@@ -178,11 +191,14 @@ impl LiliaProfileSpec {
                 SKILLS_CONTEXT_PROVIDER_ID.to_owned(),
                 "lilia.context.plugins".to_owned(),
                 MEMORY_CONTEXT_PROVIDER_ID.to_owned(),
+                "lilia.context.workspace_tree".to_owned(),
+                SKILLS_ACTIVE_CONTEXT_PROVIDER_ID.to_owned(),
                 "lilia.context.coding".to_owned(),
                 "lilia.context.browser".to_owned(),
             ],
         };
         Self {
+            schema_version: CURRENT_PROFILE_SCHEMA_VERSION,
             profile_id: format!("lilia.profile.{}", mode.as_str()),
             mode,
             runtime_mode: AgentRuntimeMode::Production,
@@ -190,10 +206,7 @@ impl LiliaProfileSpec {
             adapter_id: "mutsuki.adapter.openai".to_owned(),
             provider_instance_id: "lilia.provider.default".to_owned(),
             model_id: "deepseek-chat".to_owned(),
-            system_instructions: vec![format!(
-                "You are LiliaCode running in {} mode.",
-                mode.label()
-            )],
+            system_instructions: Vec::new(),
             enabled_context_providers: context_providers,
             tool_allowlist: None,
             max_steps: None,
@@ -201,57 +214,32 @@ impl LiliaProfileSpec {
         }
     }
 
-    /// Builds the cache-stable [`LiliaContextPrefixOrder`] for this profile (optionally in
-    /// read-only Plan Mode), ordering system persona segments, static rules, and enabled tool IDs.
-    pub fn build_context_prefix_order(&self, plan_mode: bool) -> LiliaContextPrefixOrder {
-        self.build_context_prefix_order_with_mcp(plan_mode, &[])
+    /// Builds the cache-stable [`LiliaContextPrefixOrder`] for this profile,
+    /// ordering system persona segments, static rules, and enabled tool IDs.
+    pub fn build_context_prefix_order(&self) -> LiliaContextPrefixOrder {
+        self.build_context_prefix_order_with_mcp(&[])
     }
 
-    pub fn build_context_prefix_order_with_mcp(
-        &self,
-        plan_mode: bool,
-        mcp_tools: &[String],
-    ) -> LiliaContextPrefixOrder {
-        self.build_context_prefix_order_with_dynamic_tools(plan_mode, mcp_tools, &[])
+    pub fn build_context_prefix_order_with_mcp(&self, mcp_tools: &[String]) -> LiliaContextPrefixOrder {
+        self.build_context_prefix_order_with_dynamic_tools(mcp_tools, &[])
     }
 
     pub fn build_context_prefix_order_with_dynamic_tools(
         &self,
-        plan_mode: bool,
-        mcp_tools: &[String],
-        user_plugin_tools: &[String],
-    ) -> LiliaContextPrefixOrder {
-        self.build_context_prefix_order_inner(plan_mode, false, mcp_tools, user_plugin_tools)
-    }
-
-    fn build_context_prefix_order_inner(
-        &self,
-        plan_mode: bool,
-        include_dynamic_in_plan: bool,
         mcp_tools: &[String],
         user_plugin_tools: &[String],
     ) -> LiliaContextPrefixOrder {
         let mut prefix_order = LiliaContextPrefixOrder::new();
-        for (idx, instruction) in self.system_instructions.iter().enumerate() {
-            prefix_order.push_segment(ContextSegment::new(
-                format!("persona.{idx:03}"),
-                ContextSegmentTier::SystemPersona,
-                instruction.clone(),
-            ));
-        }
-        if plan_mode {
-            prefix_order.push_segment(ContextSegment::new(
-                "rules.plan_mode",
-                ContextSegmentTier::StaticWorkspaceRules,
-                PLAN_MODE_SYSTEM_RULE,
-            ));
-        }
-        for plugin in self.profile_plugins_inner(
-            plan_mode,
-            include_dynamic_in_plan,
-            mcp_tools,
-            user_plugin_tools,
+        for segment in crate::prompt_engine::assemble_static_system_segments(
+            self.mode,
+            &self.model_id,
+            &self.protocol_family,
+            &self.system_instructions,
+            cfg!(target_os = "windows"),
         ) {
+            prefix_order.push_segment(segment);
+        }
+        for plugin in self.profile_plugins_inner(mcp_tools, user_plugin_tools) {
             for tool_id in &plugin.tools {
                 prefix_order.register_tool_id(tool_id);
             }
@@ -260,69 +248,34 @@ impl LiliaProfileSpec {
     }
 
     pub fn compile_agent_profile(&self) -> Result<AgentRuntimeProfile, AgentError> {
-        self.compile_agent_profile_with_dynamic_tools(false, &[], &[])
-    }
-
-    /// Compiles the read-only Plan Mode counterpart profile (`<profile_id>.plan`) restricting
-    /// mutating tools while exposing read-only inspection plus `ask_user` and `submit_plan`.
-    pub fn compile_plan_agent_profile(&self) -> Result<AgentRuntimeProfile, AgentError> {
-        self.compile_agent_profile_with_dynamic_tools(true, &[], &[])
-    }
-
-    /// Compiles the read-only Plan Mode profile including explicitly filtered read-only
-    /// dynamic MCP and user-plugin tools.
-    pub fn compile_agent_profile_with_plan_readonly_tools(
-        &self,
-        readonly_mcp_tools: &[String],
-        readonly_user_plugin_tools: &[String],
-    ) -> Result<AgentRuntimeProfile, AgentError> {
-        self.compile_agent_profile_inner(true, true, readonly_mcp_tools, readonly_user_plugin_tools)
+        self.compile_agent_profile_with_dynamic_tools(&[], &[])
     }
 
     /// Compiles this profile including dynamically discovered MCP tools (`mcp.<server>.<tool>`)
-    /// whenever the mode's `enable_mcp` capability is true and `plan_mode` is false.
+    /// whenever the mode's `enable_mcp` capability is true.
     pub fn compile_agent_profile_with_mcp(
         &self,
-        plan_mode: bool,
         mcp_tools: &[String],
     ) -> Result<AgentRuntimeProfile, AgentError> {
-        self.compile_agent_profile_with_dynamic_tools(plan_mode, mcp_tools, &[])
+        self.compile_agent_profile_with_dynamic_tools(mcp_tools, &[])
     }
 
     /// Compiles this profile including dynamically discovered MCP tools and live-reloaded
     /// Creator user plugin tools (`plugin.<plugin_id>.<tool>`).
     pub fn compile_agent_profile_with_dynamic_tools(
         &self,
-        plan_mode: bool,
         mcp_tools: &[String],
         user_plugin_tools: &[String],
     ) -> Result<AgentRuntimeProfile, AgentError> {
-        self.compile_agent_profile_inner(plan_mode, false, mcp_tools, user_plugin_tools)
-    }
-
-    fn compile_agent_profile_inner(
-        &self,
-        plan_mode: bool,
-        include_dynamic_in_plan: bool,
-        mcp_tools: &[String],
-        user_plugin_tools: &[String],
-    ) -> Result<AgentRuntimeProfile, AgentError> {
-        let profile_id = if plan_mode {
-            plan_profile_id_for(&self.profile_id)
+        let profile_id = self.profile_id.clone();
+        let cache_key_prefix = Some(format!("lilia:{}", self.mode.as_str()));
+        let prefix_order =
+            self.build_context_prefix_order_with_dynamic_tools(mcp_tools, user_plugin_tools);
+        let normalized_providers = if self.schema_version < CURRENT_PROFILE_SCHEMA_VERSION {
+            normalize_context_providers(&self.enabled_context_providers)
         } else {
-            self.profile_id.clone()
+            dedup_context_providers(&self.enabled_context_providers)
         };
-        let cache_key_prefix = if plan_mode {
-            Some(format!("lilia:{}:plan", self.mode.as_str()))
-        } else {
-            Some(format!("lilia:{}", self.mode.as_str()))
-        };
-        let prefix_order = self.build_context_prefix_order_inner(
-            plan_mode,
-            include_dynamic_in_plan,
-            mcp_tools,
-            user_plugin_tools,
-        );
 
         let mut builder = AgentRuntimeProfileBuilder::new(&profile_id)
             .mode(self.runtime_mode)
@@ -343,7 +296,7 @@ impl LiliaProfileSpec {
                 fallback_provider_instance_ids: Vec::new(),
             })
             .context_policy(AgentContextPolicy {
-                provider_ids: self.enabled_context_providers.clone(),
+                provider_ids: normalized_providers,
                 cache_policy: ContextCachePolicy {
                     cache_key_prefix,
                     ..ContextCachePolicy::harness_default()
@@ -372,12 +325,7 @@ impl LiliaProfileSpec {
             builder = builder.system_instruction(instruction);
         }
 
-        for plugin in self.profile_plugins_inner(
-            plan_mode,
-            include_dynamic_in_plan,
-            mcp_tools,
-            user_plugin_tools,
-        ) {
+        for plugin in self.profile_plugins_inner(mcp_tools, user_plugin_tools) {
             builder = builder.plugin(plugin);
         }
 
@@ -386,26 +334,19 @@ impl LiliaProfileSpec {
 
     fn profile_plugins_inner(
         &self,
-        plan_mode: bool,
-        include_dynamic_in_plan: bool,
         mcp_tools: &[String],
         user_plugin_tools: &[String],
     ) -> Vec<AgentProfilePlugin> {
         let caps = self.mode.capabilities();
         let mut plugins = Vec::new();
 
-        let workspace_tools = match (self.mode, plan_mode) {
-            (LiliaMode::Minimal, _) => vec![
+        let workspace_tools = if self.mode == LiliaMode::Minimal {
+            vec![
                 "workspace.list_dir".to_owned(),
                 "workspace.read_file".to_owned(),
-            ],
-            (_, true) => vec![
-                "workspace.glob".to_owned(),
-                "workspace.list_dir".to_owned(),
-                "workspace.read_file".to_owned(),
-                "workspace.search_text".to_owned(),
-            ],
-            (_, false) => vec![
+            ]
+        } else {
+            vec![
                 "workspace.create_dir".to_owned(),
                 "workspace.delete_file".to_owned(),
                 "workspace.edit_file".to_owned(),
@@ -415,7 +356,7 @@ impl LiliaProfileSpec {
                 "workspace.rename_path".to_owned(),
                 "workspace.search_text".to_owned(),
                 "workspace.write_file".to_owned(),
-            ],
+            ]
         };
         plugins.push(AgentProfilePlugin {
             plugin_id: "lilia.plugin.workspace".to_owned(),
@@ -425,19 +366,10 @@ impl LiliaProfileSpec {
         });
 
         if caps.enable_coding {
-            let coding_tools = if plan_mode {
-                vec![
-                    "coding.code_index".to_owned(),
-                    "coding.git_diff".to_owned(),
-                    "coding.git_status".to_owned(),
-                    "coding.git_worktree_list".to_owned(),
-                    "coding.lsp_definition".to_owned(),
-                    "coding.lsp_diagnostics".to_owned(),
-                    "coding.lsp_hover".to_owned(),
-                    "coding.lsp_references".to_owned(),
-                ]
-            } else {
-                vec![
+            plugins.push(AgentProfilePlugin {
+                plugin_id: "lilia.plugin.coding".to_owned(),
+                generation: 1,
+                tools: sort_tool_ids(vec![
                     "coding.apply_patch".to_owned(),
                     "coding.code_index".to_owned(),
                     "coding.git_diff".to_owned(),
@@ -447,31 +379,23 @@ impl LiliaProfileSpec {
                     "coding.lsp_diagnostics".to_owned(),
                     "coding.lsp_hover".to_owned(),
                     "coding.lsp_references".to_owned(),
-                ]
-            };
-            plugins.push(AgentProfilePlugin {
-                plugin_id: "lilia.plugin.coding".to_owned(),
-                generation: 1,
-                tools: sort_tool_ids(coding_tools),
+                ]),
                 services: vec!["lilia.service.coding".to_owned()],
             });
         } else if self.mode == LiliaMode::Standard {
-            let mut standard_git_tools = vec![
-                "coding.git_diff".to_owned(),
-                "coding.git_status".to_owned(),
-                "coding.git_worktree_list".to_owned(),
-            ];
-            if !plan_mode {
-                standard_git_tools.push("coding.apply_patch".to_owned());
-            }
             plugins.push(AgentProfilePlugin {
                 plugin_id: "lilia.plugin.coding".to_owned(),
                 generation: 1,
-                tools: sort_tool_ids(standard_git_tools),
+                tools: sort_tool_ids(vec![
+                    "coding.apply_patch".to_owned(),
+                    "coding.git_diff".to_owned(),
+                    "coding.git_status".to_owned(),
+                    "coding.git_worktree_list".to_owned(),
+                ]),
                 services: vec!["lilia.service.coding".to_owned()],
             });
         }
-        if !plan_mode && self.mode != LiliaMode::Minimal {
+        if self.mode != LiliaMode::Minimal {
             plugins.push(AgentProfilePlugin {
                 plugin_id: "lilia.plugin.terminal".to_owned(),
                 generation: 1,
@@ -479,7 +403,7 @@ impl LiliaProfileSpec {
                 services: vec!["lilia.service.terminal".to_owned()],
             });
         }
-        if !plan_mode && caps.enable_ptc {
+        if caps.enable_ptc {
             plugins.push(AgentProfilePlugin {
                 plugin_id: "lilia.plugin.ptc".to_owned(),
                 generation: 1,
@@ -491,42 +415,29 @@ impl LiliaProfileSpec {
             });
         }
         if caps.enable_creator {
-            let creator_tools = if plan_mode {
-                vec![
-                    "creator.inspect_runtime".to_owned(),
-                    "creator.validate_plugin".to_owned(),
-                ]
-            } else {
-                vec![
+            plugins.push(AgentProfilePlugin {
+                plugin_id: "lilia.plugin.creator".to_owned(),
+                generation: 1,
+                tools: sort_tool_ids(vec![
                     "creator.delete_plugin".to_owned(),
                     "creator.inspect_runtime".to_owned(),
                     "creator.reload_plan".to_owned(),
                     "creator.scaffold_plugin".to_owned(),
                     "creator.unload_plugin".to_owned(),
                     "creator.validate_plugin".to_owned(),
-                ]
-            };
-            plugins.push(AgentProfilePlugin {
-                plugin_id: "lilia.plugin.creator".to_owned(),
-                generation: 1,
-                tools: sort_tool_ids(creator_tools),
+                ]),
                 services: vec!["lilia.service.creator".to_owned()],
             });
         }
         if caps.enable_browser {
-            let browser_tools = if plan_mode {
-                vec!["browser.observe".to_owned()]
-            } else {
-                vec![
-                    "browser.act".to_owned(),
-                    "browser.navigate".to_owned(),
-                    "browser.observe".to_owned(),
-                ]
-            };
             plugins.push(AgentProfilePlugin {
                 plugin_id: "lilia.plugin.browser".to_owned(),
                 generation: 1,
-                tools: sort_tool_ids(browser_tools),
+                tools: sort_tool_ids(vec![
+                    "browser.act".to_owned(),
+                    "browser.navigate".to_owned(),
+                    "browser.observe".to_owned(),
+                ]),
                 services: vec!["lilia.service.browser".to_owned()],
             });
         }
@@ -548,9 +459,7 @@ impl LiliaProfileSpec {
                 TOOL_READ_RESOURCE.to_owned(),
                 TOOL_GET_PROMPT.to_owned(),
             ];
-            if !plan_mode || include_dynamic_in_plan {
-                effective_mcp_tools.extend(mcp_tools.iter().cloned());
-            }
+            effective_mcp_tools.extend(mcp_tools.iter().cloned());
             plugins.push(AgentProfilePlugin {
                 plugin_id: MCP_PLUGIN_ID.to_owned(),
                 generation: 1,
@@ -558,10 +467,7 @@ impl LiliaProfileSpec {
                 services: vec!["lilia.service.mcp".to_owned()],
             });
         }
-        if (!plan_mode || include_dynamic_in_plan)
-            && self.mode != LiliaMode::Minimal
-            && !user_plugin_tools.is_empty()
-        {
+        if self.mode != LiliaMode::Minimal && !user_plugin_tools.is_empty() {
             plugins.push(AgentProfilePlugin {
                 plugin_id: USER_PLUGINS_HOST_PLUGIN_ID.to_owned(),
                 generation: 1,
@@ -570,20 +476,15 @@ impl LiliaProfileSpec {
             });
         }
         if self.mode != LiliaMode::Minimal {
-            let memory_tools = if plan_mode {
-                vec![MEMORY_SEARCH_TOOL_NAME.to_owned()]
-            } else {
-                vec![
+            plugins.push(AgentProfilePlugin {
+                plugin_id: MEMORY_TOOLS_PLUGIN_ID.to_owned(),
+                generation: 1,
+                tools: sort_tool_ids(vec![
                     MEMORY_SAVE_TOOL_NAME.to_owned(),
                     MEMORY_SEARCH_TOOL_NAME.to_owned(),
                     MEMORY_UPDATE_TOOL_NAME.to_owned(),
                     MEMORY_DELETE_TOOL_NAME.to_owned(),
-                ]
-            };
-            plugins.push(AgentProfilePlugin {
-                plugin_id: MEMORY_TOOLS_PLUGIN_ID.to_owned(),
-                generation: 1,
-                tools: sort_tool_ids(memory_tools),
+                ]),
                 services: vec!["lilia.service.memory".to_owned()],
             });
             plugins.push(AgentProfilePlugin {
@@ -592,16 +493,13 @@ impl LiliaProfileSpec {
                 tools: vec![SKILL_LOAD_TOOL_NAME.to_owned()],
                 services: Vec::new(),
             });
-        }
-        if plan_mode || self.mode != LiliaMode::Minimal {
-            let mut interaction_tools = vec![ASK_USER_TOOL_NAME.to_owned()];
-            if plan_mode {
-                interaction_tools.push(SUBMIT_PLAN_TOOL_NAME.to_owned());
-            }
             plugins.push(AgentProfilePlugin {
                 plugin_id: "lilia.plugin.interaction".to_owned(),
                 generation: 1,
-                tools: sort_tool_ids(interaction_tools),
+                tools: sort_tool_ids(vec![
+                    ASK_USER_TOOL_NAME.to_owned(),
+                    SUBMIT_PLAN_TOOL_NAME.to_owned(),
+                ]),
                 services: Vec::new(),
             });
         }
@@ -634,6 +532,39 @@ impl LiliaProfileSpec {
 
         plugins
     }
+}
+
+/// Trims and deduplicates context provider IDs while preserving caller-specified opt-outs.
+pub fn dedup_context_providers(providers: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(providers.len());
+    for raw in providers {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+/// Normalizes legacy (`schema_version < CURRENT_PROFILE_SCHEMA_VERSION`) `enabled_context_providers`:
+/// deduplicates while preserving order and automatically pairs split static providers with their
+/// volatile `Trailing` counterparts (`lilia.context.workspace_tree`, `lilia.context.skills_active`).
+pub fn normalize_context_providers(providers: &[String]) -> Vec<String> {
+    let mut out = dedup_context_providers(providers);
+    if out.iter().any(|p| p == "lilia.context.workspace")
+        && !out.iter().any(|p| p == "lilia.context.workspace_tree")
+    {
+        out.push("lilia.context.workspace_tree".to_owned());
+    }
+    if out.iter().any(|p| p == SKILLS_CONTEXT_PROVIDER_ID)
+        && !out.iter().any(|p| p == SKILLS_ACTIVE_CONTEXT_PROVIDER_ID)
+    {
+        out.push(SKILLS_ACTIVE_CONTEXT_PROVIDER_ID.to_owned());
+    }
+    out
 }
 
 fn sort_tool_ids(ids: Vec<String>) -> Vec<String> {

@@ -44,7 +44,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
     vec![
         routed_tool(
             "workspace.read_file",
-            "Read a UTF-8 text file inside the workspace sandbox with optional line-range pagination and bounded bytes",
+            "Read a UTF-8 text file inside the workspace sandbox with optional line-range pagination; always read target lines before editing",
             ToolSideEffect::WorkspaceRead,
             false,
             json!({
@@ -114,7 +114,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
         ),
         routed_tool(
             "workspace.write_file",
-            "Atomically create or overwrite a file inside the workspace sandbox (requires approval)",
+            "Atomically create or overwrite a file inside the workspace sandbox (requires approval). Prefer workspace.edit_file or coding.apply_patch for existing files",
             ToolSideEffect::WorkspaceWrite,
             true,
             json!({
@@ -129,7 +129,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
         ),
         routed_tool(
             "workspace.edit_file",
-            "Atomically perform a targeted string replacement in a file inside the workspace sandbox with optional line range validation (requires approval)",
+            "Atomically apply a targeted search/replace edit inside the workspace sandbox after inspecting exact lines, with optional line range validation (requires approval)",
             ToolSideEffect::WorkspaceWrite,
             true,
             json!({

@@ -74,7 +74,7 @@ impl ProtocolSpec for PtcToolProtocol {}
 pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
     let mut descriptor = ToolBuilder::for_protocol::<PtcToolProtocol>(
         PTC_TOOL_NAME,
-        "Execute a sandboxed QuickJS ES2020 script (`script`) with `tools.<name>(args)`, `tools.parallel([...])`, and `Promise.all` (or structured `steps`) over registered tools",
+        "Execute a sandboxed QuickJS ES2020 script (`script`) with `tools.<name>(args)`, `tools.parallel([...])`, and `Promise.all` (or structured `steps`) over registered tools. Prefer batching 3+ independent read/search/filter operations here to save turns and keep context clean",
     )
     .input_schema(json!({
         "type": "object",

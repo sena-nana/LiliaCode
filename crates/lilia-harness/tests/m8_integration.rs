@@ -6,11 +6,11 @@ use std::thread;
 use lilia_harness::{
     AskUserAnswer, ContextCompactionOptions, HookEvent, HookMatcherKind, HookRule, HookScope,
     InteractionKind, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaProfileSpec,
-    LiliaProviderConfig, McpConfigScope, McpServerConfig, PLAN_MODE_SYSTEM_RULE,
-    PermissionDecision, PermissionDecisionKind, TerminalStreamKind, WebSearchConfig,
-    WebSearchProviderKind, approve_plan_resolution, build_ask_user_resolution,
-    cancel_interaction_resolution, parse_ask_user_form, parse_plan_submission,
-    reject_plan_with_feedback_resolution,
+    LiliaProviderConfig, McpConfigScope, McpServerConfig, PermissionDecision,
+    PermissionDecisionKind, TerminalStreamKind, WebSearchConfig, WebSearchProviderKind,
+    approve_plan_resolution, build_ask_user_resolution, cancel_interaction_resolution,
+    parse_ask_user_form, parse_plan_submission, plan_mode_active_reminder,
+    plan_mode_approved_reminder, reject_plan_with_feedback_resolution,
 };
 use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
@@ -538,60 +538,313 @@ fn m8_plan_mode_restricts_writes_handles_revision_feedback_and_exits_on_approval
     let reqs = seen_requests.lock().unwrap().clone();
     assert_eq!(reqs.len(), 4);
 
-    // Request 1 & 3 (while in Plan Mode): read-only tools + ask_user + submit_plan ONLY!
-    for plan_req_idx in [0, 2] {
-        let tools = extract_tool_names(&reqs[plan_req_idx]);
-        assert!(tools.iter().any(|t| t == "workspace.read_file"));
-        assert!(tools.iter().any(|t| t == "submit_plan"));
-        assert!(tools.iter().any(|t| t == "ask_user"));
-        for forbidden in [
+    // Zero-cache-bust Plan Mode: identical tool schema list in Plan Mode and post-approval.
+    assert_eq!(reqs[0]["tools"], reqs[2]["tools"]);
+    assert_eq!(reqs[0]["tools"], reqs[3]["tools"]);
+    for req_idx in [0, 2, 3] {
+        let tools = extract_tool_names(&reqs[req_idx]);
+        for expected in [
+            "workspace.read_file",
             "workspace.write_file",
             "coding.apply_patch",
             "terminal.exec",
             "run_tool_program",
-            "browser.navigate",
-            "browser.act",
+            "ask_user",
+            "submit_plan",
         ] {
             assert!(
-                !tools.iter().any(|t| t == forbidden),
-                "Plan Mode request {plan_req_idx} must NOT expose mutating tool `{forbidden}`, got: {tools:?}"
+                tools.iter().any(|t| t == expected),
+                "request {req_idx} must expose `{expected}` to preserve static KV-cache prefix, got: {tools:?}"
             );
         }
     }
-    // Verify Plan Mode system rule was injected in Request 1 via LiliaContextPrefixOrder.
-    let sys_text: String = reqs[0]["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|m| m["role"] == "system")
-        .filter_map(|m| m["content"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        sys_text.contains(PLAN_MODE_SYSTEM_RULE),
-        "expected PLAN_MODE_SYSTEM_RULE in system prompt, got: {sys_text}"
+
+    // Static Prefix messages (before any Trailing context / user turn) must be byte-identical
+    // across Plan Mode and post-approval requests, with NO Plan Mode reminder in the static prefix.
+    let prefix_messages = |req: &Value| -> Vec<Value> {
+        req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take_while(|m| {
+                if m["role"] != "system" {
+                    return false;
+                }
+                let text = m["content"].as_str().unwrap_or_default();
+                !text.contains("PLAN MODE ACTIVE")
+                    && !text.contains("Workspace directory snapshot")
+                    && !text.contains("Workspace context:")
+            })
+            .cloned()
+            .collect()
+    };
+    let prefix_0 = prefix_messages(&reqs[0]);
+    let prefix_3 = prefix_messages(&reqs[3]);
+    assert!(!prefix_0.is_empty(), "expected static prefix system messages");
+    assert_eq!(
+        prefix_0, prefix_3,
+        "static prefix system messages must remain byte-identical across Plan Mode transitions"
     );
+    let prefix_0_str = Value::Array(prefix_0).to_string();
+    assert!(
+        !prefix_0_str.contains(plan_mode_active_reminder()),
+        "Plan Mode reminder must be injected in Trailing context, not static Prefix"
+    );
+
+    // Plan Mode active reminder appears in Trailing system messages while Plan Mode is active.
+    let trailing_system_text = |req: &Value| -> String {
+        req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "system")
+            .filter_map(|m| m["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        trailing_system_text(&reqs[0]).contains(plan_mode_active_reminder()),
+        "expected active Plan Mode reminder in reqs[0]"
+    );
+    assert!(
+        trailing_system_text(&reqs[2]).contains(plan_mode_active_reminder()),
+        "expected active Plan Mode reminder in reqs[2]"
+    );
+
     // Verify revision feedback arrived in Request 3.
     let req3_str = reqs[2].to_string();
     assert!(req3_str.contains("Please include unit tests"));
 
-    // Request 4 (after plan approval): Plan Mode exited and mutating tools are unlocked!
-    let post_approval_tools = extract_tool_names(&reqs[3]);
-    for unlocked in [
-        "workspace.write_file",
-        "coding.apply_patch",
-        "terminal.exec",
-        "run_tool_program",
-    ] {
-        assert!(
-            post_approval_tools.iter().any(|t| t == unlocked),
-            "expected `{unlocked}` unlocked after plan approval, got: {post_approval_tools:?}"
-        );
-    }
-    let post_approval_msgs_str = reqs[3]["messages"].to_string();
+    // Verify plan approval unlocked execution via `submit_plan` tool result `system_reminder`.
+    let approved_reminder = reqs[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool" && m["name"] == "submit_plan")
+        .filter_map(|m| m["content"].as_str())
+        .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+        .find_map(|parsed| parsed.get("system_reminder").and_then(Value::as_str).map(str::to_owned));
+    assert_eq!(
+        approved_reminder.as_deref(),
+        Some(plan_mode_approved_reminder()),
+        "expected approved Plan Mode reminder inside submit_plan tool result"
+    );
+}
+
+#[test]
+fn m8_plan_mode_blocks_mutating_tools_at_runtime_and_allows_after_approval() {
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp workspace");
+    std::fs::write(ws.path().join("lib.rs"), "pub fn alpha() -> i32 { 1 }\n").expect("seed lib.rs");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+
+    let seen_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen_requests);
+
+    let server = thread::spawn(move || {
+        // 1. Model attempts mutating workspace.write_file while Plan Mode is active -> runtime must deny.
+        {
+            let (mut s, _) = listener.accept().expect("accept 1");
+            let (_, body) = read_http_request(&mut s);
+            seen_srv.lock().unwrap().push(body);
+            let args = json!({ "path": "blocked.txt", "content": "should not exist" }).to_string();
+            write_http_json_response(
+                &mut s,
+                &json!({
+                    "id": "chatcmpl-pm-block-1",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call_blocked_write",
+                                "type": "function",
+                                "function": {
+                                    "name": "workspace.write_file",
+                                    "arguments": args
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": { "prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28 }
+                }),
+            );
+        }
+        // 2. Model receives denial error and calls `submit_plan`.
+        {
+            let (mut s, _) = listener.accept().expect("accept 2");
+            let (_, body) = read_http_request(&mut s);
+            seen_srv.lock().unwrap().push(body);
+            let args = json!({
+                "title": "Write allowed.txt",
+                "summary": "Create allowed.txt after approval",
+                "plan": "1. Create allowed.txt",
+                "steps": [{ "id": "s1", "title": "Write allowed.txt" }]
+            })
+            .to_string();
+            write_http_json_response(
+                &mut s,
+                &json!({
+                    "id": "chatcmpl-pm-block-2",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call_submit_plan",
+                                "type": "function",
+                                "function": {
+                                    "name": "submit_plan",
+                                    "arguments": args
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": { "prompt_tokens": 30, "completion_tokens": 12, "total_tokens": 42 }
+                }),
+            );
+        }
+        // 3. After plan approval, model writes `allowed.txt` via workspace.write_file.
+        {
+            let (mut s, _) = listener.accept().expect("accept 3");
+            let (_, body) = read_http_request(&mut s);
+            seen_srv.lock().unwrap().push(body);
+            let args = json!({ "path": "allowed.txt", "content": "approved write" }).to_string();
+            write_http_json_response(
+                &mut s,
+                &json!({
+                    "id": "chatcmpl-pm-block-3",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call_allowed_write",
+                                "type": "function",
+                                "function": {
+                                    "name": "workspace.write_file",
+                                    "arguments": args
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": { "prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50 }
+                }),
+            );
+        }
+        // 4. Final text completion after allowed write succeeds.
+        {
+            let (mut s, _) = listener.accept().expect("accept 4");
+            let (_, body) = read_http_request(&mut s);
+            seen_srv.lock().unwrap().push(body);
+            write_http_json_response(
+                &mut s,
+                &json!({
+                    "id": "chatcmpl-pm-block-4",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "Wrote allowed.txt after approval." },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 45, "completion_tokens": 8, "total_tokens": 53 }
+                }),
+            );
+        }
+    });
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Code,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![openai_provider(endpoint)],
+            default_provider_id: Some("m8-provider".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let task = runtime
+        .create_task(None, "Plan Mode Runtime Guard")
+        .expect("create task");
+    runtime
+        .set_task_plan_mode(&task.id, true)
+        .expect("enable plan mode");
+
+    let run1 = runtime
+        .run_task_prompt(&task.id, "Create allowed.txt after planning")
+        .expect("run plan turn");
+    assert_eq!(run1.status, AgentRunStatus::WaitingInteraction);
     assert!(
-        !post_approval_msgs_str.contains(PLAN_MODE_SYSTEM_RULE),
-        "expected PLAN_MODE_SYSTEM_RULE stripped after plan approval, got: {post_approval_msgs_str}"
+        !ws.path().join("blocked.txt").exists(),
+        "Plan Mode runtime guard must block workspace.write_file from writing blocked.txt"
+    );
+
+    let pending = runtime
+        .task_pending_interactions(&task.id)
+        .expect("pending plan");
+    assert_eq!(pending.len(), 1);
+    let approve_res = approve_plan_resolution(&pending[0], Some("Proceed".into()));
+    let run2 = runtime
+        .submit_task_interaction(&task.id, &pending[0].turn_id, vec![approve_res])
+        .expect("approve plan");
+    assert_eq!(run2.status, AgentRunStatus::WaitingApproval);
+    assert!(!runtime.is_task_plan_mode(&task.id));
+
+    let pending_approvals = runtime
+        .task_pending_approvals(&task.id)
+        .expect("pending write approval");
+    assert_eq!(pending_approvals.len(), 1);
+    assert_eq!(pending_approvals[0].tool, "workspace.write_file");
+    let approve_write = PermissionDecision {
+        session_id: pending_approvals[0].session_id.clone(),
+        turn_id: pending_approvals[0].turn_id.clone(),
+        action_id: pending_approvals[0].action_id.clone(),
+        version: pending_approvals[0].version,
+        decision: PermissionDecisionKind::Approved,
+    };
+    let run3 = runtime
+        .submit_task_approval(&task.id, &pending_approvals[0].turn_id, vec![approve_write])
+        .expect("approve write");
+    assert_eq!(run3.status, AgentRunStatus::Completed);
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("allowed.txt")).expect("allowed.txt written"),
+        "approved write"
+    );
+
+    server.join().expect("server thread");
+
+    let reqs = seen_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 4);
+    let blocked_tool_feedback = reqs[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        blocked_tool_feedback.contains("Plan Mode")
+            || blocked_tool_feedback.contains("read-only")
+            || blocked_tool_feedback.contains("read_only"),
+        "expected Plan Mode read-only denial returned to model, got: {blocked_tool_feedback}"
     );
 }
 

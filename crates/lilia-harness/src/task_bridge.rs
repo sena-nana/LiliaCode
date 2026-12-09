@@ -12,10 +12,10 @@ use lilia_storage::ProductRepository;
 use mutsuki_agent_contracts::{
     AGENT_MESSAGE_CONTEXT_INJECTIONS_META, AGENT_MESSAGE_CONTEXT_PLACEMENT_META,
     AgentContentPart, AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentMessage,
-    AgentPermissionMode, AgentRole, AgentRunRequest, AgentRunResult, AgentRunStatus, AgentSession,
-    AgentToolListRequest, ApprovalDenialPolicy, ContextInjectionPlacement, ContextProvenance,
-    InteractionRequest, InteractionResolution, PermissionDecision, PermissionDecisionKind,
-    PermissionRequest, ToolSideEffect,
+    AgentMessageContextInjection, AgentPermissionMode, AgentRole, AgentRunRequest, AgentRunResult,
+    AgentRunStatus, AgentSession, AgentToolListRequest, ApprovalDenialPolicy, CONTEXT_SOURCE_PROMPT,
+    ContextInjectionPlacement, ContextProvenance, InteractionRequest, InteractionResolution,
+    PermissionDecision, PermissionDecisionKind, PermissionRequest, ToolSideEffect,
 };
 
 const DEFAULT_CODING_MAX_STEPS: u32 = 24;
@@ -39,7 +39,10 @@ use crate::permission_mode::{
     LiliaPermissionMode, PermissionRuleAction, extract_command_and_paths_from_args,
     is_safe_bypass_command,
 };
-use crate::plan_mode::{plan_profile_id_for, resolution_approves_plan};
+use crate::plan_mode::{
+    plan_mode_active_reminder, plan_mode_approved_reminder, plan_mode_exited_reminder,
+    resolution_approves_plan,
+};
 use crate::subagent::{
     SubagentExecutionResult, SubagentNode, SubagentSpawnRequest, SubagentWorktreeDiff,
     SubagentWorktreeMergeResult,
@@ -84,12 +87,8 @@ impl<'a> LiliaTaskBridge<'a> {
         }
     }
 
-    fn effective_profile_id_for_task(&self, task_id: &TaskId) -> String {
-        if self.is_task_plan_mode(task_id) {
-            plan_profile_id_for(self.default_profile_id.as_ref())
-        } else {
-            self.default_profile_id.as_ref().to_owned()
-        }
+    fn effective_profile_id_for_task(&self, _task_id: &TaskId) -> String {
+        self.default_profile_id.as_ref().to_owned()
     }
 
     fn effective_permission_mode_for_task(&self, task_id: &TaskId) -> AgentPermissionMode {
@@ -261,16 +260,6 @@ impl<'a> LiliaTaskBridge<'a> {
             .set_thinking_budget_override(task_id.as_str(), budget)
     }
 
-    fn effective_provider_for_task(&self, task_id: &TaskId, profile_id: &str) -> Option<String> {
-        self.task_provider_override(task_id)
-            .or_else(|| self.engine.effective_provider_for_profile(profile_id))
-    }
-
-    fn effective_model_for_task(&self, task_id: &TaskId, profile_id: &str) -> Option<String> {
-        self.task_model_override(task_id)
-            .or_else(|| self.engine.effective_model_for_profile(profile_id))
-    }
-
     fn apply_task_request_overrides(
         &self,
         task_id: &TaskId,
@@ -278,8 +267,11 @@ impl<'a> LiliaTaskBridge<'a> {
         reasoning_effort: ReasoningEffort,
         request: &mut AgentRunRequest,
     ) {
-        request.provider_hint = self.effective_provider_for_task(task_id, profile_id);
-        request.model = self.effective_model_for_task(task_id, profile_id);
+        let (resolved_provider, resolved_model) = self
+            .engine
+            .resolve_effective_provider_and_model(profile_id, Some(task_id), None, None);
+        request.provider_hint = resolved_provider;
+        request.model = resolved_model;
         let mut meta = match request.metadata.take() {
             Some(serde_json::Value::Object(obj)) => obj,
             _ => serde_json::Map::new(),
@@ -886,8 +878,14 @@ impl<'a> LiliaTaskBridge<'a> {
         if !effective_prompt.trim().is_empty() {
             let _ = self.auto_title_task_if_default(task_id, &effective_prompt);
         }
-        let effective_provider = self.effective_provider_for_task(task_id, &session.profile_id);
-        let effective_model = self.effective_model_for_task(task_id, &session.profile_id);
+        let prompt_target = self.engine.resolve_prompt_target(
+            &session.profile_id,
+            Some(task_id),
+            None,
+            None,
+        );
+        let effective_provider = prompt_target.provider_id.clone();
+        let effective_model = Some(prompt_target.model_id.clone());
         let context_window = self.engine.effective_context_window_for_provider(
             effective_provider.as_deref(),
             effective_model.as_deref(),
@@ -898,11 +896,14 @@ impl<'a> LiliaTaskBridge<'a> {
             .max(1024.0) as u64;
 
         let profile_tools = self.engine.tools_for_profile(&session.profile_id);
-        let profile_instructions: Vec<String> = self
-            .engine
-            .profile_system_injections(&session.profile_id)
-            .into_iter()
-            .map(|inj| inj.text)
+        let base_prefix_injections = self.engine.profile_system_injections_for_model(
+            &session.profile_id,
+            Some(&prompt_target.model_id),
+            Some(&prompt_target.protocol_family),
+        );
+        let profile_instructions: Vec<String> = base_prefix_injections
+            .iter()
+            .map(|inj| inj.text.clone())
             .collect();
         let incoming_message = AgentMessage::user(&effective_prompt).with_parts(parts.clone());
         let estimated_context_tokens = estimate_messages_tokens(&session.messages)
@@ -934,11 +935,29 @@ impl<'a> LiliaTaskBridge<'a> {
         let reasoning_effort = self.task_reasoning_effort(task_id);
         let mut auto_compacted_on_overflow = false;
         let mut stop_continuations = 0usize;
+        let mut inject_plan_exit_reminder = !self.is_task_plan_mode(task_id)
+            && self.engine.plan_modes().take_pending_exit_reminder(task_id);
 
         loop {
             let mut user_message =
                 AgentMessage::user(&effective_prompt).with_parts(effective_parts.clone());
-            let prefix_injections = self.engine.profile_system_injections(&session.profile_id);
+            let mut prefix_injections = base_prefix_injections.clone();
+            if self.is_task_plan_mode(task_id) {
+                self.engine.plan_modes().mark_active_turn(task_id);
+                prefix_injections.push(AgentMessageContextInjection {
+                    source_kind: CONTEXT_SOURCE_PROMPT.to_owned(),
+                    text: plan_mode_active_reminder().to_owned(),
+                    source_id: "rules.plan_mode.active".to_owned(),
+                    placement: ContextInjectionPlacement::Trailing,
+                });
+            } else if std::mem::take(&mut inject_plan_exit_reminder) {
+                prefix_injections.push(AgentMessageContextInjection {
+                    source_kind: CONTEXT_SOURCE_PROMPT.to_owned(),
+                    text: plan_mode_exited_reminder().to_owned(),
+                    source_id: "rules.plan_mode.exited".to_owned(),
+                    placement: ContextInjectionPlacement::Trailing,
+                });
+            }
             let mut meta_map = serde_json::Map::new();
             if !prefix_injections.is_empty()
                 && let Ok(encoded) = serde_json::to_value(prefix_injections)
@@ -1817,11 +1836,7 @@ impl<'a> LiliaTaskBridge<'a> {
                 }
             };
             let target_session_id = format!("sess-fork-{}", Uuid::new_v4());
-            let target_profile_id = if source_plan_mode {
-                plan_profile_id_for(self.default_profile_id.as_ref())
-            } else {
-                self.default_profile_id.as_ref().to_owned()
-            };
+            let target_profile_id = self.default_profile_id.as_ref().to_owned();
             Some(self.engine.fork_session_with_profile(
                 &source.session_id,
                 &target_session_id,
@@ -2188,17 +2203,27 @@ impl<'a> LiliaTaskBridge<'a> {
             .to_owned();
 
         // If any resolution approves a submitted plan (`PlanConfirm` / `submit_plan`), exit
-        // Plan Mode BEFORE rebinding so the resumed turn immediately switches to the active
-        // execution profile and unlocks mutating tools.
+        // Plan Mode BEFORE resuming so the resumed turn immediately unlocks mutating tools
+        // while keeping the exact same session and KV-cached prefix intact.
         let pending = self.engine.pending_interactions(&old_session_id)?;
-        if resolutions
-            .iter()
-            .any(|res| resolution_approves_plan(&pending, res))
-        {
-            self.engine.plan_modes().set_enabled(task_id, false)?;
+        let mut plan_approved = false;
+        for res in &mut resolutions {
+            if resolution_approves_plan(&pending, res) {
+                plan_approved = true;
+                if let Some(obj) = res.response.as_object_mut() {
+                    obj.insert(
+                        "system_reminder".into(),
+                        serde_json::Value::String(plan_mode_approved_reminder().to_owned()),
+                    );
+                }
+            }
+        }
+        if plan_approved {
+            self.engine.plan_modes().approve_and_exit(task_id)?;
         }
 
         let session = self.ensure_task_session(task_id)?;
+        let pre_resolve_seq = session.next_event_sequence;
         if session.session_id != old_session_id {
             for res in &mut resolutions {
                 if res.session_id == old_session_id {
@@ -2236,6 +2261,15 @@ impl<'a> LiliaTaskBridge<'a> {
                 Ok(result)
             }
             Err(err @ HarnessError::Cancelled { .. }) => {
+                if plan_approved
+                    && self
+                        .engine
+                        .get_session(&session.session_id)
+                        .ok()
+                        .is_some_and(|s| s.next_event_sequence == pre_resolve_seq)
+                {
+                    let _ = self.engine.plan_modes().restore_active(task_id);
+                }
                 let _ = self.sync_task_status_from_run(task_id, &AgentRunStatus::Cancelled);
                 let _ = self.fire_turn_end_hooks(
                     &session.session_id,
@@ -2245,6 +2279,15 @@ impl<'a> LiliaTaskBridge<'a> {
                 Err(err)
             }
             Err(err) => {
+                if plan_approved
+                    && self
+                        .engine
+                        .get_session(&session.session_id)
+                        .ok()
+                        .is_some_and(|s| s.next_event_sequence == pre_resolve_seq)
+                {
+                    let _ = self.engine.plan_modes().restore_active(task_id);
+                }
                 self.fire_notification_hook(&session.session_id, &format!("Agent turn failed: {err}"));
                 let _ =
                     self.fire_turn_end_hooks(&session.session_id, turn_id, &AgentRunStatus::Failed);

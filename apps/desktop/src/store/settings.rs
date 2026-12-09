@@ -285,6 +285,15 @@ pub struct ContextProviderRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct PromptLayerRow {
+    pub segment_id: String,
+    pub label: String,
+    pub placement: String,
+    pub estimated_tokens: u64,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct UserPluginRow {
     pub plugin_id: String,
     pub name: String,
@@ -603,6 +612,14 @@ pub struct SettingsStore {
     pub estimated_cost_label: String,
     pub context_utilization_label: String,
     pub context_utilization_bp: u16,
+    pub prompt_model_id: String,
+    pub prompt_model_family: String,
+    pub prompt_prefix_hash: String,
+    pub prompt_prefix_tokens: u64,
+    pub prompt_tool_tokens: u64,
+    pub prompt_plan_mode_active: bool,
+    pub prompt_layers: Vec<PromptLayerRow>,
+    pub prompt_preview_expanded: bool,
     pub remote_require_hmac: bool,
     pub draft_remote_pc_name: String,
     pub draft_remote_port: String,
@@ -786,6 +803,14 @@ impl SettingsStore {
             estimated_cost_label: String::from("--"),
             context_utilization_label: String::from("--"),
             context_utilization_bp: 0,
+            prompt_model_id: String::new(),
+            prompt_model_family: String::new(),
+            prompt_prefix_hash: String::new(),
+            prompt_prefix_tokens: 0,
+            prompt_tool_tokens: 0,
+            prompt_plan_mode_active: false,
+            prompt_layers: Vec::new(),
+            prompt_preview_expanded: false,
             remote_require_hmac: false,
             draft_remote_pc_name: String::from("Lilia PC"),
             draft_remote_port: String::from("41478"),

@@ -52,7 +52,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
     vec![
         routed_tool(
             "creator.inspect_runtime",
-            "Inspect active mode, Mutsuki PluginScopeManager scopes, registered tools, context providers, and user plugins",
+            "Inspect active mode, Mutsuki scopes, registered tools, context providers, and loaded user plugins before modifying or reloading extensions.",
             ToolSideEffect::None,
             false,
             json!({
@@ -63,7 +63,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
         ),
         routed_tool(
             "creator.validate_plugin",
-            "Validate a user plugin directory under $LILIA_HOME/plugins/<plugin_id> with optional real build and live conformance checks",
+            "Validate a user plugin under $LILIA_HOME/plugins/<plugin_id> (with optional build and conformance checks) before attempting a live reload.",
             ToolSideEffect::WorkspaceRead,
             false,
             json!({
@@ -97,7 +97,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
         ),
         routed_tool(
             "creator.reload_plan",
-            "Validate, run conformance checks, register tools, and atomically activate/hot-reload a user plugin with automatic rollback on failure (requires approval)",
+            "Validate, run conformance checks, and atomically hot-reload a user plugin with rollback on failure (requires approval; validate first).",
             ToolSideEffect::WorkspaceWrite,
             true,
             json!({

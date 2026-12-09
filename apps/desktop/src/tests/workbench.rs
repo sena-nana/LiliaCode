@@ -12779,3 +12779,130 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
     }
     assert_all_segmented_nowrap(&document, "diff");
 }
+
+#[test]
+fn settings_telemetry_syncs_prompt_assembly_and_toggles_preview() {
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+
+    let doc_id = DocumentId::new(1099).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1440.0, 900.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+
+    let store = app
+        .window_session(WindowId::PRIMARY)
+        .expect("window session")
+        .store;
+    let settings = store.settings();
+
+    let baseline_hash = settings.prompt_prefix_hash().get_untracked();
+    assert!(!baseline_hash.is_empty(), "prompt prefix hash must populate on mount");
+    assert!(!settings.prompt_model_family().get_untracked().is_empty());
+    let layers = settings.prompt_layers().get_untracked();
+    assert!(layers.iter().any(|l| l.segment_id == "builtin.000.core"));
+    assert!(layers.iter().any(|l| l.segment_id == "builtin.010.mode"));
+    assert!(layers.iter().any(|l| l.segment_id == "builtin.020.model_overlay"));
+    assert!(!settings.prompt_plan_mode_active().get_untracked());
+    assert!(!settings.prompt_preview_expanded().get_untracked());
+
+    // Open Settings -> Advanced -> system tab where prompt inspection card renders.
+    settings
+        .active_settings_section()
+        .set(crate::store::SettingsSection::Advanced);
+    settings.advanced_subtab().set(String::from("system"));
+    document.context_mut().flush_reactive().expect("flush settings");
+    document
+        .flush(viewport, &mut shaper)
+        .expect("layout settings");
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        crate::messages::SettingsMsg::TogglePromptPreview.into(),
+    )
+    .expect("toggle prompt preview open");
+    document.context_mut().flush_reactive().expect("flush expanded");
+    document
+        .flush(viewport, &mut shaper)
+        .expect("layout expanded");
+    assert!(settings.prompt_preview_expanded().get_untracked());
+
+    // Create a task and toggle Plan Mode via UI message: static prefix hash must stay invariant
+    // while `prompt_plan_mode_active` flips and the Trailing `plan_mode` layer appears.
+    app.dispatch_window_action(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &ActionId::new(ACTION_NEW_TASK),
+    )
+    .expect("create new task");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        crate::messages::ConversationMsg::TogglePlanMode.into(),
+    )
+    .expect("toggle plan mode on");
+    document
+        .context_mut()
+        .flush_reactive()
+        .expect("flush plan mode");
+    document
+        .flush(viewport, &mut shaper)
+        .expect("layout plan mode");
+
+    assert_eq!(
+        settings.prompt_prefix_hash().get_untracked(),
+        baseline_hash,
+        "enabling Plan Mode must keep static KV prefix hash invariant"
+    );
+    assert!(settings.prompt_plan_mode_active().get_untracked());
+    assert!(
+        settings
+            .prompt_layers()
+            .get_untracked()
+            .iter()
+            .any(|l| l.segment_id == "trailing.plan_mode" && l.placement == "Trailing")
+    );
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        crate::messages::SettingsMsg::TogglePromptPreview.into(),
+    )
+    .expect("toggle prompt preview closed");
+    assert!(!settings.prompt_preview_expanded().get_untracked());
+
+    // Saving a new default provider must immediately synchronize `prompt_model_id` & `prompt_model_family`.
+    settings.draft_provider_id().set(String::from("gemini-test"));
+    settings.draft_provider_label().set(String::from("Gemini Test"));
+    settings
+        .draft_protocol_family()
+        .set(String::from("openai.chat-completions"));
+    settings
+        .draft_endpoint()
+        .set(String::from("http://127.0.0.1:18080/v1"));
+    settings.draft_model().set(String::from("gemini-2.5-pro"));
+    settings.draft_provider_is_default().set(true);
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        crate::messages::SettingsMsg::SaveProviderProfile.into(),
+    )
+    .expect("save default provider");
+    document
+        .context_mut()
+        .flush_reactive()
+        .expect("flush provider sync");
+    assert_eq!(settings.prompt_model_id().get_untracked(), "gemini-2.5-pro");
+    assert_eq!(settings.prompt_model_family().get_untracked(), "Gemini");
+}

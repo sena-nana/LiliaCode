@@ -71,7 +71,7 @@ pub fn ask_user_tool_descriptor() -> AgentToolDescriptor {
     let mut descriptor = AgentToolDescriptor::new(
         ASK_USER_TOOL_NAME,
         AGENT_RUN_PROTOCOL,
-        "Ask the user one or more structured clarifying questions with optional choices, multi-select, or free-text input.",
+        "Ask the user one or more structured clarifying questions (reserve for high-cost ambiguity or cross-boundary architectural trade-offs, putting the recommended option first).",
     );
     descriptor.side_effect = ToolSideEffect::None;
     descriptor.requires_approval = false;

@@ -1199,7 +1199,7 @@ fn now_unix_ms() -> u64 {
 pub fn memory_tool_descriptors() -> Vec<AgentToolDescriptor> {
     let mut save = ToolBuilder::for_protocol::<MemoryToolProtocol>(
         MEMORY_SAVE_TOOL_NAME,
-        "Save or update a durable memory (user preference, project convention, or architecture note) for future turns.",
+        "Save a durable cross-session memory (user preference, architectural decision, or verified repo convention); never store secrets or transient single-turn scratch notes.",
     )
     .input_schema(json!({
         "type": "object",
@@ -1219,7 +1219,7 @@ pub fn memory_tool_descriptors() -> Vec<AgentToolDescriptor> {
 
     let mut search = ToolBuilder::for_protocol::<MemoryToolProtocol>(
         MEMORY_SEARCH_TOOL_NAME,
-        "Search saved global and project memories relevant to a query.",
+        "Search saved durable global and project memories relevant to the current task before assuming prior decisions.",
     )
     .input_schema(json!({
         "type": "object",
@@ -1237,7 +1237,7 @@ pub fn memory_tool_descriptors() -> Vec<AgentToolDescriptor> {
 
     let mut delete = ToolBuilder::for_protocol::<MemoryToolProtocol>(
         MEMORY_DELETE_TOOL_NAME,
-        "Delete a saved durable memory by its `id`.",
+        "Delete an obsolete, incorrect, or superseded durable memory by `id`.",
     )
     .input_schema(json!({
         "type": "object",
@@ -1254,7 +1254,7 @@ pub fn memory_tool_descriptors() -> Vec<AgentToolDescriptor> {
 
     let mut update = ToolBuilder::for_protocol::<MemoryToolProtocol>(
         MEMORY_UPDATE_TOOL_NAME,
-        "Update an existing durable memory's title, content, scope, or tags by `id`.",
+        "Update an existing durable memory in place when a convention, preference, or fact evolves (prefer updating over duplicating).",
     )
     .input_schema(json!({
         "type": "object",

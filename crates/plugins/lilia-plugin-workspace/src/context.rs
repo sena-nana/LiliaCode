@@ -24,10 +24,14 @@ use crate::sandbox::{
     WorkspaceSandbox,
 };
 
-/// Mutsuki context provider ID for workspace metadata and rules.
+/// Mutsuki context provider ID for static workspace metadata and rules.
 pub const CONTEXT_PROVIDER_ID: &str = "lilia.context.workspace";
-/// Mutsuki plugin ID hosting the workspace context provider runner.
+/// Mutsuki plugin ID hosting the static workspace rules context provider runner.
 pub const CONTEXT_PLUGIN_ID: &str = "lilia.plugin.workspace.context";
+/// Mutsuki context provider ID for volatile workspace top-level directory tree (`Trailing`).
+pub const TREE_CONTEXT_PROVIDER_ID: &str = "lilia.context.workspace_tree";
+/// Mutsuki plugin ID hosting the trailing workspace directory tree provider runner.
+pub const TREE_CONTEXT_PLUGIN_ID: &str = "lilia.plugin.workspace.tree_context";
 
 const MAX_INLINE_SUMMARY_BYTES: usize = 32 * 1024;
 const MAX_RULE_DIR_FILES: usize = 32;
@@ -35,11 +39,18 @@ const MAX_RULE_DIR_DEPTH: usize = 4;
 const MAX_SCOPED_RULE_FILES: usize = 16;
 const MAX_SCOPED_RULE_BYTES: usize = 1024;
 
-/// Builds the Mutsuki `PluginBuilder` hosting the workspace context provider runner.
+/// Builds the Mutsuki `PluginBuilder` hosting the static workspace rules context provider runner.
 pub fn context_plugin(config: WorkspacePluginConfig) -> PluginBuilder {
     PluginBuilder::new(CONTEXT_PLUGIN_ID)
         .protocol::<AgentContextProviderCollectProtocol>()
         .runner(Box::new(WorkspaceContextRunner::new(config)))
+}
+
+/// Builds the Mutsuki `PluginBuilder` hosting the trailing workspace directory tree runner.
+pub fn tree_context_plugin(config: WorkspacePluginConfig) -> PluginBuilder {
+    PluginBuilder::new(TREE_CONTEXT_PLUGIN_ID)
+        .protocol::<AgentContextProviderCollectProtocol>()
+        .runner(Box::new(WorkspaceTreeContextRunner::new(config)))
 }
 
 /// Collects deterministic workspace [`ContextItemRef`] entries (top-level directory listing
@@ -50,8 +61,22 @@ pub fn collect_context_items(
     config: &WorkspacePluginConfig,
     source_version: &str,
 ) -> Result<Vec<ContextItemRef>, WorkspaceError> {
-    let mut items = Vec::new();
+    let mut items = vec![collect_tree_context_item(sandbox, config, source_version)?];
+    items.extend(collect_static_rules_context_items(
+        sandbox,
+        config,
+        source_version,
+    )?);
+    Ok(items)
+}
 
+/// Collects only the volatile top-level workspace directory listing (`Trailing`), avoiding
+/// recursive repository scans or static rule file reads.
+pub fn collect_tree_context_item(
+    sandbox: &WorkspaceSandbox,
+    config: &WorkspacePluginConfig,
+    source_version: &str,
+) -> Result<ContextItemRef, WorkspaceError> {
     let listed = sandbox.list_dir(".", config.max_context_entries)?;
     let tree_summary = if listed.entries.is_empty() {
         "Workspace top-level directory is empty.".to_owned()
@@ -74,7 +99,8 @@ pub fn collect_context_items(
         }
         lines.join("\n")
     };
-    items.push(build_item(
+    Ok(build_item(
+        TREE_CONTEXT_PROVIDER_ID,
         "workspace:tree",
         "workspace",
         tree_summary,
@@ -82,8 +108,17 @@ pub fn collect_context_items(
         "workspace:tree",
         source_version,
         ContextInjectionPlacement::Trailing,
-    ));
+    ))
+}
 
+/// Collects only static workspace rule files (`$LILIA_HOME/rules.md`, root `AGENTS.md` / `CLAUDE.md`
+/// / `.lilia/rules.md`, modular rule directories, and scoped `AGENTS.md` / `CLAUDE.md`) as `Prefix`.
+pub fn collect_static_rules_context_items(
+    sandbox: &WorkspaceSandbox,
+    config: &WorkspacePluginConfig,
+    source_version: &str,
+) -> Result<Vec<ContextItemRef>, WorkspaceError> {
+    let mut items = Vec::new();
     let rules_limit = config
         .max_agents_excerpt_bytes
         .min(MAX_INLINE_SUMMARY_BYTES);
@@ -98,6 +133,7 @@ pub fn collect_context_items(
                 format!("$LILIA_HOME/rules.md excerpt:\n{trimmed}")
             };
             items.push(build_item(
+                CONTEXT_PROVIDER_ID,
                 "workspace:global_rules_md",
                 "workspace_rules",
                 summary,
@@ -174,6 +210,7 @@ pub fn collect_context_items(
                         format!("Scoped rules hint (`{rel_path}`):\n{trimmed}")
                     };
                     items.push(build_item(
+                        CONTEXT_PROVIDER_ID,
                         &format!("workspace:scoped_rules:{rel_path}"),
                         "workspace_rules",
                         summary,
@@ -212,6 +249,7 @@ fn push_sandbox_rule_item(
                     format!("{rel_path} excerpt:\n{trimmed}")
                 };
                 items.push(build_item(
+                    CONTEXT_PROVIDER_ID,
                     item_id,
                     "workspace_rules",
                     summary,
@@ -332,6 +370,7 @@ fn read_external_rule_bounded(
 }
 
 fn build_item(
+    provider_id: &str,
     item_id: &str,
     category: &str,
     summary: String,
@@ -351,7 +390,7 @@ fn build_item(
         estimated_tokens,
         estimated_bytes,
         provenance: ContextProvenance::new(
-            CONTEXT_PROVIDER_ID,
+            provider_id,
             CONTEXT_SOURCE_PROVIDER,
             source_id,
             source_version,
@@ -397,136 +436,14 @@ impl WorkspaceContextRunner {
     }
 
     fn run_task(&self, task: &Task) -> RuntimeResult<RunnerResult> {
-        if task.protocol_id != AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL {
-            return Err(unsupported_protocol(CONTEXT_PLUGIN_ID, task));
-        }
-        let request: ContextProviderRequest = task_payload(CONTEXT_PLUGIN_ID, task)?;
-        if request.provider_id != CONTEXT_PROVIDER_ID {
-            return Err(runtime_failure(
-                CONTEXT_PLUGIN_ID,
-                &task.task_id,
-                AgentError::invalid_input(format!(
-                    "context provider `{CONTEXT_PROVIDER_ID}` cannot serve `{}`",
-                    request.provider_id
-                )),
-            ));
-        }
-
-        let sandbox = match self.resolver.resolve_workspace(Some(&request.session_id)) {
-            Ok(sandbox) => sandbox,
-            Err(WorkspaceError::Unbound) => {
-                let summary = String::from("No workspace directory is bound to this task.");
-                let output = ContextProviderResult {
-                    provider_id: request.provider_id,
-                    estimated_tokens: 10,
-                    estimated_bytes: summary.len() as u64,
-                    summary,
-                    details: None,
-                    priority: 0,
-                    required: false,
-                    placement: ContextInjectionPlacement::Prefix,
-                };
-                let output_value = serde_json::to_value(&output).map_err(|err| {
-                    runtime_failure(
-                        CONTEXT_PLUGIN_ID,
-                        &task.task_id,
-                        AgentError::invalid_input(err.to_string()),
-                    )
-                })?;
-                let mut result = RunnerResult::completed(task.task_id.clone());
-                result.output = Some(output_value);
-                return Ok(result);
-            }
-            Err(err) => {
-                return Err(runtime_failure(
-                    CONTEXT_PLUGIN_ID,
-                    &task.task_id,
-                    AgentError::provider_unavailable(err.to_string()),
-                ));
-            }
-        };
-
-        let source_version = request
-            .input
-            .get("source_version")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or("1");
-        let items =
-            collect_context_items(&sandbox, &self.config, source_version).map_err(|err| {
-                runtime_failure(
-                    CONTEXT_PLUGIN_ID,
-                    &task.task_id,
-                    AgentError::new(err.code(), err.to_string()),
-                )
-            })?;
-
-        let prefix_items: Vec<&ContextItemRef> = items
-            .iter()
-            .filter(|item| item.placement == ContextInjectionPlacement::Prefix)
-            .collect();
-        let trailing_items: Vec<&ContextItemRef> = items
-            .iter()
-            .filter(|item| item.placement == ContextInjectionPlacement::Trailing)
-            .collect();
-        let combined: Vec<&ContextItemRef> = prefix_items
-            .iter()
-            .chain(trailing_items.iter())
-            .copied()
-            .collect();
-        let summary = combined
-            .iter()
-            .map(|item| item.summary.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let estimated_tokens = combined.iter().map(|item| item.estimated_tokens).sum();
-        let placement = if prefix_items.is_empty() {
-            ContextInjectionPlacement::Trailing
-        } else {
-            ContextInjectionPlacement::Prefix
-        };
-        let estimated_bytes = summary.len() as u64;
-        let required = request
-            .input
-            .get("required")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-        let output = ContextProviderResult {
-            provider_id: request.provider_id,
-            summary,
-            details: None,
-            estimated_tokens,
-            estimated_bytes,
-            priority: 0,
-            required,
-            placement,
-        };
-        let output_value = serde_json::to_value(&output).map_err(|err| {
-            runtime_failure(
-                CONTEXT_PLUGIN_ID,
-                &task.task_id,
-                AgentError::invalid_input(err.to_string()),
-            )
-        })?;
-        let items_value = serde_json::json!({
-            "provider_id": CONTEXT_PROVIDER_ID,
-            "items": items,
-        });
-
-        let mut result = RunnerResult::completed(task.task_id.clone());
-        result.output = Some(output_value.clone());
-        result.events.push(DomainEvent {
-            event_id: format!("{}:items", task.task_id),
-            kind: "lilia.context.workspace.items".into(),
-            payload: items_value,
-        });
-        result.events.push(DomainEvent {
-            event_id: format!("{}:result", task.task_id),
-            kind: "lilia.context.workspace.collected".into(),
-            payload: output_value,
-        });
-        Ok(result)
+        run_workspace_context_task(
+            task,
+            CONTEXT_PLUGIN_ID,
+            CONTEXT_PROVIDER_ID,
+            ContextInjectionPlacement::Prefix,
+            &self.config,
+            self.resolver.as_ref(),
+        )
     }
 }
 
@@ -545,4 +462,201 @@ impl Runner for WorkspaceContextRunner {
             self.run_task(task).map_err(|failure| *failure.0)
         })
     }
+}
+
+/// Mutsuki [`Runner`] handling `AgentContextProviderCollectProtocol` for [`TREE_CONTEXT_PROVIDER_ID`].
+pub struct WorkspaceTreeContextRunner {
+    descriptor: RunnerDescriptor,
+    config: WorkspacePluginConfig,
+    resolver: Arc<dyn WorkspaceResolver>,
+}
+
+impl WorkspaceTreeContextRunner {
+    pub fn new(config: WorkspacePluginConfig) -> Self {
+        let resolver = config.resolver();
+        let descriptor = orchestration_runner(TREE_CONTEXT_PROVIDER_ID, TREE_CONTEXT_PLUGIN_ID)
+            .accepts::<AgentContextProviderCollectProtocol>()
+            .build();
+        Self {
+            descriptor,
+            config,
+            resolver,
+        }
+    }
+
+    fn run_task(&self, task: &Task) -> RuntimeResult<RunnerResult> {
+        run_workspace_context_task(
+            task,
+            TREE_CONTEXT_PLUGIN_ID,
+            TREE_CONTEXT_PROVIDER_ID,
+            ContextInjectionPlacement::Trailing,
+            &self.config,
+            self.resolver.as_ref(),
+        )
+    }
+}
+
+impl Runner for WorkspaceTreeContextRunner {
+    fn descriptor(&self) -> &RunnerDescriptor {
+        &self.descriptor
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn run_batch(
+        &mut self,
+        _ctx: RunnerContext,
+        batch: WorkBatch,
+    ) -> RuntimeResult<CompletionBatch> {
+        map_work_batch_entries(&batch, |task| {
+            self.run_task(task).map_err(|failure| *failure.0)
+        })
+    }
+}
+
+fn run_workspace_context_task(
+    task: &Task,
+    plugin_id: &'static str,
+    expected_provider_id: &str,
+    target_placement: ContextInjectionPlacement,
+    config: &WorkspacePluginConfig,
+    resolver: &dyn WorkspaceResolver,
+) -> RuntimeResult<RunnerResult> {
+    if task.protocol_id != AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL {
+        return Err(unsupported_protocol(plugin_id, task));
+    }
+    let request: ContextProviderRequest = task_payload(plugin_id, task)?;
+    if request.provider_id != expected_provider_id {
+        return Err(runtime_failure(
+            plugin_id,
+            &task.task_id,
+            AgentError::invalid_input(format!(
+                "context provider `{expected_provider_id}` cannot serve `{}`",
+                request.provider_id
+            )),
+        ));
+    }
+
+    let sandbox = match resolver.resolve_workspace(Some(&request.session_id)) {
+        Ok(sandbox) => sandbox,
+        Err(WorkspaceError::Unbound) => {
+            let summary = if target_placement == ContextInjectionPlacement::Trailing {
+                String::from("No workspace directory is bound to this task.")
+            } else {
+                String::from("Workspace rules: no workspace directory is bound to this session.")
+            };
+            let output = ContextProviderResult {
+                provider_id: request.provider_id,
+                estimated_tokens: (summary.len() as u64).div_ceil(4).max(1),
+                estimated_bytes: summary.len() as u64,
+                summary,
+                details: None,
+                priority: 0,
+                required: false,
+                placement: target_placement,
+            };
+            let output_value = serde_json::to_value(&output).map_err(|err| {
+                runtime_failure(
+                    plugin_id,
+                    &task.task_id,
+                    AgentError::invalid_input(err.to_string()),
+                )
+            })?;
+            let mut result = RunnerResult::completed(task.task_id.clone());
+            result.output = Some(output_value);
+            return Ok(result);
+        }
+        Err(err) => {
+            return Err(runtime_failure(
+                plugin_id,
+                &task.task_id,
+                AgentError::provider_unavailable(err.to_string()),
+            ));
+        }
+    };
+
+    let source_version = request
+        .input
+        .get("source_version")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("1");
+    let filtered = match target_placement {
+        ContextInjectionPlacement::Trailing => {
+            vec![
+                collect_tree_context_item(&sandbox, config, source_version).map_err(|err| {
+                    runtime_failure(
+                        plugin_id,
+                        &task.task_id,
+                        AgentError::new(err.code(), err.to_string()),
+                    )
+                })?,
+            ]
+        }
+        ContextInjectionPlacement::Prefix => {
+            collect_static_rules_context_items(&sandbox, config, source_version).map_err(|err| {
+                runtime_failure(
+                    plugin_id,
+                    &task.task_id,
+                    AgentError::new(err.code(), err.to_string()),
+                )
+            })?
+        }
+    };
+    let mut summary = filtered
+        .iter()
+        .map(|item| item.summary.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut estimated_tokens: u64 = filtered.iter().map(|item| item.estimated_tokens).sum();
+    if summary.trim().is_empty() && target_placement == ContextInjectionPlacement::Prefix {
+        summary = format!("Workspace root: {}", sandbox.root().display());
+        estimated_tokens = (summary.len() as u64).div_ceil(4).max(1);
+    }
+    let estimated_bytes = summary.len() as u64;
+    let required = request
+        .input
+        .get("required")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let output = ContextProviderResult {
+        provider_id: request.provider_id,
+        summary,
+        details: None,
+        estimated_tokens,
+        estimated_bytes,
+        priority: 0,
+        required,
+        placement: target_placement,
+    };
+    let output_value = serde_json::to_value(&output).map_err(|err| {
+        runtime_failure(
+            plugin_id,
+            &task.task_id,
+            AgentError::invalid_input(err.to_string()),
+        )
+    })?;
+    let items_value = serde_json::json!({
+        "provider_id": expected_provider_id,
+        "items": filtered,
+    });
+
+    let mut result = RunnerResult::completed(task.task_id.clone());
+    result.output = Some(output_value.clone());
+    let event_ns = if target_placement == ContextInjectionPlacement::Trailing {
+        "lilia.context.workspace_tree"
+    } else {
+        "lilia.context.workspace"
+    };
+    result.events.push(DomainEvent {
+        event_id: format!("{}:items", task.task_id),
+        kind: format!("{event_ns}.items"),
+        payload: items_value,
+    });
+    result.events.push(DomainEvent {
+        event_id: format!("{}:result", task.task_id),
+        kind: format!("{event_ns}.collected"),
+        payload: output_value,
+    });
+    Ok(result)
 }

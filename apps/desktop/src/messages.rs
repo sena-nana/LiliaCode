@@ -1182,6 +1182,7 @@ pub enum SettingsMsg {
     UpdateCheckCompleted(lilia_platform::UpdateCheckOutcome),
     OpenUpdateReleaseUrl(String),
     RefreshKeyringStatus,
+    TogglePromptPreview,
     SystemDiagnosticsSynced {
         autostart_enabled: bool,
         autostart_error: Option<String>,

@@ -4,12 +4,13 @@ use std::path::Path;
 
 use lilia_plugin_extensions::{
     ExtensionsError, HookConfigStore, HookDecisionKind, HookEngine, HookEvent, HookMatcherKind,
-    HookRule, HookScope, SKILLS_CONTEXT_PLUGIN_ID, SKILLS_CONTEXT_PROVIDER_ID, SkillRegistry,
-    SkillScope, SkillsContextConfig, skills_context_plugin,
+    HookRule, HookScope, SKILLS_ACTIVE_CONTEXT_PLUGIN_ID, SKILLS_ACTIVE_CONTEXT_PROVIDER_ID,
+    SKILLS_CONTEXT_PLUGIN_ID, SKILLS_CONTEXT_PROVIDER_ID, SkillRegistry, SkillScope,
+    SkillsContextConfig, skills_active_context_plugin, skills_context_plugin,
 };
 use mutsuki_agent_contracts::{
-    AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, CONTEXT_SOURCE_PROVIDER, ContextItemRef,
-    ContextProviderRequest, ContextProviderResult,
+    AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, CONTEXT_SOURCE_PROVIDER, ContextInjectionPlacement,
+    ContextItemRef, ContextProviderRequest, ContextProviderResult,
 };
 use mutsuki_runtime_contracts::{
     BatchEntry, BatchPayload, DispatchLane, OrderingRequirement, RunnerContext, RunnerResult, Task,
@@ -166,12 +167,12 @@ fn skills_auto_discovery_frontmatter_slash_lookup_and_mutsuki_context_provider()
     assert_eq!(ac.len(), 1);
     assert_eq!(ac[0].name, "code-review");
 
-    // Mutsuki ContextProvider plugin (`lilia.context.skills`)
+    // Mutsuki ContextProvider plugin (`lilia.context.skills`) stays Prefix + catalog-only.
     let ctx_cfg = SkillsContextConfig::new(
         Some(home.path().to_path_buf()),
         Some(workspace.path().to_path_buf()),
     );
-    let mut loaded = skills_context_plugin(ctx_cfg).build();
+    let mut loaded = skills_context_plugin(ctx_cfg.clone()).build();
     assert_eq!(loaded.manifest.plugin_id.as_str(), SKILLS_CONTEXT_PLUGIN_ID);
     let mut runner = loaded.runners.pop().expect("skills context runner");
     assert_eq!(
@@ -202,30 +203,63 @@ fn skills_auto_discovery_frontmatter_slash_lookup_and_mutsuki_context_provider()
     let decoded: ContextProviderResult =
         serde_json::from_value(res.output.expect("output")).expect("decode result");
     assert_eq!(decoded.provider_id, SKILLS_CONTEXT_PROVIDER_ID);
+    assert_eq!(decoded.placement, ContextInjectionPlacement::Prefix);
     assert!(decoded.summary.contains("/code-review"));
     assert!(decoded.summary.contains("/changelog"));
-    assert!(decoded.summary.contains("Active skill `code-review`"));
-    assert!(decoded.summary.contains("Check clippy and tests."));
+    assert!(!decoded.summary.contains("Check clippy and tests."));
 
     let items: Vec<ContextItemRef> =
         serde_json::from_value(res.events[0].payload["items"].clone()).expect("decode items");
-    assert_eq!(items.len(), 2);
+    assert_eq!(items.len(), 1);
     assert_eq!(items[0].item_id, "skills:catalog");
     assert_eq!(items[0].provenance.provider_id, SKILLS_CONTEXT_PROVIDER_ID);
     assert_eq!(items[0].provenance.source_kind, CONTEXT_SOURCE_PROVIDER);
-    assert_eq!(items[1].item_id, "skills:active:code-review");
 
-    // Empty home + workspace returns a non-empty summary so Mutsuki ContextBuild accepts it.
+    // Separate `lilia.context.skills_active` emits full body in Trailing without altering Prefix.
+    let mut active_loaded = skills_active_context_plugin(ctx_cfg).build();
+    assert_eq!(
+        active_loaded.manifest.plugin_id.as_str(),
+        SKILLS_ACTIVE_CONTEXT_PLUGIN_ID
+    );
+    let mut active_runner = active_loaded.runners.pop().expect("skills active runner");
+    let active_req = ContextProviderRequest {
+        session_id: "sess-skills".into(),
+        turn_id: "turn-1".into(),
+        provider_id: SKILLS_ACTIVE_CONTEXT_PROVIDER_ID.into(),
+        input: json!({
+            "source_version": "3",
+            "slash_command": "/code-review inspect diff"
+        }),
+        query: None,
+    };
+    let active_res = run_single_task(
+        &mut active_runner,
+        Task::new(
+            "ctx-skills-active-1",
+            AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL,
+            serde_json::to_value(&active_req).unwrap(),
+        ),
+    )
+    .expect("skills active collect succeeds");
+    let active_decoded: ContextProviderResult =
+        serde_json::from_value(active_res.output.expect("active output")).unwrap();
+    assert_eq!(active_decoded.provider_id, SKILLS_ACTIVE_CONTEXT_PROVIDER_ID);
+    assert_eq!(active_decoded.placement, ContextInjectionPlacement::Trailing);
+    assert!(active_decoded.summary.contains("Active skill `code-review`"));
+    assert!(active_decoded.summary.contains("Check clippy and tests."));
+
+    // Empty home + workspace returns non-empty summaries for both Prefix and Trailing.
     let empty_home = tempdir().expect("empty home");
     let empty_ws = tempdir().expect("empty ws");
-    let mut empty_runner = skills_context_plugin(SkillsContextConfig::new(
+    let empty_cfg = SkillsContextConfig::new(
         Some(empty_home.path().to_path_buf()),
         Some(empty_ws.path().to_path_buf()),
-    ))
-    .build()
-    .runners
-    .pop()
-    .expect("empty skills runner");
+    );
+    let mut empty_runner = skills_context_plugin(empty_cfg.clone())
+        .build()
+        .runners
+        .pop()
+        .expect("empty skills runner");
     let empty_req = ContextProviderRequest {
         session_id: "sess-empty".into(),
         turn_id: "turn-1".into(),
@@ -246,6 +280,35 @@ fn skills_auto_discovery_frontmatter_slash_lookup_and_mutsuki_context_provider()
         serde_json::from_value(empty_res.output.expect("empty output")).unwrap();
     assert!(!empty_decoded.summary.trim().is_empty());
     assert!(empty_decoded.estimated_tokens >= 1);
+
+    let mut empty_active_runner = skills_active_context_plugin(empty_cfg)
+        .build()
+        .runners
+        .pop()
+        .expect("empty skills active runner");
+    let empty_active_res = run_single_task(
+        &mut empty_active_runner,
+        Task::new(
+            "ctx-skills-active-empty",
+            AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL,
+            serde_json::to_value(&ContextProviderRequest {
+                session_id: "sess-empty".into(),
+                turn_id: "turn-1".into(),
+                provider_id: SKILLS_ACTIVE_CONTEXT_PROVIDER_ID.into(),
+                input: serde_json::Value::Null,
+                query: None,
+            })
+            .unwrap(),
+        ),
+    )
+    .expect("empty active skills collect succeeds");
+    let empty_active_decoded: ContextProviderResult =
+        serde_json::from_value(empty_active_res.output.expect("empty active output")).unwrap();
+    assert_eq!(
+        empty_active_decoded.placement,
+        ContextInjectionPlacement::Trailing
+    );
+    assert!(!empty_active_decoded.summary.trim().is_empty());
 }
 
 #[test]

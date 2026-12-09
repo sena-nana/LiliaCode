@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use lilia_storage::LiliaDataPaths;
 
 use crate::HarnessError;
-use crate::mode::{LiliaMode, LiliaProfileSpec};
+use crate::mode::{
+    CURRENT_PROFILE_SCHEMA_VERSION, LiliaMode, LiliaProfileSpec, dedup_context_providers,
+    normalize_context_providers,
+};
 
 const PROFILES_DIR_NAME: &str = "profiles";
 
@@ -13,6 +16,17 @@ pub fn profiles_dir(paths: &LiliaDataPaths) -> PathBuf {
 
 pub fn profile_override_path(paths: &LiliaDataPaths, mode: LiliaMode) -> PathBuf {
     profiles_dir(paths).join(format!("{}.json", mode.as_str()))
+}
+
+fn migrate_loaded_profile_spec(mut spec: LiliaProfileSpec) -> LiliaProfileSpec {
+    if spec.schema_version < CURRENT_PROFILE_SCHEMA_VERSION {
+        spec.enabled_context_providers =
+            normalize_context_providers(&spec.enabled_context_providers);
+        spec.schema_version = CURRENT_PROFILE_SCHEMA_VERSION;
+    } else {
+        spec.enabled_context_providers = dedup_context_providers(&spec.enabled_context_providers);
+    }
+    spec
 }
 
 /// Loads `$LILIA_HOME/profiles/<mode>.json` when present, otherwise returns the mode default.
@@ -25,7 +39,7 @@ pub fn load_profile_spec(
         return Ok(LiliaProfileSpec::default_for_mode(mode));
     }
     let raw = std::fs::read_to_string(&path)?;
-    let spec: LiliaProfileSpec = serde_json::from_str(&raw)?;
+    let spec: LiliaProfileSpec = migrate_loaded_profile_spec(serde_json::from_str(&raw)?);
     if spec.mode != mode {
         return Err(HarnessError::Profile(format!(
             "profile override `{}` declares mode `{}` instead of `{}`",
@@ -44,13 +58,18 @@ pub fn save_profile_spec(
     paths: &LiliaDataPaths,
     spec: &LiliaProfileSpec,
 ) -> Result<PathBuf, HarnessError> {
-    spec.compile_agent_profile()
+    let mut normalized = spec.clone();
+    normalized.schema_version = CURRENT_PROFILE_SCHEMA_VERSION;
+    normalized.enabled_context_providers =
+        dedup_context_providers(&normalized.enabled_context_providers);
+    normalized
+        .compile_agent_profile()
         .map_err(|err| HarnessError::Profile(err.message))?;
     let dir = profiles_dir(paths);
     std::fs::create_dir_all(&dir)?;
-    let path = profile_override_path(paths, spec.mode);
-    let tmp_path = dir.join(format!(".{}.json.tmp", spec.mode.as_str()));
-    let encoded = serde_json::to_string_pretty(spec)?;
+    let path = profile_override_path(paths, normalized.mode);
+    let tmp_path = dir.join(format!(".{}.json.tmp", normalized.mode.as_str()));
+    let encoded = serde_json::to_string_pretty(&normalized)?;
     std::fs::write(&tmp_path, encoded)?;
     std::fs::rename(&tmp_path, &path)?;
     Ok(path)
@@ -155,7 +174,7 @@ pub fn list_custom_profiles(
         };
         out.push(NamedCustomProfile {
             name: safe_name,
-            spec,
+            spec: migrate_loaded_profile_spec(spec),
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -174,7 +193,7 @@ pub fn load_custom_profile(
         )));
     }
     let raw = std::fs::read_to_string(&path)?;
-    let spec: LiliaProfileSpec = serde_json::from_str(&raw)?;
+    let spec: LiliaProfileSpec = migrate_loaded_profile_spec(serde_json::from_str(&raw)?);
     spec.compile_agent_profile()
         .map_err(|err| HarnessError::Profile(err.message))?;
     Ok(spec)
@@ -188,6 +207,9 @@ pub fn save_custom_profile(
 ) -> Result<PathBuf, HarnessError> {
     let safe_name = validate_custom_profile_name(name)?;
     let mut normalized = spec.clone();
+    normalized.schema_version = CURRENT_PROFILE_SCHEMA_VERSION;
+    normalized.enabled_context_providers =
+        dedup_context_providers(&normalized.enabled_context_providers);
     let expected_profile_id = format!("lilia.profile.custom.{safe_name}");
     if normalized.profile_id.trim().is_empty()
         || LiliaMode::ALL
