@@ -89,9 +89,9 @@ mutsuki-agent-client = { git = "https://github.com/sena-nana/Mutsuki.git", rev =
 mutsuki-agent-testkit = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "c9fda378db0617e6f8905195fb5578cfc11bf015", package = "mutsuki-agent-testkit" }
 
 # NanaUI (pinned immutable Git revision)
-nana-ui = { git = "https://github.com/sena-nana/NanaUI.git", rev = "d07fbf9741b67cd1b65846ca377c93bc502d4685", features = ["full", "icons-tabler", "view-macro"] }
-nana-ui-platform = { git = "https://github.com/sena-nana/NanaUI.git", rev = "d07fbf9741b67cd1b65846ca377c93bc502d4685", package = "nana-ui-platform" }
-nana-ui-devtools = { git = "https://github.com/sena-nana/NanaUI.git", rev = "d07fbf9741b67cd1b65846ca377c93bc502d4685", features = ["offscreen", "headless-host"] }
+nana-ui = { git = "https://github.com/sena-nana/NanaUI.git", rev = "5e0a25aee6fb91c3f54a298a06dcb19919e8cdc0", features = ["full", "icons-tabler", "view-macro"] }
+nana-ui-platform = { git = "https://github.com/sena-nana/NanaUI.git", rev = "5e0a25aee6fb91c3f54a298a06dcb19919e8cdc0", package = "nana-ui-platform" }
+nana-ui-devtools = { git = "https://github.com/sena-nana/NanaUI.git", rev = "5e0a25aee6fb91c3f54a298a06dcb19919e8cdc0", features = ["offscreen", "headless-host"] }
 
 [profile.dev]
 debug = "line-tables-only"
