@@ -241,9 +241,9 @@ pub fn parse_lilia_permission_mode(key: &str) -> LiliaPermissionMode {
 pub fn permission_mode_label_zh(key: &str) -> &'static str {
     match key {
         "full" | "auto_edit" => "自动编辑",
-        "bypass" => "全部自动",
+        "bypass" => "跳过权限确认",
         "read_only" => "只读",
-        _ => "询问",
+        _ => "默认询问",
     }
 }
 

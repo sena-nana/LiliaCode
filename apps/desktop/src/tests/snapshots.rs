@@ -2592,7 +2592,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     host.click_target(
         WindowId::PRIMARY,
         &Target {
-            label: Some(String::from("执行模式：询问")),
+            label: Some(String::from("执行模式：默认询问")),
             ..Default::default()
         },
     )
@@ -2656,7 +2656,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         "dismissing toast must change frame pixels"
     );
 
-    // Trigger toast again (`执行模式：计划模式` -> `询问`) and test native simulated clock auto-dismiss
+    // Trigger toast again (`执行模式：计划模式` -> `默认询问`) and test native simulated clock auto-dismiss
     host.click_target(
         WindowId::PRIMARY,
         &Target {
@@ -2669,11 +2669,11 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     host.click_target(
         WindowId::PRIMARY,
         &Target {
-            label: Some(String::from("询问")),
+            label: Some(String::from("默认询问")),
             ..Default::default()
         },
     )
-    .expect("select 询问 to toggle plan mode off");
+    .expect("select 默认询问 to toggle plan mode off");
     settle_host(&mut host, 12);
     assert!(
         host.program()
@@ -4601,4 +4601,187 @@ fn offscreen_snapshots_render_empty_usage_overview_in_light_and_dark_themes() {
     assert_ne!(frames[0], frames[1], "populated Light vs Dark must differ");
     assert_ne!(frames[0], frames[2], "populated vs empty Light must differ");
     assert_ne!(frames[1], frames[3], "populated vs empty Dark must differ");
+}
+
+#[test]
+fn offscreen_snapshots_render_footer_menus_and_context_ring() {
+    let size = Size::new(1280, 800);
+    let mut snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots");
+    let dump_dir = std::env::var_os("LILIA_DUMP_SNAPSHOT_DIR").map(std::path::PathBuf::from);
+    if let Some(ref dir) = dump_dir {
+        std::fs::create_dir_all(dir).expect("create snapshot dump dir");
+    }
+
+    let mut base_store = WorkbenchStore::initial(LiliaMode::Code);
+    base_store.shell.providers_initialized = true;
+    base_store.settings.provider_ready = true;
+    base_store.shell.projects = vec![
+        crate::store::ProjectRow {
+            id: String::from("p1"),
+            name: String::from("LiliaCode"),
+            workspace_path: String::from("D:/LiliaCode"),
+        },
+        crate::store::ProjectRow {
+            id: String::from("p2"),
+            name: String::from("NanaUI"),
+            workspace_path: String::from("D:/NanaUI"),
+        },
+    ];
+    base_store.shell.active_project_id = String::from("p1");
+    base_store.tools.git.git_is_repo = true;
+    base_store.tools.git.git_branch = String::from("main");
+    base_store.settings.providers = vec![
+        crate::store::ProviderProfileRow {
+            id: String::from("deepseek"),
+            label: String::from("DeepSeek"),
+            protocol_family: String::from("openai"),
+            endpoint: String::from("https://api.deepseek.com/v1"),
+            model: String::from("deepseek-v4"),
+            credential_key: String::from("deepseek"),
+            is_default: true,
+            has_credential: true,
+            is_local_keyless: false,
+        },
+        crate::store::ProviderProfileRow {
+            id: String::from("anthropic"),
+            label: String::from("Anthropic"),
+            protocol_family: String::from("anthropic"),
+            endpoint: String::from("https://api.anthropic.com"),
+            model: String::from("claude-sonnet-4"),
+            credential_key: String::from("anthropic"),
+            is_default: false,
+            has_credential: true,
+            is_local_keyless: false,
+        },
+    ];
+    base_store.conversation.composer.provider_models = std::collections::BTreeMap::from([(
+        String::from("deepseek"),
+        vec![
+            String::from("deepseek-v4"),
+            String::from("deepseek-reasoner"),
+        ],
+    )]);
+    base_store.conversation.timeline.telemetry_context_window = 128_000;
+    base_store.conversation.timeline.telemetry_context_used_tokens = 48_000;
+    base_store.conversation.timeline.telemetry_context_percent = Some(38);
+    base_store.settings.cache_hit_label = String::from("82%");
+    base_store.conversation.timeline.telemetry_cost_label = String::from("$0.04");
+    base_store.conversation.composer.task_reasoning_effort = String::from("high");
+
+    let mut theme_pixels = Vec::new();
+    for (theme_idx, (theme_name, appearance)) in [
+        ("light", ThemeAppearance::Light),
+        ("dark", ThemeAppearance::Dark),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let doc_id = DocumentId::new(1700 + theme_idx as u64).expect("doc id");
+        let mut document = RuntimeDocument::new(doc_id);
+        let theme_def = crate::theme::build_lilia_theme_definition(
+            appearance,
+            nana_ui::settings::AppearanceSettings::default(),
+        );
+        nana_ui::theme::install_theme_definition(document.context_mut(), &theme_def)
+            .expect("install lilia theme");
+        let mut shaper = NanaTextShaper::default();
+        let mut themed = base_store.clone();
+        themed.shell.theme_name = theme_name.to_owned();
+        let handles = crate::view::mount_workbench_view_with_handles(
+            document.context_mut(),
+            doc_id,
+            themed,
+        )
+        .expect("mount");
+        let registry = handles.targets.clone();
+        let viewport = LayoutViewport::new(size.width as f32, size.height as f32);
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(viewport, &mut shaper).expect("layout");
+
+        // Open model + reasoning slider popover
+        if let Some(model_node) = registry.mounted_node_id(
+            document.context().world(),
+            crate::target_ids::COMPOSER_MODEL_MENU,
+        ) {
+            let _ = document.context_mut().activate_node(model_node);
+        }
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(viewport, &mut shaper).expect("layout");
+        document
+            .context_mut()
+            .advance_animations(std::time::Duration::from_millis(500));
+        document.flush(viewport, &mut shaper).expect("layout");
+
+        let image = snapshots
+            .paint_image(document.scene(), size, [0.0, 0.0, 0.0, 1.0], None, None)
+            .expect("paint footer menu snapshot");
+        let pixels = image.pixels();
+        assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);
+        if let Some(ref dir) = dump_dir {
+            let out_path = dir.join(format!("footer_model_popover_{theme_name}.png"));
+            nana_ui_devtools::offscreen::write_png(&out_path, size, pixels)
+                .expect("write footer model popover png");
+        }
+        theme_pixels.push(pixels.to_vec());
+
+        // Also capture permission menu and context ring popover in dark theme when dumping
+        if theme_name == "dark"
+            && let Some(dir) = dump_dir.as_ref()
+        {
+            for (extra_idx, (target_id, filename)) in [
+                (
+                    crate::target_ids::COMPOSER_PERMISSION_MENU,
+                    "footer_permission_popover_dark.png",
+                ),
+                (
+                    crate::target_ids::STATUS_CONTEXT_RING,
+                    "footer_context_ring_popover_dark.png",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let sub_doc_id = DocumentId::new(1720 + extra_idx as u64).expect("doc id");
+                let mut sub_doc = RuntimeDocument::new(sub_doc_id);
+                let sub_theme = crate::theme::build_lilia_theme_definition(
+                    ThemeAppearance::Dark,
+                    nana_ui::settings::AppearanceSettings::default(),
+                );
+                nana_ui::theme::install_theme_definition(sub_doc.context_mut(), &sub_theme)
+                    .expect("install theme");
+                let mut sub_shaper = NanaTextShaper::default();
+                let mut sub_store = base_store.clone();
+                sub_store.shell.theme_name = String::from("dark");
+                let sub_handles = crate::view::mount_workbench_view_with_handles(
+                    sub_doc.context_mut(),
+                    sub_doc_id,
+                    sub_store,
+                )
+                .expect("mount");
+                sub_doc.context_mut().flush_reactive().expect("flush");
+                sub_doc.flush(viewport, &mut sub_shaper).expect("layout");
+                let node = sub_handles
+                    .targets
+                    .mounted_node_id(sub_doc.context().world(), target_id)
+                    .expect("mounted footer target");
+                let _ = sub_doc.context_mut().activate_node(node);
+                sub_doc.context_mut().flush_reactive().expect("flush");
+                sub_doc.flush(viewport, &mut sub_shaper).expect("layout");
+                sub_doc
+                    .context_mut()
+                    .advance_animations(std::time::Duration::from_millis(500));
+                sub_doc.flush(viewport, &mut sub_shaper).expect("layout");
+                let img = snapshots
+                    .paint_image(sub_doc.scene(), size, [0.0, 0.0, 0.0, 1.0], None, None)
+                    .expect("paint popover snapshot");
+                nana_ui_devtools::offscreen::write_png(&dir.join(filename), size, img.pixels())
+                    .expect("write popover png");
+            }
+        }
+    }
+
+    assert_ne!(
+        theme_pixels[0], theme_pixels[1],
+        "footer model popover light vs dark must differ"
+    );
 }

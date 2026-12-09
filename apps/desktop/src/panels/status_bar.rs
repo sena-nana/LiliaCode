@@ -1,16 +1,18 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    AnyView, IntoView, Store, StoreList, StorePath, dynamic, when, widget,
+    AnyView, IntoProp, IntoView, Store, StoreList, StorePath, divider, dynamic, when, widget,
 };
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, JustifySpec, LengthSpec,
-    MenuItemMark, NodeStyle, OverflowSpec, PopoverPlacement, SemanticColorRole, Stack, StatusBar,
-    Text,
+    LineCap, MenuItemMark, NodePainter, NodeStyle, OverflowSpec, PaintColor, PaintContext,
+    PaintPath, Painter, Popover, PopoverAlignment, PopoverPlacement, SemanticColorRole, Stack,
+    StatusBar, StrokeStyle, Text,
 };
-use nana_ui::theme::{RadiusTier, SpacingStep, TypeRole};
+use nana_ui::theme::{RadiusTier, SpacingStep, TextWeight, TypeRole};
 
 use crate::messages::{ConversationMsg, ShellMsg};
 use crate::store::{
@@ -26,7 +28,6 @@ pub fn build_composer_footer_bar(
 ) -> impl IntoView {
     let shell = store.shell();
     let tools = store.tools();
-    let settings = store.settings();
     let project_control = dynamic(
         move || shell.projects().get(),
         move |projects| {
@@ -76,6 +77,8 @@ pub fn build_composer_footer_bar(
                         .picker_trigger(Some(tabler::FOLDER), "选择本地项目")
                         .trigger_kind(ButtonKind::Ghost)
                         .placement(PopoverPlacement::Top)
+                        .alignment(PopoverAlignment::Start)
+                        .width(216.0)
                         .trigger_style(trigger_style),
                 )
                 .label(move || Arc::<str>::from(trigger_label_for_menu()))
@@ -84,36 +87,30 @@ pub fn build_composer_footer_bar(
                     for project in projects {
                         let id = project.id.clone();
                         let active_check_id = id.clone();
-                        let hint = nana_ui::path::display_path(&project.workspace_path, false);
                         let item_target = target_ids::status_project_item_target_id(&id);
                         menu.add(bind_target(
-                            widget(
-                                ActionMenuItem::new(project.name.clone())
-                                    .leading(tabler::FOLDER)
-                                    .hint(hint),
-                            )
-                            .bind(move |item| {
-                                item.mark = MenuItemMark::Radio(
-                                    shell.active_project_id().get() == active_check_id,
-                                );
-                            })
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    ShellMsg::SelectProject(id.clone()),
-                                ));
-                            }),
+                            widget(ActionMenuItem::new(project.name.clone()))
+                                .bind(move |item| {
+                                    item.mark = MenuItemMark::Radio(
+                                        shell.active_project_id().get() == active_check_id,
+                                    );
+                                })
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ShellMsg::SelectProject(id.clone()),
+                                    ));
+                                }),
                             item_target,
                         ));
                     }
+                    menu.add(divider());
                     menu.add(bind_target(
-                        widget(
-                            ActionMenuItem::new("打开本地项目目录...").leading(tabler::FOLDER_PLUS),
-                        )
-                        .on_cx(|_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                ShellMsg::PickProjectFolder,
-                            ));
-                        }),
+                        widget(ActionMenuItem::new("打开本地项目...").leading(tabler::FOLDER_PLUS))
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::PickProjectFolder,
+                                ));
+                            }),
                         target_ids::STATUS_PROJECT_OPEN,
                     ));
                 }),
@@ -219,71 +216,7 @@ pub fn build_composer_footer_bar(
     )
     .children((project_control, branch_button, remote_indicator));
 
-    let conv = store.conversation();
-    let telemetry_readout = widget({
-        let mut btn = Button::new("")
-            .kind(ButtonKind::Text)
-            .size(ControlSize::Small)
-            .icon(tabler::PACKAGE);
-        btn.accessible_name = String::from("压缩当前会话上下文");
-        btn.style.layout_mut().text_overflow_ellipsis = true;
-        btn
-    })
-    .flex_shrink(1.0)
-    .min_width(LengthSpec::Px(0.0))
-    .visible(move || {
-        settings.total_tokens().get() > 0
-            || conv.timeline().telemetry_context_window().get() > 0
-            || settings.cache_hit_label().get().trim() != "--"
-            || conv.timeline().telemetry_cost_label().get() != "$0.00"
-    })
-    .disabled(move || {
-        let active_task = shell.active_task_id().get();
-        let generating = !active_task.is_empty()
-            && conv
-                .live()
-                .generating_task_ids()
-                .get()
-                .iter()
-                .any(|id| id == &active_task);
-        generating || conv.timeline().timeline_entries().is_empty()
-    })
-    .bind(move |btn| {
-        let high = conv
-            .timeline()
-            .telemetry_context_percent()
-            .get()
-            .is_some_and(|pct| pct >= 80);
-        btn.style.foreground = Some(if high {
-            SemanticColorRole::Warning
-        } else {
-            SemanticColorRole::Muted
-        });
-    })
-    .label(move || {
-        let used = conv.timeline().telemetry_context_used_tokens().get();
-        let window = conv.timeline().telemetry_context_window().get();
-        let pct = conv.timeline().telemetry_context_percent().get();
-        let cache = settings.cache_hit_label().get();
-        let cost = conv.timeline().telemetry_cost_label().get();
-        let ctx_part = match (window > 0, pct) {
-            (true, Some(p)) => format!(
-                "上下文 {p}% ({}/{})",
-                format_compact_tokens(used),
-                format_compact_tokens(window)
-            ),
-            _ => {
-                let total = settings.total_tokens().get();
-                format!("{} 词元", format_compact_tokens(total))
-            }
-        };
-        format!("{ctx_part} · 缓存 {cache} · {cost}")
-    })
-    .on_cx(|_, _: &Activate, cx| {
-        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-            ConversationMsg::CompactActiveSession,
-        ));
-    });
+    let context_ring = build_context_ring_popover(store);
 
     let right_group = widget(
         Stack::row(0.0)
@@ -293,7 +226,7 @@ pub fn build_composer_footer_bar(
             .shrink(1.0)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((telemetry_readout, trailing_pickers));
+    .children((trailing_pickers, context_ring));
 
     widget(StatusBar::new().label("工作区上下文状态").chrome(false)).children(
         widget(
@@ -308,6 +241,263 @@ pub fn build_composer_footer_bar(
                 }),
         )
         .children((left_group, widget(Stack::spacer()), right_group)),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct ContextRingPainter {
+    ratio: f32,
+    tone: SemanticColorRole,
+}
+
+impl Painter for ContextRingPainter {
+    fn paint(&self, cx: &mut PaintContext<'_>) {
+        let [w, h] = cx.size();
+        let cx_pt = w * 0.5;
+        let cy_pt = h * 0.5;
+        let radius = ((w.min(h) * 0.5) - 4.5).max(4.0);
+
+        let mut track = PaintPath::new();
+        track.arc(cx_pt, cy_pt, radius, 0.0, std::f32::consts::TAU);
+        cx.stroke_path(
+            &track,
+            StrokeStyle::new(1.75),
+            PaintColor::Role(SemanticColorRole::Border),
+        );
+
+        let ratio = self.ratio.clamp(0.0, 1.0);
+        if ratio > 0.0 {
+            let mut arc = PaintPath::new();
+            arc.arc(
+                cx_pt,
+                cy_pt,
+                radius,
+                -std::f32::consts::FRAC_PI_2,
+                std::f32::consts::TAU * ratio,
+            );
+            cx.stroke_path(
+                &arc,
+                StrokeStyle::new(1.85).cap(LineCap::Round),
+                PaintColor::Role(self.tone),
+            );
+        }
+    }
+
+    fn paint_key(&self) -> u64 {
+        let tone_tag: u64 = match self.tone {
+            SemanticColorRole::Danger => 3,
+            SemanticColorRole::Warning => 2,
+            SemanticColorRole::Accent => 1,
+            _ => 0,
+        };
+        (u64::from(self.ratio.to_bits()) << 4) | tone_tag
+    }
+}
+
+fn context_ring_metrics(store: Store<WorkbenchStore>) -> (f32, SemanticColorRole) {
+    let conv = store.conversation();
+    let used = conv.timeline().telemetry_context_used_tokens().get();
+    let window = conv.timeline().telemetry_context_window().get();
+    let pct = conv.timeline().telemetry_context_percent().get();
+    let ratio = match (window > 0, pct) {
+        (true, Some(p)) => (p as f32 / 100.0).clamp(0.0, 1.0),
+        (true, None) => (used as f32 / window as f32).clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    let tone = match pct {
+        Some(p) if p >= 95 => SemanticColorRole::Danger,
+        Some(p) if p >= 80 => SemanticColorRole::Warning,
+        _ => SemanticColorRole::Accent,
+    };
+    (ratio, tone)
+}
+
+fn telemetry_detail_row(label: &'static str, value: impl IntoProp<String>) -> impl IntoView {
+    widget(
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Sm)
+            .justify(JustifySpec::SpaceBetween)
+            .align(AlignSpec::Center)
+            .width(LengthSpec::Fill),
+    )
+    .children((
+        widget(
+            Text::new(label)
+                .role(TypeRole::Meta)
+                .color(SemanticColorRole::Muted)
+                .nowrap(true),
+        )
+        .flex_shrink(0.0),
+        widget(
+            Text::new("")
+                .role(TypeRole::Meta)
+                .color(SemanticColorRole::Text)
+                .nowrap(true),
+        )
+        .flex_shrink(0.0)
+        .value(value),
+    ))
+}
+
+fn build_context_ring_popover(store: Store<WorkbenchStore>) -> impl IntoView {
+    let shell = store.shell();
+    let settings = store.settings();
+    let conv = store.conversation();
+
+    when(
+        move || {
+            settings.total_tokens().get() > 0
+                || conv.timeline().telemetry_context_window().get() > 0
+                || settings.cache_hit_label().get().trim() != "--"
+                || conv.timeline().telemetry_cost_label().get() != "$0.00"
+        },
+        move || {
+            let ring_trigger = widget(
+                Stack::row(0.0)
+                    .width(LengthSpec::Px(24.0))
+                    .height(LengthSpec::Px(24.0))
+                    .shrink(0.0),
+            )
+            .bind(move |stack| {
+                let (ratio, tone) = context_ring_metrics(store);
+                let mut style = stack.node_style();
+                style.painter = Some(NodePainter::new(ContextRingPainter { ratio, tone }));
+                *stack = stack.clone().style(style);
+            });
+
+            let header = widget(
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .justify(JustifySpec::SpaceBetween)
+                    .align(AlignSpec::Center)
+                    .width(LengthSpec::Fill),
+            )
+            .children((
+                widget(
+                    Text::new("上下文窗口")
+                        .role(TypeRole::Hint)
+                        .weight(TextWeight::Semibold)
+                        .color(SemanticColorRole::Text)
+                        .nowrap(true),
+                )
+                .flex_shrink(0.0),
+                widget(
+                    Text::new("")
+                        .role(TypeRole::Hint)
+                        .weight(TextWeight::Semibold)
+                        .nowrap(true),
+                )
+                .flex_shrink(0.0)
+                .bind(move |text| {
+                    let pct = conv.timeline().telemetry_context_percent().get();
+                    text.style.foreground = Some(match pct {
+                        Some(p) if p >= 95 => SemanticColorRole::Danger,
+                        Some(p) if p >= 80 => SemanticColorRole::Warning,
+                        _ => SemanticColorRole::Muted,
+                    });
+                })
+                .value(move || {
+                    match conv.timeline().telemetry_context_percent().get() {
+                        Some(p) => format!("{p}%"),
+                        None => String::from("--"),
+                    }
+                }),
+            ));
+
+            let tokens_row = telemetry_detail_row("已用词元", move || {
+                let used = conv.timeline().telemetry_context_used_tokens().get();
+                let window = conv.timeline().telemetry_context_window().get();
+                if window > 0 {
+                    format!(
+                        "{} / {}",
+                        format_compact_tokens(used),
+                        format_compact_tokens(window)
+                    )
+                } else {
+                    format_compact_tokens(settings.total_tokens().get())
+                }
+            });
+
+            let cache_row =
+                telemetry_detail_row("提示缓存", move || settings.cache_hit_label().get());
+
+            let cost_row = telemetry_detail_row("会话费用", move || {
+                conv.timeline().telemetry_cost_label().get()
+            });
+
+            let compact_item = bind_target(
+                widget(ActionMenuItem::new("压缩上下文").leading(tabler::PACKAGE))
+                    .disabled(move || {
+                        let active_task = shell.active_task_id().get();
+                        let generating = !active_task.is_empty()
+                            && conv
+                                .live()
+                                .generating_task_ids()
+                                .get()
+                                .iter()
+                                .any(|id| id == &active_task);
+                        generating || conv.timeline().timeline_entries().is_empty()
+                    })
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ConversationMsg::CompactActiveSession,
+                        ));
+                    }),
+                target_ids::COMPOSER_COMPACT,
+            );
+
+            let panel_body = widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .width(LengthSpec::Fill),
+            )
+            .children((
+                header,
+                tokens_row,
+                cache_row,
+                cost_row,
+                divider(),
+                compact_item,
+            ));
+
+            bind_target(
+                widget(
+                    Popover::new()
+                        .trigger("上下文占用")
+                        .bare_trigger(true)
+                        .compact_trigger(true)
+                        .placement(PopoverPlacement::Top)
+                        .alignment(PopoverAlignment::End)
+                        .width(228.0)
+                        .padding(12.0)
+                        .hover_open_delay(Some(Duration::from_millis(260)))
+                        .hover_close_delay(Duration::from_millis(220)),
+                )
+                .bind(move |popover| {
+                    let used = conv.timeline().telemetry_context_used_tokens().get();
+                    let window = conv.timeline().telemetry_context_window().get();
+                    let pct = conv.timeline().telemetry_context_percent().get();
+                    let cache = settings.cache_hit_label().get();
+                    let cost = conv.timeline().telemetry_cost_label().get();
+                    let ctx_part = match (window > 0, pct) {
+                        (true, Some(p)) => format!(
+                            "上下文 {p}% ({}/{})",
+                            format_compact_tokens(used),
+                            format_compact_tokens(window)
+                        ),
+                        _ => format!(
+                            "{} 词元",
+                            format_compact_tokens(settings.total_tokens().get())
+                        ),
+                    };
+                    popover.accessible_name =
+                        Arc::<str>::from(format!("{ctx_part} · 缓存 {cache} · {cost}"));
+                })
+                .trigger(ring_trigger)
+                .children(panel_body),
+                target_ids::STATUS_CONTEXT_RING,
+            )
+        },
     )
 }
 

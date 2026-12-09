@@ -8491,9 +8491,9 @@ fn conversation_search_and_four_tier_permission_mode_work_cleanly() {
     use lilia_harness::LiliaPermissionMode;
 
     for (key, expected_mode, expected_label) in [
-        ("ask", LiliaPermissionMode::Ask, "询问"),
+        ("ask", LiliaPermissionMode::Ask, "默认询问"),
         ("full", LiliaPermissionMode::AutoEdit, "自动编辑"),
-        ("bypass", LiliaPermissionMode::Bypass, "全部自动"),
+        ("bypass", LiliaPermissionMode::Bypass, "跳过权限确认"),
         ("read_only", LiliaPermissionMode::ReadOnly, "只读"),
     ] {
         let parsed = parse_lilia_permission_mode(key);
@@ -12987,5 +12987,212 @@ fn sidebar_footer_settings_row_is_vertically_centered_between_divider_and_bottom
             (gap_above - gap_below).abs() <= 0.5,
             "{appearance:?}: settings row should be vertically centered (gap_above={gap_above}, gap_below={gap_below})"
         );
+    }
+}
+#[test]
+fn footer_menus_have_no_hints_and_model_reasoning_slider_works() {
+    use nana_ui::NanaTextShaper;
+    use nana_ui::runtime::{ActionMenuItemVisual, DocumentId, LayoutViewport};
+    use nana_ui_platform::WindowId;
+
+    assert_eq!(
+        crate::panels::conversation::reasoning_effort_to_step("auto"),
+        0.0
+    );
+    assert_eq!(
+        crate::panels::conversation::reasoning_effort_to_step("low"),
+        1.0
+    );
+    assert_eq!(
+        crate::panels::conversation::reasoning_effort_to_step("medium"),
+        2.0
+    );
+    assert_eq!(
+        crate::panels::conversation::reasoning_effort_to_step("high"),
+        3.0
+    );
+    assert_eq!(
+        crate::panels::conversation::step_to_reasoning_effort(-1.0),
+        "auto"
+    );
+    assert_eq!(
+        crate::panels::conversation::step_to_reasoning_effort(1.0),
+        "low"
+    );
+    assert_eq!(
+        crate::panels::conversation::step_to_reasoning_effort(2.0),
+        "medium"
+    );
+    assert_eq!(
+        crate::panels::conversation::step_to_reasoning_effort(9.0),
+        "high"
+    );
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime =
+        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(1901).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    app.set_viewport_size(1280.0, 820.0);
+
+    let session = app.window_session(WindowId::PRIMARY).expect("session");
+    let store = session.store;
+    store.shell().providers_initialized().set(true);
+    store.settings().provider_ready().set(true);
+    store.settings().providers().set(vec![
+        crate::store::ProviderProfileRow {
+            id: String::from("deepseek"),
+            label: String::from("DeepSeek"),
+            protocol_family: String::from("openai"),
+            endpoint: String::from("https://api.deepseek.com/v1"),
+            model: String::from("deepseek-v4"),
+            credential_key: String::from("deepseek"),
+            is_default: true,
+            has_credential: true,
+            is_local_keyless: false,
+        },
+        crate::store::ProviderProfileRow {
+            id: String::from("anthropic"),
+            label: String::from("Anthropic"),
+            protocol_family: String::from("anthropic"),
+            endpoint: String::from("https://api.anthropic.com"),
+            model: String::from("claude-sonnet-4"),
+            credential_key: String::from("anthropic"),
+            is_default: false,
+            has_credential: true,
+            is_local_keyless: false,
+        },
+    ]);
+    store.conversation().composer().provider_models().set(
+        std::collections::BTreeMap::from([(
+            String::from("deepseek"),
+            vec![
+                String::from("deepseek-v4"),
+                String::from("deepseek-reasoner"),
+            ],
+        )]),
+    );
+    store
+        .conversation()
+        .timeline()
+        .telemetry_context_window()
+        .set(128_000);
+    store
+        .conversation()
+        .timeline()
+        .telemetry_context_used_tokens()
+        .set(42_000);
+    store
+        .conversation()
+        .timeline()
+        .telemetry_context_percent()
+        .set(Some(33));
+
+    let viewport = LayoutViewport::new(1280.0, 820.0);
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let snap = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({ "command": "ui-snapshot" }),
+    );
+    assert_eq!(snap["ok"], true);
+    let targets: Vec<&str> = snap["snapshot"]["targets"]
+        .as_array()
+        .expect("targets")
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert!(targets.contains(&crate::target_ids::STATUS_CONTEXT_RING));
+    assert!(targets.contains(&crate::target_ids::COMPOSER_MODE_MENU));
+    assert!(targets.contains(&crate::target_ids::COMPOSER_PERMISSION_MENU));
+    assert!(targets.contains(&crate::target_ids::COMPOSER_MODEL_MENU));
+
+    // Open each bottom menu in turn and confirm zero ActionMenuItem hints exist.
+    for menu_target in [
+        crate::target_ids::COMPOSER_QUICK_ACTIONS,
+        crate::target_ids::COMPOSER_MODE_MENU,
+        crate::target_ids::COMPOSER_PERMISSION_MENU,
+        crate::target_ids::COMPOSER_MODEL_MENU,
+    ] {
+        let open_res = crate::agent_debug::handle_sync_request(
+            &mut app,
+            WindowId::PRIMARY,
+            document.context_mut(),
+            &serde_json::json!({
+                "command": "ui-click",
+                "targetId": menu_target,
+            }),
+        );
+        assert_eq!(open_res["ok"], true, "failed to open {menu_target}");
+        document.flush(viewport, &mut shaper).expect("layout");
+
+        let menu_node = {
+            let session = app.window_session(WindowId::PRIMARY).expect("session");
+            session
+                .targets
+                .mounted_node_id(document.context().world(), menu_target)
+                .expect("mounted menu node")
+        };
+        let mut stack = vec![menu_node];
+        while let Some(node_id) = stack.pop() {
+            if let Some(item) = document
+                .context()
+                .world()
+                .widget_visual_as::<ActionMenuItemVisual>(node_id)
+            {
+                assert!(
+                    item.hint.is_none(),
+                    "bottom menu {menu_target} item {:?} still has hint {:?}",
+                    item.label,
+                    item.hint
+                );
+            }
+            if let Some(node) = document.context().world().node(node_id) {
+                stack.extend(node.children.iter().copied());
+            }
+        }
+
+        if menu_target == crate::target_ids::COMPOSER_MODEL_MENU {
+            let high_target = crate::target_ids::composer_reasoning_target_id("high");
+            let click_high = crate::agent_debug::handle_sync_request(
+                &mut app,
+                WindowId::PRIMARY,
+                document.context_mut(),
+                &serde_json::json!({
+                    "command": "ui-click",
+                    "targetId": high_target,
+                }),
+            );
+            assert_eq!(click_high["ok"], true);
+            document.flush(viewport, &mut shaper).expect("layout");
+            let effort = app
+                .window_session(WindowId::PRIMARY)
+                .expect("session")
+                .store
+                .conversation()
+                .composer()
+                .task_reasoning_effort()
+                .get_untracked();
+            assert_eq!(effort, "high");
+        }
+
+        // Close open menu before opening next.
+        let _ = crate::agent_debug::handle_sync_request(
+            &mut app,
+            WindowId::PRIMARY,
+            document.context_mut(),
+            &serde_json::json!({
+                "command": "ui-click",
+                "targetId": menu_target,
+            }),
+        );
+        document.flush(viewport, &mut shaper).expect("layout");
     }
 }

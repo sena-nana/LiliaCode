@@ -4,22 +4,21 @@ use lilia_harness::LiliaMode;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, callout, dynamic, signal, when, widget,
+    AnyView, IntoView, Store, StoreList, StorePath, callout, divider, dynamic, signal, when, widget,
 };
 use nana_ui::runtime::{
     ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ContentFit, ControlSize,
-    FocusWithinChanged, Icon, IconButton, IconGlyph, LengthSpec, MenuItemMark, NodeStyle,
-    PopoverPlacement, SemanticColorRole, Stack, StatusTone, Text, TextArea, TextChanged,
+    FocusWithinChanged, Icon, IconButton, IconGlyph, JustifySpec, LengthSpec, MenuItemMark,
+    NodeStyle, PopoverAlignment, PopoverPlacement, RangeChanged, RangeField, RangeTick, ScrollAxes,
+    ScrollView, SemanticColorRole, Stack, StatusTone, Text, TextArea, TextChanged,
     TextCompletionAccepted, TextSelection, TextSubmitted, Thumbnail, ThumbnailPick,
 };
-use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TypeRole, space};
+use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole, space};
 
 use crate::actions::action_id_for_mode;
 use crate::composer::{build_composer_completions, format_attachment_size};
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
-use crate::panels::{
-    build_composer_footer_bar, composer_card_with_focus, horizontal_scroll_strip,
-};
+use crate::panels::{build_composer_footer_bar, composer_card_with_focus, horizontal_scroll_strip};
 use crate::store::{
     ComposerAttachmentRowStoreFields, ComposerStoreStoreFields, ConversationStoreStoreFields,
     FilesStoreStoreFields, LiveStreamStoreStoreFields, QueuedPromptItemStoreFields,
@@ -151,15 +150,15 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
         .bind(move |ta| {
             let draft = conv.composer().draft_prompt().get();
             let skills = conv.composer().discovered_skills().get();
-            let files = tools.files().workspace_files().get();
             let mcp_extras = store.settings().mcp_extras().get();
             let (source, selection) = if ta.state.value.as_str() == draft.as_str() {
                 (Arc::from(ta.state.value.as_str()), ta.state.selection)
             } else {
                 (Arc::from(draft.as_str()), TextSelection::caret(draft.len()))
             };
-            ta.completions =
-                build_composer_completions(&source, selection, &skills, &files, &mcp_extras);
+            ta.completions = tools.files().workspace_files().with(|files| {
+                build_composer_completions(&source, selection, &skills, files, &mcp_extras)
+            });
         })
         .model(conv.composer().draft_prompt())
         .on_cx(move |_, ev: &TextChanged, cx| {
@@ -195,7 +194,6 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
     .children((
         build_mode_picker_menu(store),
         build_permission_mode_menu(store),
-        build_reasoning_effort_menu(store),
         build_model_picker_control(store),
     ));
 
@@ -326,12 +324,50 @@ fn mode_icon(mode: LiliaMode) -> Icon {
     }
 }
 
-fn mode_hint_zh(mode: LiliaMode) -> &'static str {
-    match mode {
-        LiliaMode::Standard => "通用问答与任务推进",
-        LiliaMode::Code => "代码、Git 差异与终端工具",
-        LiliaMode::Minimal => "轻量快速响应",
-        LiliaMode::Creator => "创意策划与内容构建",
+fn menu_section_label(title: impl Into<String>) -> impl IntoView {
+    widget(
+        Stack::row(0.0)
+            .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
+            .width(LengthSpec::Fill),
+    )
+    .children(
+        widget(
+            Text::new(title)
+                .role(TypeRole::Meta)
+                .color(SemanticColorRole::Muted)
+                .nowrap(true),
+        )
+        .flex_shrink(0.0),
+    )
+}
+
+pub(crate) fn reasoning_effort_label_zh(key: &str) -> &'static str {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "low" => "低",
+        "medium" => "中",
+        "high" => "高",
+        _ => "自动",
+    }
+}
+
+pub(crate) fn reasoning_effort_to_step(key: &str) -> f64 {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "low" => 1.0,
+        "medium" => 2.0,
+        "high" => 3.0,
+        _ => 0.0,
+    }
+}
+
+pub(crate) fn step_to_reasoning_effort(step: f64) -> &'static str {
+    if !step.is_finite() {
+        return "auto";
+    }
+    match step.round().clamp(0.0, 3.0) as i32 {
+        1 => "low",
+        2 => "medium",
+        3 => "high",
+        _ => "auto",
     }
 }
 
@@ -371,6 +407,24 @@ fn model_chip_label(store: Store<WorkbenchStore>) -> String {
     model.unwrap_or_else(|| String::from("模型就绪"))
 }
 
+fn model_trigger_label(store: Store<WorkbenchStore>) -> String {
+    let shell = store.shell();
+    let settings = store.settings();
+    let conv = store.conversation();
+    let has_override = conv
+        .composer()
+        .task_model_override()
+        .get()
+        .is_some_and(|s| !s.trim().is_empty());
+    let ready = settings.provider_ready().get();
+    if !has_override && (!shell.providers_initialized().get() && !ready || !ready) {
+        return model_chip_label(store);
+    }
+    let model = model_chip_label(store);
+    let effort = reasoning_effort_label_zh(&conv.composer().task_reasoning_effort().get());
+    format!("{model} · {effort}")
+}
+
 fn build_quick_action_menu() -> impl IntoView {
     bind_target(
         widget(
@@ -378,11 +432,13 @@ fn build_quick_action_menu() -> impl IntoView {
                 .trigger_icon(tabler::PLUS, "附件与会话操作")
                 .bare_trigger(true)
                 .compact_trigger(true)
-                .placement(PopoverPlacement::Top),
+                .placement(PopoverPlacement::Top)
+                .alignment(PopoverAlignment::Start)
+                .width(184.0),
         )
         .children((
             bind_target(
-                widget(ActionMenuItem::new("添加文件或图片附件").leading(tabler::PAPERCLIP)).on_cx(
+                widget(ActionMenuItem::new("添加文件或图片").leading(tabler::PAPERCLIP)).on_cx(
                     |_, _: &Activate, cx| {
                         cx.dispatch_program_all(DesktopMessage::from(
                             ConversationMsg::PickComposerAttachments,
@@ -401,16 +457,7 @@ fn build_quick_action_menu() -> impl IntoView {
                 ),
                 target_ids::COMPOSER_PASTE_IMAGE,
             ),
-            bind_target(
-                widget(ActionMenuItem::new("压缩上下文").leading(tabler::PACKAGE)).on_cx(
-                    |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(DesktopMessage::from(
-                            ConversationMsg::CompactActiveSession,
-                        ));
-                    },
-                ),
-                target_ids::COMPOSER_COMPACT,
-            ),
+            divider(),
             bind_target(
                 widget(ActionMenuItem::new("分叉会话").leading(tabler::GIT_BRANCH)).on_cx(
                     |_, _: &Activate, cx| {
@@ -422,7 +469,7 @@ fn build_quick_action_menu() -> impl IntoView {
                 target_ids::COMPOSER_FORK,
             ),
             bind_target(
-                widget(ActionMenuItem::new("导出对话为 Markdown").leading(tabler::DOWNLOAD)).on_cx(
+                widget(ActionMenuItem::new("导出 Markdown").leading(tabler::DOWNLOAD)).on_cx(
                     |_, _: &Activate, cx| {
                         cx.dispatch_program_all(DesktopMessage::from(
                             ConversationMsg::ExportConversationMarkdown,
@@ -449,7 +496,7 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
             {
                 let layout = trigger_style.layout_mut();
                 layout.min_width = Some(LengthSpec::Px(0.0));
-                layout.flex_shrink = Some(1.0);
+                layout.flex_shrink = Some(0.0);
             }
             bind_target(
                 widget(
@@ -457,6 +504,8 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                         .picker_trigger(Some(tabler::MESSAGE_CIRCLE), "模式")
                         .trigger_kind(ButtonKind::Ghost)
                         .placement(PopoverPlacement::Top)
+                        .alignment(PopoverAlignment::End)
+                        .width(176.0)
                         .trigger_style(trigger_style),
                 )
                 .leading_icon(move || {
@@ -486,56 +535,55 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                         let mode_id = mode.as_str();
                         let label = mode_label_zh(mode_id);
                         menu.add(bind_target(
-                            widget(
-                                ActionMenuItem::new(label)
-                                    .leading(mode_icon(mode))
-                                    .hint(mode_hint_zh(mode)),
-                            )
-                            .bind(move |item| {
-                                let is_selected =
-                                    conv.composer().active_profile_name().get().is_empty()
-                                        && conv.composer().active_mode().get() == mode_id;
-                                item.mark = MenuItemMark::Radio(is_selected);
-                            })
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    ShellMsg::DispatchAction(action_id.clone()),
-                                ));
-                            }),
+                            widget(ActionMenuItem::new(label).leading(mode_icon(mode)))
+                                .bind(move |item| {
+                                    let is_selected =
+                                        conv.composer().active_profile_name().get().is_empty()
+                                            && conv.composer().active_mode().get() == mode_id;
+                                    item.mark = MenuItemMark::Radio(is_selected);
+                                })
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        ShellMsg::DispatchAction(action_id.clone()),
+                                    ));
+                                }),
                             target_ids::mode_target_id(mode),
                         ));
                     }
 
-                    for profile in &profiles {
-                        let profile_name = profile.name.clone();
-                        let activate_name = profile_name.clone();
-                        let profile_target = target_ids::composer_profile_target_id(&profile_name);
-                        let base_label = mode_label_zh(&profile.base_mode);
-                        let hint = if profile.instruction_preview.trim().is_empty() {
-                            format!("基于{base_label}模式")
-                        } else {
-                            format!("基于{base_label} · {}", profile.instruction_preview)
-                        };
-                        menu.add(bind_target(
-                            widget(
-                                ActionMenuItem::new(profile_name.clone())
-                                    .leading(tabler::ADJUSTMENTS)
-                                    .hint(hint),
-                            )
-                            .bind(move |item| {
-                                item.mark = MenuItemMark::Radio(
-                                    conv.composer().active_profile_name().get() == profile_name,
-                                );
-                            })
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    SettingsMsg::ActivateCustomProfile(activate_name.clone()),
-                                ));
-                            }),
-                            profile_target,
-                        ));
+                    if !profiles.is_empty() {
+                        menu.add(divider());
+                        menu.add(menu_section_label("自定义配置"));
+                        for profile in &profiles {
+                            let profile_name = profile.name.clone();
+                            let activate_name = profile_name.clone();
+                            let profile_target =
+                                target_ids::composer_profile_target_id(&profile_name);
+                            menu.add(bind_target(
+                                widget(
+                                    ActionMenuItem::new(profile_name.clone())
+                                        .leading(tabler::ADJUSTMENTS),
+                                )
+                                .bind(move |item| {
+                                    item.mark = MenuItemMark::Radio(
+                                        conv.composer().active_profile_name().get() == profile_name,
+                                    );
+                                })
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            SettingsMsg::ActivateCustomProfile(
+                                                activate_name.clone(),
+                                            ),
+                                        ));
+                                    },
+                                ),
+                                profile_target,
+                            ));
+                        }
                     }
 
+                    menu.add(divider());
                     menu.add(bind_target(
                         widget(ActionMenuItem::new("管理自定义配置...").leading(tabler::SETTINGS))
                             .on_cx(|_, _: &Activate, cx| {
@@ -564,44 +612,37 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
     {
         let layout = trigger_style.layout_mut();
         layout.min_width = Some(LengthSpec::Px(0.0));
-        layout.flex_shrink = Some(1.0);
+        layout.flex_shrink = Some(0.0);
     }
 
-    const PERMISSION_OPTIONS: [(&str, &str, Icon, &str); 4] = [
-        (
-            "ask",
-            "询问",
-            tabler::SHIELD_CHECK,
-            "修改文件与执行命令前请求确认",
-        ),
-        (
-            "full",
-            "自动编辑",
-            tabler::SHIELD_BOLT,
-            "自动批准工作区编辑与命令执行",
-        ),
-        (
-            "bypass",
-            "全部自动",
-            tabler::BOLT,
-            "跳过所有工具权限确认，直接执行",
-        ),
-        (
-            "read_only",
-            "只读",
-            tabler::EYE,
-            "仅允许读取分析，禁止修改与执行写入",
-        ),
+    const SAFE_PERMISSION_OPTIONS: [(&str, &str, Icon); 3] = [
+        ("ask", "默认询问", tabler::SHIELD_CHECK),
+        ("full", "自动编辑", tabler::SHIELD_BOLT),
+        ("read_only", "只读", tabler::EYE),
     ];
 
     bind_target(
         widget(
             ActionMenu::new()
-                .picker_trigger(Some(tabler::SHIELD_CHECK), "询问")
+                .picker_trigger(Some(tabler::SHIELD_CHECK), "默认询问")
                 .trigger_kind(ButtonKind::Ghost)
                 .placement(PopoverPlacement::Top)
+                .alignment(PopoverAlignment::End)
+                .width(184.0)
                 .trigger_style(trigger_style),
         )
+        .bind(move |menu| {
+            let is_bypass = !conv.composer().plan_mode_enabled().get()
+                && conv.composer().permission_mode().get() == "bypass";
+            let role = if is_bypass {
+                SemanticColorRole::Danger
+            } else {
+                SemanticColorRole::Muted
+            };
+            if let Some(style) = menu.popover.trigger_style.as_mut() {
+                style.foreground = Some(role);
+            }
+        })
         .leading_icon(move || {
             Some(if conv.composer().plan_mode_enabled().get() {
                 tabler::LIST_NUMBERS
@@ -634,31 +675,27 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
             }
         })
         .with(move |menu| {
-            for (key, label, icon, hint) in PERMISSION_OPTIONS {
+            for (key, label, icon) in SAFE_PERMISSION_OPTIONS {
                 if key == "read_only" {
                     menu.add(bind_target(
-                        widget(
-                            ActionMenuItem::new("计划模式")
-                                .leading(tabler::LIST_NUMBERS)
-                                .hint("先只读分析并制定计划，批准后再执行修改"),
-                        )
-                        .bind(move |item| {
-                            item.mark =
-                                MenuItemMark::Radio(conv.composer().plan_mode_enabled().get());
-                        })
-                        .on_cx(move |_, _: &Activate, cx| {
-                            if !conv.composer().plan_mode_enabled().get_untracked() {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    ConversationMsg::TogglePlanMode,
-                                ));
-                            }
-                        }),
+                        widget(ActionMenuItem::new("计划模式").leading(tabler::LIST_NUMBERS))
+                            .bind(move |item| {
+                                item.mark =
+                                    MenuItemMark::Radio(conv.composer().plan_mode_enabled().get());
+                            })
+                            .on_cx(move |_, _: &Activate, cx| {
+                                if !conv.composer().plan_mode_enabled().get_untracked() {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        ConversationMsg::TogglePlanMode,
+                                    ));
+                                }
+                            }),
                         target_ids::COMPOSER_PLAN_TOGGLE,
                     ));
                 }
                 let target = target_ids::composer_permission_target_id(key);
                 menu.add(bind_target(
-                    widget(ActionMenuItem::new(label).leading(icon).hint(hint))
+                    widget(ActionMenuItem::new(label).leading(icon))
                         .bind(move |item| {
                             item.mark = MenuItemMark::Radio(
                                 !conv.composer().plan_mode_enabled().get()
@@ -673,78 +710,158 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                     target,
                 ));
             }
+            menu.add(divider());
+            let bypass_target = target_ids::composer_permission_target_id("bypass");
+            menu.add(bind_target(
+                widget(
+                    ActionMenuItem::new("跳过权限确认")
+                        .leading(tabler::BOLT)
+                        .danger(true),
+                )
+                .bind(move |item| {
+                    item.mark = MenuItemMark::Radio(
+                        !conv.composer().plan_mode_enabled().get()
+                            && conv.composer().permission_mode().get() == "bypass",
+                    );
+                })
+                .on_cx(move |_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(
+                        ConversationMsg::SetTaskPermissionMode(String::from("bypass")),
+                    ));
+                }),
+                bypass_target,
+            ));
         }),
         target_ids::COMPOSER_PERMISSION_MENU,
     )
 }
 
-fn build_reasoning_effort_menu(store: Store<WorkbenchStore>) -> impl IntoView {
+fn build_reasoning_effort_slider_section(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
-    let effort_label = |key: &str| -> &'static str {
-        match key {
-            "low" => "低",
-            "medium" => "中",
-            "high" => "高",
-            _ => "自动",
-        }
-    };
-    let mut trigger_style = NodeStyle {
-        foreground: Some(SemanticColorRole::Muted),
-        ..Default::default()
-    };
-    {
-        let layout = trigger_style.layout_mut();
-        layout.min_width = Some(LengthSpec::Px(0.0));
-        layout.flex_shrink = Some(1.0);
-    }
-    const EFFORTS: [(&str, &str, &str); 4] = [
-        ("auto", "自动", "按模型与任务复杂度自适应"),
-        ("low", "低", "更快响应，轻量推理"),
-        ("medium", "中", "平衡响应速度与推理深度"),
-        ("high", "高", "深度推理，适合复杂排障与架构设计"),
-    ];
-    bind_target(
-        widget(
-            ActionMenu::new()
-                .picker_trigger(Some(tabler::SPARKLES), "自动")
-                .trigger_kind(ButtonKind::Ghost)
-                .placement(PopoverPlacement::Top)
-                .trigger_style(trigger_style),
-        )
-        .label(move || {
-            Arc::<str>::from(effort_label(&conv.composer().task_reasoning_effort().get()))
-        })
-        .accessible_name(move || {
-            Arc::<str>::from(format!(
-                "推理强度：{}",
-                effort_label(&conv.composer().task_reasoning_effort().get())
-            ))
-        })
-        .with(move |menu| {
-            for (key, label, hint) in EFFORTS {
-                let target = target_ids::composer_reasoning_target_id(key);
-                menu.add(bind_target(
-                    widget(
-                        ActionMenuItem::new(label)
-                            .leading(tabler::SPARKLES)
-                            .hint(hint),
-                    )
-                    .bind(move |item| {
-                        item.mark = MenuItemMark::Radio(
-                            conv.composer().task_reasoning_effort().get() == key,
-                        );
-                    })
-                    .on_cx(move |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(DesktopMessage::from(
-                            ConversationMsg::SetTaskReasoningEffort(key.to_owned()),
-                        ));
-                    }),
-                    target,
-                ));
-            }
-        }),
-        target_ids::COMPOSER_REASONING_MENU,
+    let header = widget(
+        Stack::bar(0.0)
+            .justify(JustifySpec::SpaceBetween)
+            .align(AlignSpec::Center)
+            .width(LengthSpec::Fill),
     )
+    .children((
+        widget(
+            Text::new("推理强度")
+                .role(TypeRole::Meta)
+                .color(SemanticColorRole::Muted)
+                .nowrap(true),
+        )
+        .flex_shrink(0.0),
+        widget(
+            Text::new("")
+                .role(TypeRole::Meta)
+                .weight(TextWeight::Semibold)
+                .color(SemanticColorRole::Text)
+                .nowrap(true),
+        )
+        .flex_shrink(0.0)
+        .value(move || {
+            reasoning_effort_label_zh(&conv.composer().task_reasoning_effort().get()).to_owned()
+        }),
+    ));
+
+    let initial_step =
+        reasoning_effort_to_step(&conv.composer().task_reasoning_effort().get_untracked());
+    let ticks: Arc<[RangeTick]> = Arc::from([
+        RangeTick::dot(0.0),
+        RangeTick::dot(1.0),
+        RangeTick::dot(2.0),
+        RangeTick::dot(3.0),
+    ]);
+    let mut slider_field = RangeField::new(initial_step, 0.0, 3.0, 1.0)
+        .label("推理强度")
+        .show_label(false)
+        .show_value(false)
+        .size(ControlSize::Small)
+        .flush_track(true)
+        .ticks(ticks);
+    slider_field.page_step = 1.0;
+    slider_field.style.layout_mut().width = Some(LengthSpec::Fill);
+    slider_field.style.layout_mut().min_width = Some(LengthSpec::Px(0.0));
+
+    let slider = bind_target(
+        widget(slider_field)
+            .bind(move |field| {
+                if field.dragging.is_none() {
+                    let step =
+                        reasoning_effort_to_step(&conv.composer().task_reasoning_effort().get());
+                    if (field.value - step).abs() > f64::EPSILON {
+                        field.value = step;
+                    }
+                }
+            })
+            .on_cx(|_, ev: &RangeChanged, cx| {
+                let effort = step_to_reasoning_effort(ev.value);
+                cx.dispatch_program_all(DesktopMessage::from(
+                    ConversationMsg::SetTaskReasoningEffort(effort.to_owned()),
+                ));
+            }),
+        target_ids::COMPOSER_REASONING_MENU,
+    );
+
+    const STEP_LABELS: [(&str, &str); 4] = [
+        ("auto", "自动"),
+        ("low", "低"),
+        ("medium", "中"),
+        ("high", "高"),
+    ];
+
+    let labels_row = widget(
+        Stack::bar(0.0)
+            .justify(JustifySpec::SpaceBetween)
+            .align(AlignSpec::Center)
+            .width(LengthSpec::Fill),
+    )
+    .with(|row| {
+        for (key, label) in STEP_LABELS {
+            let target = target_ids::composer_reasoning_target_id(key);
+            row.add(bind_target(
+                widget({
+                    let mut btn = Button::new(label)
+                        .kind(ButtonKind::Text)
+                        .size(ControlSize::Small);
+                    btn.style.layout_mut().padding_left = Some(LengthSpec::Px(4.0));
+                    btn.style.layout_mut().padding_right = Some(LengthSpec::Px(4.0));
+                    btn
+                })
+                .bind(move |btn| {
+                    let active = conv.composer().task_reasoning_effort().get() == key;
+                    btn.style.foreground = Some(if active {
+                        SemanticColorRole::Text
+                    } else {
+                        SemanticColorRole::Muted
+                    });
+                    btn.style.layout_mut().theme.font_weight = Some(
+                        nana_ui::theme::ThemeToken::Weight(if active {
+                            TextWeight::Semibold
+                        } else {
+                            TextWeight::Regular
+                        })
+                        .into(),
+                    );
+                })
+                .on_cx(move |_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(
+                        ConversationMsg::SetTaskReasoningEffort(key.to_owned()),
+                    ));
+                }),
+                target,
+            ));
+        }
+    });
+
+    widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xxs)
+            .padding_step(SpacingStep::Sm, SpacingStep::Xs)
+            .width(LengthSpec::Fill),
+    )
+    .children((header, slider, labels_row))
 }
 
 fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -806,7 +923,7 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                 {
                     let layout = trigger_style.layout_mut();
                     layout.min_width = Some(LengthSpec::Px(0.0));
-                    layout.max_width = Some(LengthSpec::Px(220.0));
+                    layout.max_width = Some(LengthSpec::Px(240.0));
                     layout.flex_shrink = Some(1.0);
                 }
                 let has_override = active_override
@@ -815,22 +932,110 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                     || active_provider_override
                         .as_deref()
                         .is_some_and(|p| !p.trim().is_empty());
+                let multi_provider = providers.len() > 1;
+                let mut total_models = 0usize;
+                let mut model_items: Vec<AnyView> = Vec::new();
+                for (p_idx, provider) in providers.iter().enumerate() {
+                    let id = provider.id.clone();
+                    let models = provider_models
+                        .get(&id)
+                        .cloned()
+                        .filter(|list| !list.is_empty())
+                        .unwrap_or_else(|| vec![provider.model.clone()]);
+                    if multi_provider {
+                        if p_idx > 0 {
+                            model_items.push(divider().into_any());
+                        }
+                        model_items.push(menu_section_label(provider.label.clone()).into_any());
+                    }
+                    let provider_selected = match active_provider_override.as_deref() {
+                        Some(pid) if !pid.trim().is_empty() => pid.trim() == provider.id,
+                        _ => provider.is_default,
+                    };
+                    for (idx, model_name) in models.into_iter().enumerate() {
+                        total_models += 1;
+                        let pid = id.clone();
+                        let item_target = if idx == 0 {
+                            target_ids::composer_model_item_target_id(&id)
+                        } else {
+                            target_ids::composer_model_item_target_id(&format!(
+                                "{id}::{model_name}"
+                            ))
+                        };
+                        let is_selected = match active_override.as_deref() {
+                            Some(ov) if !ov.trim().is_empty() => {
+                                provider_selected && ov.trim() == model_name
+                            }
+                            _ => provider_selected && model_name == provider.model,
+                        };
+                        let model_msg = model_name.clone();
+                        model_items.push(
+                            bind_target(
+                                widget(ActionMenuItem::new(model_name))
+                                    .bind(move |item| {
+                                        item.mark = MenuItemMark::Radio(is_selected);
+                                    })
+                                    .on_cx(move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            ConversationMsg::SetTaskModelOverride {
+                                                provider_id: Some(pid.clone()),
+                                                model: Some(model_msg.clone()),
+                                            },
+                                        ));
+                                    }),
+                                item_target,
+                            )
+                            .into_any(),
+                        );
+                    }
+                }
+
                 bind_target(
                     widget(
                         ActionMenu::new()
                             .picker_trigger(Some(tabler::CPU), "模型")
                             .trigger_kind(ButtonKind::Ghost)
                             .placement(PopoverPlacement::Top)
+                            .alignment(PopoverAlignment::End)
+                            .width(256.0)
                             .trigger_style(trigger_style),
                     )
-                    .label(move || Arc::<str>::from(model_chip_label(store)))
-                    .with(|menu| {
-                        if has_override {
+                    .label(move || Arc::<str>::from(model_trigger_label(store)))
+                    .with(move |menu| {
+                        if total_models > 8 {
                             menu.add(
                                 widget(
-                                    ActionMenuItem::new("恢复全局默认模型")
-                                        .leading(tabler::REFRESH)
-                                        .hint("清除当前会话的模型覆盖"),
+                                    ScrollView::new(ScrollAxes::Vertical)
+                                        .label("模型列表")
+                                        .with_layout(|layout| {
+                                            layout.width = Some(LengthSpec::Fill);
+                                            layout.min_width = Some(LengthSpec::Px(0.0));
+                                            layout.max_height = Some(LengthSpec::Px(220.0));
+                                        }),
+                                )
+                                .children(
+                                    widget(
+                                        Stack::column(0.0)
+                                            .gap_step(SpacingStep::Xxs)
+                                            .width(LengthSpec::Fill),
+                                    )
+                                    .children(model_items),
+                                ),
+                            );
+                        } else {
+                            for item in model_items {
+                                menu.add(item);
+                            }
+                        }
+
+                        menu.add(divider());
+                        menu.add(build_reasoning_effort_slider_section(store));
+                        menu.add(divider());
+
+                        if has_override {
+                            menu.add(bind_target(
+                                widget(
+                                    ActionMenuItem::new("恢复默认模型").leading(tabler::REFRESH),
                                 )
                                 .on_cx(|_, _: &Activate, cx| {
                                     cx.dispatch_program_all(DesktopMessage::from(
@@ -840,63 +1045,8 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                                         },
                                     ));
                                 }),
-                            );
-                        }
-                        for provider in providers {
-                            let id = provider.id.clone();
-                            let models = provider_models
-                                .get(&id)
-                                .cloned()
-                                .filter(|list| !list.is_empty())
-                                .unwrap_or_else(|| vec![provider.model.clone()]);
-                            for (idx, model_name) in models.into_iter().enumerate() {
-                                let pid = id.clone();
-                                let item_target = if idx == 0 {
-                                    target_ids::composer_model_item_target_id(&id)
-                                } else {
-                                    target_ids::composer_model_item_target_id(&format!(
-                                        "{id}::{model_name}"
-                                    ))
-                                };
-                                let label = format!("{} · {}", provider.label, model_name);
-                                let hint = if idx == 0 {
-                                    provider.endpoint.clone()
-                                } else {
-                                    format!("{}（备选模型）", provider.label)
-                                };
-                                let provider_selected = match active_provider_override.as_deref() {
-                                    Some(pid) if !pid.trim().is_empty() => {
-                                        pid.trim() == provider.id
-                                    }
-                                    _ => provider.is_default,
-                                };
-                                let is_selected = match active_override.as_deref() {
-                                    Some(ov) if !ov.trim().is_empty() => {
-                                        provider_selected && ov.trim() == model_name
-                                    }
-                                    _ => provider_selected && model_name == provider.model,
-                                };
-                                let model_msg = model_name.clone();
-                                menu.add(bind_target(
-                                    widget(
-                                        ActionMenuItem::new(label).leading(tabler::CPU).hint(hint),
-                                    )
-                                    .bind(move |item| {
-                                        item.mark = MenuItemMark::Radio(is_selected);
-                                    })
-                                    .on_cx(
-                                        move |_, _: &Activate, cx| {
-                                            cx.dispatch_program_all(DesktopMessage::from(
-                                                ConversationMsg::SetTaskModelOverride {
-                                                    provider_id: Some(pid.clone()),
-                                                    model: Some(model_msg.clone()),
-                                                },
-                                            ));
-                                        },
-                                    ),
-                                    item_target,
-                                ));
-                            }
+                                target_ids::COMPOSER_TASK_MODEL_CLEAR,
+                            ));
                         }
                         menu.add(bind_target(
                             widget(

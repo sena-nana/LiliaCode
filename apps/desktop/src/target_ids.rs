@@ -57,6 +57,7 @@ pub const STATUS_PROJECT_PICKER: &str = "lilia.status-bar.project-picker";
 pub const STATUS_PROJECT_ITEM_PREFIX: &str = "lilia.status-bar.project.";
 pub const STATUS_PROJECT_OPEN: &str = "lilia.status-bar.project-open";
 pub const STATUS_BRANCH_BUTTON: &str = "lilia.status-bar.branch";
+pub const STATUS_CONTEXT_RING: &str = "lilia.status-bar.context-ring";
 
 pub const COMPOSER_INPUT: &str = "lilia.task-session.composer.input";
 pub const COMPOSER_SEND: &str = "lilia.task-session.composer.send";

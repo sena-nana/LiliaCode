@@ -6,6 +6,8 @@ mod timeline_primitives;
 pub(crate) mod timeline_row;
 mod welcome;
 
+#[cfg(test)]
+pub(crate) use composer::{reasoning_effort_to_step, step_to_reasoning_effort};
 pub use timeline_row::build_timeline_row;
 
 use nana_ui::ButtonKind;
