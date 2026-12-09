@@ -371,7 +371,7 @@ fn build_sidebar_footer(store: Store<WorkbenchStore>) -> impl IntoView {
 
     widget(
         Stack::column(0.0)
-            .gap_step(SpacingStep::Xxs)
+            .gap_step(SpacingStep::Lg)
             .min_width(LengthSpec::Px(0.0)),
     )
     .visible(move || shell.active_tab().get() != WorkbenchTab::Settings)

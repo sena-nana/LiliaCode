@@ -12906,3 +12906,86 @@ fn settings_telemetry_syncs_prompt_assembly_and_toggles_preview() {
     assert_eq!(settings.prompt_model_id().get_untracked(), "gemini-2.5-pro");
     assert_eq!(settings.prompt_model_family().get_untracked(), "Gemini");
 }
+
+#[test]
+fn sidebar_footer_settings_row_is_vertically_centered_between_divider_and_bottom() {
+    for (index, appearance) in [ThemeAppearance::Light, ThemeAppearance::Dark]
+        .into_iter()
+        .enumerate()
+    {
+        let doc_id = DocumentId::new(1950 + index as u64).expect("valid document id");
+        let mut document = RuntimeDocument::new(doc_id);
+        document
+            .context_mut()
+            .set_theme_tokens(nana_ui::theme::builtin_theme_arc(appearance))
+            .expect("install builtin theme");
+        let mut shaper = NanaTextShaper::default();
+        let handles = crate::view::mount_workbench_view_with_handles(
+            document.context_mut(),
+            doc_id,
+            populated_sample_store(),
+        )
+        .expect("mount workbench");
+
+        document.context_mut().flush_reactive().expect("flush");
+        document
+            .flush(LayoutViewport::new(1280.0, 800.0), &mut shaper)
+            .expect("layout flush");
+
+        let world = document.context().world();
+        let settings_id = handles
+            .targets
+            .mounted_node_id(world, crate::target_ids::TAB_SETTINGS)
+            .expect("TAB_SETTINGS mounted");
+        let footer_id = world
+            .node(settings_id)
+            .and_then(|n| n.parent)
+            .expect("settings footer parent");
+        let divider_id = world
+            .node(footer_id)
+            .expect("footer node")
+            .children
+            .iter()
+            .copied()
+            .find(|&child| {
+                matches!(
+                    &world.node(child).expect("child node").kind,
+                    nana_ui::runtime::NodeKind::Element { tag } if tag == "divider"
+                )
+            })
+            .expect("footer divider");
+
+        let mut frame_id = None;
+        let mut cursor = world.node(footer_id).and_then(|n| n.parent);
+        while let Some(anc) = cursor {
+            if matches!(
+                &world.node(anc).expect("ancestor node").kind,
+                nana_ui::runtime::NodeKind::Element { tag } if tag == "sidebar-frame"
+            ) {
+                frame_id = Some(anc);
+                break;
+            }
+            cursor = world.node(anc).and_then(|n| n.parent);
+        }
+        let frame_id = frame_id.expect("sidebar-frame ancestor");
+
+        let divider_box = world.layout_box(divider_id).expect("divider box");
+        let settings_box = world.layout_box(settings_id).expect("settings box");
+        let frame_box = world.layout_box(frame_id).expect("frame box");
+
+        let gap_above = settings_box.y - (divider_box.y + divider_box.height);
+        let gap_below = (frame_box.y + frame_box.height) - (settings_box.y + settings_box.height);
+        assert!(
+            gap_above > 0.0,
+            "{appearance:?}: gap_above should be positive, got {gap_above}"
+        );
+        assert!(
+            gap_below > 0.0,
+            "{appearance:?}: gap_below should be positive, got {gap_below}"
+        );
+        assert!(
+            (gap_above - gap_below).abs() <= 0.5,
+            "{appearance:?}: settings row should be vertically centered (gap_above={gap_above}, gap_below={gap_below})"
+        );
+    }
+}
