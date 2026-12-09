@@ -3848,6 +3848,64 @@ impl LiliaAgentEngine {
         )
     }
 
+    pub fn global_usage_stats(&self) -> Result<crate::usage_stats::GlobalUsageStats, HarnessError> {
+        self.global_usage_stats_with_session_overrides(&HashMap::new())
+    }
+
+    pub fn global_usage_stats_with_session_overrides(
+        &self,
+        session_overrides: &HashMap<String, (Option<String>, Option<String>)>,
+    ) -> Result<crate::usage_stats::GlobalUsageStats, HarnessError> {
+        let persisted = self.persistence.list_sessions_with_updated_at()?;
+        let protocols = self.provider_protocols.lock().ok();
+        let provider_models = self.provider_models.lock().ok();
+        let inputs: Vec<crate::usage_stats::SessionUsageInput<'_>> = persisted
+            .iter()
+            .map(|(session, updated_at_ms)| {
+                let (model_override, provider_override) = session_overrides
+                    .get(&session.session_id)
+                    .map(|(m, p)| (m.clone(), p.clone()))
+                    .unwrap_or((None, None));
+                let provider_id = provider_override
+                    .filter(|p| !p.trim().is_empty())
+                    .or_else(|| self.effective_provider_for_profile(&session.profile_id));
+                let protocol_family = provider_id.as_ref().and_then(|pid| {
+                    protocols
+                        .as_ref()
+                        .and_then(|guard| guard.get(pid).cloned())
+                });
+                let model_id = model_override
+                    .map(|m| m.trim().to_owned())
+                    .filter(|m| !m.is_empty())
+                    .or_else(|| {
+                        provider_id.as_ref().and_then(|pid| {
+                            provider_models
+                                .as_ref()
+                                .and_then(|guard| guard.get(pid).cloned())
+                        })
+                    })
+                    .or_else(|| self.effective_model_for_profile(&session.profile_id));
+                crate::usage_stats::SessionUsageInput {
+                    session,
+                    updated_at_ms: *updated_at_ms,
+                    model_id,
+                    protocol_family,
+                }
+            })
+            .collect();
+        let now_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        let tz_offset_secs = self.persistence.local_utc_offset_secs();
+        Ok(crate::usage_stats::compute_global_usage_stats(
+            &inputs,
+            now_unix_ms,
+            tz_offset_secs,
+            crate::usage_stats::DEFAULT_USAGE_HEATMAP_WEEKS,
+        ))
+    }
+
     pub fn pending_approvals(
         &self,
         session_id: &str,

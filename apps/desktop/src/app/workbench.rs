@@ -4333,6 +4333,9 @@ impl LiliaDesktopApp {
             initial.settings.providers = provider_rows_from_profiles(&providers);
             initial.settings.detected_env_providers =
                 detected_env_rows_from_harness(&guard.detect_env_providers());
+            if let Ok(stats) = guard.global_usage_stats() {
+                initial.conversation.global_usage = crate::store::GlobalUsageOverview::from_harness(&stats);
+            }
         }
 
         let introspection = guard.inspect_runtime()?;

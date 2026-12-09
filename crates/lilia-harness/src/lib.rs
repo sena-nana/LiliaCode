@@ -22,6 +22,7 @@ pub mod task_bridge;
 pub mod terminal;
 pub mod timeline_projection;
 pub mod trajectory;
+pub mod usage_stats;
 
 pub use ask_user::{
     ASK_USER_TOOL_NAME, AskUserAnswer, AskUserForm, AskUserOption, AskUserQuestion,
@@ -209,6 +210,10 @@ pub use terminal::{
 };
 pub use timeline_projection::{TimelineStepKind, project_trajectory_to_timeline_events};
 pub use trajectory::{LiliaTrajectoryView, RecalledMemoryRef, pending_approvals_from_events};
+pub use usage_stats::{
+    DEFAULT_USAGE_HEATMAP_WEEKS, GlobalUsageStats, ModelUsageStats, UsageHeatmapDay,
+    UsageRangeStats,
+};
 
 #[cfg(test)]
 mod tests {

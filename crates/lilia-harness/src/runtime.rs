@@ -1673,6 +1673,29 @@ impl LiliaHarnessRuntime {
         self.task_bridge().task_trajectory(task_id)
     }
 
+    pub fn global_usage_stats(&self) -> Result<crate::GlobalUsageStats, HarnessError> {
+        let mut overrides: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+        if let Ok(tasks) = self.product_store.list_tasks() {
+            for task in tasks {
+                let model_ov = self.task_model_override(&task.id);
+                let provider_ov = self.task_provider_override(&task.id);
+                if model_ov.is_none() && provider_ov.is_none() {
+                    continue;
+                }
+                if let Ok(bindings) = self.product_store.list_bindings_for_task(&task.id) {
+                    for binding in bindings {
+                        overrides.insert(
+                            binding.agent_session.as_str().to_owned(),
+                            (model_ov.clone(), provider_ov.clone()),
+                        );
+                    }
+                }
+            }
+        }
+        self.engine
+            .global_usage_stats_with_session_overrides(&overrides)
+    }
+
     pub fn task_events(
         &self,
         task_id: &TaskId,

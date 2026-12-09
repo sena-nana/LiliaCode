@@ -103,6 +103,46 @@ impl SqliteSessionPersistence {
         Ok(ids)
     }
 
+    /// Lists all persisted sessions with their SQLite `updated_at` unix-ms timestamp without
+    /// mutating `observed_versions`. Malformed session payloads are skipped so one corrupted
+    /// row does not break global telemetry aggregation.
+    pub fn list_sessions_with_updated_at(&self) -> Result<Vec<(AgentSession, i64)>, HarnessError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HarnessError::Persistence("session store mutex poisoned".into()))?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json, updated_at FROM agent_sessions ORDER BY rowid ASC")
+            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (payload, updated_at) =
+                row.map_err(|err| HarnessError::Persistence(err.to_string()))?;
+            if let Ok(session) = serde_json::from_str::<AgentSession>(&payload) {
+                out.push((session, updated_at));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns the local timezone offset from UTC in seconds, as reported by SQLite's localtime.
+    pub fn local_utc_offset_secs(&self) -> i64 {
+        let Ok(conn) = self.conn.lock() else {
+            return 0;
+        };
+        conn.query_row(
+            "SELECT CAST(strftime('%s', 'now', 'localtime') AS INTEGER) - CAST(strftime('%s', 'now') AS INTEGER)",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+    }
+
     /// Loads the latest persisted version of a single session directly from SQLite and refreshes
     /// this process's observed version watermark for it.
     pub fn load_session(&self, session_id: &str) -> Result<Option<AgentSession>, HarnessError> {

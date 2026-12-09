@@ -445,6 +445,15 @@ impl LiliaDesktopApp {
                 self.draft_persist_at = Some(Instant::now() + Duration::from_millis(800));
                 Ok(())
             }
+            ConversationMsg::GlobalUsageLoaded(overview) => {
+                if let Some(session) = self.windows.get(&window_id)
+                    && session.store.conversation().global_usage().get_untracked() != *overview
+                {
+                    session.store.conversation().global_usage().set(*overview);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
             ConversationMsg::AllowToolForSession {
                 session_id,
                 turn_id,
@@ -3522,10 +3531,20 @@ impl LiliaDesktopApp {
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
                 let m10 = crate::app::settings::collect_m10_settings_payload(&guard);
+                let usage_overview = guard
+                    .global_usage_stats()
+                    .ok()
+                    .map(|stats| crate::store::GlobalUsageOverview::from_harness(&stats));
                 drop(guard);
                 dispatch_ctx.dispatch(
                     crate::messages::SettingsMsg::M10SettingsLoaded(Box::new(m10)).into(),
                 );
+                if let Some(overview) = usage_overview {
+                    dispatch_ctx.dispatch(
+                        crate::messages::ConversationMsg::GlobalUsageLoaded(Box::new(overview))
+                            .into(),
+                    );
+                }
             });
             self.refresh_workspace_files_with_ctx(window_id, cx, None)?;
             self.refresh_diff_with_ctx(window_id, cx, None)?;
@@ -3539,6 +3558,12 @@ impl LiliaDesktopApp {
             let mut streams = store.conversation().live_streams().get_untracked();
             streams.remove(task_id);
             store.conversation().live_streams().set(streams);
+            if let Ok(stats) = self.harness_read().global_usage_stats() {
+                let overview = crate::store::GlobalUsageOverview::from_harness(&stats);
+                if store.conversation().global_usage().get_untracked() != overview {
+                    store.conversation().global_usage().set(overview);
+                }
+            }
         }
 
         let task_title = store

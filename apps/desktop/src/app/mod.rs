@@ -684,6 +684,12 @@ impl LiliaDesktopApp {
             let m10 = settings::collect_m10_settings_payload(&guard);
             dispatch_ctx
                 .dispatch(crate::messages::SettingsMsg::M10SettingsLoaded(Box::new(m10)).into());
+            if let Ok(stats) = guard.global_usage_stats() {
+                let overview = crate::store::GlobalUsageOverview::from_harness(&stats);
+                dispatch_ctx.dispatch(
+                    crate::messages::ConversationMsg::GlobalUsageLoaded(Box::new(overview)).into(),
+                );
+            }
             let _ = active_task;
         });
     }

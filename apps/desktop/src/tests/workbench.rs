@@ -11207,3 +11207,378 @@ fn batch1_empty_conversation_centered_and_transitions_to_bottom() {
         "composer must remain anchored at bottom across empty->active transition (empty y={empty_composer_y}, active y={active_y})"
     );
 }
+
+#[test]
+fn empty_canvas_shows_claude_style_usage_overview_without_welcome_text() {
+    use nana_ui::runtime::{CalendarHeatmap, Card, Progress, SegmentedOption, Text};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(9304).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+
+    let (timeline_node, store) = {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let timeline = session
+            .targets
+            .mounted_node_id(document.context().world(), crate::target_ids::TIMELINE)
+            .expect("TIMELINE mounted");
+        let _initial_overview = session
+            .targets
+            .mounted_node_id(
+                document.context().world(),
+                crate::target_ids::USAGE_OVERVIEW_CARD,
+            )
+            .expect("initial USAGE_OVERVIEW_CARD mounted");
+        (timeline, session.store)
+    };
+
+    // Populate representative 3-range + multi-model usage stats and re-flush.
+    let days_all: Vec<lilia_harness::UsageHeatmapDay> =
+        crate::store::GlobalUsageOverview::empty_grid_now()
+            .all
+            .heatmap_days
+            .into_iter()
+            .enumerate()
+            .map(|(i, d)| lilia_harness::UsageHeatmapDay {
+                date_label: d.date_label,
+                month: d.month,
+                day: d.day,
+                weekday: d.weekday,
+                tokens: if !d.is_future && i % 3 == 0 {
+                    (i as u64 + 1) * 900
+                } else {
+                    0
+                },
+                sessions: if !d.is_future && i % 3 == 0 { 2 } else { 0 },
+                level: if d.is_future || i % 3 != 0 {
+                    0
+                } else {
+                    ((i % 4) + 1) as u8
+                },
+                is_future: d.is_future,
+            })
+            .collect();
+
+    let all_models = vec![
+        lilia_harness::ModelUsageStats {
+            model_id: String::from("anthropic/claude-sonnet-4"),
+            total_tokens: 90_000,
+            input_tokens: 68_000,
+            output_tokens: 22_000,
+            cache_read_tokens: 48_000,
+            sessions: 10,
+            estimated_cost_usd: 1.05,
+            has_cost_estimate: true,
+        },
+        lilia_harness::ModelUsageStats {
+            model_id: String::from("deepseek-chat"),
+            total_tokens: 38_400,
+            input_tokens: 28_200,
+            output_tokens: 10_200,
+            cache_read_tokens: 16_000,
+            sessions: 4,
+            estimated_cost_usd: 0.37,
+            has_cost_estimate: true,
+        },
+    ];
+
+    let range_30d = lilia_harness::UsageRangeStats {
+        total_tokens: 64_200,
+        input_tokens: 48_000,
+        output_tokens: 16_200,
+        cache_read_tokens: 32_000,
+        cache_creation_tokens: 4_000,
+        cache_hit_ratio: Some(0.665),
+        estimated_cost_usd: 0.72,
+        has_cost_estimate: true,
+        total_sessions: 7,
+        total_messages: 42,
+        active_days: 5,
+        current_streak_days: 3,
+        peak_hour: Some(14),
+        favorite_model: Some(String::from("anthropic/claude-sonnet-4")),
+        models: all_models.clone(),
+        heatmap_days: days_all.clone(),
+    };
+    let range_7d = lilia_harness::UsageRangeStats {
+        total_tokens: 18_500,
+        input_tokens: 14_000,
+        output_tokens: 4_500,
+        cache_read_tokens: 9_000,
+        cache_creation_tokens: 1_000,
+        cache_hit_ratio: Some(0.60),
+        estimated_cost_usd: 0.21,
+        has_cost_estimate: true,
+        total_sessions: 3,
+        total_messages: 16,
+        active_days: 2,
+        current_streak_days: 2,
+        peak_hour: Some(11),
+        favorite_model: Some(String::from("deepseek-chat")),
+        models: vec![all_models[1].clone()],
+        heatmap_days: days_all.clone(),
+    };
+
+    let mut stats = lilia_harness::GlobalUsageStats {
+        total_tokens: 128_400,
+        input_tokens: 96_200,
+        output_tokens: 32_200,
+        cache_read_tokens: 64_000,
+        cache_creation_tokens: 8_000,
+        cache_hit_ratio: Some(0.665),
+        estimated_cost_usd: 1.42,
+        has_cost_estimate: true,
+        total_sessions: 14,
+        total_messages: 86,
+        active_days: 9,
+        current_streak_days: 4,
+        peak_hour: Some(9),
+        favorite_model: Some(String::from("anthropic/claude-sonnet-4")),
+        models: all_models,
+        heatmap_weeks: lilia_harness::DEFAULT_USAGE_HEATMAP_WEEKS,
+        heatmap_days: days_all,
+        range_30d,
+        range_7d,
+    };
+    let overview_state = crate::store::GlobalUsageOverview::from_harness(&stats);
+    assert_eq!(overview_state.all.estimated_cost_label, "$1.42");
+    assert_eq!(overview_state.all.cache_hit_label, "66.5%");
+    assert_eq!(overview_state.all.peak_hour_label, "09:00");
+    stats.has_cost_estimate = false;
+    assert_eq!(
+        crate::store::GlobalUsageOverview::from_harness(&stats)
+            .all
+            .estimated_cost_label,
+        "--"
+    );
+
+    store.conversation().global_usage().set(overview_state);
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+
+    let (overview_node, heatmap_node) = {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let overview = session
+            .targets
+            .mounted_node_id(
+                document.context().world(),
+                crate::target_ids::USAGE_OVERVIEW_CARD,
+            )
+            .expect("USAGE_OVERVIEW_CARD mounted after update");
+        let heatmap = session
+            .targets
+            .mounted_node_id(
+                document.context().world(),
+                crate::target_ids::USAGE_HEATMAP_GRID,
+            )
+            .expect("USAGE_HEATMAP_GRID mounted after update");
+        (overview, heatmap)
+    };
+
+    let tile_texts = find_entities::<Text>(document.context(), &[timeline_node]);
+    let texts: Vec<String> = tile_texts
+        .iter()
+        .filter_map(|(_, ent)| {
+            document
+                .context()
+                .read(*ent, |t| t.value.to_string())
+                .ok()
+        })
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .all(|t| !t.contains("今天想推进什么任务") && !t.contains("开始新任务")),
+        "old welcome text must be removed, got {texts:?}"
+    );
+    let option_labels: Vec<String> =
+        find_entities::<SegmentedOption>(document.context(), &[timeline_node])
+            .into_iter()
+            .filter_map(|(_, ent)| {
+                document
+                    .context()
+                    .read(ent, |opt| opt.label.to_string())
+                    .ok()
+            })
+            .collect();
+    for expected in ["概览", "模型", "全部", "30 天", "7 天"] {
+        assert!(
+            option_labels.iter().any(|l| l == expected),
+            "missing expected usage segmented option `{expected}` in {option_labels:?}"
+        );
+    }
+    let card_count = find_entities::<Card>(document.context(), &[timeline_node]).len();
+    assert!(
+        card_count >= 7,
+        "expected outer Card + 6 stat tile Cards, got {card_count}"
+    );
+    for expected in [
+        "会话",
+        "14",
+        "消息",
+        "86",
+        "总 Token",
+        "128k",
+        "活跃天数",
+        "9",
+        "高峰时段",
+        "09:00",
+        "常用模型",
+        "claude-sonnet-4",
+    ] {
+        assert!(
+            texts.iter().any(|t| t == expected),
+            "missing expected usage text `{expected}` in {texts:?}"
+        );
+    }
+
+    // Verify 3x2 tile layout: row 1 labels share Y1, row 2 labels share Y2, and Y2 > Y1.
+    let label_y = |lbl: &str| -> f32 {
+        let (node_id, _) = tile_texts
+            .iter()
+            .find(|(_, ent)| {
+                document
+                    .context()
+                    .read(*ent, |t| t.value == lbl)
+                    .unwrap_or(false)
+            })
+            .unwrap_or_else(|| panic!("missing tile label `{lbl}`"));
+        document
+            .context()
+            .world()
+            .layout_box(*node_id)
+            .expect("tile label layout box")
+            .y
+    };
+    let r1 = [label_y("会话"), label_y("消息"), label_y("总 Token")];
+    let r2 = [
+        label_y("活跃天数"),
+        label_y("高峰时段"),
+        label_y("常用模型"),
+    ];
+    assert!(
+        r1.windows(2).all(|w| (w[0] - w[1]).abs() < 2.0),
+        "row 1 tiles must share Y: {r1:?}"
+    );
+    assert!(
+        r2.windows(2).all(|w| (w[0] - w[1]).abs() < 2.0),
+        "row 2 tiles must share Y: {r2:?}"
+    );
+    assert!(r2[0] > r1[0] + 20.0, "row 2 must sit below row 1");
+
+    let timeline_rect = document
+        .context()
+        .world()
+        .layout_box(timeline_node)
+        .expect("timeline rect");
+    let overview_rect = document
+        .context()
+        .world()
+        .layout_box(overview_node)
+        .expect("overview card rect");
+    assert!(
+        (overview_rect.width - 524.0).abs() <= 4.0
+            && overview_rect.height >= 220.0
+            && overview_rect.height <= 360.0,
+        "Claude Desktop card geometry out of expected bounds: {overview_rect:?}"
+    );
+    assert!(
+        (overview_rect.x - timeline_rect.x).abs() <= 2.0,
+        "usage card must be left-aligned in conversation column: overview={overview_rect:?}, timeline={timeline_rect:?}"
+    );
+    assert!(
+        overview_rect.y > 100.0 && overview_rect.y < 180.0,
+        "usage card must sit in optical upper-third inside conversation column: overview={overview_rect:?}"
+    );
+
+    let heatmap_rect = document
+        .context()
+        .world()
+        .layout_box(heatmap_node)
+        .expect("heatmap grid rect");
+    assert!(
+        (heatmap_rect.width - 492.0).abs() <= 2.0,
+        "26-week 15px CalendarHeatmap must be 492px wide (got width={})",
+        heatmap_rect.width
+    );
+
+    let cal_model = document
+        .context()
+        .read(
+            nana_ui::runtime::Entity::<CalendarHeatmap>::from_stable_id(heatmap_node),
+            |cal| cal.model(),
+        )
+        .expect("CalendarHeatmap entity mounted");
+    assert_eq!(
+        cal_model.week_count(),
+        26,
+        "heatmap must render 26 week columns"
+    );
+    assert_eq!(cal_model.cells.len(), 182, "heatmap must hold 26 * 7 cells");
+    assert_eq!(cal_model.label_width, 0.0, "weekday label gutter must be 0");
+    assert_eq!(
+        cal_model.month_label_height, 0.0,
+        "month label gutter must be 0"
+    );
+
+    // Clicking "7 天" range pill updates metrics to 7-day data.
+    let click_7d = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({
+            "command": "ui-click",
+            "targetId": crate::target_ids::USAGE_RANGE_7D,
+        }),
+    );
+    assert_eq!(click_7d["ok"], true, "click 7d failed: {click_7d:?}");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("flush 7d");
+    let texts_7d: Vec<String> = find_entities::<Text>(document.context(), &[timeline_node])
+        .into_iter()
+        .filter_map(|(_, ent)| document.context().read(ent, |t| t.value.to_string()).ok())
+        .collect();
+    assert!(
+        texts_7d.iter().any(|t| t == "19k") && texts_7d.iter().any(|t| t == "11:00"),
+        "7d range must switch displayed totals to 19k / 11:00, got {texts_7d:?}"
+    );
+
+    // Clicking "模型" tab displays per-model breakdown.
+    let click_models = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({
+            "command": "ui-click",
+            "targetId": crate::target_ids::USAGE_TAB_MODELS,
+        }),
+    );
+    assert_eq!(
+        click_models["ok"], true,
+        "click models tab failed: {click_models:?}"
+    );
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("flush models");
+    let texts_models: Vec<String> = find_entities::<Text>(document.context(), &[timeline_node])
+        .into_iter()
+        .filter_map(|(_, ent)| document.context().read(ent, |t| t.value.to_string()).ok())
+        .collect();
+    assert!(
+        texts_models.iter().any(|t| t == "deepseek-chat"),
+        "Models tab must show 7d model `deepseek-chat`, got {texts_models:?}"
+    );
+    let progress_bars = find_entities::<Progress>(document.context(), &[overview_node]);
+    assert!(
+        !progress_bars.is_empty(),
+        "Models tab must render NanaUI Progress share bars"
+    );
+}

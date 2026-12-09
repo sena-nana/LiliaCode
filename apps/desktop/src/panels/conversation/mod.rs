@@ -80,20 +80,6 @@ pub(crate) fn active_live_tools(store: Store<WorkbenchStore>) -> Vec<LiveToolCal
         .unwrap_or_default()
 }
 
-pub(crate) fn active_project_name(store: Store<WorkbenchStore>) -> Option<String> {
-    let shell = store.shell();
-    let project_id = shell.active_project_id().get();
-    if project_id.is_empty() {
-        return None;
-    }
-    shell
-        .projects()
-        .get()
-        .into_iter()
-        .find(|row| row.id == project_id)
-        .map(|row| row.name)
-}
-
 pub(crate) fn artifact_kind_for_language(lang_label: &str) -> Option<&'static str> {
     match lang_label.trim().to_ascii_lowercase().as_str() {
         "html" | "htm" => Some("html"),
@@ -242,17 +228,25 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
     let is_empty = move || conv.timeline_entries().is_empty() && !is_active_stream_visible(store);
     let top_stage_inner = dynamic(is_empty, move |empty| {
         if *empty {
+            let v_spacer = |grow: f32| {
+                widget(Stack::column(0.0).with_layout(move |l| {
+                    l.height = Some(LengthSpec::Px(0.0));
+                    l.min_height = Some(LengthSpec::Px(0.0));
+                    l.flex_grow = Some(grow);
+                    l.flex_shrink = Some(1.0);
+                }))
+            };
             widget(
                 Stack::fill_column(0.0)
                     .grow(1.0)
                     .shrink(1.0)
-                    .align(AlignSpec::Center)
-                    .justify(JustifySpec::Center)
+                    .align(AlignSpec::Start)
+                    .justify(JustifySpec::Start)
                     .width(LengthSpec::Percent(100.0))
                     .min_width(LengthSpec::Px(0.0))
                     .min_height(LengthSpec::Px(0.0)),
             )
-            .children(build_welcome_header(store))
+            .children((v_spacer(1.0), build_welcome_header(store), v_spacer(2.2)))
             .into_any()
         } else {
             widget(

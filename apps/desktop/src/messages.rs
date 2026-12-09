@@ -417,6 +417,7 @@ pub enum ConversationMsg {
     CloseArtifactPreview,
     MarkArtifactPreviewClosed,
     ResetPromptHistoryCursor,
+    GlobalUsageLoaded(Box<crate::store::GlobalUsageOverview>),
 }
 
 #[derive(Debug)]

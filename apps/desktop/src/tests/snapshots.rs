@@ -4416,3 +4416,154 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
     drop(host);
     let _ = server_handle.join();
 }
+
+#[test]
+fn offscreen_snapshots_render_empty_usage_overview_in_light_and_dark_themes() {
+    let probe = gpu_probe();
+    assert!(
+        probe.available,
+        "offscreen GPU adapter unavailable: {}",
+        probe.reason.as_deref().unwrap_or("unknown reason")
+    );
+
+    let mut snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots");
+    let size = Size::new(1280, 800);
+    let dump_dir = std::env::var_os("LILIA_DUMP_USAGE_SNAPSHOTS_DIR").map(std::path::PathBuf::from);
+    if let Some(ref dir) = dump_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let base_grid = crate::store::GlobalUsageOverview::empty_grid_now();
+    let populated_days: Vec<crate::store::UsageHeatmapDayRow> = base_grid
+        .all
+        .heatmap_days
+        .iter()
+        .enumerate()
+        .map(|(idx, d)| {
+            let level = if d.is_future {
+                0
+            } else {
+                match idx % 7 {
+                    0 | 3 => 1,
+                    1 | 5 => 3,
+                    2 => 4,
+                    4 => 2,
+                    _ => 0,
+                }
+            };
+            crate::store::UsageHeatmapDayRow {
+                date_label: d.date_label.clone(),
+                month: d.month,
+                day: d.day,
+                weekday: d.weekday,
+                tokens: u64::from(level) * 18_500,
+                sessions: if level > 0 { u32::from(level) } else { 0 },
+                level,
+                is_future: d.is_future,
+            }
+        })
+        .collect();
+    let populated_models = vec![
+        crate::store::ModelUsageRow {
+            model_id: String::from("claude-sonnet-4"),
+            total_tokens: 1_240_000,
+            input_tokens: 960_000,
+            output_tokens: 280_000,
+            cache_read_tokens: 720_000,
+            sessions: 19,
+            share_percent: 67,
+            estimated_cost_label: String::from("$4.65"),
+        },
+        crate::store::ModelUsageRow {
+            model_id: String::from("deepseek-chat"),
+            total_tokens: 600_000,
+            input_tokens: 460_000,
+            output_tokens: 140_000,
+            cache_read_tokens: 260_000,
+            sessions: 9,
+            share_percent: 33,
+            estimated_cost_label: String::from("$2.20"),
+        },
+    ];
+    let populated_range = crate::store::UsageRangeOverview {
+        total_tokens: 1_840_000,
+        input_tokens: 1_420_000,
+        output_tokens: 420_000,
+        cache_read_tokens: 980_000,
+        cache_hit_label: String::from("69.0%"),
+        estimated_cost_label: String::from("$6.85"),
+        total_sessions: 28,
+        total_messages: 412,
+        active_days: 16,
+        current_streak_days: 5,
+        peak_hour_label: String::from("14:00"),
+        favorite_model: String::from("claude-sonnet-4"),
+        models: populated_models,
+        heatmap_days: populated_days,
+    };
+    let populated_usage = crate::store::GlobalUsageOverview {
+        heatmap_weeks: base_grid.heatmap_weeks,
+        all: populated_range.clone(),
+        days_30: populated_range.clone(),
+        days_7: populated_range,
+    };
+
+    let mut frames = Vec::new();
+    for (variant_name, usage) in [("populated", populated_usage), ("empty", base_grid)] {
+        for (theme_idx, appearance) in [ThemeAppearance::Light, ThemeAppearance::Dark]
+            .into_iter()
+            .enumerate()
+        {
+            let doc_id = DocumentId::new(1090 + (frames.len() + theme_idx) as u64).expect("doc id");
+            let mut document = RuntimeDocument::new(doc_id);
+            let theme_def = crate::theme::build_lilia_theme_definition(
+                appearance,
+                nana_ui::settings::AppearanceSettings::default(),
+            );
+            nana_ui::theme::install_theme_definition(document.context_mut(), &theme_def)
+                .expect("install lilia product theme");
+            let mut shaper = NanaTextShaper::default();
+            let mut initial = WorkbenchStore::initial(LiliaMode::Code);
+            initial.shell.providers_initialized = true;
+            initial.settings.provider_ready = true;
+            initial.conversation.global_usage = usage.clone();
+
+            let (_mounted, _store) =
+                mount_workbench_view(document.context_mut(), doc_id, initial)
+                    .expect("mount empty usage workbench");
+            document.context_mut().flush_reactive().expect("flush");
+            document
+                .flush(
+                    LayoutViewport::new(size.width as f32, size.height as f32),
+                    &mut shaper,
+                )
+                .expect("layout flush");
+
+            let image = snapshots
+                .paint_image(document.scene(), size, [0.0, 0.0, 0.0, 1.0], None, None)
+                .expect("paint offscreen snapshot");
+            let pixels = image.pixels();
+            assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);
+            let first = &pixels[..4];
+            assert!(
+                pixels.as_chunks::<4>().0.iter().any(|px| px != first),
+                "{variant_name} {appearance:?} snapshot produced uniform flat pixels"
+            );
+            if let Some(ref dir) = dump_dir {
+                let tag = match appearance {
+                    ThemeAppearance::Light => "light",
+                    ThemeAppearance::Dark => "dark",
+                    _ => "custom",
+                };
+                let out_path = dir.join(format!("usage_{variant_name}_{tag}.png"));
+                nana_ui_devtools::offscreen::write_png(&out_path, size, pixels)
+                    .expect("write usage snapshot png");
+            }
+            frames.push(pixels.to_vec());
+        }
+    }
+
+    assert_ne!(frames[0], frames[1], "populated Light vs Dark must differ");
+    assert_ne!(frames[0], frames[2], "populated vs empty Light must differ");
+    assert_ne!(frames[1], frames[3], "populated vs empty Dark must differ");
+}
