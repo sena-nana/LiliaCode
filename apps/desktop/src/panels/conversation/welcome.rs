@@ -489,7 +489,7 @@ pub(super) fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoVie
                         .container(widget(
                             Stack::row(0.0)
                                 .gap_step(SpacingStep::Xs)
-                                .justify(JustifySpec::Center),
+                                .justify(JustifySpec::Start),
                         ))
                 },
             );
@@ -499,7 +499,7 @@ pub(super) fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoVie
                     Stack::row(0.0)
                         .gap_step(SpacingStep::Xs)
                         .align(AlignSpec::Center)
-                        .justify(JustifySpec::Center),
+                        .justify(JustifySpec::Start),
                 )
                 .children((configure_btn, env_chips)),
             )
@@ -510,7 +510,7 @@ pub(super) fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoVie
         widget(
             Stack::column(0.0)
                 .gap_step(SpacingStep::Md)
-                .align(AlignSpec::Center)
+                .align(AlignSpec::Start)
                 .width(LengthSpec::Percent(100.0))
                 .min_width(LengthSpec::Px(0.0)),
         ),

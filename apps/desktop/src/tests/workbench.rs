@@ -11618,13 +11618,29 @@ fn empty_canvas_shows_claude_style_usage_overview_without_welcome_text() {
             .targets
             .mounted_node_id(document.context().world(), crate::target_ids::TIMELINE)
             .expect("TIMELINE mounted");
-        let _initial_overview = session
+        let initial_overview = session
             .targets
             .mounted_node_id(
                 document.context().world(),
                 crate::target_ids::USAGE_OVERVIEW_CARD,
             )
             .expect("initial USAGE_OVERVIEW_CARD mounted");
+        let timeline_box = document
+            .context()
+            .world()
+            .layout_box(timeline)
+            .expect("TIMELINE layout box");
+        let usage_card_box = document
+            .context()
+            .world()
+            .layout_box(initial_overview)
+            .expect("initial USAGE_OVERVIEW_CARD layout box");
+        assert!(
+            (usage_card_box.x - timeline_box.x).abs() < 0.5,
+            "usage overview card must left-align with timeline column (card_x={}, timeline_x={})",
+            usage_card_box.x,
+            timeline_box.x
+        );
         (timeline, session.store)
     };
 
@@ -11877,11 +11893,9 @@ fn empty_canvas_shows_claude_style_usage_overview_without_welcome_text() {
             && overview_rect.height <= 360.0,
         "Claude Desktop card geometry out of expected bounds: {overview_rect:?}"
     );
-    let overview_center_x = overview_rect.x + overview_rect.width * 0.5;
-    let timeline_center_x = timeline_rect.x + timeline_rect.width * 0.5;
     assert!(
-        (overview_center_x - timeline_center_x).abs() <= 2.0,
-        "usage card must be centered in conversation column: overview={overview_rect:?}, timeline={timeline_rect:?}"
+        (overview_rect.x - timeline_rect.x).abs() <= 0.5,
+        "usage card must be left-aligned in conversation column: overview={overview_rect:?}, timeline={timeline_rect:?}"
     );
     assert!(
         overview_rect.y > 100.0 && overview_rect.y < 180.0,

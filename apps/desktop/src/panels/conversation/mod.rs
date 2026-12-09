@@ -250,7 +250,7 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
                 Stack::fill_column(0.0)
                     .grow(1.0)
                     .shrink(1.0)
-                    .align(AlignSpec::Center)
+                    .align(AlignSpec::Start)
                     .justify(JustifySpec::Start)
                     .width(LengthSpec::Percent(100.0))
                     .min_width(LengthSpec::Px(0.0))
