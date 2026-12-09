@@ -54,7 +54,7 @@ pub use lsp::{
     map_lsp_diagnostics_for_file,
 };
 use search::build_workspace_content_search_pane;
-use tree::{build_file_tree, build_workspace_tree_nodes};
+use tree::build_file_tree;
 
 pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
@@ -437,10 +437,14 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         },
                     ),
                     when(
-                        move || tools.files().workspace_files_truncated().get(),
-                        || {
+                        move || {
+                            let snap = tools.files().workspace_tree().get();
+                            let q = tools.files().files_tree_filter().get();
+                            !q.trim().is_empty() && snap.filter_truncated
+                        },
+                        move || {
                             widget(
-                                Text::new("目录项较多，已截断显示前 5000 项")
+                                Text::new("匹配结果较多，已显示前 300 项")
                                     .role(TypeRole::Hint)
                                     .color(SemanticColorRole::Muted)
                                     .truncating(),
@@ -458,7 +462,13 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
                 .children((
                     when(
-                        move || tools.files().workspace_files().is_empty(),
+                        move || {
+                            let snap = tools.files().workspace_tree().get();
+                            if snap.loading_dirs.contains("") {
+                                return false;
+                            }
+                            snap.dir_children.get("").is_none_or(|rows| rows.is_empty())
+                        },
                         || {
                             empty_state("暂无工作区文件")
                                 .message(Some(Arc::from(
@@ -471,17 +481,14 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     when(
                         move || {
                             let q = tools.files().files_tree_filter().get();
-                            if q.trim().is_empty() {
+                            let trimmed = q.trim();
+                            if trimmed.is_empty() {
                                 return false;
                             }
-                            let entries = tools.files().workspace_files().get();
-                            let expanded: HashSet<String> = tools
-                                .files()
-                                .files_expanded_dirs()
-                                .get()
-                                .into_iter()
-                                .collect();
-                            build_workspace_tree_nodes(&entries, &expanded, &q).is_empty()
+                            let snap = tools.files().workspace_tree().get();
+                            !snap.filter_loading
+                                && snap.filter_query == trimmed
+                                && snap.filter_entries.is_empty()
                         },
                         || {
                             empty_state("没有匹配的文件")

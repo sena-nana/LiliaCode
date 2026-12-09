@@ -29,6 +29,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 base64 = "0.22"
+ignore = "0.4"
 keyring = "4.1.2"
 regex = "1.13.1"
 rquickjs = "0.15"

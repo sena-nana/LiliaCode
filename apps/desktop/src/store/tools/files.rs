@@ -1,3 +1,6 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use nana_ui::runtime::view::Store;
 
 pub const WORKSPACE_SEARCH_PAGE_SIZE: usize = 50;
@@ -56,6 +59,17 @@ pub struct WorkspaceFileEntryRow {
     pub depth: usize,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceTreeSnapshot {
+    pub project_id: String,
+    pub dir_children: BTreeMap<String, Arc<[WorkspaceFileEntryRow]>>,
+    pub loading_dirs: BTreeSet<String>,
+    pub filter_query: String,
+    pub filter_entries: Arc<[WorkspaceFileEntryRow]>,
+    pub filter_truncated: bool,
+    pub filter_loading: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct FileOutlineRow {
     pub name: String,
@@ -86,6 +100,7 @@ pub struct LspDiagnosticRow {
 pub struct FilesStore {
     pub workspace_files: Vec<WorkspaceFileEntryRow>,
     pub workspace_files_truncated: bool,
+    pub workspace_tree: Arc<WorkspaceTreeSnapshot>,
     pub files_sidebar_mode: String,
     pub workspace_search_query: String,
     pub workspace_search_offset: usize,
@@ -140,6 +155,7 @@ impl FilesStore {
         Self {
             workspace_files: Vec::new(),
             workspace_files_truncated: false,
+            workspace_tree: Arc::default(),
             files_sidebar_mode: String::from("tree"),
             workspace_search_query: String::new(),
             workspace_search_offset: 0,

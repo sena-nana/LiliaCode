@@ -1,6 +1,7 @@
 mod files;
 mod git;
 mod lsp;
+mod tree_controller;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -31,13 +32,16 @@ use super::file_dialog::FileDialogPurpose;
 use super::{DesktopError, LiliaDesktopApp, has_bound_workspace};
 
 pub(super) use files::{
-    MAX_WORKSPACE_FILE_ENTRIES, collect_workspace_files, ensure_dir_in_workspace_entries,
-    project_workspace_root, read_workspace_file_payload,
+    MAX_WORKSPACE_FILE_ENTRIES, collect_workspace_files, project_workspace_root,
+    read_workspace_file_payload,
 };
 pub(super) use git::compute_git_refresh_payload;
 pub(super) use lsp::{
     collect_lsp_diagnostic_rows, compute_file_outline_rows, describe_lsp_status,
     lsp_file_diagnostics_to_rows,
+};
+pub(super) use tree_controller::{
+    WorkspaceTreeController, affected_dirs_for_paths, build_root_tree_snapshot_sync,
 };
 
 impl LiliaDesktopApp {
@@ -159,7 +163,6 @@ impl LiliaDesktopApp {
             CodingMsg::WorkspaceDirCreated {
                 project_id,
                 rel_path,
-                files,
                 result,
             } => {
                 let Some(session) = self.windows.get(&window_id) else {
@@ -175,15 +178,14 @@ impl LiliaDesktopApp {
                             .set(String::new());
                         store.tools().files().new_dir_form_open().set(false);
                         if store.shell().active_project_id().get_untracked() == project_id {
-                            let mut files = files;
-                            ensure_dir_in_workspace_entries(&mut files, &rel_path);
-                            let truncated = files.len() >= MAX_WORKSPACE_FILE_ENTRIES;
-                            store
-                                .tools()
-                                .files()
-                                .workspace_files_truncated()
-                                .set(truncated);
-                            store.tools().files().workspace_files().set(files);
+                            let changed = affected_dirs_for_paths(&[rel_path.as_str()]);
+                            self.invalidate_workspace_tree_dirs(
+                                window_id,
+                                cx,
+                                context,
+                                Some(changed),
+                                true,
+                            )?;
                             store
                                 .tools()
                                 .files()
@@ -221,7 +223,6 @@ impl LiliaDesktopApp {
                 from_rel,
                 to_rel,
                 is_dir,
-                files,
                 result,
             } => {
                 let Some(session) = self.windows.get(&window_id) else {
@@ -237,14 +238,19 @@ impl LiliaDesktopApp {
                             .set(String::new());
                         store.tools().files().draft_rename_path().set(String::new());
                         if store.shell().active_project_id().get_untracked() == project_id {
-                            let truncated = files.len() >= MAX_WORKSPACE_FILE_ENTRIES;
-                            store
-                                .tools()
-                                .files()
-                                .workspace_files_truncated()
-                                .set(truncated);
-                            store.tools().files().workspace_files().set(files);
                             Self::update_paths_after_rename(store, &from_rel, &to_rel, is_dir);
+                            if is_dir {
+                                self.prune_workspace_tree_prefix(window_id, &from_rel);
+                            }
+                            let changed =
+                                affected_dirs_for_paths(&[from_rel.as_str(), to_rel.as_str()]);
+                            self.invalidate_workspace_tree_dirs(
+                                window_id,
+                                cx,
+                                context,
+                                Some(changed),
+                                true,
+                            )?;
                             self.refresh_diff_with_ctx(window_id, cx, context)?;
                         }
                         if let Some(session) = self.windows.get(&window_id) {
@@ -266,7 +272,6 @@ impl LiliaDesktopApp {
             CodingMsg::WorkspaceDirDeleted {
                 project_id,
                 rel_path,
-                files,
                 result,
             } => {
                 let Some(session) = self.windows.get(&window_id) else {
@@ -277,13 +282,15 @@ impl LiliaDesktopApp {
                     Ok(()) => {
                         if store.shell().active_project_id().get_untracked() == project_id {
                             Self::clear_paths_under_deleted_dir(store, &rel_path);
-                            let truncated = files.len() >= MAX_WORKSPACE_FILE_ENTRIES;
-                            store
-                                .tools()
-                                .files()
-                                .workspace_files_truncated()
-                                .set(truncated);
-                            store.tools().files().workspace_files().set(files);
+                            self.prune_workspace_tree_prefix(window_id, &rel_path);
+                            let changed = affected_dirs_for_paths(&[rel_path.as_str()]);
+                            self.invalidate_workspace_tree_dirs(
+                                window_id,
+                                cx,
+                                context,
+                                Some(changed),
+                                true,
+                            )?;
                             self.refresh_diff_with_ctx(window_id, cx, context)?;
                         }
                         if let Some(session) = self.windows.get(&window_id) {
@@ -358,10 +365,17 @@ impl LiliaDesktopApp {
                 }
                 Ok(())
             }
-            CodingMsg::WorkspaceFilesLoaded { project_id, files } => {
+            CodingMsg::WorkspaceFilesLoaded {
+                generation,
+                project_id,
+                files,
+            } => {
                 let Some(session) = self.windows.get(&window_id) else {
                     return Ok(());
                 };
+                if generation != self.workspace_tree.generation {
+                    return Ok(());
+                }
                 let store = session.store;
                 if store.shell().active_project_id().get_untracked() == project_id {
                     let truncated = files.len() >= MAX_WORKSPACE_FILE_ENTRIES;
@@ -378,13 +392,40 @@ impl LiliaDesktopApp {
                             .workspace_files_truncated()
                             .set(truncated);
                     }
-                    if store.tools().files().workspace_files().get_untracked() != files {
+                    let changed = store
+                        .tools()
+                        .files()
+                        .workspace_files()
+                        .with(|cur| *cur != files);
+                    if changed {
                         store.tools().files().workspace_files().set(files);
                     }
                 }
                 cx.flush_reactive()?;
                 Ok(())
             }
+            CodingMsg::WorkspaceTreeDirsLoaded {
+                generation,
+                project_id,
+                dirs,
+            } => self.handle_workspace_tree_dirs_loaded(window_id, cx, generation, project_id, dirs),
+            CodingMsg::WorkspaceTreeFilterLoaded {
+                generation,
+                project_id,
+                query,
+                entries,
+                truncated,
+            } => self.handle_workspace_tree_filter_loaded(
+                window_id,
+                cx,
+                tree_controller::WorkspaceTreeFilterResult {
+                    generation,
+                    project_id,
+                    query,
+                    entries,
+                    truncated,
+                },
+            ),
             CodingMsg::WorkspaceFileAutoReloaded {
                 project_id,
                 rel_path,
@@ -647,7 +688,6 @@ impl LiliaDesktopApp {
             CodingMsg::WorkspaceFileCreated {
                 project_id,
                 rel_path,
-                files,
                 result,
             } => {
                 let Some(session) = self.windows.get(&window_id) else {
@@ -663,7 +703,14 @@ impl LiliaDesktopApp {
                             .set(String::new());
                         store.tools().files().new_file_form_open().set(false);
                         if store.shell().active_project_id().get_untracked() == project_id {
-                            store.tools().files().workspace_files().set(files);
+                            let changed = affected_dirs_for_paths(&[rel_path.as_str()]);
+                            self.invalidate_workspace_tree_dirs(
+                                window_id,
+                                cx,
+                                context,
+                                Some(changed),
+                                true,
+                            )?;
                             self.select_workspace_file_with_ctx(window_id, cx, context, &rel_path)?;
                             self.refresh_diff_with_ctx(window_id, cx, context)?;
                         }
@@ -686,7 +733,6 @@ impl LiliaDesktopApp {
             CodingMsg::WorkspaceFileDeleted {
                 project_id,
                 rel_path,
-                files,
                 result,
             } => {
                 let Some(session) = self.windows.get(&window_id) else {
@@ -697,7 +743,14 @@ impl LiliaDesktopApp {
                     Ok(()) => {
                         if store.shell().active_project_id().get_untracked() == project_id {
                             Self::remove_tab_from_open_files(store, &rel_path);
-                            store.tools().files().workspace_files().set(files);
+                            let changed = affected_dirs_for_paths(&[rel_path.as_str()]);
+                            self.invalidate_workspace_tree_dirs(
+                                window_id,
+                                cx,
+                                context,
+                                Some(changed),
+                                true,
+                            )?;
                             self.refresh_diff_with_ctx(window_id, cx, context)?;
                         }
                         if let Some(session) = self.windows.get(&window_id) {
@@ -1337,7 +1390,8 @@ impl LiliaDesktopApp {
                 Ok(())
             }
             CodingMsg::WorkspaceFilesWatchTriggered => {
-                self.refresh_workspace_files_with_ctx(window_id, cx, context)
+                self.workspace_tree.schedule_watch_flush();
+                Ok(())
             }
             CodingMsg::ExpandFullDiff => self.expand_full_diff_with_ctx(window_id, cx, context),
             CodingMsg::FullDiffLoaded {
@@ -1584,39 +1638,10 @@ impl LiliaDesktopApp {
                 Ok(())
             }
             CodingMsg::SetFilesTreeFilter(filter) => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    session
-                        .store
-                        .tools()
-                        .files()
-                        .files_tree_filter()
-                        .set(filter);
-                    cx.flush_reactive()?;
-                }
-                Ok(())
+                self.set_workspace_tree_filter(window_id, cx, context, filter)
             }
             CodingMsg::ToggleFilesExpandedDir(dir) => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    let mut dirs = session
-                        .store
-                        .tools()
-                        .files()
-                        .files_expanded_dirs()
-                        .get_untracked();
-                    if let Some(pos) = dirs.iter().position(|item| item == &dir) {
-                        dirs.remove(pos);
-                    } else {
-                        dirs.push(dir);
-                    }
-                    session
-                        .store
-                        .tools()
-                        .files()
-                        .files_expanded_dirs()
-                        .set(dirs);
-                    cx.flush_reactive()?;
-                }
-                Ok(())
+                self.toggle_workspace_tree_dir(window_id, cx, context, dir)
             }
             CodingMsg::SetFilesShowAllDiagnostics(show) => {
                 if let Some(session) = self.windows.get(&window_id) {
@@ -2124,59 +2149,4 @@ impl LiliaDesktopApp {
         )
     }
 
-    // === Wave 2 Multi-Tab, Conflict Detection, Image Preview, LSP & Git Extensions ===
-
-    pub(in crate::app) fn ensure_workspace_watcher(
-        &mut self,
-        root: &Path,
-        context: Option<&RuntimeProgramContext<DesktopMessage>>,
-    ) {
-        let Ok(canonical) = std::fs::canonicalize(root) else {
-            return;
-        };
-        if self
-            .timers
-            .workspace_watcher
-            .as_ref()
-            .is_some_and(|(watched, _)| watched == &canonical)
-        {
-            return;
-        }
-        self.timers.workspace_watcher = None;
-        let dirty = std::sync::Arc::clone(&self.timers.workspace_watch_dirty);
-        let ctx_opt = context.cloned();
-        use notify::Watcher as _;
-        let watcher_res = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            let Ok(event) = res else {
-                return;
-            };
-            let ignored = !event.paths.is_empty()
-                && event.paths.iter().all(|p| {
-                    p.components().any(|c| {
-                        let s = c.as_os_str().to_string_lossy();
-                        s == ".git" || s == "target" || s == "node_modules"
-                    })
-                });
-            if ignored {
-                return;
-            }
-            if matches!(
-                event.kind,
-                notify::EventKind::Create(_)
-                    | notify::EventKind::Modify(_)
-                    | notify::EventKind::Remove(_)
-            ) && !dirty.swap(true, std::sync::atomic::Ordering::AcqRel)
-                && let Some(ref dispatch_ctx) = ctx_opt
-            {
-                dispatch_ctx.dispatch(CodingMsg::WorkspaceFilesWatchTriggered.into());
-            }
-        });
-        if let Ok(mut watcher) = watcher_res
-            && watcher
-                .watch(&canonical, notify::RecursiveMode::Recursive)
-                .is_ok()
-        {
-            self.timers.workspace_watcher = Some((canonical, watcher));
-        }
-    }
 }

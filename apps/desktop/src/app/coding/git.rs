@@ -401,14 +401,7 @@ impl LiliaDesktopApp {
                             .into(),
                         );
                         if let Some(dir) = root.filter(|d| d.is_dir()) {
-                            let files = collect_workspace_files(&dir);
-                            dispatch_ctx.dispatch(
-                                CodingMsg::WorkspaceFilesLoaded {
-                                    project_id: project_id.as_str().to_owned(),
-                                    files,
-                                }
-                                .into(),
-                            );
+                            dispatch_ctx.dispatch(CodingMsg::RefreshWorkspaceFiles.into());
                             if let Some(rel_path) = open_clean_path
                                 && let Ok((content, truncated, readonly, language)) =
                                     read_workspace_file_payload(&dir, &rel_path)
@@ -468,7 +461,7 @@ impl LiliaDesktopApp {
             store.tools().git().new_branch_form_open().set(false);
         }
         self.sync_git_passive(store, project_id.as_str())?;
-        self.refresh_workspace_files_in_store(store)?;
+        self.invalidate_workspace_tree_dirs(window_id, cx, None, None, true)?;
         self.show_toast(store, "success", toast_msg);
         cx.flush_reactive()?;
         Ok(())
@@ -624,14 +617,8 @@ impl LiliaDesktopApp {
                             }
                             .into(),
                         );
-                        if let Some(dir) = root.filter(|d| d.is_dir()) {
-                            dispatch_ctx.dispatch(
-                                CodingMsg::WorkspaceFilesLoaded {
-                                    project_id: project_id.as_str().to_owned(),
-                                    files: collect_workspace_files(&dir),
-                                }
-                                .into(),
-                            );
+                        if root.is_some_and(|d| d.is_dir()) {
+                            dispatch_ctx.dispatch(CodingMsg::RefreshWorkspaceFiles.into());
                         }
                     }
                     Err(err) => {
@@ -653,7 +640,7 @@ impl LiliaDesktopApp {
         self.harness_read()
             .workspace_git_discard_file(&project_id, path)?;
         self.sync_git_passive(store, project_id.as_str())?;
-        self.refresh_workspace_files_in_store(store)?;
+        self.invalidate_workspace_tree_dirs(window_id, cx, None, None, true)?;
         self.show_toast(store, "info", format!("已放弃更改：{path}"));
         cx.flush_reactive()?;
         Ok(())

@@ -408,7 +408,7 @@ impl LiliaDesktopApp {
             next_task.as_deref(),
             Some(String::from("已打开项目")),
         )?;
-        self.refresh_workspace_files_in_store(store)?;
+        self.sync_workspace_tree_for_project(window_id, None, true)?;
         self.persist_workspace_layout_prefs(window_id);
         self.sync_breadcrumb(window_id, cx)?;
         self.show_toast(store, "success", "已打开项目");

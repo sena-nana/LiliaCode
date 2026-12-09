@@ -9,6 +9,7 @@ pub(in crate::app) use dock_and_theme::{
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use lilia_contracts::ProjectArchiveState;
@@ -1081,6 +1082,9 @@ impl LiliaDesktopApp {
                 && has_bound_workspace(project)
             {
                 if let Some(root) = project_workspace_root(project).filter(|dir| dir.is_dir()) {
+                    initial.tools.files.workspace_tree = Arc::new(
+                        super::coding::build_root_tree_snapshot_sync(&active_project_id, &root),
+                    );
                     initial.tools.files.workspace_files = collect_workspace_files(&root);
                 }
                 if let (Ok(snapshot), Ok(diff)) = (
@@ -1275,8 +1279,19 @@ impl LiliaDesktopApp {
         self.sync_browser_viewport(store, None);
         self.sync_remote(store)?;
         self.sync_git_with_projects(store, &projects, &active_project_id);
-        if project_switched || store.shell().active_tab().get_untracked() == WorkbenchTab::Files {
-            self.sync_workspace_files_with_projects(store, &projects, &active_project_id);
+        Self::sync_open_files_project_tabs(store, &active_project_id);
+        if project_switched {
+            let next_tree = projects
+                .iter()
+                .find(|project| project.id.as_str() == active_project_id)
+                .and_then(project_workspace_root)
+                .filter(|dir| dir.is_dir())
+                .map(|dir| super::coding::build_root_tree_snapshot_sync(&active_project_id, &dir))
+                .unwrap_or_else(|| crate::store::WorkspaceTreeSnapshot {
+                    project_id: active_project_id.clone(),
+                    ..Default::default()
+                });
+            store.tools().files().workspace_tree().set(Arc::new(next_tree));
         }
 
         Ok(())
@@ -2186,8 +2201,10 @@ impl LiliaDesktopApp {
             self.schedule_attachment_thumbnails(window_id, context, &attachments);
         }
         self.sync_browser_viewport(store, None);
-        if project_switched || store.shell().active_tab().get_untracked() == WorkbenchTab::Files {
-            self.refresh_workspace_files_with_ctx(window_id, cx, context)?;
+        if project_switched {
+            self.sync_workspace_tree_for_project(window_id, context, true)?;
+        } else if store.shell().active_tab().get_untracked() == WorkbenchTab::Files {
+            self.sync_workspace_tree_for_project(window_id, context, false)?;
         }
         if project_switched {
             self.refresh_diff_with_ctx(window_id, cx, context)?;

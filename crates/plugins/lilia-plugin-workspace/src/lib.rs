@@ -19,7 +19,7 @@ pub use sandbox::{
     WorkspaceEntry, WorkspaceEntryKind, WorkspaceError, WorkspaceFileReadResult,
     WorkspaceGlobResult, WorkspaceListResult, WorkspaceRenameResult, WorkspaceResolver,
     WorkspaceSandbox, WorkspaceSearchContextLine, WorkspaceSearchMatch, WorkspaceSearchOptions,
-    WorkspaceSearchResult, WorkspaceSkippedFile, WorkspaceWriteResult,
+    WorkspaceSearchResult, WorkspaceSkippedFile, WorkspaceTreeEntry, WorkspaceWriteResult,
 };
 pub use tools::{
     PLUGIN_ID, TOOLS_RUNNER_ID, WORKSPACE_TOOL_PROTOCOL, WorkspaceToolProtocol,

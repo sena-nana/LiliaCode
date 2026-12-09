@@ -1784,17 +1784,16 @@ impl LiliaDesktopApp {
                     .into_iter()
                     .map(|e| e.path),
             )
-            .chain(
-                store
-                    .tools()
-                    .files()
-                    .workspace_files()
-                    .get_untracked()
-                    .into_iter()
-                    .filter(|e| !e.is_dir)
-                    .map(|e| e.path),
-            )
-            .find(|p| !p.is_empty() && haystack.contains(p.as_str()));
+            .find(|p| !p.is_empty() && haystack.contains(p.as_str()))
+            .or_else(|| {
+                store.tools().files().workspace_files().with(|entries| {
+                    entries
+                        .iter()
+                        .filter(|e| !e.is_dir)
+                        .find(|e| !e.path.is_empty() && haystack.contains(e.path.as_str()))
+                        .map(|e| e.path.clone())
+                })
+            });
 
         match kind {
             StepKind::Read => {

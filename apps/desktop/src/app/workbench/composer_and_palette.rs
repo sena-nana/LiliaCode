@@ -899,34 +899,30 @@ impl LiliaDesktopApp {
             }
         }
 
-        let workspace_files = session
-            .store
-            .tools()
-            .files()
-            .workspace_files()
-            .get_untracked();
         let file_limit = if tokens.is_empty() { 6 } else { 16 };
-        let mut added_files = 0usize;
-        for entry in workspace_files {
-            if entry.is_dir {
-                continue;
+        session.store.tools().files().workspace_files().with(|workspace_files| {
+            let mut added_files = 0usize;
+            for entry in workspace_files {
+                if entry.is_dir {
+                    continue;
+                }
+                let haystack = format!("文件 file {}", entry.path);
+                if !matches_query(&haystack) {
+                    continue;
+                }
+                items.push(
+                    nana_ui::runtime::CommandPaletteItem::new(
+                        ActionId::new(format!("jump.file:{}", entry.path)),
+                        entry.path.clone(),
+                    )
+                    .category("文件"),
+                );
+                added_files += 1;
+                if added_files >= file_limit {
+                    break;
+                }
             }
-            let haystack = format!("文件 file {}", entry.path);
-            if !matches_query(&haystack) {
-                continue;
-            }
-            items.push(
-                nana_ui::runtime::CommandPaletteItem::new(
-                    ActionId::new(format!("jump.file:{}", entry.path)),
-                    entry.path,
-                )
-                .category("文件"),
-            );
-            added_files += 1;
-            if added_files >= file_limit {
-                break;
-            }
-        }
+        });
 
         items
     }
@@ -936,6 +932,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
     ) -> Result<bool, DesktopError> {
+        let _ = self.ensure_flat_workspace_index_fresh(window_id, None);
         let items = self.build_command_palette_items(window_id, cx, "");
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(false);

@@ -454,7 +454,6 @@ pub enum CodingMsg {
     WorkspaceDirCreated {
         project_id: String,
         rel_path: String,
-        files: Vec<crate::store::WorkspaceFileEntryRow>,
         result: Result<(), String>,
     },
     StartRenameWorkspacePath(String),
@@ -465,13 +464,11 @@ pub enum CodingMsg {
         from_rel: String,
         to_rel: String,
         is_dir: bool,
-        files: Vec<crate::store::WorkspaceFileEntryRow>,
         result: Result<(), String>,
     },
     WorkspaceDirDeleted {
         project_id: String,
         rel_path: String,
-        files: Vec<crate::store::WorkspaceFileEntryRow>,
         result: Result<(), String>,
     },
     LoadUntrackedDiffPreview(String),
@@ -514,8 +511,21 @@ pub enum CodingMsg {
     AbortSubagent(String),
     ToggleSubagentTranscript(String),
     WorkspaceFilesLoaded {
+        generation: u64,
         project_id: String,
         files: Vec<crate::store::WorkspaceFileEntryRow>,
+    },
+    WorkspaceTreeDirsLoaded {
+        generation: u64,
+        project_id: String,
+        dirs: Vec<(String, Vec<crate::store::WorkspaceFileEntryRow>)>,
+    },
+    WorkspaceTreeFilterLoaded {
+        generation: u64,
+        project_id: String,
+        query: String,
+        entries: Vec<crate::store::WorkspaceFileEntryRow>,
+        truncated: bool,
     },
     WorkspaceFileLoaded {
         project_id: String,
@@ -538,13 +548,11 @@ pub enum CodingMsg {
     WorkspaceFileCreated {
         project_id: String,
         rel_path: String,
-        files: Vec<crate::store::WorkspaceFileEntryRow>,
         result: Result<(), String>,
     },
     WorkspaceFileDeleted {
         project_id: String,
         rel_path: String,
-        files: Vec<crate::store::WorkspaceFileEntryRow>,
         result: Result<(), String>,
     },
     GitStateRefreshed {

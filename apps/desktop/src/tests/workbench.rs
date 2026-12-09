@@ -5506,15 +5506,41 @@ fn stage_a_files_find_replace_bar_search_and_replace() {
             .shell()
             .active_project_id()
             .set(String::from("proj-demo"));
-        session.store.tools().files().workspace_files().set(vec![
-            crate::store::WorkspaceFileEntryRow {
-                path: String::from("src/lib.rs"),
-                name: String::from("lib.rs"),
-                parent_path: String::from("src"),
-                is_dir: false,
-                depth: 1,
-            },
-        ]);
+        let lib_row = crate::store::WorkspaceFileEntryRow {
+            path: String::from("src/lib.rs"),
+            name: String::from("lib.rs"),
+            parent_path: String::from("src"),
+            is_dir: false,
+            depth: 1,
+        };
+        let mut tree = crate::store::WorkspaceTreeSnapshot {
+            project_id: String::from("proj-demo"),
+            ..Default::default()
+        };
+        tree.dir_children.insert(
+            String::new(),
+            std::sync::Arc::from(vec![crate::store::WorkspaceFileEntryRow {
+                path: String::from("src"),
+                name: String::from("src"),
+                parent_path: String::new(),
+                is_dir: true,
+                depth: 0,
+            }]),
+        );
+        tree.dir_children
+            .insert(String::from("src"), std::sync::Arc::from(vec![lib_row.clone()]));
+        session
+            .store
+            .tools()
+            .files()
+            .workspace_tree()
+            .set(std::sync::Arc::new(tree));
+        session
+            .store
+            .tools()
+            .files()
+            .workspace_files()
+            .set(vec![lib_row]);
         session
             .store
             .tools()
@@ -12989,6 +13015,7 @@ fn sidebar_footer_settings_row_is_vertically_centered_between_divider_and_bottom
         );
     }
 }
+
 #[test]
 fn footer_menus_have_no_hints_and_model_reasoning_slider_works() {
     use nana_ui::NanaTextShaper;
@@ -13194,5 +13221,234 @@ fn footer_menus_have_no_hints_and_model_reasoning_slider_works() {
             }),
         );
         document.flush(viewport, &mut shaper).expect("layout");
+    }
+}
+
+#[test]
+fn whole_app_workspace_tree_lazy_dir_expand_and_filter() {
+    use crate::store::WorkbenchTab;
+    use crate::{CodingMsg, DesktopMessage};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    std::fs::write(workspace.path().join("README.md"), "# Lazy Tree\n").expect("write README.md");
+    std::fs::create_dir_all(workspace.path().join("empty_dir")).expect("create empty_dir");
+    std::fs::create_dir_all(workspace.path().join("src").join("nested"))
+        .expect("create src/nested");
+    std::fs::write(workspace.path().join("src").join("lib.rs"), "pub fn ok() {}\n")
+        .expect("write src/lib.rs");
+    std::fs::write(
+        workspace.path().join("src").join("nested").join("deep.rs"),
+        "pub fn deep() {}\n",
+    )
+    .expect("write src/nested/deep.rs");
+    std::fs::write(workspace.path().join(".gitignore"), "ignored_dir/\n")
+        .expect("write .gitignore");
+    std::fs::create_dir_all(workspace.path().join("ignored_dir")).expect("create ignored_dir");
+    std::fs::write(
+        workspace.path().join("ignored_dir").join("secret.txt"),
+        "secret\n",
+    )
+    .expect("write ignored_dir/secret.txt");
+
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(1199).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1440.0, 900.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    app.set_viewport_size(1440.0, 900.0);
+    app.open_project_folder(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &workspace.path().to_string_lossy(),
+    )
+    .expect("open project");
+    app.open_activity_detail(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        WorkbenchTab::Files,
+        None,
+    )
+    .expect("open files tab");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let snap = session
+            .store
+            .tools()
+            .files()
+            .workspace_tree()
+            .get_untracked();
+        let root_entries = snap
+            .dir_children
+            .get("")
+            .expect("root directory should be loaded lazily");
+        assert!(root_entries.iter().any(|e| e.path == "README.md" && !e.is_dir));
+        assert!(root_entries.iter().any(|e| e.path == "empty_dir" && e.is_dir));
+        assert!(root_entries.iter().any(|e| e.path == "src" && e.is_dir));
+        assert!(
+            !root_entries.iter().any(|e| e.path == "ignored_dir"),
+            "gitignored dir must be excluded from root entries: {root_entries:?}"
+        );
+        assert!(
+            !snap.dir_children.contains_key("src"),
+            "collapsed subdir src must not be eagerly loaded"
+        );
+        assert!(
+            !snap.dir_children.contains_key("src/nested"),
+            "collapsed nested subdir must not be eagerly loaded"
+        );
+    }
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::ToggleFilesExpandedDir(String::from("src"))),
+    )
+    .expect("expand src");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let snap = session
+            .store
+            .tools()
+            .files()
+            .workspace_tree()
+            .get_untracked();
+        let src_entries = snap
+            .dir_children
+            .get("src")
+            .expect("expanded src should be loaded");
+        assert!(src_entries.iter().any(|e| e.path == "src/lib.rs" && !e.is_dir));
+        assert!(src_entries.iter().any(|e| e.path == "src/nested" && e.is_dir));
+        assert!(
+            !snap.dir_children.contains_key("src/nested"),
+            "collapsed grandchild src/nested must remain unloaded"
+        );
+    }
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::ToggleFilesExpandedDir(String::from(
+            "src/nested",
+        ))),
+    )
+    .expect("expand src/nested");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let snap = session
+            .store
+            .tools()
+            .files()
+            .workspace_tree()
+            .get_untracked();
+        let nested_entries = snap
+            .dir_children
+            .get("src/nested")
+            .expect("expanded src/nested should be loaded");
+        assert!(
+            nested_entries
+                .iter()
+                .any(|e| e.path == "src/nested/deep.rs" && !e.is_dir)
+        );
+    }
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::SetFilesTreeFilter(String::from("deep"))),
+    )
+    .expect("set filter");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let snap = session
+            .store
+            .tools()
+            .files()
+            .workspace_tree()
+            .get_untracked();
+        assert_eq!(snap.filter_query, "deep");
+        assert!(
+            snap.filter_entries
+                .iter()
+                .any(|e| e.path == "src/nested/deep.rs")
+        );
+        assert!(
+            !snap
+                .filter_entries
+                .iter()
+                .any(|e| e.path == "ignored_dir/secret.txt")
+        );
+    }
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::SetFilesTreeFilter(String::new())),
+    )
+    .expect("clear filter");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let snap = session
+            .store
+            .tools()
+            .files()
+            .workspace_tree()
+            .get_untracked();
+        assert!(snap.filter_query.is_empty());
+        assert!(snap.filter_entries.is_empty());
+    }
+
+    app.delete_workspace_dir(WindowId::PRIMARY, document.context_mut(), "src/nested")
+        .expect("delete expanded dir src/nested");
+    document.flush(viewport, &mut shaper).expect("layout flush");
+
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let snap = session
+            .store
+            .tools()
+            .files()
+            .workspace_tree()
+            .get_untracked();
+        let expanded = session
+            .store
+            .tools()
+            .files()
+            .files_expanded_dirs()
+            .get_untracked();
+        assert!(
+            !snap.dir_children.contains_key("src/nested"),
+            "deleted subdir cache key must be pruned"
+        );
+        assert!(
+            !expanded.iter().any(|dir| dir == "src/nested"),
+            "deleted subdir must be removed from expanded dirs"
+        );
+        let src_entries = snap
+            .dir_children
+            .get("src")
+            .expect("parent dir src should remain cached and refreshed");
+        assert!(
+            !src_entries.iter().any(|e| e.path == "src/nested"),
+            "parent dir src must no longer list deleted src/nested"
+        );
     }
 }

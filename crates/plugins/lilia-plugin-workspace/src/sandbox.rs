@@ -1,10 +1,13 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -199,6 +202,16 @@ pub struct WorkspaceListResult {
     pub path: String,
     pub entries: Vec<WorkspaceEntry>,
     pub truncated: bool,
+}
+
+/// Tree-oriented directory or file entry used by lazy explorer loading and workspace filtering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceTreeEntry {
+    pub path: String,
+    pub name: String,
+    pub parent_path: String,
+    pub is_dir: bool,
+    pub depth: usize,
 }
 
 /// Context line attached to a [`WorkspaceSearchMatch`].
@@ -747,15 +760,21 @@ impl WorkspaceSandbox {
         if start.is_file() {
             files.push(start.clone());
         } else if start.is_dir() {
-            let mut visited_dirs = std::collections::BTreeSet::new();
+            let mut visited_dirs = BTreeSet::new();
             visited_dirs.insert(start.clone());
-            let mut ignore_rules = self.load_ancestor_gitignore_rules(&start);
+            let mut ignore_stack = self.load_ancestor_gitignore_stack(&start, false);
+            let mut ignored_truncated = false;
             self.collect_searchable_files(
                 &start,
+                if start_rel == "." { "" } else { &start_rel },
+                0,
+                None,
+                None,
                 &mut visited_dirs,
-                &mut ignore_rules,
+                &mut ignore_stack,
                 allowed_ignored_dir,
                 &mut files,
+                &mut ignored_truncated,
             )?;
             files.sort();
         } else {
@@ -797,19 +816,227 @@ impl WorkspaceSandbox {
     /// Collects all non-gitignored, non-default-ignored regular files inside the workspace sandbox
     /// in deterministic lexicographical order.
     pub fn collect_workspace_files(&self) -> Result<Vec<PathBuf>, WorkspaceError> {
-        let mut visited_dirs = std::collections::BTreeSet::new();
+        let mut visited_dirs = BTreeSet::new();
         visited_dirs.insert(self.canonical_root.clone());
-        let mut ignore_rules = self.load_ancestor_gitignore_rules(&self.canonical_root);
+        let mut ignore_stack = Vec::new();
         let mut files = Vec::new();
+        let mut truncated = false;
         self.collect_searchable_files(
             &self.canonical_root,
+            "",
+            0,
+            None,
+            None,
             &mut visited_dirs,
-            &mut ignore_rules,
+            &mut ignore_stack,
             None,
             &mut files,
+            &mut truncated,
         )?;
         files.sort();
         Ok(files)
+    }
+
+    /// Collects non-gitignored, non-default-ignored regular files bounded by `max_files` and `max_depth`.
+    pub fn collect_workspace_files_bounded(
+        &self,
+        max_files: usize,
+        max_depth: usize,
+    ) -> Result<(Vec<PathBuf>, bool), WorkspaceError> {
+        let mut visited_dirs = BTreeSet::new();
+        visited_dirs.insert(self.canonical_root.clone());
+        let mut ignore_stack = Vec::new();
+        let mut files = Vec::with_capacity(max_files.min(512));
+        let mut truncated = false;
+        self.collect_searchable_files(
+            &self.canonical_root,
+            "",
+            0,
+            Some(max_depth),
+            Some(max_files),
+            &mut visited_dirs,
+            &mut ignore_stack,
+            None,
+            &mut files,
+            &mut truncated,
+        )?;
+        files.sort();
+        Ok((files, truncated))
+    }
+
+    /// Lists a single directory level inside the sandbox for lazy explorer trees.
+    ///
+    /// Preserves empty directories while filtering default noise directories, escaping symlinks,
+    /// and `.gitignore` rules inherited from ancestor directories.
+    pub fn list_workspace_dir(&self, rel_dir: &str) -> Result<Vec<WorkspaceTreeEntry>, WorkspaceError> {
+        let target = if rel_dir.trim().is_empty() { "." } else { rel_dir.trim() };
+        let resolved = self.resolve_existing(target)?;
+        if !resolved.is_dir() {
+            return Err(WorkspaceError::NotADirectory {
+                path: target.to_owned(),
+            });
+        }
+        let parent_rel = self.relative_path(&resolved)?;
+        let parent_path = if parent_rel == "." {
+            String::new()
+        } else {
+            parent_rel
+        };
+        let depth = if parent_path.is_empty() {
+            0
+        } else {
+            parent_path.split('/').count()
+        };
+        let ignore_stack = self.load_ancestor_gitignore_stack(&resolved, true);
+        let mut entries = Vec::new();
+
+        for dir_entry in fs::read_dir(&resolved)? {
+            let dir_entry = dir_entry?;
+            let file_type = dir_entry.file_type()?;
+            let name = dir_entry.file_name().to_string_lossy().into_owned();
+            let entry_path = dir_entry.path();
+            let is_dir = if file_type.is_symlink() {
+                let Ok(target_canon) = fs::canonicalize(&entry_path) else {
+                    continue;
+                };
+                if !is_within_root(&target_canon, &self.canonical_root) {
+                    continue;
+                }
+                if target_canon.is_dir() {
+                    true
+                } else if target_canon.is_file() {
+                    false
+                } else {
+                    continue;
+                }
+            } else if file_type.is_dir() {
+                true
+            } else if file_type.is_file() {
+                false
+            } else {
+                continue;
+            };
+            if is_dir && DEFAULT_IGNORED_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            if is_path_gitignored(&ignore_stack, &entry_path, is_dir) {
+                continue;
+            }
+            let path = if parent_path.is_empty() {
+                name.clone()
+            } else {
+                format!("{parent_path}/{name}")
+            };
+            entries.push(WorkspaceTreeEntry {
+                path,
+                name,
+                parent_path: parent_path.clone(),
+                is_dir,
+                depth,
+            });
+        }
+
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(entries)
+    }
+
+    /// Searches workspace file and directory names/paths for `query`, returning matched entries
+    /// together with their ancestor directories up to `max_matches` hits.
+    pub fn filter_workspace_entries(
+        &self,
+        query: &str,
+        max_matches: usize,
+        max_depth: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Vec<WorkspaceTreeEntry>, bool), WorkspaceError> {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() || max_matches == 0 {
+            return Ok((Vec::new(), false));
+        }
+
+        let mut visited_dirs = BTreeSet::new();
+        visited_dirs.insert(self.canonical_root.clone());
+        let mut ignore_stack = Vec::new();
+        let mut matched = Vec::new();
+        let mut truncated = false;
+
+        self.collect_filtered_entries(
+            &self.canonical_root,
+            "",
+            0,
+            max_depth,
+            max_matches,
+            &needle,
+            cancel,
+            &mut visited_dirs,
+            &mut ignore_stack,
+            &mut matched,
+            &mut truncated,
+        )?;
+
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Ok((Vec::new(), false));
+        }
+
+        let mut children_map: BTreeMap<String, Vec<(bool, String, String)>> = BTreeMap::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (rel_path, is_dir) in matched {
+            let segments: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+            let mut parent = String::new();
+            for (idx, seg) in segments.iter().enumerate() {
+                let seg_is_dir = idx + 1 < segments.len() || is_dir;
+                let full_path = if parent.is_empty() {
+                    (*seg).to_owned()
+                } else {
+                    format!("{parent}/{seg}")
+                };
+                if seen.insert(full_path.clone()) {
+                    children_map.entry(parent.clone()).or_default().push((
+                        seg_is_dir,
+                        (*seg).to_owned(),
+                        full_path.clone(),
+                    ));
+                }
+                parent = full_path;
+            }
+        }
+
+        fn emit_sorted_filtered_tree(
+            parent: &str,
+            depth: usize,
+            children_map: &mut BTreeMap<String, Vec<(bool, String, String)>>,
+            out: &mut Vec<WorkspaceTreeEntry>,
+        ) {
+            let Some(mut children) = children_map.remove(parent) else {
+                return;
+            };
+            children.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            for (is_dir, name, rel_path) in children {
+                out.push(WorkspaceTreeEntry {
+                    path: rel_path.clone(),
+                    name,
+                    parent_path: parent.to_owned(),
+                    is_dir,
+                    depth,
+                });
+                if is_dir {
+                    emit_sorted_filtered_tree(&rel_path, depth + 1, children_map, out);
+                }
+            }
+        }
+
+        let mut entries = Vec::new();
+        emit_sorted_filtered_tree("", 0, &mut children_map, &mut entries);
+        Ok((entries, truncated))
     }
 
     /// Lists direct children of a directory inside the sandbox in deterministic order.
@@ -965,7 +1192,7 @@ impl WorkspaceSandbox {
             ));
         }
         let compiled_regex = if use_regex {
-            Some(SimpleRegex::compile(query, case_sensitive)?)
+            Some(compile_workspace_regex(query, case_sensitive)?)
         } else {
             None
         };
@@ -1000,15 +1227,21 @@ impl WorkspaceSandbox {
         if start.is_file() {
             files.push(start);
         } else if start.is_dir() {
-            let mut visited_dirs = std::collections::BTreeSet::new();
+            let mut visited_dirs = BTreeSet::new();
             visited_dirs.insert(start.clone());
-            let mut ignore_rules = self.load_ancestor_gitignore_rules(&start);
+            let mut ignore_stack = self.load_ancestor_gitignore_stack(&start, false);
+            let mut ignored_truncated = false;
             self.collect_searchable_files(
                 &start,
+                if start_rel == "." { "" } else { &start_rel },
+                0,
+                None,
+                None,
                 &mut visited_dirs,
-                &mut ignore_rules,
+                &mut ignore_stack,
                 None,
                 &mut files,
+                &mut ignored_truncated,
             )?;
             files.sort();
         } else {
@@ -1079,7 +1312,7 @@ impl WorkspaceSandbox {
             let lines: Vec<&str> = text.lines().collect();
             for (line_idx, line_text) in lines.iter().enumerate() {
                 let col = if let Some(re) = &compiled_regex {
-                    re.find_byte_start(line_text).map(|byte_idx| byte_idx + 1)
+                    re.find(line_text).map(|m| m.start() + 1)
                 } else if case_sensitive {
                     line_text.find(&needle).map(|byte_idx| byte_idx + 1)
                 } else {
@@ -1561,9 +1794,16 @@ impl WorkspaceSandbox {
         Ok(entry)
     }
 
-    fn load_ancestor_gitignore_rules(&self, start_dir: &Path) -> Vec<GitIgnoreRule> {
+    fn load_ancestor_gitignore_stack(&self, start_dir: &Path, include_self: bool) -> Vec<Gitignore> {
         let mut dirs = Vec::new();
-        let mut cur = start_dir.parent();
+        if include_self && is_within_root(start_dir, &self.canonical_root) {
+            dirs.push(start_dir.to_path_buf());
+        }
+        let mut cur = if start_dir == self.canonical_root {
+            None
+        } else {
+            start_dir.parent()
+        };
         while let Some(parent) = cur {
             if !is_within_root(parent, &self.canonical_root) {
                 break;
@@ -1575,35 +1815,33 @@ impl WorkspaceSandbox {
             cur = parent.parent();
         }
         dirs.reverse();
-        let mut rules = Vec::new();
-        for dir in dirs {
-            let base_rel = self.relative_path(&dir).unwrap_or_default();
-            let base_rel = if base_rel == "." {
-                String::new()
-            } else {
-                base_rel
-            };
-            rules.extend(parse_gitignore_in_dir(&dir, &base_rel));
-        }
-        rules
+        dirs.into_iter()
+            .filter_map(|dir| load_gitignore_in_dir(&dir))
+            .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_searchable_files(
         &self,
         dir: &Path,
-        visited_dirs: &mut std::collections::BTreeSet<PathBuf>,
-        ignore_rules: &mut Vec<GitIgnoreRule>,
+        base_rel: &str,
+        depth: usize,
+        max_depth: Option<usize>,
+        max_files: Option<usize>,
+        visited_dirs: &mut BTreeSet<PathBuf>,
+        ignore_stack: &mut Vec<Gitignore>,
         allowed_ignored_dir: Option<&str>,
         out: &mut Vec<PathBuf>,
+        truncated: &mut bool,
     ) -> Result<(), WorkspaceError> {
-        let dir_rel = self.relative_path(dir).unwrap_or_default();
-        let base_rel = if dir_rel == "." {
-            String::new()
-        } else {
-            dir_rel
-        };
-        let prev_rule_len = ignore_rules.len();
-        ignore_rules.extend(parse_gitignore_in_dir(dir, &base_rel));
+        if max_files.is_some_and(|limit| out.len() >= limit) {
+            *truncated = true;
+            return Ok(());
+        }
+        let prev_stack_len = ignore_stack.len();
+        if let Some(gi) = load_gitignore_in_dir(dir) {
+            ignore_stack.push(gi);
+        }
 
         let mut entries = Vec::new();
         for entry in fs::read_dir(dir)? {
@@ -1612,6 +1850,10 @@ impl WorkspaceSandbox {
         entries.sort_by_key(|entry| entry.file_name());
 
         for entry in entries {
+            if max_files.is_some_and(|limit| out.len() >= limit) {
+                *truncated = true;
+                break;
+            }
             let file_name = entry.file_name();
             let file_name_str = file_name.to_string_lossy();
             let entry_path = entry.path();
@@ -1624,7 +1866,7 @@ impl WorkspaceSandbox {
                 continue;
             }
             let entry_rel = join_rel_child(
-                if base_rel.is_empty() { "." } else { &base_rel },
+                if base_rel.is_empty() { "." } else { base_rel },
                 &file_name_str,
             );
             if file_type.is_symlink() {
@@ -1641,46 +1883,204 @@ impl WorkspaceSandbox {
                 {
                     continue;
                 }
-                if is_gitignored(ignore_rules, &entry_rel, &file_name_str, target_is_dir) {
+                if is_path_gitignored(ignore_stack, &entry_path, target_is_dir) {
                     continue;
                 }
                 if target_is_dir {
-                    if visited_dirs.insert(target_canon.clone()) {
+                    if max_depth.is_none_or(|md| depth < md)
+                        && visited_dirs.insert(target_canon.clone())
+                    {
                         self.collect_searchable_files(
                             &target_canon,
+                            &entry_rel,
+                            depth + 1,
+                            max_depth,
+                            max_files,
                             visited_dirs,
-                            ignore_rules,
+                            ignore_stack,
                             None,
                             out,
+                            truncated,
                         )?;
                     }
                 } else if target_canon.is_file() {
+                    if max_files.is_some_and(|limit| out.len() >= limit) {
+                        *truncated = true;
+                        break;
+                    }
                     out.push(target_canon);
                 }
             } else if is_dir_entry {
-                if is_gitignored(ignore_rules, &entry_rel, &file_name_str, true) {
+                if is_path_gitignored(ignore_stack, &entry_path, true) {
                     continue;
                 }
-                let canon_dir = fs::canonicalize(&entry_path)?;
-                if is_within_root(&canon_dir, &self.canonical_root)
-                    && visited_dirs.insert(canon_dir.clone())
-                {
+                if max_depth.is_none_or(|md| depth < md) && visited_dirs.insert(entry_path.clone()) {
                     self.collect_searchable_files(
-                        &canon_dir,
+                        &entry_path,
+                        &entry_rel,
+                        depth + 1,
+                        max_depth,
+                        max_files,
                         visited_dirs,
-                        ignore_rules,
+                        ignore_stack,
                         None,
                         out,
+                        truncated,
                     )?;
                 }
             } else if file_type.is_file() {
-                if is_gitignored(ignore_rules, &entry_rel, &file_name_str, false) {
+                if is_path_gitignored(ignore_stack, &entry_path, false) {
                     continue;
+                }
+                if max_files.is_some_and(|limit| out.len() >= limit) {
+                    *truncated = true;
+                    break;
                 }
                 out.push(entry_path);
             }
         }
-        ignore_rules.truncate(prev_rule_len);
+        ignore_stack.truncate(prev_stack_len);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_filtered_entries(
+        &self,
+        dir: &Path,
+        base_rel: &str,
+        depth: usize,
+        max_depth: usize,
+        max_matches: usize,
+        needle: &str,
+        cancel: Option<&AtomicBool>,
+        visited_dirs: &mut BTreeSet<PathBuf>,
+        ignore_stack: &mut Vec<Gitignore>,
+        matched: &mut Vec<(String, bool)>,
+        truncated: &mut bool,
+    ) -> Result<(), WorkspaceError> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Ok(());
+        }
+        if matched.len() >= max_matches {
+            *truncated = true;
+            return Ok(());
+        }
+        let prev_stack_len = ignore_stack.len();
+        if let Some(gi) = load_gitignore_in_dir(dir) {
+            ignore_stack.push(gi);
+        }
+
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            entries.push(entry?);
+        }
+        entries.sort_by_key(|entry| entry.file_name());
+
+        for entry in entries {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                break;
+            }
+            if matched.len() >= max_matches {
+                *truncated = true;
+                break;
+            }
+            let file_name = entry.file_name();
+            let file_name_str = file_name.to_string_lossy();
+            let entry_path = entry.path();
+            let file_type = entry.file_type()?;
+            let entry_rel = join_rel_child(
+                if base_rel.is_empty() { "." } else { base_rel },
+                &file_name_str,
+            );
+
+            if file_type.is_symlink() {
+                let Ok(target_canon) = fs::canonicalize(&entry_path) else {
+                    continue;
+                };
+                if !is_within_root(&target_canon, &self.canonical_root) {
+                    continue;
+                }
+                let is_dir = target_canon.is_dir();
+                if !is_dir && !target_canon.is_file() {
+                    continue;
+                }
+                if is_dir && DEFAULT_IGNORED_DIRS.contains(&file_name_str.as_ref()) {
+                    continue;
+                }
+                if is_path_gitignored(ignore_stack, &entry_path, is_dir) {
+                    continue;
+                }
+                if file_name_str.to_ascii_lowercase().contains(needle)
+                    || entry_rel.to_ascii_lowercase().contains(needle)
+                {
+                    matched.push((entry_rel.clone(), is_dir));
+                    if matched.len() >= max_matches {
+                        *truncated = true;
+                        break;
+                    }
+                }
+                if is_dir && depth < max_depth && visited_dirs.insert(target_canon.clone()) {
+                    self.collect_filtered_entries(
+                        &target_canon,
+                        &entry_rel,
+                        depth + 1,
+                        max_depth,
+                        max_matches,
+                        needle,
+                        cancel,
+                        visited_dirs,
+                        ignore_stack,
+                        matched,
+                        truncated,
+                    )?;
+                }
+            } else if file_type.is_dir() {
+                if DEFAULT_IGNORED_DIRS.contains(&file_name_str.as_ref()) {
+                    continue;
+                }
+                if is_path_gitignored(ignore_stack, &entry_path, true) {
+                    continue;
+                }
+                if file_name_str.to_ascii_lowercase().contains(needle)
+                    || entry_rel.to_ascii_lowercase().contains(needle)
+                {
+                    matched.push((entry_rel.clone(), true));
+                    if matched.len() >= max_matches {
+                        *truncated = true;
+                        break;
+                    }
+                }
+                if depth < max_depth && visited_dirs.insert(entry_path.clone()) {
+                    self.collect_filtered_entries(
+                        &entry_path,
+                        &entry_rel,
+                        depth + 1,
+                        max_depth,
+                        max_matches,
+                        needle,
+                        cancel,
+                        visited_dirs,
+                        ignore_stack,
+                        matched,
+                        truncated,
+                    )?;
+                }
+            } else if file_type.is_file() {
+                if is_path_gitignored(ignore_stack, &entry_path, false) {
+                    continue;
+                }
+                if file_name_str.to_ascii_lowercase().contains(needle)
+                    || entry_rel.to_ascii_lowercase().contains(needle)
+                {
+                    matched.push((entry_rel, false));
+                    if matched.len() >= max_matches {
+                        *truncated = true;
+                        break;
+                    }
+                }
+            }
+        }
+        ignore_stack.truncate(prev_stack_len);
         Ok(())
     }
 
@@ -1951,86 +2351,35 @@ fn create_unique_temp_file(dir: &Path) -> std::io::Result<(PathBuf, File)> {
     ))
 }
 
-#[derive(Clone, Debug)]
-struct GitIgnoreRule {
-    base_rel: String,
-    negated: bool,
-    dir_only: bool,
-    anchored: bool,
-    regex: SimpleRegex,
-}
-
-fn parse_gitignore_in_dir(dir: &Path, base_rel: &str) -> Vec<GitIgnoreRule> {
+fn load_gitignore_in_dir(dir: &Path) -> Option<Gitignore> {
     let gitignore_path = dir.join(".gitignore");
-    let Ok(content) = fs::read_to_string(&gitignore_path) else {
-        return Vec::new();
-    };
-    let mut rules = Vec::new();
-    for raw_line in content.lines() {
-        let line = raw_line.trim_end_matches('\r').trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (negated, rest) = match line.strip_prefix('!') {
-            Some(stripped) => (true, stripped),
-            None => (false, line),
-        };
-        if rest.is_empty() {
-            continue;
-        }
-        let (dir_only, rest) = match rest.strip_suffix('/') {
-            Some(stripped) => (true, stripped),
-            None => (false, rest),
-        };
-        if rest.is_empty() {
-            continue;
-        }
-        let (anchored, pat) = match rest.strip_prefix('/') {
-            Some(stripped) => (true, stripped),
-            None => (rest.contains('/'), rest),
-        };
-        if pat.is_empty() {
-            continue;
-        }
-        if let Ok(regex) = compile_glob_regex(pat) {
-            rules.push(GitIgnoreRule {
-                base_rel: base_rel.to_owned(),
-                negated,
-                dir_only,
-                anchored,
-                regex,
-            });
-        }
+    if !gitignore_path.is_file() {
+        return None;
     }
-    rules
+    let mut builder = GitignoreBuilder::new(dir);
+    let _ = builder.add(gitignore_path);
+    builder.build().ok()
 }
 
-fn is_gitignored(rules: &[GitIgnoreRule], rel_path: &str, file_name: &str, is_dir: bool) -> bool {
+fn is_path_gitignored(stack: &[Gitignore], abs_path: &Path, is_dir: bool) -> bool {
     let mut ignored = false;
-    for rule in rules {
-        if rule.dir_only && !is_dir {
-            continue;
-        }
-        let sub_rel = if rule.base_rel.is_empty() {
-            rel_path
-        } else if let Some(rest) = rel_path
-            .strip_prefix(&rule.base_rel)
-            .and_then(|s| s.strip_prefix('/'))
-        {
-            rest
-        } else {
-            continue;
-        };
-        let matched = if rule.anchored {
-            rule.regex.is_match(sub_rel)
-        } else {
-            rule.regex.is_match(file_name) || rule.regex.is_match(sub_rel)
-        };
-        if matched {
-            ignored = !rule.negated;
+    for gi in stack {
+        match gi.matched(abs_path, is_dir) {
+            ignore::Match::Ignore(_) => ignored = true,
+            ignore::Match::Whitelist(_) => ignored = false,
+            ignore::Match::None => {}
         }
     }
     ignored
+}
+
+fn compile_workspace_regex(pattern: &str, case_sensitive: bool) -> Result<Regex, WorkspaceError> {
+    RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .size_limit(2 * 1024 * 1024)
+        .nest_limit(64)
+        .build()
+        .map_err(|err| WorkspaceError::InvalidInput(format!("invalid regex `{pattern}`: {err}")))
 }
 
 fn escape_regex_char(out: &mut String, ch: char) {
@@ -2043,7 +2392,7 @@ fn escape_regex_char(out: &mut String, ch: char) {
     out.push(ch);
 }
 
-fn compile_glob_regex(pattern: &str) -> Result<SimpleRegex, WorkspaceError> {
+fn compile_glob_regex(pattern: &str) -> Result<Regex, WorkspaceError> {
     let mut out = String::from("^");
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0;
@@ -2135,603 +2484,157 @@ fn compile_glob_regex(pattern: &str) -> Result<SimpleRegex, WorkspaceError> {
         }
     }
     out.push('$');
-    SimpleRegex::compile(&out, true)
-}
-
-#[derive(Clone, Debug)]
-enum RegexInst {
-    Char(CharMatcher),
-    StartAnchor,
-    EndAnchor,
-    WordBoundary(bool),
-    Split(usize, usize),
-    Jump(usize),
-    Match,
-}
-
-#[derive(Clone, Debug)]
-enum CharMatcher {
-    Any,
-    Literal(char),
-    Digit(bool),
-    Word(bool),
-    Space(bool),
-    Class {
-        negated: bool,
-        ranges: Vec<(char, char)>,
-        extras: Vec<CharMatcher>,
-    },
-}
-
-impl CharMatcher {
-    fn matches(&self, ch: char, case_sensitive: bool) -> bool {
-        match self {
-            Self::Any => ch != '\n',
-            Self::Literal(expected) => {
-                if case_sensitive {
-                    ch == *expected
-                } else {
-                    ch.to_lowercase().eq(expected.to_lowercase())
-                }
-            }
-            Self::Digit(neg) => ch.is_ascii_digit() ^ *neg,
-            Self::Word(neg) => (ch.is_alphanumeric() || ch == '_') ^ *neg,
-            Self::Space(neg) => ch.is_whitespace() ^ *neg,
-            Self::Class {
-                negated,
-                ranges,
-                extras,
-            } => {
-                let in_range = ranges.iter().any(|(lo, hi)| {
-                    if case_sensitive {
-                        ch >= *lo && ch <= *hi
-                    } else {
-                        let lc = ch.to_ascii_lowercase();
-                        let llo = lo.to_ascii_lowercase();
-                        let lhi = hi.to_ascii_lowercase();
-                        lc >= llo && lc <= lhi
-                    }
-                });
-                let in_extras = extras.iter().any(|m| m.matches(ch, case_sensitive));
-                (in_range || in_extras) ^ *negated
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct SimpleRegex {
-    program: Vec<RegexInst>,
-    case_sensitive: bool,
-}
-
-const MAX_REGEX_NESTING_DEPTH: usize = 64;
-const MAX_REGEX_INSTRUCTIONS: usize = 4096;
-
-impl SimpleRegex {
-    fn compile(pattern: &str, case_sensitive: bool) -> Result<Self, WorkspaceError> {
-        let chars: Vec<char> = pattern.chars().collect();
-        let mut parser = RegexParser {
-            chars: &chars,
-            pos: 0,
-            depth: 0,
-            pattern,
-        };
-        let ast = parser.parse_alt()?;
-        if parser.pos != chars.len() {
-            return Err(WorkspaceError::InvalidInput(format!(
-                "invalid regex `{pattern}`: unexpected token at index {}",
-                parser.pos
-            )));
-        }
-        let mut program = Vec::new();
-        compile_ast(&ast, &mut program, pattern)?;
-        push_regex_inst(&mut program, RegexInst::Match, pattern)?;
-        Ok(Self {
-            program,
-            case_sensitive,
-        })
-    }
-
-    fn is_match(&self, text: &str) -> bool {
-        self.find_byte_start(text).is_some()
-    }
-
-    fn find_byte_start(&self, text: &str) -> Option<usize> {
-        let chars: Vec<(usize, char)> = text.char_indices().collect();
-        for start_idx in 0..=chars.len() {
-            if self.matches_at(&chars, start_idx) {
-                return Some(chars.get(start_idx).map_or(text.len(), |(b, _)| *b));
-            }
-        }
-        None
-    }
-
-    fn matches_at(&self, chars: &[(usize, char)], start_idx: usize) -> bool {
-        let n_insts = self.program.len();
-        let mut current = Vec::new();
-        let mut next = Vec::new();
-        let mut visited = vec![0usize; n_insts];
-        let mut epoch = 1usize;
-
-        self.add_state(&mut current, 0, chars, start_idx, &mut visited, epoch);
-
-        for pos in start_idx..=chars.len() {
-            if current
-                .iter()
-                .any(|&pc| matches!(self.program[pc], RegexInst::Match))
-            {
-                return true;
-            }
-            let Some(&(_, ch)) = chars.get(pos) else {
-                break;
-            };
-            epoch += 1;
-            next.clear();
-            for &pc in &current {
-                if let RegexInst::Char(ref matcher) = self.program[pc]
-                    && matcher.matches(ch, self.case_sensitive)
-                {
-                    self.add_state(&mut next, pc + 1, chars, pos + 1, &mut visited, epoch);
-                }
-            }
-            std::mem::swap(&mut current, &mut next);
-            if current.is_empty() {
-                break;
-            }
-        }
-        current
-            .iter()
-            .any(|&pc| matches!(self.program[pc], RegexInst::Match))
-    }
-
-    fn add_state(
-        &self,
-        list: &mut Vec<usize>,
-        pc: usize,
-        chars: &[(usize, char)],
-        pos: usize,
-        visited: &mut [usize],
-        epoch: usize,
-    ) {
-        if pc >= self.program.len() || visited[pc] == epoch {
-            return;
-        }
-        visited[pc] = epoch;
-        match self.program[pc] {
-            RegexInst::Jump(target) => self.add_state(list, target, chars, pos, visited, epoch),
-            RegexInst::Split(a, b) => {
-                self.add_state(list, a, chars, pos, visited, epoch);
-                self.add_state(list, b, chars, pos, visited, epoch);
-            }
-            RegexInst::StartAnchor => {
-                if pos == 0 {
-                    self.add_state(list, pc + 1, chars, pos, visited, epoch);
-                }
-            }
-            RegexInst::EndAnchor => {
-                if pos == chars.len() {
-                    self.add_state(list, pc + 1, chars, pos, visited, epoch);
-                }
-            }
-            RegexInst::WordBoundary(neg) => {
-                let prev_word = pos
-                    .checked_sub(1)
-                    .and_then(|i| chars.get(i))
-                    .is_some_and(|(_, c)| c.is_alphanumeric() || *c == '_');
-                let next_word = chars
-                    .get(pos)
-                    .is_some_and(|(_, c)| c.is_alphanumeric() || *c == '_');
-                let is_boundary = prev_word != next_word;
-                if is_boundary ^ neg {
-                    self.add_state(list, pc + 1, chars, pos, visited, epoch);
-                }
-            }
-            RegexInst::Char(_) | RegexInst::Match => list.push(pc),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-enum RegexAst {
-    Empty,
-    Atom(CharMatcher),
-    StartAnchor,
-    EndAnchor,
-    WordBoundary(bool),
-    Seq(Vec<RegexAst>),
-    Alt(Vec<RegexAst>),
-    Repeat {
-        inner: Box<RegexAst>,
-        min: usize,
-        max: Option<usize>,
-    },
-}
-
-struct RegexParser<'a> {
-    chars: &'a [char],
-    pos: usize,
-    depth: usize,
-    pattern: &'a str,
-}
-
-impl<'a> RegexParser<'a> {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
-    }
-
-    fn parse_alt(&mut self) -> Result<RegexAst, WorkspaceError> {
-        let mut branches = vec![self.parse_seq()?];
-        while self.peek() == Some('|') {
-            self.pos += 1;
-            branches.push(self.parse_seq()?);
-        }
-        if branches.len() == 1 {
-            Ok(branches.pop().unwrap_or(RegexAst::Empty))
-        } else {
-            Ok(RegexAst::Alt(branches))
-        }
-    }
-
-    fn parse_seq(&mut self) -> Result<RegexAst, WorkspaceError> {
-        let mut items = Vec::new();
-        while let Some(ch) = self.peek() {
-            if ch == '|' || ch == ')' {
-                break;
-            }
-            items.push(self.parse_quantified()?);
-        }
-        if items.is_empty() {
-            Ok(RegexAst::Empty)
-        } else if items.len() == 1 {
-            Ok(items.pop().unwrap_or(RegexAst::Empty))
-        } else {
-            Ok(RegexAst::Seq(items))
-        }
-    }
-
-    fn parse_quantified(&mut self) -> Result<RegexAst, WorkspaceError> {
-        let mut atom = self.parse_atom()?;
-        loop {
-            match self.peek() {
-                Some('*') => {
-                    self.pos += 1;
-                    if self.peek() == Some('?') {
-                        self.pos += 1;
-                    }
-                    atom = RegexAst::Repeat {
-                        inner: Box::new(atom),
-                        min: 0,
-                        max: None,
-                    };
-                }
-                Some('+') => {
-                    self.pos += 1;
-                    if self.peek() == Some('?') {
-                        self.pos += 1;
-                    }
-                    atom = RegexAst::Repeat {
-                        inner: Box::new(atom),
-                        min: 1,
-                        max: None,
-                    };
-                }
-                Some('?') => {
-                    self.pos += 1;
-                    if self.peek() == Some('?') {
-                        self.pos += 1;
-                    }
-                    atom = RegexAst::Repeat {
-                        inner: Box::new(atom),
-                        min: 0,
-                        max: Some(1),
-                    };
-                }
-                Some('{') => {
-                    if let Some((min, max)) = self.try_parse_brace_quantifier()? {
-                        if self.peek() == Some('?') {
-                            self.pos += 1;
-                        }
-                        atom = RegexAst::Repeat {
-                            inner: Box::new(atom),
-                            min,
-                            max,
-                        };
-                    } else {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
-        Ok(atom)
-    }
-
-    fn try_parse_brace_quantifier(
-        &mut self,
-    ) -> Result<Option<(usize, Option<usize>)>, WorkspaceError> {
-        let saved = self.pos;
-        self.pos += 1;
-        let min_start = self.pos;
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            self.pos += 1;
-        }
-        if self.pos == min_start {
-            self.pos = saved;
-            return Ok(None);
-        }
-        let min_str: String = self.chars[min_start..self.pos].iter().collect();
-        let min: usize = min_str.parse().unwrap_or(0).min(128);
-        let max = if self.peek() == Some(',') {
-            self.pos += 1;
-            let max_start = self.pos;
-            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                self.pos += 1;
-            }
-            if self.pos == max_start {
-                None
-            } else {
-                let max_str: String = self.chars[max_start..self.pos].iter().collect();
-                let parsed: usize = max_str.parse().unwrap_or(min).min(128);
-                if parsed < min {
-                    return Err(WorkspaceError::InvalidInput(format!(
-                        "invalid regex `{}`: repetition upper bound < lower bound",
-                        self.pattern
-                    )));
-                }
-                Some(parsed)
-            }
-        } else {
-            Some(min)
-        };
-        if self.peek() != Some('}') {
-            self.pos = saved;
-            return Ok(None);
-        }
-        self.pos += 1;
-        Ok(Some((min, max)))
-    }
-
-    fn parse_atom(&mut self) -> Result<RegexAst, WorkspaceError> {
-        let Some(ch) = self.peek() else {
-            return Ok(RegexAst::Empty);
-        };
-        match ch {
-            '(' => {
-                self.depth += 1;
-                if self.depth > MAX_REGEX_NESTING_DEPTH {
-                    return Err(WorkspaceError::InvalidInput(format!(
-                        "invalid regex `{}`: nesting depth exceeds {MAX_REGEX_NESTING_DEPTH}",
-                        self.pattern
-                    )));
-                }
-                self.pos += 1;
-                // Skip non-capturing group prefix `(?:`
-                if self.peek() == Some('?') && self.chars.get(self.pos + 1) == Some(&':') {
-                    self.pos += 2;
-                }
-                let inner = self.parse_alt()?;
-                if self.peek() != Some(')') {
-                    return Err(WorkspaceError::InvalidInput(format!(
-                        "invalid regex `{}`: unclosed group `(`",
-                        self.pattern
-                    )));
-                }
-                self.pos += 1;
-                self.depth -= 1;
-                Ok(inner)
-            }
-            '[' => self.parse_char_class(),
-            '.' => {
-                self.pos += 1;
-                Ok(RegexAst::Atom(CharMatcher::Any))
-            }
-            '^' => {
-                self.pos += 1;
-                Ok(RegexAst::StartAnchor)
-            }
-            '$' => {
-                self.pos += 1;
-                Ok(RegexAst::EndAnchor)
-            }
-            '\\' => {
-                self.pos += 1;
-                let Some(esc) = self.peek() else {
-                    return Err(WorkspaceError::InvalidInput(format!(
-                        "invalid regex `{}`: trailing backslash",
-                        self.pattern
-                    )));
-                };
-                self.pos += 1;
-                match esc {
-                    'd' => Ok(RegexAst::Atom(CharMatcher::Digit(false))),
-                    'D' => Ok(RegexAst::Atom(CharMatcher::Digit(true))),
-                    'w' => Ok(RegexAst::Atom(CharMatcher::Word(false))),
-                    'W' => Ok(RegexAst::Atom(CharMatcher::Word(true))),
-                    's' => Ok(RegexAst::Atom(CharMatcher::Space(false))),
-                    'S' => Ok(RegexAst::Atom(CharMatcher::Space(true))),
-                    'b' => Ok(RegexAst::WordBoundary(false)),
-                    'B' => Ok(RegexAst::WordBoundary(true)),
-                    'n' => Ok(RegexAst::Atom(CharMatcher::Literal('\n'))),
-                    'r' => Ok(RegexAst::Atom(CharMatcher::Literal('\r'))),
-                    't' => Ok(RegexAst::Atom(CharMatcher::Literal('\t'))),
-                    other => Ok(RegexAst::Atom(CharMatcher::Literal(other))),
-                }
-            }
-            '*' | '+' | '?' => Err(WorkspaceError::InvalidInput(format!(
-                "invalid regex `{}`: unexpected quantifier `{ch}`",
-                self.pattern
-            ))),
-            other => {
-                self.pos += 1;
-                Ok(RegexAst::Atom(CharMatcher::Literal(other)))
-            }
-        }
-    }
-
-    fn parse_char_class(&mut self) -> Result<RegexAst, WorkspaceError> {
-        self.pos += 1; // skip `[`
-        let negated = if self.peek() == Some('^') {
-            self.pos += 1;
-            true
-        } else {
-            false
-        };
-        let mut ranges = Vec::new();
-        let mut extras = Vec::new();
-        let mut first = true;
-        while let Some(ch) = self.peek() {
-            if ch == ']' && !first {
-                self.pos += 1;
-                return Ok(RegexAst::Atom(CharMatcher::Class {
-                    negated,
-                    ranges,
-                    extras,
-                }));
-            }
-            first = false;
-            if ch == '\\' {
-                self.pos += 1;
-                let Some(esc) = self.peek() else {
-                    return Err(WorkspaceError::InvalidInput(format!(
-                        "invalid regex `{}`: unclosed character class",
-                        self.pattern
-                    )));
-                };
-                self.pos += 1;
-                match esc {
-                    'd' => extras.push(CharMatcher::Digit(false)),
-                    'D' => extras.push(CharMatcher::Digit(true)),
-                    'w' => extras.push(CharMatcher::Word(false)),
-                    'W' => extras.push(CharMatcher::Word(true)),
-                    's' => extras.push(CharMatcher::Space(false)),
-                    'S' => extras.push(CharMatcher::Space(true)),
-                    'n' => ranges.push(('\n', '\n')),
-                    'r' => ranges.push(('\r', '\r')),
-                    't' => ranges.push(('\t', '\t')),
-                    other => ranges.push((other, other)),
-                }
-            } else {
-                self.pos += 1;
-                if self.peek() == Some('-')
-                    && let Some(hi) = self.chars.get(self.pos + 1).copied()
-                    && hi != ']'
-                {
-                    self.pos += 2;
-                    ranges.push((ch, hi));
-                } else {
-                    ranges.push((ch, ch));
-                }
-            }
-        }
-        Err(WorkspaceError::InvalidInput(format!(
-            "invalid regex `{}`: unclosed character class `[`",
-            self.pattern
-        )))
-    }
-}
-
-fn push_regex_inst(
-    prog: &mut Vec<RegexInst>,
-    inst: RegexInst,
-    pattern: &str,
-) -> Result<(), WorkspaceError> {
-    if prog.len() >= MAX_REGEX_INSTRUCTIONS {
-        return Err(WorkspaceError::InvalidInput(format!(
-            "invalid regex `{pattern}`: compiled size exceeds {MAX_REGEX_INSTRUCTIONS} instructions"
-        )));
-    }
-    prog.push(inst);
-    Ok(())
-}
-
-fn compile_ast(
-    ast: &RegexAst,
-    prog: &mut Vec<RegexInst>,
-    pattern: &str,
-) -> Result<(), WorkspaceError> {
-    match ast {
-        RegexAst::Empty => Ok(()),
-        RegexAst::Atom(m) => push_regex_inst(prog, RegexInst::Char(m.clone()), pattern),
-        RegexAst::StartAnchor => push_regex_inst(prog, RegexInst::StartAnchor, pattern),
-        RegexAst::EndAnchor => push_regex_inst(prog, RegexInst::EndAnchor, pattern),
-        RegexAst::WordBoundary(neg) => {
-            push_regex_inst(prog, RegexInst::WordBoundary(*neg), pattern)
-        }
-        RegexAst::Seq(items) => {
-            for item in items {
-                compile_ast(item, prog, pattern)?;
-            }
-            Ok(())
-        }
-        RegexAst::Alt(branches) => {
-            if branches.is_empty() {
-                return Ok(());
-            }
-            let mut jump_ends = Vec::new();
-            for (idx, branch) in branches.iter().enumerate() {
-                let is_last = idx + 1 == branches.len();
-                if is_last {
-                    compile_ast(branch, prog, pattern)?;
-                } else {
-                    let split_pos = prog.len();
-                    push_regex_inst(prog, RegexInst::Split(0, 0), pattern)?;
-                    let first_start = prog.len();
-                    compile_ast(branch, prog, pattern)?;
-                    let jump_pos = prog.len();
-                    push_regex_inst(prog, RegexInst::Jump(0), pattern)?;
-                    jump_ends.push(jump_pos);
-                    let next_start = prog.len();
-                    prog[split_pos] = RegexInst::Split(first_start, next_start);
-                }
-            }
-            let end = prog.len();
-            for jp in jump_ends {
-                prog[jp] = RegexInst::Jump(end);
-            }
-            Ok(())
-        }
-        RegexAst::Repeat { inner, min, max } => {
-            for _ in 0..*min {
-                compile_ast(inner, prog, pattern)?;
-            }
-            match max {
-                Some(hi) => {
-                    for _ in *min..*hi {
-                        let split_pos = prog.len();
-                        push_regex_inst(prog, RegexInst::Split(0, 0), pattern)?;
-                        let body_start = prog.len();
-                        compile_ast(inner, prog, pattern)?;
-                        let after = prog.len();
-                        prog[split_pos] = RegexInst::Split(body_start, after);
-                    }
-                }
-                None => {
-                    let split_pos = prog.len();
-                    push_regex_inst(prog, RegexInst::Split(0, 0), pattern)?;
-                    let body_start = prog.len();
-                    compile_ast(inner, prog, pattern)?;
-                    push_regex_inst(prog, RegexInst::Jump(split_pos), pattern)?;
-                    let after = prog.len();
-                    prog[split_pos] = RegexInst::Split(body_start, after);
-                }
-            }
-            Ok(())
-        }
-    }
+    compile_workspace_regex(&out, true)
 }
 
 #[cfg(test)]
 mod regex_bounds_tests {
-    use super::{SimpleRegex, WorkspaceError};
+    use std::sync::atomic::AtomicBool;
+
+    use super::{WorkspaceError, WorkspaceSandbox, compile_workspace_regex};
 
     #[test]
     fn regex_rejects_pathological_quantifier_expansion_and_deep_nesting() {
-        let blowup = SimpleRegex::compile("((a{100}){100}){100}", true);
+        let blowup = compile_workspace_regex("((a{100}){100}){100}", true);
         assert!(matches!(blowup, Err(WorkspaceError::InvalidInput(_))));
 
         let deep = format!("{}a{}", "(".repeat(80), ")".repeat(80));
-        let nested = SimpleRegex::compile(&deep, true);
+        let nested = compile_workspace_regex(&deep, true);
         assert!(matches!(nested, Err(WorkspaceError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn gitignore_and_bounded_collection_behave_accurately() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(".gitignore"),
+            "*.log\n!keep.log\n**/cache/\nprefix_*\n/root_only\n",
+        )
+        .expect("write gitignore");
+        std::fs::write(dir.path().join("app.log"), b"ignored").expect("write app.log");
+        std::fs::write(dir.path().join("keep.log"), b"kept").expect("write keep.log");
+        std::fs::write(dir.path().join("prefix_temp.txt"), b"ignored").expect("write prefix");
+        std::fs::write(dir.path().join("root_only"), b"ignored").expect("write root_only");
+        std::fs::create_dir_all(dir.path().join("nested/cache")).expect("create cache");
+        std::fs::write(dir.path().join("nested/cache/a.txt"), b"ignored").expect("write cached");
+        std::fs::create_dir_all(dir.path().join("nested/sub")).expect("create sub");
+        std::fs::write(dir.path().join("nested/root_only"), b"kept").expect("write nested root_only");
+        std::fs::write(dir.path().join("nested/sub/deep.txt"), b"deep").expect("write deep");
+
+        let sandbox = WorkspaceSandbox::new(dir.path()).expect("sandbox");
+        let full = sandbox.collect_workspace_files().expect("full collect");
+        let rels: Vec<String> = full
+            .iter()
+            .map(|p| sandbox.relative_path(p).expect("rel"))
+            .collect();
+        assert_eq!(
+            rels,
+            vec![
+                ".gitignore",
+                "keep.log",
+                "nested/root_only",
+                "nested/sub/deep.txt"
+            ]
+        );
+
+        let (depth_limited, depth_truncated) = sandbox
+            .collect_workspace_files_bounded(100, 1)
+            .expect("depth bounded");
+        let depth_rels: Vec<String> = depth_limited
+            .iter()
+            .map(|p| sandbox.relative_path(p).expect("rel"))
+            .collect();
+        assert!(!depth_truncated);
+        assert_eq!(depth_rels, vec![".gitignore", "keep.log", "nested/root_only"]);
+
+        let (count_limited, count_truncated) = sandbox
+            .collect_workspace_files_bounded(2, 12)
+            .expect("count bounded");
+        assert!(count_truncated);
+        assert_eq!(count_limited.len(), 2);
+    }
+
+    #[test]
+    fn list_workspace_dir_returns_single_level_including_empty_dirs_and_respects_gitignore() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(".gitignore"), "*.log\nignored_dir/\n")
+            .expect("write gitignore");
+        std::fs::create_dir_all(dir.path().join("empty_dir")).expect("create empty_dir");
+        std::fs::create_dir_all(dir.path().join("src/nested")).expect("create src/nested");
+        std::fs::create_dir_all(dir.path().join("ignored_dir")).expect("create ignored_dir");
+        std::fs::create_dir_all(dir.path().join("target/debug")).expect("create target");
+        std::fs::write(dir.path().join("src/lib.rs"), b"pub fn x() {}\n").expect("write lib.rs");
+        std::fs::write(dir.path().join("src/nested/deep.rs"), b"").expect("write deep.rs");
+        std::fs::write(dir.path().join("app.log"), b"ignored").expect("write app.log");
+        std::fs::write(dir.path().join("README.md"), b"hi").expect("write README");
+
+        let sandbox = WorkspaceSandbox::new(dir.path()).expect("sandbox");
+        let root_entries = sandbox.list_workspace_dir("").expect("list root");
+        let root_paths: Vec<(&str, bool)> = root_entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.is_dir))
+            .collect();
+        assert_eq!(
+            root_paths,
+            vec![
+                ("empty_dir", true),
+                ("src", true),
+                (".gitignore", false),
+                ("README.md", false),
+            ]
+        );
+        assert!(root_entries.iter().all(|e| e.depth == 0));
+
+        let src_entries = sandbox.list_workspace_dir("src").expect("list src");
+        let src_paths: Vec<(&str, bool, usize)> = src_entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.is_dir, e.depth))
+            .collect();
+        assert_eq!(
+            src_paths,
+            vec![("src/nested", true, 1), ("src/lib.rs", false, 1)]
+        );
+    }
+
+    #[test]
+    fn filter_workspace_entries_returns_ancestors_caps_results_and_supports_cancel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src/app")).expect("create src/app");
+        std::fs::create_dir_all(dir.path().join("docs")).expect("create docs");
+        std::fs::write(dir.path().join("src/app/tree_1.rs"), b"").expect("write tree_1");
+        std::fs::write(dir.path().join("src/app/tree_2.rs"), b"").expect("write tree_2");
+        std::fs::write(dir.path().join("docs/tree_guide.md"), b"").expect("write tree_guide");
+        std::fs::write(dir.path().join("README.md"), b"").expect("write readme");
+
+        let sandbox = WorkspaceSandbox::new(dir.path()).expect("sandbox");
+        let (matched, truncated) = sandbox
+            .filter_workspace_entries("tree", 10, 12, None)
+            .expect("filter");
+        assert!(!truncated);
+        let paths: Vec<&str> = matched.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "docs",
+                "docs/tree_guide.md",
+                "src",
+                "src/app",
+                "src/app/tree_1.rs",
+                "src/app/tree_2.rs",
+            ]
+        );
+
+        let (capped, was_truncated) = sandbox
+            .filter_workspace_entries("tree", 1, 12, None)
+            .expect("capped filter");
+        assert!(was_truncated);
+        assert_eq!(capped.iter().filter(|e| !e.is_dir).count(), 1);
+
+        let cancel = AtomicBool::new(true);
+        let (cancelled, cancel_truncated) = sandbox
+            .filter_workspace_entries("tree", 10, 12, Some(&cancel))
+            .expect("cancelled filter");
+        assert!(cancelled.is_empty());
+        assert!(!cancel_truncated);
     }
 }

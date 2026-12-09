@@ -168,7 +168,7 @@ impl LiliaDesktopApp {
         }
         if tab.is_inspector_detail() {
             open_dock_pane_in_store(store, tab);
-            self.sync_tab_passive_data(store, tab)?;
+            self.sync_tab_passive_data(window_id, cx, store, tab)?;
             if tab == WorkbenchTab::Terminal {
                 let _ = self.handle_terminal_browser_message(
                     window_id,
@@ -186,7 +186,7 @@ impl LiliaDesktopApp {
             if store.shell().active_tab().get_untracked() != tab {
                 store.shell().active_tab().set(tab);
             }
-            self.sync_tab_passive_data(store, tab)?;
+            self.sync_tab_passive_data(window_id, cx, store, tab)?;
         }
         self.refresh_global_pending_interactions(window_id, None);
         self.sync_dock_layout_prefs_from_store(store, cx);
@@ -217,7 +217,7 @@ impl LiliaDesktopApp {
         } else if store.shell().active_tab().get_untracked() != tab {
             store.shell().active_tab().set(tab);
         }
-        self.sync_tab_passive_data(store, tab)?;
+        self.sync_tab_passive_data(window_id, cx, store, tab)?;
         if tab == WorkbenchTab::Terminal {
             let _ = self.handle_terminal_browser_message(
                 window_id,
@@ -256,7 +256,7 @@ impl LiliaDesktopApp {
             hide_dock_pane_in_store(store, panel);
         } else {
             open_dock_pane_in_store(store, panel);
-            self.sync_tab_passive_data(store, panel)?;
+            self.sync_tab_passive_data(window_id, cx, store, panel)?;
             if panel == WorkbenchTab::Terminal {
                 let _ = self.handle_terminal_browser_message(
                     window_id,
@@ -480,7 +480,7 @@ impl LiliaDesktopApp {
                 store.shell().active_tab().set(tab);
             }
             store.shell().inspector_visible().set(true);
-            self.sync_tab_passive_data(store, tab)?;
+            self.sync_tab_passive_data(window_id, cx, store, tab)?;
             if tab == WorkbenchTab::Terminal {
                 let _ = self.handle_terminal_browser_message(
                     window_id,
@@ -543,7 +543,9 @@ impl LiliaDesktopApp {
     }
 
     pub(super) fn sync_tab_passive_data(
-        &self,
+        &mut self,
+        window_id: WindowId,
+        _cx: &mut AppContext,
         store: Store<WorkbenchStore>,
         tab: WorkbenchTab,
     ) -> Result<(), DesktopError> {
@@ -553,7 +555,7 @@ impl LiliaDesktopApp {
                 self.sync_git_passive(store, &project_id)?;
             }
             WorkbenchTab::Files => {
-                self.refresh_workspace_files_in_store(store)?;
+                self.sync_workspace_tree_for_project(window_id, None, false)?;
             }
             WorkbenchTab::Subagents => {
                 let task_id = store.shell().active_task_id().get_untracked();
@@ -723,7 +725,7 @@ impl LiliaDesktopApp {
         } else {
             let panel = normalize_right_panel(store.shell().active_right_panel().get_untracked());
             open_dock_pane_in_store(store, panel);
-            self.sync_tab_passive_data(store, panel)?;
+            self.sync_tab_passive_data(window_id, cx, store, panel)?;
             if panel == WorkbenchTab::Terminal {
                 let _ = self.handle_terminal_browser_message(
                     window_id,

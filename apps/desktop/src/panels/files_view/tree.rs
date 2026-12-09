@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 
 pub(super) fn build_file_tree(
@@ -9,7 +11,6 @@ pub(super) fn build_file_tree(
         tree_view()
             .label("工作区文件")
             .nodes(move || {
-                let entries = tools.files().workspace_files().get();
                 let expanded: HashSet<String> = tools
                     .files()
                     .files_expanded_dirs()
@@ -17,7 +18,17 @@ pub(super) fn build_file_tree(
                     .into_iter()
                     .collect();
                 let query = tools.files().files_tree_filter().get();
-                build_workspace_tree_nodes(&entries, &expanded, &query)
+                let trimmed = query.trim();
+                let snapshot = tools.files().workspace_tree().get();
+                if !trimmed.is_empty() {
+                    if snapshot.filter_query == trimmed
+                        || (snapshot.filter_loading && !snapshot.filter_entries.is_empty())
+                    {
+                        return build_filtered_workspace_tree_nodes(&snapshot.filter_entries);
+                    }
+                    return Vec::new();
+                }
+                build_lazy_workspace_tree_nodes(&snapshot.dir_children, &expanded)
             })
             .selection(move || selection.get())
             .on_cx(move |_, event: &TreeViewEvent<Arc<str>>, cx| {
@@ -33,13 +44,7 @@ pub(super) fn build_file_tree(
                     selection.set(Arc::new(next));
                 }
                 let target_path = event.id.to_string();
-                let is_dir = tools
-                    .files()
-                    .workspace_files()
-                    .get_untracked()
-                    .iter()
-                    .find(|entry| entry.path == target_path)
-                    .is_some_and(|entry| entry.is_dir);
+                let is_dir = tree_node_is_branch(&tree.nodes, event.id.as_ref());
                 if is_dir {
                     if matches!(event.gesture, SelectionGesture::Press(_)) {
                         cx.dispatch_program_all(DesktopMessage::from(
@@ -59,11 +64,28 @@ pub(super) fn build_file_tree(
     )
 }
 
-pub(super) fn build_workspace_tree_nodes(
-    entries: &[WorkspaceFileEntryRow],
+fn tree_node_is_branch(nodes: &[TreeNode<Arc<str>>], id: &str) -> bool {
+    let mut stack: Vec<&TreeNode<Arc<str>>> = nodes.iter().collect();
+    while let Some(node) = stack.pop() {
+        if node.id.as_ref() == id {
+            return node.branch;
+        }
+        if !node.children.is_empty() {
+            stack.extend(node.children.iter());
+        }
+    }
+    false
+}
+
+fn build_tree_nodes_iter<'a, F>(
+    roots: &[&'a WorkspaceFileEntryRow],
+    get_children: F,
     expanded: &HashSet<String>,
-    filter_query: &str,
-) -> Vec<TreeNode<Arc<str>>> {
+    auto_expand_branches: bool,
+) -> Vec<TreeNode<Arc<str>>>
+where
+    F: Fn(&str) -> Vec<&'a WorkspaceFileEntryRow>,
+{
     enum BuildTask<'a> {
         Enter(&'a WorkspaceFileEntryRow),
         ExitBranch {
@@ -74,44 +96,6 @@ pub(super) fn build_workspace_tree_nodes(
         },
     }
 
-    let needle = filter_query.trim().to_ascii_lowercase();
-    let filtering = !needle.is_empty();
-    let included_paths: Option<HashSet<&str>> = if filtering {
-        let mut keep: HashSet<&str> = HashSet::new();
-        for entry in entries {
-            let matches = entry.name.to_ascii_lowercase().contains(&needle)
-                || entry.path.to_ascii_lowercase().contains(&needle);
-            if matches {
-                keep.insert(entry.path.as_str());
-                let mut parent = entry.parent_path.as_str();
-                while !parent.is_empty() {
-                    keep.insert(parent);
-                    parent = parent.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-                }
-            }
-        }
-        Some(keep)
-    } else {
-        None
-    };
-
-    let mut children_by_parent: HashMap<&str, Vec<&WorkspaceFileEntryRow>> = HashMap::new();
-    for entry in entries {
-        if let Some(keep) = &included_paths
-            && !keep.contains(entry.path.as_str())
-        {
-            continue;
-        }
-        children_by_parent
-            .entry(entry.parent_path.as_str())
-            .or_default()
-            .push(entry);
-    }
-
-    let Some(roots) = children_by_parent.get("") else {
-        return Vec::new();
-    };
-
     let mut tasks: Vec<BuildTask<'_>> = roots.iter().rev().copied().map(BuildTask::Enter).collect();
     let mut completed: Vec<TreeNode<Arc<str>>> = Vec::new();
 
@@ -119,17 +103,19 @@ pub(super) fn build_workspace_tree_nodes(
         match task {
             BuildTask::Enter(entry) => {
                 if entry.is_dir {
-                    let kids = children_by_parent
-                        .get(entry.path.as_str())
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
+                    let is_expanded = auto_expand_branches || expanded.contains(&entry.path);
+                    let kids = if is_expanded {
+                        get_children(entry.path.as_str())
+                    } else {
+                        Vec::new()
+                    };
                     tasks.push(BuildTask::ExitBranch {
                         id: Arc::from(entry.path.as_str()),
                         label: entry.name.clone(),
-                        expanded: filtering || expanded.contains(&entry.path),
+                        expanded: is_expanded,
                         child_count: kids.len(),
                     });
-                    for kid in kids.iter().rev() {
+                    for kid in kids.into_iter().rev() {
                         tasks.push(BuildTask::Enter(kid));
                     }
                 } else {
@@ -154,6 +140,48 @@ pub(super) fn build_workspace_tree_nodes(
     }
 
     completed
+}
+
+pub(super) fn build_lazy_workspace_tree_nodes(
+    dir_children: &BTreeMap<String, Arc<[WorkspaceFileEntryRow]>>,
+    expanded: &HashSet<String>,
+) -> Vec<TreeNode<Arc<str>>> {
+    let Some(roots) = dir_children.get("") else {
+        return Vec::new();
+    };
+    let root_refs: Vec<&WorkspaceFileEntryRow> = roots.iter().collect();
+    build_tree_nodes_iter(
+        &root_refs,
+        |dir| {
+            dir_children
+                .get(dir)
+                .map(|slice| slice.iter().collect())
+                .unwrap_or_default()
+        },
+        expanded,
+        false,
+    )
+}
+
+pub(super) fn build_filtered_workspace_tree_nodes(
+    entries: &[WorkspaceFileEntryRow],
+) -> Vec<TreeNode<Arc<str>>> {
+    let mut children_by_parent: HashMap<&str, Vec<&WorkspaceFileEntryRow>> = HashMap::new();
+    for entry in entries {
+        children_by_parent
+            .entry(entry.parent_path.as_str())
+            .or_default()
+            .push(entry);
+    }
+    let Some(roots) = children_by_parent.get("") else {
+        return Vec::new();
+    };
+    build_tree_nodes_iter(
+        roots,
+        |dir| children_by_parent.get(dir).cloned().unwrap_or_default(),
+        &HashSet::new(),
+        true,
+    )
 }
 
 fn file_icon_for_name(name: &str) -> nana_ui::Icon {
@@ -215,8 +243,7 @@ mod tests {
                 depth: 0,
             },
         ];
-        let expanded = HashSet::new();
-        let nodes = build_workspace_tree_nodes(&entries, &expanded, "coding");
+        let nodes = build_filtered_workspace_tree_nodes(&entries[..3]);
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].id.as_ref(), "src");
         assert!(nodes[0].expanded);
@@ -228,5 +255,118 @@ mod tests {
             nodes[0].children[0].children[0].id.as_ref(),
             "src/app/coding.rs"
         );
+    }
+
+    #[test]
+    fn workspace_tree_skips_children_of_collapsed_dirs_until_expanded() {
+        let mut dir_children: BTreeMap<String, Arc<[WorkspaceFileEntryRow]>> = BTreeMap::new();
+        dir_children.insert(
+            String::new(),
+            Arc::from(vec![
+                WorkspaceFileEntryRow {
+                    path: String::from("src"),
+                    name: String::from("src"),
+                    parent_path: String::new(),
+                    is_dir: true,
+                    depth: 0,
+                },
+                WorkspaceFileEntryRow {
+                    path: String::from("README.md"),
+                    name: String::from("README.md"),
+                    parent_path: String::new(),
+                    is_dir: false,
+                    depth: 0,
+                },
+            ]),
+        );
+        dir_children.insert(
+            String::from("src"),
+            Arc::from(vec![WorkspaceFileEntryRow {
+                path: String::from("src/app"),
+                name: String::from("app"),
+                parent_path: String::from("src"),
+                is_dir: true,
+                depth: 1,
+            }]),
+        );
+        dir_children.insert(
+            String::from("src/app"),
+            Arc::from(vec![WorkspaceFileEntryRow {
+                path: String::from("src/app/coding.rs"),
+                name: String::from("coding.rs"),
+                parent_path: String::from("src/app"),
+                is_dir: false,
+                depth: 2,
+            }]),
+        );
+
+        let collapsed = build_lazy_workspace_tree_nodes(&dir_children, &HashSet::new());
+        assert_eq!(collapsed.len(), 2);
+        assert!(collapsed[0].branch);
+        assert!(!collapsed[0].expanded);
+        assert!(collapsed[0].children.is_empty());
+
+        let mut expanded = HashSet::new();
+        expanded.insert(String::from("src"));
+        let one_level = build_lazy_workspace_tree_nodes(&dir_children, &expanded);
+        assert!(one_level[0].expanded);
+        assert_eq!(one_level[0].children.len(), 1);
+        assert!(one_level[0].children[0].branch);
+        assert!(!one_level[0].children[0].expanded);
+        assert!(one_level[0].children[0].children.is_empty());
+    }
+
+    #[test]
+    fn lazy_workspace_tree_renders_root_empty_dirs_and_expanded_children() {
+        let mut dir_children: BTreeMap<String, Arc<[WorkspaceFileEntryRow]>> = BTreeMap::new();
+        dir_children.insert(
+            String::new(),
+            Arc::from(vec![
+                WorkspaceFileEntryRow {
+                    path: String::from("empty_dir"),
+                    name: String::from("empty_dir"),
+                    parent_path: String::new(),
+                    is_dir: true,
+                    depth: 0,
+                },
+                WorkspaceFileEntryRow {
+                    path: String::from("src"),
+                    name: String::from("src"),
+                    parent_path: String::new(),
+                    is_dir: true,
+                    depth: 0,
+                },
+                WorkspaceFileEntryRow {
+                    path: String::from("Cargo.toml"),
+                    name: String::from("Cargo.toml"),
+                    parent_path: String::new(),
+                    is_dir: false,
+                    depth: 0,
+                },
+            ]),
+        );
+        dir_children.insert(
+            String::from("src"),
+            Arc::from(vec![WorkspaceFileEntryRow {
+                path: String::from("src/lib.rs"),
+                name: String::from("lib.rs"),
+                parent_path: String::from("src"),
+                is_dir: false,
+                depth: 1,
+            }]),
+        );
+
+        let root_only = build_lazy_workspace_tree_nodes(&dir_children, &HashSet::new());
+        assert_eq!(root_only.len(), 3);
+        assert!(root_only[0].branch && !root_only[0].expanded);
+        assert!(root_only[1].branch && !root_only[1].expanded);
+        assert!(!root_only[2].branch);
+
+        let mut expanded = HashSet::new();
+        expanded.insert(String::from("src"));
+        let with_src = build_lazy_workspace_tree_nodes(&dir_children, &expanded);
+        assert!(with_src[1].expanded);
+        assert_eq!(with_src[1].children.len(), 1);
+        assert_eq!(with_src[1].children[0].id.as_ref(), "src/lib.rs");
     }
 }

@@ -6,10 +6,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ignore = { workspace = true }
 mutsuki-agent-contracts = { workspace = true }
 mutsuki-agent-sdk = { workspace = true }
 mutsuki-runtime-contracts = { workspace = true }
 mutsuki-runtime-sdk = { workspace = true }
+regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

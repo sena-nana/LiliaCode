@@ -8,7 +8,7 @@ pub(crate) mod turn;
 pub(crate) mod workbench;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
@@ -262,9 +262,6 @@ pub(in crate::app) struct StreamingAndTimersState {
     pub(super) stream_flush_at: Option<Instant>,
     pub(super) draft_persist_at: Option<Instant>,
     pub(super) lsp_sync_at: Option<Instant>,
-    pub(super) workspace_watcher: Option<(PathBuf, notify::RecommendedWatcher)>,
-    pub(super) workspace_watch_dirty: Arc<AtomicBool>,
-    pub(super) workspace_watch_flush_at: Option<Instant>,
     pub(super) browser_poll_at: Option<Instant>,
     pub(super) browser_dirty_capture_in_flight: Arc<AtomicBool>,
 }
@@ -304,6 +301,7 @@ pub struct LiliaDesktopApp {
     pub(in crate::app) ui: WindowUiState,
     pub(in crate::app) composer: ComposerRuntimeState,
     pub(in crate::app) timers: StreamingAndTimersState,
+    pub(in crate::app) workspace_tree: coding::WorkspaceTreeController,
     pub(in crate::app) media: MediaAndBrowserRuntimeState,
     #[cfg(debug_assertions)]
     debug_listener_started: bool,
@@ -488,12 +486,10 @@ impl LiliaDesktopApp {
                 stream_flush_at: None,
                 draft_persist_at: None,
                 lsp_sync_at: None,
-                workspace_watcher: None,
-                workspace_watch_dirty: Arc::new(AtomicBool::new(false)),
-                workspace_watch_flush_at: None,
                 browser_poll_at: None,
                 browser_dirty_capture_in_flight: Arc::new(AtomicBool::new(false)),
             },
+            workspace_tree: coding::WorkspaceTreeController::new(),
             media: MediaAndBrowserRuntimeState {
                 host_textures: HashMap::new(),
                 gpu_context: None,
@@ -632,33 +628,17 @@ impl LiliaDesktopApp {
         let store = session.store;
         let active_project = store.shell().active_project_id().get_untracked();
         let active_task = store.shell().active_task_id().get_untracked();
+        let _ = self.sync_workspace_tree_for_project(window_id, Some(context), true);
         let dispatch_ctx = context.clone();
         let harness = self.harness_arc();
         std::thread::spawn(move || {
-            let guard = harness.read().expect("harness lock poisoned");
             if !active_project.is_empty()
                 && let Ok(pid) = lilia_harness::ProjectId::new(&active_project)
             {
-                if let Ok(projects) = guard.list_projects()
-                    && let Some(root) = projects
-                        .iter()
-                        .find(|p| p.id == pid)
-                        .and_then(coding::project_workspace_root)
-                {
-                    let files = if root.is_dir() {
-                        coding::collect_workspace_files(&root)
-                    } else {
-                        Vec::new()
-                    };
-                    dispatch_ctx.dispatch(
-                        crate::messages::CodingMsg::WorkspaceFilesLoaded {
-                            project_id: active_project.clone(),
-                            files,
-                        }
-                        .into(),
-                    );
-                }
-                let git = coding::compute_git_refresh_payload(&guard, &pid).map(Box::new);
+                let git = {
+                    let guard = harness.read().expect("harness lock poisoned");
+                    coding::compute_git_refresh_payload(&guard, &pid).map(Box::new)
+                };
                 dispatch_ctx.dispatch(
                     crate::messages::CodingMsg::GitStateRefreshed {
                         project_id: active_project.clone(),
@@ -667,6 +647,7 @@ impl LiliaDesktopApp {
                     .into(),
                 );
             }
+            let guard = harness.read().expect("harness lock poisoned");
             match settings::collect_providers_sync_payload(&guard) {
                 Ok(providers) => {
                     dispatch_ctx.dispatch(
@@ -1874,7 +1855,7 @@ impl ApplicationState for LiliaDesktopApp {
             self.harness_read()
                 .lsp_manager()
                 .set_diagnostics_callback(None);
-            self.timers.workspace_watcher = None;
+            self.workspace_tree.clear_watcher();
             self.shutdown_tray_and_keep_awake();
             lilia_platform::cleanup_desktop_notifications();
         }
@@ -2312,7 +2293,7 @@ impl ApplicationState for LiliaDesktopApp {
             self.timers.stream_flush_at,
             self.timers.draft_persist_at,
             self.timers.lsp_sync_at,
-            self.timers.workspace_watch_flush_at,
+            self.workspace_tree.next_wakeup(),
             self.pending_sidebar_search.as_ref().map(|(_, _, at)| *at),
             self.timers.browser_poll_at,
         ]
@@ -2364,26 +2345,15 @@ impl ApplicationState for LiliaDesktopApp {
                 );
             }
         }
-        if self
-            .timers
-            .workspace_watch_dirty
-            .swap(false, Ordering::AcqRel)
+        if let Some(window) = windows.get_mut(&WindowId::PRIMARY)
+            && self.poll_workspace_tree_timers(
+                now,
+                WindowId::PRIMARY,
+                window.document.context_mut(),
+                context,
+            )
         {
-            self.timers.workspace_watch_flush_at = Some(now + Duration::from_millis(350));
-        }
-        if self
-            .timers
-            .workspace_watch_flush_at
-            .is_some_and(|deadline| now >= deadline)
-        {
-            self.timers.workspace_watch_flush_at = None;
-            if let Some(window) = windows.get_mut(&WindowId::PRIMARY) {
-                let _ = self.refresh_workspace_files_with_ctx(
-                    WindowId::PRIMARY,
-                    window.document.context_mut(),
-                    Some(context),
-                );
-            }
+            needs_redraw = true;
         }
         if self
             .timers

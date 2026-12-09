@@ -203,27 +203,28 @@ impl LiliaDesktopApp {
                         .into_iter()
                         .map(|entry| entry.path),
                 )
-                .chain(
-                    store
-                        .tools()
-                        .files()
-                        .workspace_files()
-                        .get_untracked()
-                        .into_iter()
-                        .filter(|entry| !entry.is_dir)
-                        .map(|entry| entry.path),
-                )
-                .find(|path| !path.is_empty() && haystack.contains(path.as_str())),
+                .find(|path| !path.is_empty() && haystack.contains(path.as_str()))
+                .or_else(|| {
+                    store.tools().files().workspace_files().with(|entries| {
+                        entries
+                            .iter()
+                            .filter(|entry| !entry.is_dir)
+                            .find(|entry| {
+                                !entry.path.is_empty() && haystack.contains(entry.path.as_str())
+                            })
+                            .map(|entry| entry.path.clone())
+                    })
+                }),
             TimelineRole::Step(StepKind::Search) => {
-                let query_or_file = store
-                    .tools()
-                    .files()
-                    .workspace_files()
-                    .get_untracked()
-                    .into_iter()
-                    .filter(|entry| !entry.is_dir)
-                    .map(|entry| entry.path)
-                    .find(|path| !path.is_empty() && haystack.contains(path.as_str()));
+                let query_or_file = store.tools().files().workspace_files().with(|entries| {
+                    entries
+                        .iter()
+                        .filter(|entry| !entry.is_dir)
+                        .find(|entry| {
+                            !entry.path.is_empty() && haystack.contains(entry.path.as_str())
+                        })
+                        .map(|entry| entry.path.clone())
+                });
                 if query_or_file.is_none() {
                     let candidate_query = entry.detail.trim();
                     if !candidate_query.is_empty() {

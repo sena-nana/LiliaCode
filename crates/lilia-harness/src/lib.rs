@@ -133,7 +133,7 @@ pub use lilia_plugin_web::{
 };
 pub use lilia_plugin_workspace::{
     WorkspaceSandbox, WorkspaceSearchContextLine, WorkspaceSearchMatch, WorkspaceSearchOptions,
-    WorkspaceSearchResult, WorkspaceSkippedFile,
+    WorkspaceSearchResult, WorkspaceSkippedFile, WorkspaceTreeEntry,
 };
 pub use lilia_storage::{
     LegacyImportCounts, LegacyImportPreview, LegacyImportReport, MigrationRunRecord,
