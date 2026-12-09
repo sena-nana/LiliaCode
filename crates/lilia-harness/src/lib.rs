@@ -37,9 +37,9 @@ pub use attachments::{
     read_header_magic_bytes,
 };
 pub use automation_service::{
-    AutomationExecutionOutcome, AutomationExecutionOutput, AutomationRunRecord, AutomationRunStatus,
-    AutomationService, AutomationSpec, CronSchedule, SaveAutomationInput, next_cron_run_after_ms,
-    validate_cron_expr,
+    AutomationExecutionOutcome, AutomationExecutionOutput, AutomationRunRecord,
+    AutomationRunStatus, AutomationService, AutomationSpec, CronSchedule, SaveAutomationInput,
+    next_cron_run_after_ms, validate_cron_expr,
 };
 pub use checkpoint::{
     CHECKPOINTS_DIR_NAME, CheckpointFileAction, CheckpointFilePreview, CheckpointRestorePreview,
@@ -94,9 +94,9 @@ pub use lilia_plugin_creator::{
 pub use lilia_plugin_extensions::{
     DEFAULT_HOOK_TIMEOUT_MS, ExtensionsError, HookCommandDecision, HookConfigStore,
     HookDecisionKind, HookDryRunResult, HookEngine, HookEvent, HookExecutionOutcome,
-    HookMatcherKind, HookPayload, HookRule, HookScope, SKILLS_CONTEXT_PROVIDER_ID,
-    SkillDescriptor, SkillDiscoveryReport, SkillParseWarning, SkillRegistry, SkillScope,
-    SkillsConfig, SlashSkillInvocation, create_global_skill, delete_global_skill,
+    HookMatcherKind, HookPayload, HookRule, HookScope, SKILLS_CONTEXT_PROVIDER_ID, SkillDescriptor,
+    SkillDiscoveryReport, SkillParseWarning, SkillRegistry, SkillScope, SkillsConfig,
+    SlashSkillInvocation, create_global_skill, delete_global_skill,
 };
 pub use lilia_plugin_mcp::{
     ClaudeImportOptions, ClaudeImportReport, InMemoryCredentialResolver, KeyringCredentialResolver,
@@ -194,13 +194,13 @@ pub use runtime::{
 };
 pub use session_store::SqliteSessionPersistence;
 pub use subagent::{
-    CustomAgentDefinition, SUBAGENT_CANCEL_TOOL_NAME, SUBAGENT_LIST_TOOL_NAME,
-    SUBAGENT_PLUGIN_ID, SUBAGENT_SPAWN_TOOL_NAME, SUBAGENT_TOOL_PROTOCOL,
-    SessionWorkspaceOverrides, SubagentApprovalBroker, SubagentExecutionMode,
-    SubagentExecutionResult, SubagentLiveSubscription, SubagentLiveUpdate, SubagentManager,
-    SubagentNode, SubagentRecord, SubagentRunOutcome, SubagentSpawnRequest, SubagentTaskSpec,
-    SubagentTranscriptEntry, SubagentWorktreeDiff, SubagentWorktreeMergeResult,
-    discover_custom_agents, intersect_delegation_policy, project_subagent_tree,
+    CustomAgentDefinition, SUBAGENT_CANCEL_TOOL_NAME, SUBAGENT_LIST_TOOL_NAME, SUBAGENT_PLUGIN_ID,
+    SUBAGENT_SPAWN_TOOL_NAME, SUBAGENT_TOOL_PROTOCOL, SessionWorkspaceOverrides,
+    SubagentApprovalBroker, SubagentExecutionMode, SubagentExecutionResult,
+    SubagentLiveSubscription, SubagentLiveUpdate, SubagentManager, SubagentNode, SubagentRecord,
+    SubagentRunOutcome, SubagentSpawnRequest, SubagentTaskSpec, SubagentTranscriptEntry,
+    SubagentWorktreeDiff, SubagentWorktreeMergeResult, discover_custom_agents,
+    intersect_delegation_policy, project_subagent_tree,
 };
 pub use task_bridge::{LiliaTaskBridge, PreparedTaskTurn};
 pub use terminal::{
@@ -208,7 +208,10 @@ pub use terminal::{
     TerminalWakeupEvent, TerminalWakeupSink, TerminalWakeupSubscription, clamp_terminal_dimensions,
     parse_ansi_to_grid_snapshot,
 };
-pub use timeline_projection::{TimelineStepKind, project_trajectory_to_timeline_events};
+pub use timeline_projection::{
+    TimelineDisplayPayload, TimelineRecalledMemory, TimelineRole, TimelineStepKind, TimelineTone,
+    project_trajectory_to_timeline_events,
+};
 pub use trajectory::{LiliaTrajectoryView, RecalledMemoryRef, pending_approvals_from_events};
 pub use usage_stats::{
     DEFAULT_USAGE_HEATMAP_WEEKS, GlobalUsageStats, ModelUsageStats, UsageHeatmapDay,

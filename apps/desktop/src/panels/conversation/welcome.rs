@@ -18,15 +18,13 @@ use crate::panels::status_bar::format_compact_tokens;
 use crate::store::{
     ConversationStoreStoreFields, DetectedEnvProviderRowStoreFields, GlobalUsageOverview,
     ModelUsageRow, SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields,
-    UsageRangeOverview, WorkbenchStore, WorkbenchStoreStoreFields,
+    TimelineStoreStoreFields, UsageRangeOverview, WorkbenchStore, WorkbenchStoreStoreFields,
 };
 use crate::target_ids::{self, bind_target};
 
 // 26 weeks * 15px + 25 gaps * 4px + 2px CalendarHeatmap hover-ring margin = 492px;
-// 492px + 2 * 16px card padding = 524px.
+// 492px + 2 * SpacingStep::Lg (16px) card padding = 524px.
 const CARD_WIDTH_PX: f32 = 524.0;
-const CARD_PAD_X_PX: f32 = 16.0;
-const CARD_PAD_Y_PX: f32 = 14.0;
 const HEATMAP_CELL_PX: f32 = 15.0;
 const HEATMAP_GAP_PX: f32 = 4.0;
 const HEATMAP_CELL_RADIUS_PX: f32 = 3.0;
@@ -58,13 +56,16 @@ fn build_stat_tile(label: &'static str, value: String) -> impl IntoView {
     let mut card = Card::new()
         .kind(CardKind::Raised)
         .border(SemanticColorRole::BorderSoft)
-        .radius(RadiusTier::Md)
-        .padding_xy(10.0, 8.0);
-    card.style = card.style.clone().surface(SemanticColorRole::Raised);
+        .radius(RadiusTier::Md);
+    card.style = card
+        .style
+        .clone()
+        .surface(SemanticColorRole::Raised)
+        .padding_step(SpacingStep::Sm, SpacingStep::Sm)
+        .gap_step(SpacingStep::Xxs);
     {
         let layout = card.style.layout_mut();
         layout.direction = Some(FlexDirection::Column);
-        layout.gap = Some(LengthSpec::Px(2.0));
         layout.width = Some(LengthSpec::Px(0.0));
         layout.flex_grow = Some(1.0);
         layout.flex_shrink = Some(1.0);
@@ -152,7 +153,8 @@ fn build_heatmap_matrix(range: &UsageRangeOverview) -> impl IntoView + use<> {
 
 fn build_overview_body(range: &UsageRangeOverview) -> AnyView {
     let tiles_row_1 = widget(
-        Stack::bar(8.0)
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Sm)
             .width(LengthSpec::Fill)
             .min_width(LengthSpec::Px(0.0)),
     )
@@ -163,7 +165,8 @@ fn build_overview_body(range: &UsageRangeOverview) -> AnyView {
     ));
 
     let tiles_row_2 = widget(
-        Stack::bar(8.0)
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Sm)
             .width(LengthSpec::Fill)
             .min_width(LengthSpec::Px(0.0)),
     )
@@ -174,7 +177,8 @@ fn build_overview_body(range: &UsageRangeOverview) -> AnyView {
     ));
 
     let tiles_grid = widget(
-        Stack::column(8.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Sm)
             .width(LengthSpec::Fill)
             .min_width(LengthSpec::Px(0.0)),
     )
@@ -205,7 +209,8 @@ fn build_overview_body(range: &UsageRangeOverview) -> AnyView {
     );
 
     widget(
-        Stack::column(12.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Md)
             .align(AlignSpec::Start)
             .width(LengthSpec::Fill)
             .min_width(LengthSpec::Px(0.0)),
@@ -222,7 +227,8 @@ fn build_model_row(row: &ModelUsageRow) -> AnyView {
         format!(" · {}", row.estimated_cost_label)
     };
     let top_row = widget(
-        Stack::bar(8.0)
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Sm)
             .align(AlignSpec::Center)
             .width(LengthSpec::Fill)
             .min_width(LengthSpec::Px(0.0)),
@@ -271,13 +277,16 @@ fn build_model_row(row: &ModelUsageRow) -> AnyView {
     let mut card = Card::new()
         .kind(CardKind::Raised)
         .border(SemanticColorRole::BorderSoft)
-        .radius(RadiusTier::Md)
-        .padding_xy(10.0, 8.0);
-    card.style = card.style.clone().surface(SemanticColorRole::Raised);
+        .radius(RadiusTier::Md);
+    card.style = card
+        .style
+        .clone()
+        .surface(SemanticColorRole::Raised)
+        .padding_step(SpacingStep::Sm, SpacingStep::Sm)
+        .gap_step(SpacingStep::Xs);
     {
         let layout = card.style.layout_mut();
         layout.direction = Some(FlexDirection::Column);
-        layout.gap = Some(LengthSpec::Px(5.0));
         layout.width = Some(LengthSpec::Fill);
         layout.min_width = Some(LengthSpec::Px(0.0));
     }
@@ -293,7 +302,8 @@ fn build_models_body(range: &UsageRangeOverview) -> AnyView {
     }
 
     widget(
-        Stack::column(6.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xs)
             .width(LengthSpec::Fill)
             .min_width(LengthSpec::Px(0.0)),
     )
@@ -361,7 +371,8 @@ fn build_usage_card(store: Store<WorkbenchStore>) -> impl IntoView {
     ));
 
     let header_bar = widget(
-        Stack::bar(8.0)
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Sm)
             .align(AlignSpec::Center)
             .justify(JustifySpec::SpaceBetween)
             .width(LengthSpec::Fill)
@@ -372,7 +383,7 @@ fn build_usage_card(store: Store<WorkbenchStore>) -> impl IntoView {
     let body = dynamic(
         move || {
             (
-                conv.global_usage().get(),
+                conv.timeline().global_usage().get(),
                 active_tab.get(),
                 active_range.get(),
             )
@@ -391,12 +402,15 @@ fn build_usage_card(store: Store<WorkbenchStore>) -> impl IntoView {
         .kind(CardKind::Surface)
         .border(SemanticColorRole::BorderSoft)
         .radius(RadiusTier::Xl)
-        .padding_xy(CARD_PAD_X_PX, CARD_PAD_Y_PX)
         .accessible_name("使用统计");
+    card.style = card
+        .style
+        .clone()
+        .padding_step(SpacingStep::Lg, SpacingStep::Md)
+        .gap_step(SpacingStep::Md);
     {
         let layout = card.style.layout_mut();
         layout.direction = Some(FlexDirection::Column);
-        layout.gap = Some(LengthSpec::Px(12.0));
         layout.width = Some(LengthSpec::Fill);
         layout.max_width = Some(LengthSpec::Px(CARD_WIDTH_PX));
         layout.min_width = Some(LengthSpec::Px(0.0));
@@ -458,11 +472,13 @@ pub(super) fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoVie
                                         .size(ControlSize::Small)
                                         .icon(tabler::SPARKLES),
                                 )
-                                .on_cx(move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(DesktopMessage::from(
-                                        SettingsMsg::ImportEnvProvider(env_var.clone()),
-                                    ));
-                                }),
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            SettingsMsg::ImportEnvProvider(env_var.clone()),
+                                        ));
+                                    },
+                                ),
                                 target,
                             )
                         })
@@ -470,7 +486,7 @@ pub(super) fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoVie
                             Stack::row(0.0)
                                 .gap_step(SpacingStep::Xs)
                                 .wrap(true)
-                                .justify(JustifySpec::Start),
+                                .justify(JustifySpec::Center),
                         ))
                 },
             );
@@ -480,7 +496,7 @@ pub(super) fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoVie
                     .gap_step(SpacingStep::Xs)
                     .wrap(true)
                     .align(AlignSpec::Center)
-                    .justify(JustifySpec::Start)
+                    .justify(JustifySpec::Center)
                     .width(LengthSpec::Fill)
                     .min_width(LengthSpec::Px(0.0)),
             )
@@ -492,7 +508,7 @@ pub(super) fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoVie
         widget(
             Stack::column(0.0)
                 .gap_step(SpacingStep::Md)
-                .align(AlignSpec::Start)
+                .align(AlignSpec::Center)
                 .width(LengthSpec::Percent(100.0))
                 .min_width(LengthSpec::Px(0.0)),
         ),

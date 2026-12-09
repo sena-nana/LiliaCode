@@ -8,10 +8,9 @@ pub mod settings;
 pub mod status_bar;
 pub mod subagents_view;
 pub mod terminal_view;
-pub mod timeline_row;
 
 pub use browser_view::build_browser_view;
-pub use conversation::build_center_stage;
+pub use conversation::{build_center_stage, build_timeline_row};
 pub use diff_view::build_diff_view;
 pub use files_view::build_files_view;
 pub use left_rail::{build_left_rail, build_settings_sidebar};
@@ -20,17 +19,35 @@ pub use settings::build_settings_view;
 pub use status_bar::build_composer_footer_bar;
 pub use subagents_view::build_subagents_view;
 pub use terminal_view::{build_terminal_dock_view, build_terminal_view};
-pub use timeline_row::build_timeline_row;
 
 use nana_ui::CardKind;
 use nana_ui::runtime::{
-    AlignSpec, Card, ElevationRole, FlexDirection, JustifySpec, LengthSpec, SemanticColorRole,
-    Stack,
+    AlignSpec, Card, ControlSize, ElevationRole, FlexDirection, JustifySpec, LengthSpec,
+    SemanticColorRole, Stack, Toolbar,
 };
-use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, SquareSize};
+use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, SquareSize, ThemeToken};
 
 pub(crate) const CHAT_CONTENT_MAX_WIDTH: f32 = 760.0;
 pub(crate) const PANEL_INSET_X: SpacingStep = SpacingStep::Lg;
+
+pub(crate) fn panel_toolbar(label: &'static str) -> Toolbar {
+    let mut bar = Toolbar::new().label(label).chrome(false);
+    let layout = bar.style.layout_mut();
+    layout.min_width = Some(LengthSpec::Px(0.0));
+    layout.theme.padding_left = Some(ThemeToken::Space(PANEL_INSET_X).into());
+    layout.theme.padding_right = Some(ThemeToken::Space(PANEL_INSET_X).into());
+    bar
+}
+
+pub(crate) fn centered_empty_slot() -> Stack {
+    Stack::fill_column(0.0)
+        .gap_step(SpacingStep::Md)
+        .padding_step(PANEL_INSET_X, SpacingStep::Xxxl)
+        .align(AlignSpec::Center)
+        .justify(JustifySpec::Center)
+        .min_width(LengthSpec::Px(0.0))
+        .min_height(LengthSpec::Px(0.0))
+}
 
 pub(crate) fn surface_item_card(gap: impl Into<SpacingStep>) -> Card {
     let mut card = Card::new().kind(CardKind::Surface);
@@ -51,7 +68,7 @@ pub(crate) fn timeline_icon_disc() -> Stack {
         .surface(SemanticColorRole::Background);
     let style = disc
         .node_style()
-        .square(SquareSize::IconButton)
+        .square(SquareSize::Control(ControlSize::Small))
         .radius(RadiusTier::Full);
     disc.style(style)
 }

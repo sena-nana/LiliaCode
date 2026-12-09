@@ -13,7 +13,8 @@ use nana_ui::theme::{RadiusTier, SpacingStep, TypeRole};
 
 use crate::messages::{ConversationMsg, ShellMsg};
 use crate::store::{
-    ConversationStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
+    ConversationStoreStoreFields, GitStoreStoreFields, LiveStreamStoreStoreFields,
+    SettingsStoreStoreFields, ShellStoreStoreFields, TimelineStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
 };
 use crate::target_ids::{self, bind_target};
@@ -57,8 +58,10 @@ pub fn build_composer_footer_bar(
             };
             let trigger_label_for_menu = compute_label.clone();
 
-            let mut trigger_style = NodeStyle::default();
-            trigger_style.foreground = Some(SemanticColorRole::Muted);
+            let mut trigger_style = NodeStyle {
+                foreground: Some(SemanticColorRole::Muted),
+                ..Default::default()
+            };
             {
                 let layout = trigger_style.layout_mut();
                 layout.min_width = Some(LengthSpec::Px(0.0));
@@ -177,8 +180,8 @@ pub fn build_composer_footer_bar(
     let branch_button = when(
         move || {
             !shell.active_project_id().get().is_empty()
-                && tools.git_is_repo().get()
-                && !tools.git_branch().get().trim().is_empty()
+                && tools.git().git_is_repo().get()
+                && !tools.git().git_branch().get().trim().is_empty()
         },
         move || {
             bind_target(
@@ -192,7 +195,7 @@ pub fn build_composer_footer_bar(
                 })
                 .flex_shrink(1.0)
                 .min_width(LengthSpec::Px(0.0))
-                .label(move || tools.git_branch().get().trim().to_owned())
+                .label(move || tools.git().git_branch().get().trim().to_owned())
                 .on_cx(|_, _: &Activate, cx| {
                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                         ShellMsg::SelectTab(WorkbenchTab::Diff),
@@ -225,22 +228,24 @@ pub fn build_composer_footer_bar(
     .min_width(LengthSpec::Px(0.0))
     .visible(move || {
         settings.total_tokens().get() > 0
-            || conv.telemetry_context_window().get() > 0
+            || conv.timeline().telemetry_context_window().get() > 0
             || settings.cache_hit_label().get().trim() != "--"
-            || conv.telemetry_cost_label().get() != "$0.00"
+            || conv.timeline().telemetry_cost_label().get() != "$0.00"
     })
     .disabled(move || {
         let active_task = shell.active_task_id().get();
         let generating = !active_task.is_empty()
             && conv
+                .live()
                 .generating_task_ids()
                 .get()
                 .iter()
                 .any(|id| id == &active_task);
-        generating || conv.timeline_entries().is_empty()
+        generating || conv.timeline().timeline_entries().is_empty()
     })
     .bind(move |btn| {
         let high = conv
+            .timeline()
             .telemetry_context_percent()
             .get()
             .is_some_and(|pct| pct >= 80);
@@ -251,11 +256,11 @@ pub fn build_composer_footer_bar(
         });
     })
     .label(move || {
-        let used = conv.telemetry_context_used_tokens().get();
-        let window = conv.telemetry_context_window().get();
-        let pct = conv.telemetry_context_percent().get();
+        let used = conv.timeline().telemetry_context_used_tokens().get();
+        let window = conv.timeline().telemetry_context_window().get();
+        let pct = conv.timeline().telemetry_context_percent().get();
         let cache = settings.cache_hit_label().get();
-        let cost = conv.telemetry_cost_label().get();
+        let cost = conv.timeline().telemetry_cost_label().get();
         let ctx_part = match (window > 0, pct) {
             (true, Some(p)) => format!(
                 "上下文 {p}% ({}/{})",

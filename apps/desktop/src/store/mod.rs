@@ -17,44 +17,6 @@ pub use settings::*;
 pub use shell::*;
 pub use tools::*;
 
-#[derive(Clone, Debug, PartialEq, Eq, Store)]
-pub struct WorkspaceSearchHitRow {
-    pub id: String,
-    pub path: String,
-    pub line: u32,
-    pub column: u32,
-    pub text: String,
-    pub context_preview: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Store)]
-pub struct GitStashEntryRow {
-    pub index: usize,
-    pub reference: String,
-    pub branch: String,
-    pub message: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Store)]
-pub struct GitLogEntryRow {
-    pub hash: String,
-    pub short_hash: String,
-    pub author_name: String,
-    pub timestamp: String,
-    pub subject: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Store)]
-pub struct GitWorktreeRow {
-    pub path: String,
-    pub branch: String,
-    pub head: String,
-    pub is_bare: bool,
-    pub is_detached: bool,
-    pub is_locked: bool,
-    pub is_prunable: bool,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WorkbenchTab {
     #[default]
@@ -205,14 +167,14 @@ impl WorkbenchStore {
         shell.tasks = task_rows;
 
         let mut conversation = ConversationStore::initial(mode);
-        conversation.pending_approval_count = pending_approval_count;
-        conversation.timeline_event_count = timeline_event_count;
-        conversation.timeline_entries = timeline_entries;
-        conversation.approvals = approval_rows;
+        conversation.interactions.pending_approval_count = pending_approval_count;
+        conversation.timeline.timeline_event_count = timeline_event_count;
+        conversation.timeline.timeline_entries = timeline_entries;
+        conversation.interactions.approvals = approval_rows;
 
         let mut tools = ToolsStore::initial(String::from("请选择包含工作区的项目以查看 Git 状态"));
-        tools.trajectory = trajectory;
-        tools.terminal_records = terminal_records;
+        tools.subagents.trajectory = trajectory;
+        tools.terminal.terminal_records = terminal_records;
 
         let mut settings = SettingsStore::initial(mode);
         settings.provider_ready = provider_ready;
@@ -298,18 +260,21 @@ pub fn effective_right_panel(store: Store<WorkbenchStore>) -> WorkbenchTab {
 }
 
 pub fn has_blocking_interaction(store: Store<WorkbenchStore>) -> bool {
-    let conv = store.conversation();
-    !conv.approvals().get().is_empty()
-        || !conv.pending_plan_reviews().get().is_empty()
-        || !conv.pending_ask_users().get().is_empty()
+    let interactions = store.conversation().interactions();
+    !interactions.approvals().get().is_empty()
+        || !interactions.pending_plan_reviews().get().is_empty()
+        || !interactions.pending_ask_users().get().is_empty()
         || !store.settings().mcp_elicitations().get().is_empty()
 }
 
 pub fn has_blocking_interaction_untracked(store: Store<WorkbenchStore>) -> bool {
-    let conv = store.conversation();
-    !conv.approvals().get_untracked().is_empty()
-        || !conv.pending_plan_reviews().get_untracked().is_empty()
-        || !conv.pending_ask_users().get_untracked().is_empty()
+    let interactions = store.conversation().interactions();
+    !interactions.approvals().get_untracked().is_empty()
+        || !interactions
+            .pending_plan_reviews()
+            .get_untracked()
+            .is_empty()
+        || !interactions.pending_ask_users().get_untracked().is_empty()
         || !store
             .settings()
             .mcp_elicitations()

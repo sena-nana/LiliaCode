@@ -249,27 +249,15 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
         move || settings.active_settings_section().get(),
         move |section| {
             let section_val = *section;
-            let show_refresh = matches!(
-                section_val,
-                SettingsSection::Capabilities | SettingsSection::Advanced
-            );
-
-            let refresh_bar = show_refresh.then(|| {
-                widget(
-                    Stack::bar(0.0)
-                        .gap_step(SpacingRole::Buttons)
-                        .justify(JustifySpec::End)
-                        .min_width(LengthSpec::Px(0.0)),
-                )
-                .children(
-                    bind_target(subtle_small_button("刷新状态"), target_ids::PLUGINS_REFRESH)
-                        .on_cx(|_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                SettingsMsg::RefreshRuntime,
-                            ));
-                        }),
-                )
-            });
+            let make_refresh_btn = || {
+                bind_target(subtle_small_button("刷新状态"), target_ids::PLUGINS_REFRESH)
+                    .flex_shrink(0.0)
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            SettingsMsg::RefreshRuntime,
+                        ));
+                    })
+            };
 
             let body_view = match section_val {
                 SettingsSection::Appearance => appearance::build_appearance_card(store).into_any(),
@@ -315,6 +303,15 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             target_ids::SETTINGS_CAPABILITIES_SUBTAB_WEB_SEARCH,
                         ),
                     ));
+                    let header_row = widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingRole::Buttons)
+                            .wrap(true)
+                            .align(AlignSpec::Center)
+                            .justify(JustifySpec::SpaceBetween)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((subtab_bar, make_refresh_btn()));
                     let sub_body = dynamic(
                         move || settings.capabilities_subtab().get(),
                         move |subtab| match subtab.as_str() {
@@ -326,7 +323,7 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         },
                     );
                     widget(settings_section_column())
-                        .children((subtab_bar, sub_body))
+                        .children((header_row, sub_body))
                         .into_any()
                 }
                 SettingsSection::MemoryAutomations => {
@@ -425,6 +422,15 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             target_ids::SETTINGS_ADVANCED_SUBTAB_DATA_IMPORT,
                         ),
                     ));
+                    let header_row = widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingRole::Buttons)
+                            .wrap(true)
+                            .align(AlignSpec::Center)
+                            .justify(JustifySpec::SpaceBetween)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((subtab_bar, make_refresh_btn()));
                     let sub_body = dynamic(
                         move || settings.advanced_subtab().get(),
                         move |subtab| match subtab.as_str() {
@@ -438,7 +444,7 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         },
                     );
                     widget(settings_section_column())
-                        .children((subtab_bar, sub_body))
+                        .children((header_row, sub_body))
                         .into_any()
                 }
             };
@@ -448,7 +454,7 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .width(LengthSpec::Percent(100.0))
                     .max_width(CHAT_CONTENT_MAX_WIDTH),
             )
-            .children((refresh_bar, body_view))
+            .children(body_view)
         },
     );
 

@@ -1,0 +1,1087 @@
+use super::*;
+
+impl LiliaDesktopApp {
+    pub fn dispatch_window_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        action: &ActionId,
+    ) -> Result<(), DesktopError> {
+        let key_ctx = self.key_context_for_window(window_id, cx);
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        if !session.registry.is_available(action, &key_ctx) {
+            return Ok(());
+        }
+        let store = session.store;
+        let current_project = store.shell().active_project_id().get_untracked();
+        let current_task = store.shell().active_task_id().get_untracked();
+
+        if action.as_str() == ACTION_OPEN_PROJECT {
+            if let Some(ctx) = session.program_context.as_ref() {
+                ctx.dispatch(ShellMsg::PickProjectFolder.into());
+                return Ok(());
+            }
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "当前窗口未连接到桌面文件选择器上下文",
+            ))));
+        }
+
+        if let Some(mode) = mode_for_action_id(action) {
+            self.harness_write().switch_mode(mode)?;
+            self.sync_store_from_harness(
+                store,
+                (!current_project.is_empty()).then_some(current_project.as_str()),
+                (!current_task.is_empty()).then_some(current_task.as_str()),
+                Some(format!(
+                    "已切换至{}模式",
+                    crate::store::mode_label_zh(mode.as_str())
+                )),
+            )?;
+            self.persist_workspace_layout_prefs(window_id);
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+
+        if let Some(tab) = tab_for_action_id(action) {
+            return self.select_tab(window_id, cx, tab);
+        }
+
+        if action.as_str() == ACTION_REFRESH_DIFF {
+            return self.refresh_diff(window_id, cx);
+        }
+
+        if action.as_str() == ACTION_REFRESH_FILES {
+            return self.refresh_workspace_files(window_id, cx);
+        }
+
+        if action.as_str() == ACTION_REFRESH_RUNTIME {
+            return self.refresh_runtime(window_id, cx);
+        }
+
+        if action.as_str() == ACTION_TOGGLE_SIDEBAR {
+            return self.toggle_sidebar(window_id, cx);
+        }
+
+        if action.as_str() == ACTION_TOGGLE_INSPECTOR {
+            return self.toggle_inspector(window_id, cx);
+        }
+
+        if action.as_str() == ACTION_TOGGLE_TERMINAL {
+            return self.toggle_right_panel(window_id, cx, WorkbenchTab::Terminal);
+        }
+
+        if action.as_str() == ACTION_TOGGLE_THEME {
+            let next = match self.ui.appearance {
+                ThemeAppearance::Light => ThemeAppearance::Dark,
+                ThemeAppearance::Dark | ThemeAppearance::Custom => ThemeAppearance::Light,
+            };
+            return self.set_theme(window_id, cx, next);
+        }
+
+        if action.as_str() == ACTION_STOP_GENERATION {
+            return self.stop_generation(window_id, cx);
+        }
+
+        if action.as_str() == ACTION_FIND_IN_CONVERSATION {
+            if let Some(session) = self.windows.get(&window_id) {
+                let active_tab = session.store.shell().active_tab().get_untracked();
+                let files_visible = !active_tab.is_full_page()
+                    && is_dock_pane_open_untracked(session.store, WorkbenchTab::Files);
+                let editor_focused = files_visible
+                    && session
+                        .targets
+                        .mounted_node_id(cx.world(), crate::target_ids::FILES_EDITOR)
+                        .zip(cx.world().focused(session.document))
+                        .is_some_and(|(ed, foc)| is_same_or_descendant(cx.world(), foc, ed));
+                if editor_focused {
+                    let next = session
+                        .store
+                        .tools()
+                        .files()
+                        .files_find_open_seq()
+                        .get_untracked()
+                        .wrapping_add(1);
+                    session
+                        .store
+                        .tools()
+                        .files()
+                        .files_find_open_seq()
+                        .set(next);
+                    cx.flush_reactive()?;
+                    return Ok(());
+                }
+            }
+            return self.open_conversation_search(window_id, cx);
+        }
+
+        if action.as_str() == ACTION_TOGGLE_PLAN_MODE {
+            return self.toggle_plan_mode(window_id, cx);
+        }
+
+        if action.as_str() == ACTION_FORK_SESSION {
+            return self.fork_task_at_turn(window_id, cx, None);
+        }
+
+        if action.as_str() == ACTION_COMPACT_SESSION {
+            return self.compact_active_session(window_id, cx);
+        }
+
+        if action.as_str() == ACTION_NEW_TASK {
+            let (project_id, task_id, title, created_default) =
+                self.create_bound_task(&current_project)?;
+            self.sync_store_from_harness(
+                store,
+                Some(&project_id),
+                Some(&task_id),
+                Some(format!("已新建会话 {title}")),
+            )?;
+            if created_default {
+                self.show_toast(
+                    store,
+                    "info",
+                    "未打开本地项目，已默认关联当前目录，可随时在左下角切换项目",
+                );
+            }
+            self.persist_workspace_layout_prefs(window_id);
+            self.sync_breadcrumb(window_id, cx)?;
+            cx.flush_reactive()?;
+            self.focus_composer(window_id, cx);
+        }
+
+        Ok(())
+    }
+
+    pub fn select_tab(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        tab: WorkbenchTab,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if !store.shell().activity_focus_id().get_untracked().is_empty() {
+            store.shell().activity_focus_id().set(String::new());
+        }
+        if tab.is_inspector_detail() {
+            open_dock_pane_in_store(store, tab);
+            self.sync_tab_passive_data(store, tab)?;
+            if tab == WorkbenchTab::Terminal {
+                let _ = self.handle_terminal_browser_message(
+                    window_id,
+                    cx,
+                    None,
+                    TerminalBrowserMsg::PtyAutoSpawnIfNeeded,
+                );
+            }
+        } else if tab == WorkbenchTab::Conversation {
+            hide_all_dock_panes_in_store(store);
+            if store.shell().active_tab().get_untracked() != WorkbenchTab::Conversation {
+                store.shell().active_tab().set(WorkbenchTab::Conversation);
+            }
+        } else {
+            if store.shell().active_tab().get_untracked() != tab {
+                store.shell().active_tab().set(tab);
+            }
+            self.sync_tab_passive_data(store, tab)?;
+        }
+        self.refresh_global_pending_interactions(window_id, None);
+        self.sync_dock_layout_prefs_from_store(store, cx);
+        self.persist_workspace_layout_prefs(window_id);
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        self.sync_runtime_dock(window_id, cx)?;
+        Ok(())
+    }
+
+    pub fn open_activity_detail(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        tab: WorkbenchTab,
+        focus_id: Option<String>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let focus = focus_id.unwrap_or_default();
+        if store.shell().activity_focus_id().get_untracked() != focus {
+            store.shell().activity_focus_id().set(focus);
+        }
+        if tab.is_inspector_detail() {
+            open_dock_pane_in_store(store, tab);
+        } else if store.shell().active_tab().get_untracked() != tab {
+            store.shell().active_tab().set(tab);
+        }
+        self.sync_tab_passive_data(store, tab)?;
+        if tab == WorkbenchTab::Terminal {
+            let _ = self.handle_terminal_browser_message(
+                window_id,
+                cx,
+                None,
+                TerminalBrowserMsg::PtyAutoSpawnIfNeeded,
+            );
+        }
+        self.refresh_global_pending_interactions(window_id, None);
+        self.sync_dock_layout_prefs_from_store(store, cx);
+        self.persist_workspace_layout_prefs(window_id);
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        self.sync_runtime_dock(window_id, cx)?;
+        Ok(())
+    }
+
+    pub fn toggle_right_panel(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        panel: WorkbenchTab,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let panel = normalize_right_panel(panel);
+        let active_tab = store.shell().active_tab().get_untracked();
+        let active_right =
+            normalize_right_panel(store.shell().active_right_panel().get_untracked());
+        let currently_open = !active_tab.is_full_page()
+            && is_dock_pane_open_untracked(store, panel)
+            && (panel == WorkbenchTab::Terminal || active_right == panel);
+        if currently_open {
+            hide_dock_pane_in_store(store, panel);
+        } else {
+            open_dock_pane_in_store(store, panel);
+            self.sync_tab_passive_data(store, panel)?;
+            if panel == WorkbenchTab::Terminal {
+                let _ = self.handle_terminal_browser_message(
+                    window_id,
+                    cx,
+                    None,
+                    TerminalBrowserMsg::PtyAutoSpawnIfNeeded,
+                );
+            }
+        }
+        self.refresh_global_pending_interactions(window_id, None);
+        self.sync_dock_layout_prefs_from_store(store, cx);
+        self.persist_workspace_layout_prefs(window_id);
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        self.sync_runtime_dock(window_id, cx)?;
+        Ok(())
+    }
+
+    pub fn close_right_panel(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let active_panel =
+            normalize_right_panel(store.shell().active_right_panel().get_untracked());
+        hide_dock_pane_in_store(store, active_panel);
+        self.refresh_global_pending_interactions(window_id, None);
+        self.sync_dock_layout_prefs_from_store(store, cx);
+        self.persist_workspace_layout_prefs(window_id);
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        self.sync_runtime_dock(window_id, cx)?;
+        Ok(())
+    }
+
+    pub(crate) fn sync_dock_targets(&self, window_id: WindowId, cx: &AppContext) {
+        let Some(session) = self.windows.get(&window_id) else {
+            return;
+        };
+        let full_page = session
+            .store
+            .shell()
+            .active_tab()
+            .get_untracked()
+            .is_full_page();
+        let roots = session.mounted.roots().to_vec();
+        let Some(dock) = (!full_page).then(|| find_dock_entity(cx, &roots)).flatten() else {
+            if let Some(prev) = session.targets.node_id(crate::target_ids::INSPECTOR) {
+                session
+                    .targets
+                    .unregister(crate::target_ids::INSPECTOR, prev);
+            }
+            if let Some(prev) = session.targets.node_id(crate::target_ids::INSPECTOR_CLOSE) {
+                session
+                    .targets
+                    .unregister(crate::target_ids::INSPECTOR_CLOSE, prev);
+            }
+            return;
+        };
+
+        let active_panel = session.store.shell().active_right_panel().get_untracked();
+        let preferred_id = dock_id_for_tab(active_panel);
+        let close_buttons = cx.dock_close_buttons(dock);
+        let chosen = preferred_id
+            .and_then(|pref| {
+                close_buttons
+                    .iter()
+                    .find(|(id, _)| id.as_ref() == pref)
+                    .cloned()
+            })
+            .or_else(|| close_buttons.first().cloned());
+
+        if let Some((chosen_id, close_btn)) = chosen {
+            session
+                .targets
+                .register(crate::target_ids::INSPECTOR_CLOSE, close_btn);
+            let content_node = cx
+                .read(dock, |d| {
+                    d.visible_root()
+                        .and_then(|vis| find_visible_pane_content(&vis, chosen_id.as_ref()))
+                })
+                .ok()
+                .flatten();
+            if let Some(node) = content_node {
+                session.targets.register(crate::target_ids::INSPECTOR, node);
+            } else if let Some(prev) = session.targets.node_id(crate::target_ids::INSPECTOR) {
+                session
+                    .targets
+                    .unregister(crate::target_ids::INSPECTOR, prev);
+            }
+        } else {
+            if let Some(prev) = session.targets.node_id(crate::target_ids::INSPECTOR) {
+                session
+                    .targets
+                    .unregister(crate::target_ids::INSPECTOR, prev);
+            }
+            if let Some(prev) = session.targets.node_id(crate::target_ids::INSPECTOR_CLOSE) {
+                session
+                    .targets
+                    .unregister(crate::target_ids::INSPECTOR_CLOSE, prev);
+            }
+        }
+    }
+
+    pub(crate) fn sync_runtime_dock(
+        &self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let viewport = self.ui.window_size;
+        let toast_stack = session.toast_stack;
+        let full_page = session
+            .store
+            .shell()
+            .active_tab()
+            .get_untracked()
+            .is_full_page();
+        let roots = session.mounted.roots().to_vec();
+        let desired_root = session.store.shell().dock_root().get_untracked();
+        let desired_hidden: Vec<std::sync::Arc<str>> = session
+            .store
+            .shell()
+            .dock_hidden()
+            .get_untracked()
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        cx.update_component(toast_stack, |stack, _| {
+            crate::view::place_toast_stack(stack, viewport);
+        })?;
+        if !full_page && let Some(dock) = find_dock_entity(cx, &roots) {
+            let needs_update = cx
+                .read(dock, |d| {
+                    strip_dock_contents(&d.root) != desired_root || d.hidden != desired_hidden
+                })
+                .unwrap_or(false);
+            if needs_update {
+                cx.update_component(dock, |d, _| {
+                    d.root = desired_root;
+                    d.hidden = desired_hidden;
+                })?;
+                cx.assemble_dock_panels(dock)?;
+            }
+        }
+        self.sync_dock_targets(window_id, cx);
+        Ok(())
+    }
+
+    pub(super) fn pull_live_dock_state(
+        &self,
+        window_id: WindowId,
+        cx: &AppContext,
+    ) -> Option<(DockNode, Vec<String>)> {
+        let session = self.windows.get(&window_id)?;
+        let roots = session.mounted.roots().to_vec();
+        let dock = find_dock_entity(cx, &roots)?;
+        cx.read(dock, |d| {
+            let hidden = d.hidden.iter().map(|s| s.to_string()).collect();
+            (strip_dock_contents(&d.root), hidden)
+        })
+        .ok()
+    }
+
+    pub(super) fn handle_dock_hidden(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        id: &str,
+    ) -> Result<(), DesktopError> {
+        let live = self.pull_live_dock_state(window_id, cx);
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if let Some((root, mut hidden)) = live {
+            if !id.is_empty() && !hidden.iter().any(|item| item == id) {
+                hidden.push(id.to_owned());
+            }
+            store.shell().dock_root().set(root.clone());
+            store.shell().dock_hidden().set(hidden.clone());
+            sync_inspector_summary_from_dock(store, &root, &hidden);
+        } else if let Some(tab) = tab_for_dock_id(id) {
+            hide_dock_pane_in_store(store, tab);
+        }
+        self.refresh_global_pending_interactions(window_id, None);
+        self.sync_dock_layout_prefs_from_store(store, cx);
+        self.persist_workspace_layout_prefs(window_id);
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        self.sync_dock_targets(window_id, cx);
+        Ok(())
+    }
+
+    pub(super) fn handle_dock_activated(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        id: &str,
+    ) -> Result<(), DesktopError> {
+        let live = self.pull_live_dock_state(window_id, cx);
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if let Some((root, hidden)) = live {
+            store.shell().dock_root().set(root);
+            store.shell().dock_hidden().set(hidden);
+        }
+        if let Some(tab) = tab_for_dock_id(id)
+            && tab.is_inspector_detail()
+        {
+            store.shell().active_right_panel().set(tab);
+            if !store.shell().active_tab().get_untracked().is_full_page() {
+                store.shell().active_tab().set(tab);
+            }
+            store.shell().inspector_visible().set(true);
+            self.sync_tab_passive_data(store, tab)?;
+            if tab == WorkbenchTab::Terminal {
+                let _ = self.handle_terminal_browser_message(
+                    window_id,
+                    cx,
+                    None,
+                    TerminalBrowserMsg::PtyAutoSpawnIfNeeded,
+                );
+            }
+        }
+        self.sync_dock_layout_prefs_from_store(store, cx);
+        self.persist_workspace_layout_prefs(window_id);
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        self.sync_dock_targets(window_id, cx);
+        Ok(())
+    }
+
+    pub(super) fn handle_dock_layout_changed(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<(), DesktopError> {
+        let live = self.pull_live_dock_state(window_id, cx);
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if let Some((root, hidden)) = live {
+            store.shell().dock_root().set(root.clone());
+            store.shell().dock_hidden().set(hidden.clone());
+            sync_inspector_summary_from_dock(store, &root, &hidden);
+        }
+        let browser_open = !store.shell().active_tab().get_untracked().is_full_page()
+            && is_dock_pane_open_untracked(store, WorkbenchTab::Browser);
+        self.sync_dock_layout_prefs_from_store(store, cx);
+        self.persist_workspace_layout_prefs(window_id);
+        cx.flush_reactive()?;
+        self.sync_dock_targets(window_id, cx);
+        if browser_open {
+            self.sync_browser_viewport_to_panel_size(window_id, cx, context);
+        }
+        Ok(())
+    }
+
+    pub(super) fn reset_dock_layout(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(store) = self.live_store(window_id, cx) else {
+            return Ok(());
+        };
+        store.shell().dock_root().set(default_dock_root());
+        self.sync_dock_layout_prefs_from_store(store, cx);
+        self.persist_workspace_layout_prefs(window_id);
+        cx.flush_reactive()?;
+        self.sync_runtime_dock(window_id, cx)?;
+        Ok(())
+    }
+
+    pub(super) fn sync_tab_passive_data(
+        &self,
+        store: Store<WorkbenchStore>,
+        tab: WorkbenchTab,
+    ) -> Result<(), DesktopError> {
+        match tab {
+            WorkbenchTab::Diff => {
+                let project_id = store.shell().active_project_id().get_untracked();
+                self.sync_git_passive(store, &project_id)?;
+            }
+            WorkbenchTab::Files => {
+                self.refresh_workspace_files_in_store(store)?;
+            }
+            WorkbenchTab::Subagents => {
+                let task_id = store.shell().active_task_id().get_untracked();
+                self.sync_subagents_and_domain(store, &task_id)?;
+            }
+            WorkbenchTab::Browser => {
+                self.sync_browser(store);
+            }
+            WorkbenchTab::Settings => {
+                self.sync_providers(store)?;
+                self.sync_remote(store)?;
+                self.sync_web_search(store);
+                self.sync_custom_profiles(store);
+                self.sync_m10_settings_data(store);
+                self.sync_runtime_introspection(store)?;
+                self.sync_extensions_config(store)?;
+            }
+            WorkbenchTab::Conversation | WorkbenchTab::Terminal => {}
+        }
+        Ok(())
+    }
+
+    pub fn toggle_sidebar(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(store) = self.live_store(window_id, cx) else {
+            return Ok(());
+        };
+        let next = !self.persistence.layout_prefs().sidebar_visible;
+        self.persistence
+            .update_layout_prefs(|prefs| prefs.sidebar_visible = next, false, false);
+        if store.shell().sidebar_visible().get_untracked() != next {
+            store.shell().sidebar_visible().set(next);
+        }
+        self.persist_workspace_layout_prefs(window_id);
+        cx.flush_reactive()?;
+        self.sync_runtime_dock(window_id, cx)?;
+        Ok(())
+    }
+
+    pub fn set_theme(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        appearance: ThemeAppearance,
+    ) -> Result<(), DesktopError> {
+        let pref = match appearance {
+            ThemeAppearance::Light => ThemePreference::Light,
+            ThemeAppearance::Dark | ThemeAppearance::Custom => ThemePreference::Dark,
+        };
+        self.set_theme_preference(window_id, cx, pref)
+    }
+
+    pub fn set_theme_preference(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        pref: ThemePreference,
+    ) -> Result<(), DesktopError> {
+        self.ui.theme_preference = pref;
+        let resolved = pref.resolve(self.ui.system_appearance);
+        self.ui.appearance = resolved;
+        let theme_str = appearance_name(resolved);
+        let pref_str = pref.as_str();
+        let home = self.harness_read().paths().home().to_path_buf();
+        if self.dispatch_context_for(window_id, None).is_some() {
+            std::thread::spawn(move || {
+                let _ = write_theme_preference_to_home(&home, pref);
+            });
+        } else {
+            let _ = write_theme_preference_to_home(&home, pref);
+        }
+        install_theme_definition(cx, &self.theme_definition())?;
+        if let Some(session) = self.windows.get(&window_id) {
+            if session.store.shell().theme_name().get_untracked() != theme_str {
+                session.store.shell().theme_name().set(theme_str.to_owned());
+            }
+            if session.store.shell().theme_preference().get_untracked() != pref_str {
+                session
+                    .store
+                    .shell()
+                    .theme_preference()
+                    .set(pref_str.to_owned());
+            }
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn apply_appearance_event_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        event: AppearanceEvent,
+    ) -> Result<(), DesktopError> {
+        let mut theme_id = match self.ui.appearance {
+            ThemeAppearance::Light => ThemeId::new("nana.light"),
+            ThemeAppearance::Dark | ThemeAppearance::Custom => ThemeId::new("nana.dark"),
+        };
+        let is_theme_event = matches!(event, AppearanceEvent::Theme(_));
+        if !apply_appearance_event(&mut theme_id, &mut self.ui.appearance_settings, event) {
+            return Ok(());
+        }
+        if is_theme_event {
+            let next_pref = if theme_id.as_str() == "nana.light" {
+                ThemePreference::Light
+            } else {
+                ThemePreference::Dark
+            };
+            self.ui.theme_preference = next_pref;
+            self.ui.appearance = next_pref.resolve(self.ui.system_appearance);
+        }
+        let pref = self.ui.theme_preference;
+        let pref_str = pref.as_str();
+        let theme_str = appearance_name(self.ui.appearance);
+        let home = self.harness_read().paths().home().to_path_buf();
+        let settings_snapshot = self.ui.appearance_settings;
+        if self.dispatch_context_for(window_id, None).is_some() {
+            std::thread::spawn(move || {
+                let _ = write_theme_preference_to_home(&home, pref);
+                let _ = write_appearance_settings_to_home(&home, &settings_snapshot);
+            });
+        } else {
+            let _ = write_theme_preference_to_home(&home, pref);
+            let _ = write_appearance_settings_to_home(&home, &settings_snapshot);
+        }
+        install_theme_definition(cx, &self.theme_definition())?;
+        if let Some(session) = self.windows.get(&window_id) {
+            if session.store.shell().theme_name().get_untracked() != theme_str {
+                session.store.shell().theme_name().set(theme_str.to_owned());
+            }
+            if session.store.shell().theme_preference().get_untracked() != pref_str {
+                session
+                    .store
+                    .shell()
+                    .theme_preference()
+                    .set(pref_str.to_owned());
+            }
+            if session.store.shell().appearance_settings().get_untracked()
+                != self.ui.appearance_settings
+            {
+                session
+                    .store
+                    .shell()
+                    .appearance_settings()
+                    .set(self.ui.appearance_settings);
+            }
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn toggle_inspector(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let open_now = store.shell().inspector_visible().get_untracked();
+        if open_now {
+            hide_all_dock_panes_in_store(store);
+        } else {
+            let panel = normalize_right_panel(store.shell().active_right_panel().get_untracked());
+            open_dock_pane_in_store(store, panel);
+            self.sync_tab_passive_data(store, panel)?;
+            if panel == WorkbenchTab::Terminal {
+                let _ = self.handle_terminal_browser_message(
+                    window_id,
+                    cx,
+                    None,
+                    TerminalBrowserMsg::PtyAutoSpawnIfNeeded,
+                );
+            }
+        }
+        self.refresh_global_pending_interactions(window_id, None);
+        self.sync_dock_layout_prefs_from_store(store, cx);
+        self.persist_workspace_layout_prefs(window_id);
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        self.sync_runtime_dock(window_id, cx)?;
+        Ok(())
+    }
+
+    pub fn resize_inspector(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        px: f32,
+    ) -> Result<(), DesktopError> {
+        if !px.is_finite() {
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "inspector width must be a finite number",
+            ))));
+        }
+        let Some(store) = self.live_store(window_id, cx) else {
+            return Ok(());
+        };
+        let clamped = px
+            .clamp(INSPECTOR_MIN_WIDTH_PX, INSPECTOR_MAX_WIDTH_PX)
+            .round() as u32;
+        self.persistence.update_layout_prefs(
+            |prefs| prefs.inspector_width_px = Some(clamped),
+            false,
+            false,
+        );
+        if store_mark_resized(store, clamped) {
+            store.shell().inspector_width_px().set(clamped);
+        }
+        let sidebar_w = if store.shell().sidebar_visible().get_untracked() {
+            (store.shell().sidebar_width_px().get_untracked() as f32)
+                .clamp(SIDEBAR_MIN_WIDTH_PX, SIDEBAR_MAX_WIDTH_PX)
+        } else {
+            0.0
+        };
+        let avail = (self.ui.viewport_width_px - sidebar_w).max(600.0);
+        let ratio = ((avail - clamped as f32) / avail).clamp(0.2, 0.8);
+        let mut root = store.shell().dock_root().get_untracked();
+        if set_top_horizontal_split_ratio(&mut root, ratio) {
+            store.shell().dock_root().set(root);
+        }
+        self.persist_workspace_layout_prefs(window_id);
+        cx.flush_reactive()?;
+        self.sync_runtime_dock(window_id, cx)?;
+        Ok(())
+    }
+
+    pub fn set_close_to_tray(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        enabled: bool,
+    ) -> Result<(), DesktopError> {
+        let Some(store) = self.live_store(window_id, cx) else {
+            return Ok(());
+        };
+        self.persistence
+            .update_layout_prefs(|prefs| prefs.close_to_tray = enabled, false, false);
+        if store.shell().close_to_tray().get_untracked() != enabled {
+            store.shell().close_to_tray().set(enabled);
+        }
+        self.persist_workspace_layout_prefs(window_id);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+}
+
+pub(in crate::app) fn is_same_or_descendant(
+    world: &nana_ui::runtime::UiWorld,
+    mut node: nana_ui::runtime::StableNodeId,
+    ancestor: nana_ui::runtime::StableNodeId,
+) -> bool {
+    loop {
+        if node == ancestor {
+            return true;
+        }
+        let Some(parent) = world.parent_id(node) else {
+            return false;
+        };
+        node = parent;
+    }
+}
+
+pub(in crate::app) fn parse_right_panel(value: &str) -> Option<WorkbenchTab> {
+    match value.trim() {
+        "diff" => Some(WorkbenchTab::Diff),
+        "files" => Some(WorkbenchTab::Files),
+        "terminal" => Some(WorkbenchTab::Terminal),
+        "subagents" => Some(WorkbenchTab::Subagents),
+        "browser" => Some(WorkbenchTab::Browser),
+        _ => None,
+    }
+}
+
+pub(super) fn store_mark_resized(store: Store<WorkbenchStore>, clamped: u32) -> bool {
+    if !store.shell().inspector_user_resized().get_untracked() {
+        store.shell().inspector_user_resized().set(true);
+    }
+    store.shell().inspector_width_px().get_untracked() != clamped
+}
+
+pub(super) fn find_dock_entity(cx: &AppContext, roots: &[StableNodeId]) -> Option<Entity<Dock>> {
+    let mut queue = std::collections::VecDeque::from(roots.to_vec());
+    while let Some(node) = queue.pop_front() {
+        if cx.is_dock(node) {
+            return Some(Entity::from_stable_id(node));
+        }
+        if let Some(snapshot) = cx.world().node(node) {
+            for child in snapshot.children {
+                queue.push_back(child);
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn strip_dock_contents(node: &DockNode) -> DockNode {
+    match node {
+        DockNode::Item { id, .. } => DockNode::Item {
+            id: std::sync::Arc::clone(id),
+            content: None,
+        },
+        DockNode::Tabs { tabs, active, .. } => DockNode::Tabs {
+            tabs: tabs.clone(),
+            active: std::sync::Arc::clone(active),
+            contents: tabs
+                .iter()
+                .map(|id| (std::sync::Arc::clone(id), None))
+                .collect(),
+        },
+        DockNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => DockNode::Split {
+            axis: *axis,
+            ratio: *ratio,
+            first: Box::new(strip_dock_contents(first)),
+            second: Box::new(strip_dock_contents(second)),
+        },
+    }
+}
+
+pub(super) fn first_visible_tool_tab(root: &DockNode, hidden: &[String]) -> Option<WorkbenchTab> {
+    for id in root.flatten() {
+        if id.as_ref() != "conversation"
+            && !hidden.iter().any(|h| h == id.as_ref())
+            && let Some(tab) = tab_for_dock_id(id.as_ref())
+            && tab.is_inspector_detail()
+        {
+            return Some(tab);
+        }
+    }
+    None
+}
+
+pub(super) fn find_visible_pane_content(node: &DockNode, target_id: &str) -> Option<StableNodeId> {
+    match node {
+        DockNode::Item { id, content } => (id.as_ref() == target_id).then_some(*content).flatten(),
+        DockNode::Tabs {
+            tabs,
+            active,
+            contents,
+        } => {
+            let effective = if tabs.iter().any(|id| id == active) {
+                active.as_ref()
+            } else {
+                tabs.first().map(|id| id.as_ref()).unwrap_or("")
+            };
+            (effective == target_id)
+                .then(|| {
+                    contents
+                        .iter()
+                        .find(|(id, _)| id.as_ref() == target_id)
+                        .and_then(|(_, content)| *content)
+                })
+                .flatten()
+        }
+        DockNode::Split { first, second, .. } => find_visible_pane_content(first, target_id)
+            .or_else(|| find_visible_pane_content(second, target_id)),
+    }
+}
+
+pub(in crate::app) fn set_top_horizontal_split_ratio(node: &mut DockNode, new_ratio: f32) -> bool {
+    let clamped = new_ratio.clamp(0.2, 0.8);
+    if let DockNode::Split {
+        axis: DockAxis::Horizontal,
+        ratio,
+        ..
+    } = node
+    {
+        if (*ratio - clamped).abs() > f32::EPSILON {
+            *ratio = clamped;
+            return true;
+        }
+        return false;
+    }
+    false
+}
+
+pub(super) fn sync_inspector_summary_from_dock(
+    store: Store<WorkbenchStore>,
+    root: &DockNode,
+    hidden: &[String],
+) {
+    let shell = store.shell();
+    let tools = store.tools();
+    let term_open = !hidden.iter().any(|id| id == "terminal");
+    if tools.terminal().right_terminal_dock_open().get_untracked() != term_open {
+        tools.terminal().right_terminal_dock_open().set(term_open);
+    }
+    let fallback = first_visible_tool_tab(root, hidden);
+    let any_open = fallback.is_some();
+    if shell.inspector_visible().get_untracked() != any_open {
+        shell.inspector_visible().set(any_open);
+    }
+    let current_right = shell.active_right_panel().get_untracked();
+    let current_right_open =
+        dock_id_for_tab(current_right).is_some_and(|id| !hidden.iter().any(|h| h == id));
+    if !current_right_open {
+        if let Some(next) = fallback {
+            shell.active_right_panel().set(next);
+            if !shell.active_tab().get_untracked().is_full_page() {
+                shell.active_tab().set(next);
+            }
+        } else if !shell.active_tab().get_untracked().is_full_page() {
+            shell.active_tab().set(WorkbenchTab::Conversation);
+        }
+    } else if any_open && !shell.active_tab().get_untracked().is_full_page() {
+        let cur_tab = shell.active_tab().get_untracked();
+        if !cur_tab.is_inspector_detail() {
+            shell.active_tab().set(current_right);
+        }
+    }
+}
+
+pub(super) fn open_dock_pane_in_store(store: Store<WorkbenchStore>, tab: WorkbenchTab) {
+    let Some(dock_id) = dock_id_for_tab(tab) else {
+        return;
+    };
+    let shell = store.shell();
+    let mut hidden = shell.dock_hidden().get_untracked();
+    if hidden.iter().any(|id| id == dock_id) {
+        hidden.retain(|id| id != dock_id);
+        shell.dock_hidden().set(hidden);
+    }
+    let mut root = shell.dock_root().get_untracked();
+    if activate_dock_tab(&mut root, dock_id) {
+        shell.dock_root().set(root);
+    }
+    if shell.active_right_panel().get_untracked() != tab {
+        shell.active_right_panel().set(tab);
+    }
+    if shell.active_tab().get_untracked() != tab {
+        shell.active_tab().set(tab);
+    }
+    if !shell.inspector_visible().get_untracked() {
+        shell.inspector_visible().set(true);
+    }
+    if tab == WorkbenchTab::Terminal
+        && !store
+            .tools()
+            .terminal()
+            .right_terminal_dock_open()
+            .get_untracked()
+    {
+        store
+            .tools()
+            .terminal()
+            .right_terminal_dock_open()
+            .set(true);
+    }
+}
+
+pub(super) fn hide_dock_pane_in_store(store: Store<WorkbenchStore>, tab: WorkbenchTab) {
+    let Some(dock_id) = dock_id_for_tab(tab) else {
+        return;
+    };
+    let shell = store.shell();
+    let mut hidden = shell.dock_hidden().get_untracked();
+    if !hidden.iter().any(|id| id == dock_id) {
+        hidden.push(dock_id.to_owned());
+        shell.dock_hidden().set(hidden.clone());
+    }
+    if tab == WorkbenchTab::Terminal
+        && store
+            .tools()
+            .terminal()
+            .right_terminal_dock_open()
+            .get_untracked()
+    {
+        store
+            .tools()
+            .terminal()
+            .right_terminal_dock_open()
+            .set(false);
+    }
+    let root = shell.dock_root().get_untracked();
+    let fallback = first_visible_tool_tab(&root, &hidden);
+    let any_open = fallback.is_some();
+    if shell.inspector_visible().get_untracked() != any_open {
+        shell.inspector_visible().set(any_open);
+    }
+    if let Some(next) = fallback {
+        if shell.active_right_panel().get_untracked() != next {
+            shell.active_right_panel().set(next);
+        }
+        if !shell.active_tab().get_untracked().is_full_page()
+            && shell.active_tab().get_untracked() != next
+        {
+            shell.active_tab().set(next);
+        }
+    } else if !shell.active_tab().get_untracked().is_full_page()
+        && shell.active_tab().get_untracked() != WorkbenchTab::Conversation
+    {
+        shell.active_tab().set(WorkbenchTab::Conversation);
+    }
+}
+
+pub(super) fn hide_all_dock_panes_in_store(store: Store<WorkbenchStore>) {
+    let shell = store.shell();
+    let hidden = default_dock_hidden();
+    if shell.dock_hidden().get_untracked() != hidden {
+        shell.dock_hidden().set(hidden);
+    }
+    if store
+        .tools()
+        .terminal()
+        .right_terminal_dock_open()
+        .get_untracked()
+    {
+        store
+            .tools()
+            .terminal()
+            .right_terminal_dock_open()
+            .set(false);
+    }
+    if shell.inspector_visible().get_untracked() {
+        shell.inspector_visible().set(false);
+    }
+    if !shell.active_tab().get_untracked().is_full_page()
+        && shell.active_tab().get_untracked() != WorkbenchTab::Conversation
+    {
+        shell.active_tab().set(WorkbenchTab::Conversation);
+    }
+}

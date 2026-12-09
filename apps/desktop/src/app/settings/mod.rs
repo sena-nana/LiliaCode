@@ -11,11 +11,12 @@ use nana_ui_platform::WindowId;
 
 use crate::messages::{DesktopMessage, SettingsMsg};
 use crate::store::{
-    ContextProviderRow, ConversationStoreStoreFields, RuntimeScopeRow, RuntimeToolRow,
-    SettingsEditor, SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields,
-    TelemetrySnapshot, UserPluginRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
-    context_provider_rows_from_introspection, runtime_scope_rows_from_introspection,
-    runtime_tool_rows_from_introspection, user_plugin_rows_from_summaries,
+    ContextProviderRow, ConversationStoreStoreFields, LiveStreamStoreStoreFields, RuntimeScopeRow,
+    RuntimeToolRow, SettingsEditor, SettingsSection, SettingsStoreStoreFields,
+    ShellStoreStoreFields, TelemetrySnapshot, UserPluginRow, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkbenchTab, context_provider_rows_from_introspection,
+    runtime_scope_rows_from_introspection, runtime_tool_rows_from_introspection,
+    user_plugin_rows_from_summaries,
 };
 
 use super::file_dialog::FileDialogPurpose;
@@ -1228,7 +1229,11 @@ impl LiliaDesktopApp {
         let prev = settings.mcp_elicitations().get_untracked();
         let running_task = {
             let active = store.shell().active_task_id().get_untracked();
-            let generating = store.conversation().generating_task_ids().get_untracked();
+            let generating = store
+                .conversation()
+                .live()
+                .generating_task_ids()
+                .get_untracked();
             if !active.is_empty() && generating.iter().any(|id| id == &active) {
                 active
             } else {
@@ -1280,7 +1285,7 @@ impl LiliaDesktopApp {
                         new_req.server_name, new_req.message
                     ),
                 );
-                if !self.window_focused {
+                if !self.ui.window_focused {
                     let title = format!("MCP 服务 {} 等待确认", new_req.server_name);
                     let body = new_req.message.clone();
                     let _ = lilia_platform::send_desktop_notification_with_tag(

@@ -101,9 +101,10 @@ pub use project::{
 pub use projection::{
     ArtifactProjection, PRODUCT_TIMELINE_STORE_ID, PendingProjection, PendingProjectionStatus,
     ProductApprovalDecision, ProjectionEventId, TIMELINE_CONTRACT_JSON, TIMELINE_UI_CACHE_KIND,
-    TimelineContract, TimelineDisplayLimits, TimelinePayloadPolicy, TimelineProjectionCommand,
-    TimelineProjectionCursor, TimelineProjectionEvent, TimelineProjectionPage, TodoProjection,
-    is_running_timeline_status, is_terminal_timeline_status, is_tool_window_kind,
+    TimelineContract, TimelineDisplayLimits, TimelineDisplayPayload, TimelinePayloadPolicy,
+    TimelineProjectionCommand, TimelineProjectionCursor, TimelineProjectionEvent,
+    TimelineProjectionPage, TimelineRecalledMemory, TimelineRole, TimelineStepKind, TimelineTone,
+    TodoProjection, is_running_timeline_status, is_terminal_timeline_status, is_tool_window_kind,
     normalize_timeline_status, sanitize_timeline_payload, timeline_action_kind_for_event,
     timeline_contract, truncate_timeline_text,
 };

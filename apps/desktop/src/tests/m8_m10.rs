@@ -8,7 +8,9 @@ use nana_ui_platform::WindowId;
 
 use crate::app::LiliaDesktopApp;
 use crate::store::{
-    ConversationStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
+    BrowserStoreStoreFields, ComposerStoreStoreFields, ConversationStoreStoreFields,
+    FilesStoreStoreFields, GitStoreStoreFields, InteractionsStoreStoreFields,
+    SettingsStoreStoreFields, ShellStoreStoreFields, TerminalStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStoreStoreFields,
 };
 
@@ -463,6 +465,7 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
         let skills = session
             .store
             .conversation()
+            .composer()
             .discovered_skills()
             .get_untracked();
         assert!(skills.iter().any(|s| s.name == "code-audit"));
@@ -484,6 +487,7 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
         let list = session
             .store
             .conversation()
+            .composer()
             .composer_attachments()
             .get_untracked();
         assert_eq!(list.len(), 1);
@@ -500,6 +504,7 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
             .expect("session")
             .store
             .conversation()
+            .composer()
             .composer_attachments()
             .len(),
         0
@@ -529,7 +534,11 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
         .window_session(WindowId::PRIMARY)
         .expect("session")
         .store;
-    let pasted = store.conversation().composer_attachments().get_untracked();
+    let pasted = store
+        .conversation()
+        .composer()
+        .composer_attachments()
+        .get_untracked();
     assert_eq!(pasted.len(), 1);
     assert!(pasted[0].is_image);
     assert_eq!(pasted[0].mime_type, "image/png");
@@ -551,7 +560,11 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
         app.paste_clipboard_attachments(WindowId::PRIMARY, document.context_mut())
             .expect("paste clipboard files")
     );
-    let pasted = store.conversation().composer_attachments().get_untracked();
+    let pasted = store
+        .conversation()
+        .composer()
+        .composer_attachments()
+        .get_untracked();
     assert_eq!(pasted.len(), 2);
     assert_eq!(pasted[1].filename, "README.md");
     for row in pasted {
@@ -565,9 +578,15 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
         session
             .store
             .conversation()
+            .composer()
             .draft_prompt()
             .set(String::from("Please review @eng"));
-        let files = session.store.tools().workspace_files().get_untracked();
+        let files = session
+            .store
+            .tools()
+            .files()
+            .workspace_files()
+            .get_untracked();
         let mention =
             crate::composer::active_mention_query("Please review @eng").expect("mention query");
         let matches = crate::composer::match_workspace_mentions(&files, &mention.query, 8);
@@ -578,12 +597,18 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
         .expect("select mention");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let draft = session.store.conversation().draft_prompt().get_untracked();
+        let draft = session
+            .store
+            .conversation()
+            .composer()
+            .draft_prompt()
+            .get_untracked();
         assert_eq!(draft, "Please review @src/engine.rs ");
         assert!(
             !session
                 .store
                 .conversation()
+                .composer()
                 .composer_attachments()
                 .get_untracked()
                 .iter()
@@ -674,6 +699,7 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
             session
                 .store
                 .conversation()
+                .composer()
                 .plan_mode_enabled()
                 .get_untracked()
         );
@@ -688,6 +714,7 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
             !session
                 .store
                 .conversation()
+                .composer()
                 .plan_mode_enabled()
                 .get_untracked()
         );
@@ -777,11 +804,13 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
         session
             .store
             .conversation()
+            .interactions()
             .pending_ask_users()
             .set(ask_rows);
         session
             .store
             .conversation()
+            .interactions()
             .pending_plan_reviews()
             .set(plan_rows);
     }
@@ -838,6 +867,7 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
         let selected = session
             .store
             .conversation()
+            .interactions()
             .ask_user_selected()
             .get_untracked();
         assert_eq!(
@@ -1097,7 +1127,12 @@ fn part2_mcp_hooks_skills_and_web_search_management_cards() {
             crate::store::WorkbenchTab::Conversation
         );
         assert_eq!(
-            session.store.conversation().draft_prompt().get_untracked(),
+            session
+                .store
+                .conversation()
+                .composer()
+                .draft_prompt()
+                .get_untracked(),
             "/release-check "
         );
     }
@@ -1269,6 +1304,7 @@ fn m9_files_editor_save_create_delete_and_ctrl_s() {
         session
             .store
             .tools()
+            .files()
             .draft_new_file_path()
             .set(String::from("src/demo.rs"));
     }
@@ -1278,13 +1314,19 @@ fn m9_files_editor_save_create_delete_and_ctrl_s() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.tools().selected_file_path().get_untracked(),
+            session
+                .store
+                .tools()
+                .files()
+                .selected_file_path()
+                .get_untracked(),
             "src/demo.rs"
         );
         assert_eq!(
             session
                 .store
                 .tools()
+                .files()
                 .selected_file_language()
                 .get_untracked(),
             "rust"
@@ -1293,12 +1335,14 @@ fn m9_files_editor_save_create_delete_and_ctrl_s() {
             !session
                 .store
                 .tools()
+                .files()
                 .selected_file_readonly()
                 .get_untracked()
         );
         session
             .store
             .tools()
+            .files()
             .selected_file_content()
             .set(String::from("pub fn answer() -> u32 { 42 }\n"));
     }
@@ -1309,6 +1353,7 @@ fn m9_files_editor_save_create_delete_and_ctrl_s() {
             .expect("session")
             .store
             .tools()
+            .files()
             .selected_file_dirty()
             .get_untracked()
     );
@@ -1339,6 +1384,7 @@ fn m9_files_editor_save_create_delete_and_ctrl_s() {
             .expect("session")
             .store
             .tools()
+            .files()
             .selected_file_dirty()
             .get_untracked()
     );
@@ -1356,6 +1402,7 @@ fn m9_files_editor_save_create_delete_and_ctrl_s() {
             .expect("session")
             .store
             .tools()
+            .files()
             .selected_file_path()
             .get_untracked(),
         ""
@@ -1415,10 +1462,10 @@ fn m9_diff_hunk_stage_unstage_revert_and_commit() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let unstaged = session.store.tools().diff_files().get_untracked();
+        let unstaged = session.store.tools().git().diff_files().get_untracked();
         assert_eq!(unstaged.len(), 1);
         assert_eq!(unstaged[0].hunk_count, 2);
-        assert!(session.store.tools().staged_diff_files().is_empty());
+        assert!(session.store.tools().git().staged_diff_files().is_empty());
     }
 
     // Stage hunk 0 only -> 1 staged hunk + 1 unstaged hunk
@@ -1427,11 +1474,17 @@ fn m9_diff_hunk_stage_unstage_revert_and_commit() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.tools().staged_diff_files().get_untracked()[0].hunk_count,
+            session
+                .store
+                .tools()
+                .git()
+                .staged_diff_files()
+                .get_untracked()[0]
+                .hunk_count,
             1
         );
         assert_eq!(
-            session.store.tools().diff_files().get_untracked()[0].hunk_count,
+            session.store.tools().git().diff_files().get_untracked()[0].hunk_count,
             1
         );
     }
@@ -1441,9 +1494,15 @@ fn m9_diff_hunk_stage_unstage_revert_and_commit() {
         .expect("revert remaining hunk");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.tools().diff_files().is_empty());
+        assert!(session.store.tools().git().diff_files().is_empty());
         assert_eq!(
-            session.store.tools().staged_diff_files().get_untracked()[0].hunk_count,
+            session
+                .store
+                .tools()
+                .git()
+                .staged_diff_files()
+                .get_untracked()[0]
+                .hunk_count,
             1
         );
     }
@@ -1458,6 +1517,7 @@ fn m9_diff_hunk_stage_unstage_revert_and_commit() {
         session
             .store
             .tools()
+            .git()
             .draft_commit_message()
             .set(String::from("apply hunk 0 change"));
     }
@@ -1465,10 +1525,15 @@ fn m9_diff_hunk_stage_unstage_revert_and_commit() {
         .expect("commit");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.tools().git_entries().is_empty());
-        assert!(session.store.tools().staged_diff_files().is_empty());
+        assert!(session.store.tools().git().git_entries().is_empty());
+        assert!(session.store.tools().git().staged_diff_files().is_empty());
         assert_eq!(
-            session.store.tools().draft_commit_message().get_untracked(),
+            session
+                .store
+                .tools()
+                .git()
+                .draft_commit_message()
+                .get_untracked(),
             ""
         );
     }
@@ -1503,8 +1568,13 @@ fn m9_dual_track_terminal_pty_spawn_echo_resize_close_and_agent_cancel() {
 
     let auto_id = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.tools().pty_tabs().len(), 1);
-        session.store.tools().active_pty_id().get_untracked()
+        assert_eq!(session.store.tools().terminal().pty_tabs().len(), 1);
+        session
+            .store
+            .tools()
+            .terminal()
+            .active_pty_id()
+            .get_untracked()
     };
 
     // Spawn a second real persistent interactive ConPTY tab
@@ -1515,8 +1585,16 @@ fn m9_dual_track_terminal_pty_spawn_echo_resize_close_and_agent_cancel() {
     assert_ne!(sid, auto_id);
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.tools().pty_tabs().len(), 2);
-        assert_eq!(session.store.tools().active_pty_id().get_untracked(), sid);
+        assert_eq!(session.store.tools().terminal().pty_tabs().len(), 2);
+        assert_eq!(
+            session
+                .store
+                .tools()
+                .terminal()
+                .active_pty_id()
+                .get_untracked(),
+            sid
+        );
     }
     app.pty_send_input(
         WindowId::PRIMARY,
@@ -1537,6 +1615,7 @@ fn m9_dual_track_terminal_pty_spawn_echo_resize_close_and_agent_cancel() {
             .expect("session")
             .store
             .tools()
+            .terminal()
             .pty_screen()
             .get_untracked();
         let out = crate::store::terminal_snapshot_plain_text(&snapshot);
@@ -1583,6 +1662,7 @@ fn m9_dual_track_terminal_pty_spawn_echo_resize_close_and_agent_cancel() {
             .expect("session")
             .store
             .tools()
+            .terminal()
             .pty_tabs()
             .is_empty()
     );
@@ -1885,6 +1965,7 @@ fn m9_browser_host_controls_and_m10_subagent_abort_route_cleanly() {
         session
             .store
             .tools()
+            .browser()
             .browser_address_input()
             .set(String::from("https://example.org"));
     }
@@ -1893,6 +1974,7 @@ fn m9_browser_host_controls_and_m10_subagent_abort_route_cleanly() {
             .expect("session")
             .store
             .tools()
+            .browser()
             .browser_address_input()
             .get_untracked(),
         "https://example.org"
@@ -2009,11 +2091,18 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let store = session.store;
-        assert!(store.tools().agent_terminal_running().get_untracked());
+        assert!(
+            store
+                .tools()
+                .terminal()
+                .agent_terminal_running()
+                .get_untracked()
+        );
         assert_eq!(session.live_terminal_call_id, "call-live-1");
         assert!(
             store
                 .tools()
+                .terminal()
                 .live_terminal_stdout()
                 .get_untracked()
                 .contains("running cargo test...")
@@ -2021,15 +2110,24 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
         assert!(
             store
                 .tools()
+                .terminal()
                 .live_terminal_stderr()
                 .get_untracked()
                 .contains("warning: unused variable")
         );
         assert_eq!(
-            store.tools().live_terminal_elapsed_ms().get_untracked(),
+            store
+                .tools()
+                .terminal()
+                .live_terminal_elapsed_ms()
+                .get_untracked(),
             260
         );
-        store.tools().terminal_subtab().set(String::from("agent"));
+        store
+            .tools()
+            .terminal()
+            .terminal_subtab()
+            .set(String::from("agent"));
     }
     app.select_tab(
         WindowId::PRIMARY,
@@ -2085,7 +2183,11 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
             .window_session(WindowId::PRIMARY)
             .expect("session")
             .store;
-        let rows = store.conversation().custom_profiles().get_untracked();
+        let rows = store
+            .conversation()
+            .composer()
+            .custom_profiles()
+            .get_untracked();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "rust-reviewer");
         assert_eq!(rows[0].base_mode, "code");
@@ -2099,11 +2201,29 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
             .expect("session")
             .store;
         assert_eq!(
-            store.conversation().active_profile_name().get_untracked(),
+            store
+                .conversation()
+                .composer()
+                .active_profile_name()
+                .get_untracked(),
             "rust-reviewer"
         );
-        assert_eq!(store.conversation().active_mode().get_untracked(), "code");
-        assert!(store.conversation().custom_profiles().get_untracked()[0].is_active);
+        assert_eq!(
+            store
+                .conversation()
+                .composer()
+                .active_mode()
+                .get_untracked(),
+            "code"
+        );
+        assert!(
+            store
+                .conversation()
+                .composer()
+                .custom_profiles()
+                .get_untracked()[0]
+                .is_active
+        );
     }
     app.edit_custom_profile_action(WindowId::PRIMARY, document.context_mut(), "rust-reviewer")
         .expect("edit custom profile");
@@ -2127,6 +2247,7 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
             .expect("session")
             .store
             .conversation()
+            .composer()
             .custom_profiles()
             .get_untracked()
             .is_empty()
@@ -2492,6 +2613,7 @@ fn settings_wave2_skills_toggle_warnings_scope_delete_and_frontmatter() {
         assert!(
             !store
                 .conversation()
+                .composer()
                 .discovered_skills()
                 .get_untracked()
                 .iter()

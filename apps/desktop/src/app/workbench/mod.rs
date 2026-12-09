@@ -1,0 +1,2563 @@
+mod composer_and_palette;
+mod dock_and_theme;
+mod projects_tasks;
+mod timeline_and_media;
+
+pub(in crate::app) use dock_and_theme::{
+    is_same_or_descendant, parse_right_panel, set_top_horizontal_split_ratio,
+};
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+
+use lilia_contracts::ProjectArchiveState;
+use lilia_harness::{
+    HarnessError, InteractionRequest, LiliaMode, LiliaProviderProfile, LiliaTrajectoryView,
+    ProductTask, Project, ProjectId, ReasoningEffort, TaskId, WorkspaceSandbox,
+};
+use nana_ui::RuntimeProgramContext;
+use nana_ui::command::CONTEXT_SURFACE_INPUT;
+use nana_ui::runtime::view::{Store, StorePath};
+use nana_ui::runtime::{
+    ActionId, AppContext, CONTEXT_MODAL, CONTEXT_TEXT_INPUT, CapturedStroke, Dock, DockAxis,
+    DockNode, Entity, KeyContext, KeymapMatch, OverlayHost, StableNodeId, TextInputState,
+    apply_appearance_event,
+};
+use nana_ui::settings::AppearanceEvent;
+use nana_ui::theme::{ThemeAppearance, ThemeId, install_theme_definition};
+use nana_ui_platform::host::WindowCommand;
+use nana_ui_platform::{KeyInput, KeyState, WindowId};
+
+use crate::actions::{
+    ACTION_COMPACT_SESSION, ACTION_FIND_IN_CONVERSATION, ACTION_FORK_SESSION, ACTION_NEW_TASK,
+    ACTION_OPEN_PROJECT, ACTION_REFRESH_DIFF, ACTION_REFRESH_FILES, ACTION_REFRESH_RUNTIME,
+    ACTION_STOP_GENERATION, ACTION_TOGGLE_INSPECTOR, ACTION_TOGGLE_PLAN_MODE,
+    ACTION_TOGGLE_SIDEBAR, ACTION_TOGGLE_TERMINAL, ACTION_TOGGLE_THEME, mode_for_action_id,
+    tab_for_action_id,
+};
+use crate::clipboard::ClipboardAttachments;
+use crate::composer::{
+    ParsedSlashCommand, apply_mention_selection, parse_slash_command, pasted_image_toast,
+    persist_clipboard_image, persist_file_attachment, skill_rows_from_descriptors,
+    unrecognized_slash_command,
+};
+use crate::messages::{
+    CodingMsg, ConversationMsg, DesktopMessage, ShellMsg, TaskCheckpointInfo, TaskSelectionPayload,
+    TerminalBrowserMsg,
+};
+use crate::store::{
+    ApprovalRow, BrowserStoreStoreFields, ComposerStoreStoreFields,
+    ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields, FilesStoreStoreFields,
+    GitStoreStoreFields, InteractionsStoreStoreFields, LiveStreamStoreStoreFields, ProjectRow,
+    SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, SubagentRow,
+    SubagentsStoreStoreFields, TaskRow, TelemetrySnapshot, TerminalRecordRow,
+    TerminalStoreStoreFields, TimelineStoreStoreFields, ToolsStoreStoreFields, TrajectoryRow,
+    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, activate_dock_tab,
+    approval_rows_from_view, browser_host_request_rows_from_requests, browser_tab_rows_from_states,
+    context_provider_rows_from_introspection, default_dock_hidden, default_dock_root,
+    detected_env_rows_from_harness, diff_file_rows_from_result, dock_id_for_tab,
+    git_status_entries_from_snapshot, git_status_summary_text, has_blocking_interaction_untracked,
+    is_dock_pane_open_untracked, lilia_permission_mode_key, normalize_right_panel,
+    provider_rows_from_profiles, remote_device_rows_from_status,
+    runtime_scope_rows_from_introspection, runtime_tool_rows_from_introspection,
+    subagent_rows_from_nodes, tab_for_dock_id, terminal_rows_from_task, trajectory_rows_from_view,
+    user_plugin_rows_from_summaries,
+};
+use crate::timeline::{
+    StepKind, TimelineRole, attach_checkpoints_to_timeline, timeline_entries_from_harness,
+};
+use crate::view::{
+    INSPECTOR_MAX_WIDTH_PX, INSPECTOR_MIN_WIDTH_PX, SIDEBAR_MAX_WIDTH_PX, SIDEBAR_MIN_WIDTH_PX,
+    compute_breadcrumb_items,
+};
+
+use super::coding::{collect_workspace_files, project_workspace_root};
+use super::file_dialog::FileDialogPurpose;
+use super::settings::{
+    automation_row_from_spec, automation_run_row_from_record, custom_profile_row_from_named,
+    memory_row_from_record, migration_run_row_from_record,
+};
+use super::terminal_browser::pty_tab_rows_from_sessions;
+use super::{
+    DesktopError, LiliaDesktopApp, ResolvedSelection, ThemePreference, appearance_name,
+    has_bound_workspace, interaction_rows_from_requests, write_appearance_settings_to_home,
+    write_theme_preference_to_home,
+};
+
+impl LiliaDesktopApp {
+    pub(crate) fn handle_shell_message(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        message: ShellMsg,
+    ) -> Result<Vec<WindowCommand>, DesktopError> {
+        let mut window_commands = Vec::new();
+        match message {
+            ShellMsg::RequestConfirm(action) => self.request_confirm(window_id, cx, action)?,
+            ShellMsg::ConfirmPendingAction => {
+                window_commands = self.confirm_pending_action(window_id, cx)?;
+            }
+            ShellMsg::CancelPendingAction => self.cancel_pending_action(window_id, cx)?,
+            ShellMsg::CloseCommandPalette => {
+                self.close_command_palette(window_id, cx)?;
+            }
+            ShellMsg::MarkCommandPaletteClosed => {
+                if let Some(session) = self.windows.get(&window_id)
+                    && session.store.shell().command_palette_open().get_untracked()
+                {
+                    session.store.shell().command_palette_open().set(false);
+                }
+                cx.flush_reactive()?;
+            }
+            ShellMsg::CommandPaletteSearch(query) => {
+                self.search_command_palette(window_id, cx, &query)?;
+            }
+            ShellMsg::CommandPaletteSelect(action) => {
+                self.select_command_palette_action(window_id, cx, context, &action)?;
+            }
+            ShellMsg::DispatchAction(action) => {
+                self.dispatch_window_action(window_id, cx, &action)?;
+            }
+            ShellMsg::SelectTab(tab) => self.select_tab(window_id, cx, tab)?,
+            ShellMsg::OpenActivityDetail { tab, focus_id } => {
+                self.open_activity_detail(window_id, cx, tab, focus_id)?;
+            }
+            ShellMsg::ToggleRightPanel(panel) => {
+                self.toggle_right_panel(window_id, cx, panel)?;
+            }
+            ShellMsg::CloseRightPanel => self.close_right_panel(window_id, cx)?,
+            ShellMsg::DockHidden(id) => {
+                self.handle_dock_hidden(window_id, cx, &id)?;
+            }
+            ShellMsg::DockActivated(id) => {
+                self.handle_dock_activated(window_id, cx, &id)?;
+            }
+            ShellMsg::DockLayoutChanged => {
+                self.handle_dock_layout_changed(window_id, cx, context)?;
+            }
+            ShellMsg::ResetDockLayout => {
+                self.reset_dock_layout(window_id, cx)?;
+            }
+            ShellMsg::ToggleSidebarSearch => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    let next = !store.shell().sidebar_search_open().get_untracked();
+                    store.shell().sidebar_search_open().set(next);
+                    if !next {
+                        self.cancel_pending_sidebar_search();
+                        if !store.shell().sidebar_search().get_untracked().is_empty() {
+                            store.shell().sidebar_search().set(String::new());
+                        }
+                        if !store
+                            .shell()
+                            .sidebar_message_matches()
+                            .get_untracked()
+                            .is_empty()
+                        {
+                            store.shell().sidebar_message_matches().set(BTreeMap::new());
+                        }
+                    }
+                    cx.flush_reactive()?;
+                    if next
+                        && let Some(session) = self.windows.get(&window_id)
+                        && let Some(node) = session
+                            .targets
+                            .mounted_node_id(cx.world(), crate::target_ids::SIDEBAR_SEARCH)
+                    {
+                        let _ = cx.focus_node(session.document, node);
+                    }
+                }
+            }
+            ShellMsg::SelectProject(project_id) => {
+                self.select_project(window_id, cx, &project_id)?;
+            }
+            ShellMsg::SelectTask(task_id) => self.select_task(window_id, cx, &task_id)?,
+            ShellMsg::PickProjectFolder => {
+                if context.is_some() {
+                    self.request_file_dialog(window_id, FileDialogPurpose::ProjectFolder);
+                }
+            }
+            ShellMsg::OpenProjectFolder(path) => {
+                self.open_project_folder(window_id, cx, &path)?;
+            }
+            ShellMsg::FileDialogFailed => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    self.show_toast(store, "warning", "无法打开系统文件选择窗口");
+                    cx.flush_reactive()?;
+                }
+            }
+            ShellMsg::NewTaskInProject(project_id) => {
+                self.new_task_in_project(window_id, cx, &project_id)?;
+            }
+            ShellMsg::ToggleProjectCollapse(project_id) => {
+                self.toggle_project_collapse(window_id, cx, &project_id)?;
+            }
+            ShellMsg::TogglePinTask(task_id) => {
+                self.toggle_pin_task(window_id, cx, &task_id)?;
+            }
+            ShellMsg::ToggleArchiveTask(task_id) => {
+                self.toggle_archive_task(window_id, cx, &task_id)?;
+            }
+            ShellMsg::ToggleTaskSortMode => {
+                self.toggle_task_sort_mode(window_id, cx)?;
+            }
+            ShellMsg::ToggleArchivedSection => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let next = !session
+                        .store
+                        .shell()
+                        .archived_section_expanded()
+                        .get_untracked();
+                    session.store.shell().archived_section_expanded().set(next);
+                    cx.flush_reactive()?;
+                }
+            }
+            ShellMsg::SetCloseToTray(enabled) => {
+                self.set_close_to_tray(window_id, cx, enabled)?;
+            }
+            ShellMsg::ToggleCloseToTray => {
+                let next = !self.persistence.layout_prefs().close_to_tray;
+                self.set_close_to_tray(window_id, cx, next)?;
+            }
+            ShellMsg::SetSidebarSearch(query) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    store.shell().sidebar_search().set(query.clone());
+                    let trimmed = query.trim().to_owned();
+                    if trimmed.is_empty() {
+                        self.cancel_pending_sidebar_search();
+                        store.shell().sidebar_message_matches().set(BTreeMap::new());
+                    } else if self.dispatch_context_for(window_id, context).is_some() {
+                        let _ = self.schedule_sidebar_search(window_id, trimmed);
+                    } else {
+                        let hits = search_messages_across_tasks(&self.harness_read(), &trimmed);
+                        store.shell().sidebar_message_matches().set(hits);
+                    }
+                    cx.flush_reactive()?;
+                }
+            }
+            ShellMsg::ToggleDiffLayout => {
+                self.toggle_diff_layout(window_id, cx)?;
+            }
+            ShellMsg::DismissToast => self.dismiss_toast(window_id, cx)?,
+            ShellMsg::DismissToastNode(toast_id) => {
+                self.dismiss_toast_node(window_id, cx, toast_id)?;
+            }
+            ShellMsg::SetTheme(appearance) => self.set_theme(window_id, cx, appearance)?,
+            ShellMsg::ApplyAppearanceEvent(event) => {
+                self.apply_appearance_event_action(window_id, cx, event)?;
+            }
+            ShellMsg::ToggleSidebar => self.toggle_sidebar(window_id, cx)?,
+            ShellMsg::ToggleInspector => self.toggle_inspector(window_id, cx)?,
+            ShellMsg::SetInspectorWidth(width_px) => {
+                self.resize_inspector(window_id, cx, width_px as f32)?;
+            }
+            ShellMsg::ApplyLaunchRequest(request) => {
+                self.apply_launch_request(window_id, cx, request)?;
+                window_commands = vec![
+                    WindowCommand::SetSkipTaskbar {
+                        id: window_id,
+                        skip_taskbar: false,
+                    },
+                    WindowCommand::SetMinimized {
+                        id: window_id,
+                        minimized: false,
+                    },
+                    WindowCommand::Focus(window_id),
+                ];
+            }
+            ShellMsg::StartRenameProject(project_id) => {
+                self.start_rename_project(window_id, cx, &project_id)?;
+            }
+            ShellMsg::StartRenameTask(task_id) => {
+                self.start_rename_task(window_id, cx, &task_id)?;
+            }
+            ShellMsg::CommitRename => self.commit_rename(window_id, cx)?,
+            ShellMsg::CommitRenameWithDraft(draft) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session.store.shell().rename_draft().set(draft);
+                }
+                self.commit_rename(window_id, cx)?;
+            }
+            ShellMsg::CancelRename => self.cancel_rename(window_id, cx)?,
+            ShellMsg::RemoteToggleHost => self.remote_toggle_host(window_id, cx)?,
+            ShellMsg::RemoteToggleKeepAwake => self.remote_toggle_keep_awake(window_id, cx)?,
+            ShellMsg::RemoteStartPairing => self.remote_start_pairing(window_id, cx)?,
+            ShellMsg::RemoteCancelPairing => self.remote_cancel_pairing(window_id, cx)?,
+            ShellMsg::TrayActivated => {
+                window_commands = self.handle_tray_activations(window_id, cx)?;
+            }
+            ShellMsg::ProjectFolderOpened {
+                result,
+                pending_new_task_title,
+                pending_prompt,
+            } => {
+                let Some(session) = self.windows.get(&window_id) else {
+                    return Ok(window_commands);
+                };
+                let store = session.store;
+                match result {
+                    Ok(project_id) => {
+                        if store.shell().active_tab().get_untracked().is_full_page() {
+                            store.shell().active_tab().set(WorkbenchTab::Conversation);
+                        }
+                        if let Some(title) = pending_new_task_title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.create_launch_task_in_project(window_id, cx, &project_id, title)?;
+                        } else {
+                            self.select_project(window_id, cx, &project_id)?;
+                            if let Some(session) = self.windows.get(&window_id) {
+                                self.show_toast(session.store, "success", "已打开项目");
+                                cx.flush_reactive()?;
+                                self.sync_window_toast(window_id, cx)?;
+                            }
+                        }
+                        if let Some(prompt) = pending_prompt
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.composer
+                                .pending_cli_prompts
+                                .push_back(prompt.to_owned());
+                            self.apply_pending_cli_prompt(window_id, cx, context, prompt)?;
+                        }
+                    }
+                    Err(err) => {
+                        self.show_toast(store, "error", err);
+                        cx.flush_reactive()?;
+                        self.sync_window_toast(window_id, cx)?;
+                    }
+                }
+            }
+            ShellMsg::TaskSelectionLoaded(payload) => {
+                self.handle_task_selection_loaded(window_id, cx, context, *payload)?;
+            }
+            ShellMsg::ViewportResized { width, height } => {
+                self.set_viewport_size(width, height);
+                self.sync_browser_viewport_to_panel_size(window_id, cx, context);
+                self.sync_window_toast(window_id, cx)?;
+            }
+            ShellMsg::RefreshRelativeTimestamps => {
+                if let Some(store) = self.live_store(window_id, cx) {
+                    store
+                        .shell()
+                        .now_unix_ms()
+                        .set(crate::store::current_unix_ms());
+                    cx.flush_reactive()?;
+                }
+            }
+            ShellMsg::WindowFocusChanged(focused) => {
+                if focused && let Some(store) = self.live_store(window_id, cx) {
+                    let active_tab = store.shell().active_tab().get_untracked();
+                    let files_visible = !active_tab.is_full_page()
+                        && is_dock_pane_open_untracked(store, WorkbenchTab::Files);
+                    if files_visible {
+                        self.refresh_workspace_files_with_ctx(window_id, cx, context)?;
+                    }
+                }
+            }
+            ShellMsg::SetThemePreference(pref) => {
+                let parsed = ThemePreference::from_str_lossy(&pref);
+                self.set_theme_preference(window_id, cx, parsed)?;
+            }
+            ShellMsg::SystemAppearanceChanged(sys) => {
+                self.ui.system_appearance = Some(sys);
+                if self.ui.theme_preference == ThemePreference::System {
+                    let resolved = self.ui.theme_preference.resolve(Some(sys));
+                    if self.ui.appearance != resolved {
+                        self.ui.appearance = resolved;
+                        install_theme_definition(cx, &self.theme_definition())?;
+                        let theme_str = appearance_name(resolved);
+                        if let Some(session) = self.windows.get(&window_id)
+                            && session.store.shell().theme_name().get_untracked() != theme_str
+                        {
+                            session.store.shell().theme_name().set(theme_str.to_owned());
+                        }
+                        cx.flush_reactive()?;
+                    }
+                }
+            }
+            ShellMsg::TogglePinProject(project_id) => {
+                self.toggle_pin_project(window_id, cx, &project_id)?;
+            }
+            ShellMsg::ToggleArchiveProject(project_id) => {
+                self.toggle_archive_project(window_id, cx, &project_id)?;
+            }
+            ShellMsg::ToggleArchivedProjectsSection => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let next = !session
+                        .store
+                        .shell()
+                        .archived_projects_expanded()
+                        .get_untracked();
+                    session.store.shell().archived_projects_expanded().set(next);
+                    cx.flush_reactive()?;
+                }
+            }
+            ShellMsg::MoveTaskToProject {
+                task_id,
+                project_id,
+            } => {
+                self.move_task_to_project(window_id, cx, &task_id, project_id.as_deref())?;
+            }
+            ShellMsg::SidebarMessageSearchCompleted { seq, query, hits } => {
+                let latest_seq = self.sidebar_search_seq.load(Ordering::Acquire);
+                if seq == latest_seq
+                    && let Some(session) = self.windows.get(&window_id)
+                {
+                    let current_query = session.store.shell().sidebar_search().get_untracked();
+                    if current_query.trim() == query.trim() {
+                        session.store.shell().sidebar_message_matches().set(hits);
+                        cx.flush_reactive()?;
+                    }
+                }
+            }
+            ShellMsg::NotificationActivated { tag } => {
+                self.ui.window_hidden = false;
+                if let Some(task_id) = tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let exists = self.windows.get(&window_id).is_some_and(|s| {
+                        s.store
+                            .shell()
+                            .tasks()
+                            .get_untracked()
+                            .iter()
+                            .any(|t| t.id == task_id)
+                    });
+                    if exists {
+                        let _ = self.select_task(window_id, cx, task_id);
+                    }
+                }
+                window_commands = vec![
+                    WindowCommand::SetSkipTaskbar {
+                        id: window_id,
+                        skip_taskbar: false,
+                    },
+                    WindowCommand::SetMinimized {
+                        id: window_id,
+                        minimized: false,
+                    },
+                    WindowCommand::Focus(window_id),
+                ];
+            }
+            ShellMsg::ApplyPendingCliPrompt(prompt) => {
+                self.apply_pending_cli_prompt(window_id, cx, context, &prompt)?;
+            }
+            ShellMsg::DismissInterruptedTasksBanner => {
+                self.composer.interrupted_banner_dismissed = true;
+                if let Some(session) = self.windows.get(&window_id) {
+                    session.store.shell().interrupted_tasks().set(Vec::new());
+                    cx.flush_reactive()?;
+                }
+            }
+            ShellMsg::ResumeInterruptedTask(task_id) => {
+                self.resume_interrupted_task(window_id, cx, context, &task_id)?;
+            }
+            ShellMsg::GlobalPendingRefreshed(rows) => {
+                if let Some(session) = self.windows.get(&window_id)
+                    && session
+                        .store
+                        .shell()
+                        .global_pending_interactions()
+                        .get_untracked()
+                        != rows
+                {
+                    session
+                        .store
+                        .shell()
+                        .global_pending_interactions()
+                        .set(rows);
+                    cx.flush_reactive()?;
+                }
+            }
+        }
+        Ok(window_commands)
+    }
+
+    pub(crate) fn key_context_for_window(
+        &self,
+        window_id: WindowId,
+        cx: &AppContext,
+    ) -> KeyContext {
+        self.build_key_context_for_window(window_id, cx, true)
+    }
+
+    pub(crate) fn key_context_for_palette(
+        &self,
+        window_id: WindowId,
+        cx: &AppContext,
+    ) -> KeyContext {
+        self.build_key_context_for_window(window_id, cx, false)
+    }
+
+    pub(super) fn build_key_context_for_window(
+        &self,
+        window_id: WindowId,
+        cx: &AppContext,
+        include_palette_modal: bool,
+    ) -> KeyContext {
+        let mut ctx = if let Some(session) = self.windows.get(&window_id) {
+            cx.document_key_context(session.document, KeyContext::new(["workbench"]))
+        } else {
+            KeyContext::new(["workbench"])
+        };
+        if let Some(session) = self.windows.get(&window_id) {
+            let shell = session.store.shell();
+            let conv = session.store.conversation();
+            let tools = session.store.tools();
+            let other_modal = shell.confirm_open().get_untracked()
+                || tools.browser().browser_image_preview_open().get_untracked()
+                || conv.overlays().markdown_lightbox_open().get_untracked()
+                || conv.overlays().artifact_preview_open().get_untracked()
+                || conv.overlays().checkpoint_restore_open().get_untracked()
+                || tools
+                    .subagents()
+                    .subagent_worktree_diff_open()
+                    .get_untracked();
+            if include_palette_modal {
+                let palette_open = shell.command_palette_open().get_untracked()
+                    || self
+                        .is_command_palette_active(window_id, cx)
+                        .unwrap_or(false);
+                if other_modal || palette_open {
+                    ctx.insert(CONTEXT_MODAL);
+                }
+            } else if !other_modal {
+                // `document_key_context` tags active runtime overlays (including the palette
+                // itself) with `CONTEXT_MODAL`; omit it while searching palette commands so
+                // workbench actions remain searchable unless another modal is open.
+                ctx.remove(CONTEXT_MODAL);
+            }
+        }
+        ctx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn workspace_layout_prefs(&self) -> crate::store::WorkspaceLayoutPrefs {
+        self.persistence.layout_prefs().clone()
+    }
+
+    pub(crate) fn persist_workspace_layout_prefs(&mut self, window_id: WindowId) {
+        let async_write = self.dispatch_context_for(window_id, None).is_some();
+        self.persistence.schedule_layout_prefs_write(async_write);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_workspace_layout_prefs_sync(&mut self) {
+        self.persistence.flush_layout_prefs_sync();
+    }
+
+    pub(crate) fn set_sidebar_width_px(
+        &mut self,
+        window_id: WindowId,
+        cx: &AppContext,
+        width_px: u32,
+        persist_now: bool,
+    ) {
+        let clamped = (width_px as f32)
+            .clamp(SIDEBAR_MIN_WIDTH_PX, SIDEBAR_MAX_WIDTH_PX)
+            .round() as u32;
+        let async_write = self.dispatch_context_for(window_id, None).is_some();
+        self.persistence.update_layout_prefs(
+            |prefs| prefs.sidebar_width_px = Some(clamped),
+            persist_now,
+            async_write,
+        );
+        if let Some(store) = self.live_store(window_id, cx) {
+            if store.shell().sidebar_width_px().get_untracked() != clamped {
+                store.shell().sidebar_width_px().set(clamped);
+            }
+            if !store.shell().sidebar_user_resized().get_untracked() {
+                store.shell().sidebar_user_resized().set(true);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_right_terminal_dock_height_px(
+        &mut self,
+        window_id: WindowId,
+        cx: &AppContext,
+        height_px: u32,
+    ) {
+        let clamped = (height_px as f32).clamp(140.0, 520.0).round() as u32;
+        self.persistence.update_layout_prefs(
+            |prefs| prefs.right_terminal_dock_height_px = Some(clamped),
+            false,
+            false,
+        );
+        if let Some(store) = self.live_store(window_id, cx)
+            && store
+                .tools()
+                .terminal()
+                .right_terminal_dock_height_px()
+                .get_untracked()
+                != clamped
+        {
+            store
+                .tools()
+                .terminal()
+                .right_terminal_dock_height_px()
+                .set(clamped);
+        }
+    }
+
+    pub(super) fn sync_dock_layout_prefs_from_store(
+        &mut self,
+        store: Store<WorkbenchStore>,
+        _cx: &AppContext,
+    ) {
+        let inspector_visible = store.shell().inspector_visible().get_untracked();
+        let active_right_panel = store
+            .shell()
+            .active_right_panel()
+            .get_untracked()
+            .as_str()
+            .to_owned();
+        self.persistence.update_layout_prefs(
+            |prefs| {
+                prefs.inspector_visible = inspector_visible;
+                prefs.active_right_panel = active_right_panel;
+            },
+            false,
+            false,
+        );
+    }
+
+    pub(in crate::app) fn focus_composer(&self, window_id: WindowId, cx: &mut AppContext) {
+        let Some(session) = self.windows.get(&window_id) else {
+            return;
+        };
+        if let Some(node) = session
+            .targets
+            .mounted_node_id(cx.world(), crate::target_ids::COMPOSER_INPUT)
+        {
+            let _ = cx.focus_node(session.document, node);
+        }
+    }
+
+    pub fn apply_launch_request(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        mut request: lilia_platform::launcher::LaunchRequest,
+    ) -> Result<(), DesktopError> {
+        if request.is_empty() {
+            return Ok(());
+        }
+        if let Some(mode_name) = request.mode.take() {
+            let mode = match mode_name.trim().to_ascii_lowercase().as_str() {
+                "standard" => Some(LiliaMode::Standard),
+                "code" => Some(LiliaMode::Code),
+                "minimal" => Some(LiliaMode::Minimal),
+                "creator" => Some(LiliaMode::Creator),
+                _ => None,
+            };
+            if let Some(mode) = mode {
+                let action_id = ActionId::new(crate::actions::action_id_for_mode(mode));
+                self.dispatch_window_action(window_id, cx, &action_id)?;
+            }
+        }
+        let request_prompt = request.prompt.take();
+        if let Some(project_path) = request.project_path.take() {
+            let path_str = project_path.to_string_lossy().into_owned();
+            // Chain `--new-task` and `--prompt` after project open finishes so the task binds to the opened project.
+            let pending_title = request.new_task_title.take();
+            self.open_project_folder_with_new_task(
+                window_id,
+                cx,
+                &path_str,
+                pending_title,
+                request_prompt,
+            )?;
+        } else {
+            if let Some(title) = request.new_task_title.take() {
+                let trimmed = title.trim();
+                if !trimmed.is_empty()
+                    && let Some(session) = self.windows.get(&window_id)
+                {
+                    let current_project = session.store.shell().active_project_id().get_untracked();
+                    self.create_launch_task_in_project(window_id, cx, &current_project, trimmed)?;
+                }
+            }
+            if let Some(prompt) = request_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.composer
+                    .pending_cli_prompts
+                    .push_back(prompt.to_owned());
+            }
+        }
+        if let Some(import_path) = request.import_legacy_path.take()
+            && let Some(session) = self.windows.get(&window_id)
+        {
+            let store = session.store;
+            let path_str = import_path.to_string_lossy().into_owned();
+            store.settings().draft_legacy_db_path().set(path_str);
+            store
+                .settings()
+                .advanced_subtab()
+                .set(String::from("data_import"));
+            self.select_settings_section(window_id, cx, SettingsSection::Advanced)?;
+            if import_path.exists() {
+                let _ = self.preview_legacy_import_action(window_id, cx);
+            } else {
+                let msg = format!("指定的旧数据路径不存在：{}", import_path.display());
+                self.show_toast(store, "warning", msg);
+                cx.flush_reactive()?;
+                self.sync_window_toast(window_id, cx)?;
+            }
+        }
+        let queued_prompts = crate::app::take_cli_prompts(self.harness_read().paths().home());
+        for prompt in queued_prompts {
+            self.composer.pending_cli_prompts.push_back(prompt);
+        }
+        if !self.composer.pending_cli_prompts.is_empty() {
+            if self.dispatch_context_for(window_id, None).is_some() {
+                if let Some(first) = self.composer.pending_cli_prompts.front().cloned() {
+                    self.apply_pending_cli_prompt(window_id, cx, None, &first)?;
+                }
+            } else {
+                while let Some(next_cli) = self.composer.pending_cli_prompts.front().cloned() {
+                    let has_provider = self.harness_read().has_registered_provider();
+                    self.apply_pending_cli_prompt(window_id, cx, None, &next_cli)?;
+                    if !has_provider {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::app) fn create_bound_task(
+        &self,
+        preferred_project_id: &str,
+    ) -> Result<(String, String, String, bool), DesktopError> {
+        let project = self.resolve_existing_project(preferred_project_id)?;
+        let seq = self.next_task_seq.fetch_add(1, Ordering::Relaxed);
+        let title = format!("Task #{seq}");
+        let created_task = self
+            .harness_read()
+            .create_task(project.as_ref().map(|p| &p.id), &title)?;
+        let _ = self.harness_read().ensure_task_session(&created_task.id)?;
+        Ok((
+            project
+                .as_ref()
+                .map(|p| p.id.as_str().to_owned())
+                .unwrap_or_default(),
+            created_task.id.as_str().to_owned(),
+            title,
+            false,
+        ))
+    }
+
+    pub(super) fn resolve_existing_project(
+        &self,
+        preferred_project_id: &str,
+    ) -> Result<Option<Project>, DesktopError> {
+        let trimmed = preferred_project_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let projects = self.harness_read().list_projects()?;
+        Ok(projects
+            .into_iter()
+            .find(|project| project.id.as_str() == trimmed))
+    }
+
+    pub(in crate::app) fn build_initial_store_inner(
+        &self,
+        defer_heavy_io: bool,
+    ) -> Result<WorkbenchStore, DesktopError> {
+        let guard = self.harness_read();
+        let projects = guard.list_projects()?;
+        let tasks = guard.list_tasks()?;
+        let layout_prefs = self.persistence.layout_prefs();
+        let preferred_project = (!layout_prefs.active_project_id.is_empty())
+            .then_some(layout_prefs.active_project_id.as_str());
+        let preferred_task = (!layout_prefs.active_task_id.is_empty())
+            .then_some(layout_prefs.active_task_id.as_str());
+        let ResolvedSelection {
+            project_id: active_project_id,
+            task_id: active_task_id,
+            messages,
+            trajectory_view,
+            subagents,
+        } = resolve_selection_with_harness(
+            &guard,
+            &projects,
+            &tasks,
+            preferred_project,
+            preferred_task,
+        )?;
+        let provider_ready = guard.has_registered_provider();
+        let mut initial = WorkbenchStore::from_persisted(
+            guard.active_mode(),
+            &projects,
+            &tasks,
+            active_project_id.clone(),
+            active_task_id.clone(),
+            &messages,
+            trajectory_view.as_ref(),
+            provider_ready,
+        );
+        initial.shell.providers_initialized = !defer_heavy_io;
+        initial.shell.theme_name = appearance_name(self.ui.appearance).to_owned();
+        initial.shell.theme_preference = self.ui.theme_preference.as_str().to_owned();
+        initial.shell.appearance_settings = self.ui.appearance_settings;
+        initial.shell.sidebar_visible = layout_prefs.sidebar_visible;
+        initial.shell.inspector_visible = layout_prefs.inspector_visible;
+        initial.shell.diff_split_layout = layout_prefs.diff_split_layout;
+        if let Some(panel) = parse_right_panel(&layout_prefs.active_right_panel) {
+            initial.shell.active_right_panel = panel;
+        }
+        if let Some(width_px) = layout_prefs.inspector_width_px {
+            let clamped = (width_px as f32)
+                .clamp(INSPECTOR_MIN_WIDTH_PX, INSPECTOR_MAX_WIDTH_PX)
+                .round() as u32;
+            initial.shell.inspector_width_px = clamped;
+            initial.shell.inspector_user_resized = true;
+            let sidebar_w = if initial.shell.sidebar_visible {
+                (initial.shell.sidebar_width_px as f32)
+                    .clamp(SIDEBAR_MIN_WIDTH_PX, SIDEBAR_MAX_WIDTH_PX)
+            } else {
+                0.0
+            };
+            let avail = (self.ui.viewport_width_px - sidebar_w).max(600.0);
+            let ratio = ((avail - clamped as f32) / avail).clamp(0.2, 0.8);
+            set_top_horizontal_split_ratio(&mut initial.shell.dock_root, ratio);
+        }
+        if initial.shell.inspector_visible {
+            let panel = normalize_right_panel(initial.shell.active_right_panel);
+            if let Some(dock_id) = dock_id_for_tab(panel) {
+                initial.shell.dock_hidden.retain(|id| id != dock_id);
+                activate_dock_tab(&mut initial.shell.dock_root, dock_id);
+            }
+            if panel == WorkbenchTab::Terminal {
+                initial.tools.terminal.right_terminal_dock_open = true;
+            }
+        }
+        if let Some(width_px) = layout_prefs.sidebar_width_px {
+            let clamped = (width_px as f32)
+                .clamp(
+                    crate::view::SIDEBAR_MIN_WIDTH_PX,
+                    crate::view::SIDEBAR_MAX_WIDTH_PX,
+                )
+                .round() as u32;
+            initial.shell.sidebar_width_px = clamped;
+            initial.shell.sidebar_user_resized = true;
+        }
+        if let Some(height_px) = layout_prefs.right_terminal_dock_height_px {
+            initial.tools.terminal.right_terminal_dock_height_px =
+                (height_px as f32).clamp(140.0, 520.0).round() as u32;
+        }
+        if !layout_prefs.collapsed_project_ids.is_empty() {
+            initial.shell.collapsed_project_ids = layout_prefs
+                .collapsed_project_ids
+                .iter()
+                .filter(|id| projects.iter().any(|p| p.id.as_str() == id.as_str()))
+                .cloned()
+                .collect();
+        }
+        initial.shell.pinned_project_ids = projects
+            .iter()
+            .filter(|p| p.pinned && p.archive != ProjectArchiveState::Archived)
+            .map(|p| p.id.as_str().to_owned())
+            .collect();
+        initial.shell.archived_project_ids = projects
+            .iter()
+            .filter(|p| p.archive == ProjectArchiveState::Archived)
+            .map(|p| p.id.as_str().to_owned())
+            .collect();
+        initial.shell.pinned_task_ids = tasks
+            .iter()
+            .filter(|t| t.pinned && !t.archived)
+            .map(|t| t.id.as_str().to_owned())
+            .collect();
+        initial.shell.archived_task_ids = tasks
+            .iter()
+            .filter(|t| t.archived)
+            .map(|t| t.id.as_str().to_owned())
+            .collect();
+        if !self.composer.interrupted_banner_dismissed
+            && let Ok(interrupted) = guard.list_interrupted_tasks()
+        {
+            initial.shell.interrupted_tasks = interrupted
+                .into_iter()
+                .map(|t| crate::store::InterruptedTaskRow {
+                    task_id: t.id.as_str().to_owned(),
+                    title: t.title,
+                })
+                .collect();
+        }
+        initial.shell.global_pending_interactions =
+            collect_global_pending_interactions(&guard, &tasks);
+        initial.shell.task_sort_mode = if layout_prefs.task_sort_mode == "title" {
+            String::from("title")
+        } else {
+            String::from("recent")
+        };
+        initial.shell.close_to_tray = layout_prefs.close_to_tray;
+        let draft_key = if active_task_id.is_empty() {
+            super::NEW_TASK_DRAFT_KEY
+        } else {
+            active_task_id.as_str()
+        };
+        if let Some((draft, atts)) = self.persistence.task_draft(draft_key) {
+            initial.conversation.composer.draft_prompt = draft.clone();
+            initial.conversation.composer.composer_attachments = atts.clone();
+        }
+        if !active_task_id.is_empty()
+            && let Some(queue) = self.persistence.queued_prompts().get(&active_task_id)
+        {
+            initial.conversation.composer.queued_prompts = queue.clone();
+        }
+
+        if !active_task_id.is_empty()
+            && let Ok(parsed_task) = TaskId::new(&active_task_id)
+        {
+            initial.conversation.composer.plan_mode_enabled = guard.is_task_plan_mode(&parsed_task);
+            initial.conversation.composer.permission_mode =
+                lilia_permission_mode_key(guard.task_lilia_permission_mode(&parsed_task))
+                    .to_owned();
+            initial.conversation.composer.task_provider_override =
+                guard.task_provider_override(&parsed_task);
+            initial.conversation.composer.task_model_override =
+                guard.task_model_override(&parsed_task);
+            initial.conversation.composer.task_reasoning_effort =
+                reasoning_effort_key(guard.task_reasoning_effort(&parsed_task)).to_owned();
+            initial.conversation.composer.task_temperature_override = guard
+                .task_temperature_override(&parsed_task)
+                .map(|t| format!("{t:.2}"));
+            initial
+                .conversation
+                .composer
+                .task_max_output_tokens_override =
+                guard.task_max_output_tokens_override(&parsed_task);
+            initial.conversation.composer.task_thinking_budget_override =
+                guard.task_thinking_budget_override(&parsed_task);
+            if let Ok(interactions) = guard.task_pending_interactions(&parsed_task) {
+                let (ask_rows, plan_rows) = interaction_rows_from_requests(&interactions);
+                initial.conversation.interactions.pending_ask_users = ask_rows;
+                initial.conversation.interactions.pending_plan_reviews = plan_rows;
+            }
+            let checkpoints = load_task_checkpoints(&guard, &parsed_task);
+            if !checkpoints.is_empty() {
+                let pairs: Vec<(String, usize)> = checkpoints
+                    .iter()
+                    .map(|cp| (cp.turn_id.clone(), cp.files.len()))
+                    .collect();
+                attach_checkpoints_to_timeline(
+                    &mut initial.conversation.timeline.timeline_entries,
+                    &pairs,
+                );
+            }
+        }
+        let (used_tokens, context_window, context_percent, cost_label) =
+            telemetry_conversation_metrics(trajectory_view.as_ref());
+        initial.conversation.timeline.telemetry_context_used_tokens = used_tokens;
+        initial.conversation.timeline.telemetry_context_window = context_window;
+        initial.conversation.timeline.telemetry_context_percent = context_percent;
+        initial.conversation.timeline.telemetry_cost_label = cost_label;
+
+        initial.tools.subagents.subagents = subagent_rows_from_nodes(&subagents);
+
+        if !defer_heavy_io {
+            let providers = guard.list_provider_profiles()?;
+            initial.conversation.composer.provider_models = provider_models_map(&providers);
+            initial.settings.providers = provider_rows_from_profiles(&providers);
+            initial.settings.detected_env_providers =
+                detected_env_rows_from_harness(&guard.detect_env_providers());
+            if let Ok(stats) = guard.global_usage_stats() {
+                initial.conversation.timeline.global_usage =
+                    crate::store::GlobalUsageOverview::from_harness(&stats);
+            }
+        }
+
+        let introspection = guard.inspect_runtime()?;
+        initial.settings.runtime_active_mode = introspection.active_mode.clone();
+        initial.settings.runtime_scopes = runtime_scope_rows_from_introspection(&introspection);
+        initial.settings.runtime_tools = runtime_tool_rows_from_introspection(&introspection);
+        initial.settings.runtime_context_providers =
+            context_provider_rows_from_introspection(&introspection);
+        initial.settings.user_plugins =
+            user_plugin_rows_from_summaries(&introspection.user_plugins);
+
+        let browser_available = guard.browser_available();
+        initial.tools.browser.browser_available = browser_available;
+        initial.tools.browser.browser_tabs = browser_tab_rows_from_states(&guard.browser_states());
+        initial.tools.browser.browser_host_requests =
+            browser_host_request_rows_from_requests(&guard.browser_pending_host_requests());
+
+        let remote_status = guard.remote_status()?;
+        initial.shell.remote_host_enabled = remote_status.host_enabled;
+        initial.shell.remote_keep_awake = remote_status.keep_awake_enabled;
+        initial.shell.remote_state_label = remote_status.state.clone();
+        initial.shell.remote_pc_name = remote_status.pc_name.clone();
+        initial.shell.remote_pairing_uri = remote_status
+            .active_pairing
+            .as_ref()
+            .map(|pairing| pairing.pairing_uri.clone())
+            .unwrap_or_default();
+        initial.shell.remote_devices = remote_device_rows_from_status(&remote_status);
+
+        if !defer_heavy_io {
+            initial.settings.memories = guard
+                .list_memories(None, None)
+                .map(|rows| rows.iter().map(memory_row_from_record).collect())
+                .unwrap_or_default();
+            initial.settings.automations = guard
+                .list_automations()
+                .map(|rows| rows.iter().map(automation_row_from_spec).collect())
+                .unwrap_or_default();
+            initial.settings.automation_runs = guard
+                .list_automation_runs(None)
+                .map(|rows| rows.iter().map(automation_run_row_from_record).collect())
+                .unwrap_or_default();
+            initial.settings.migration_runs = guard
+                .list_migration_runs()
+                .map(|rows| rows.iter().map(migration_run_row_from_record).collect())
+                .unwrap_or_default();
+        }
+        initial.tools.terminal.pty_tabs =
+            pty_tab_rows_from_sessions(&guard.terminal_service().list_sessions());
+
+        let active_workspace = projects
+            .iter()
+            .find(|project| project.id.as_str() == active_project_id)
+            .and_then(project_workspace_root);
+        guard.set_active_workspace_root(active_workspace);
+        initial.conversation.composer.discovered_skills = guard
+            .list_skills()
+            .map(|skills| skill_rows_from_descriptors(&skills))
+            .unwrap_or_default();
+        if !defer_heavy_io {
+            drop(guard);
+            initial.settings.mcp_servers = self.load_mcp_server_rows();
+            initial.settings.hook_rules = self.load_hook_rule_rows();
+            let web_cfg = self.load_web_search_settings_state();
+            initial.settings.web_search_provider = web_cfg.provider;
+            initial.settings.web_search_endpoint = web_cfg.endpoint_override;
+            initial.settings.web_search_max_results = web_cfg.max_results.to_string();
+            initial.settings.web_search_has_key = web_cfg.has_api_key;
+            let guard = self.harness_read();
+            let active_profile_id = guard.active_profile_spec().profile_id.clone();
+            initial.conversation.composer.active_profile_name = active_profile_id
+                .strip_prefix("lilia.profile.custom.")
+                .unwrap_or_default()
+                .to_owned();
+            initial.conversation.composer.custom_profiles = guard
+                .list_custom_profiles()
+                .map(|rows| {
+                    rows.iter()
+                        .map(|p| custom_profile_row_from_named(p, &active_profile_id))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if let Some(project) = projects
+                .iter()
+                .find(|project| project.id.as_str() == active_project_id)
+                && has_bound_workspace(project)
+            {
+                if let Some(root) = project_workspace_root(project).filter(|dir| dir.is_dir()) {
+                    initial.tools.files.workspace_files = collect_workspace_files(&root);
+                }
+                if let (Ok(snapshot), Ok(diff)) = (
+                    guard.workspace_git_status(&project.id),
+                    guard.workspace_git_diff_unstaged(&project.id),
+                ) {
+                    initial.tools.git.git_is_repo = snapshot.is_git_repo;
+                    initial.tools.git.git_branch = snapshot.branch.clone().unwrap_or_default();
+                    initial.tools.git.git_status_summary = git_status_summary_text(&snapshot);
+                    initial.tools.git.git_diff_truncated = diff.truncated;
+                    initial.tools.git.git_entries = git_status_entries_from_snapshot(&snapshot);
+                    initial.tools.git.diff_files = diff_file_rows_from_result(&diff);
+                    if let Ok(staged) = guard.workspace_git_diff_staged(&project.id) {
+                        initial.tools.git.staged_diff_files = diff_file_rows_from_result(&staged);
+                    }
+                }
+            }
+        } else {
+            let active_profile_id = guard.active_profile_spec().profile_id.clone();
+            initial.conversation.composer.active_profile_name = active_profile_id
+                .strip_prefix("lilia.profile.custom.")
+                .unwrap_or_default()
+                .to_owned();
+            drop(guard);
+            initial.settings.hook_rules = self.load_hook_rule_rows();
+        }
+
+        if !initial.tools.browser.browser_host_requests.is_empty() {
+            initial.shell.inspector_visible = true;
+            initial.shell.active_right_panel = WorkbenchTab::Browser;
+            initial.shell.active_tab = WorkbenchTab::Browser;
+        }
+
+        Ok(initial)
+    }
+
+    pub(in crate::app) fn sync_store_from_harness(
+        &mut self,
+        store: Store<WorkbenchStore>,
+        preferred_project_id: Option<&str>,
+        preferred_task_id: Option<&str>,
+        _status_override: Option<String>,
+    ) -> Result<(), DesktopError> {
+        let guard = self.harness_read();
+        let projects = guard.list_projects()?;
+        let tasks = guard.list_tasks()?;
+        let ResolvedSelection {
+            project_id: active_project_id,
+            task_id: active_task_id,
+            messages,
+            trajectory_view,
+            subagents,
+        } = resolve_selection_with_harness(
+            &guard,
+            &projects,
+            &tasks,
+            preferred_project_id,
+            preferred_task_id,
+        )?;
+
+        let mode = guard.active_mode();
+        let mode_str = mode.as_str().to_owned();
+        if store
+            .conversation()
+            .composer()
+            .active_mode()
+            .get_untracked()
+            != mode_str
+        {
+            store
+                .conversation()
+                .composer()
+                .active_mode()
+                .set(mode_str.clone());
+        }
+        let (
+            plan_enabled,
+            permission_mode,
+            task_provider_override,
+            task_model_override,
+            task_reasoning_effort,
+            interactions,
+            checkpoints,
+        ) = if !active_task_id.is_empty()
+            && let Ok(parsed_task) = TaskId::new(&active_task_id)
+        {
+            (
+                guard.is_task_plan_mode(&parsed_task),
+                lilia_permission_mode_key(guard.task_lilia_permission_mode(&parsed_task))
+                    .to_owned(),
+                guard.task_provider_override(&parsed_task),
+                guard.task_model_override(&parsed_task),
+                reasoning_effort_key(guard.task_reasoning_effort(&parsed_task)).to_owned(),
+                guard
+                    .task_pending_interactions(&parsed_task)
+                    .unwrap_or_default(),
+                load_task_checkpoints(&guard, &parsed_task),
+            )
+        } else {
+            (
+                false,
+                String::from("ask"),
+                None,
+                None,
+                String::from("auto"),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+        let provider_models = guard
+            .list_provider_profiles()
+            .map(|profiles| provider_models_map(&profiles))
+            .unwrap_or_default();
+        if store
+            .conversation()
+            .composer()
+            .provider_models()
+            .get_untracked()
+            != provider_models
+        {
+            store
+                .conversation()
+                .composer()
+                .provider_models()
+                .set(provider_models);
+        }
+        let provider_ready = guard.has_registered_provider();
+        if store.settings().provider_ready().get_untracked() != provider_ready {
+            store.settings().provider_ready().set(provider_ready);
+        }
+
+        let active_workspace = projects
+            .iter()
+            .find(|project| project.id.as_str() == active_project_id)
+            .and_then(project_workspace_root);
+        guard.set_active_workspace_root(active_workspace);
+        let skills = guard
+            .list_skills()
+            .map(|list| skill_rows_from_descriptors(&list))
+            .unwrap_or_default();
+        if store
+            .conversation()
+            .composer()
+            .discovered_skills()
+            .get_untracked()
+            != skills
+        {
+            store
+                .conversation()
+                .composer()
+                .discovered_skills()
+                .set(skills);
+        }
+        drop(guard);
+        self.persistence
+            .update_layout_prefs(|prefs| prefs.active_mode = mode_str, false, false);
+
+        let sync_seq = self.next_selection_req_seq.fetch_add(1, Ordering::AcqRel);
+        self.latest_selection_req_seq
+            .store(sync_seq, Ordering::Release);
+
+        let project_switched = self.apply_task_selection_to_store(
+            store,
+            &projects,
+            &tasks,
+            &active_project_id,
+            &active_task_id,
+            plan_enabled,
+            &permission_mode,
+            task_provider_override.as_deref(),
+            task_model_override.as_deref(),
+            &task_reasoning_effort,
+            &interactions,
+            &messages,
+            trajectory_view.as_ref(),
+            &subagents,
+            &checkpoints,
+        );
+
+        let mcp_servers = self.load_mcp_server_rows();
+        if store.settings().mcp_servers().get_untracked() != mcp_servers {
+            store.settings().mcp_servers().set(mcp_servers);
+        }
+        let hooks = self.load_hook_rule_rows();
+        if store.settings().hook_rules().get_untracked() != hooks {
+            store.settings().hook_rules().set(hooks);
+        }
+        self.sync_custom_profiles(store);
+
+        self.sync_providers(store)?;
+        self.sync_runtime_introspection(store)?;
+        self.sync_browser_viewport(store, None);
+        self.sync_remote(store)?;
+        self.sync_git_with_projects(store, &projects, &active_project_id);
+        if project_switched || store.shell().active_tab().get_untracked() == WorkbenchTab::Files {
+            self.sync_workspace_files_with_projects(store, &projects, &active_project_id);
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_task_selection_to_store(
+        &mut self,
+        store: Store<WorkbenchStore>,
+        projects: &[Project],
+        tasks: &[ProductTask],
+        active_project_id: &str,
+        active_task_id: &str,
+        plan_enabled: bool,
+        permission_mode: &str,
+        task_provider_override: Option<&str>,
+        task_model_override: Option<&str>,
+        task_reasoning_effort: &str,
+        interactions: &[InteractionRequest],
+        messages: &[lilia_harness::AgentMessage],
+        trajectory_view: Option<&LiliaTrajectoryView>,
+        subagents: &[lilia_harness::SubagentNode],
+        checkpoints: &[TaskCheckpointInfo],
+    ) -> bool {
+        let project_switched =
+            store.shell().active_project_id().get_untracked() != active_project_id;
+        if project_switched {
+            store
+                .shell()
+                .active_project_id()
+                .set(active_project_id.to_owned());
+            if !store
+                .tools()
+                .files()
+                .selected_file_path()
+                .get_untracked()
+                .is_empty()
+            {
+                store
+                    .tools()
+                    .files()
+                    .selected_file_path()
+                    .set(String::new());
+            }
+            if !store
+                .tools()
+                .files()
+                .selected_file_content()
+                .get_untracked()
+                .is_empty()
+            {
+                store
+                    .tools()
+                    .files()
+                    .selected_file_content()
+                    .set(String::new());
+            }
+            if store
+                .tools()
+                .files()
+                .selected_file_truncated()
+                .get_untracked()
+            {
+                store.tools().files().selected_file_truncated().set(false);
+            }
+            if store.tools().files().selected_file_dirty().get_untracked() {
+                store.tools().files().selected_file_dirty().set(false);
+            }
+            if store
+                .tools()
+                .files()
+                .selected_file_readonly()
+                .get_untracked()
+            {
+                store.tools().files().selected_file_readonly().set(false);
+            }
+            if !store
+                .tools()
+                .files()
+                .selected_file_language()
+                .get_untracked()
+                .is_empty()
+            {
+                store
+                    .tools()
+                    .files()
+                    .selected_file_language()
+                    .set(String::new());
+            }
+            if !store
+                .tools()
+                .files()
+                .lsp_diagnostics()
+                .get_untracked()
+                .is_empty()
+            {
+                store.tools().files().lsp_diagnostics().set(Vec::new());
+            }
+        }
+        let previous_task_id = store.shell().active_task_id().get_untracked();
+        let task_switched = previous_task_id != active_task_id;
+        if task_switched {
+            let prev_draft_key = if previous_task_id.is_empty() {
+                super::NEW_TASK_DRAFT_KEY.to_owned()
+            } else {
+                previous_task_id.clone()
+            };
+            if !previous_task_id.is_empty()
+                && store
+                    .conversation()
+                    .composer()
+                    .editing_user_turn_index()
+                    .get_untracked()
+                    .is_some()
+            {
+                if let Some((orig_draft, orig_attachments)) =
+                    self.composer.pre_edit_drafts.remove(&previous_task_id)
+                {
+                    self.persistence
+                        .set_task_draft(&prev_draft_key, orig_draft, orig_attachments);
+                }
+            } else {
+                let prev_draft = store
+                    .conversation()
+                    .composer()
+                    .draft_prompt()
+                    .get_untracked();
+                let prev_attachments = store
+                    .conversation()
+                    .composer()
+                    .composer_attachments()
+                    .get_untracked();
+                self.persistence
+                    .set_task_draft(&prev_draft_key, prev_draft, prev_attachments);
+            }
+            let next_draft_key = if active_task_id.is_empty() {
+                super::NEW_TASK_DRAFT_KEY
+            } else {
+                active_task_id
+            };
+            let (next_draft, next_attachments) = self
+                .persistence
+                .task_draft(next_draft_key)
+                .cloned()
+                .unwrap_or_default();
+            if store
+                .conversation()
+                .composer()
+                .draft_prompt()
+                .get_untracked()
+                != next_draft
+            {
+                store
+                    .conversation()
+                    .composer()
+                    .draft_prompt()
+                    .set(next_draft);
+            }
+            if store
+                .conversation()
+                .composer()
+                .composer_attachments()
+                .get_untracked()
+                != next_attachments
+            {
+                store
+                    .conversation()
+                    .composer()
+                    .composer_attachments()
+                    .set(next_attachments);
+                store
+                    .conversation()
+                    .composer()
+                    .composer_attachment_slots()
+                    .set(BTreeMap::new());
+            }
+
+            store
+                .shell()
+                .active_task_id()
+                .set(active_task_id.to_owned());
+            self.sync_active_queued_prompts_to_store(store, active_task_id);
+            if !store.shell().activity_focus_id().get_untracked().is_empty() {
+                store.shell().activity_focus_id().set(String::new());
+            }
+        }
+        if !active_task_id.is_empty() {
+            let mut unread = store
+                .conversation()
+                .live()
+                .unread_task_ids()
+                .get_untracked();
+            if unread.iter().any(|id| id == active_task_id) {
+                unread.retain(|id| id != active_task_id);
+                store.conversation().live().unread_task_ids().set(unread);
+            }
+        }
+        if project_switched || task_switched {
+            if store
+                .conversation()
+                .composer()
+                .editing_user_turn_index()
+                .get_untracked()
+                .is_some()
+            {
+                store
+                    .conversation()
+                    .composer()
+                    .editing_user_turn_index()
+                    .set(None);
+            }
+            if !store
+                .conversation()
+                .interactions()
+                .ask_user_selected()
+                .get_untracked()
+                .is_empty()
+            {
+                store
+                    .conversation()
+                    .interactions()
+                    .ask_user_selected()
+                    .set(Vec::new());
+            }
+            if !store
+                .conversation()
+                .interactions()
+                .ask_user_free_texts()
+                .get_untracked()
+                .is_empty()
+            {
+                store
+                    .conversation()
+                    .interactions()
+                    .ask_user_free_texts()
+                    .set(BTreeMap::new());
+            }
+            if !store
+                .conversation()
+                .interactions()
+                .plan_revision_feedbacks()
+                .get_untracked()
+                .is_empty()
+            {
+                store
+                    .conversation()
+                    .interactions()
+                    .plan_revision_feedbacks()
+                    .set(BTreeMap::new());
+            }
+        }
+        let (ask_rows, plan_rows) = interaction_rows_from_requests(interactions);
+        if store
+            .conversation()
+            .composer()
+            .plan_mode_enabled()
+            .get_untracked()
+            != plan_enabled
+        {
+            store
+                .conversation()
+                .composer()
+                .plan_mode_enabled()
+                .set(plan_enabled);
+        }
+        if store
+            .conversation()
+            .composer()
+            .permission_mode()
+            .get_untracked()
+            != permission_mode
+        {
+            store
+                .conversation()
+                .composer()
+                .permission_mode()
+                .set(permission_mode.to_owned());
+        }
+        let next_provider_override = task_provider_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if store
+            .conversation()
+            .composer()
+            .task_provider_override()
+            .get_untracked()
+            != next_provider_override
+        {
+            store
+                .conversation()
+                .composer()
+                .task_provider_override()
+                .set(next_provider_override);
+        }
+        let next_model_override = task_model_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if store
+            .conversation()
+            .composer()
+            .task_model_override()
+            .get_untracked()
+            != next_model_override
+        {
+            store
+                .conversation()
+                .composer()
+                .task_model_override()
+                .set(next_model_override);
+        }
+        if store
+            .conversation()
+            .composer()
+            .task_reasoning_effort()
+            .get_untracked()
+            != task_reasoning_effort
+        {
+            store
+                .conversation()
+                .composer()
+                .task_reasoning_effort()
+                .set(task_reasoning_effort.to_owned());
+        }
+        if store
+            .conversation()
+            .interactions()
+            .pending_ask_users()
+            .get_untracked()
+            != ask_rows
+        {
+            store
+                .conversation()
+                .interactions()
+                .pending_ask_users()
+                .set(ask_rows);
+        }
+        if store
+            .conversation()
+            .interactions()
+            .pending_plan_reviews()
+            .get_untracked()
+            != plan_rows
+        {
+            store
+                .conversation()
+                .interactions()
+                .pending_plan_reviews()
+                .set(plan_rows);
+        }
+
+        let pending_count = trajectory_view
+            .map(LiliaTrajectoryView::pending_approval_count)
+            .unwrap_or(0);
+        if store
+            .conversation()
+            .interactions()
+            .pending_approval_count()
+            .get_untracked()
+            != pending_count
+        {
+            store
+                .conversation()
+                .interactions()
+                .pending_approval_count()
+                .set(pending_count);
+        }
+        let total_events = trajectory_view.map(|view| view.total_events).unwrap_or(0);
+        if store
+            .conversation()
+            .timeline()
+            .timeline_event_count()
+            .get_untracked()
+            != total_events
+        {
+            store
+                .conversation()
+                .timeline()
+                .timeline_event_count()
+                .set(total_events);
+        }
+
+        let telemetry = TelemetrySnapshot::from_view(trajectory_view);
+        if store.settings().total_tokens().get_untracked() != telemetry.total_tokens {
+            store.settings().total_tokens().set(telemetry.total_tokens);
+        }
+        if store.settings().cache_read_tokens().get_untracked() != telemetry.cache_read_tokens {
+            store
+                .settings()
+                .cache_read_tokens()
+                .set(telemetry.cache_read_tokens);
+        }
+        if store.settings().cache_creation_tokens().get_untracked()
+            != telemetry.cache_creation_tokens
+        {
+            store
+                .settings()
+                .cache_creation_tokens()
+                .set(telemetry.cache_creation_tokens);
+        }
+        if store.settings().cache_hit_label().get_untracked() != telemetry.cache_hit_label {
+            store
+                .settings()
+                .cache_hit_label()
+                .set(telemetry.cache_hit_label);
+        }
+        let (used_tokens, context_window, context_percent, cost_label) =
+            telemetry_conversation_metrics(trajectory_view);
+        if store
+            .conversation()
+            .timeline()
+            .telemetry_context_used_tokens()
+            .get_untracked()
+            != used_tokens
+        {
+            store
+                .conversation()
+                .timeline()
+                .telemetry_context_used_tokens()
+                .set(used_tokens);
+        }
+        if store
+            .conversation()
+            .timeline()
+            .telemetry_context_window()
+            .get_untracked()
+            != context_window
+        {
+            store
+                .conversation()
+                .timeline()
+                .telemetry_context_window()
+                .set(context_window);
+        }
+        if store
+            .conversation()
+            .timeline()
+            .telemetry_context_percent()
+            .get_untracked()
+            != context_percent
+        {
+            store
+                .conversation()
+                .timeline()
+                .telemetry_context_percent()
+                .set(context_percent);
+        }
+        if store
+            .conversation()
+            .timeline()
+            .telemetry_cost_label()
+            .get_untracked()
+            != cost_label
+        {
+            store
+                .conversation()
+                .timeline()
+                .telemetry_cost_label()
+                .set(cost_label);
+        }
+
+        let project_rows: Vec<ProjectRow> = projects.iter().map(ProjectRow::from_project).collect();
+        if store.shell().projects().get_untracked() != project_rows {
+            store.shell().projects().set(project_rows);
+        }
+
+        let task_rows: Vec<TaskRow> = tasks.iter().map(TaskRow::from_task).collect();
+        if store.shell().tasks().get_untracked() != task_rows {
+            store.shell().tasks().set(task_rows);
+        }
+        let next_pinned_projects: Vec<String> = projects
+            .iter()
+            .filter(|p| p.pinned && p.archive != ProjectArchiveState::Archived)
+            .map(|p| p.id.as_str().to_owned())
+            .collect();
+        if store.shell().pinned_project_ids().get_untracked() != next_pinned_projects {
+            store.shell().pinned_project_ids().set(next_pinned_projects);
+        }
+        let next_archived_projects: Vec<String> = projects
+            .iter()
+            .filter(|p| p.archive == ProjectArchiveState::Archived)
+            .map(|p| p.id.as_str().to_owned())
+            .collect();
+        if store.shell().archived_project_ids().get_untracked() != next_archived_projects {
+            store
+                .shell()
+                .archived_project_ids()
+                .set(next_archived_projects);
+        }
+        let next_pinned_tasks: Vec<String> = tasks
+            .iter()
+            .filter(|t| t.pinned && !t.archived)
+            .map(|t| t.id.as_str().to_owned())
+            .collect();
+        if store.shell().pinned_task_ids().get_untracked() != next_pinned_tasks {
+            store
+                .shell()
+                .pinned_task_ids()
+                .set(next_pinned_tasks.clone());
+        }
+        let next_archived_tasks: Vec<String> = tasks
+            .iter()
+            .filter(|t| t.archived)
+            .map(|t| t.id.as_str().to_owned())
+            .collect();
+        if store.shell().archived_task_ids().get_untracked() != next_archived_tasks {
+            store
+                .shell()
+                .archived_task_ids()
+                .set(next_archived_tasks.clone());
+        }
+        self.persistence.update_layout_prefs(
+            |prefs| {
+                prefs.active_project_id = active_project_id.to_owned();
+                prefs.active_task_id = active_task_id.to_owned();
+                prefs.pinned_task_ids = next_pinned_tasks;
+                prefs.archived_task_ids = next_archived_tasks;
+            },
+            false,
+            false,
+        );
+        if task_switched {
+            self.persist_drafts_sync();
+        }
+        self.composer.prompt_history_cursor = None;
+        for msg in messages {
+            if msg.role == lilia_harness::AgentRole::User {
+                let text = &msg.content;
+                let trimmed = text.trim();
+                if !trimmed.is_empty() && !self.composer.prompt_history.iter().any(|h| h == trimmed)
+                {
+                    self.composer.prompt_history.push(trimmed.to_owned());
+                    if self.composer.prompt_history.len() > super::MAX_PROMPT_HISTORY_ITEMS {
+                        self.composer.prompt_history.remove(0);
+                    }
+                }
+            }
+        }
+
+        self.composer.active_task_checkpoints = checkpoints.to_vec();
+        let mut timeline_entries = timeline_entries_from_harness(
+            messages,
+            trajectory_view,
+            &self.composer.expanded_timeline_ids,
+        );
+        let checkpoint_pairs: Vec<(String, usize)> = checkpoints
+            .iter()
+            .map(|cp| (cp.turn_id.clone(), cp.files.len()))
+            .collect();
+        attach_checkpoints_to_timeline(&mut timeline_entries, &checkpoint_pairs);
+        if store
+            .conversation()
+            .timeline()
+            .timeline_entries()
+            .get_untracked()
+            != timeline_entries
+        {
+            if store
+                .conversation()
+                .timeline()
+                .search_open()
+                .get_untracked()
+            {
+                let query = store
+                    .conversation()
+                    .timeline()
+                    .search_query()
+                    .get_untracked();
+                let matches = super::turn::search_matches_for_entries(&timeline_entries, &query);
+                store
+                    .conversation()
+                    .timeline()
+                    .search_match_ids()
+                    .set(matches);
+                store.conversation().timeline().search_active_index().set(0);
+            }
+            store
+                .conversation()
+                .timeline()
+                .timeline_entries()
+                .set(timeline_entries);
+        }
+
+        let approval_rows: Vec<ApprovalRow> = trajectory_view
+            .map(approval_rows_from_view)
+            .unwrap_or_default();
+        if store
+            .conversation()
+            .interactions()
+            .approvals()
+            .get_untracked()
+            != approval_rows
+        {
+            store
+                .conversation()
+                .interactions()
+                .approvals()
+                .set(approval_rows);
+        }
+
+        let trajectory_rows: Vec<TrajectoryRow> = trajectory_view
+            .map(trajectory_rows_from_view)
+            .unwrap_or_default();
+        if store.tools().subagents().trajectory().get_untracked() != trajectory_rows {
+            store.tools().subagents().trajectory().set(trajectory_rows);
+        }
+
+        let terminal_rows: Vec<TerminalRecordRow> =
+            terminal_rows_from_task(messages, trajectory_view);
+        if store.tools().terminal().terminal_records().get_untracked() != terminal_rows {
+            store
+                .tools()
+                .terminal()
+                .terminal_records()
+                .set(terminal_rows);
+        }
+
+        let subagent_rows: Vec<SubagentRow> = subagent_rows_from_nodes(subagents);
+        if store.tools().subagents().subagents().get_untracked() != subagent_rows {
+            store.tools().subagents().subagents().set(subagent_rows);
+        }
+        self.sync_subagents_live_state(store, subagents);
+
+        project_switched
+    }
+
+    pub(in crate::app) fn sync_active_task_projection(
+        &mut self,
+        store: Store<WorkbenchStore>,
+        preferred_project_id: Option<&str>,
+        preferred_task_id: Option<&str>,
+    ) -> Result<(), DesktopError> {
+        let guard = self.harness_read();
+        let projects = guard.list_projects()?;
+        let tasks = guard.list_tasks()?;
+        let ResolvedSelection {
+            project_id: active_project_id,
+            task_id: active_task_id,
+            messages,
+            trajectory_view,
+            subagents,
+        } = resolve_selection_with_harness(
+            &guard,
+            &projects,
+            &tasks,
+            preferred_project_id,
+            preferred_task_id,
+        )?;
+        let (
+            plan_enabled,
+            permission_mode,
+            task_provider_override,
+            task_model_override,
+            task_reasoning_effort,
+            interactions,
+            checkpoints,
+        ) = if !active_task_id.is_empty()
+            && let Ok(parsed_task) = TaskId::new(&active_task_id)
+        {
+            (
+                guard.is_task_plan_mode(&parsed_task),
+                lilia_permission_mode_key(guard.task_lilia_permission_mode(&parsed_task))
+                    .to_owned(),
+                guard.task_provider_override(&parsed_task),
+                guard.task_model_override(&parsed_task),
+                reasoning_effort_key(guard.task_reasoning_effort(&parsed_task)).to_owned(),
+                guard
+                    .task_pending_interactions(&parsed_task)
+                    .unwrap_or_default(),
+                load_task_checkpoints(&guard, &parsed_task),
+            )
+        } else {
+            (
+                false,
+                String::from("ask"),
+                None,
+                None,
+                String::from("auto"),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+        let active_workspace = projects
+            .iter()
+            .find(|project| project.id.as_str() == active_project_id)
+            .and_then(project_workspace_root);
+        guard.set_active_workspace_root(active_workspace);
+        drop(guard);
+        let sync_seq = self.next_selection_req_seq.fetch_add(1, Ordering::AcqRel);
+        self.latest_selection_req_seq
+            .store(sync_seq, Ordering::Release);
+        self.apply_task_selection_to_store(
+            store,
+            &projects,
+            &tasks,
+            &active_project_id,
+            &active_task_id,
+            plan_enabled,
+            &permission_mode,
+            task_provider_override.as_deref(),
+            task_model_override.as_deref(),
+            &task_reasoning_effort,
+            &interactions,
+            &messages,
+            trajectory_view.as_ref(),
+            &subagents,
+            &checkpoints,
+        );
+        Ok(())
+    }
+
+    pub(in crate::app) fn spawn_load_task_selection(
+        &self,
+        dispatch_ctx: RuntimeProgramContext<DesktopMessage>,
+        preferred_project_id: Option<String>,
+        preferred_task_id: Option<String>,
+        current_task: Option<String>,
+    ) {
+        let request_seq = self.next_selection_req_seq.fetch_add(1, Ordering::AcqRel);
+        self.latest_selection_req_seq
+            .store(request_seq, Ordering::Release);
+        let harness = self.harness_arc();
+        std::thread::spawn(move || {
+            let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+            let Ok(projects) = guard.list_projects() else {
+                return;
+            };
+            let Ok(tasks) = guard.list_tasks() else {
+                return;
+            };
+            let resolved_task = match (&preferred_project_id, &preferred_task_id, &current_task) {
+                (Some(project_id), None, Some(cur)) => {
+                    let keep = tasks.iter().any(|task| {
+                        task.id.as_str() == cur
+                            && task
+                                .project_id
+                                .as_ref()
+                                .is_some_and(|pid| pid.as_str() == project_id)
+                    });
+                    if keep {
+                        Some(cur.clone())
+                    } else {
+                        tasks
+                            .iter()
+                            .find(|task| {
+                                task.project_id
+                                    .as_ref()
+                                    .is_some_and(|pid| pid.as_str() == project_id)
+                            })
+                            .map(|task| task.id.as_str().to_owned())
+                    }
+                }
+                _ => preferred_task_id,
+            };
+            let resolved_project = preferred_project_id.or_else(|| {
+                resolved_task.as_deref().and_then(|tid| {
+                    tasks
+                        .iter()
+                        .find(|task| task.id.as_str() == tid)
+                        .and_then(|task| task.project_id.as_ref())
+                        .map(|id| id.as_str().to_owned())
+                })
+            });
+            let Ok(ResolvedSelection {
+                project_id,
+                task_id,
+                messages,
+                trajectory_view,
+                subagents,
+            }) = resolve_selection_with_harness(
+                &guard,
+                &projects,
+                &tasks,
+                resolved_project.as_deref(),
+                resolved_task.as_deref(),
+            )
+            else {
+                return;
+            };
+            let (
+                plan_mode,
+                permission_mode,
+                task_provider_override,
+                task_model_override,
+                task_reasoning_effort,
+                interactions,
+                checkpoints,
+            ) = if !task_id.is_empty()
+                && let Ok(parsed_task) = TaskId::new(&task_id)
+            {
+                (
+                    guard.is_task_plan_mode(&parsed_task),
+                    lilia_permission_mode_key(guard.task_lilia_permission_mode(&parsed_task))
+                        .to_owned(),
+                    guard.task_provider_override(&parsed_task),
+                    guard.task_model_override(&parsed_task),
+                    reasoning_effort_key(guard.task_reasoning_effort(&parsed_task)).to_owned(),
+                    guard
+                        .task_pending_interactions(&parsed_task)
+                        .unwrap_or_default(),
+                    load_task_checkpoints(&guard, &parsed_task),
+                )
+            } else {
+                (
+                    false,
+                    String::from("ask"),
+                    None,
+                    None,
+                    String::from("auto"),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            };
+            let active_workspace = projects
+                .iter()
+                .find(|project| project.id.as_str() == project_id)
+                .and_then(project_workspace_root);
+            guard.set_active_workspace_root(active_workspace);
+            drop(guard);
+            dispatch_ctx.dispatch(
+                ShellMsg::TaskSelectionLoaded(Box::new(TaskSelectionPayload {
+                    request_seq,
+                    projects,
+                    tasks,
+                    project_id,
+                    task_id,
+                    plan_mode,
+                    permission_mode,
+                    task_provider_override,
+                    task_model_override,
+                    task_reasoning_effort,
+                    messages,
+                    trajectory: trajectory_view,
+                    subagents,
+                    interactions,
+                    checkpoints,
+                }))
+                .into(),
+            );
+        });
+    }
+
+    pub(super) fn handle_task_selection_loaded(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        payload: TaskSelectionPayload,
+    ) -> Result<(), DesktopError> {
+        if payload.request_seq < self.latest_selection_req_seq.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.shell().active_tab().get_untracked().is_full_page() {
+            store.shell().active_tab().set(WorkbenchTab::Conversation);
+        }
+        let project_switched = self.apply_task_selection_to_store(
+            store,
+            &payload.projects,
+            &payload.tasks,
+            &payload.project_id,
+            &payload.task_id,
+            payload.plan_mode,
+            &payload.permission_mode,
+            payload.task_provider_override.as_deref(),
+            payload.task_model_override.as_deref(),
+            &payload.task_reasoning_effort,
+            &payload.interactions,
+            &payload.messages,
+            payload.trajectory.as_ref(),
+            &payload.subagents,
+            &payload.checkpoints,
+        );
+        // Complete end-of-turn streaming handoff atomically in the same flush as the reloaded timeline.
+        let gen_ids = store
+            .conversation()
+            .live()
+            .generating_task_ids()
+            .get_untracked();
+        let mut streams = store.conversation().live().live_streams().get_untracked();
+        let prev_len = streams.len();
+        streams.retain(|id, state| !state.handing_off || gen_ids.iter().any(|g| g == id));
+        if streams.len() != prev_len {
+            store.conversation().live().live_streams().set(streams);
+        }
+        let timeline_texts: Vec<String> = store
+            .conversation()
+            .timeline()
+            .timeline_entries()
+            .get_untracked()
+            .into_iter()
+            .filter_map(|e| e.markdown.contains("![").then_some(e.markdown))
+            .collect();
+        if !timeline_texts.is_empty() {
+            self.schedule_inline_markdown_images(window_id, context, &timeline_texts);
+        }
+        let attachments = store
+            .conversation()
+            .composer()
+            .composer_attachments()
+            .get_untracked();
+        if !attachments.is_empty() {
+            self.schedule_attachment_thumbnails(window_id, context, &attachments);
+        }
+        self.sync_browser_viewport(store, None);
+        if project_switched || store.shell().active_tab().get_untracked() == WorkbenchTab::Files {
+            self.refresh_workspace_files_with_ctx(window_id, cx, context)?;
+        }
+        if project_switched {
+            self.refresh_diff_with_ctx(window_id, cx, context)?;
+        }
+        self.refresh_global_pending_interactions(window_id, None);
+        self.persist_workspace_layout_prefs(window_id);
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(in crate::app) fn sync_subagents_and_domain(
+        &self,
+        store: Store<WorkbenchStore>,
+        active_task_id: &str,
+    ) -> Result<(), DesktopError> {
+        let subagents = if active_task_id.is_empty() {
+            Vec::new()
+        } else {
+            let task_id = TaskId::new(active_task_id).map_err(HarnessError::from)?;
+            self.harness_read().task_subagents(&task_id)?
+        };
+        let subagent_rows = subagent_rows_from_nodes(&subagents);
+        if store.tools().subagents().subagents().get_untracked() != subagent_rows {
+            store.tools().subagents().subagents().set(subagent_rows);
+        }
+        self.sync_subagents_live_state(store, &subagents);
+        Ok(())
+    }
+
+    pub(in crate::app) fn sync_breadcrumb(
+        &self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let items = compute_breadcrumb_items(session.store);
+        cx.set_breadcrumb_items(session.breadcrumb, items)?;
+        Ok(())
+    }
+
+    // === M9 Git Diff Review & Commit ===
+
+    pub(in crate::app) fn active_project_id_parsed(
+        &self,
+        store: Store<WorkbenchStore>,
+    ) -> Result<ProjectId, DesktopError> {
+        let pid = store.shell().active_project_id().get_untracked();
+        if pid.trim().is_empty() {
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "请先选择一个已绑定工作区的项目",
+            ))));
+        }
+        ProjectId::new(pid).map_err(|err| DesktopError::Harness(HarnessError::from(err)))
+    }
+
+    // === M10 Subagent Abort, Memories, Automations, Legacy Import, System Tray ===
+
+    pub(in crate::app) fn refresh_global_pending_interactions(
+        &mut self,
+        window_id: WindowId,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) {
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            let harness = self.harness_arc();
+            std::thread::spawn(move || {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                let tasks = guard.list_tasks().unwrap_or_default();
+                let rows = collect_global_pending_interactions(&guard, &tasks);
+                drop(guard);
+                dispatch_ctx.dispatch(ShellMsg::GlobalPendingRefreshed(rows).into());
+            });
+            return;
+        }
+        let rows = {
+            let guard = self.harness_read();
+            let tasks = guard.list_tasks().unwrap_or_default();
+            collect_global_pending_interactions(&guard, &tasks)
+        };
+        if let Some(session) = self.windows.get(&window_id)
+            && session
+                .store
+                .shell()
+                .global_pending_interactions()
+                .get_untracked()
+                != rows
+        {
+            session
+                .store
+                .shell()
+                .global_pending_interactions()
+                .set(rows);
+        }
+    }
+}
+
+pub(super) fn resolve_selection_with_harness(
+    harness: &lilia_harness::LiliaHarnessRuntime,
+    projects: &[Project],
+    tasks: &[ProductTask],
+    preferred_project_id: Option<&str>,
+    preferred_task_id: Option<&str>,
+) -> Result<ResolvedSelection, DesktopError> {
+    let selected_task = preferred_task_id
+        .and_then(|id| tasks.iter().find(|task| task.id.as_str() == id))
+        .or_else(|| match preferred_project_id {
+            Some(project_id) => tasks.iter().find(|task| {
+                task.project_id
+                    .as_ref()
+                    .is_some_and(|pid| pid.as_str() == project_id)
+            }),
+            None => tasks.first(),
+        });
+
+    let active_task_id = selected_task
+        .map(|task| task.id.as_str().to_owned())
+        .unwrap_or_default();
+
+    let active_project_id = preferred_project_id
+        .and_then(|id| projects.iter().find(|project| project.id.as_str() == id))
+        .map(|project| project.id.as_str().to_owned())
+        .or_else(|| {
+            selected_task
+                .and_then(|task| task.project_id.as_ref())
+                .map(|id| id.as_str().to_owned())
+        })
+        .or_else(|| {
+            if selected_task.is_some() {
+                None
+            } else {
+                projects
+                    .first()
+                    .map(|project| project.id.as_str().to_owned())
+            }
+        })
+        .unwrap_or_default();
+
+    let (messages, trajectory_view, subagents) = if !active_task_id.is_empty() {
+        let task_id = TaskId::new(&active_task_id).map_err(HarnessError::from)?;
+        let messages = harness.task_messages(&task_id)?;
+        let trajectory = harness.task_trajectory(&task_id)?;
+        let subagents = harness.task_subagents(&task_id)?;
+        (messages, Some(trajectory), subagents)
+    } else {
+        (Vec::new(), None, Vec::new())
+    };
+
+    Ok(ResolvedSelection {
+        project_id: active_project_id,
+        task_id: active_task_id,
+        messages,
+        trajectory_view,
+        subagents,
+    })
+}
+
+pub(super) fn build_trajectory_jsonl(
+    events: &[lilia_harness::AgentEventEnvelope],
+    fallback_rows: &[TrajectoryRow],
+) -> String {
+    let mut jsonl = String::new();
+    if events.is_empty() {
+        for row in fallback_rows {
+            if let Ok(line) = serde_json::to_string(&serde_json::json!({
+                "sequence": row.sequence,
+                "sourceKind": row.source_kind,
+                "summary": row.summary,
+            })) {
+                jsonl.push_str(&line);
+                jsonl.push('\n');
+            }
+        }
+    } else {
+        for env in events {
+            if let Ok(line) = serde_json::to_string(&env) {
+                jsonl.push_str(&line);
+                jsonl.push('\n');
+            }
+        }
+    }
+    jsonl
+}
+
+pub(in crate::app) fn load_task_checkpoints(
+    guard: &lilia_harness::LiliaHarnessRuntime,
+    task_id: &TaskId,
+) -> Vec<TaskCheckpointInfo> {
+    guard
+        .list_task_checkpoints(task_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|cp| !cp.files.is_empty())
+        .map(|cp| TaskCheckpointInfo {
+            turn_id: cp.turn_id,
+            files: cp.files,
+        })
+        .collect()
+}
+
+pub(in crate::app) fn write_atomic_trajectory_file(
+    target: &Path,
+    jsonl: &str,
+) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| format!("创建轨迹导出目录失败: {err}"))?;
+    }
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("trajectory.jsonl");
+    let tmp = target.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, jsonl.as_bytes()).map_err(|err| format!("写入轨迹临时文件失败: {err}"))?;
+    std::fs::rename(&tmp, target).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("保存轨迹文件失败: {err}")
+    })?;
+    Ok(())
+}
+
+pub(in crate::app) fn reasoning_effort_key(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Auto => "auto",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+    }
+}
+
+pub(in crate::app) fn provider_models_map(
+    providers: &[LiliaProviderProfile],
+) -> BTreeMap<String, Vec<String>> {
+    let mut map = BTreeMap::new();
+    for profile in providers {
+        let mut models = Vec::new();
+        let active_model = profile.model.trim();
+        if !active_model.is_empty() {
+            models.push(active_model.to_owned());
+        }
+        for model in &profile.models {
+            let trimmed = model.trim();
+            if !trimmed.is_empty() && !models.iter().any(|existing| existing == trimmed) {
+                models.push(trimmed.to_owned());
+            }
+        }
+        map.insert(profile.id.clone(), models);
+    }
+    map
+}
+
+pub(in crate::app) fn telemetry_conversation_metrics(
+    view: Option<&LiliaTrajectoryView>,
+) -> (u64, u64, Option<u16>, String) {
+    let Some(view) = view else {
+        return (0, 0, None, String::from("$0.00"));
+    };
+    let context_window = view.context_window.unwrap_or(0);
+    let (used_tokens, percent) = match (context_window > 0, view.context_utilization) {
+        (true, Some(util)) if util.is_finite() => {
+            let clamped_util = util.clamp(0.0, 2.0);
+            let used = (clamped_util * context_window as f64).round().max(0.0) as u64;
+            let pct = (clamped_util * 100.0).round().clamp(0.0, 999.0) as u16;
+            (used, Some(pct))
+        }
+        (true, _) => {
+            let used = view.total_tokens();
+            let pct = ((used as f64 / context_window as f64) * 100.0)
+                .round()
+                .clamp(0.0, 999.0) as u16;
+            (used, Some(pct))
+        }
+        (false, _) => (view.total_tokens(), None),
+    };
+    let cost_label = match view.total_cost_usd() {
+        Some(cost) if cost.is_finite() && cost > 0.0 && cost < 0.01 => format!("${cost:.3}"),
+        Some(cost) if cost.is_finite() => format!("${cost:.2}"),
+        _ => String::from("$0.00"),
+    };
+    (used_tokens, context_window, percent, cost_label)
+}
+
+pub(crate) fn search_messages_across_tasks(
+    harness: &lilia_harness::LiliaHarnessRuntime,
+    query: &str,
+) -> BTreeMap<String, String> {
+    let needle = query.trim().to_lowercase();
+    let mut hits = BTreeMap::new();
+    if needle.is_empty() {
+        return hits;
+    }
+    let Ok(tasks) = harness.list_tasks() else {
+        return hits;
+    };
+    for task in tasks {
+        let Ok(messages) = harness.task_messages(&task.id) else {
+            continue;
+        };
+        for msg in messages {
+            let text = &msg.content;
+            if let Some(match_char_idx) = find_case_insensitive_char_index(text, &needle) {
+                let snippet = extract_match_snippet(text, match_char_idx, 56);
+                hits.insert(task.id.as_str().to_owned(), snippet);
+                break;
+            }
+        }
+    }
+    hits
+}
+
+pub(super) fn find_case_insensitive_char_index(text: &str, lower_needle: &str) -> Option<usize> {
+    if lower_needle.is_empty() {
+        return Some(0);
+    }
+    let mut lowered = String::with_capacity(text.len());
+    let mut lower_byte_to_orig_char: Vec<usize> = Vec::with_capacity(text.len());
+    for (orig_char_idx, ch) in text.chars().enumerate() {
+        for lc in ch.to_lowercase() {
+            let mut buf = [0u8; 4];
+            let enc = lc.encode_utf8(&mut buf);
+            for _ in 0..enc.len() {
+                lower_byte_to_orig_char.push(orig_char_idx);
+            }
+            lowered.push(lc);
+        }
+    }
+    let lower_byte_idx = lowered.find(lower_needle)?;
+    lower_byte_to_orig_char.get(lower_byte_idx).copied()
+}
+
+pub(super) fn extract_match_snippet(text: &str, match_char_idx: usize, max_chars: usize) -> String {
+    let start_char = match_char_idx.saturating_sub(14);
+    let snippet: String = text
+        .chars()
+        .skip(start_char)
+        .take(max_chars)
+        .map(|ch| if ch.is_whitespace() { ' ' } else { ch })
+        .collect();
+    let trimmed = snippet.trim();
+    if start_char > 0 {
+        format!("…{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(crate) fn collect_global_pending_interactions(
+    harness: &lilia_harness::LiliaHarnessRuntime,
+    tasks: &[ProductTask],
+) -> Vec<crate::store::GlobalPendingInteractionRow> {
+    let mut rows = Vec::new();
+    for task in tasks {
+        if matches!(
+            task.status,
+            lilia_harness::ProductTaskStatus::Done | lilia_harness::ProductTaskStatus::Cancelled
+        ) {
+            continue;
+        }
+        let approvals = harness
+            .task_pending_approvals(&task.id)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let interactions = harness
+            .task_pending_interactions(&task.id)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let total = approvals + interactions;
+        if total > 0 {
+            let kind_label = match (approvals > 0, interactions > 0) {
+                (true, true) => format!("待审批 {approvals} · 待交互 {interactions}"),
+                (true, false) => format!("待审批 {approvals}"),
+                (false, true) => format!("待交互 {interactions}"),
+                (false, false) => unreachable!(),
+            };
+            rows.push(crate::store::GlobalPendingInteractionRow {
+                task_id: task.id.as_str().to_owned(),
+                task_title: task.title.clone(),
+                kind_label,
+                count: total,
+            });
+        }
+    }
+    rows
+}

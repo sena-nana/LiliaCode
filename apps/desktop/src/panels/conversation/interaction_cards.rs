@@ -17,8 +17,8 @@ use nana_ui::{ButtonKind, CardKind};
 use crate::messages::{ConversationMsg, DesktopMessage};
 use crate::store::{
     ApprovalRowStoreFields, AskUserCardRowStoreFields, AskUserOptionRowStoreFields,
-    AskUserQuestionRowStoreFields, ConversationStoreStoreFields, PlanReviewCardRowStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields,
+    AskUserQuestionRowStoreFields, ConversationStoreStoreFields, InteractionsStoreStoreFields,
+    PlanReviewCardRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -27,7 +27,7 @@ use super::dispatch_markdown_event;
 pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
     when(
-        move || !conv.approvals().is_empty(),
+        move || !conv.interactions().approvals().is_empty(),
         move || {
             let header = widget(
                 Stack::bar(0.0)
@@ -44,7 +44,7 @@ pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoV
                 ),
                 widget(Stack::spacer()),
                 when(
-                    move || conv.approvals().len() > 1,
+                    move || conv.interactions().approvals().len() > 1,
                     move || {
                         bind_target(
                             widget(
@@ -70,7 +70,8 @@ pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoV
             )
             .children((
                 header,
-                conv.approvals()
+                conv.interactions()
+                    .approvals()
                     .keyed(|item| item.action_id.clone())
                     .each(move |item| {
                         let action_id = item.action_id().get_untracked();
@@ -145,7 +146,8 @@ pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoV
                                 .label("拒绝原因")
                                 .placeholder("可选：填写拒绝原因或给代理的调整建议...")
                                 .value(move || {
-                                    conv.approval_rejection_reasons()
+                                    conv.interactions()
+                                        .approval_rejection_reasons()
                                         .get()
                                         .get(&reason_action_id)
                                         .cloned()
@@ -182,6 +184,7 @@ pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoV
                             )
                             .on_cx(move |_, _: &Activate, cx| {
                                 let reason = conv
+                                    .interactions()
                                     .approval_rejection_reasons()
                                     .get_untracked()
                                     .get(&deny_reason_action_id)
@@ -325,9 +328,10 @@ pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoV
 pub(super) fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
     when(
-        move || !conv.pending_plan_reviews().is_empty(),
+        move || !conv.interactions().pending_plan_reviews().is_empty(),
         move || {
-            conv.pending_plan_reviews()
+            conv.interactions()
+                .pending_plan_reviews()
                 .keyed(|plan| plan.interaction_id.clone())
                 .each(move |plan| {
                     let interaction_id = plan.interaction_id().get_untracked();
@@ -487,7 +491,8 @@ pub(super) fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl In
                             .label("计划修改意见")
                             .placeholder("输入修改意见...")
                             .value(move || {
-                                conv.plan_revision_feedbacks()
+                                conv.interactions()
+                                    .plan_revision_feedbacks()
                                     .get()
                                     .get(&feedback_get_id)
                                     .cloned()
@@ -503,6 +508,7 @@ pub(super) fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl In
                             })
                             .on_cx(move |_, _: &TextSubmitted, cx| {
                                 let has_feedback = conv
+                                    .interactions()
                                     .plan_revision_feedbacks()
                                     .get_untracked()
                                     .get(&feedback_submit_id)
@@ -541,7 +547,8 @@ pub(super) fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl In
                                 .size(ControlSize::Small),
                         )
                         .disabled(move || {
-                            conv.plan_revision_feedbacks()
+                            conv.interactions()
+                                .plan_revision_feedbacks()
                                 .get()
                                 .get(&feedback_disabled_id)
                                 .is_none_or(|value| value.trim().is_empty())
@@ -653,9 +660,9 @@ pub(super) fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl In
 pub(super) fn build_ask_user_section(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
     when(
-        move || !conv.pending_ask_users().is_empty(),
+        move || !conv.interactions().pending_ask_users().is_empty(),
         move || {
-            conv.pending_ask_users()
+            conv.interactions().pending_ask_users()
                 .keyed(|form| form.interaction_id.clone())
                 .each(move |form| {
                     let interaction_id = form.interaction_id().get_untracked();
@@ -736,7 +743,7 @@ pub(super) fn build_ask_user_section(store: Store<WorkbenchStore>) -> impl IntoV
                                                 bind_target(
                                                     widget(Checkbox::new(label, false))
                                                         .checked(move || {
-                                                            conv.ask_user_selected()
+                                                            conv.interactions().ask_user_selected()
                                                                 .get()
                                                                 .iter()
                                                                 .any(|s| s == &key_checked)
@@ -763,7 +770,7 @@ pub(super) fn build_ask_user_section(store: Store<WorkbenchStore>) -> impl IntoV
                                                             .size(ControlSize::Small),
                                                     )
                                                     .selected(move || {
-                                                        conv.ask_user_selected()
+                                                        conv.interactions().ask_user_selected()
                                                             .get()
                                                             .iter()
                                                             .any(|s| s == &key_selected)
@@ -807,7 +814,7 @@ pub(super) fn build_ask_user_section(store: Store<WorkbenchStore>) -> impl IntoV
                                         )
                                         .placeholder("输入补充说明或自定义回答（回车提交）...")
                                         .value(move || {
-                                            conv.ask_user_free_texts()
+                                            conv.interactions().ask_user_free_texts()
                                                 .get()
                                                 .get(&value_key)
                                                 .cloned()
@@ -823,9 +830,9 @@ pub(super) fn build_ask_user_section(store: Store<WorkbenchStore>) -> impl IntoV
                                         })
                                         .on_cx(move |_, _: &TextSubmitted, cx| {
                                             let questions = form.questions().get_untracked();
-                                            let selected = conv.ask_user_selected().get_untracked();
+                                            let selected = conv.interactions().ask_user_selected().get_untracked();
                                             let free_texts =
-                                                conv.ask_user_free_texts().get_untracked();
+                                                conv.interactions().ask_user_free_texts().get_untracked();
                                             let ready = !questions.is_empty()
                                                 && questions.iter().all(|qq| {
                                                     let opt_prefix = format!(
@@ -911,8 +918,8 @@ pub(super) fn build_ask_user_section(store: Store<WorkbenchStore>) -> impl IntoV
                             if questions.is_empty() {
                                 return true;
                             }
-                            let selected = conv.ask_user_selected().get();
-                            let free_texts = conv.ask_user_free_texts().get();
+                            let selected = conv.interactions().ask_user_selected().get();
+                            let free_texts = conv.interactions().ask_user_free_texts().get();
                             !questions.iter().all(|q| {
                                 let opt_prefix = format!("{submit_disabled_id}::{}::", q.id);
                                 let has_opt = selected.iter().any(|s| s.starts_with(&opt_prefix));

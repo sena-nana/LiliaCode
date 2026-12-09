@@ -19,10 +19,11 @@ use crate::composer::{build_composer_completions, format_attachment_size};
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
 use crate::panels::{build_composer_footer_bar, composer_card_with_focus};
 use crate::store::{
-    ComposerAttachmentRowStoreFields, ConversationStoreStoreFields, QueuedPromptItemStoreFields,
-    SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields, has_blocking_interaction, mode_label_zh,
-    permission_mode_label_zh,
+    ComposerAttachmentRowStoreFields, ComposerStoreStoreFields, ConversationStoreStoreFields,
+    FilesStoreStoreFields, LiveStreamStoreStoreFields, QueuedPromptItemStoreFields,
+    SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, TimelineStoreStoreFields,
+    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, has_blocking_interaction,
+    mode_label_zh, permission_mode_label_zh,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -35,7 +36,7 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
     let composer_focused = signal(false);
 
     let drop_banner = when(
-        move || conv.file_drag_hovering().get(),
+        move || conv.composer().file_drag_hovering().get(),
         move || {
             callout(
                 tabler::UPLOAD,
@@ -46,7 +47,7 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
     );
 
     let edit_banner = when(
-        move || conv.editing_user_turn_index().get().is_some(),
+        move || conv.composer().editing_user_turn_index().get().is_some(),
         move || {
             callout(
                 tabler::PENCIL,
@@ -83,7 +84,8 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
     let background_running_banner = when(
         move || {
             let active_task = shell.active_task_id().get();
-            conv.generating_task_ids()
+            conv.live()
+                .generating_task_ids()
                 .get()
                 .iter()
                 .any(|id| id != &active_task)
@@ -92,6 +94,7 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
             let banner_text = {
                 let active_task = shell.active_task_id().get_untracked();
                 let count = conv
+                    .live()
                     .generating_task_ids()
                     .get_untracked()
                     .into_iter()
@@ -112,6 +115,7 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
                 .on_cx(move |_, _: &Activate, cx| {
                     let active_task = shell.active_task_id().get_untracked();
                     if let Some(target_task) = conv
+                        .live()
                         .generating_task_ids()
                         .get_untracked()
                         .into_iter()
@@ -129,7 +133,7 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
 
     let attachments_row = build_composer_attachments_row(store);
 
-    let initial_prompt = conv.draft_prompt().get_untracked();
+    let initial_prompt = conv.composer().draft_prompt().get_untracked();
     let mut prompt_ta = TextArea::new(initial_prompt)
         .bare(true)
         .accessible_name("任务描述输入框")
@@ -143,9 +147,9 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
     let prompt_area = bind_target(widget(prompt_ta), target_ids::COMPOSER_INPUT)
         .placeholder("向 LiliaCode 描述任务，或输入 / 与 @...")
         .bind(move |ta| {
-            let draft = conv.draft_prompt().get();
-            let skills = conv.discovered_skills().get();
-            let files = tools.workspace_files().get();
+            let draft = conv.composer().draft_prompt().get();
+            let skills = conv.composer().discovered_skills().get();
+            let files = tools.files().workspace_files().get();
             let mcp_extras = store.settings().mcp_extras().get();
             let (source, selection) = if ta.state.value.as_str() == draft.as_str() {
                 (Arc::from(ta.state.value.as_str()), ta.state.selection)
@@ -155,11 +159,11 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
             ta.completions =
                 build_composer_completions(&source, selection, &skills, &files, &mcp_extras);
         })
-        .model(conv.draft_prompt())
+        .model(conv.composer().draft_prompt())
         .on_cx(move |_, ev: &TextChanged, cx| {
-            cx.dispatch_program_all(DesktopMessage::from(
-                ConversationMsg::DraftPromptChanged(ev.value.to_string()),
-            ));
+            cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::DraftPromptChanged(
+                ev.value.to_string(),
+            )));
         })
         .on_cx(move |_, ev: &TextCompletionAccepted, cx| {
             if crate::store::has_blocking_interaction_untracked(store) {
@@ -217,8 +221,8 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
                 })
                 .disabled(move || {
                     has_blocking_interaction(store)
-                        || (conv.draft_prompt().get().trim().is_empty()
-                            && conv.composer_attachments().is_empty())
+                        || (conv.composer().draft_prompt().get().trim().is_empty()
+                            && conv.composer().composer_attachments().is_empty())
                 })
                 .on_cx(|_, _: &Activate, cx| {
                     cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::SubmitPrompt));
@@ -282,7 +286,7 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
             composer_focused.set_if_changed(ev.focused);
         })
         .bind(move |card| {
-            let active = composer_focused.get() || conv.file_drag_hovering().get();
+            let active = composer_focused.get() || conv.composer().file_drag_hovering().get();
             card.style.border = Some(if active {
                 SemanticColorRole::BorderStrong
             } else {
@@ -333,11 +337,13 @@ fn mode_hint_zh(mode: LiliaMode) -> &'static str {
 fn model_chip_label(store: Store<WorkbenchStore>) -> String {
     let conv = store.conversation();
     let override_provider = conv
+        .composer()
         .task_provider_override()
         .get()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
     let override_model = conv
+        .composer()
         .task_model_override()
         .get()
         .map(|s| s.trim().to_owned())
@@ -432,11 +438,13 @@ fn build_quick_action_menu() -> impl IntoView {
 fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
     dynamic(
-        move || conv.custom_profiles().get(),
+        move || conv.composer().custom_profiles().get(),
         move |profiles| {
             let profiles = profiles.clone();
-            let mut trigger_style = NodeStyle::default();
-            trigger_style.foreground = Some(SemanticColorRole::Muted);
+            let mut trigger_style = NodeStyle {
+                foreground: Some(SemanticColorRole::Muted),
+                ..Default::default()
+            };
             {
                 let layout = trigger_style.layout_mut();
                 layout.min_width = Some(LengthSpec::Px(0.0));
@@ -451,11 +459,11 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                         .trigger_style(trigger_style),
                 )
                 .leading_icon(move || {
-                    let active_profile = conv.active_profile_name().get();
+                    let active_profile = conv.composer().active_profile_name().get();
                     Some(if !active_profile.is_empty() {
                         tabler::ADJUSTMENTS
                     } else {
-                        match conv.active_mode().get().as_str() {
+                        match conv.composer().active_mode().get().as_str() {
                             "code" => tabler::CODE,
                             "minimal" => tabler::BOLT,
                             "creator" => tabler::PALETTE,
@@ -464,9 +472,9 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                     })
                 })
                 .label(move || {
-                    let active_profile = conv.active_profile_name().get();
+                    let active_profile = conv.composer().active_profile_name().get();
                     if active_profile.is_empty() {
-                        Arc::<str>::from(mode_label_zh(&conv.active_mode().get()))
+                        Arc::<str>::from(mode_label_zh(&conv.composer().active_mode().get()))
                     } else {
                         Arc::<str>::from(active_profile)
                     }
@@ -483,8 +491,9 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                                     .hint(mode_hint_zh(mode)),
                             )
                             .bind(move |item| {
-                                let is_selected = conv.active_profile_name().get().is_empty()
-                                    && conv.active_mode().get() == mode_id;
+                                let is_selected =
+                                    conv.composer().active_profile_name().get().is_empty()
+                                        && conv.composer().active_mode().get() == mode_id;
                                 item.mark = MenuItemMark::Radio(is_selected);
                             })
                             .on_cx(move |_, _: &Activate, cx| {
@@ -514,7 +523,7 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                             )
                             .bind(move |item| {
                                 item.mark = MenuItemMark::Radio(
-                                    conv.active_profile_name().get() == profile_name,
+                                    conv.composer().active_profile_name().get() == profile_name,
                                 );
                             })
                             .on_cx(move |_, _: &Activate, cx| {
@@ -547,8 +556,10 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
 
 fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
-    let mut trigger_style = NodeStyle::default();
-    trigger_style.foreground = Some(SemanticColorRole::Muted);
+    let mut trigger_style = NodeStyle {
+        foreground: Some(SemanticColorRole::Muted),
+        ..Default::default()
+    };
     {
         let layout = trigger_style.layout_mut();
         layout.min_width = Some(LengthSpec::Px(0.0));
@@ -591,10 +602,10 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                 .trigger_style(trigger_style),
         )
         .leading_icon(move || {
-            Some(if conv.plan_mode_enabled().get() {
+            Some(if conv.composer().plan_mode_enabled().get() {
                 tabler::LIST_NUMBERS
             } else {
-                match conv.permission_mode().get().as_str() {
+                match conv.composer().permission_mode().get().as_str() {
                     "full" => tabler::SHIELD_BOLT,
                     "bypass" => tabler::BOLT,
                     "read_only" => tabler::EYE,
@@ -603,19 +614,21 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
             })
         })
         .label(move || {
-            if conv.plan_mode_enabled().get() {
+            if conv.composer().plan_mode_enabled().get() {
                 Arc::<str>::from("计划模式")
             } else {
-                Arc::<str>::from(permission_mode_label_zh(&conv.permission_mode().get()))
+                Arc::<str>::from(permission_mode_label_zh(
+                    &conv.composer().permission_mode().get(),
+                ))
             }
         })
         .accessible_name(move || {
-            if conv.plan_mode_enabled().get() {
+            if conv.composer().plan_mode_enabled().get() {
                 Arc::<str>::from("执行模式：计划模式")
             } else {
                 Arc::<str>::from(format!(
                     "执行模式：{}",
-                    permission_mode_label_zh(&conv.permission_mode().get())
+                    permission_mode_label_zh(&conv.composer().permission_mode().get())
                 ))
             }
         })
@@ -629,10 +642,11 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                                 .hint("先只读分析并制定计划，批准后再执行修改"),
                         )
                         .bind(move |item| {
-                            item.mark = MenuItemMark::Radio(conv.plan_mode_enabled().get());
+                            item.mark =
+                                MenuItemMark::Radio(conv.composer().plan_mode_enabled().get());
                         })
                         .on_cx(move |_, _: &Activate, cx| {
-                            if !conv.plan_mode_enabled().get_untracked() {
+                            if !conv.composer().plan_mode_enabled().get_untracked() {
                                 cx.dispatch_program_all(DesktopMessage::from(
                                     ConversationMsg::TogglePlanMode,
                                 ));
@@ -646,8 +660,8 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                     widget(ActionMenuItem::new(label).leading(icon).hint(hint))
                         .bind(move |item| {
                             item.mark = MenuItemMark::Radio(
-                                !conv.plan_mode_enabled().get()
-                                    && conv.permission_mode().get() == key,
+                                !conv.composer().plan_mode_enabled().get()
+                                    && conv.composer().permission_mode().get() == key,
                             );
                         })
                         .on_cx(move |_, _: &Activate, cx| {
@@ -673,8 +687,10 @@ fn build_reasoning_effort_menu(store: Store<WorkbenchStore>) -> impl IntoView {
             _ => "自动",
         }
     };
-    let mut trigger_style = NodeStyle::default();
-    trigger_style.foreground = Some(SemanticColorRole::Muted);
+    let mut trigger_style = NodeStyle {
+        foreground: Some(SemanticColorRole::Muted),
+        ..Default::default()
+    };
     {
         let layout = trigger_style.layout_mut();
         layout.min_width = Some(LengthSpec::Px(0.0));
@@ -694,11 +710,13 @@ fn build_reasoning_effort_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                 .placement(PopoverPlacement::Top)
                 .trigger_style(trigger_style),
         )
-        .label(move || Arc::<str>::from(effort_label(&conv.task_reasoning_effort().get())))
+        .label(move || {
+            Arc::<str>::from(effort_label(&conv.composer().task_reasoning_effort().get()))
+        })
         .accessible_name(move || {
             Arc::<str>::from(format!(
                 "推理强度：{}",
-                effort_label(&conv.task_reasoning_effort().get())
+                effort_label(&conv.composer().task_reasoning_effort().get())
             ))
         })
         .with(move |menu| {
@@ -711,7 +729,9 @@ fn build_reasoning_effort_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                             .hint(hint),
                     )
                     .bind(move |item| {
-                        item.mark = MenuItemMark::Radio(conv.task_reasoning_effort().get() == key);
+                        item.mark = MenuItemMark::Radio(
+                            conv.composer().task_reasoning_effort().get() == key,
+                        );
                     })
                     .on_cx(move |_, _: &Activate, cx| {
                         cx.dispatch_program_all(DesktopMessage::from(
@@ -735,9 +755,9 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
             (
                 shell.providers_initialized().get(),
                 settings.providers().get(),
-                conv.provider_models().get(),
-                conv.task_provider_override().get(),
-                conv.task_model_override().get(),
+                conv.composer().provider_models().get(),
+                conv.composer().task_provider_override().get(),
+                conv.composer().task_model_override().get(),
             )
         },
         move |(
@@ -764,7 +784,8 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                             .icon(tabler::KEY),
                     )
                     .visible(move || {
-                        !conv.timeline_entries().is_empty() || is_active_stream_visible(store)
+                        !conv.timeline().timeline_entries().is_empty()
+                            || is_active_stream_visible(store)
                     })
                     .on_cx(|_, _: &Activate, cx| {
                         cx.dispatch_program_all(DesktopMessage::from(
@@ -775,8 +796,10 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
                 .into_any()
             } else {
-                let mut trigger_style = NodeStyle::default();
-                trigger_style.foreground = Some(SemanticColorRole::Muted);
+                let mut trigger_style = NodeStyle {
+                    foreground: Some(SemanticColorRole::Muted),
+                    ..Default::default()
+                };
                 {
                     let layout = trigger_style.layout_mut();
                     layout.min_width = Some(LengthSpec::Px(0.0));
@@ -914,7 +937,7 @@ fn attachment_icon(filename: &str, mime_type: &str, is_image: bool) -> (Icon, Se
 fn build_composer_attachments_row(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
     when(
-        move || !conv.composer_attachments().is_empty(),
+        move || !conv.composer().composer_attachments().is_empty(),
         move || {
             widget(
                 Stack::row(0.0)
@@ -925,7 +948,8 @@ fn build_composer_attachments_row(store: Store<WorkbenchStore>) -> impl IntoView
                     .min_width(LengthSpec::Px(0.0)),
             )
             .children(
-                conv.composer_attachments()
+                conv.composer()
+                    .composer_attachments()
                     .keyed(|item| item.id.clone())
                     .each(move |item| {
                         let remove_id = item.id().get_untracked();
@@ -957,7 +981,8 @@ fn build_composer_attachments_row(store: Store<WorkbenchStore>) -> impl IntoView
                             move || {
                                 is_image
                                     .then(|| {
-                                        conv.composer_attachment_slots()
+                                        conv.composer()
+                                            .composer_attachment_slots()
                                             .get()
                                             .get(&thumb_path)
                                             .cloned()
@@ -1057,7 +1082,7 @@ fn build_composer_attachments_row(store: Store<WorkbenchStore>) -> impl IntoView
 fn build_queued_prompts_strip(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
     when(
-        move || !conv.queued_prompts().is_empty(),
+        move || !conv.composer().queued_prompts().is_empty(),
         move || {
             bind_target(
                 widget(
@@ -1072,122 +1097,125 @@ fn build_queued_prompts_strip(store: Store<WorkbenchStore>) -> impl IntoView {
                 ),
                 target_ids::COMPOSER_QUEUE_STRIP,
             )
-            .children(conv.queued_prompts().keyed(|item| item.id.clone()).each(
-                |item| {
-                    let item_id = QueuedPromptItemStoreFields::id(item).get_untracked();
-                    let steer_id = item_id.clone();
-                    let edit_id = item_id.clone();
-                    let cancel_id = item_id.clone();
-                    let steer_target = target_ids::composer_queue_steer_target_id(&item_id);
-                    let edit_target = target_ids::composer_queue_edit_target_id(&item_id);
-                    let cancel_target = target_ids::composer_queue_cancel_target_id(&item_id);
+            .children(
+                conv.composer()
+                    .queued_prompts()
+                    .keyed(|item| item.id.clone())
+                    .each(|item| {
+                        let item_id = QueuedPromptItemStoreFields::id(item).get_untracked();
+                        let steer_id = item_id.clone();
+                        let edit_id = item_id.clone();
+                        let cancel_id = item_id.clone();
+                        let steer_target = target_ids::composer_queue_steer_target_id(&item_id);
+                        let edit_target = target_ids::composer_queue_edit_target_id(&item_id);
+                        let cancel_target = target_ids::composer_queue_cancel_target_id(&item_id);
 
-                    let mut preview_text = Text::new("")
-                        .role(TypeRole::Hint)
-                        .color(SemanticColorRole::Text)
-                        .truncating();
-                    {
-                        let layout = preview_text.style.layout_mut();
-                        layout.flex_grow = Some(1.0);
-                        layout.flex_shrink = Some(1.0);
-                        layout.min_width = Some(LengthSpec::Px(0.0));
-                    }
-
-                    let preview = widget(preview_text).value(move || {
-                        let prompt = item.prompt().get();
-                        let first_line = prompt
-                            .lines()
-                            .map(str::trim)
-                            .find(|line| !line.is_empty())
-                            .unwrap_or("");
-                        let att_count = item.attachments().len();
-                        match (first_line.is_empty(), att_count) {
-                            (true, 0) => String::from("空消息"),
-                            (true, n) => format!("{n} 个附件"),
-                            (false, 0) => first_line.to_owned(),
-                            (false, n) => format!("{first_line} · {n} 个附件"),
+                        let mut preview_text = Text::new("")
+                            .role(TypeRole::Hint)
+                            .color(SemanticColorRole::Text)
+                            .truncating();
+                        {
+                            let layout = preview_text.style.layout_mut();
+                            layout.flex_grow = Some(1.0);
+                            layout.flex_shrink = Some(1.0);
+                            layout.min_width = Some(LengthSpec::Px(0.0));
                         }
-                    });
 
-                    let leading = widget(
-                        Stack::row(0.0)
-                            .gap_step(SpacingStep::Xxs)
-                            .align(AlignSpec::Center)
-                            .shrink(0.0),
-                    )
-                    .children((
-                        widget(
-                            IconGlyph::new(tabler::CLOCK)
-                                .size_role(TypeRole::Hint)
-                                .role(SemanticColorRole::Muted)
-                                .decorative(),
-                        ),
-                        widget(
-                            Text::new("待发送")
-                                .role(TypeRole::Hint)
-                                .color(SemanticColorRole::Muted),
-                        ),
-                    ));
+                        let preview = widget(preview_text).value(move || {
+                            let prompt = item.prompt().get();
+                            let first_line = prompt
+                                .lines()
+                                .map(str::trim)
+                                .find(|line| !line.is_empty())
+                                .unwrap_or("");
+                            let att_count = item.attachments().len();
+                            match (first_line.is_empty(), att_count) {
+                                (true, 0) => String::from("空消息"),
+                                (true, n) => format!("{n} 个附件"),
+                                (false, 0) => first_line.to_owned(),
+                                (false, n) => format!("{first_line} · {n} 个附件"),
+                            }
+                        });
 
-                    let steer_btn = bind_target(
-                        widget(
-                            Button::new("立即发送")
-                                .kind(ButtonKind::Text)
-                                .size(ControlSize::Small),
+                        let leading = widget(
+                            Stack::row(0.0)
+                                .gap_step(SpacingStep::Xxs)
+                                .align(AlignSpec::Center)
+                                .shrink(0.0),
                         )
-                        .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::from(
-                                ConversationMsg::SteerQueuedPrompt(steer_id.clone()),
-                            ));
-                        }),
-                        steer_target,
-                    );
+                        .children((
+                            widget(
+                                IconGlyph::new(tabler::CLOCK)
+                                    .size_role(TypeRole::Hint)
+                                    .role(SemanticColorRole::Muted)
+                                    .decorative(),
+                            ),
+                            widget(
+                                Text::new("待发送")
+                                    .role(TypeRole::Hint)
+                                    .color(SemanticColorRole::Muted),
+                            ),
+                        ));
 
-                    let edit_btn = bind_target(
-                        widget(
-                            Button::new("编辑")
-                                .kind(ButtonKind::Text)
-                                .size(ControlSize::Small),
+                        let steer_btn = bind_target(
+                            widget(
+                                Button::new("立即发送")
+                                    .kind(ButtonKind::Text)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    ConversationMsg::SteerQueuedPrompt(steer_id.clone()),
+                                ));
+                            }),
+                            steer_target,
+                        );
+
+                        let edit_btn = bind_target(
+                            widget(
+                                Button::new("编辑")
+                                    .kind(ButtonKind::Text)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    ConversationMsg::EditQueuedPrompt(edit_id.clone()),
+                                ));
+                            }),
+                            edit_target,
+                        );
+
+                        let cancel_btn = bind_target(
+                            widget(
+                                Button::new("取消")
+                                    .kind(ButtonKind::Text)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(move |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    ConversationMsg::CancelQueuedPrompt(cancel_id.clone()),
+                                ));
+                            }),
+                            cancel_target,
+                        );
+
+                        let actions = widget(
+                            Stack::row(0.0)
+                                .gap_step(SpacingStep::Xxs)
+                                .align(AlignSpec::Center)
+                                .shrink(0.0),
                         )
-                        .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::from(
-                                ConversationMsg::EditQueuedPrompt(edit_id.clone()),
-                            ));
-                        }),
-                        edit_target,
-                    );
+                        .children((steer_btn, edit_btn, cancel_btn));
 
-                    let cancel_btn = bind_target(
                         widget(
-                            Button::new("取消")
-                                .kind(ButtonKind::Text)
-                                .size(ControlSize::Small),
+                            Stack::bar(0.0)
+                                .gap_step(SpacingStep::Sm)
+                                .align(AlignSpec::Center)
+                                .min_width(LengthSpec::Px(0.0)),
                         )
-                        .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::from(
-                                ConversationMsg::CancelQueuedPrompt(cancel_id.clone()),
-                            ));
-                        }),
-                        cancel_target,
-                    );
-
-                    let actions = widget(
-                        Stack::row(0.0)
-                            .gap_step(SpacingStep::Xxs)
-                            .align(AlignSpec::Center)
-                            .shrink(0.0),
-                    )
-                    .children((steer_btn, edit_btn, cancel_btn));
-
-                    widget(
-                        Stack::bar(0.0)
-                            .gap_step(SpacingStep::Sm)
-                            .align(AlignSpec::Center)
-                            .min_width(LengthSpec::Px(0.0)),
-                    )
-                    .children((leading, preview, actions))
-                },
-            ))
+                        .children((leading, preview, actions))
+                    }),
+            )
         },
     )
 }

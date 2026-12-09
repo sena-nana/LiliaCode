@@ -14,10 +14,10 @@ use nana_ui::theme::{SpacingRole, SpacingStep};
 use crate::messages::{PendingConfirmAction, SettingsMsg, ShellMsg};
 use crate::panels::surface_item_card;
 use crate::store::{
-    ContextProviderRowStoreFields, ConversationStoreStoreFields, MigrationRunRowStoreFields,
-    RemoteDeviceRowStoreFields, RuntimeScopeRowStoreFields, RuntimeToolRowStoreFields,
-    SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
-    mode_label_zh,
+    ComposerStoreStoreFields, ContextProviderRowStoreFields, ConversationStoreStoreFields,
+    MigrationRunRowStoreFields, RemoteDeviceRowStoreFields, RuntimeScopeRowStoreFields,
+    RuntimeToolRowStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, mode_label_zh,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
@@ -646,7 +646,7 @@ pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoVie
             group_row_on_line(
                 settings_row("当前工作模式").control(
                     status_badge(move || {
-                        Arc::<str>::from(mode_label_zh(&conv.active_mode().get()))
+                        Arc::<str>::from(mode_label_zh(&conv.composer().active_mode().get()))
                     })
                     .tone(StatusTone::Info)
                     .compact(true),

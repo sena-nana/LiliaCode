@@ -23,8 +23,10 @@ use serde_json::Value;
 
 use crate::app::{DesktopError, LiliaDesktopApp};
 use crate::store::{
-    ConversationStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
-    ToolsStoreStoreFields, WorkbenchStoreStoreFields,
+    BrowserStoreStoreFields, ComposerStoreStoreFields, ConversationStoreStoreFields,
+    FilesStoreStoreFields, InteractionsStoreStoreFields, SettingsStoreStoreFields,
+    ShellStoreStoreFields, TimelineStoreStoreFields, ToolsStoreStoreFields,
+    WorkbenchStoreStoreFields,
 };
 use crate::target_ids::{self, TargetRegistry};
 use crate::view::DesktopMessage;
@@ -204,10 +206,10 @@ pub fn build_observation_typed(
     let conversation = store.conversation();
     let tools = store.tools();
     let settings = store.settings();
-    let draft = conversation.draft_prompt().get_untracked();
+    let draft = conversation.composer().draft_prompt().get_untracked();
     let pairing_uri = shell.remote_pairing_uri().get_untracked();
     Ok(AgentDebugObservation {
-        active_mode: conversation.active_mode().get_untracked(),
+        active_mode: conversation.composer().active_mode().get_untracked(),
         active_tab: shell.active_tab().get_untracked().as_str().to_owned(),
         active_settings_section: settings
             .active_settings_section()
@@ -219,9 +221,15 @@ pub fn build_observation_typed(
         active_task_id: shell.active_task_id().get_untracked(),
         project_count: shell.projects().len(),
         task_count: shell.tasks().len(),
-        timeline_entry_count: conversation.timeline_entries().len(),
-        timeline_event_count: conversation.timeline_event_count().get_untracked(),
-        pending_approval_count: conversation.pending_approval_count().get_untracked(),
+        timeline_entry_count: conversation.timeline().timeline_entries().len(),
+        timeline_event_count: conversation
+            .timeline()
+            .timeline_event_count()
+            .get_untracked(),
+        pending_approval_count: conversation
+            .interactions()
+            .pending_approval_count()
+            .get_untracked(),
         provider_ready: settings.provider_ready().get_untracked(),
         cache_hit_label: settings.cache_hit_label().get_untracked(),
         draft_length: draft.chars().count(),
@@ -229,11 +237,11 @@ pub fn build_observation_typed(
         inspector_width_px: shell.inspector_width_px().get_untracked(),
         activity_focus_id: shell.activity_focus_id().get_untracked(),
         diff_split_layout: shell.diff_split_layout().get_untracked(),
-        workspace_file_count: tools.workspace_files().len(),
+        workspace_file_count: tools.files().workspace_files().len(),
         toast_visible: shell.toast_visible().get_untracked(),
         toast_message: shell.toast_message().get_untracked(),
-        browser_available: tools.browser_available().get_untracked(),
-        browser_tab_count: tools.browser_tabs().len(),
+        browser_available: tools.browser().browser_available().get_untracked(),
+        browser_tab_count: tools.browser().browser_tabs().len(),
         remote_host_enabled: shell.remote_host_enabled().get_untracked(),
         remote_state: shell.remote_state_label().get_untracked(),
         remote_pairing_active: !pairing_uri.is_empty(),

@@ -15,10 +15,10 @@ use nana_ui_platform::WindowId;
 use crate::app::{DesktopError, LiliaDesktopApp};
 use crate::messages::{DesktopMessage, ProvidersSyncPayload, SettingsMsg};
 use crate::store::{
-    ConversationStoreStoreFields, CustomProfileExtra, CustomProfileRow, PermissionRuleRow,
-    ProviderTestStatus, SettingsEditor, SettingsStoreStoreFields, WebSearchSettingsState,
-    WorkbenchStore, WorkbenchStoreStoreFields, detected_env_rows_from_harness,
-    permission_mode_label_zh, provider_rows_from_profiles,
+    ComposerStoreStoreFields, ConversationStoreStoreFields, CustomProfileExtra, CustomProfileRow,
+    PermissionRuleRow, ProviderTestStatus, SettingsEditor, SettingsStoreStoreFields,
+    WebSearchSettingsState, WorkbenchStore, WorkbenchStoreStoreFields,
+    detected_env_rows_from_harness, permission_mode_label_zh, provider_rows_from_profiles,
 };
 
 impl LiliaDesktopApp {
@@ -1088,8 +1088,8 @@ impl LiliaDesktopApp {
             .strip_prefix("lilia.profile.custom.")
             .unwrap_or_default()
             .to_owned();
-        if conv.active_profile_name().get_untracked() != active_name {
-            conv.active_profile_name().set(active_name);
+        if conv.composer().active_profile_name().get_untracked() != active_name {
+            conv.composer().active_profile_name().set(active_name);
         }
         let custom_list = guard.list_custom_profiles().unwrap_or_default();
         let rows: Vec<CustomProfileRow> = custom_list
@@ -1100,8 +1100,8 @@ impl LiliaDesktopApp {
             .iter()
             .map(|p| (p.name.clone(), custom_profile_extra_from_spec(&p.spec)))
             .collect();
-        if conv.custom_profiles().get_untracked() != rows {
-            conv.custom_profiles().set(rows);
+        if conv.composer().custom_profiles().get_untracked() != rows {
+            conv.composer().custom_profiles().set(rows);
         }
         if settings.custom_profile_extras().get_untracked() != extras {
             settings.custom_profile_extras().set(extras);
@@ -1509,9 +1509,9 @@ impl LiliaDesktopApp {
         let editing_name = settings.draft_editing_profile_name().get_untracked();
         let editing_trimmed = editing_name.trim().to_owned();
         let was_active = if !editing_trimmed.is_empty() {
-            conv.active_profile_name().get_untracked() == editing_trimmed
+            conv.composer().active_profile_name().get_untracked() == editing_trimmed
         } else {
-            conv.active_profile_name().get_untracked() == trimmed_name
+            conv.composer().active_profile_name().get_untracked() == trimmed_name
         };
 
         let base_mode = parse_lilia_mode(&settings.draft_profile_base_mode().get_untracked());
@@ -1556,7 +1556,9 @@ impl LiliaDesktopApp {
             let activated = self
                 .harness_write()
                 .activate_custom_profile(&trimmed_name)?;
-            conv.active_mode().set(activated.mode.as_str().to_owned());
+            conv.composer()
+                .active_mode()
+                .set(activated.mode.as_str().to_owned());
             let _ = self.sync_runtime_introspection(store);
         }
 
@@ -1636,6 +1638,7 @@ impl LiliaDesktopApp {
         let spec = self.harness_write().activate_custom_profile(name)?;
         store
             .conversation()
+            .composer()
             .active_mode()
             .set(spec.mode.as_str().to_owned());
         self.sync_custom_profiles(store);
@@ -1658,6 +1661,7 @@ impl LiliaDesktopApp {
         self.harness_write().switch_mode(target_mode)?;
         store
             .conversation()
+            .composer()
             .active_mode()
             .set(target_mode.as_str().to_owned());
         self.sync_custom_profiles(store);
@@ -1679,11 +1683,11 @@ impl LiliaDesktopApp {
         let store = session.store;
         let conv = store.conversation();
         let settings = store.settings();
-        let was_active = conv.active_profile_name().get_untracked() == name;
+        let was_active = conv.composer().active_profile_name().get_untracked() == name;
         self.harness_write().delete_custom_profile(name)?;
         if was_active {
             self.harness_write().switch_mode(LiliaMode::Standard)?;
-            conv.active_mode().set(String::from("standard"));
+            conv.composer().active_mode().set(String::from("standard"));
         }
         if settings.draft_editing_profile_name().get_untracked() == name
             || settings.draft_profile_name().get_untracked() == name

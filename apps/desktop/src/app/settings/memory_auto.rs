@@ -16,9 +16,9 @@ use nana_ui_platform::WindowId;
 use crate::app::{DesktopError, LiliaDesktopApp, compute_next_automation_wakeup_from_specs};
 use crate::messages::{DesktopMessage, M10SettingsPayload, SettingsMsg};
 use crate::store::{
-    AutomationItemRow, AutomationRunRow, ConversationStoreStoreFields, CustomProfileRow,
-    MemoryItemRow, SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields,
+    AutomationItemRow, AutomationRunRow, ComposerStoreStoreFields, ConversationStoreStoreFields,
+    CustomProfileRow, MemoryItemRow, SettingsEditor, SettingsStoreStoreFields,
+    ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
 };
 
 use super::migration_run_row_from_record;
@@ -902,7 +902,7 @@ impl LiliaDesktopApp {
             .list_automations()
             .ok()
             .and_then(|list| compute_next_automation_wakeup_from_specs(&list));
-        self.automation_tick_at = next_tick;
+        self.timers.automation_tick_at = next_tick;
     }
 
     pub fn trigger_periodic_automation_tick(
@@ -911,7 +911,7 @@ impl LiliaDesktopApp {
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
     ) -> bool {
         let automations = self.harness_read().list_automations().unwrap_or_default();
-        self.automation_tick_at = compute_next_automation_wakeup_from_specs(&automations);
+        self.timers.automation_tick_at = compute_next_automation_wakeup_from_specs(&automations);
         let enabled: Vec<&AutomationSpec> = automations.iter().filter(|a| a.enabled).collect();
         if enabled.is_empty() {
             return false;
@@ -927,12 +927,16 @@ impl LiliaDesktopApp {
         if !has_due {
             return false;
         }
-        if self.automation_tick_in_flight.swap(true, Ordering::AcqRel) {
+        if self
+            .timers
+            .automation_tick_in_flight
+            .swap(true, Ordering::AcqRel)
+        {
             return false;
         }
 
         let turn_executor = self.harness_read().turn_executor();
-        let in_flight = Arc::clone(&self.automation_tick_in_flight);
+        let in_flight = Arc::clone(&self.timers.automation_tick_in_flight);
         let dispatch_ctx = context.cloned();
 
         std::thread::spawn(move || {
@@ -989,7 +993,7 @@ impl LiliaDesktopApp {
                 title.clone()
             };
             self.show_toast(store, toast_tone, &toast_msg);
-            if !self.window_focused || self.window_hidden {
+            if !self.ui.window_focused || self.ui.window_hidden {
                 let _ = lilia_platform::send_desktop_notification(&title, &body);
             }
         }
@@ -1276,8 +1280,10 @@ pub(in crate::app) fn apply_m10_settings_payload(
         settings.migration_runs().set(payload.migration_runs);
     }
     let conv = store.conversation();
-    if conv.custom_profiles().get_untracked() != payload.custom_profiles {
-        conv.custom_profiles().set(payload.custom_profiles);
+    if conv.composer().custom_profiles().get_untracked() != payload.custom_profiles {
+        conv.composer()
+            .custom_profiles()
+            .set(payload.custom_profiles);
     }
 }
 

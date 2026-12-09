@@ -7,17 +7,16 @@ use nana_ui::runtime::{
 use nana_ui::theme::{SpacingRole, SpacingStep};
 
 use crate::messages::{CodingMsg, DesktopMessage};
+use crate::panels::PANEL_INSET_X;
 use crate::panels::{
     build_browser_view, build_diff_view, build_files_view, build_subagents_view,
     build_terminal_view,
 };
 use crate::store::{
-    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
-    is_dock_pane_open,
+    FilesStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkbenchTab, is_dock_pane_open,
 };
 use crate::target_ids::{self, bind_target};
-
-const PANEL_CONTENT_INSET: SpacingStep = SpacingStep::Xxxl;
 
 fn build_tab_body(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> impl IntoView {
     match tab {
@@ -32,10 +31,11 @@ fn build_tab_body(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> impl IntoV
 
 fn build_files_close_guard_banner(store: Store<WorkbenchStore>) -> impl IntoView {
     when(
-        move || store.tools().pending_close_panel_confirm().get(),
+        move || store.tools().files().pending_close_panel_confirm().get(),
         move || {
             let dirty_count = store
                 .tools()
+                .files()
                 .open_files()
                 .get()
                 .iter()
@@ -94,7 +94,7 @@ fn build_files_close_guard_banner(store: Store<WorkbenchStore>) -> impl IntoView
             ));
             widget(
                 Stack::row(0.0)
-                    .padding_step(PANEL_CONTENT_INSET, SpacingStep::Sm)
+                    .padding_step(PANEL_INSET_X, SpacingStep::Sm)
                     .width(LengthSpec::Fill)
                     .min_width(LengthSpec::Px(0.0)),
             )

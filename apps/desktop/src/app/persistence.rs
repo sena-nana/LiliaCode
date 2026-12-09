@@ -2,13 +2,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
-use crate::store::{
-    ComposerAttachmentRow, QueuedPromptItem, WorkbenchStore, WorkspaceLayoutPrefs,
-};
+use crate::store::{ComposerAttachmentRow, QueuedPromptItem, WorkbenchStore, WorkspaceLayoutPrefs};
 
-use super::{
-    PersistedDraftsState, write_drafts_to_home, write_workspace_layout_prefs_to_home,
-};
+use super::{PersistedDraftsState, write_drafts_to_home, write_workspace_layout_prefs_to_home};
 
 enum PersistCommand {
     WriteLayoutPrefs(WorkspaceLayoutPrefs),
@@ -154,8 +150,10 @@ impl AppPersistence {
                 .shell
                 .sidebar_user_resized
                 .then_some(initial.shell.sidebar_width_px),
-            right_terminal_dock_height_px: Some(initial.tools.right_terminal_dock_height_px),
-            active_mode: initial.conversation.active_mode.clone(),
+            right_terminal_dock_height_px: Some(
+                initial.tools.terminal.right_terminal_dock_height_px,
+            ),
+            active_mode: initial.conversation.composer.active_mode.clone(),
             collapsed_project_ids: initial.shell.collapsed_project_ids.clone(),
             pinned_task_ids: initial.shell.pinned_task_ids.clone(),
             archived_task_ids: initial.shell.archived_task_ids.clone(),

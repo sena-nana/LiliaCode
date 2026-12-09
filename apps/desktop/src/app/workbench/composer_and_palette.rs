@@ -1,0 +1,1802 @@
+use super::*;
+
+impl LiliaDesktopApp {
+    pub fn attach_composer_files(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        paths: Vec<PathBuf>,
+    ) -> Result<usize, DesktopError> {
+        self.attach_composer_files_with_ctx(window_id, cx, None, paths)
+    }
+
+    pub(in crate::app) fn attach_composer_files_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        paths: Vec<PathBuf>,
+    ) -> Result<usize, DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(0);
+        };
+        let store = session.store;
+        let home = self.harness_read().paths().home().to_path_buf();
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            let count_hint = paths.len();
+            std::thread::spawn(move || {
+                let mut rows = Vec::new();
+                let mut last_error: Option<String> = None;
+                for path in paths {
+                    match persist_file_attachment(&home, &path) {
+                        Ok(row) => rows.push(row),
+                        Err(err) => last_error = Some(err),
+                    }
+                }
+                let toast = if !rows.is_empty() {
+                    let added = rows.len();
+                    Some((
+                        "success",
+                        if added == 1 {
+                            String::from("已添加 1 个附件")
+                        } else {
+                            format!("已添加 {added} 个附件")
+                        },
+                    ))
+                } else {
+                    last_error.map(|err| ("warning", err))
+                };
+                dispatch_ctx.dispatch(ConversationMsg::AttachmentsPrepared { rows, toast }.into());
+            });
+            return Ok(count_hint);
+        }
+        let mut attachments = store
+            .conversation()
+            .composer()
+            .composer_attachments()
+            .get_untracked();
+        let mut added = 0usize;
+        let mut last_error: Option<String> = None;
+
+        for path in paths {
+            match persist_file_attachment(&home, &path) {
+                Ok(row) => {
+                    attachments.push(row);
+                    added += 1;
+                }
+                Err(err) => {
+                    last_error = Some(err);
+                }
+            }
+        }
+
+        if added > 0 {
+            self.set_active_draft_attachments(window_id, cx, attachments);
+            let msg = if added == 1 {
+                String::from("已添加 1 个附件")
+            } else {
+                format!("已添加 {added} 个附件")
+            };
+            self.show_toast(store, "success", msg);
+            cx.flush_reactive()?;
+            self.sync_window_toast(window_id, cx)?;
+        } else if let Some(err) = last_error {
+            self.show_toast(store, "warning", err);
+            cx.flush_reactive()?;
+            self.sync_window_toast(window_id, cx)?;
+        } else {
+            cx.flush_reactive()?;
+        }
+        Ok(added)
+    }
+
+    /// Non-destructively inspects the clipboard for image/file attachments during `Ctrl+V`.
+    /// If the clipboard only holds plain text (or is empty), returns `Ok(false)` silently
+    /// without showing any toast so standard text paste proceeds unimpeded.
+    pub(super) fn try_paste_clipboard_attachments_for_shortcut(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<bool, DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(false);
+        };
+        let store = session.store;
+        let clipboard = crate::clipboard::host();
+        let Some(found) = crate::clipboard::read_attachments(&clipboard) else {
+            return Ok(false);
+        };
+        let home = self.harness_read().paths().home().to_path_buf();
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            std::thread::spawn(move || {
+                let (rows, toast) = persist_clipboard_attachments_blocking(&home, found);
+                dispatch_ctx.dispatch(ConversationMsg::AttachmentsPrepared { rows, toast }.into());
+            });
+            return Ok(true);
+        }
+        match found {
+            ClipboardAttachments::Png(png) => match persist_clipboard_image(&home, &png) {
+                Ok(row) => {
+                    let msg = pasted_image_toast(&row);
+                    let mut attachments = store
+                        .conversation()
+                        .composer()
+                        .composer_attachments()
+                        .get_untracked();
+                    attachments.push(row);
+                    self.set_active_draft_attachments(window_id, cx, attachments);
+                    self.show_toast(store, "success", msg);
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                    Ok(true)
+                }
+                Err(err) => {
+                    self.show_toast(store, "warning", err);
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                    Ok(false)
+                }
+            },
+            ClipboardAttachments::Files(paths) => {
+                let added = self.attach_composer_files(window_id, cx, paths)?;
+                Ok(added > 0)
+            }
+        }
+    }
+
+    pub fn paste_clipboard_attachments(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<bool, DesktopError> {
+        self.paste_clipboard_attachments_with_ctx(window_id, cx, None)
+    }
+
+    pub(in crate::app) fn paste_clipboard_attachments_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<bool, DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(false);
+        };
+        let store = session.store;
+        let home = self.harness_read().paths().home().to_path_buf();
+        let clipboard = crate::clipboard::host();
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            std::thread::spawn(move || {
+                let (rows, toast) = match crate::clipboard::read_attachments(&clipboard) {
+                    Some(ClipboardAttachments::Png(png)) => {
+                        match persist_clipboard_image(&home, &png) {
+                            Ok(row) => {
+                                let toast = pasted_image_toast(&row);
+                                (vec![row], Some(("success", toast)))
+                            }
+                            Err(err) => (Vec::new(), Some(("warning", err))),
+                        }
+                    }
+                    Some(ClipboardAttachments::Files(paths)) => {
+                        let mut rows = Vec::new();
+                        let mut last_error: Option<String> = None;
+                        for path in paths {
+                            match persist_file_attachment(&home, &path) {
+                                Ok(row) => rows.push(row),
+                                Err(err) => last_error = Some(err),
+                            }
+                        }
+                        let toast = if !rows.is_empty() {
+                            let added = rows.len();
+                            Some((
+                                "success",
+                                if added == 1 {
+                                    String::from("已添加 1 个附件")
+                                } else {
+                                    format!("已添加 {added} 个附件")
+                                },
+                            ))
+                        } else {
+                            last_error.map(|err| ("warning", err))
+                        };
+                        (rows, toast)
+                    }
+                    None => (
+                        Vec::new(),
+                        Some(("info", String::from("剪贴板中没有可粘贴的图片或文件"))),
+                    ),
+                };
+                dispatch_ctx.dispatch(ConversationMsg::AttachmentsPrepared { rows, toast }.into());
+            });
+            return Ok(true);
+        }
+        match crate::clipboard::read_attachments(&clipboard) {
+            Some(ClipboardAttachments::Png(png)) => match persist_clipboard_image(&home, &png) {
+                Ok(row) => {
+                    let msg = pasted_image_toast(&row);
+                    let mut attachments = store
+                        .conversation()
+                        .composer()
+                        .composer_attachments()
+                        .get_untracked();
+                    attachments.push(row);
+                    self.set_active_draft_attachments(window_id, cx, attachments);
+                    self.show_toast(store, "success", msg);
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                    Ok(true)
+                }
+                Err(err) => {
+                    self.show_toast(store, "warning", err);
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                    Ok(false)
+                }
+            },
+            Some(ClipboardAttachments::Files(paths)) => {
+                let added = self.attach_composer_files(window_id, cx, paths)?;
+                Ok(added > 0)
+            }
+            None => {
+                self.show_toast(store, "info", "剪贴板中没有可粘贴的图片或文件");
+                let _ = cx.flush_reactive();
+                Ok(false)
+            }
+        }
+    }
+
+    pub fn remove_composer_attachment(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        attachment_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let mut attachments = store
+            .conversation()
+            .composer()
+            .composer_attachments()
+            .get_untracked();
+        let mut removed_paths = Vec::new();
+        attachments.retain(|item| {
+            if item.id == attachment_id {
+                removed_paths.push(item.stored_path.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !removed_paths.is_empty() {
+            let attachments_root =
+                crate::composer::attachments_dir(self.harness_read().paths().home());
+            std::thread::spawn(move || {
+                if let Ok(sandbox) = lilia_harness::WorkspaceSandbox::new(&attachments_root) {
+                    for stored in removed_paths {
+                        if let Some(file_name) =
+                            Path::new(&stored).file_name().and_then(|n| n.to_str())
+                            && let Ok(resolved) = sandbox.resolve_existing(file_name)
+                        {
+                            let _ = std::fs::remove_file(&resolved);
+                        }
+                    }
+                }
+            });
+            let mut slots = store
+                .conversation()
+                .composer()
+                .composer_attachment_slots()
+                .get_untracked();
+            slots.remove(attachment_id);
+            store
+                .conversation()
+                .composer()
+                .composer_attachment_slots()
+                .set(slots);
+            self.set_active_draft_attachments(window_id, cx, attachments);
+            self.persist_drafts_sync();
+            cx.flush_reactive()?;
+        }
+        Ok(())
+    }
+
+    pub fn select_mention_file(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        rel_path: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(store) = self.live_store(window_id, cx) else {
+            return Ok(());
+        };
+        let draft = store
+            .conversation()
+            .composer()
+            .draft_prompt()
+            .get_untracked();
+        let updated = apply_mention_selection(&draft, rel_path);
+        self.set_active_draft_prompt(window_id, cx, updated);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn export_trajectory_jsonl(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        self.export_trajectory_jsonl_with_ctx(window_id, cx, None)
+    }
+
+    pub(in crate::app) fn export_trajectory_jsonl_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let task_id = store.shell().active_task_id().get_untracked();
+        if task_id.is_empty() {
+            self.show_toast(store, "warning", "当前没有可导出的活动任务轨迹");
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let parsed =
+            lilia_harness::TaskId::new(&task_id).map_err(lilia_harness::HarnessError::from)?;
+        let safe_task: String = task_id
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            let harness = self.harness_arc();
+            let fallback_rows = store.tools().subagents().trajectory().get_untracked();
+            std::thread::spawn(move || {
+                let events = {
+                    let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                    guard.task_events(&parsed)
+                };
+                let message = match events {
+                    Err(err) => CodingMsg::TrajectoryExportCompleted {
+                        result: Err(err.to_string()),
+                    },
+                    Ok(events) => {
+                        let jsonl = build_trajectory_jsonl(&events, &fallback_rows);
+                        if jsonl.is_empty() {
+                            CodingMsg::TrajectoryExportCompleted {
+                                result: Err(String::from("当前任务暂无可导出的执行轨迹记录")),
+                            }
+                        } else {
+                            CodingMsg::TrajectoryExportPrepared {
+                                jsonl,
+                                file_name: format!("{safe_task}.jsonl"),
+                            }
+                        }
+                    }
+                };
+                dispatch_ctx.dispatch(message.into());
+            });
+            return Ok(());
+        }
+
+        let events = self.harness_read().task_events(&parsed)?;
+        let fallback_rows = store.tools().subagents().trajectory().get_untracked();
+        let jsonl = build_trajectory_jsonl(&events, &fallback_rows);
+        if jsonl.is_empty() {
+            self.show_toast(store, "info", "当前任务暂无可导出的执行轨迹记录");
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+
+        let dir = self
+            .harness_read()
+            .paths()
+            .product_artifacts_root()
+            .join("trajectories");
+        let target = dir.join(format!("{safe_task}.jsonl"));
+        write_atomic_trajectory_file(&target, &jsonl)
+            .map_err(|msg| DesktopError::Harness(lilia_harness::HarnessError::Agent(msg)))?;
+        let display = target.to_string_lossy().into_owned();
+        self.show_toast(store, "success", format!("已导出执行轨迹：{display}"));
+        cx.flush_reactive()?;
+        self.sync_window_toast(window_id, cx)?;
+        Ok(())
+    }
+
+    pub fn execute_slash_command(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        raw_command: &str,
+    ) -> Result<bool, DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(false);
+        };
+        let store = session.store;
+        let skills = store
+            .conversation()
+            .composer()
+            .discovered_skills()
+            .get_untracked();
+        let Some(parsed) = parse_slash_command(raw_command, &skills) else {
+            if let Some(unknown) = unrecognized_slash_command(raw_command, &skills) {
+                self.show_toast(
+                    store,
+                    "warning",
+                    format!("未知命令 /{unknown}，输入 /help 查看可用命令"),
+                );
+                self.sync_window_toast(window_id, cx)?;
+                cx.flush_reactive()?;
+                return Ok(true);
+            }
+            return Ok(false);
+        };
+
+        if matches!(parsed, ParsedSlashCommand::Skill { .. })
+            && has_blocking_interaction_untracked(store)
+        {
+            self.show_toast(store, "warning", "请先处理当前待确认的审批或交互请求");
+            cx.flush_reactive()?;
+            self.sync_window_toast(window_id, cx)?;
+            return Ok(true);
+        }
+
+        self.set_active_draft_prompt(window_id, cx, String::new());
+
+        match parsed {
+            ParsedSlashCommand::Clear => {
+                let project_id = store.shell().active_project_id().get_untracked();
+                self.new_task_in_project(window_id, cx, &project_id)?;
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    self.show_toast(store, "info", "已新建空白会话");
+                }
+                cx.flush_reactive()?;
+                self.sync_window_toast(window_id, cx)?;
+                Ok(true)
+            }
+            ParsedSlashCommand::Mode(target) => {
+                let mode = match target.as_str() {
+                    "standard" => Some(LiliaMode::Standard),
+                    "code" => Some(LiliaMode::Code),
+                    "minimal" => Some(LiliaMode::Minimal),
+                    "creator" => Some(LiliaMode::Creator),
+                    _ => None,
+                };
+                if let Some(mode) = mode {
+                    let action_id = ActionId::new(crate::actions::action_id_for_mode(mode));
+                    self.dispatch_window_action(window_id, cx, &action_id)?;
+                    if let Some(session) = self.windows.get(&window_id) {
+                        let store = session.store;
+                        self.show_toast(
+                            store,
+                            "success",
+                            format!("已切换到{}模式", crate::store::mode_label_zh(mode.as_str())),
+                        );
+                    }
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                } else {
+                    self.show_toast(
+                        store,
+                        "warning",
+                        "可用模式：standard、code、minimal、creator",
+                    );
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                }
+                Ok(true)
+            }
+            ParsedSlashCommand::Plan => {
+                self.toggle_plan_mode(window_id, cx)?;
+                Ok(true)
+            }
+            ParsedSlashCommand::Compact => {
+                self.compact_active_session_with_ctx(window_id, cx, context)?;
+                Ok(true)
+            }
+            ParsedSlashCommand::Fork => {
+                self.fork_task_at_turn(window_id, cx, None)?;
+                Ok(true)
+            }
+            ParsedSlashCommand::Diff => {
+                self.open_activity_detail(window_id, cx, WorkbenchTab::Diff, None)?;
+                Ok(true)
+            }
+            ParsedSlashCommand::Help => {
+                self.show_toast(
+                    store,
+                    "info",
+                    "可用命令：/plan · /compact · /fork · /clear · /mode · /model · /effort · /permissions · /diff",
+                );
+                cx.flush_reactive()?;
+                self.sync_window_toast(window_id, cx)?;
+                Ok(true)
+            }
+            ParsedSlashCommand::Effort(target) => {
+                let normalized = target.trim().to_ascii_lowercase();
+                if matches!(normalized.as_str(), "auto" | "low" | "medium" | "high") {
+                    self.set_task_reasoning_effort(window_id, cx, &normalized)?;
+                } else {
+                    self.show_toast(store, "warning", "可用推理深度：auto、low、medium、high");
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                }
+                Ok(true)
+            }
+            ParsedSlashCommand::Permissions(target) => {
+                let normalized = target.trim().to_ascii_lowercase();
+                if normalized.is_empty() {
+                    self.select_settings_section(
+                        window_id,
+                        cx,
+                        crate::store::SettingsSection::Permissions,
+                    )?;
+                } else if normalized == "plan" {
+                    if !store
+                        .conversation()
+                        .composer()
+                        .plan_mode_enabled()
+                        .get_untracked()
+                    {
+                        self.toggle_plan_mode(window_id, cx)?;
+                    }
+                } else if matches!(
+                    normalized.as_str(),
+                    "ask" | "full" | "auto" | "auto_edit" | "read_only" | "readonly" | "bypass"
+                ) {
+                    self.set_task_permission_mode(window_id, cx, &normalized)?;
+                } else {
+                    self.show_toast(
+                        store,
+                        "warning",
+                        "可用执行模式：ask、full、plan、read_only、bypass",
+                    );
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                }
+                Ok(true)
+            }
+            ParsedSlashCommand::Model(query) => {
+                let needle = query.trim().to_ascii_lowercase();
+                if needle.is_empty() {
+                    self.select_settings_section(
+                        window_id,
+                        cx,
+                        crate::store::SettingsSection::Providers,
+                    )?;
+                    return Ok(true);
+                }
+                if needle == "default" || needle == "reset" || needle == "clear" {
+                    return self
+                        .set_task_model_override(window_id, cx, None, None)
+                        .map(|_| true);
+                }
+                let matched_from_providers = store
+                    .settings()
+                    .providers()
+                    .get_untracked()
+                    .into_iter()
+                    .find(|p| {
+                        p.model.to_ascii_lowercase().contains(&needle)
+                            || p.id.to_ascii_lowercase().contains(&needle)
+                            || p.label.to_ascii_lowercase().contains(&needle)
+                    })
+                    .map(|p| (Some(p.id), Some(p.model)));
+                let matched_from_catalog = if matched_from_providers.is_none() {
+                    store
+                        .conversation()
+                        .composer()
+                        .provider_models()
+                        .get_untracked()
+                        .into_iter()
+                        .find_map(|(pid, models)| {
+                            models
+                                .into_iter()
+                                .find(|m| m.to_ascii_lowercase().contains(&needle))
+                                .map(|m| (Some(pid), Some(m)))
+                        })
+                } else {
+                    None
+                };
+                if let Some((pid, model)) = matched_from_providers.or(matched_from_catalog) {
+                    self.set_task_model_override(window_id, cx, pid, model)?;
+                } else {
+                    self.show_toast(store, "warning", format!("未找到匹配模型：{query}"));
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                }
+                Ok(true)
+            }
+            ParsedSlashCommand::Skill { name, args } => {
+                if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+                    let harness = self.harness_arc();
+                    let raw_owned = raw_command.to_owned();
+                    std::thread::spawn(move || {
+                        let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                        let prompt = if let Ok(Some(invocation)) =
+                            guard.resolve_slash_skill(&raw_owned)
+                        {
+                            Some(invocation.expanded_prompt)
+                        } else if let Some(skill) = skills.into_iter().find(|s| s.name == name) {
+                            let instructions =
+                                std::fs::read_to_string(&skill.path).unwrap_or_default();
+                            Some(if args.is_empty() {
+                                format!(
+                                    "请遵循技能 `{name}` 的指令执行当前任务。\n\n{instructions}"
+                                )
+                            } else {
+                                format!(
+                                    "请遵循技能 `{name}` 的指令执行以下需求：{args}\n\n{instructions}"
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        drop(guard);
+                        if let Some(prompt) = prompt {
+                            dispatch_ctx.dispatch(
+                                ConversationMsg::SkillPromptLoaded {
+                                    skill_name: name,
+                                    prompt,
+                                }
+                                .into(),
+                            );
+                        }
+                    });
+                    return Ok(true);
+                }
+                let prompt = if let Ok(Some(invocation)) =
+                    self.harness_read().resolve_slash_skill(raw_command)
+                {
+                    invocation.expanded_prompt
+                } else if let Some(skill) = skills.into_iter().find(|s| s.name == name) {
+                    let instructions = std::fs::read_to_string(&skill.path).unwrap_or_default();
+                    if args.is_empty() {
+                        format!("请遵循技能 `{name}` 的指令执行当前任务。\n\n{instructions}")
+                    } else {
+                        format!("请遵循技能 `{name}` 的指令执行以下需求：{args}\n\n{instructions}")
+                    }
+                } else {
+                    return Ok(false);
+                };
+                if let Some(ctx) = context {
+                    self.start_async_submit_prompt(window_id, cx, ctx, Some(prompt), false)?;
+                } else {
+                    self.set_active_draft_prompt(window_id, cx, prompt);
+                    self.show_toast(store, "info", format!("已载入技能 `{name}`"));
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                }
+                Ok(true)
+            }
+            ParsedSlashCommand::McpPrompt { server, name, args } => {
+                let args_val =
+                    (!args.trim().is_empty()).then(|| serde_json::json!({ "input": args.trim() }));
+                if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+                    let harness = self.harness_arc();
+                    let label = format!("mcp:{server}:{name}");
+                    std::thread::spawn(move || {
+                        let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                        let loaded = guard.get_mcp_prompt(&server, &name, args_val);
+                        drop(guard);
+                        if let Ok(val) = loaded {
+                            let prompt = crate::composer::format_mcp_prompt_value(&val, &label);
+                            dispatch_ctx.dispatch(
+                                ConversationMsg::SkillPromptLoaded {
+                                    skill_name: label,
+                                    prompt,
+                                }
+                                .into(),
+                            );
+                        }
+                    });
+                    return Ok(true);
+                }
+                let val = self
+                    .harness_read()
+                    .get_mcp_prompt(&server, &name, args_val)?;
+                let prompt =
+                    crate::composer::format_mcp_prompt_value(&val, &format!("mcp:{server}:{name}"));
+                if let Some(ctx) = context {
+                    self.start_async_submit_prompt(window_id, cx, ctx, Some(prompt), false)?;
+                } else {
+                    self.set_active_draft_prompt(window_id, cx, prompt);
+                    self.show_toast(store, "info", format!("已载入 MCP 提示 `{server}:{name}`"));
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    pub fn is_command_palette_active(
+        &self,
+        window_id: WindowId,
+        cx: &AppContext,
+    ) -> Result<bool, DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(false);
+        };
+        let Some(overlay_id) = cx.read(session.shell, |s| s.overlay)? else {
+            return Ok(false);
+        };
+        let palette_id = session.command_palette.stable_id();
+        Ok(session.store.shell().command_palette_open().get_untracked()
+            && cx
+                .world()
+                .overlay_host(overlay_id)
+                .is_some_and(|state| state.active == Some(palette_id)))
+    }
+
+    pub(crate) fn build_command_palette_items(
+        &self,
+        window_id: WindowId,
+        cx: &AppContext,
+        query: &str,
+    ) -> Vec<nana_ui::runtime::CommandPaletteItem> {
+        let key_ctx = self.key_context_for_palette(window_id, cx);
+        let Some(session) = self.windows.get(&window_id) else {
+            return Vec::new();
+        };
+        let mut items = session
+            .registry
+            .palette_items(query, &key_ctx, Some(&session.keymap));
+        let store = session.store;
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|token| token.to_lowercase())
+            .collect();
+        let matches_query = |haystack: &str| {
+            if tokens.is_empty() {
+                return true;
+            }
+            let lower = haystack.to_lowercase();
+            tokens.iter().all(|tok| lower.contains(tok.as_str()))
+        };
+
+        let active_project_id = store.shell().active_project_id().get_untracked();
+        let active_task_id = store.shell().active_task_id().get_untracked();
+        let projects = store.shell().projects().get_untracked();
+        let tasks = store.shell().tasks().get_untracked();
+        let providers = store.settings().providers().get_untracked();
+        let profiles = store
+            .conversation()
+            .composer()
+            .custom_profiles()
+            .get_untracked();
+        let archived_ids = store.shell().archived_task_ids().get_untracked();
+
+        let project_limit = if tokens.is_empty() { 4 } else { 12 };
+        let mut added_projects = 0usize;
+        for project in &projects {
+            let haystack = format!("项目 project {} {}", project.name, project.workspace_path);
+            if !matches_query(&haystack) {
+                continue;
+            }
+            let label = if project.id == active_project_id {
+                format!("{}（当前）", project.name)
+            } else {
+                project.name.clone()
+            };
+            items.push(
+                nana_ui::runtime::CommandPaletteItem::new(
+                    ActionId::new(format!("jump.project:{}", project.id)),
+                    label,
+                )
+                .category("项目"),
+            );
+            added_projects += 1;
+            if added_projects >= project_limit {
+                break;
+            }
+        }
+
+        let task_limit = if tokens.is_empty() { 5 } else { 15 };
+        let mut added_tasks = 0usize;
+        for task in &tasks {
+            let is_archived = archived_ids.iter().any(|id| id == &task.id);
+            if tokens.is_empty() && is_archived {
+                continue;
+            }
+            let project_name = projects
+                .iter()
+                .find(|p| p.id == task.project_id)
+                .map(|p| p.name.as_str())
+                .unwrap_or("");
+            let haystack = format!("任务 会话 task {} {}", task.title, project_name);
+            if !matches_query(&haystack) {
+                continue;
+            }
+            let mut label = if project_name.is_empty() {
+                task.title.clone()
+            } else {
+                format!("{} · {}", task.title, project_name)
+            };
+            if task.id == active_task_id {
+                label.push_str("（当前）");
+            } else if is_archived {
+                label.push_str("（已归档）");
+            }
+            items.push(
+                nana_ui::runtime::CommandPaletteItem::new(
+                    ActionId::new(format!("jump.task:{}", task.id)),
+                    label,
+                )
+                .category("任务"),
+            );
+            added_tasks += 1;
+            if added_tasks >= task_limit {
+                break;
+            }
+        }
+
+        let provider_limit = if tokens.is_empty() { 4 } else { 12 };
+        let mut added_providers = 0usize;
+        for provider in &providers {
+            let haystack = format!(
+                "模型 provider model {} {} {}",
+                provider.label, provider.model, provider.id
+            );
+            if !matches_query(&haystack) {
+                continue;
+            }
+            let mut label = format!("{} · {}", provider.label, provider.model);
+            if provider.is_default {
+                label.push_str("（默认）");
+            }
+            items.push(
+                nana_ui::runtime::CommandPaletteItem::new(
+                    ActionId::new(format!("jump.provider:{}", provider.id)),
+                    label,
+                )
+                .category("模型"),
+            );
+            added_providers += 1;
+            if added_providers >= provider_limit {
+                break;
+            }
+        }
+
+        let profile_limit = if tokens.is_empty() { 4 } else { 10 };
+        let mut added_profiles = 0usize;
+        for profile in &profiles {
+            let base_label = crate::store::mode_label_zh(&profile.base_mode);
+            let haystack = format!(
+                "配置 profile {} {} {} {}",
+                profile.name, profile.base_mode, base_label, profile.model_id
+            );
+            if !matches_query(&haystack) {
+                continue;
+            }
+            let mut label = format!("{}（{}）", profile.name, base_label);
+            if profile.is_active {
+                label.push_str("（当前）");
+            }
+            items.push(
+                nana_ui::runtime::CommandPaletteItem::new(
+                    ActionId::new(format!("jump.profile:{}", profile.name)),
+                    label,
+                )
+                .category("配置"),
+            );
+            added_profiles += 1;
+            if added_profiles >= profile_limit {
+                break;
+            }
+        }
+
+        let workspace_files = session
+            .store
+            .tools()
+            .files()
+            .workspace_files()
+            .get_untracked();
+        let file_limit = if tokens.is_empty() { 6 } else { 16 };
+        let mut added_files = 0usize;
+        for entry in workspace_files {
+            if entry.is_dir {
+                continue;
+            }
+            let haystack = format!("文件 file {}", entry.path);
+            if !matches_query(&haystack) {
+                continue;
+            }
+            items.push(
+                nana_ui::runtime::CommandPaletteItem::new(
+                    ActionId::new(format!("jump.file:{}", entry.path)),
+                    entry.path,
+                )
+                .category("文件"),
+            );
+            added_files += 1;
+            if added_files >= file_limit {
+                break;
+            }
+        }
+
+        items
+    }
+
+    pub fn open_command_palette(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<bool, DesktopError> {
+        let items = self.build_command_palette_items(window_id, cx, "");
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(false);
+        };
+        if session.store.shell().confirm_open().get_untracked()
+            || self.ui.pending_confirm_action.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(overlay_id) = cx.read(session.shell, |s| s.overlay)? else {
+            return Ok(false);
+        };
+        cx.update_component(session.command_palette, |palette, _| {
+            palette.items = items;
+            palette.filtered_items = true;
+            palette.state = TextInputState::new("");
+            palette.selected = 0;
+        })?;
+        let opened = cx.activate_overlay(
+            Entity::<OverlayHost>::from_stable_id(overlay_id),
+            session.command_palette,
+        )?;
+        session.store.shell().command_palette_open().set(true);
+        cx.flush_reactive()?;
+        Ok(opened)
+    }
+
+    pub fn close_command_palette(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<bool, DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(false);
+        };
+        let palette_id = session.command_palette.stable_id();
+        let dismissed = if let Some(overlay_id) = cx.read(session.shell, |s| s.overlay)? {
+            let active = cx
+                .world()
+                .overlay_host(overlay_id)
+                .and_then(|state| state.active);
+            if active == Some(palette_id) {
+                cx.dismiss_overlay(Entity::<OverlayHost>::from_stable_id(overlay_id))?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if session.store.shell().command_palette_open().get_untracked() {
+            session.store.shell().command_palette_open().set(false);
+        }
+        cx.flush_reactive()?;
+        Ok(dismissed)
+    }
+
+    pub fn toggle_command_palette(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<bool, DesktopError> {
+        if self.is_command_palette_active(window_id, cx)? {
+            self.close_command_palette(window_id, cx)
+        } else {
+            self.open_command_palette(window_id, cx)
+        }
+    }
+
+    pub fn search_command_palette(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        query: &str,
+    ) -> Result<(), DesktopError> {
+        let items = self.build_command_palette_items(window_id, cx, query);
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        cx.update_component(session.command_palette, |palette, _| {
+            palette.items = items;
+            palette.selected = 0;
+        })?;
+        Ok(())
+    }
+
+    pub fn select_command_palette_action(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        action: &ActionId,
+    ) -> Result<(), DesktopError> {
+        self.close_command_palette(window_id, cx)?;
+        let Some(normalized) = action.normalized() else {
+            return Ok(());
+        };
+        let raw = normalized.as_str();
+        if let Some(project_id) = raw.strip_prefix("jump.project:") {
+            if let Some(session) = self.windows.get(&window_id)
+                && session
+                    .store
+                    .shell()
+                    .active_tab()
+                    .get_untracked()
+                    .is_full_page()
+            {
+                session
+                    .store
+                    .shell()
+                    .active_tab()
+                    .set(WorkbenchTab::Conversation);
+            }
+            return self.select_project(window_id, cx, project_id);
+        }
+        if let Some(task_id) = raw.strip_prefix("jump.task:") {
+            if let Some(session) = self.windows.get(&window_id)
+                && session
+                    .store
+                    .shell()
+                    .active_tab()
+                    .get_untracked()
+                    .is_full_page()
+            {
+                session
+                    .store
+                    .shell()
+                    .active_tab()
+                    .set(WorkbenchTab::Conversation);
+            }
+            return self.select_task(window_id, cx, task_id);
+        }
+        if let Some(provider_id) = raw.strip_prefix("jump.provider:") {
+            return self.set_default_provider(window_id, cx, provider_id);
+        }
+        if let Some(profile_name) = raw.strip_prefix("jump.profile:") {
+            return self.activate_custom_profile_action(window_id, cx, profile_name);
+        }
+        if let Some(file_path) = raw.strip_prefix("jump.file:") {
+            let file_path = file_path.to_owned();
+            if let Some(session) = self.windows.get(&window_id)
+                && session
+                    .store
+                    .shell()
+                    .active_tab()
+                    .get_untracked()
+                    .is_full_page()
+            {
+                session
+                    .store
+                    .shell()
+                    .active_tab()
+                    .set(WorkbenchTab::Conversation);
+            }
+            self.open_activity_detail(window_id, cx, WorkbenchTab::Files, None)?;
+            return self.select_workspace_file_with_ctx(window_id, cx, context, &file_path);
+        }
+
+        let key_ctx = self.key_context_for_window(window_id, cx);
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        if !session.registry.is_available(&normalized, &key_ctx) {
+            return Ok(());
+        }
+        if normalized.as_str() == ACTION_OPEN_PROJECT
+            && let Some(ctx) = context
+        {
+            ctx.dispatch(ShellMsg::PickProjectFolder.into());
+            return Ok(());
+        }
+        self.dispatch_window_action(window_id, cx, &normalized)
+    }
+
+    pub fn handle_key_shortcut(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        key: &KeyInput,
+        prevent_default: bool,
+    ) -> Result<bool, DesktopError> {
+        if key.state != KeyState::Pressed || key.repeat {
+            return Ok(false);
+        }
+        let logical = key.logical.0.as_ref();
+
+        let primary = (key.modifiers.control || key.modifiers.meta) && !key.modifiers.alt;
+        let lower = logical.to_ascii_lowercase();
+        let modal_open = self.windows.get(&window_id).is_some_and(|s| {
+            s.store.shell().confirm_open().get_untracked()
+                || s.store.shell().command_palette_open().get_untracked()
+                || s.store
+                    .tools()
+                    .browser()
+                    .browser_image_preview_open()
+                    .get_untracked()
+                || s.store
+                    .conversation()
+                    .overlays()
+                    .markdown_lightbox_open()
+                    .get_untracked()
+                || s.store
+                    .conversation()
+                    .overlays()
+                    .artifact_preview_open()
+                    .get_untracked()
+                || s.store
+                    .conversation()
+                    .overlays()
+                    .checkpoint_restore_open()
+                    .get_untracked()
+                || s.store
+                    .tools()
+                    .subagents()
+                    .subagent_worktree_diff_open()
+                    .get_untracked()
+        }) || self.is_command_palette_active(window_id, cx)?;
+
+        if primary && !key.modifiers.shift && lower == "v" && !modal_open {
+            let can_paste_composer = self.windows.get(&window_id).is_some_and(|s| {
+                let shell = s.store.shell();
+                if shell.active_tab().get_untracked().is_full_page()
+                    || !shell.renaming_project_id().get_untracked().is_empty()
+                    || !shell.renaming_task_id().get_untracked().is_empty()
+                {
+                    return false;
+                }
+                let doc_ctx = cx.document_key_context(s.document, KeyContext::new(["workbench"]));
+                if doc_ctx.contains(CONTEXT_SURFACE_INPUT) {
+                    return false;
+                }
+                if doc_ctx.contains(CONTEXT_TEXT_INPUT) {
+                    let composer_node = s
+                        .targets
+                        .mounted_node_id(cx.world(), crate::target_ids::COMPOSER_INPUT);
+                    let focused = cx.world().focused(s.document);
+                    match (composer_node, focused) {
+                        (Some(comp), Some(foc)) => is_same_or_descendant(cx.world(), foc, comp),
+                        _ => false,
+                    }
+                } else {
+                    true
+                }
+            });
+            if can_paste_composer
+                && self.try_paste_clipboard_attachments_for_shortcut(window_id, cx, context)?
+            {
+                return Ok(true);
+            }
+            if prevent_default {
+                return Ok(false);
+            }
+        }
+
+        if prevent_default {
+            return Ok(false);
+        }
+
+        if primary
+            && ((!key.modifiers.shift && matches!(lower.as_str(), "k" | "p"))
+                || (key.modifiers.shift && lower == "p"))
+        {
+            return self.toggle_command_palette(window_id, cx);
+        }
+
+        if logical == "Escape" {
+            if self.is_command_palette_active(window_id, cx)? {
+                return self.close_command_palette(window_id, cx);
+            }
+            if self.windows.get(&window_id).is_some_and(|s| {
+                s.store
+                    .conversation()
+                    .overlays()
+                    .markdown_lightbox_open()
+                    .get_untracked()
+            }) {
+                self.close_markdown_lightbox(window_id, cx)?;
+                return Ok(true);
+            }
+            if self.windows.get(&window_id).is_some_and(|s| {
+                s.store
+                    .tools()
+                    .browser()
+                    .browser_image_preview_open()
+                    .get_untracked()
+            }) {
+                return self.close_browser_image_preview(window_id, cx);
+            }
+            if self.windows.get(&window_id).is_some_and(|s| {
+                s.store
+                    .conversation()
+                    .overlays()
+                    .artifact_preview_open()
+                    .get_untracked()
+            }) {
+                self.close_artifact_preview(window_id, cx)?;
+                return Ok(true);
+            }
+            if self.windows.get(&window_id).is_some_and(|s| {
+                s.store
+                    .conversation()
+                    .overlays()
+                    .checkpoint_restore_open()
+                    .get_untracked()
+            }) {
+                self.close_checkpoint_restore_dialog(window_id, cx)?;
+                return Ok(true);
+            }
+            if self.windows.get(&window_id).is_some_and(|s| {
+                s.store
+                    .tools()
+                    .subagents()
+                    .subagent_worktree_diff_open()
+                    .get_untracked()
+            }) {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .tools()
+                        .subagents()
+                        .subagent_worktree_diff_open()
+                        .set(false);
+                    cx.flush_reactive()?;
+                }
+                return Ok(true);
+            }
+            let Some(session) = self.windows.get(&window_id) else {
+                return Ok(false);
+            };
+            let store = session.store;
+            if store.shell().confirm_open().get_untracked() {
+                return Ok(false);
+            }
+            if !store
+                .shell()
+                .renaming_project_id()
+                .get_untracked()
+                .is_empty()
+                || !store.shell().renaming_task_id().get_untracked().is_empty()
+            {
+                self.cancel_rename(window_id, cx)?;
+                return Ok(true);
+            }
+            if store
+                .conversation()
+                .timeline()
+                .search_open()
+                .get_untracked()
+            {
+                self.close_conversation_search(window_id, cx)?;
+                return Ok(true);
+            }
+            if store
+                .conversation()
+                .composer()
+                .editing_user_turn_index()
+                .get_untracked()
+                .is_some()
+            {
+                self.cancel_edit_user_message(window_id, cx)?;
+                return Ok(true);
+            }
+            let active_task = store.shell().active_task_id().get_untracked();
+            if has_blocking_interaction_untracked(store) && !modal_open {
+                if let Some(approval) = store
+                    .conversation()
+                    .interactions()
+                    .approvals()
+                    .get_untracked()
+                    .first()
+                {
+                    let reason = store
+                        .conversation()
+                        .interactions()
+                        .approval_rejection_reasons()
+                        .get_untracked()
+                        .get(&approval.action_id)
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    let resolution = crate::app::ApprovalResolution {
+                        session_id: approval.session_id.clone(),
+                        turn_id: approval.turn_id.clone(),
+                        action_id: approval.action_id.clone(),
+                        version: approval.version,
+                        approved: false,
+                    };
+                    if let Some(ctx) = context {
+                        self.start_async_approval_with_reason(
+                            window_id, cx, ctx, resolution, reason,
+                        )?;
+                    } else {
+                        self.resolve_approval_with_reason(window_id, cx, resolution, reason)?;
+                    }
+                    return Ok(true);
+                }
+                if let Some(ask) = store
+                    .conversation()
+                    .interactions()
+                    .pending_ask_users()
+                    .get_untracked()
+                    .first()
+                    && let Some(ctx) = context
+                {
+                    self.start_async_cancel_interaction(window_id, cx, ctx, &ask.interaction_id)?;
+                    return Ok(true);
+                }
+                if let Some(plan) = store
+                    .conversation()
+                    .interactions()
+                    .pending_plan_reviews()
+                    .get_untracked()
+                    .first()
+                    && let Some(ctx) = context
+                {
+                    self.start_async_cancel_interaction(window_id, cx, ctx, &plan.interaction_id)?;
+                    return Ok(true);
+                }
+            }
+            let active_task_generating = Self::is_task_generating(store, &active_task);
+            if !active_task_generating {
+                if store.shell().active_tab().get_untracked() == WorkbenchTab::Settings {
+                    self.select_tab(window_id, cx, WorkbenchTab::Conversation)?;
+                    return Ok(true);
+                }
+                if store.shell().toast_visible().get_untracked() {
+                    self.dismiss_toast(window_id, cx)?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+        }
+
+        let surface_input_focused = self.windows.get(&window_id).is_some_and(|s| {
+            cx.document_key_context(s.document, KeyContext::new(["workbench"]))
+                .contains(CONTEXT_SURFACE_INPUT)
+        });
+        let text_input_focused = self.windows.get(&window_id).is_some_and(|s| {
+            cx.document_key_context(s.document, KeyContext::new(["workbench"]))
+                .contains(CONTEXT_TEXT_INPUT)
+        });
+
+        if !modal_open
+            && let Some(store) = self.windows.get(&window_id).map(|s| s.store)
+            && has_blocking_interaction_untracked(store)
+        {
+            if primary && !key.modifiers.shift && !key.modifiers.alt && logical == "Enter" {
+                if let Some(approval) = store
+                    .conversation()
+                    .interactions()
+                    .approvals()
+                    .get_untracked()
+                    .first()
+                {
+                    let resolution = crate::app::ApprovalResolution {
+                        session_id: approval.session_id.clone(),
+                        turn_id: approval.turn_id.clone(),
+                        action_id: approval.action_id.clone(),
+                        version: approval.version,
+                        approved: true,
+                    };
+                    if let Some(ctx) = context {
+                        self.start_async_approval_with_reason(
+                            window_id, cx, ctx, resolution, None,
+                        )?;
+                    } else {
+                        self.resolve_approval_with_reason(window_id, cx, resolution, None)?;
+                    }
+                    return Ok(true);
+                }
+                if let Some(plan) = store
+                    .conversation()
+                    .interactions()
+                    .pending_plan_reviews()
+                    .get_untracked()
+                    .first()
+                    && let Some(ctx) = context
+                {
+                    self.start_async_approve_plan(window_id, cx, ctx, &plan.interaction_id)?;
+                    return Ok(true);
+                }
+                if let Some(ask) = store
+                    .conversation()
+                    .interactions()
+                    .pending_ask_users()
+                    .get_untracked()
+                    .first()
+                {
+                    let selected = store
+                        .conversation()
+                        .interactions()
+                        .ask_user_selected()
+                        .get_untracked();
+                    let free_texts = store
+                        .conversation()
+                        .interactions()
+                        .ask_user_free_texts()
+                        .get_untracked();
+                    let ready = !ask.questions.is_empty()
+                        && ask.questions.iter().all(|q| {
+                            let opt_prefix = format!("{}::{}::", ask.interaction_id, q.id);
+                            let has_opt = selected.iter().any(|s| s.starts_with(&opt_prefix));
+                            let free_key = format!("{}::{}", ask.interaction_id, q.id);
+                            let has_free = q.allow_free_text
+                                && free_texts
+                                    .get(&free_key)
+                                    .is_some_and(|v| !v.trim().is_empty());
+                            has_opt || has_free
+                        });
+                    if ready && let Some(ctx) = context {
+                        self.start_async_submit_ask_user(window_id, cx, ctx, &ask.interaction_id)?;
+                        return Ok(true);
+                    }
+                }
+            }
+            if !primary
+                && !key.modifiers.alt
+                && !key.modifiers.shift
+                && !surface_input_focused
+                && !text_input_focused
+                && logical.len() == 1
+                && let Some(ch) = logical.chars().next()
+                && ('1'..='9').contains(&ch)
+                && let Some(ask) = store
+                    .conversation()
+                    .interactions()
+                    .pending_ask_users()
+                    .get_untracked()
+                    .first()
+                && let Some(q) = ask.questions.iter().find(|q| !q.options.is_empty())
+            {
+                let idx = (ch as u8 - b'1') as usize;
+                if let Some(opt) = q.options.get(idx) {
+                    self.toggle_ask_user_option(
+                        window_id,
+                        cx,
+                        &ask.interaction_id,
+                        &q.id,
+                        &opt.value,
+                        q.multi_select,
+                    )?;
+                    return Ok(true);
+                }
+            }
+        }
+
+        if !modal_open
+            && !surface_input_focused
+            && !primary
+            && !key.modifiers.alt
+            && key.modifiers.shift
+            && logical == "Tab"
+        {
+            self.cycle_composer_mode_or_plan(window_id, cx)?;
+            return Ok(true);
+        }
+
+        if !modal_open && primary && !key.modifiers.alt && !key.modifiers.shift {
+            let panel = match lower.as_str() {
+                "1" => Some(WorkbenchTab::Diff),
+                "2" => Some(WorkbenchTab::Files),
+                "3" => Some(WorkbenchTab::Terminal),
+                "4" => Some(WorkbenchTab::Subagents),
+                "5" => Some(WorkbenchTab::Browser),
+                _ => None,
+            };
+            if let Some(tab) = panel {
+                self.toggle_right_panel(window_id, cx, tab)?;
+                return Ok(true);
+            }
+        }
+
+        if !modal_open && primary && !key.modifiers.alt {
+            let next_zoom = match logical {
+                "=" | "+" => Some(((self.ui.content_zoom + 0.1) * 10.0).round() / 10.0),
+                "-" if !key.modifiers.shift => {
+                    Some(((self.ui.content_zoom - 0.1) * 10.0).round() / 10.0)
+                }
+                "0" if !key.modifiers.shift => Some(1.0),
+                _ => None,
+            };
+            if let Some(zoom) = next_zoom.map(|z| z.clamp(0.5, 2.0)) {
+                self.ui.content_zoom = zoom;
+                self.ui
+                    .pending_window_commands
+                    .push(WindowCommand::SetContentZoom {
+                        id: window_id,
+                        zoom,
+                    });
+                return Ok(true);
+            }
+        }
+
+        if !modal_open
+            && !primary
+            && !key.modifiers.alt
+            && logical == "Enter"
+            && key.modifiers.shift
+        {
+            let search_focused = self.windows.get(&window_id).is_some_and(|s| {
+                s.store
+                    .conversation()
+                    .timeline()
+                    .search_open()
+                    .get_untracked()
+                    && s.targets
+                        .mounted_node_id(cx.world(), crate::target_ids::CONVERSATION_SEARCH_INPUT)
+                        .zip(cx.world().focused(s.document))
+                        .is_some_and(|(search_node, foc)| {
+                            is_same_or_descendant(cx.world(), foc, search_node)
+                        })
+            });
+            if search_focused {
+                self.step_conversation_search_match(window_id, cx, -1)?;
+                return Ok(true);
+            }
+        }
+
+        if !modal_open
+            && !primary
+            && !key.modifiers.alt
+            && !key.modifiers.shift
+            && matches!(logical, "ArrowUp" | "ArrowDown")
+        {
+            let composer_focused = self.windows.get(&window_id).is_some_and(|s| {
+                s.targets
+                    .mounted_node_id(cx.world(), crate::target_ids::COMPOSER_INPUT)
+                    .zip(cx.world().focused(s.document))
+                    .is_some_and(|(comp, foc)| is_same_or_descendant(cx.world(), foc, comp))
+            });
+            if composer_focused
+                && self.try_navigate_prompt_history(window_id, cx, logical == "ArrowUp")?
+            {
+                return Ok(true);
+            }
+        }
+
+        let key_ctx = self.key_context_for_window(window_id, cx);
+        if let Some(stroke) = CapturedStroke::from_canonical(key) {
+            let matched = {
+                let Some(session) = self.windows.get_mut(&window_id) else {
+                    return Ok(false);
+                };
+                session.keymap.resolve(
+                    &mut session.keymap_state,
+                    stroke,
+                    &key_ctx,
+                    &session.registry,
+                )
+            };
+            match matched {
+                KeymapMatch::Dispatch(action) => {
+                    self.dispatch_window_action(window_id, cx, &action)?;
+                    return Ok(true);
+                }
+                KeymapMatch::Pending => return Ok(true),
+                KeymapMatch::NoMatch => {}
+            }
+        }
+
+        if primary && !modal_open && lower == "s" {
+            let dirty_file = self.windows.get(&window_id).is_some_and(|s| {
+                let active_tab = s.store.shell().active_tab().get_untracked();
+                let files_visible = active_tab == WorkbenchTab::Files
+                    || (!active_tab.is_full_page()
+                        && s.store.shell().inspector_visible().get_untracked()
+                        && normalize_right_panel(
+                            s.store.shell().active_right_panel().get_untracked(),
+                        ) == WorkbenchTab::Files);
+                files_visible
+                    && !s
+                        .store
+                        .tools()
+                        .files()
+                        .selected_file_path()
+                        .get_untracked()
+                        .is_empty()
+                    && s.store
+                        .tools()
+                        .files()
+                        .selected_file_dirty()
+                        .get_untracked()
+                    && !s
+                        .store
+                        .tools()
+                        .files()
+                        .selected_file_readonly()
+                        .get_untracked()
+            });
+            if dirty_file {
+                self.save_workspace_file(window_id, cx, context)?;
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    pub(in crate::app) fn cycle_composer_mode_or_plan(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if store.shell().active_tab().get_untracked().is_full_page() {
+            return Ok(());
+        }
+        let plan_on = store
+            .conversation()
+            .composer()
+            .plan_mode_enabled()
+            .get_untracked();
+        let perm = store
+            .conversation()
+            .composer()
+            .permission_mode()
+            .get_untracked();
+        if !plan_on && perm == "ask" {
+            self.set_task_permission_mode(window_id, cx, "full")?;
+        } else if !plan_on {
+            self.toggle_plan_mode(window_id, cx)?;
+        } else {
+            let current_task = store.shell().active_task_id().get_untracked();
+            if let Ok(parsed_task) = TaskId::new(&current_task) {
+                self.harness_read()
+                    .set_task_plan_mode(&parsed_task, false)?;
+            }
+            store
+                .conversation()
+                .composer()
+                .plan_mode_enabled()
+                .set(false);
+            self.set_task_permission_mode(window_id, cx, "ask")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_navigate_prompt_history(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        up: bool,
+    ) -> Result<bool, DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(false);
+        };
+        let store = session.store;
+        let current_draft = store
+            .conversation()
+            .composer()
+            .draft_prompt()
+            .get_untracked();
+        if current_draft.contains('\n') {
+            let caret = session
+                .targets
+                .mounted_node_id(cx.world(), crate::target_ids::COMPOSER_INPUT)
+                .and_then(|nid| {
+                    cx.read(
+                        Entity::<nana_ui::runtime::TextArea>::from_stable_id(nid),
+                        |ta| ta.state.selection.focus.min(ta.state.value.len()),
+                    )
+                    .ok()
+                });
+            if let Some(pos) = caret {
+                let pos = pos.min(current_draft.len());
+                if up && current_draft[..pos].contains('\n') {
+                    return Ok(false);
+                }
+                if !up && current_draft[pos..].contains('\n') {
+                    return Ok(false);
+                }
+            }
+        }
+        if let Some(idx) = self.composer.prompt_history_cursor
+            && self
+                .composer
+                .prompt_history
+                .get(idx)
+                .is_some_and(|entry| *entry != current_draft)
+        {
+            self.composer.prompt_history_cursor = None;
+        }
+        if up {
+            if self.composer.prompt_history.is_empty() {
+                return Ok(false);
+            }
+            let next_idx = match self.composer.prompt_history_cursor {
+                None => {
+                    if !current_draft.trim().is_empty() {
+                        return Ok(false);
+                    }
+                    self.composer.prompt_history_stash = current_draft;
+                    self.composer.prompt_history.len() - 1
+                }
+                Some(idx) => idx.saturating_sub(1),
+            };
+            self.composer.prompt_history_cursor = Some(next_idx);
+            let next_text = self.composer.prompt_history[next_idx].clone();
+            self.set_active_draft_prompt(window_id, cx, next_text);
+            cx.flush_reactive()?;
+            Ok(true)
+        } else {
+            let Some(idx) = self.composer.prompt_history_cursor else {
+                return Ok(false);
+            };
+            if idx + 1 < self.composer.prompt_history.len() {
+                let next_idx = idx + 1;
+                self.composer.prompt_history_cursor = Some(next_idx);
+                let next_text = self.composer.prompt_history[next_idx].clone();
+                self.set_active_draft_prompt(window_id, cx, next_text);
+            } else {
+                self.composer.prompt_history_cursor = None;
+                let restored = std::mem::take(&mut self.composer.prompt_history_stash);
+                self.set_active_draft_prompt(window_id, cx, restored);
+            }
+            cx.flush_reactive()?;
+            Ok(true)
+        }
+    }
+}
+
+pub(super) fn persist_clipboard_attachments_blocking(
+    home: &Path,
+    found: ClipboardAttachments,
+) -> (
+    Vec<crate::store::ComposerAttachmentRow>,
+    Option<(&'static str, String)>,
+) {
+    match found {
+        ClipboardAttachments::Png(png) => match persist_clipboard_image(home, &png) {
+            Ok(row) => {
+                let toast = pasted_image_toast(&row);
+                (vec![row], Some(("success", toast)))
+            }
+            Err(err) => (Vec::new(), Some(("warning", err))),
+        },
+        ClipboardAttachments::Files(paths) => {
+            let mut rows = Vec::new();
+            let mut last_error: Option<String> = None;
+            for path in paths {
+                match persist_file_attachment(home, &path) {
+                    Ok(row) => rows.push(row),
+                    Err(err) => last_error = Some(err),
+                }
+            }
+            let toast = if !rows.is_empty() {
+                let added = rows.len();
+                Some((
+                    "success",
+                    if added == 1 {
+                        String::from("已添加 1 个附件")
+                    } else {
+                        format!("已添加 {added} 个附件")
+                    },
+                ))
+            } else {
+                last_error.map(|err| ("warning", err))
+            };
+            (rows, toast)
+        }
+    }
+}

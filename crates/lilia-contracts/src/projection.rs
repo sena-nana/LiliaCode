@@ -223,6 +223,434 @@ pub struct TimelineProjectionEvent {
     pub projected: bool,
 }
 
+/// Classified semantic kind for timeline process steps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineStepKind {
+    Thinking,
+    Run,
+    Read,
+    Edit,
+    Search,
+    Web,
+    Agent,
+    Plan,
+    Todo,
+    Ask,
+    Tool,
+    FileChange,
+    Context,
+    Usage,
+    Status,
+    Error,
+    #[default]
+    Note,
+}
+
+impl TimelineStepKind {
+    pub fn classify(kind: &str, tool: Option<&str>, status: &str) -> Self {
+        let step = match kind {
+            "reasoning" | "thinking" => Self::Thinking,
+            "command" | "terminal" => Self::Run,
+            "subagent" => Self::Agent,
+            "plan" => Self::Plan,
+            "todo_list" | "todo" => Self::Todo,
+            "file_change" => Self::FileChange,
+            "coding" => tool.map(Self::from_tool).unwrap_or(Self::Edit),
+            "workspace" | "context" | "icl" | "memory" | "rules" | "skills" => Self::Context,
+            "browser" | "web" | "web_search" | "web_fetch" => Self::Web,
+            "usage" => Self::Usage,
+            "turn_state" | "cancelled" | "status" => Self::Status,
+            "question" | "ask_user" | "interaction" | "approval" => Self::Ask,
+            "tool" | "tool_call" | "tool_result" | "ptc" | "creator" => {
+                tool.map(Self::from_tool).unwrap_or(Self::Tool)
+            }
+            "error" | "failed" => Self::Error,
+            _ => Self::Note,
+        };
+        if normalize_timeline_status(status) == "error" && step == Self::Note {
+            Self::Error
+        } else {
+            step
+        }
+    }
+
+    pub fn from_tool(name: &str) -> Self {
+        let lower = name.to_ascii_lowercase();
+        let words: Vec<&str> = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        let has = |needles: &[&str]| {
+            words
+                .iter()
+                .any(|word| needles.iter().any(|needle| word.starts_with(needle)))
+        };
+        if has(&["delegate", "subagent", "agent"]) {
+            Self::Agent
+        } else if has(&["todo"]) {
+            Self::Todo
+        } else if has(&["plan"]) {
+            Self::Plan
+        } else if has(&["ask", "question", "elicit", "approval", "interaction"]) {
+            Self::Ask
+        } else if has(&["context", "memory", "skill", "rule"]) {
+            Self::Context
+        } else if has(&["fetch", "web", "browser", "url", "http"]) {
+            Self::Web
+        } else if has(&["edit", "write", "patch", "replace", "create", "apply"]) {
+            Self::Edit
+        } else if has(&["grep", "glob", "search", "find", "list", "ls"]) {
+            Self::Search
+        } else if has(&["read", "view", "open", "cat"]) {
+            Self::Read
+        } else if has(&["bash", "shell", "exec", "command", "run", "terminal"]) {
+            Self::Run
+        } else {
+            Self::Tool
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Thinking => "思考",
+            Self::Run => "运行",
+            Self::Read => "读取",
+            Self::Edit => "修改",
+            Self::Search => "搜索",
+            Self::Web => "抓取网页",
+            Self::Agent => "调用子代理",
+            Self::Plan => "制定计划",
+            Self::Todo => "更新待办",
+            Self::Ask => "提问",
+            Self::Tool => "调用工具",
+            Self::FileChange => "修改文件",
+            Self::Context => "上下文",
+            Self::Usage => "用量",
+            Self::Status => "执行状态",
+            Self::Error => "发生错误",
+            Self::Note => "事件",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Thinking => "thinking",
+            Self::Run => "run",
+            Self::Read => "read",
+            Self::Edit => "edit",
+            Self::Search => "search",
+            Self::Web => "web",
+            Self::Agent => "agent",
+            Self::Plan => "plan",
+            Self::Todo => "todo",
+            Self::Ask => "ask",
+            Self::Tool => "tool",
+            Self::FileChange => "file_change",
+            Self::Context => "context",
+            Self::Usage => "usage",
+            Self::Status => "status",
+            Self::Error => "error",
+            Self::Note => "note",
+        }
+    }
+
+    pub fn from_key(value: &str) -> Self {
+        match value {
+            "thinking" => Self::Thinking,
+            "run" => Self::Run,
+            "read" => Self::Read,
+            "edit" => Self::Edit,
+            "search" => Self::Search,
+            "web" => Self::Web,
+            "agent" => Self::Agent,
+            "plan" => Self::Plan,
+            "todo" => Self::Todo,
+            "ask" => Self::Ask,
+            "tool" => Self::Tool,
+            "file_change" => Self::FileChange,
+            "context" => Self::Context,
+            "usage" => Self::Usage,
+            "status" => Self::Status,
+            "error" => Self::Error,
+            _ => Self::Note,
+        }
+    }
+
+    /// Maps this step kind onto `timeline-contract.json` event/tool window kind keys.
+    pub fn contract_kind(self) -> &'static str {
+        match self {
+            Self::Thinking => "thinking",
+            Self::Run => "command",
+            Self::Read => "file_read",
+            Self::Edit | Self::FileChange => "file_change",
+            Self::Search => "search",
+            Self::Web => "web_fetch",
+            Self::Agent => "subagent",
+            Self::Plan => "plan",
+            Self::Todo => "todo_list",
+            Self::Ask => "ask_user",
+            Self::Tool => "tool",
+            Self::Context => "context",
+            Self::Usage => "usage",
+            Self::Status => "status",
+            Self::Error => "error",
+            Self::Note => "note",
+        }
+    }
+
+    /// Process steps fold into a group when consecutive; `Error` and `Ask` stay standalone.
+    pub fn is_process(self) -> bool {
+        !matches!(self, Self::Error | Self::Ask)
+    }
+}
+
+/// High-level timeline entry role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TimelineRole {
+    User,
+    Reply,
+    Step(TimelineStepKind),
+    Group,
+}
+
+impl TimelineRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Reply => "reply",
+            Self::Step(_) => "step",
+            Self::Group => "group",
+        }
+    }
+
+    pub fn step_kind(self) -> Option<TimelineStepKind> {
+        match self {
+            Self::Step(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
+    pub fn from_parts(role_kind: &str, step_kind: &str) -> Self {
+        match role_kind {
+            "user" => Self::User,
+            "reply" => Self::Reply,
+            "group" => Self::Group,
+            _ => Self::Step(TimelineStepKind::from_key(step_kind)),
+        }
+    }
+
+    pub fn is_step(self) -> bool {
+        matches!(self, Self::Step(_) | Self::Group)
+    }
+
+    pub fn is_user(self) -> bool {
+        matches!(self, Self::User)
+    }
+
+    pub fn is_reply(self) -> bool {
+        matches!(self, Self::Reply)
+    }
+}
+
+/// Execution/display tone of a timeline entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineTone {
+    #[default]
+    Settled,
+    Running,
+    Waiting,
+    Failed,
+}
+
+impl TimelineTone {
+    pub fn from_status(status: &str) -> Self {
+        match status {
+            "running" | "started" | "in_progress" | "streaming" | "starting" => Self::Running,
+            "pending" | "requires_action" | "waiting" | "waiting_approval" | "queued" => {
+                Self::Waiting
+            }
+            "failed" | "error" | "cancelled" | "interrupted" => Self::Failed,
+            _ => Self::Settled,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Settled => "settled",
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_key(value: &str) -> Self {
+        match value {
+            "running" => Self::Running,
+            "waiting" => Self::Waiting,
+            "failed" => Self::Failed,
+            _ => Self::Settled,
+        }
+    }
+}
+
+/// Recalled memory metadata attached to a timeline reply.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineRecalledMemory {
+    pub scope: String,
+    pub title: String,
+}
+
+/// Strongly typed display payload embedded in [`TimelineProjectionEvent::payload`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelineDisplayPayload {
+    pub role: TimelineRole,
+    pub tone: TimelineTone,
+    pub detail: String,
+    pub markdown: String,
+    pub can_expand: bool,
+    pub can_retry: bool,
+    pub can_copy: bool,
+    pub can_branch: bool,
+    pub key_node: bool,
+    pub user_turn_index: Option<usize>,
+    pub recalled_memories: Vec<TimelineRecalledMemory>,
+}
+
+impl TimelineDisplayPayload {
+    /// Serializes display fields into the canonical camelCase JSON payload object.
+    pub fn to_json_object(&self) -> Map<String, JsonValue> {
+        let mut payload = Map::new();
+        payload.insert(
+            String::from("role"),
+            JsonValue::String(self.role.as_str().to_owned()),
+        );
+        if let Some(step_kind) = self.role.step_kind() {
+            payload.insert(
+                String::from("stepKind"),
+                JsonValue::String(step_kind.as_str().to_owned()),
+            );
+        }
+        payload.insert(
+            String::from("tone"),
+            JsonValue::String(self.tone.as_str().to_owned()),
+        );
+        if !self.detail.is_empty() || self.role.is_step() {
+            payload.insert(
+                String::from("detail"),
+                JsonValue::String(self.detail.clone()),
+            );
+        }
+        payload.insert(
+            String::from("markdown"),
+            JsonValue::String(self.markdown.clone()),
+        );
+        payload.insert(String::from("canExpand"), JsonValue::Bool(self.can_expand));
+        payload.insert(String::from("canRetry"), JsonValue::Bool(self.can_retry));
+        payload.insert(String::from("canCopy"), JsonValue::Bool(self.can_copy));
+        payload.insert(String::from("canBranch"), JsonValue::Bool(self.can_branch));
+        payload.insert(String::from("keyNode"), JsonValue::Bool(self.key_node));
+        if let Some(turn_idx) = self.user_turn_index {
+            payload.insert(String::from("userTurnIndex"), JsonValue::from(turn_idx));
+        }
+        if !self.recalled_memories.is_empty() {
+            payload.insert(
+                String::from("recalledMemories"),
+                serde_json::to_value(&self.recalled_memories)
+                    .unwrap_or(JsonValue::Array(Vec::new())),
+            );
+        }
+        payload
+    }
+
+    pub fn to_json_value(&self) -> JsonValue {
+        JsonValue::Object(self.to_json_object())
+    }
+
+    /// Parses strongly typed display payload from a [`TimelineProjectionEvent`],
+    /// preserving legacy fallback derivation rules when optional keys are absent.
+    pub fn from_projection_event(event: &TimelineProjectionEvent) -> Self {
+        let payload = event.payload.as_object();
+        let payload_str = |key: &str| {
+            payload
+                .and_then(|map| map.get(key))
+                .and_then(|val| val.as_str())
+        };
+        let payload_bool = |key: &str| {
+            payload
+                .and_then(|map| map.get(key))
+                .and_then(|val| val.as_bool())
+        };
+        let role_kind = payload_str("role").unwrap_or(match event.kind.as_str() {
+            "user_message" => "user",
+            "assistant_message" => "reply",
+            _ => "step",
+        });
+        let step_kind = payload_str("stepKind").unwrap_or("");
+        let role = TimelineRole::from_parts(role_kind, step_kind);
+        let tone = payload_str("tone")
+            .map(TimelineTone::from_key)
+            .unwrap_or_else(|| TimelineTone::from_status(&event.status));
+        let detail = payload_str("detail")
+            .map(str::to_owned)
+            .unwrap_or_else(|| event.summary.clone().unwrap_or_default());
+        let markdown = payload_str("markdown").unwrap_or("").to_owned();
+        let has_body = !markdown.trim().is_empty();
+        let can_expand = payload_bool("canExpand").unwrap_or(false);
+        let is_error_step = role == TimelineRole::Step(TimelineStepKind::Error);
+        let is_user_row = role.is_user();
+        let can_retry =
+            (!is_user_row && payload_bool("canRetry").unwrap_or(false)) || is_error_step;
+        let can_copy = payload_bool("canCopy").unwrap_or(has_body);
+        let can_branch = payload_bool("canBranch").unwrap_or(false);
+        let key_node = payload_bool("keyNode")
+            .unwrap_or(matches!(role, TimelineRole::User | TimelineRole::Reply));
+        let user_turn_index = payload
+            .and_then(|map| map.get("userTurnIndex"))
+            .and_then(|val| val.as_u64())
+            .map(|idx| idx as usize);
+        let recalled_memories = payload
+            .and_then(|map| map.get("recalledMemories"))
+            .and_then(|val| val.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let obj = item.as_object()?;
+                        let title = obj.get("title")?.as_str()?.trim().to_owned();
+                        if title.is_empty() {
+                            return None;
+                        }
+                        let scope = obj
+                            .get("scope")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("global")
+                            .trim()
+                            .to_owned();
+                        Some(TimelineRecalledMemory { scope, title })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Self {
+            role,
+            tone,
+            detail,
+            markdown,
+            can_expand,
+            can_retry,
+            can_copy,
+            can_branch,
+            key_node,
+            user_turn_index,
+            recalled_memories,
+        }
+    }
+}
+
 /// Stable keyset cursor for task timeline pagination.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

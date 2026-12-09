@@ -5,189 +5,13 @@ use lilia_contracts::{
     sanitize_timeline_payload, timeline_action_kind_for_event, timeline_contract,
     truncate_timeline_text,
 };
+pub use lilia_contracts::{
+    TimelineDisplayPayload, TimelineRecalledMemory, TimelineRole, TimelineStepKind, TimelineTone,
+};
 use mutsuki_agent_contracts::{AgentMessage, AgentRole};
-use serde_json::{Map, Value as JsonValue, json};
+use serde_json::{Value as JsonValue, json};
 
 use crate::trajectory::LiliaTrajectoryView;
-
-/// Classified semantic kind for timeline process steps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TimelineStepKind {
-    Thinking,
-    Run,
-    Read,
-    Edit,
-    Search,
-    Web,
-    Agent,
-    Plan,
-    Todo,
-    Ask,
-    Tool,
-    FileChange,
-    Context,
-    Usage,
-    Status,
-    Error,
-    Note,
-}
-
-impl TimelineStepKind {
-    pub fn classify(kind: &str, tool: Option<&str>, status: &str) -> Self {
-        let step = match kind {
-            "reasoning" | "thinking" => Self::Thinking,
-            "command" | "terminal" => Self::Run,
-            "subagent" => Self::Agent,
-            "plan" => Self::Plan,
-            "todo_list" | "todo" => Self::Todo,
-            "file_change" => Self::FileChange,
-            "coding" => tool.map(Self::from_tool).unwrap_or(Self::Edit),
-            "workspace" | "context" | "icl" | "memory" | "rules" | "skills" => Self::Context,
-            "browser" | "web" | "web_search" | "web_fetch" => Self::Web,
-            "usage" => Self::Usage,
-            "turn_state" | "cancelled" | "status" => Self::Status,
-            "question" | "ask_user" | "interaction" | "approval" => Self::Ask,
-            "tool" | "tool_call" | "tool_result" | "ptc" | "creator" => {
-                tool.map(Self::from_tool).unwrap_or(Self::Tool)
-            }
-            "error" | "failed" => Self::Error,
-            _ => Self::Note,
-        };
-        if normalize_timeline_status(status) == "error" && step == Self::Note {
-            Self::Error
-        } else {
-            step
-        }
-    }
-
-    pub fn from_tool(name: &str) -> Self {
-        let lower = name.to_ascii_lowercase();
-        let words: Vec<&str> = lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .collect();
-        let has = |needles: &[&str]| {
-            words
-                .iter()
-                .any(|word| needles.iter().any(|needle| word.starts_with(needle)))
-        };
-        if has(&["delegate", "subagent", "agent"]) {
-            Self::Agent
-        } else if has(&["todo"]) {
-            Self::Todo
-        } else if has(&["plan"]) {
-            Self::Plan
-        } else if has(&["ask", "question", "elicit", "approval", "interaction"]) {
-            Self::Ask
-        } else if has(&["context", "memory", "skill", "rule"]) {
-            Self::Context
-        } else if has(&["fetch", "web", "browser", "url", "http"]) {
-            Self::Web
-        } else if has(&["edit", "write", "patch", "replace", "create", "apply"]) {
-            Self::Edit
-        } else if has(&["grep", "glob", "search", "find", "list", "ls"]) {
-            Self::Search
-        } else if has(&["read", "view", "open", "cat"]) {
-            Self::Read
-        } else if has(&["bash", "shell", "exec", "command", "run", "terminal"]) {
-            Self::Run
-        } else {
-            Self::Tool
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Thinking => "思考",
-            Self::Run => "运行",
-            Self::Read => "读取",
-            Self::Edit => "修改",
-            Self::Search => "搜索",
-            Self::Web => "抓取网页",
-            Self::Agent => "调用子代理",
-            Self::Plan => "制定计划",
-            Self::Todo => "更新待办",
-            Self::Ask => "提问",
-            Self::Tool => "调用工具",
-            Self::FileChange => "修改文件",
-            Self::Context => "上下文",
-            Self::Usage => "用量",
-            Self::Status => "执行状态",
-            Self::Error => "发生错误",
-            Self::Note => "事件",
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Thinking => "thinking",
-            Self::Run => "run",
-            Self::Read => "read",
-            Self::Edit => "edit",
-            Self::Search => "search",
-            Self::Web => "web",
-            Self::Agent => "agent",
-            Self::Plan => "plan",
-            Self::Todo => "todo",
-            Self::Ask => "ask",
-            Self::Tool => "tool",
-            Self::FileChange => "file_change",
-            Self::Context => "context",
-            Self::Usage => "usage",
-            Self::Status => "status",
-            Self::Error => "error",
-            Self::Note => "note",
-        }
-    }
-
-    pub fn from_key(value: &str) -> Self {
-        match value {
-            "thinking" => Self::Thinking,
-            "run" => Self::Run,
-            "read" => Self::Read,
-            "edit" => Self::Edit,
-            "search" => Self::Search,
-            "web" => Self::Web,
-            "agent" => Self::Agent,
-            "plan" => Self::Plan,
-            "todo" => Self::Todo,
-            "ask" => Self::Ask,
-            "tool" => Self::Tool,
-            "file_change" => Self::FileChange,
-            "context" => Self::Context,
-            "usage" => Self::Usage,
-            "status" => Self::Status,
-            "error" => Self::Error,
-            _ => Self::Note,
-        }
-    }
-
-    /// Maps this step kind onto `timeline-contract.json` event/tool window kind keys.
-    pub fn contract_kind(self) -> &'static str {
-        match self {
-            Self::Thinking => "thinking",
-            Self::Run => "command",
-            Self::Read => "file_read",
-            Self::Edit | Self::FileChange => "file_change",
-            Self::Search => "search",
-            Self::Web => "web_fetch",
-            Self::Agent => "subagent",
-            Self::Plan => "plan",
-            Self::Todo => "todo_list",
-            Self::Ask => "ask_user",
-            Self::Tool => "tool",
-            Self::Context => "context",
-            Self::Usage => "usage",
-            Self::Status => "status",
-            Self::Error => "error",
-            Self::Note => "note",
-        }
-    }
-
-    pub fn is_process(self) -> bool {
-        !matches!(self, Self::Error | Self::Ask)
-    }
-}
 
 struct TrajItemView<'a> {
     sequence: Option<u64>,
@@ -506,15 +330,19 @@ fn build_user_projection(
     let has_text = !content.trim().is_empty();
     let summary_text = single_line_summary(content, limits.summary);
     let markdown = truncate_timeline_text(content, limits.plan_text);
-    let mut payload = Map::new();
-    payload.insert(String::from("role"), json!("user"));
-    payload.insert(String::from("tone"), json!("settled"));
-    payload.insert(String::from("markdown"), json!(markdown));
-    payload.insert(String::from("canExpand"), json!(false));
-    payload.insert(String::from("canRetry"), json!(has_text));
-    payload.insert(String::from("canCopy"), json!(has_text));
-    payload.insert(String::from("canBranch"), json!(false));
-    payload.insert(String::from("keyNode"), json!(true));
+    let payload = TimelineDisplayPayload {
+        role: TimelineRole::User,
+        tone: TimelineTone::Settled,
+        detail: String::new(),
+        markdown,
+        can_expand: false,
+        can_retry: has_text,
+        can_copy: has_text,
+        can_branch: false,
+        key_node: true,
+        user_turn_index: None,
+        recalled_memories: Vec::new(),
+    };
 
     TimelineProjectionEvent {
         id: ProjectionEventId::new(id),
@@ -526,7 +354,7 @@ fn build_user_projection(
         status: normalize_timeline_status("completed"),
         title: truncate_timeline_text("我", limits.title),
         summary: (!summary_text.is_empty()).then_some(summary_text),
-        payload: sanitize_timeline_payload(JsonValue::Object(payload)),
+        payload: sanitize_timeline_payload(payload.to_json_value()),
         projected,
     }
 }
@@ -557,18 +385,25 @@ fn build_reply_projection(args: ReplyProjectionArgs<'_>) -> TimelineProjectionEv
     let has_text = !content.trim().is_empty();
     let summary_text = single_line_summary(content, limits.summary);
     let markdown = truncate_timeline_text(content, limits.plan_text);
-    let mut payload = Map::new();
-    payload.insert(String::from("role"), json!("reply"));
-    payload.insert(String::from("tone"), json!("settled"));
-    payload.insert(String::from("markdown"), json!(markdown));
-    payload.insert(String::from("canExpand"), json!(false));
-    payload.insert(String::from("canRetry"), json!(false));
-    payload.insert(String::from("canCopy"), json!(has_text));
-    payload.insert(String::from("canBranch"), json!(false));
-    payload.insert(String::from("keyNode"), json!(true));
-    if !recalled_memories.is_empty() {
-        payload.insert(String::from("recalledMemories"), json!(recalled_memories));
-    }
+    let payload = TimelineDisplayPayload {
+        role: TimelineRole::Reply,
+        tone: TimelineTone::Settled,
+        detail: String::new(),
+        markdown,
+        can_expand: false,
+        can_retry: false,
+        can_copy: has_text,
+        can_branch: false,
+        key_node: true,
+        user_turn_index: None,
+        recalled_memories: recalled_memories
+            .iter()
+            .map(|mem| TimelineRecalledMemory {
+                scope: mem.scope.clone(),
+                title: mem.title.clone(),
+            })
+            .collect(),
+    };
 
     TimelineProjectionEvent {
         id: ProjectionEventId::new(id),
@@ -580,7 +415,7 @@ fn build_reply_projection(args: ReplyProjectionArgs<'_>) -> TimelineProjectionEv
         status: normalize_timeline_status("completed"),
         title: truncate_timeline_text("LiliaCode", limits.title),
         summary: (!summary_text.is_empty()).then_some(summary_text),
-        payload: sanitize_timeline_payload(JsonValue::Object(payload)),
+        payload: sanitize_timeline_payload(payload.to_json_value()),
         projected,
     }
 }
@@ -608,17 +443,20 @@ fn build_step_projection(args: StepProjectionArgs<'_>) -> TimelineProjectionEven
     let has_body = !args.markdown.trim().is_empty();
     let can_expand = has_body && args.kind != TimelineStepKind::Error;
 
-    let mut payload = Map::new();
-    payload.insert(String::from("role"), json!("step"));
-    payload.insert(String::from("stepKind"), json!(args.kind.as_str()));
-    payload.insert(String::from("tone"), json!(args.tone));
-    payload.insert(String::from("detail"), json!(args.detail));
-    payload.insert(String::from("markdown"), json!(args.markdown));
-    payload.insert(String::from("canExpand"), json!(can_expand));
-    payload.insert(String::from("canRetry"), json!(false));
-    payload.insert(String::from("canCopy"), json!(has_body));
-    payload.insert(String::from("canBranch"), json!(false));
-    payload.insert(String::from("keyNode"), json!(false));
+    let display = TimelineDisplayPayload {
+        role: TimelineRole::Step(args.kind),
+        tone: TimelineTone::from_key(args.tone),
+        detail: args.detail.clone(),
+        markdown: args.markdown,
+        can_expand,
+        can_retry: false,
+        can_copy: has_body,
+        can_branch: false,
+        key_node: false,
+        user_turn_index: None,
+        recalled_memories: Vec::new(),
+    };
+    let mut payload = display.to_json_object();
     if let Some(tool) = args.tool_name {
         payload.insert(String::from("toolName"), json!(tool));
     }
@@ -788,7 +626,8 @@ fn project_process_group(
                 markdown.push_str("\n\n");
                 markdown.push_str(citations_md);
             }
-            markdown = truncate_timeline_text(&markdown, timeline_contract().display_text_limits.detail);
+            markdown =
+                truncate_timeline_text(&markdown, timeline_contract().display_text_limits.detail);
         }
         out.push(build_step_projection(StepProjectionArgs {
             id,
@@ -1015,7 +854,10 @@ fn collect_tool_citations_by_call(messages: &[AgentMessage]) -> HashMap<String, 
             lines.push(format!("- [{title}]({url}){snippet}"));
         }
         if !lines.is_empty() {
-            map.insert(call_id.to_owned(), format!("引用来源：\n{}", lines.join("\n")));
+            map.insert(
+                call_id.to_owned(),
+                format!("引用来源：\n{}", lines.join("\n")),
+            );
         }
     }
     map

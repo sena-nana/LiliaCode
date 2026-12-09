@@ -17,10 +17,10 @@ use nana_ui::theme::{SpacingRole, SpacingStep};
 use crate::messages::{PendingConfirmAction, SettingsMsg, ShellMsg};
 use crate::panels::surface_item_card;
 use crate::store::{
-    ConversationStoreStoreFields, CustomProfileRowStoreFields, DetectedEnvProviderRowStoreFields,
-    PermissionRuleRowStoreFields, ProviderProfileRowStoreFields, ProviderTestStatus,
-    SettingsEditor, SettingsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
-    mode_label_zh,
+    ComposerStoreStoreFields, ConversationStoreStoreFields, CustomProfileRowStoreFields,
+    DetectedEnvProviderRowStoreFields, PermissionRuleRowStoreFields, ProviderProfileRowStoreFields,
+    ProviderTestStatus, SettingsEditor, SettingsStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, mode_label_zh,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
@@ -964,10 +964,13 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                 )
                 .children((
                     reactive_tag(move || {
-                        format!("{}模式", mode_label_zh(&conv.active_mode().get()))
+                        format!(
+                            "{}模式",
+                            mode_label_zh(&conv.composer().active_mode().get())
+                        )
                     }),
                     when(
-                        move || !conv.active_profile_name().get().is_empty(),
+                        move || !conv.composer().active_profile_name().get().is_empty(),
                         move || {
                             widget(
                                 Stack::row(0.0)
@@ -978,7 +981,7 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                                 status_badge(move || {
                                     Arc::<str>::from(format!(
                                         "已启用配置：{}",
-                                        conv.active_profile_name().get()
+                                        conv.composer().active_profile_name().get()
                                     ))
                                 })
                                 .tone(StatusTone::Success)
@@ -1008,13 +1011,14 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
             SettingsEditor::Profile,
         ),
         settings_empty_action_card(
-            move || conv.custom_profiles().is_empty(),
+            move || conv.composer().custom_profiles().is_empty(),
             "暂无自定义配置",
             "可创建带专属模型与系统指令的工作模式配置。",
             "新增自定义配置",
             SettingsEditor::Profile,
         ),
-        conv.custom_profiles()
+        conv.composer()
+            .custom_profiles()
             .keyed(|row| row.name.clone())
             .each(move |row| {
                 let name_val = row.name().get_untracked();

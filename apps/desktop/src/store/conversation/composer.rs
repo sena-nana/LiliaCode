@@ -1,0 +1,128 @@
+use std::collections::BTreeMap;
+
+use lilia_contracts::{ChatAttachment, ChatAttachmentKind};
+use lilia_harness::{LiliaMode, PreparedChatAttachment};
+use nana_ui::runtime::view::Store;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct CustomProfileRow {
+    pub name: String,
+    pub base_mode: String,
+    pub model_id: String,
+    pub instruction_preview: String,
+    pub is_active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Store)]
+pub struct ComposerAttachmentRow {
+    pub id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub stored_path: String,
+    pub size_bytes: u64,
+    pub is_image: bool,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+impl ComposerAttachmentRow {
+    pub fn from_prepared(prepared: &PreparedChatAttachment) -> Self {
+        let att = &prepared.attachment;
+        Self {
+            id: att.id.clone(),
+            filename: att.name.clone(),
+            mime_type: prepared.mime_type().to_owned(),
+            stored_path: att.path.clone(),
+            size_bytes: prepared.size_bytes(),
+            is_image: prepared.is_image(),
+            width: prepared.width,
+            height: prepared.height,
+        }
+    }
+
+    pub fn to_chat_attachment(&self) -> ChatAttachment {
+        ChatAttachment {
+            id: self.id.clone(),
+            name: self.filename.clone(),
+            path: self.stored_path.clone(),
+            kind: ChatAttachmentKind::File,
+            size: Some(self.size_bytes),
+            exists: true,
+            mime: Some(self.mime_type.clone()),
+            directory: None,
+        }
+    }
+
+    pub fn to_prepared(&self) -> PreparedChatAttachment {
+        PreparedChatAttachment {
+            attachment: self.to_chat_attachment(),
+            width: self.width,
+            height: self.height,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Store)]
+pub struct QueuedPromptItem {
+    pub id: String,
+    pub prompt: String,
+    pub attachments: Vec<ComposerAttachmentRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct ComposerSkillRow {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct ComposerStore {
+    pub active_mode: String,
+    pub active_profile_name: String,
+    pub custom_profiles: Vec<CustomProfileRow>,
+    pub draft_prompt: String,
+    pub composer_attachments: Vec<ComposerAttachmentRow>,
+    pub composer_attachment_slots: BTreeMap<String, (String, u32, u32)>,
+    pub queued_prompts: Vec<QueuedPromptItem>,
+    pub file_drag_hovering: bool,
+    pub discovered_skills: Vec<ComposerSkillRow>,
+    pub plan_mode_enabled: bool,
+    pub editing_user_turn_index: Option<usize>,
+    pub permission_mode: String,
+    pub task_provider_override: Option<String>,
+    pub task_model_override: Option<String>,
+    pub task_reasoning_effort: String,
+    pub task_temperature_override: Option<String>,
+    pub task_max_output_tokens_override: Option<u32>,
+    pub task_thinking_budget_override: Option<u64>,
+    pub provider_models: BTreeMap<String, Vec<String>>,
+}
+
+impl ComposerStore {
+    pub fn initial(mode: LiliaMode) -> Self {
+        Self {
+            active_mode: mode.as_str().to_owned(),
+            active_profile_name: String::new(),
+            custom_profiles: Vec::new(),
+            draft_prompt: String::new(),
+            composer_attachments: Vec::new(),
+            composer_attachment_slots: BTreeMap::new(),
+            queued_prompts: Vec::new(),
+            file_drag_hovering: false,
+            discovered_skills: Vec::new(),
+            plan_mode_enabled: false,
+            editing_user_turn_index: None,
+            permission_mode: String::from("ask"),
+            task_provider_override: None,
+            task_model_override: None,
+            task_reasoning_effort: String::from("auto"),
+            task_temperature_override: None,
+            task_max_output_tokens_override: None,
+            task_thinking_budget_override: None,
+            provider_models: BTreeMap::new(),
+        }
+    }
+}

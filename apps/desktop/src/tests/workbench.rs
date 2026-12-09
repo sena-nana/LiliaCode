@@ -9,8 +9,11 @@ use nana_ui_platform::WindowId;
 use crate::actions::{ACTION_MODE_CODE, ACTION_NEW_TASK, build_action_registry};
 use crate::app::LiliaDesktopApp;
 use crate::store::{
-    ConversationStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
-    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    BrowserStoreStoreFields, ComposerStoreStoreFields, ConversationOverlaysStoreStoreFields,
+    ConversationStoreStoreFields, FilesStoreStoreFields, GitStoreStoreFields,
+    InteractionsStoreStoreFields, LiveStreamStoreStoreFields, SettingsStoreStoreFields,
+    ShellStoreStoreFields, SubagentsStoreStoreFields, TerminalStoreStoreFields,
+    TimelineStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
 };
 use crate::view::mount_workbench_view;
 
@@ -33,17 +36,22 @@ fn reactive_workbench_mounts_and_updates_store_cleanly() {
     document.flush(viewport, &mut shaper).expect("layout flush");
 
     assert_eq!(
-        store.conversation().active_mode().get_untracked(),
+        store
+            .conversation()
+            .composer()
+            .active_mode()
+            .get_untracked(),
         "standard"
     );
     assert_eq!(store.shell().projects().len(), 0);
     assert_eq!(store.shell().tasks().len(), 0);
-    assert_eq!(store.conversation().timeline_entries().len(), 0);
-    assert_eq!(store.conversation().approvals().len(), 0);
-    assert_eq!(store.tools().trajectory().len(), 0);
+    assert_eq!(store.conversation().timeline().timeline_entries().len(), 0);
+    assert_eq!(store.conversation().interactions().approvals().len(), 0);
+    assert_eq!(store.tools().subagents().trajectory().len(), 0);
     assert_eq!(
         store
             .conversation()
+            .interactions()
             .pending_approval_count()
             .get_untracked(),
         0
@@ -56,10 +64,21 @@ fn reactive_workbench_mounts_and_updates_store_cleanly() {
     assert!(registry.is_available(&ActionId::new(ACTION_MODE_CODE), &ctx));
     assert!(registry.is_available(&ActionId::new(ACTION_NEW_TASK), &ctx));
 
-    store.conversation().active_mode().set(String::from("code"));
+    store
+        .conversation()
+        .composer()
+        .active_mode()
+        .set(String::from("code"));
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
-    assert_eq!(store.conversation().active_mode().get_untracked(), "code");
+    assert_eq!(
+        store
+            .conversation()
+            .composer()
+            .active_mode()
+            .get_untracked(),
+        "code"
+    );
 }
 
 #[test]
@@ -139,6 +158,7 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
             session
                 .store
                 .conversation()
+                .interactions()
                 .pending_approval_count()
                 .get_untracked(),
             0
@@ -159,6 +179,7 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
             .expect("session")
             .store
             .conversation()
+            .composer()
             .active_mode()
             .get_untracked(),
         "code"
@@ -241,11 +262,12 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
             session
                 .store
                 .conversation()
+                .interactions()
                 .pending_approval_count()
                 .get_untracked(),
             0
         );
-        assert_eq!(session.store.tools().trajectory().len(), 0);
+        assert_eq!(session.store.tools().subagents().trajectory().len(), 0);
     }
 
     let empty_project = reopened_app
@@ -272,7 +294,7 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
             empty_project.id.as_str()
         );
         assert_eq!(session.store.shell().active_task_id().get_untracked(), "");
-        assert_eq!(session.store.tools().trajectory().len(), 0);
+        assert_eq!(session.store.tools().subagents().trajectory().len(), 0);
     }
 }
 
@@ -302,6 +324,7 @@ fn prompt_submission_with_missing_provider_fails_cleanly_without_corrupting_time
         session
             .store
             .conversation()
+            .composer()
             .draft_prompt()
             .set(String::from("Inspect workspace"));
         session.store.shell().active_task_id().get_untracked()
@@ -317,9 +340,22 @@ fn prompt_submission_with_missing_provider_fails_cleanly_without_corrupting_time
     document.flush(viewport, &mut shaper).expect("layout flush");
 
     let session = app.window_session(WindowId::PRIMARY).expect("session");
-    assert_eq!(session.store.conversation().timeline_entries().len(), 0);
     assert_eq!(
-        session.store.conversation().draft_prompt().get_untracked(),
+        session
+            .store
+            .conversation()
+            .timeline()
+            .timeline_entries()
+            .len(),
+        0
+    );
+    assert_eq!(
+        session
+            .store
+            .conversation()
+            .composer()
+            .draft_prompt()
+            .get_untracked(),
         "Inspect workspace"
     );
     assert!(
@@ -355,21 +391,27 @@ fn approval_card_and_cache_telemetry_project_cleanly_into_store() {
         .expect("layout flush");
 
     assert!(store.settings().provider_ready().get_untracked());
-    assert_eq!(store.conversation().timeline_entries().len(), 2);
-    let entries = store.conversation().timeline_entries().get_untracked();
-    assert_eq!(entries[0].role_kind, "user");
-    assert_eq!(entries[1].role_kind, "reply");
+    assert_eq!(store.conversation().timeline().timeline_entries().len(), 2);
+    let entries = store
+        .conversation()
+        .timeline()
+        .timeline_entries()
+        .get_untracked();
+    assert_eq!(entries[0].role, crate::timeline::TimelineRole::User);
+    assert_eq!(entries[1].role, crate::timeline::TimelineRole::Reply);
 
-    assert_eq!(store.conversation().approvals().len(), 1);
+    assert_eq!(store.conversation().interactions().approvals().len(), 1);
     assert_eq!(
         store
             .conversation()
+            .interactions()
             .pending_approval_count()
             .get_untracked(),
         1
     );
     let approval = store
         .conversation()
+        .interactions()
         .approvals()
         .get_untracked()
         .pop()
@@ -442,10 +484,10 @@ fn desktop_tabs_refresh_diff_against_real_git_repo() {
             session.store.shell().active_project_id().get_untracked(),
             project.id.as_str()
         );
-        assert!(session.store.tools().git_is_repo().get_untracked());
-        assert_eq!(session.store.tools().diff_files().len(), 1);
+        assert!(session.store.tools().git().git_is_repo().get_untracked());
+        assert_eq!(session.store.tools().git().diff_files().len(), 1);
         assert_eq!(
-            session.store.tools().diff_files().get_untracked()[0].path,
+            session.store.tools().git().diff_files().get_untracked()[0].path,
             "lib.rs"
         );
     }
@@ -477,7 +519,7 @@ fn desktop_tabs_refresh_diff_against_real_git_repo() {
     document.flush(viewport, &mut shaper).expect("layout flush");
 
     let session = app.window_session(WindowId::PRIMARY).expect("session");
-    let files = session.store.tools().diff_files().get_untracked();
+    let files = session.store.tools().git().diff_files().get_untracked();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, "lib.rs");
     assert!(
@@ -491,6 +533,7 @@ fn desktop_tabs_refresh_diff_against_real_git_repo() {
         session
             .store
             .tools()
+            .git()
             .git_entries()
             .get_untracked()
             .iter()
@@ -1013,11 +1056,23 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
             crate::store::WorkbenchTab::Browser
         );
         assert_eq!(
-            session.store.tools().browser_available().get_untracked(),
+            session
+                .store
+                .tools()
+                .browser()
+                .browser_available()
+                .get_untracked(),
             app.harness().browser_available()
         );
-        assert!(session.store.tools().browser_tabs().is_empty());
-        assert!(session.store.tools().browser_host_requests().is_empty());
+        assert!(session.store.tools().browser().browser_tabs().is_empty());
+        assert!(
+            session
+                .store
+                .tools()
+                .browser()
+                .browser_host_requests()
+                .is_empty()
+        );
     }
 
     // Verify BrowserSessionManager fails loudly when unavailable and URL redaction + WebSurfaceRequest helper work.
@@ -1849,6 +1904,7 @@ fn performance_fixture_v2_seeds_and_loads_persisted_events() {
         session
             .store
             .conversation()
+            .timeline()
             .timeline_event_count()
             .get_untracked(),
         event_count
@@ -2054,6 +2110,7 @@ fn desktop_app_handles_timeline_expand_quote_and_copy_messages() {
             .expect("session")
             .store
             .conversation()
+            .timeline()
             .timeline_entries()
             .get_untracked();
         assert_eq!(entries.len(), 3);
@@ -2070,6 +2127,7 @@ fn desktop_app_handles_timeline_expand_quote_and_copy_messages() {
             .expect("session")
             .store
             .conversation()
+            .timeline()
             .timeline_entries()
             .get_untracked();
         assert!(entries[1].expanded);
@@ -2080,7 +2138,12 @@ fn desktop_app_handles_timeline_expand_quote_and_copy_messages() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.conversation().draft_prompt().get_untracked(),
+            session
+                .store
+                .conversation()
+                .composer()
+                .draft_prompt()
+                .get_untracked(),
             "> 已查看 Cargo.toml，配置正常。\n\n"
         );
     }
@@ -2308,11 +2371,13 @@ fn blocking_interaction_disables_composer_send_until_resolved() {
         session
             .store
             .conversation()
+            .composer()
             .draft_prompt()
             .set(String::from("执行任务"));
         session
             .store
             .conversation()
+            .interactions()
             .approvals()
             .set(vec![crate::store::ApprovalRow {
                 session_id: String::from("s1"),
@@ -2341,7 +2406,12 @@ fn blocking_interaction_disables_composer_send_until_resolved() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.conversation().approvals().set(Vec::new());
+        session
+            .store
+            .conversation()
+            .interactions()
+            .approvals()
+            .set(Vec::new());
     }
     document.flush(viewport, &mut shaper).expect("flush clear");
 
@@ -2377,47 +2447,53 @@ fn timeline_inspect_routes_artifact_steps_to_activity_detail() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.conversation().timeline_entries().set(vec![
-            TimelineEntryRow::step(
-                "step-edit",
-                StepKind::Edit,
-                TimelineTone::Settled,
-                "编辑",
-                "apps/desktop/src/view.rs",
-                "",
-                false,
-            ),
-            TimelineEntryRow::step(
-                "step-run",
-                StepKind::Run,
-                TimelineTone::Settled,
-                "运行",
-                "cargo check",
-                "",
-                false,
-            ),
-            TimelineEntryRow::step(
-                "step-agent",
-                StepKind::Agent,
-                TimelineTone::Running,
-                "子代理",
-                "sub-research-1",
-                "",
-                false,
-            ),
-            TimelineEntryRow::step(
-                "step-web",
-                StepKind::Web,
-                TimelineTone::Settled,
-                "浏览器",
-                "https://example.com",
-                "",
-                false,
-            ),
-        ]);
+        session
+            .store
+            .conversation()
+            .timeline()
+            .timeline_entries()
+            .set(vec![
+                TimelineEntryRow::step(
+                    "step-edit",
+                    StepKind::Edit,
+                    TimelineTone::Settled,
+                    "编辑",
+                    "apps/desktop/src/view.rs",
+                    "",
+                    false,
+                ),
+                TimelineEntryRow::step(
+                    "step-run",
+                    StepKind::Run,
+                    TimelineTone::Settled,
+                    "运行",
+                    "cargo check",
+                    "",
+                    false,
+                ),
+                TimelineEntryRow::step(
+                    "step-agent",
+                    StepKind::Agent,
+                    TimelineTone::Running,
+                    "子代理",
+                    "sub-research-1",
+                    "",
+                    false,
+                ),
+                TimelineEntryRow::step(
+                    "step-web",
+                    StepKind::Web,
+                    TimelineTone::Settled,
+                    "浏览器",
+                    "https://example.com",
+                    "",
+                    false,
+                ),
+            ]);
         session
             .store
             .tools()
+            .terminal()
             .terminal_records()
             .set(vec![crate::store::TerminalRecordRow {
                 id: String::from("term-msg-1"),
@@ -2535,7 +2611,7 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
         assert_eq!(session.store.shell().projects().len(), 1);
         let pid = session.store.shell().active_project_id().get_untracked();
         assert!(!pid.is_empty());
-        assert!(session.store.tools().git_is_repo().get_untracked());
+        assert!(session.store.tools().git().git_is_repo().get_untracked());
         assert!(session.store.shell().toast_visible().get_untracked());
         assert_eq!(
             session.store.shell().toast_tone().get_untracked(),
@@ -2544,6 +2620,7 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
         let file_paths: Vec<String> = session
             .store
             .tools()
+            .files()
             .workspace_files()
             .get_untracked()
             .into_iter()
@@ -2836,6 +2913,7 @@ fn whole_app_workspace_files_explorer_and_diff_split_toggle() {
         let paths: Vec<String> = session
             .store
             .tools()
+            .files()
             .workspace_files()
             .get_untracked()
             .into_iter()
@@ -2878,13 +2956,19 @@ fn whole_app_workspace_files_explorer_and_diff_split_toggle() {
             WorkbenchTab::Files
         ));
         assert_eq!(
-            session.store.tools().selected_file_path().get_untracked(),
+            session
+                .store
+                .tools()
+                .files()
+                .selected_file_path()
+                .get_untracked(),
             "src/lib.rs"
         );
         assert!(
             session
                 .store
                 .tools()
+                .files()
                 .selected_file_content()
                 .get_untracked()
                 .contains("pub fn answer() -> u32")
@@ -2893,6 +2977,7 @@ fn whole_app_workspace_files_explorer_and_diff_split_toggle() {
             !session
                 .store
                 .tools()
+                .files()
                 .selected_file_truncated()
                 .get_untracked()
         );
@@ -3253,10 +3338,11 @@ fn stage1_diff_long_content_scrolls_inside_diff_view_without_nested_scroll() {
     initial.shell.inspector_visible = true;
     initial.shell.inspector_width_px = 640;
     initial.shell.active_right_panel = crate::store::WorkbenchTab::Diff;
-    initial.tools.git_is_repo = true;
-    initial.tools.git_branch = String::from("main");
+    initial.tools.git.git_is_repo = true;
+    initial.tools.git.git_branch = String::from("main");
     initial
         .tools
+        .git
         .git_entries
         .push(crate::store::GitStatusEntryRow {
             id: String::from("unstaged:src/long.rs"),
@@ -3275,16 +3361,20 @@ fn stage1_diff_long_content_scrolls_inside_diff_view_without_nested_scroll() {
             text: format!("let value_{idx} = compute_step({idx});"),
         })
         .collect();
-    initial.tools.diff_files.push(crate::store::DiffFileRow {
-        path: String::from("src/long.rs"),
-        is_binary: false,
-        hunk_count: 1,
-        hunks: vec![crate::store::DiffHunkRow {
-            id: String::from("src/long.rs:0"),
-            header: String::from("@@ -1,60 +1,60 @@"),
-            lines,
-        }],
-    });
+    initial
+        .tools
+        .git
+        .diff_files
+        .push(crate::store::DiffFileRow {
+            path: String::from("src/long.rs"),
+            is_binary: false,
+            hunk_count: 1,
+            hunks: vec![crate::store::DiffHunkRow {
+                id: String::from("src/long.rs:0"),
+                header: String::from("@@ -1,60 +1,60 @@"),
+                lines,
+            }],
+        });
 
     let (mounted, _store) =
         mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
@@ -3387,19 +3477,19 @@ fn stage1_files_readonly_truncated_textarea_and_lsp_diagnostics() {
     initial.shell.inspector_visible = true;
     initial.shell.inspector_width_px = 640;
     initial.shell.active_right_panel = crate::store::WorkbenchTab::Files;
-    initial.tools.workspace_files = vec![crate::store::WorkspaceFileEntryRow {
+    initial.tools.files.workspace_files = vec![crate::store::WorkspaceFileEntryRow {
         path: String::from("src/main.rs"),
         name: String::from("main.rs"),
         parent_path: String::new(),
         is_dir: false,
         depth: 0,
     }];
-    initial.tools.selected_file_path = String::from("src/main.rs");
-    initial.tools.selected_file_language = String::from("rust");
-    initial.tools.selected_file_readonly = true;
-    initial.tools.selected_file_truncated = true;
-    initial.tools.selected_file_content = normalized.clone();
-    initial.tools.lsp_diagnostics = vec![crate::store::LspDiagnosticRow {
+    initial.tools.files.selected_file_path = String::from("src/main.rs");
+    initial.tools.files.selected_file_language = String::from("rust");
+    initial.tools.files.selected_file_readonly = true;
+    initial.tools.files.selected_file_truncated = true;
+    initial.tools.files.selected_file_content = normalized.clone();
+    initial.tools.files.lsp_diagnostics = vec![crate::store::LspDiagnosticRow {
         path: String::from("src/main.rs"),
         line: 2,
         character: 9,
@@ -3459,6 +3549,7 @@ fn stage1_files_readonly_truncated_textarea_and_lsp_diagnostics() {
     // Reactive diagnostic update mutates the same TextArea in place.
     store
         .tools()
+        .files()
         .lsp_diagnostics()
         .push(crate::store::LspDiagnosticRow {
             path: String::from("src/main.rs"),
@@ -3512,6 +3603,7 @@ fn stage1_ask_user_option_toggle_preserves_text_input_focus_and_value() {
         .store;
     store
         .conversation()
+        .interactions()
         .pending_ask_users()
         .set(vec![crate::store::AskUserCardRow {
             session_id: String::from("sess-ask"),
@@ -3653,8 +3745,8 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
     }];
     initial.shell.active_project_id = String::from("proj-1");
     initial.shell.active_task_id = String::from("task-1");
-    initial.conversation.generating_task_ids = vec![String::from("task-1")];
-    initial.conversation.live_streams.insert(
+    initial.conversation.live.generating_task_ids = vec![String::from("task-1")];
+    initial.conversation.live.live_streams.insert(
         String::from("task-1"),
         crate::store::LiveTaskStreamState {
             task_id: String::from("task-1"),
@@ -3662,8 +3754,8 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
             ..crate::store::LiveTaskStreamState::empty("task-1")
         },
     );
-    initial.conversation.draft_prompt = String::from("/");
-    initial.conversation.timeline_entries = vec![crate::timeline::TimelineEntryRow::step(
+    initial.conversation.composer.draft_prompt = String::from("/");
+    initial.conversation.timeline.timeline_entries = vec![crate::timeline::TimelineEntryRow::step(
         "step-1",
         crate::timeline::StepKind::Run,
         crate::timeline::TimelineTone::Settled,
@@ -3695,11 +3787,11 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
         })
         .expect("streaming NativeMarkdown");
     {
-        let mut streams = store.conversation().live_streams().get_untracked();
+        let mut streams = store.conversation().live().live_streams().get_untracked();
         if let Some(entry) = streams.get_mut("task-1") {
             entry.reply_text = String::from("Streaming chunk 1\n\nStreaming chunk 2");
         }
-        store.conversation().live_streams().set(streams);
+        store.conversation().live().live_streams().set(streams);
     }
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
@@ -3731,7 +3823,11 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
         .expect("read slash completions");
     assert!(slash_labels.iter().any(|l| l == "/plan"));
 
-    store.conversation().draft_prompt().set(String::from("/m"));
+    store
+        .conversation()
+        .composer()
+        .draft_prompt()
+        .set(String::from("/m"));
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
     let composer_after = find_entities::<TextArea>(document.context(), mounted.roots())
@@ -3769,9 +3865,17 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
             })
             .expect("timeline step title")
             .0;
-    let mut next_timeline = store.conversation().timeline_entries().get_untracked();
+    let mut next_timeline = store
+        .conversation()
+        .timeline()
+        .timeline_entries()
+        .get_untracked();
     next_timeline[0].expanded = true;
-    store.conversation().timeline_entries().set(next_timeline);
+    store
+        .conversation()
+        .timeline()
+        .timeline_entries()
+        .set(next_timeline);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
     document
@@ -3857,16 +3961,16 @@ fn stage1_terminal_switches_ansi_palette_with_theme_automatically() {
     initial.shell.inspector_visible = true;
     initial.shell.inspector_width_px = 640;
     initial.shell.active_right_panel = crate::store::WorkbenchTab::Terminal;
-    initial.tools.terminal_subtab = String::from("interactive");
-    initial.tools.pty_tabs = vec![crate::store::PtyTabRow {
+    initial.tools.terminal.terminal_subtab = String::from("interactive");
+    initial.tools.terminal.pty_tabs = vec![crate::store::PtyTabRow {
         session_id: String::from("pty-theme"),
         title: String::from("pwsh"),
         cwd: String::from("G:\\LiliaCode"),
         shell: String::from("pwsh.exe"),
         alive: true,
     }];
-    initial.tools.active_pty_id = String::from("pty-theme");
-    initial.tools.pty_screen = super::sample_grid_snapshot(
+    initial.tools.terminal.active_pty_id = String::from("pty-theme");
+    initial.tools.terminal.pty_screen = super::sample_grid_snapshot(
         80,
         24,
         &[(
@@ -4407,6 +4511,7 @@ fn stage2_interaction_cards_dedup_header_and_confirm_dialog_targets_bind_buttons
     let mut initial = populated_sample_store();
     initial
         .conversation
+        .interactions
         .pending_plan_reviews
         .push(crate::store::PlanReviewCardRow {
             session_id: String::from("sess-1"),
@@ -4421,6 +4526,7 @@ fn stage2_interaction_cards_dedup_header_and_confirm_dialog_targets_bind_buttons
         });
     initial
         .conversation
+        .interactions
         .pending_ask_users
         .push(crate::store::AskUserCardRow {
             session_id: String::from("sess-1"),
@@ -4645,6 +4751,7 @@ fn stage3_command_palette_shortcuts_filter_execute_escape_and_confirm_coordinati
             .expect("session")
             .store
             .conversation()
+            .composer()
             .active_mode()
             .get_untracked(),
         "code"
@@ -4845,9 +4952,9 @@ fn stage3_browser_cleanup_and_localized_copy() {
     initial.shell.active_tab = crate::store::WorkbenchTab::Browser;
     initial.shell.inspector_visible = true;
     initial.shell.active_right_panel = crate::store::WorkbenchTab::Browser;
-    initial.tools.browser_available = true;
-    initial.tools.active_browser_tab_key = String::from("proj-demo:task-demo:tab-1");
-    initial.tools.browser_tabs = vec![crate::store::BrowserTabRow {
+    initial.tools.browser.browser_available = true;
+    initial.tools.browser.active_browser_tab_key = String::from("proj-demo:task-demo:tab-1");
+    initial.tools.browser.browser_tabs = vec![crate::store::BrowserTabRow {
         key: String::from("proj-demo:task-demo:tab-1"),
         project_id: String::from("proj-demo"),
         task_id: String::from("task-demo"),
@@ -4862,7 +4969,7 @@ fn stage3_browser_cleanup_and_localized_copy() {
         targets: Vec::new(),
         screenshot_artifact: String::new(),
     }];
-    initial.tools.browser_host_requests = vec![download_row];
+    initial.tools.browser.browser_host_requests = vec![download_row];
 
     let (mounted, store) =
         mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
@@ -4957,7 +5064,7 @@ fn stage_a_textarea_completions_and_accepted_event() {
         .expect("mount window");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.tools().workspace_files().set(vec![
+        session.store.tools().files().workspace_files().set(vec![
             crate::store::WorkspaceFileEntryRow {
                 path: String::from("src/lib.rs"),
                 name: String::from("lib.rs"),
@@ -5043,6 +5150,7 @@ fn stage_a_textarea_completions_and_accepted_event() {
             .expect("session")
             .store
             .conversation()
+            .composer()
             .draft_prompt()
             .get_untracked(),
         "@src/lib.rs "
@@ -5108,6 +5216,7 @@ fn stage_a_textarea_completions_and_accepted_event() {
         session
             .store
             .conversation()
+            .composer()
             .plan_mode_enabled()
             .get_untracked()
     );
@@ -5115,6 +5224,7 @@ fn stage_a_textarea_completions_and_accepted_event() {
         session
             .store
             .conversation()
+            .composer()
             .draft_prompt()
             .get_untracked()
             .is_empty()
@@ -5396,31 +5506,41 @@ fn stage_a_files_find_replace_bar_search_and_replace() {
             .shell()
             .active_project_id()
             .set(String::from("proj-demo"));
-        session
-            .store
-            .tools()
-            .workspace_files()
-            .set(vec![crate::store::WorkspaceFileEntryRow {
+        session.store.tools().files().workspace_files().set(vec![
+            crate::store::WorkspaceFileEntryRow {
                 path: String::from("src/lib.rs"),
                 name: String::from("lib.rs"),
                 parent_path: String::from("src"),
                 is_dir: false,
                 depth: 1,
-            }]);
+            },
+        ]);
         session
             .store
             .tools()
+            .files()
             .selected_file_path()
             .set(String::from("src/lib.rs"));
         session
             .store
             .tools()
+            .files()
             .selected_file_content()
             .set(String::from(
                 "fn alpha() {}\nfn beta() {}\nfn alpha_two() {}\n",
             ));
-        session.store.tools().selected_file_readonly().set(false);
-        session.store.tools().selected_file_truncated().set(false);
+        session
+            .store
+            .tools()
+            .files()
+            .selected_file_readonly()
+            .set(false);
+        session
+            .store
+            .tools()
+            .files()
+            .selected_file_truncated()
+            .set(false);
     }
     document.context_mut().flush_reactive().expect("flush");
     app.sync_runtime_dock(WindowId::PRIMARY, document.context_mut())
@@ -5487,11 +5607,19 @@ fn stage_a_files_find_replace_bar_search_and_replace() {
         session
             .store
             .tools()
+            .files()
             .selected_file_content()
             .get_untracked(),
         "fn gamma() {}\nfn beta() {}\nfn gamma_two() {}\n"
     );
-    assert!(session.store.tools().selected_file_dirty().get_untracked());
+    assert!(
+        session
+            .store
+            .tools()
+            .files()
+            .selected_file_dirty()
+            .get_untracked()
+    );
 }
 
 #[test]
@@ -5611,6 +5739,7 @@ fn stage_a_agent_debug_mounted_targets_and_ui_input_generalization() {
         session
             .store
             .conversation()
+            .live()
             .generating_task_ids()
             .set(vec![String::from("task-1")]);
     }
@@ -5712,6 +5841,7 @@ fn b3_browser_host_texture_lru_and_image_viewer_preview_open_close() {
         session
             .store
             .tools()
+            .browser()
             .browser_tabs()
             .set(vec![crate::store::BrowserTabRow {
                 key: String::from("tab-1"),
@@ -5731,6 +5861,7 @@ fn b3_browser_host_texture_lru_and_image_viewer_preview_open_close() {
         session
             .store
             .tools()
+            .browser()
             .active_browser_tab_key()
             .set(String::from("tab-1"));
     }
@@ -5760,6 +5891,7 @@ fn b3_browser_host_texture_lru_and_image_viewer_preview_open_close() {
         session
             .store
             .tools()
+            .browser()
             .browser_viewport_slot()
             .get_untracked(),
         "lilia.browser.preview.tab-1"
@@ -5768,6 +5900,7 @@ fn b3_browser_host_texture_lru_and_image_viewer_preview_open_close() {
         session
             .store
             .tools()
+            .browser()
             .browser_viewport_size()
             .get_untracked(),
         Some([4, 4])
@@ -5782,6 +5915,7 @@ fn b3_browser_host_texture_lru_and_image_viewer_preview_open_close() {
             .expect("session")
             .store
             .tools()
+            .browser()
             .browser_image_preview_open()
             .get_untracked()
     );
@@ -5793,6 +5927,7 @@ fn b3_browser_host_texture_lru_and_image_viewer_preview_open_close() {
             .expect("session")
             .store
             .tools()
+            .browser()
             .browser_image_preview_open()
             .get_untracked()
     );
@@ -5839,8 +5974,8 @@ fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
         &std::collections::HashSet::new(),
     );
     assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].role_kind, "user");
-    assert_eq!(entries[1].role_kind, "reply");
+    assert_eq!(entries[0].role, crate::timeline::TimelineRole::User);
+    assert_eq!(entries[1].role, crate::timeline::TimelineRole::Reply);
 
     let temp = tempfile::tempdir().expect("temp dir");
     let png_path = temp.path().join("clip.png");
@@ -5958,6 +6093,7 @@ fn ctrl_v_plain_text_does_not_intercept_or_show_empty_clipboard_toast() {
         session
             .store
             .conversation()
+            .composer()
             .composer_attachments()
             .is_empty()
     );
@@ -5994,11 +6130,13 @@ fn per_task_draft_isolation_and_cancel_edit_restore_draft() {
         session
             .store
             .conversation()
+            .composer()
             .draft_prompt()
             .set(String::from("Draft for Task A"));
         session
             .store
             .conversation()
+            .composer()
             .composer_attachments()
             .set(vec![crate::store::ComposerAttachmentRow {
                 id: String::from("att-a"),
@@ -6022,19 +6160,26 @@ fn per_task_draft_isolation_and_cancel_edit_restore_draft() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.conversation().draft_prompt().get_untracked(),
+            session
+                .store
+                .conversation()
+                .composer()
+                .draft_prompt()
+                .get_untracked(),
             ""
         );
         assert!(
             session
                 .store
                 .conversation()
+                .composer()
                 .composer_attachments()
                 .is_empty()
         );
         session
             .store
             .conversation()
+            .composer()
             .draft_prompt()
             .set(String::from("Draft for Task B"));
     }
@@ -6049,10 +6194,23 @@ fn per_task_draft_isolation_and_cancel_edit_restore_draft() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.conversation().draft_prompt().get_untracked(),
+            session
+                .store
+                .conversation()
+                .composer()
+                .draft_prompt()
+                .get_untracked(),
             "Draft for Task A"
         );
-        assert_eq!(session.store.conversation().composer_attachments().len(), 1);
+        assert_eq!(
+            session
+                .store
+                .conversation()
+                .composer()
+                .composer_attachments()
+                .len(),
+            1
+        );
 
         // Start editing a user turn, then cancel — pre-edit draft & attachment must restore!
         let mut user_row = crate::timeline::TimelineEntryRow::user("u-0", "Old user prompt");
@@ -6060,6 +6218,7 @@ fn per_task_draft_isolation_and_cancel_edit_restore_draft() {
         session
             .store
             .conversation()
+            .timeline()
             .timeline_entries()
             .set(vec![user_row]);
     }
@@ -6069,13 +6228,19 @@ fn per_task_draft_isolation_and_cancel_edit_restore_draft() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.conversation().draft_prompt().get_untracked(),
+            session
+                .store
+                .conversation()
+                .composer()
+                .draft_prompt()
+                .get_untracked(),
             "Old user prompt"
         );
         assert_eq!(
             session
                 .store
                 .conversation()
+                .composer()
                 .editing_user_turn_index()
                 .get_untracked(),
             Some(0)
@@ -6090,15 +6255,29 @@ fn per_task_draft_isolation_and_cancel_edit_restore_draft() {
             session
                 .store
                 .conversation()
+                .composer()
                 .editing_user_turn_index()
                 .get_untracked(),
             None
         );
         assert_eq!(
-            session.store.conversation().draft_prompt().get_untracked(),
+            session
+                .store
+                .conversation()
+                .composer()
+                .draft_prompt()
+                .get_untracked(),
             "Draft for Task A"
         );
-        assert_eq!(session.store.conversation().composer_attachments().len(), 1);
+        assert_eq!(
+            session
+                .store
+                .conversation()
+                .composer()
+                .composer_attachments()
+                .len(),
+            1
+        );
     }
 }
 
@@ -6139,13 +6318,19 @@ fn escape_and_stop_generation_do_not_cancel_background_task() {
         session
             .store
             .conversation()
+            .live()
             .generating_task_ids()
             .set(vec![task_a_id.clone()]);
         let mut streams = std::collections::BTreeMap::new();
         let mut state = crate::store::LiveTaskStreamState::empty(task_a_id.clone());
         state.status_label = String::from("正在生成...");
         streams.insert(task_a_id, state);
-        session.store.conversation().live_streams().set(streams);
+        session
+            .store
+            .conversation()
+            .live()
+            .live_streams()
+            .set(streams);
     }
 
     let esc = KeyInput {
@@ -6167,6 +6352,7 @@ fn escape_and_stop_generation_do_not_cancel_background_task() {
             session
                 .store
                 .conversation()
+                .live()
                 .live_streams()
                 .get_untracked()
                 .get(task_a.id.as_str())
@@ -6190,6 +6376,7 @@ fn escape_and_stop_generation_do_not_cancel_background_task() {
             session
                 .store
                 .conversation()
+                .live()
                 .live_streams()
                 .get_untracked()
                 .get(task_a.id.as_str())
@@ -6331,7 +6518,12 @@ fn cli_launch_request_project_and_new_task_binds_and_workspace_state_persists() 
             "--new-task must bind to the opened CLI project"
         );
         assert_eq!(
-            session.store.conversation().active_mode().get_untracked(),
+            session
+                .store
+                .conversation()
+                .composer()
+                .active_mode()
+                .get_untracked(),
             "code"
         );
         (pid, tid)
@@ -6372,6 +6564,7 @@ fn cli_launch_request_project_and_new_task_binds_and_workspace_state_persists() 
             session
                 .store
                 .conversation()
+                .interactions()
                 .ask_user_selected()
                 .get_untracked()
                 .is_empty()
@@ -6419,13 +6612,19 @@ fn cli_launch_request_project_and_new_task_binds_and_workspace_state_persists() 
         540
     );
     assert_eq!(
-        session2.store.conversation().active_mode().get_untracked(),
+        session2
+            .store
+            .conversation()
+            .composer()
+            .active_mode()
+            .get_untracked(),
         "code"
     );
     assert_eq!(
         session2
             .store
             .conversation()
+            .composer()
             .permission_mode()
             .get_untracked(),
         "full"
@@ -6481,7 +6680,12 @@ fn markdown_link_lightbox_and_stale_task_selection_guard() {
         );
         assert!(session.store.shell().inspector_visible().get_untracked());
         assert_eq!(
-            session.store.tools().selected_file_path().get_untracked(),
+            session
+                .store
+                .tools()
+                .files()
+                .selected_file_path()
+                .get_untracked(),
             "lib.rs"
         );
     }
@@ -6502,6 +6706,7 @@ fn markdown_link_lightbox_and_stale_task_selection_guard() {
             session
                 .store
                 .conversation()
+                .overlays()
                 .markdown_lightbox_open()
                 .get_untracked()
         );
@@ -6509,6 +6714,7 @@ fn markdown_link_lightbox_and_stale_task_selection_guard() {
             session
                 .store
                 .conversation()
+                .overlays()
                 .markdown_lightbox_mermaid()
                 .get_untracked(),
             "graph TD; A-->B;"
@@ -6527,6 +6733,7 @@ fn markdown_link_lightbox_and_stale_task_selection_guard() {
             !session
                 .store
                 .conversation()
+                .overlays()
                 .markdown_lightbox_open()
                 .get_untracked()
         );
@@ -6534,6 +6741,7 @@ fn markdown_link_lightbox_and_stale_task_selection_guard() {
             session
                 .store
                 .conversation()
+                .overlays()
                 .markdown_lightbox_mermaid()
                 .get_untracked()
                 .is_empty()
@@ -6697,16 +6905,19 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
         session
             .store
             .conversation()
+            .live()
             .generating_task_ids()
             .set(vec![task_a.id.as_str().to_owned()]);
         session
             .store
             .conversation()
+            .composer()
             .draft_prompt()
             .set(String::from("Follow-up one"));
         session
             .store
             .conversation()
+            .composer()
             .composer_attachments()
             .set(vec![ComposerAttachmentRow {
                 id: String::from("att-1"),
@@ -6735,6 +6946,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
             session
                 .store
                 .conversation()
+                .composer()
                 .draft_prompt()
                 .get_untracked()
                 .is_empty()
@@ -6743,6 +6955,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
             session
                 .store
                 .conversation()
+                .composer()
                 .composer_attachments()
                 .get_untracked()
                 .is_empty()
@@ -6750,6 +6963,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
         let queued = session
             .store
             .conversation()
+            .composer()
             .queued_prompts()
             .get_untracked();
         assert_eq!(queued.len(), 1);
@@ -6764,6 +6978,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
         session
             .store
             .conversation()
+            .composer()
             .draft_prompt()
             .set(String::from("Follow-up two"));
     }
@@ -6779,6 +6994,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
         let queued = session
             .store
             .conversation()
+            .composer()
             .queued_prompts()
             .get_untracked();
         assert_eq!(queued.len(), 2);
@@ -6798,6 +7014,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
             session
                 .store
                 .conversation()
+                .composer()
                 .queued_prompts()
                 .get_untracked()
                 .is_empty()
@@ -6815,6 +7032,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
             session
                 .store
                 .conversation()
+                .composer()
                 .queued_prompts()
                 .get_untracked()
                 .len(),
@@ -6833,13 +7051,19 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.conversation().draft_prompt().get_untracked(),
+            session
+                .store
+                .conversation()
+                .composer()
+                .draft_prompt()
+                .get_untracked(),
             "Follow-up one"
         );
         assert_eq!(
             session
                 .store
                 .conversation()
+                .composer()
                 .composer_attachments()
                 .get_untracked()
                 .len(),
@@ -6848,6 +7072,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
         let queued = session
             .store
             .conversation()
+            .composer()
             .queued_prompts()
             .get_untracked();
         assert_eq!(queued.len(), 1);
@@ -6856,11 +7081,13 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
         session
             .store
             .conversation()
+            .composer()
             .draft_prompt()
             .set(String::new());
         session
             .store
             .conversation()
+            .composer()
             .composer_attachments()
             .set(Vec::new());
     }
@@ -6885,6 +7112,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
             session
                 .store
                 .conversation()
+                .composer()
                 .queued_prompts()
                 .get_untracked()
                 .len(),
@@ -6899,11 +7127,13 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
         session
             .store
             .conversation()
+            .live()
             .generating_task_ids()
             .set(vec![task_a.id.as_str().to_owned()]);
         session
             .store
             .conversation()
+            .composer()
             .draft_prompt()
             .set(String::from("Cancel me"));
     }
@@ -6919,6 +7149,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
         let queued = session
             .store
             .conversation()
+            .composer()
             .queued_prompts()
             .get_untracked();
         assert_eq!(queued.len(), 2);
@@ -6937,6 +7168,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
             session
                 .store
                 .conversation()
+                .composer()
                 .queued_prompts()
                 .get_untracked()
                 .len(),
@@ -6965,6 +7197,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
             session
                 .store
                 .conversation()
+                .composer()
                 .queued_prompts()
                 .get_untracked()
                 .is_empty(),
@@ -7067,9 +7300,12 @@ fn p2_code_checkpoint_timeline_match_confirm_and_restore() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let conv = session.store.conversation();
-        assert!(conv.checkpoint_restore_open().get_untracked());
-        assert_eq!(conv.checkpoint_restore_turn_id().get_untracked(), "turn-42");
-        let files = conv.checkpoint_restore_files().get_untracked();
+        assert!(conv.overlays().checkpoint_restore_open().get_untracked());
+        assert_eq!(
+            conv.overlays().checkpoint_restore_turn_id().get_untracked(),
+            "turn-42"
+        );
+        let files = conv.overlays().checkpoint_restore_files().get_untracked();
         assert_eq!(files.len(), 2, "unexpected restore files: {files:?}");
         assert!(
             files.iter().any(|f| f.contains("src/app.rs")),
@@ -7079,7 +7315,10 @@ fn p2_code_checkpoint_timeline_match_confirm_and_restore() {
             files.iter().any(|f| f.contains("src/extra.rs")),
             "restore files missing extra.rs: {files:?}"
         );
-        let diff_summary = conv.checkpoint_restore_diff_summary().get_untracked();
+        let diff_summary = conv
+            .overlays()
+            .checkpoint_restore_diff_summary()
+            .get_untracked();
         assert!(
             diff_summary.contains("src/app.rs"),
             "diff summary missing app.rs: {diff_summary}"
@@ -7112,6 +7351,7 @@ fn p2_code_checkpoint_timeline_match_confirm_and_restore() {
             !session
                 .store
                 .conversation()
+                .overlays()
                 .checkpoint_restore_open()
                 .get_untracked()
         );
@@ -7416,6 +7656,7 @@ fn p2_command_palette_quick_jump_projects_tasks_models_and_profiles() {
             .expect("session")
             .store
             .conversation()
+            .composer()
             .active_profile_name()
             .get_untracked(),
         "rust-reviewer"
@@ -7452,11 +7693,12 @@ fn p2_status_bar_branch_click_opens_diff_panel() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert!(session.store.tools().git_is_repo().get_untracked());
+        assert!(session.store.tools().git().git_is_repo().get_untracked());
         assert!(
             !session
                 .store
                 .tools()
+                .git()
                 .git_branch()
                 .get_untracked()
                 .is_empty()
@@ -7502,6 +7744,7 @@ fn p2_close_to_tray_hides_with_one_time_toast_and_confirm_when_disabled() {
         session
             .store
             .conversation()
+            .live()
             .generating_task_ids()
             .set(vec![String::from("task-active")]);
     }
@@ -7522,6 +7765,7 @@ fn p2_close_to_tray_hides_with_one_time_toast_and_confirm_when_disabled() {
         session
             .store
             .conversation()
+            .live()
             .generating_task_ids()
             .set(Vec::new());
     }
@@ -7829,10 +8073,16 @@ fn us06_browser_host_surface_mapping_coalescing_and_offline_routing() {
     .expect("open browser pane");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.tools().browser_available().set(false);
         session
             .store
             .tools()
+            .browser()
+            .browser_available()
+            .set(false);
+        session
+            .store
+            .tools()
+            .browser()
             .browser_tabs()
             .set(vec![crate::store::BrowserTabRow {
                 key: String::from("proj-1:task-1:tab-1"),
@@ -7852,6 +8102,7 @@ fn us06_browser_host_surface_mapping_coalescing_and_offline_routing() {
         session
             .store
             .tools()
+            .browser()
             .active_browser_tab_key()
             .set(String::from("proj-1:task-1:tab-1"));
     }
@@ -7882,6 +8133,7 @@ fn us06_browser_host_surface_mapping_coalescing_and_offline_routing() {
             session
                 .store
                 .tools()
+                .browser()
                 .browser_viewport_size()
                 .get_untracked(),
             Some([8, 4])
@@ -7902,7 +8154,12 @@ fn us06_browser_host_surface_mapping_coalescing_and_offline_routing() {
     for available in [false, true] {
         {
             let session = app.window_session(WindowId::PRIMARY).expect("session");
-            session.store.tools().browser_available().set(available);
+            session
+                .store
+                .tools()
+                .browser()
+                .browser_available()
+                .set(available);
         }
         for msg in [
             TerminalBrowserMsg::BrowserSurfacePointer {
@@ -7955,6 +8212,7 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
         session
             .store
             .conversation()
+            .live()
             .generating_task_ids()
             .set(vec![String::from("task-us04")]);
         let mut streams = std::collections::BTreeMap::new();
@@ -7962,7 +8220,12 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
             String::from("task-us04"),
             crate::store::LiveTaskStreamState::empty("task-us04"),
         );
-        session.store.conversation().live_streams().set(streams);
+        session
+            .store
+            .conversation()
+            .live()
+            .live_streams()
+            .set(streams);
         session
             .store
             .shell()
@@ -7998,6 +8261,7 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
             session
                 .store
                 .conversation()
+                .live()
                 .generating_task_ids()
                 .get_untracked()
                 .iter()
@@ -8007,6 +8271,7 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
             session
                 .store
                 .conversation()
+                .live()
                 .live_streams()
                 .get_untracked()
                 .get("task-us04")
@@ -8034,6 +8299,7 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
         session
             .store
             .conversation()
+            .live()
             .generating_task_ids()
             .get_untracked()
             .is_empty()
@@ -8076,10 +8342,15 @@ fn multi_session_parallel_streams_and_unread_badges_isolate_and_clear_on_select(
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session.store.conversation().generating_task_ids().set(vec![
-            task_a.id.as_str().to_owned(),
-            task_b.id.as_str().to_owned(),
-        ]);
+        session
+            .store
+            .conversation()
+            .live()
+            .generating_task_ids()
+            .set(vec![
+                task_a.id.as_str().to_owned(),
+                task_b.id.as_str().to_owned(),
+            ]);
         let mut streams = std::collections::BTreeMap::new();
         streams.insert(
             task_a.id.as_str().to_owned(),
@@ -8089,7 +8360,12 @@ fn multi_session_parallel_streams_and_unread_badges_isolate_and_clear_on_select(
             task_b.id.as_str().to_owned(),
             LiveTaskStreamState::empty(task_b.id.as_str().to_owned()),
         );
-        session.store.conversation().live_streams().set(streams);
+        session
+            .store
+            .conversation()
+            .live()
+            .live_streams()
+            .set(streams);
     }
 
     // Stream tool + text deltas to both Task A (background) and Task B (active) concurrently.
@@ -8133,17 +8409,19 @@ fn multi_session_parallel_streams_and_unread_badges_isolate_and_clear_on_select(
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let conv = session.store.conversation();
         assert_eq!(
-            conv.generating_task_ids().get_untracked(),
+            conv.live().generating_task_ids().get_untracked(),
             vec![task_b.id.as_str().to_owned()]
         );
         assert!(
-            conv.unread_task_ids()
+            conv.live()
+                .unread_task_ids()
                 .get_untracked()
                 .iter()
                 .any(|id| id == task_a.id.as_str())
         );
         assert_eq!(
-            conv.live_streams()
+            conv.live()
+                .live_streams()
                 .get_untracked()
                 .get(task_b.id.as_str())
                 .map(|s| s.reply_text.as_str()),
@@ -8163,6 +8441,7 @@ fn multi_session_parallel_streams_and_unread_badges_isolate_and_clear_on_select(
         !session
             .store
             .conversation()
+            .live()
             .unread_task_ids()
             .get_untracked()
             .iter()
@@ -8274,6 +8553,7 @@ fn wave2_cold_start_guard_and_unscoped_new_task_behavior() {
         session
             .store
             .conversation()
+            .composer()
             .draft_prompt()
             .set(String::from("hello during cold start"));
     }
@@ -8332,6 +8612,7 @@ fn wave2_drafts_and_queued_prompts_persist_and_cleanup_orphaned_attachments() {
             session
                 .store
                 .conversation()
+                .composer()
                 .composer_attachments()
                 .set(vec![crate::store::ComposerAttachmentRow {
                     id: String::from("att-kept"),
@@ -8346,6 +8627,7 @@ fn wave2_drafts_and_queued_prompts_persist_and_cleanup_orphaned_attachments() {
             session
                 .store
                 .conversation()
+                .composer()
                 .draft_prompt()
                 .set(String::from("queued follow-up"));
             tid
@@ -8396,12 +8678,18 @@ fn wave2_drafts_and_queued_prompts_persist_and_cleanup_orphaned_attachments() {
         task_id
     );
     assert_eq!(
-        session2.store.conversation().draft_prompt().get_untracked(),
+        session2
+            .store
+            .conversation()
+            .composer()
+            .draft_prompt()
+            .get_untracked(),
         "persisted draft body"
     );
     let restored_queue: Vec<String> = session2
         .store
         .conversation()
+        .composer()
         .queued_prompts()
         .get_untracked()
         .into_iter()
@@ -8438,6 +8726,7 @@ fn wave2_queued_prompt_executes_slash_command_on_dequeue() {
             .expect("session")
             .store
             .conversation()
+            .composer()
             .plan_mode_enabled()
             .get_untracked()
     );
@@ -8457,6 +8746,7 @@ fn wave2_queued_prompt_executes_slash_command_on_dequeue() {
             .expect("session")
             .store
             .conversation()
+            .composer()
             .plan_mode_enabled()
             .get_untracked(),
         "queued /plan must execute slash command on dequeue"
@@ -8569,6 +8859,7 @@ fn wave2_streaming_delta_coalescing_batches_tokens_within_frame_budget() {
         session
             .store
             .conversation()
+            .live()
             .generating_task_ids()
             .set(vec![tid.clone()]);
         tid
@@ -8591,7 +8882,12 @@ fn wave2_streaming_delta_coalescing_batches_tokens_within_frame_budget() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let streams = session.store.conversation().live_streams().get_untracked();
+        let streams = session
+            .store
+            .conversation()
+            .live()
+            .live_streams()
+            .get_untracked();
         assert_eq!(
             streams.get(&task_id).map(|s| s.reply_text.as_str()),
             Some("Hello"),
@@ -8607,7 +8903,12 @@ fn wave2_streaming_delta_coalescing_batches_tokens_within_frame_budget() {
         .expect("flush pending");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let streams = session.store.conversation().live_streams().get_untracked();
+        let streams = session
+            .store
+            .conversation()
+            .live()
+            .live_streams()
+            .get_untracked();
         let state = streams.get(&task_id).expect("stream state");
         assert_eq!(state.reply_text, "Hello World");
         assert_eq!(state.reasoning_text, "think-step");
@@ -8852,6 +9153,7 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
         .unwrap()
         .store
         .conversation()
+        .composer()
         .draft_prompt()
         .set(String::from("unique needle photon_flux_42 inside message"));
     app.submit_prompt(WindowId::PRIMARY, document.context_mut())
@@ -8871,6 +9173,7 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
             .unwrap()
             .store
             .conversation()
+            .timeline()
             .timeline_entries()
             .get_untracked();
         entries
@@ -8951,6 +9254,7 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
         .unwrap()
         .store
         .conversation()
+        .composer()
         .draft_prompt()
         .set(String::new());
     app.record_prompt_history("first prompt");
@@ -8964,6 +9268,7 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
             .unwrap()
             .store
             .conversation()
+            .composer()
             .draft_prompt()
             .get_untracked(),
         "second prompt"
@@ -8977,6 +9282,7 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
             .unwrap()
             .store
             .conversation()
+            .composer()
             .draft_prompt()
             .get_untracked(),
         "first prompt"
@@ -8990,6 +9296,7 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
             .unwrap()
             .store
             .conversation()
+            .composer()
             .draft_prompt()
             .get_untracked(),
         "second prompt"
@@ -9089,13 +9396,13 @@ fn wave2_files_multi_tab_dirty_guards_and_project_stash_preservation() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let tools = session.store.tools();
-        assert_eq!(tools.open_files().len(), 2);
-        assert_eq!(tools.selected_file_path().get_untracked(), "a.rs");
+        assert_eq!(tools.files().open_files().len(), 2);
+        assert_eq!(tools.files().selected_file_path().get_untracked(), "a.rs");
         assert_eq!(
-            tools.selected_file_content().get_untracked(),
+            tools.files().selected_file_content().get_untracked(),
             "pub fn a() -> i32 { 11 }\n"
         );
-        assert!(tools.selected_file_dirty().get_untracked());
+        assert!(tools.files().selected_file_dirty().get_untracked());
     }
 
     // Closing dirty tab opens inline guard instead of dropping edits.
@@ -9111,6 +9418,7 @@ fn wave2_files_multi_tab_dirty_guards_and_project_stash_preservation() {
             .expect("session")
             .store
             .tools()
+            .files()
             .pending_close_dirty_tab()
             .get_untracked(),
         "a.rs"
@@ -9127,6 +9435,7 @@ fn wave2_files_multi_tab_dirty_guards_and_project_stash_preservation() {
             .expect("session")
             .store
             .tools()
+            .files()
             .pending_close_dirty_tab()
             .get_untracked()
             .is_empty()
@@ -9150,6 +9459,7 @@ fn wave2_files_multi_tab_dirty_guards_and_project_stash_preservation() {
             .expect("session")
             .store
             .tools()
+            .files()
             .open_files()
             .len(),
         1
@@ -9163,6 +9473,7 @@ fn wave2_files_multi_tab_dirty_guards_and_project_stash_preservation() {
             .expect("session")
             .store
             .tools()
+            .files()
             .selected_file_path()
             .get_untracked(),
         "b.rs"
@@ -9172,12 +9483,12 @@ fn wave2_files_multi_tab_dirty_guards_and_project_stash_preservation() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let tools = session.store.tools();
-        assert_eq!(tools.selected_file_path().get_untracked(), "b.rs");
+        assert_eq!(tools.files().selected_file_path().get_untracked(), "b.rs");
         assert_eq!(
-            tools.selected_file_content().get_untracked(),
+            tools.files().selected_file_content().get_untracked(),
             "pub fn b() -> i32 { 22 }\n"
         );
-        assert!(tools.selected_file_dirty().get_untracked());
+        assert!(tools.files().selected_file_dirty().get_untracked());
     }
 
     // RequestCloseFilesPanel prompts while dirty and SaveAllDirtyWorkspaceFiles closes after saving.
@@ -9194,6 +9505,7 @@ fn wave2_files_multi_tab_dirty_guards_and_project_stash_preservation() {
             session
                 .store
                 .tools()
+                .files()
                 .pending_close_panel_confirm()
                 .get_untracked()
         );
@@ -9215,11 +9527,19 @@ fn wave2_files_multi_tab_dirty_guards_and_project_stash_preservation() {
             !session
                 .store
                 .tools()
+                .files()
                 .pending_close_panel_confirm()
                 .get_untracked()
         );
         assert!(!session.store.shell().inspector_visible().get_untracked());
-        assert!(!session.store.tools().selected_file_dirty().get_untracked());
+        assert!(
+            !session
+                .store
+                .tools()
+                .files()
+                .selected_file_dirty()
+                .get_untracked()
+        );
     }
     assert_eq!(
         std::fs::read_to_string(proj_a.path().join("b.rs")).expect("read b.rs"),
@@ -9300,9 +9620,9 @@ fn wave2_files_disk_conflict_detection_and_search_pagination_filters() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let tools = session.store.tools();
-        assert!(tools.selected_file_disk_conflict().get_untracked());
+        assert!(tools.files().selected_file_disk_conflict().get_untracked());
         assert_eq!(
-            tools.selected_file_content().get_untracked(),
+            tools.files().selected_file_content().get_untracked(),
             "fn user_edit() {}\n"
         );
     }
@@ -9325,10 +9645,10 @@ fn wave2_files_disk_conflict_detection_and_search_pagination_filters() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let tools = session.store.tools();
-        assert!(!tools.selected_file_disk_conflict().get_untracked());
-        assert!(!tools.selected_file_dirty().get_untracked());
+        assert!(!tools.files().selected_file_disk_conflict().get_untracked());
+        assert!(!tools.files().selected_file_dirty().get_untracked());
         assert_eq!(
-            tools.selected_file_content().get_untracked(),
+            tools.files().selected_file_content().get_untracked(),
             "fn agent_edit() {}\n"
         );
     }
@@ -9360,6 +9680,7 @@ fn wave2_files_disk_conflict_detection_and_search_pagination_filters() {
             .expect("session")
             .store
             .tools()
+            .files()
             .selected_file_disk_conflict()
             .get_untracked()
     );
@@ -9392,9 +9713,15 @@ fn wave2_files_disk_conflict_detection_and_search_pagination_filters() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let tools = session.store.tools();
-        assert_eq!(tools.workspace_search_hits().len(), 50);
-        assert!(tools.workspace_search_has_more().get_untracked());
-        assert_eq!(tools.workspace_search_skipped_files().get_untracked(), 1);
+        assert_eq!(tools.files().workspace_search_hits().len(), 50);
+        assert!(tools.files().workspace_search_has_more().get_untracked());
+        assert_eq!(
+            tools
+                .files()
+                .workspace_search_skipped_files()
+                .get_untracked(),
+            1
+        );
     }
     app.process_desktop_message(
         WindowId::PRIMARY,
@@ -9406,8 +9733,8 @@ fn wave2_files_disk_conflict_detection_and_search_pagination_filters() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let tools = session.store.tools();
-        assert_eq!(tools.workspace_search_hits().len(), 6);
-        assert!(!tools.workspace_search_has_more().get_untracked());
+        assert_eq!(tools.files().workspace_search_hits().len(), 6);
+        assert!(!tools.files().workspace_search_has_more().get_untracked());
     }
     app.process_desktop_message(
         WindowId::PRIMARY,
@@ -9445,6 +9772,7 @@ fn wave2_files_disk_conflict_detection_and_search_pagination_filters() {
         let hits = session
             .store
             .tools()
+            .files()
             .workspace_search_hits()
             .get_untracked();
         assert_eq!(hits.len(), 5);
@@ -9534,7 +9862,7 @@ fn wave2_git_conflicts_amend_tracking_stash_and_subagent_diff_view() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let conflicts = session.store.tools().git_conflicts().get_untracked();
+        let conflicts = session.store.tools().git().git_conflicts().get_untracked();
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].path, "lib.rs");
         assert_eq!(conflicts[0].status, "UU");
@@ -9556,6 +9884,7 @@ fn wave2_git_conflicts_amend_tracking_stash_and_subagent_diff_view() {
             .expect("session")
             .store
             .tools()
+            .git()
             .git_conflicts()
             .is_empty()
     );
@@ -9575,6 +9904,7 @@ fn wave2_git_conflicts_amend_tracking_stash_and_subagent_diff_view() {
         .expect("session")
         .store
         .tools()
+        .git()
         .draft_commit_message()
         .set(String::from("amended message"));
     app.process_desktop_message(
@@ -9618,6 +9948,7 @@ fn wave2_git_conflicts_amend_tracking_stash_and_subagent_diff_view() {
             .expect("session")
             .store
             .tools()
+            .git()
             .git_stashes()
             .len(),
         1
@@ -9634,6 +9965,7 @@ fn wave2_git_conflicts_amend_tracking_stash_and_subagent_diff_view() {
             .expect("session")
             .store
             .tools()
+            .git()
             .git_stash_preview_files()
             .is_empty()
     );
@@ -9662,6 +9994,7 @@ fn wave2_git_conflicts_amend_tracking_stash_and_subagent_diff_view() {
             .expect("session")
             .store
             .tools()
+            .git()
             .git_stashes()
             .is_empty()
     );
@@ -9772,10 +10105,13 @@ fn wave2_right_terminal_dock_pty_links_and_browser_controls() {
 
     let session = app.window_session(WindowId::PRIMARY).expect("session");
     let tools = session.store.tools();
-    assert!(tools.pty_search_open().get_untracked());
-    assert_eq!(tools.pty_search_query().get_untracked(), "warn");
-    assert!(tools.browser_allow_localhost().get_untracked());
-    assert_eq!(tools.browser_inspector_subtab().get_untracked(), "network");
+    assert!(tools.terminal().pty_search_open().get_untracked());
+    assert_eq!(tools.terminal().pty_search_query().get_untracked(), "warn");
+    assert!(tools.browser().browser_allow_localhost().get_untracked());
+    assert_eq!(
+        tools.browser().browser_inspector_subtab().get_untracked(),
+        "network"
+    );
 }
 
 #[test]
@@ -10125,7 +10461,11 @@ fn p1_2_artifact_browser_preview_writes_html_svg_and_keeps_modal_mermaid_only() 
         .expect("session")
         .store;
     assert!(
-        !store.conversation().artifact_preview_open().get_untracked(),
+        !store
+            .conversation()
+            .overlays()
+            .artifact_preview_open()
+            .get_untracked(),
         "HTML must not open the raw-source modal"
     );
 
@@ -10141,9 +10481,19 @@ fn p1_2_artifact_browser_preview_writes_html_svg_and_keeps_modal_mermaid_only() 
         .into(),
     )
     .expect("dispatch mermaid OpenArtifactPreview");
-    assert!(store.conversation().artifact_preview_open().get_untracked());
+    assert!(
+        store
+            .conversation()
+            .overlays()
+            .artifact_preview_open()
+            .get_untracked()
+    );
     assert_eq!(
-        store.conversation().artifact_preview_kind().get_untracked(),
+        store
+            .conversation()
+            .overlays()
+            .artifact_preview_kind()
+            .get_untracked(),
         "mermaid"
     );
 }
@@ -10170,6 +10520,7 @@ fn p1_4_providers_synced_error_unblocks_and_queued_submit_runs_when_ready() {
     // Queue a prompt while providers are still initializing
     store
         .conversation()
+        .composer()
         .draft_prompt()
         .set(String::from("hello after init"));
     app.submit_prompt(WindowId::PRIMARY, document.context_mut())
@@ -10221,6 +10572,7 @@ fn p1_4_providers_synced_error_unblocks_and_queued_submit_runs_when_ready() {
     assert!(
         store
             .conversation()
+            .composer()
             .draft_prompt()
             .get_untracked()
             .is_empty(),
@@ -10351,6 +10703,7 @@ fn p1_6_pty_open_detected_link_uses_one_based_coords_and_exits_settings() {
     ));
     let jump = store
         .tools()
+        .files()
         .pending_editor_jump()
         .get_untracked()
         .expect("pending_editor_jump");
@@ -10406,7 +10759,13 @@ fn p1_7_browser_allow_localhost_persists_across_restart() {
             .window_session(WindowId::PRIMARY)
             .expect("session")
             .store;
-        assert!(store.tools().browser_allow_localhost().get_untracked());
+        assert!(
+            store
+                .tools()
+                .browser()
+                .browser_allow_localhost()
+                .get_untracked()
+        );
         let prefs = app.workspace_layout_prefs();
         assert!(prefs.browser_allow_localhost);
         crate::app::write_workspace_layout_prefs_to_home(home.path(), &prefs)
@@ -10471,12 +10830,17 @@ fn p1_8_unicode_sidebar_search_and_prompt_history_cursor_reset() {
         .expect("session")
         .store;
     assert_eq!(
-        store.conversation().draft_prompt().get_untracked(),
+        store
+            .conversation()
+            .composer()
+            .draft_prompt()
+            .get_untracked(),
         "older prompt"
     );
     // Simulate user editing the draft after recalling history
     store
         .conversation()
+        .composer()
         .draft_prompt()
         .set(String::from("older prompt edited"));
     assert!(
@@ -10484,7 +10848,11 @@ fn p1_8_unicode_sidebar_search_and_prompt_history_cursor_reset() {
             .expect("down after edit must be ignored instead of clobbering"),
     );
     assert_eq!(
-        store.conversation().draft_prompt().get_untracked(),
+        store
+            .conversation()
+            .composer()
+            .draft_prompt()
+            .get_untracked(),
         "older prompt edited"
     );
 }
@@ -10719,6 +11087,7 @@ fn wave1_parity_redesign_slash_commands_thinking_and_draft_preservation() {
     assert!(store.shell().active_task_id().get_untracked().is_empty());
     store
         .conversation()
+        .composer()
         .draft_prompt()
         .set(String::from("Unsaved new task prompt"));
     let task = app
@@ -10727,12 +11096,23 @@ fn wave1_parity_redesign_slash_commands_thinking_and_draft_preservation() {
         .expect("task");
     app.select_task(WindowId::PRIMARY, document.context_mut(), task.id.as_str())
         .expect("select existing task");
-    assert_eq!(store.conversation().draft_prompt().get_untracked(), "");
+    assert_eq!(
+        store
+            .conversation()
+            .composer()
+            .draft_prompt()
+            .get_untracked(),
+        ""
+    );
     app.delete_task(WindowId::PRIMARY, document.context_mut(), task.id.as_str())
         .expect("delete task returns to empty draft state");
     assert!(store.shell().active_task_id().get_untracked().is_empty());
     assert_eq!(
-        store.conversation().draft_prompt().get_untracked(),
+        store
+            .conversation()
+            .composer()
+            .draft_prompt()
+            .get_untracked(),
         "Unsaved new task prompt"
     );
 }
@@ -10831,10 +11211,12 @@ fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_
     .expect("open browser pane");
     store
         .tools()
+        .browser()
         .active_browser_tab_key()
         .set(String::from("p:t:tab-1"));
     store
         .tools()
+        .browser()
         .browser_tabs()
         .set(vec![crate::store::BrowserTabRow {
             key: String::from("p:t:tab-1"),
@@ -10916,6 +11298,7 @@ fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_
     assert_eq!(
         store2
             .tools()
+            .terminal()
             .right_terminal_dock_height_px()
             .get_untracked(),
         380
@@ -11182,12 +11565,9 @@ fn batch1_empty_conversation_centered_and_transitions_to_bottom() {
     );
 
     // Adding a timeline entry should keep composer anchored at the bottom without remounting TextArea.
-    store
-        .conversation()
-        .timeline_entries()
-        .set(vec![crate::timeline::TimelineEntryRow::user(
-            "turn-1", "Hello",
-        )]);
+    store.conversation().timeline().timeline_entries().set(vec![
+        crate::timeline::TimelineEntryRow::user("turn-1", "Hello"),
+    ]);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -11368,7 +11748,11 @@ fn empty_canvas_shows_claude_style_usage_overview_without_welcome_text() {
         "--"
     );
 
-    store.conversation().global_usage().set(overview_state);
+    store
+        .conversation()
+        .timeline()
+        .global_usage()
+        .set(overview_state);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -11394,12 +11778,7 @@ fn empty_canvas_shows_claude_style_usage_overview_without_welcome_text() {
     let tile_texts = find_entities::<Text>(document.context(), &[timeline_node]);
     let texts: Vec<String> = tile_texts
         .iter()
-        .filter_map(|(_, ent)| {
-            document
-                .context()
-                .read(*ent, |t| t.value.to_string())
-                .ok()
-        })
+        .filter_map(|(_, ent)| document.context().read(*ent, |t| t.value.to_string()).ok())
         .collect();
     assert!(
         texts
@@ -11498,9 +11877,11 @@ fn empty_canvas_shows_claude_style_usage_overview_without_welcome_text() {
             && overview_rect.height <= 360.0,
         "Claude Desktop card geometry out of expected bounds: {overview_rect:?}"
     );
+    let overview_center_x = overview_rect.x + overview_rect.width * 0.5;
+    let timeline_center_x = timeline_rect.x + timeline_rect.width * 0.5;
     assert!(
-        (overview_rect.x - timeline_rect.x).abs() <= 2.0,
-        "usage card must be left-aligned in conversation column: overview={overview_rect:?}, timeline={timeline_rect:?}"
+        (overview_center_x - timeline_center_x).abs() <= 2.0,
+        "usage card must be centered in conversation column: overview={overview_rect:?}, timeline={timeline_rect:?}"
     );
     assert!(
         overview_rect.y > 100.0 && overview_rect.y < 180.0,
@@ -11631,14 +12012,19 @@ fn titlebar_mounts_visible_window_controls_without_overlap() {
         "AppTitleBarControls must be mounted"
     );
     let controls_node = world.node(controls_id).expect("controls node");
-    let controls_layout = world.layout_node(controls_id).expect("controls layout node");
+    let controls_layout = world
+        .layout_node(controls_id)
+        .expect("controls layout node");
     assert!(
         !controls_layout.intent.hidden,
         "AppTitleBarControls must not be hidden"
     );
-    let _ = document
+    document
         .context()
-        .read(Entity::<AppTitleBarControls>::from_stable_id(controls_id), |_| ())
+        .read(
+            Entity::<AppTitleBarControls>::from_stable_id(controls_id),
+            |_| (),
+        )
         .expect("controls node must be AppTitleBarControls");
 
     #[cfg(not(target_os = "macos"))]
@@ -11710,7 +12096,9 @@ fn danger_error_toast_splits_code_and_wraps_long_message() {
         String::from("short"),
     ));
     app.record_error_status(WindowId::PRIMARY, document.context_mut(), &short_err);
-    document.flush(viewport, &mut shaper).expect("layout flush short");
+    document
+        .flush(viewport, &mut shaper)
+        .expect("layout flush short");
     let short_height = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let toast_entity = session.active_toasts[0];
@@ -11723,14 +12111,18 @@ fn danger_error_toast_splits_code_and_wraps_long_message() {
     };
     app.dismiss_toast(WindowId::PRIMARY, document.context_mut())
         .expect("dismiss short toast");
-    document.flush(viewport, &mut shaper).expect("layout flush clear");
+    document
+        .flush(viewport, &mut shaper)
+        .expect("layout flush clear");
 
     let long_detail = "model endpoint returned HTTP 402: This model is from OpenCode API, which is billed from your balance, not your Go subscription. Your balance is empty.";
-    let long_err = crate::app::DesktopError::Harness(lilia_harness::HarnessError::Agent(
-        format!("agent.adapter.http_status: {long_detail}"),
-    ));
+    let long_err = crate::app::DesktopError::Harness(lilia_harness::HarnessError::Agent(format!(
+        "agent.adapter.http_status: {long_detail}"
+    )));
     app.record_error_status(WindowId::PRIMARY, document.context_mut(), &long_err);
-    document.flush(viewport, &mut shaper).expect("layout flush long");
+    document
+        .flush(viewport, &mut shaper)
+        .expect("layout flush long");
 
     let session = app.window_session(WindowId::PRIMARY).expect("session");
     assert_eq!(session.active_toasts.len(), 1);
@@ -11738,7 +12130,10 @@ fn danger_error_toast_splits_code_and_wraps_long_message() {
     let (title, description) = document
         .context()
         .read(toast_entity, |toast| {
-            (toast.title.to_string(), toast.description.as_deref().map(str::to_owned))
+            (
+                toast.title.to_string(),
+                toast.description.as_deref().map(str::to_owned),
+            )
         })
         .expect("read toast");
     assert_eq!(title, "模型请求失败");
@@ -11774,8 +12169,7 @@ impl nana_ui::ApplicationState for CloseLifecycleTestApp {
         _context: &nana_ui::RuntimeProgramContext<Self::Message>,
     ) -> Result<Self, Self::Error> {
         let home = tempfile::tempdir().expect("isolated temp home");
-        let runtime =
-            LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard)?;
+        let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard)?;
         let inner = LiliaDesktopApp::from_harness(runtime)?;
         Ok(Self { home, inner })
     }
@@ -11848,7 +12242,7 @@ impl nana_ui::ApplicationState for CloseLifecycleTestApp {
 
 #[test]
 fn closing_primary_window_via_runtime_application_persists_layout_and_drafts_without_disposed_signal_panic()
-{
+ {
     use nana_ui::headless::{HeadlessOptions, HeadlessRuntime, headless_geometry};
     use nana_ui_devtools::offscreen::{OffscreenSnapshots, gpu_probe};
     use nana_ui_platform::WindowEvent;
@@ -11947,7 +12341,11 @@ fn closing_primary_window_via_runtime_application_persists_layout_and_drafts_wit
     assert!(store2.shell().diff_split_layout().get_untracked());
     assert_eq!(store2.shell().sidebar_width_px().get_untracked(), 312);
     assert_eq!(
-        store2.conversation().draft_prompt().get_untracked(),
+        store2
+            .conversation()
+            .composer()
+            .draft_prompt()
+            .get_untracked(),
         "unsaved before immediate close"
     );
 }
@@ -11982,9 +12380,7 @@ fn tray_quit_and_confirm_close_persist_layout_and_drafts_on_window_closed() {
     rt1.turn_until_quiescent(Duration::from_millis(16), 8);
     let home1 = rt1.program().state.home.path().to_path_buf();
 
-    rt1.update(
-        ConversationMsg::DraftPromptChanged(String::from("draft via tray quit")).into(),
-    );
+    rt1.update(ConversationMsg::DraftPromptChanged(String::from("draft via tray quit")).into());
     let tray_cmds = {
         let program = rt1.program_mut();
         let window = program
@@ -11992,12 +12388,10 @@ fn tray_quit_and_confirm_close_persist_layout_and_drafts_on_window_closed() {
             .get_mut(&WindowId::PRIMARY)
             .expect("primary window 1");
         let cx = window.document.context_mut();
-        program.state.inner.set_sidebar_width_px(
-            WindowId::PRIMARY,
-            cx,
-            276,
-            false,
-        );
+        program
+            .state
+            .inner
+            .set_sidebar_width_px(WindowId::PRIMARY, cx, 276, false);
         program
             .state
             .inner
@@ -12032,9 +12426,7 @@ fn tray_quit_and_confirm_close_persist_layout_and_drafts_on_window_closed() {
     rt2.turn_until_quiescent(Duration::from_millis(16), 8);
     let home2 = rt2.program().state.home.path().to_path_buf();
 
-    rt2.update(
-        ConversationMsg::DraftPromptChanged(String::from("draft via confirm close")).into(),
-    );
+    rt2.update(ConversationMsg::DraftPromptChanged(String::from("draft via confirm close")).into());
     let ask_cmds = {
         let program = rt2.program_mut();
         let window = program
@@ -12049,13 +12441,13 @@ fn tray_quit_and_confirm_close_persist_layout_and_drafts_on_window_closed() {
             .expect("live store 2");
         store
             .conversation()
+            .live()
             .generating_task_ids()
             .set(vec![String::from("active-task")]);
-        program.state.inner.set_right_terminal_dock_height_px(
-            WindowId::PRIMARY,
-            cx,
-            410,
-        );
+        program
+            .state
+            .inner
+            .set_right_terminal_dock_height_px(WindowId::PRIMARY, cx, 410);
         program
             .state
             .inner

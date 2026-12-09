@@ -87,7 +87,7 @@ pub(super) fn populated_sample_store() -> WorkbenchStore {
         Some(&view),
         true,
     );
-    store.conversation.draft_prompt = String::from("Continue refactoring");
+    store.conversation.composer.draft_prompt = String::from("Continue refactoring");
     store
 }
 

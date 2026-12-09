@@ -2,7 +2,11 @@ mod composer;
 mod interaction_cards;
 mod live_stream;
 mod timeline;
+mod timeline_primitives;
+pub(crate) mod timeline_row;
 mod welcome;
+
+pub use timeline_row::build_timeline_row;
 
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
@@ -18,9 +22,10 @@ use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole};
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
 use crate::panels::{CHAT_CONTENT_MAX_WIDTH, build_dock_tool_pane, build_settings_view};
 use crate::store::{
-    ConversationStoreStoreFields, InterruptedTaskRowStoreFields, LiveTaskStreamState,
-    LiveToolCallRow, SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    ConversationStoreStoreFields, InterruptedTaskRowStoreFields, LiveStreamStoreStoreFields,
+    LiveTaskStreamState, LiveToolCallRow, SettingsSection, SettingsStoreStoreFields,
+    ShellStoreStoreFields, TimelineStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkbenchTab,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -36,6 +41,7 @@ pub(crate) fn is_active_task_generating(store: Store<WorkbenchStore>) -> bool {
     !active_task.is_empty()
         && store
             .conversation()
+            .live()
             .generating_task_ids()
             .get()
             .iter()
@@ -49,6 +55,7 @@ pub(crate) fn active_live_stream(store: Store<WorkbenchStore>) -> Option<LiveTas
     }
     store
         .conversation()
+        .live()
         .live_streams()
         .get()
         .get(&active_task)
@@ -62,11 +69,13 @@ pub(crate) fn is_active_stream_visible(store: Store<WorkbenchStore>) -> bool {
     }
     let conv = store.conversation();
     let generating = conv
+        .live()
         .generating_task_ids()
         .get()
         .iter()
         .any(|id| id == &active_task);
     let handing_off = conv
+        .live()
         .live_streams()
         .get()
         .get(&active_task)
@@ -225,7 +234,8 @@ fn build_dock_workspace(store: Store<WorkbenchStore>) -> impl IntoView {
 
 fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
-    let is_empty = move || conv.timeline_entries().is_empty() && !is_active_stream_visible(store);
+    let is_empty =
+        move || conv.timeline().timeline_entries().is_empty() && !is_active_stream_visible(store);
     let top_stage_inner = dynamic(is_empty, move |empty| {
         if *empty {
             let v_spacer = |grow: f32| {
@@ -240,7 +250,7 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
                 Stack::fill_column(0.0)
                     .grow(1.0)
                     .shrink(1.0)
-                    .align(AlignSpec::Start)
+                    .align(AlignSpec::Center)
                     .justify(JustifySpec::Start)
                     .width(LengthSpec::Percent(100.0))
                     .min_width(LengthSpec::Px(0.0))
@@ -372,7 +382,7 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
         move || {
             shell.providers_initialized().get()
                 && !settings.provider_ready().get()
-                && !conv.timeline_entries().is_empty()
+                && !conv.timeline().timeline_entries().is_empty()
         },
         move || {
             callout(
@@ -397,9 +407,45 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
         },
     );
 
+    let blocking_interactions = when(
+        move || crate::store::has_blocking_interaction(store),
+        move || {
+            widget(
+                nana_ui::runtime::ScrollView::new(nana_ui::runtime::ScrollAxes::Vertical)
+                    .label("待确认交互")
+                    .with_layout(|layout| {
+                        layout.width = Some(LengthSpec::Fill);
+                        layout.min_width = Some(LengthSpec::Px(0.0));
+                        layout.min_height = Some(LengthSpec::Px(0.0));
+                        layout.max_height = Some(LengthSpec::Px(320.0));
+                        layout.allow_shrink = true;
+                    }),
+            )
+            .children(
+                widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Md)
+                        .width(LengthSpec::Fill)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    build_approval_section(store),
+                    build_plan_review_section(store),
+                    build_ask_user_section(store),
+                    crate::panels::settings::capabilities::build_mcp_elicitation_section(
+                        store,
+                        target_ids::CENTER_MCP_ELICITATION_ACCEPT_PREFIX,
+                        target_ids::CENTER_MCP_ELICITATION_DECLINE_PREFIX,
+                        true,
+                    ),
+                )),
+            )
+        },
+    );
+
     let body = widget(
         Stack::fill_column(0.0)
-            .gap_step(SpacingStep::Xl)
+            .gap_step(SpacingStep::Md)
             .width(LengthSpec::Percent(100.0))
             .max_width(CHAT_CONTENT_MAX_WIDTH)
             .min_width(LengthSpec::Px(0.0))
@@ -412,15 +458,7 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
         interrupted_banner,
         provider_warning_banner,
         top_stage,
-        build_approval_section(store),
-        build_plan_review_section(store),
-        build_ask_user_section(store),
-        crate::panels::settings::capabilities::build_mcp_elicitation_section(
-            store,
-            target_ids::CENTER_MCP_ELICITATION_ACCEPT_PREFIX,
-            target_ids::CENTER_MCP_ELICITATION_DECLINE_PREFIX,
-            true,
-        ),
+        blocking_interactions,
         build_composer_block(store),
     ));
 
@@ -429,7 +467,7 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
             Stack::fill_column(0.0)
                 .grow(1.0)
                 .shrink(1.0)
-                .padding_step(SpacingStep::PageTight, SpacingStep::Xxxl)
+                .padding_step(SpacingStep::PageTight, SpacingStep::Lg)
                 .min_width(LengthSpec::Px(0.0))
                 .hittable(),
         )

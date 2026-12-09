@@ -1,0 +1,1858 @@
+mod checkpoints_and_media;
+mod interactions;
+mod streaming;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use lilia_harness::{
+    AgentEvent, AskUserAnswer, ContextCompactionReport, HarnessError, InteractionRequest,
+    LiveTerminalChunk, ModelStreamEvent, PermissionDecision, PermissionDecisionKind,
+    PermissionRule, PermissionRuleAction, ReasoningEffort, TaskId, TaskStreamHandle,
+    TerminalStreamKind, approve_plan_resolution, build_ask_user_resolution,
+    cancel_interaction_resolution, parse_ask_user_form, parse_plan_submission,
+    reject_plan_with_feedback_resolution,
+};
+use nana_ui::RuntimeProgramContext;
+use nana_ui::runtime::view::StorePath;
+use nana_ui::runtime::{AppContext, DiffHunk, DiffLine, Entity, NativeMarkdown, OverlayHost};
+use nana_ui_platform::WindowId;
+
+use crate::composer::{
+    attachments_to_content_parts, expand_prompt_mentions_with_mcp, format_mcp_resource_value,
+    format_prompt_with_attachments, parse_slash_command, unrecognized_slash_command,
+};
+use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg, TerminalBrowserMsg};
+use crate::store::{
+    AskUserCardRow, AskUserOptionRow, AskUserQuestionRow, ComposerStoreStoreFields,
+    ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields, FilesStoreStoreFields,
+    GitStoreStoreFields, InteractionsStoreStoreFields, LiveStreamStoreStoreFields,
+    LiveTaskStreamState, LiveToolCallRow, PlanReviewCardRow, PlanStepRow, SettingsStoreStoreFields,
+    ShellStoreStoreFields, TerminalStoreStoreFields, TimelineStoreStoreFields,
+    ToolsStoreStoreFields, WorkbenchStoreStoreFields, has_blocking_interaction_untracked,
+    lilia_permission_mode_key, parse_lilia_permission_mode, permission_mode_label_zh,
+};
+use crate::timeline::{StepKind, TimelineRole};
+
+use super::file_dialog::FileDialogPurpose;
+use super::{ApprovalResolution, DesktopError, LiliaDesktopApp};
+
+#[cfg(test)]
+pub(crate) use checkpoints_and_media::{
+    build_markdown_export_from_entries, write_artifact_preview_file,
+};
+pub(crate) use checkpoints_and_media::{
+    decode_image_rgba8_bytes, parse_unified_diff_to_hunks, search_matches_for_entries,
+};
+#[cfg(test)]
+pub(crate) use interactions::build_ask_user_answers;
+pub(crate) use interactions::{extract_approval_rule_scope, interaction_rows_from_requests};
+
+impl LiliaDesktopApp {
+    pub(in crate::app) fn handle_conversation_message(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        message: ConversationMsg,
+    ) -> Result<(), DesktopError> {
+        match message {
+            ConversationMsg::PickComposerAttachments => {
+                if context.is_some() {
+                    self.request_file_dialog(window_id, FileDialogPurpose::ComposerAttachments);
+                }
+                Ok(())
+            }
+            ConversationMsg::AttachComposerFiles(paths) => self
+                .attach_composer_files_with_ctx(window_id, cx, context, paths)
+                .map(|_| ()),
+            ConversationMsg::PasteClipboardAttachments => self
+                .paste_clipboard_attachments_with_ctx(window_id, cx, context)
+                .map(|_| ()),
+            ConversationMsg::AttachmentsPrepared { rows, toast } => {
+                if let Some(store) = self.live_store(window_id, cx) {
+                    if !rows.is_empty() {
+                        let mut attachments = store
+                            .conversation()
+                            .composer()
+                            .composer_attachments()
+                            .get_untracked();
+                        attachments.extend(rows.iter().cloned());
+                        self.set_active_draft_attachments(window_id, cx, attachments);
+                        self.persist_drafts_sync();
+                        self.schedule_attachment_thumbnails(window_id, context, &rows);
+                    }
+                    if let Some((tone, msg)) = toast {
+                        self.show_toast(store, tone, msg);
+                    }
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                }
+                Ok(())
+            }
+            ConversationMsg::RemoveComposerAttachment(id) => {
+                self.remove_composer_attachment(window_id, cx, &id)
+            }
+            ConversationMsg::SelectMentionFile(rel_path) => {
+                self.select_mention_file(window_id, cx, &rel_path)
+            }
+            ConversationMsg::ExecuteSlashCommand(cmd) => self
+                .execute_slash_command(window_id, cx, context, &cmd)
+                .map(|_| ()),
+            ConversationMsg::SubmitPrompt => match context {
+                Some(ctx) => self.start_async_submit_prompt(window_id, cx, ctx, None, true),
+                None => self.submit_prompt(window_id, cx),
+            },
+            ConversationMsg::EditQueuedPrompt(item_id) => {
+                self.edit_queued_prompt(window_id, cx, &item_id)
+            }
+            ConversationMsg::CancelQueuedPrompt(item_id) => {
+                self.cancel_queued_prompt(window_id, cx, &item_id)
+            }
+            ConversationMsg::SteerQueuedPrompt(item_id) => {
+                self.steer_queued_prompt(window_id, cx, context, &item_id)
+            }
+            ConversationMsg::StreamReasoningDelta { task_id, delta } => {
+                self.handle_stream_reasoning_delta(window_id, cx, &task_id, &delta)
+            }
+            ConversationMsg::StreamTextDelta { task_id, delta } => {
+                self.handle_stream_text_delta(window_id, cx, &task_id, &delta)
+            }
+            ConversationMsg::StreamStatusNote { task_id, note } => {
+                self.handle_stream_status_note(window_id, cx, &task_id, &note)
+            }
+            ConversationMsg::StreamToolCallStarted {
+                task_id,
+                call_id,
+                tool_name,
+                summary,
+            } => self.handle_stream_tool_call_started(
+                window_id, &task_id, &call_id, &tool_name, &summary, cx,
+            ),
+            ConversationMsg::StreamToolCallFinished {
+                task_id,
+                call_id,
+                ok,
+                detail,
+            } => self
+                .handle_stream_tool_call_finished(window_id, &task_id, &call_id, ok, &detail, cx),
+            ConversationMsg::TurnFinished {
+                task_id,
+                status_note,
+                error,
+                cancelled,
+                completed_cleanly,
+            } => self.handle_turn_finished(
+                window_id,
+                cx,
+                &task_id,
+                status_note,
+                error,
+                cancelled,
+                completed_cleanly,
+            ),
+            ConversationMsg::StopGeneration => self.stop_generation(window_id, cx),
+            ConversationMsg::StopTaskGeneration(task_id) => {
+                self.stop_task_generation(window_id, cx, &task_id)
+            }
+            ConversationMsg::TogglePlanMode => self.toggle_plan_mode(window_id, cx),
+            ConversationMsg::CompactActiveSession => {
+                self.compact_active_session_with_ctx(window_id, cx, context)
+            }
+            ConversationMsg::CompactSessionCompleted { task_id, result } => {
+                self.handle_compact_session_completed(window_id, cx, &task_id, result)
+            }
+            ConversationMsg::ForkActiveSession => self.fork_task_at_turn(window_id, cx, None),
+            ConversationMsg::TimelineToggleExpand(row_id) => {
+                self.timeline_toggle_expand(window_id, cx, &row_id)
+            }
+            ConversationMsg::TimelineInspect(row_id) => {
+                self.timeline_inspect(window_id, cx, &row_id)
+            }
+            ConversationMsg::TimelineQuote(row_id) => self.timeline_quote(window_id, cx, &row_id),
+            ConversationMsg::TimelineCopy(row_id) => self.timeline_copy(window_id, cx, &row_id),
+            ConversationMsg::TimelineRetry(row_id) => {
+                self.retry_timeline_entry(window_id, cx, context, &row_id)
+            }
+            ConversationMsg::TimelineRegenerate(row_id) => match context {
+                Some(ctx) => self.start_async_regenerate(window_id, cx, ctx, &row_id),
+                None => Ok(()),
+            },
+            ConversationMsg::TimelineFork(row_id) => self.timeline_fork(window_id, cx, &row_id),
+            ConversationMsg::TimelineStartEdit(row_id) => {
+                self.timeline_start_edit(window_id, cx, &row_id)
+            }
+            ConversationMsg::CancelEditUserMessage => self.cancel_edit_user_message(window_id, cx),
+            ConversationMsg::RequestRestoreCodeCheckpoint(turn_id) => {
+                self.request_restore_code_checkpoint(window_id, cx, context, &turn_id)
+            }
+            ConversationMsg::SetCheckpointRewindConversation(rewind) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .conversation()
+                        .overlays()
+                        .checkpoint_restore_rewind_conversation()
+                        .set(rewind);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            ConversationMsg::ConfirmRestoreCodeCheckpoint {
+                turn_id,
+                rewind_conversation,
+            } => self.confirm_restore_code_checkpoint(
+                window_id,
+                cx,
+                context,
+                &turn_id,
+                rewind_conversation,
+            ),
+            ConversationMsg::CloseCheckpointRestoreDialog => {
+                self.close_checkpoint_restore_dialog(window_id, cx)
+            }
+            ConversationMsg::MarkCheckpointRestoreDialogClosed => {
+                self.mark_checkpoint_restore_dialog_closed(window_id, cx)
+            }
+            ConversationMsg::CodeCheckpointPreviewLoaded {
+                task_id,
+                turn_id,
+                reverted_turns,
+                files,
+                diff_summary,
+                error,
+            } => self.handle_code_checkpoint_preview_loaded(
+                window_id,
+                cx,
+                &task_id,
+                &turn_id,
+                reverted_turns,
+                files,
+                diff_summary,
+                error,
+            ),
+            ConversationMsg::CodeCheckpointRestored {
+                task_id,
+                turn_id,
+                rewind_conversation,
+                result,
+            } => self.handle_code_checkpoint_restored(
+                window_id,
+                cx,
+                context,
+                &task_id,
+                &turn_id,
+                rewind_conversation,
+                result,
+            ),
+            ConversationMsg::ToggleAskUserOption {
+                interaction_id,
+                question_id,
+                value,
+                multi_select,
+            } => self.toggle_ask_user_option(
+                window_id,
+                cx,
+                &interaction_id,
+                &question_id,
+                &value,
+                multi_select,
+            ),
+            ConversationMsg::SetAskUserFreeText { key, value } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let mut map = session
+                        .store
+                        .conversation()
+                        .interactions()
+                        .ask_user_free_texts()
+                        .get_untracked();
+                    map.insert(key, value);
+                    session
+                        .store
+                        .conversation()
+                        .interactions()
+                        .ask_user_free_texts()
+                        .set(map);
+                }
+                Ok(())
+            }
+            ConversationMsg::SetPlanRevisionFeedback {
+                interaction_id,
+                value,
+            } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let mut map = session
+                        .store
+                        .conversation()
+                        .interactions()
+                        .plan_revision_feedbacks()
+                        .get_untracked();
+                    map.insert(interaction_id, value);
+                    session
+                        .store
+                        .conversation()
+                        .interactions()
+                        .plan_revision_feedbacks()
+                        .set(map);
+                }
+                Ok(())
+            }
+            ConversationMsg::SubmitAskUser { interaction_id } => match context {
+                Some(ctx) => self.start_async_submit_ask_user(window_id, cx, ctx, &interaction_id),
+                None => Ok(()),
+            },
+            ConversationMsg::ApprovePlan { interaction_id } => match context {
+                Some(ctx) => self.start_async_approve_plan(window_id, cx, ctx, &interaction_id),
+                None => Ok(()),
+            },
+            ConversationMsg::RevisePlan { interaction_id } => match context {
+                Some(ctx) => self.start_async_revise_plan(window_id, cx, ctx, &interaction_id),
+                None => Ok(()),
+            },
+            ConversationMsg::CancelInteraction { interaction_id } => match context {
+                Some(ctx) => {
+                    self.start_async_cancel_interaction(window_id, cx, ctx, &interaction_id)
+                }
+                None => Ok(()),
+            },
+            ConversationMsg::ResolveApproval {
+                session_id,
+                turn_id,
+                action_id,
+                version,
+                approved,
+            } => {
+                let reason = if !approved {
+                    self.windows.get(&window_id).and_then(|s| {
+                        s.store
+                            .conversation()
+                            .interactions()
+                            .approval_rejection_reasons()
+                            .get_untracked()
+                            .get(&action_id)
+                            .map(|r| r.trim().to_owned())
+                            .filter(|r| !r.is_empty())
+                    })
+                } else {
+                    None
+                };
+                let resolution = ApprovalResolution {
+                    session_id,
+                    turn_id,
+                    action_id,
+                    version,
+                    approved,
+                };
+                match context {
+                    Some(ctx) => self
+                        .start_async_approval_with_reason(window_id, cx, ctx, resolution, reason),
+                    None => self.resolve_approval_with_reason(window_id, cx, resolution, reason),
+                }
+            }
+            ConversationMsg::SetApprovalRejectionReason { action_id, reason } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let mut map = session
+                        .store
+                        .conversation()
+                        .interactions()
+                        .approval_rejection_reasons()
+                        .get_untracked();
+                    if reason.is_empty() {
+                        map.remove(&action_id);
+                    } else {
+                        map.insert(action_id, reason);
+                    }
+                    session
+                        .store
+                        .conversation()
+                        .interactions()
+                        .approval_rejection_reasons()
+                        .set(map);
+                }
+                Ok(())
+            }
+            ConversationMsg::ResolveApprovalWithReason {
+                session_id,
+                turn_id,
+                action_id,
+                version,
+                approved,
+                reason,
+            } => {
+                let resolution = ApprovalResolution {
+                    session_id,
+                    turn_id,
+                    action_id,
+                    version,
+                    approved,
+                };
+                let cleaned_reason = reason
+                    .map(|r| r.trim().to_owned())
+                    .filter(|r| !r.is_empty());
+                match context {
+                    Some(ctx) => self.start_async_approval_with_reason(
+                        window_id,
+                        cx,
+                        ctx,
+                        resolution,
+                        cleaned_reason,
+                    ),
+                    None => {
+                        self.resolve_approval_with_reason(window_id, cx, resolution, cleaned_reason)
+                    }
+                }
+            }
+            ConversationMsg::ToggleLiveToolExpand(call_id) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let conv = session.store.conversation();
+                    let mut ids = conv.live().expanded_live_tool_ids().get_untracked();
+                    if ids.iter().any(|id| id == &call_id) {
+                        ids.retain(|id| id != &call_id);
+                    } else {
+                        ids.push(call_id);
+                    }
+                    conv.live().expanded_live_tool_ids().set(ids);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            ConversationMsg::InspectLiveTool {
+                tool_name,
+                summary,
+                detail,
+            } => self.inspect_live_tool(window_id, cx, &tool_name, &summary, &detail),
+            ConversationMsg::ExportConversationMarkdown => {
+                self.export_conversation_markdown(window_id, cx, context)
+            }
+            ConversationMsg::MarkdownExportPrepared {
+                markdown,
+                file_name,
+            } => {
+                if context.is_some() {
+                    self.request_file_dialog(
+                        window_id,
+                        FileDialogPurpose::MarkdownExport {
+                            markdown,
+                            file_name,
+                        },
+                    );
+                }
+                Ok(())
+            }
+            ConversationMsg::MarkdownExportCompleted { result } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let store = session.store;
+                    match result {
+                        Ok(Some(path)) => {
+                            self.show_toast(store, "success", format!("已导出对话：{path}"));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            self.show_toast(store, "danger", format!("导出对话失败：{err}"));
+                        }
+                    }
+                    self.sync_window_toast(window_id, cx)?;
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            ConversationMsg::OpenArtifactPreview {
+                title,
+                kind,
+                source,
+            } => self.open_artifact_preview(window_id, cx, &title, &kind, &source),
+            ConversationMsg::OpenArtifactInBrowser { kind, source } => {
+                self.open_artifact_in_browser(window_id, cx, &kind, &source)
+            }
+            ConversationMsg::CloseArtifactPreview => self.close_artifact_preview(window_id, cx),
+            ConversationMsg::MarkArtifactPreviewClosed => {
+                self.mark_artifact_preview_closed(window_id, cx)
+            }
+            ConversationMsg::DraftPromptChanged(next_text) => {
+                self.composer.prompt_history_cursor = None;
+                self.set_active_draft_prompt(window_id, cx, next_text);
+                self.timers.draft_persist_at = Some(Instant::now() + Duration::from_millis(800));
+                Ok(())
+            }
+            ConversationMsg::GlobalUsageLoaded(overview) => {
+                if let Some(session) = self.windows.get(&window_id)
+                    && session
+                        .store
+                        .conversation()
+                        .timeline()
+                        .global_usage()
+                        .get_untracked()
+                        != *overview
+                {
+                    session
+                        .store
+                        .conversation()
+                        .timeline()
+                        .global_usage()
+                        .set(*overview);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            ConversationMsg::AllowToolForSession {
+                session_id,
+                turn_id,
+                action_id,
+                version,
+                tool,
+            } => {
+                let resolution = ApprovalResolution {
+                    session_id,
+                    turn_id,
+                    action_id,
+                    version,
+                    approved: true,
+                };
+                self.allow_tool_for_session_and_approve(window_id, cx, context, resolution, &tool)
+            }
+            ConversationMsg::AllowToolDurablyAndApprove {
+                session_id,
+                turn_id,
+                action_id,
+                version,
+                tool,
+                pattern,
+            } => {
+                let resolution = ApprovalResolution {
+                    session_id,
+                    turn_id,
+                    action_id,
+                    version,
+                    approved: true,
+                };
+                self.allow_tool_durably_and_approve(
+                    window_id,
+                    cx,
+                    context,
+                    resolution,
+                    &tool,
+                    pattern.as_deref(),
+                )
+            }
+            ConversationMsg::AddDurablePermissionRule { tool, pattern } => {
+                self.add_durable_permission_rule(window_id, cx, &tool, pattern.as_deref())
+            }
+            ConversationMsg::RemoveDurablePermissionRule(rule_id) => {
+                self.remove_durable_permission_rule(window_id, cx, &rule_id)
+            }
+            ConversationMsg::ApproveAllPending => self.approve_all_pending(window_id, cx, context),
+            ConversationMsg::SetTaskPermissionMode(mode_key) => {
+                self.set_task_permission_mode(window_id, cx, &mode_key)
+            }
+            ConversationMsg::SetTaskModelOverride { provider_id, model } => {
+                self.set_task_model_override(window_id, cx, provider_id, model)
+            }
+            ConversationMsg::SetTaskReasoningEffort(effort_key) => {
+                self.set_task_reasoning_effort(window_id, cx, &effort_key)
+            }
+            ConversationMsg::CopyMarkdownCode(code) => {
+                self.copy_markdown_code(window_id, cx, &code)
+            }
+            ConversationMsg::OpenConversationSearch => self.open_conversation_search(window_id, cx),
+            ConversationMsg::CloseConversationSearch => {
+                self.close_conversation_search(window_id, cx)
+            }
+            ConversationMsg::SetConversationSearchQuery(query) => {
+                self.set_conversation_search_query(window_id, cx, query)
+            }
+            ConversationMsg::NextConversationSearchMatch => {
+                self.step_conversation_search_match(window_id, cx, 1)
+            }
+            ConversationMsg::PrevConversationSearchMatch => {
+                self.step_conversation_search_match(window_id, cx, -1)
+            }
+            ConversationMsg::OpenAttachmentPreview { path, title } => {
+                self.open_markdown_image_lightbox(window_id, cx, context, &path, &title)
+            }
+            ConversationMsg::InlineImagesDecoded(items) => {
+                self.handle_inline_images_decoded(window_id, cx, items)
+            }
+            ConversationMsg::AttachmentThumbnailsDecoded(items) => {
+                self.handle_attachment_thumbnails_decoded(window_id, cx, items)
+            }
+            ConversationMsg::ActivateMarkdownLink(url) => {
+                self.activate_markdown_link(window_id, cx, context, &url)
+            }
+            ConversationMsg::OpenMarkdownImage { source, alt } => {
+                self.open_markdown_image_lightbox(window_id, cx, context, &source, &alt)
+            }
+            ConversationMsg::MarkdownImageLightboxReady {
+                title,
+                width,
+                height,
+                rgba,
+            } => {
+                self.finish_open_markdown_image_lightbox(window_id, cx, title, width, height, &rgba)
+            }
+            ConversationMsg::OpenMarkdownDiagram { source } => {
+                self.open_markdown_diagram_lightbox(window_id, cx, &source)
+            }
+            ConversationMsg::CloseMarkdownLightbox => self.close_markdown_lightbox(window_id, cx),
+            ConversationMsg::MarkMarkdownLightboxClosed => {
+                self.mark_markdown_lightbox_closed(window_id, cx)
+            }
+            ConversationMsg::UseSkillInComposer(name) => {
+                self.use_skill_in_composer(window_id, cx, &name)?;
+                self.focus_composer(window_id, cx);
+                Ok(())
+            }
+            ConversationMsg::SkillPromptLoaded { skill_name, prompt } => {
+                let Some(store) = self.live_store(window_id, cx) else {
+                    return Ok(());
+                };
+                if let Some(ctx) = context {
+                    self.start_async_submit_prompt(window_id, cx, ctx, Some(prompt), false)?;
+                } else {
+                    self.set_active_draft_prompt(window_id, cx, prompt);
+                    self.show_toast(store, "info", format!("已载入技能 `{skill_name}`"));
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(in crate::app) fn is_task_generating(
+        store: nana_ui::runtime::view::Store<crate::store::WorkbenchStore>,
+        task_id: &str,
+    ) -> bool {
+        !task_id.is_empty()
+            && store
+                .conversation()
+                .live()
+                .generating_task_ids()
+                .get_untracked()
+                .iter()
+                .any(|id| id == task_id)
+    }
+
+    pub fn submit_prompt(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let active_task = store.shell().active_task_id().get_untracked();
+        if Self::is_task_generating(store, &active_task) {
+            return self.enqueue_active_composer_prompt(window_id, cx);
+        }
+        let prompt = store
+            .conversation()
+            .composer()
+            .draft_prompt()
+            .get_untracked();
+        let trimmed_prompt = prompt.trim();
+        if trimmed_prompt.is_empty() {
+            self.show_toast(store, "warning", "请先输入任务指令后再发送");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let attachments_empty = store
+            .conversation()
+            .composer()
+            .composer_attachments()
+            .get_untracked()
+            .is_empty();
+        if attachments_empty && !store.shell().active_tab().get_untracked().is_full_page() {
+            if self.execute_slash_command(window_id, cx, None, trimmed_prompt)? {
+                return Ok(());
+            }
+            let skills = store
+                .conversation()
+                .composer()
+                .discovered_skills()
+                .get_untracked();
+            if let Some(unknown) = unrecognized_slash_command(trimmed_prompt, &skills) {
+                self.show_toast(
+                    store,
+                    "warning",
+                    format!("未知命令 /{unknown}，输入 /help 查看可用命令"),
+                );
+                self.sync_window_toast(window_id, cx)?;
+                cx.flush_reactive()?;
+                return Ok(());
+            }
+        }
+
+        if !self.harness_read().has_registered_provider() {
+            if !store.shell().providers_initialized().get_untracked() {
+                self.queue_pending_provider_init_action(
+                    crate::app::PendingProviderInitAction::SyncSubmit { window_id },
+                );
+                self.show_toast(store, "info", "正在初始化模型服务，就绪后将自动发送...");
+                self.sync_window_toast(window_id, cx)?;
+                cx.flush_reactive()?;
+                return Ok(());
+            }
+            store.settings().provider_ready().set(false);
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "尚未配置模型服务，请先在设置中添加模型服务",
+            ))));
+        }
+
+        let current_project = store.shell().active_project_id().get_untracked();
+        let current_task = store.shell().active_task_id().get_untracked();
+        let (project_id, task_id) = if current_task.is_empty() {
+            let (pid, tid, _, _) = self.create_bound_task(&current_project)?;
+            (pid, tid)
+        } else {
+            (current_project, current_task)
+        };
+
+        let workspace_root = self.active_workspace_root(store)?;
+        let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        let guard = self.harness_read();
+        let expanded_prompt =
+            expand_prompt_mentions_with_mcp(&prompt, workspace_root.as_deref(), |server, uri| {
+                guard
+                    .read_mcp_resource(server, uri)
+                    .map(|val| format_mcp_resource_value(&val))
+                    .map_err(|e| e.to_string())
+            });
+        let _result = guard.run_task_prompt(&parsed_task, &expanded_prompt)?;
+        drop(guard);
+        self.record_prompt_history(&prompt);
+        self.clear_active_draft(window_id, cx);
+        self.persistence.remove_task_draft(&task_id);
+        self.persist_drafts_sync();
+        self.sync_store_from_harness(
+            store,
+            (!project_id.is_empty()).then_some(project_id.as_str()),
+            Some(&task_id),
+            None,
+        )?;
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(in crate::app) fn sync_active_queued_prompts_to_store(
+        &self,
+        store: nana_ui::runtime::view::Store<crate::store::WorkbenchStore>,
+        active_task_id: &str,
+    ) {
+        let next = if active_task_id.is_empty() {
+            Vec::new()
+        } else {
+            self.persistence
+                .queued_prompts()
+                .get(active_task_id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        if store
+            .conversation()
+            .composer()
+            .queued_prompts()
+            .get_untracked()
+            != next
+        {
+            store.conversation().composer().queued_prompts().set(next);
+        }
+    }
+
+    pub fn enqueue_active_composer_prompt(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if has_blocking_interaction_untracked(store) {
+            self.show_toast(store, "warning", "请先处理当前待确认的审批或交互请求");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        if store
+            .conversation()
+            .composer()
+            .editing_user_turn_index()
+            .get_untracked()
+            .is_some()
+        {
+            self.show_toast(store, "warning", "正在生成回复，暂不支持编辑历史消息");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let active_task = store.shell().active_task_id().get_untracked();
+        if active_task.is_empty() {
+            return Ok(());
+        }
+        let raw_prompt = store
+            .conversation()
+            .composer()
+            .draft_prompt()
+            .get_untracked();
+        let attachments = store
+            .conversation()
+            .composer()
+            .composer_attachments()
+            .get_untracked();
+        if raw_prompt.trim().is_empty() && attachments.is_empty() {
+            self.show_toast(store, "warning", "请先输入任务指令后再发送");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let seq = self
+            .composer
+            .next_queued_prompt_seq
+            .fetch_add(1, Ordering::Relaxed);
+        let item = crate::store::QueuedPromptItem {
+            id: format!("queue-{seq}"),
+            prompt: raw_prompt,
+            attachments,
+        };
+        self.persistence
+            .queued_prompts_mut()
+            .entry(active_task.clone())
+            .or_default()
+            .push(item);
+        self.clear_active_draft(window_id, cx);
+        self.persistence.remove_task_draft(&active_task);
+        self.persist_drafts_sync();
+        self.sync_active_queued_prompts_to_store(store, &active_task);
+        self.show_toast(store, "info", "已加入待发送队列，当前回复完成后将自动发送");
+        self.sync_window_toast(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn edit_queued_prompt(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        item_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(store) = self.live_store(window_id, cx) else {
+            return Ok(());
+        };
+        let active_task = store.shell().active_task_id().get_untracked();
+        if active_task.is_empty() {
+            return Ok(());
+        }
+        let removed =
+            if let Some(queue) = self.persistence.queued_prompts_mut().get_mut(&active_task) {
+                let item = queue
+                    .iter()
+                    .position(|entry| entry.id == item_id)
+                    .map(|pos| queue.remove(pos));
+                if queue.is_empty() {
+                    self.persistence.queued_prompts_mut().remove(&active_task);
+                }
+                item
+            } else {
+                None
+            };
+        let Some(item) = removed else {
+            return Ok(());
+        };
+        let existing_draft = store
+            .conversation()
+            .composer()
+            .draft_prompt()
+            .get_untracked();
+        let next_draft = if existing_draft.trim().is_empty() {
+            item.prompt
+        } else if item.prompt.trim().is_empty() {
+            existing_draft
+        } else {
+            format!("{}\n\n{}", item.prompt, existing_draft)
+        };
+        self.set_active_draft_prompt(window_id, cx, next_draft);
+        if !item.attachments.is_empty() {
+            let mut next_attachments = store
+                .conversation()
+                .composer()
+                .composer_attachments()
+                .get_untracked();
+            next_attachments.extend(item.attachments);
+            self.set_active_draft_attachments(window_id, cx, next_attachments);
+        }
+        self.persist_drafts_sync();
+        self.sync_active_queued_prompts_to_store(store, &active_task);
+        cx.flush_reactive()?;
+        self.focus_composer(window_id, cx);
+        Ok(())
+    }
+
+    pub fn cancel_queued_prompt(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        item_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(store) = self.live_store(window_id, cx) else {
+            return Ok(());
+        };
+        let active_task = store.shell().active_task_id().get_untracked();
+        if active_task.is_empty() {
+            return Ok(());
+        }
+        let removed =
+            if let Some(queue) = self.persistence.queued_prompts_mut().get_mut(&active_task) {
+                let item = queue
+                    .iter()
+                    .position(|entry| entry.id == item_id)
+                    .map(|pos| queue.remove(pos));
+                if queue.is_empty() {
+                    self.persistence.queued_prompts_mut().remove(&active_task);
+                }
+                item
+            } else {
+                None
+            };
+        if let Some(item) = removed {
+            let removed_paths: Vec<String> = item
+                .attachments
+                .into_iter()
+                .map(|att| att.stored_path)
+                .collect();
+            if !removed_paths.is_empty() {
+                let attachments_root =
+                    crate::composer::attachments_dir(self.harness_read().paths().home());
+                std::thread::spawn(move || {
+                    if let Ok(sandbox) = lilia_harness::WorkspaceSandbox::new(&attachments_root) {
+                        for stored in removed_paths {
+                            if let Some(file_name) = std::path::Path::new(&stored)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                && let Ok(resolved) = sandbox.resolve_existing(file_name)
+                            {
+                                let _ = std::fs::remove_file(&resolved);
+                            }
+                        }
+                    }
+                });
+            }
+            self.persist_drafts_sync();
+            self.sync_active_queued_prompts_to_store(store, &active_task);
+            cx.flush_reactive()?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::app) fn steer_queued_prompt(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        item_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if has_blocking_interaction_untracked(store) {
+            self.show_toast(store, "warning", "请先处理当前待确认的审批或交互请求");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let active_task = store.shell().active_task_id().get_untracked();
+        if active_task.is_empty() {
+            return Ok(());
+        }
+        let moved = if let Some(queue) = self.persistence.queued_prompts_mut().get_mut(&active_task)
+        {
+            if let Some(pos) = queue.iter().position(|entry| entry.id == item_id) {
+                let item = queue.remove(pos);
+                queue.insert(0, item);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !moved {
+            return Ok(());
+        }
+        self.persist_drafts_sync();
+        self.sync_active_queued_prompts_to_store(store, &active_task);
+        if Self::is_task_generating(store, &active_task) {
+            self.composer
+                .steer_queued_task_ids
+                .insert(active_task.clone());
+            self.stop_task_generation(window_id, cx, &active_task)?;
+            self.show_toast(store, "info", "正在中断当前步骤以立即发送排队消息...");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let next_item = self
+            .persistence
+            .queued_prompts_mut()
+            .get_mut(&active_task)
+            .and_then(|queue| (!queue.is_empty()).then(|| queue.remove(0)));
+        if self
+            .persistence
+            .queued_prompts()
+            .get(&active_task)
+            .is_some_and(Vec::is_empty)
+        {
+            self.persistence.queued_prompts_mut().remove(&active_task);
+        }
+        self.persist_drafts_sync();
+        self.sync_active_queued_prompts_to_store(store, &active_task);
+        if let Some(item) = next_item {
+            if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+                self.dispatch_queued_prompt_async(
+                    window_id,
+                    cx,
+                    &dispatch_ctx,
+                    &active_task,
+                    item,
+                )?;
+            } else {
+                self.dispatch_queued_prompt_sync(window_id, cx, &active_task, item)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn workspace_root_for_task(&self, task_id: &str) -> Option<std::path::PathBuf> {
+        let guard = self.harness_read();
+        let tasks = guard.list_tasks().ok()?;
+        let project_id = tasks
+            .iter()
+            .find(|t| t.id.as_str() == task_id)
+            .and_then(|t| t.project_id.as_ref())?;
+        let projects = guard.list_projects().ok()?;
+        projects
+            .iter()
+            .find(|p| &p.id == project_id)
+            .and_then(super::coding::project_workspace_root)
+    }
+
+    pub(super) fn dispatch_queued_prompt_async(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        task_id: &str,
+        item: crate::store::QueuedPromptItem,
+    ) -> Result<(), DesktopError> {
+        let trimmed_raw = item.prompt.trim().to_owned();
+        let attachments = item.attachments.clone();
+        if attachments.is_empty() && trimmed_raw.starts_with('/') {
+            let is_active_task = self
+                .windows
+                .get(&window_id)
+                .is_some_and(|s| s.store.shell().active_task_id().get_untracked() == task_id);
+            let skills = self
+                .windows
+                .get(&window_id)
+                .map(|s| {
+                    s.store
+                        .conversation()
+                        .composer()
+                        .discovered_skills()
+                        .get_untracked()
+                })
+                .unwrap_or_default();
+            if is_active_task
+                && parse_slash_command(&trimmed_raw, &skills).is_some()
+                && self.execute_slash_command(window_id, cx, Some(context), &trimmed_raw)?
+            {
+                self.persist_drafts_sync();
+                return Ok(());
+            }
+        }
+        let workspace_root = self.workspace_root_for_task(task_id);
+        let parts = attachments_to_content_parts(&attachments);
+        let spawn_res = self.spawn_turn_worker(
+            window_id,
+            cx,
+            context,
+            task_id.to_owned(),
+            "正在发送排队消息...",
+            move |exec, tid| {
+                let expanded_raw = expand_prompt_mentions_with_mcp(
+                    &trimmed_raw,
+                    workspace_root.as_deref(),
+                    |server, uri| {
+                        exec.read_mcp_resource(server, uri)
+                            .map(|val| format_mcp_resource_value(&val))
+                            .map_err(|e| e.to_string())
+                    },
+                );
+                let effective_prompt = format_prompt_with_attachments(&expanded_raw, &attachments);
+                exec.run_task_prompt_with_parts(tid, &effective_prompt, parts)
+            },
+        );
+        if spawn_res.is_err() {
+            self.persistence
+                .queued_prompts_mut()
+                .entry(task_id.to_owned())
+                .or_default()
+                .insert(0, item);
+            self.persist_drafts_sync();
+            if let Some(session) = self.windows.get(&window_id) {
+                let active_task = session.store.shell().active_task_id().get_untracked();
+                self.sync_active_queued_prompts_to_store(session.store, &active_task);
+            }
+        } else {
+            self.record_prompt_history(&item.prompt);
+            self.persist_drafts_sync();
+        }
+        spawn_res
+    }
+
+    pub(crate) fn dispatch_queued_prompt_sync(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+        item: crate::store::QueuedPromptItem,
+    ) -> Result<(), DesktopError> {
+        let trimmed_raw = item.prompt.trim().to_owned();
+        if item.attachments.is_empty() && trimmed_raw.starts_with('/') {
+            let is_active_task = self
+                .windows
+                .get(&window_id)
+                .is_some_and(|s| s.store.shell().active_task_id().get_untracked() == task_id);
+            let skills = self
+                .windows
+                .get(&window_id)
+                .map(|s| {
+                    s.store
+                        .conversation()
+                        .composer()
+                        .discovered_skills()
+                        .get_untracked()
+                })
+                .unwrap_or_default();
+            if is_active_task
+                && parse_slash_command(&trimmed_raw, &skills).is_some()
+                && self.execute_slash_command(window_id, cx, None, &trimmed_raw)?
+            {
+                self.persist_drafts_sync();
+                return Ok(());
+            }
+        }
+        let workspace_root = self.workspace_root_for_task(task_id);
+        let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
+        let run_res = {
+            let guard = self.harness_read();
+            let expanded_raw = expand_prompt_mentions_with_mcp(
+                &trimmed_raw,
+                workspace_root.as_deref(),
+                |server, uri| {
+                    guard
+                        .read_mcp_resource(server, uri)
+                        .map(|val| format_mcp_resource_value(&val))
+                        .map_err(|e| e.to_string())
+                },
+            );
+            let effective_prompt = format_prompt_with_attachments(&expanded_raw, &item.attachments);
+            let parts = attachments_to_content_parts(&item.attachments);
+            guard.run_task_prompt_with_parts(&parsed_task, &effective_prompt, parts)
+        };
+        if let Err(err) = run_res {
+            self.persistence
+                .queued_prompts_mut()
+                .entry(task_id.to_owned())
+                .or_default()
+                .insert(0, item);
+            self.persist_drafts_sync();
+            if let Some(session) = self.windows.get(&window_id) {
+                let active_task = session.store.shell().active_task_id().get_untracked();
+                self.sync_active_queued_prompts_to_store(session.store, &active_task);
+            }
+            return Err(DesktopError::Harness(err));
+        }
+        self.record_prompt_history(&item.prompt);
+        self.persist_drafts_sync();
+        if let Some(session) = self.windows.get(&window_id) {
+            let store = session.store;
+            let active_project = store.shell().active_project_id().get_untracked();
+            let active_task = store.shell().active_task_id().get_untracked();
+            let sync_task = if active_task.is_empty() {
+                task_id
+            } else {
+                active_task.as_str()
+            };
+            self.sync_store_from_harness(
+                store,
+                (!active_project.is_empty()).then_some(active_project.as_str()),
+                Some(sync_task),
+                None,
+            )?;
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn toggle_plan_mode(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let current_project = store.shell().active_project_id().get_untracked();
+        let current_task = store.shell().active_task_id().get_untracked();
+        let (project_id, task_id) = if current_task.is_empty() {
+            let (pid, tid, _, created_default) = self.create_bound_task(&current_project)?;
+            if created_default {
+                self.show_toast(
+                    store,
+                    "info",
+                    "未打开本地项目，已默认关联当前目录，可随时在左下角切换项目",
+                );
+            }
+            (pid, tid)
+        } else {
+            (current_project, current_task)
+        };
+        let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        let next = !self.harness_read().is_task_plan_mode(&parsed_task);
+        self.harness_read().set_task_plan_mode(&parsed_task, next)?;
+        store
+            .conversation()
+            .composer()
+            .plan_mode_enabled()
+            .set(next);
+        let msg = if next {
+            "已开启计划模式（只读规划，批准后执行）"
+        } else {
+            "已关闭计划模式"
+        };
+        self.sync_store_from_harness(
+            store,
+            (!project_id.is_empty()).then_some(project_id.as_str()),
+            Some(&task_id),
+            None,
+        )?;
+        self.show_toast(store, "info", msg);
+        self.sync_window_toast(window_id, cx)?;
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn fork_task_at_turn(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        at_user_turn_index: Option<usize>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let current_task = store.shell().active_task_id().get_untracked();
+        if current_task.is_empty() {
+            self.show_toast(store, "warning", "当前没有可分叉的会话");
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let parsed_task = TaskId::new(&current_task).map_err(HarnessError::from)?;
+        let forked = self
+            .harness_read()
+            .fork_task(&parsed_task, at_user_turn_index)?;
+        let project_id = forked
+            .project_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned())
+            .unwrap_or_else(|| store.shell().active_project_id().get_untracked());
+        let msg = format!("已分叉新会话：{}", forked.title);
+        self.sync_store_from_harness(
+            store,
+            (!project_id.is_empty()).then_some(project_id.as_str()),
+            Some(forked.id.as_str()),
+            None,
+        )?;
+        self.show_toast(store, "success", msg);
+        self.sync_breadcrumb(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn timeline_fork(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        row_id: &str,
+    ) -> Result<(), DesktopError> {
+        let at_turn = self.windows.get(&window_id).and_then(|session| {
+            session
+                .store
+                .conversation()
+                .timeline()
+                .timeline_entries()
+                .get_untracked()
+                .into_iter()
+                .find(|entry| entry.id == row_id)
+                .and_then(|entry| entry.user_turn_index)
+        });
+        self.fork_task_at_turn(window_id, cx, at_turn)
+    }
+
+    pub fn compact_active_session(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        self.compact_active_session_with_ctx(window_id, cx, None)
+    }
+
+    pub(in crate::app) fn compact_active_session_with_ctx(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let current_task = store.shell().active_task_id().get_untracked();
+        if current_task.is_empty() {
+            self.show_toast(store, "warning", "当前没有可压缩的会话");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        if Self::is_task_generating(store, &current_task) {
+            self.show_toast(
+                store,
+                "warning",
+                "当前会话正在生成回复，请完成后再压缩上下文",
+            );
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            self.show_toast(store, "info", "正在压缩会话上下文...");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            let harness = self.harness_arc();
+            let task_id_owned = current_task.clone();
+            std::thread::spawn(move || {
+                let res = TaskId::new(&task_id_owned)
+                    .map_err(|err| err.to_string())
+                    .and_then(|parsed_task| {
+                        let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .compact_task_session(&parsed_task)
+                            .map_err(|err| err.to_string())
+                    });
+                dispatch_ctx.dispatch(
+                    ConversationMsg::CompactSessionCompleted {
+                        task_id: task_id_owned,
+                        result: res,
+                    }
+                    .into(),
+                );
+            });
+            return Ok(());
+        }
+        let parsed_task = TaskId::new(&current_task).map_err(HarnessError::from)?;
+        let res = self
+            .harness_read()
+            .compact_task_session(&parsed_task)
+            .map_err(|err| err.to_string());
+        self.handle_compact_session_completed(window_id, cx, &current_task, res)
+    }
+
+    pub(in crate::app) fn handle_compact_session_completed(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+        result: Result<ContextCompactionReport, String>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let current_project = store.shell().active_project_id().get_untracked();
+        let active_task = store.shell().active_task_id().get_untracked();
+        match result {
+            Ok(report) => {
+                let msg = if report.compacted {
+                    format!(
+                        "已压缩上下文：合并 {} 轮历史，保留最近 {} 轮",
+                        report.summarized_turns, report.preserved_turns
+                    )
+                } else {
+                    String::from("当前会话上下文较短，暂无需压缩")
+                };
+                if active_task == task_id {
+                    self.sync_store_from_harness(
+                        store,
+                        (!current_project.is_empty()).then_some(current_project.as_str()),
+                        Some(task_id),
+                        None,
+                    )?;
+                }
+                self.show_toast(store, "info", msg);
+            }
+            Err(err) => {
+                self.show_toast(store, "danger", format!("压缩上下文失败：{err}"));
+            }
+        }
+        self.sync_window_toast(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn timeline_start_edit(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        row_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let active_task = store.shell().active_task_id().get_untracked();
+        let Some(entry) = store
+            .conversation()
+            .timeline()
+            .timeline_entries()
+            .get_untracked()
+            .into_iter()
+            .find(|item| item.id == row_id)
+        else {
+            return Ok(());
+        };
+        let Some(turn_idx) = entry.user_turn_index else {
+            return Ok(());
+        };
+        if store
+            .conversation()
+            .composer()
+            .editing_user_turn_index()
+            .get_untracked()
+            .is_none()
+        {
+            self.composer.pre_edit_drafts.insert(
+                active_task,
+                (
+                    store
+                        .conversation()
+                        .composer()
+                        .draft_prompt()
+                        .get_untracked(),
+                    store
+                        .conversation()
+                        .composer()
+                        .composer_attachments()
+                        .get_untracked(),
+                ),
+            );
+        }
+        store
+            .conversation()
+            .composer()
+            .editing_user_turn_index()
+            .set(Some(turn_idx));
+        store
+            .conversation()
+            .composer()
+            .draft_prompt()
+            .set(entry.markdown);
+        cx.flush_reactive()?;
+        self.focus_composer(window_id, cx);
+        Ok(())
+    }
+
+    pub fn cancel_edit_user_message(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let active_task = store.shell().active_task_id().get_untracked();
+        store
+            .conversation()
+            .composer()
+            .editing_user_turn_index()
+            .set(None);
+        let (restored_draft, restored_attachments) = self
+            .composer
+            .pre_edit_drafts
+            .remove(&active_task)
+            .unwrap_or_else(|| (String::new(), Vec::new()));
+        self.set_active_draft_prompt(window_id, cx, restored_draft);
+        self.set_active_draft_attachments(window_id, cx, restored_attachments.clone());
+        let ctx = self.dispatch_context_for(window_id, None);
+        self.schedule_attachment_thumbnails(window_id, ctx.as_ref(), &restored_attachments);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn stop_generation(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let active_task_id = session.store.shell().active_task_id().get_untracked();
+        if active_task_id.is_empty() {
+            return Ok(());
+        }
+        self.stop_task_generation(window_id, cx, &active_task_id)
+    }
+
+    pub fn stop_task_generation(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        if !Self::is_task_generating(store, task_id) {
+            return Ok(());
+        }
+        if let Ok(parsed) = TaskId::new(task_id) {
+            let _ = self.harness_read().interrupt_task(&parsed);
+        }
+        let mut streams = store.conversation().live().live_streams().get_untracked();
+        if let Some(stream) = streams.get_mut(task_id) {
+            stream.status_label = String::from("正在停止...");
+        }
+        store.conversation().live().live_streams().set(streams);
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(in crate::app) fn set_task_model_override(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        provider_id: Option<String>,
+        model: Option<String>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let task_id = store.shell().active_task_id().get_untracked();
+        let cleaned_provider = provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let cleaned_model = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Ok(parsed_task) = TaskId::new(&task_id) {
+            let override_res = {
+                let guard = self.harness_read();
+                guard
+                    .set_task_provider_override(&parsed_task, cleaned_provider.as_deref())
+                    .and_then(|_| {
+                        guard.set_task_model_override(&parsed_task, cleaned_model.as_deref())
+                    })
+            };
+            if let Err(err) = override_res {
+                self.show_toast(store, "danger", err.to_string());
+                self.sync_window_toast(window_id, cx)?;
+                cx.flush_reactive()?;
+                return Ok(());
+            }
+        } else if let Some(pid) = cleaned_provider.as_deref() {
+            let res = self.harness_read().set_default_provider_profile(pid);
+            if let Err(err) = res {
+                self.show_toast(store, "danger", err.to_string());
+                self.sync_window_toast(window_id, cx)?;
+                cx.flush_reactive()?;
+                return Ok(());
+            }
+        }
+        store
+            .conversation()
+            .composer()
+            .task_provider_override()
+            .set(cleaned_provider);
+        store
+            .conversation()
+            .composer()
+            .task_model_override()
+            .set(cleaned_model.clone());
+        let active_project = store.shell().active_project_id().get_untracked();
+        self.sync_store_from_harness(
+            store,
+            (!active_project.is_empty()).then_some(active_project.as_str()),
+            (!task_id.is_empty()).then_some(task_id.as_str()),
+            None,
+        )?;
+        let label = cleaned_model.unwrap_or_else(|| String::from("全局默认模型"));
+        self.show_toast(store, "info", format!("当前会话模型已切换为 {label}"));
+        self.sync_window_toast(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(in crate::app) fn set_task_reasoning_effort(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        effort_key: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let effort = match effort_key.trim().to_ascii_lowercase().as_str() {
+            "low" => ReasoningEffort::Low,
+            "medium" => ReasoningEffort::Medium,
+            "high" => ReasoningEffort::High,
+            _ => ReasoningEffort::Auto,
+        };
+        let normalized = match effort {
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+            ReasoningEffort::Auto => "auto",
+        };
+        let task_id = store.shell().active_task_id().get_untracked();
+        if let Ok(parsed_task) = TaskId::new(&task_id) {
+            self.harness_read()
+                .set_task_reasoning_effort(&parsed_task, effort)?;
+        }
+        store
+            .conversation()
+            .composer()
+            .task_reasoning_effort()
+            .set(normalized.to_owned());
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(in crate::app) fn retry_timeline_entry(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        row_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let task_id = store.shell().active_task_id().get_untracked();
+        if Self::is_task_generating(store, &task_id) {
+            self.show_toast(
+                store,
+                "warning",
+                "当前会话正在生成回复，请等待完成或先点击停止",
+            );
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        if has_blocking_interaction_untracked(store) {
+            self.show_toast(store, "warning", "请先处理当前待确认的审批或交互请求");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        if task_id.is_empty() {
+            return Ok(());
+        }
+        let has_provider = store.settings().provider_ready().get_untracked()
+            || self.harness_read().has_registered_provider();
+        if !has_provider {
+            if !store.shell().providers_initialized().get_untracked() {
+                self.queue_pending_provider_init_action(
+                    crate::app::PendingProviderInitAction::Retry {
+                        window_id,
+                        row_id: row_id.to_owned(),
+                    },
+                );
+                self.show_toast(store, "info", "模型服务正在初始化，就绪后将自动重试...");
+                self.sync_window_toast(window_id, cx)?;
+                cx.flush_reactive()?;
+                return Ok(());
+            }
+            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
+                "尚未配置模型服务，请先在设置中添加模型服务",
+            ))));
+        }
+
+        let entries = store
+            .conversation()
+            .timeline()
+            .timeline_entries()
+            .get_untracked();
+        let Some(idx) = entries.iter().position(|e| e.id == row_id) else {
+            return Ok(());
+        };
+        let target_turn = entries[idx]
+            .user_turn_index
+            .or_else(|| entries[..=idx].iter().rev().find_map(|e| e.user_turn_index));
+        let Some(target_turn) = target_turn else {
+            self.show_toast(store, "warning", "未找到可重试的对话轮次");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        };
+
+        if let Some(ctx) = context {
+            self.spawn_turn_worker_with_prepare(
+                window_id,
+                cx,
+                ctx,
+                task_id,
+                "正在重试本轮...",
+                move |exec, tid| {
+                    let prepared = exec.prepare_regenerate_session(tid, Some(target_turn))?;
+                    Ok((prepared.session_id.clone(), prepared))
+                },
+                |exec, _tid, prepared| exec.run_prepared_turn(&prepared),
+            )
+        } else {
+            let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+            let exec = self.harness_read().turn_executor();
+            let prepared = exec.prepare_regenerate_session(&parsed_task, Some(target_turn))?;
+            let _ = exec.run_prepared_turn(&prepared)?;
+            let current_project = store.shell().active_project_id().get_untracked();
+            self.sync_store_from_harness(
+                store,
+                (!current_project.is_empty()).then_some(current_project.as_str()),
+                Some(&task_id),
+                None,
+            )?;
+            cx.flush_reactive()?;
+            Ok(())
+        }
+    }
+
+    pub(in crate::app) fn inspect_live_tool(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        tool_name: &str,
+        summary: &str,
+        detail: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let kind = StepKind::from_tool(tool_name);
+        let haystack = format!("{tool_name} {summary} {detail}");
+        let focus_file = store
+            .tools()
+            .git()
+            .diff_files()
+            .get_untracked()
+            .into_iter()
+            .map(|f| f.path)
+            .chain(
+                store
+                    .tools()
+                    .git()
+                    .git_entries()
+                    .get_untracked()
+                    .into_iter()
+                    .map(|e| e.path),
+            )
+            .chain(
+                store
+                    .tools()
+                    .files()
+                    .workspace_files()
+                    .get_untracked()
+                    .into_iter()
+                    .filter(|e| !e.is_dir)
+                    .map(|e| e.path),
+            )
+            .find(|p| !p.is_empty() && haystack.contains(p.as_str()));
+
+        match kind {
+            StepKind::Read => {
+                if let Some(rel_path) = focus_file {
+                    self.open_activity_detail(
+                        window_id,
+                        cx,
+                        crate::store::WorkbenchTab::Files,
+                        Some(rel_path.clone()),
+                    )?;
+                    return self.select_workspace_file_with_ctx(window_id, cx, None, &rel_path);
+                }
+                self.open_activity_detail(window_id, cx, crate::store::WorkbenchTab::Files, None)
+            }
+            StepKind::Search => {
+                if let Some(rel_path) = focus_file {
+                    self.open_activity_detail(
+                        window_id,
+                        cx,
+                        crate::store::WorkbenchTab::Files,
+                        Some(rel_path),
+                    )
+                } else {
+                    let q = summary.trim();
+                    if !q.is_empty() {
+                        store
+                            .tools()
+                            .files()
+                            .workspace_search_query()
+                            .set(q.to_owned());
+                    }
+                    self.open_activity_detail(
+                        window_id,
+                        cx,
+                        crate::store::WorkbenchTab::Files,
+                        None,
+                    )
+                }
+            }
+            StepKind::Edit | StepKind::FileChange => self.open_activity_detail(
+                window_id,
+                cx,
+                crate::store::WorkbenchTab::Diff,
+                focus_file,
+            ),
+            StepKind::Run => {
+                self.open_activity_detail(window_id, cx, crate::store::WorkbenchTab::Terminal, None)
+            }
+            StepKind::Web => {
+                self.open_activity_detail(window_id, cx, crate::store::WorkbenchTab::Browser, None)
+            }
+            StepKind::Agent => self.open_activity_detail(
+                window_id,
+                cx,
+                crate::store::WorkbenchTab::Subagents,
+                None,
+            ),
+            _ => Ok(()),
+        }
+    }
+}

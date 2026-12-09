@@ -173,7 +173,7 @@ impl LiliaDesktopApp {
     ) -> Result<Vec<WindowCommand>, DesktopError> {
         match event {
             TrayEvent::ShowWindow => {
-                self.window_hidden = false;
+                self.ui.window_hidden = false;
                 Ok(vec![
                     WindowCommand::SetSkipTaskbar {
                         id: window_id,
@@ -187,7 +187,7 @@ impl LiliaDesktopApp {
                 ])
             }
             TrayEvent::HideWindow => {
-                self.window_hidden = true;
+                self.ui.window_hidden = true;
                 Ok(vec![
                     WindowCommand::SetMinimized {
                         id: window_id,
@@ -200,7 +200,7 @@ impl LiliaDesktopApp {
                 ])
             }
             TrayEvent::NewTask => {
-                self.window_hidden = false;
+                self.ui.window_hidden = false;
                 let active_project = self
                     .windows
                     .get(&window_id)
@@ -255,7 +255,7 @@ impl LiliaDesktopApp {
                         )
                         .is_ok()
                 {
-                    self.window_hidden = false;
+                    self.ui.window_hidden = false;
                     return Ok(vec![
                         WindowCommand::SetSkipTaskbar {
                             id: window_id,
@@ -268,7 +268,7 @@ impl LiliaDesktopApp {
                         WindowCommand::Focus(window_id),
                     ]);
                 }
-                self.confirm_close_bypass = true;
+                self.ui.confirm_close_bypass = true;
                 self.shutdown_tray_and_keep_awake();
                 Ok(vec![WindowCommand::Close(window_id)])
             }

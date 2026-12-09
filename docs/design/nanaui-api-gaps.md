@@ -81,6 +81,7 @@
 - **`DesktopShell` 缺失折叠动画时钟驱动**：`DesktopShell` 虽持有 `WorkspaceModel`，但内部不自动泵送 `WorkspaceModel::animation_sample`，调用 `WorkspaceMutation::SetRegionCollapsed` 不会推进折叠动画。当前应用继续使用 `SetRegionVisible(RegionId::*, visible)`。
 - **`ToastParts` 未暴露关闭按钮句柄**：`Toast` 在内部构造关闭按钮，但未提供公开句柄或 `.close_button(...)` slot，导致测试/调试无法将 `target_ids::TOAST_DISMISS` 直接绑定到 `Toast` 的关闭按钮实体。
 - **`HostTextureRegistry` 与运行时动态 PNG 截屏**：`HostTexture::new(&GpuTexture)` 要求调用方持有 NanaUI 内部 WGPU 设备创建的 `GpuTexture`，而 `ApplicationState` 不向应用暴露 `wgpu::Device` 或 CPU 像素/PNG 上传接口（如 `HostTexture::from_rgba`），且 `Thumbnail` 按列表行 `ControlSize` 固定高度。因此浏览器面板的动态 PNG 文件截屏预览（`panels/browser_view.rs`）继续使用 `SnapshotImagePainter` 配合缓存的 data URI 调用 `PaintContext::image`。
+- **`FindReplaceBar::new()` 未设 `DisplaySpec::Flex`**：`FindReplaceBar::new()` 在 `layout` 上仅设了 `direction = FlexDirection::Column` 而未设置 `display = DisplaySpec::Flex`，导致折叠态仅含“查找替换”按钮时容器仍处于 Block 布局并忽略 `align_items`，使窄宽度按钮被拉伸至全宽且文字居中。应用侧在构造 `FindReplaceBar` 后显式补齐 `layout.display = Some(DisplaySpec::Flex)` 与 `layout.align_items = AlignSpec::Start` 绕过。
 
 ## 下沉评审补充（NanaUI `d404e9314`）
 

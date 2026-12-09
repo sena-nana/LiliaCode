@@ -15,9 +15,10 @@ use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, ThemeToken, TypeRole, sp
 
 use crate::messages::{ConversationMsg, DesktopMessage};
 use crate::panels::build_timeline_row;
-use crate::panels::timeline_row::row_action;
+use crate::panels::conversation::timeline_primitives::row_action;
 use crate::store::{
-    ConversationStoreStoreFields, ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    ConversationStoreStoreFields, ShellStoreStoreFields, TimelineStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields,
 };
 use crate::target_ids::{self, TargetRegistry, bind_target};
 use crate::view::DesktopDispatcher;
@@ -30,21 +31,24 @@ pub(super) fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoV
     let at_bottom = signal(true);
     let scroll_ref = entity_ref::<ScrollView>();
     let list_ref = virtual_list_ref::<u64>();
-    let keyed_timeline = conv.timeline_entries().keyed(|row| row.id.clone());
+    let keyed_timeline = conv
+        .timeline()
+        .timeline_entries()
+        .keyed(|row| row.id.clone());
     let _reset_scroll_on_task = watch_effect(move || {
         let _ = shell.active_task_id().get();
         at_bottom.set_if_changed(true);
     });
     let scroll_list_ref = list_ref.clone();
     let _scroll_to_search_match = watch_effect(move || {
-        if !conv.search_open().get() {
+        if !conv.timeline().search_open().get() {
             return;
         }
-        let matches = conv.search_match_ids().get();
+        let matches = conv.timeline().search_match_ids().get();
         if matches.is_empty() {
             return;
         }
-        let idx = conv.search_active_index().get() % matches.len();
+        let idx = conv.timeline().search_active_index().get() % matches.len();
         if let Some(target_row_id) = matches.get(idx) {
             let row_key = nana_ui::runtime::view::Item::id(&keyed_timeline.at(target_row_id));
             at_bottom.set_if_changed(false);
@@ -61,7 +65,7 @@ pub(super) fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoV
 
     let timeline_flow = widget(
         Stack::column(0.0)
-            .gap_step(SpacingStep::Xs)
+            .gap(0.0)
             .width(LengthSpec::Fill)
             .min_width(LengthSpec::Px(0.0)),
     )
@@ -142,11 +146,11 @@ pub(super) fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoV
 fn build_conversation_search_bar(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
     when(
-        move || conv.search_open().get(),
+        move || conv.timeline().search_open().get(),
         move || {
-            let query_sig = signal(conv.search_query().get_untracked());
+            let query_sig = signal(conv.timeline().search_query().get_untracked());
             let _sync_query = watch_effect(move || {
-                let upstream = conv.search_query().get();
+                let upstream = conv.timeline().search_query().get();
                 query_sig.set_if_changed(upstream);
             });
             let input_ref = node_ref();
@@ -178,7 +182,7 @@ fn build_conversation_search_bar(store: Store<WorkbenchStore>) -> impl IntoView 
                 .clear_label("清空搜索")
                 .size(ControlSize::Small)
                 .on_change(move |next| {
-                    if conv.search_query().get_untracked() != next
+                    if conv.timeline().search_query().get_untracked() != next
                         && let Some(disp) = dispatcher.as_ref()
                     {
                         disp.dispatch(ConversationMsg::SetConversationSearchQuery(next).into());
@@ -205,14 +209,14 @@ fn build_conversation_search_bar(store: Store<WorkbenchStore>) -> impl IntoView 
                     .color(SemanticColorRole::Muted),
             )
             .value(move || {
-                let query = conv.search_query().get();
-                let matches = conv.search_match_ids().get();
+                let query = conv.timeline().search_query().get();
+                let matches = conv.timeline().search_match_ids().get();
                 if query.trim().is_empty() {
                     String::new()
                 } else if matches.is_empty() {
                     String::from("无匹配")
                 } else {
-                    let idx = conv.search_active_index().get() % matches.len();
+                    let idx = conv.timeline().search_active_index().get() % matches.len();
                     format!("{}/{}", idx + 1, matches.len())
                 }
             });

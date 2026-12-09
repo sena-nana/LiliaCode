@@ -16,9 +16,10 @@ use crate::app::{DesktopError, LiliaDesktopApp};
 use crate::composer::skill_rows_from_descriptors;
 use crate::messages::SettingsMsg;
 use crate::store::{
-    ConversationStoreStoreFields, HookRuleExtra, HookRuleRow, McpElicitationFieldRow,
-    McpElicitationRow, McpServerExtra, McpServerRow, SettingsEditor, SettingsStoreStoreFields,
-    SkillDetailRow, SkillParseWarningRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    ComposerStoreStoreFields, ConversationStoreStoreFields, HookRuleExtra, HookRuleRow,
+    McpElicitationFieldRow, McpElicitationRow, McpServerExtra, McpServerRow, SettingsEditor,
+    SettingsStoreStoreFields, SkillDetailRow, SkillParseWarningRow, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkbenchTab,
 };
 
 impl LiliaDesktopApp {
@@ -427,8 +428,8 @@ impl LiliaDesktopApp {
         match self.harness_read().discover_skills_with_report() {
             Ok(report) => {
                 let active = skill_rows_from_descriptors(report.registry.list());
-                if conv.discovered_skills().get_untracked() != active {
-                    conv.discovered_skills().set(active);
+                if conv.composer().discovered_skills().get_untracked() != active {
+                    conv.composer().discovered_skills().set(active);
                 }
                 let details: Vec<SkillDetailRow> = report
                     .all_skills
@@ -460,8 +461,8 @@ impl LiliaDesktopApp {
                     .list_skills()
                     .map(|list| skill_rows_from_descriptors(&list))
                     .unwrap_or_default();
-                if conv.discovered_skills().get_untracked() != skills {
-                    conv.discovered_skills().set(skills);
+                if conv.composer().discovered_skills().get_untracked() != skills {
+                    conv.composer().discovered_skills().set(skills);
                 }
             }
         }
@@ -2391,6 +2392,7 @@ impl LiliaDesktopApp {
         session
             .store
             .conversation()
+            .composer()
             .draft_prompt()
             .set(format!("/{name} "));
         self.select_tab(window_id, cx, WorkbenchTab::Conversation)?;
